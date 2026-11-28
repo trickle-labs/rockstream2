@@ -601,6 +601,17 @@ it is not a direct 14-step invariant-control invocation. The surrounding
 isolated diagnostic was still running when archived, so final inspection and
 outcome are not included. This does not establish a full-suite pass.
 
+The completed [remaining-control batch](remaining-controls-batch.tar.gz)
+(SHA-256 `eef8dcd0017ed6e76aa12a93cc1aa824616048983ea0140362629bc11e99dc19`)
+records 48 individual invariant controls against checker SHA-256
+`9ff3d96d28e3f71ff930e20ba4d4c6dca98bf96b90ca87712b4844f745cef13e`.
+Forty-seven returned the counterexample marker; the plan-revision control
+returned `NoError` at 13 steps and failed, as preserved above. This separate
+diagnostic excludes the ten names in the original-bound batch, including nine
+whose later deeper bounds it did not execute. It is not an uninterrupted full
+checker run or a G0.3 pass. The archive records per-case arguments and traces,
+compound-fault limitations, and successful final inspection and cleanup.
+
 The [parent control depth evidence](parent-control-depth.tar.gz) (SHA-256
 `8e9150114f3d3aaa68a7f3c1b1a40a3fa0fa23943aa94fe7564735866f63c389`)
 preserves the original 13-step `NoError` failure and a separate 14-step
