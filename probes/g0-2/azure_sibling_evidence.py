@@ -13,7 +13,8 @@ import re
 import subprocess
 import sys
 
-from azure_cutoff_witness import MAX_PRIVATE_BYTES, json_payload, private_bytes, uuid_text
+from azure_cutoff_witness import (MAX_PRIVATE_BYTES, json_payload, private_bytes, uuid_text,
+                                  validate_scheduled_job_name)
 from azure_empty_group_watchdog import Refused
 from azure_preflight import (Inconclusive, field, read_cli_bytes, require,
                              timestamp, validate_config, load_json)
@@ -97,12 +98,8 @@ def run(phase, registration_dir, run_id, plan, now):
             job = field(final, "cutoff_job")
             name = field(job, "job_name")
             scheduled = timestamp(registration["deadline"])
-            elapsed = scheduled - dt.datetime.min.replace(tzinfo=dt.timezone.utc)
-            ticks = (elapsed.days * 86400 + elapsed.seconds) * 10_000_000 + elapsed.microseconds * 10
-            parts = name.split("_") if isinstance(name, str) and len(name) <= 100 else []
-            require(len(parts) == 4 and parts[0] == "SCH" and parts[1] == field(plan, "blob", "link_id")
-                    and uuid_text(parts[2]) == parts[2] and parts[3] == str(ticks)
-                    and all(uuid_text(field(job, key)) for key in
+            validate_scheduled_job_name(name, field(plan, "blob", "link_id"), scheduled)
+            require(all(uuid_text(field(job, key)) for key in
                             ("job_id", "delete_request_id", "delete_client_request_id", "verification_request_id"))
                     and scheduled <= timestamp(field(job, "start")) < timestamp(field(job, "end"))
                     <= timestamp(field(final, "observed_at")) <= now(), "cutoff job linkage mismatch")
