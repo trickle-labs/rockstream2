@@ -1,4 +1,4 @@
-"""Render and run one Azure Automation cleanup drill for a new empty group."""
+"""Render and run Azure Automation cleanup for one new disposable group."""
 
 import argparse
 import datetime as dt
@@ -16,6 +16,9 @@ from uuid import UUID
 CONFIG = None  # Replaced by --render with the reviewed, immutable drill scope.
 ARM = "https://management.azure.com"
 VERSION = "?api-version=2021-04-01"
+STORAGE_VERSION = "?api-version=2025-08-01"
+STORAGE_ACCOUNT_TYPE = "Microsoft.Storage/storageAccounts"
+CONFIG_KEYS = ("subscription", "run", "region", "created", "not_before", "expires")
 MAX_BODY = 64 * 1024
 
 
@@ -36,7 +39,7 @@ def utc(value):
 
 def scope_and_window(config):
     need(isinstance(config, dict)
-         and set(config) == {"subscription", "run", "region", "created", "not_before", "expires"},
+         and set(config) in (set(CONFIG_KEYS), {*CONFIG_KEYS, "account_not_before"}),
          "invalid_config")
     subscription, run, region = (config[key] for key in ("subscription", "run", "region"))
     need(isinstance(subscription, str) and str(UUID(subscription)) == subscription
@@ -44,6 +47,8 @@ def scope_and_window(config):
          and isinstance(region, str) and re.fullmatch("[a-z0-9]+", region), "invalid_scope")
     created, earliest, latest = (utc(config[key]) for key in ("created", "not_before", "expires"))
     need(created <= earliest < latest <= created + dt.timedelta(hours=24), "invalid_window")
+    if "account_not_before" in config:
+        need(created <= utc(config["account_not_before"]) <= earliest, "invalid_account_creation_bound")
     group = f"rockstream-g02-{run}"
     scope = f"/subscriptions/{subscription}/resourceGroups/{group}"
     return group, scope, earliest, latest
@@ -88,6 +93,40 @@ def managed_identity(opener):
     return token
 
 
+def matches_resource(resource, scope, name, kind):
+    return (isinstance(resource, dict) and isinstance(resource.get("id"), str)
+            and resource["id"].lower() == scope.lower() and resource.get("name") == name
+            and isinstance(resource.get("type"), str) and resource["type"].lower() == kind.lower())
+
+
+def check_account(config, scope, inventory, arm_request, now):
+    name = "rockstreamg02" + UUID(config["run"]).hex[:11]
+    account = f"{scope}/providers/{STORAGE_ACCOUNT_TYPE}/{name}"
+    need(len(inventory) == 1 and matches_resource(inventory[0], account, name, STORAGE_ACCOUNT_TYPE),
+         "inventory_has_unexpected_resource")
+    status, resource, _ = arm_request("GET", ARM + account + STORAGE_VERSION)
+    need(status == 200 and matches_resource(resource, account, name, STORAGE_ACCOUNT_TYPE)
+         and resource.get("kind") == "StorageV2" and resource.get("location") == config["region"],
+         "account_mismatch")
+    tags, properties = resource.get("tags"), resource.get("properties")
+    need(isinstance(tags, dict) and tags.get("purpose") == "rockstream-g02"
+         and tags.get("run") == config["run"] and isinstance(properties, dict), "account_mismatch")
+    stamp = properties.get("creationTime")
+    match = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,7}))?Z",
+                         stamp) if isinstance(stamp, str) else None
+    need(match is not None, "invalid_account_creation_time")
+    fraction = match[2] or ""
+    try:
+        created = dt.datetime.fromisoformat(f"{match[1]}.{fraction[:6].ljust(6, '0')}+00:00")
+    except ValueError:
+        raise Refused("invalid_account_creation_time") from None
+    observed = now()
+    # ARM can return 100 ns precision. A seventh digit must not round a future creation down to now.
+    after_observed = created == observed and len(fraction) == 7 and fraction[-1] != "0"
+    need(utc(config["account_not_before"]) <= created <= observed and not after_observed,
+         "account_creation_outside_window")
+
+
 def run(config, arm_request, now):
     group, scope, earliest, latest = scope_and_window(config)
     need(earliest <= now() < latest, "outside_window")
@@ -95,17 +134,19 @@ def run(config, arm_request, now):
     status, resource, _ = arm_request("GET", group_url + VERSION)
     need(status == 200 and isinstance(resource, dict), "group_unavailable")
     tags, properties = resource.get("tags"), resource.get("properties")
-    need(isinstance(resource.get("id"), str) and resource["id"].lower() == scope.lower()
-         and resource.get("name") == group and resource.get("location") == config["region"]
-         and isinstance(resource.get("type"), str)
-         and resource["type"].lower() == "microsoft.resources/resourcegroups"
+    need(matches_resource(resource, scope, group, "Microsoft.Resources/resourceGroups")
+         and resource.get("location") == config["region"]
          and resource.get("managedBy") is None and isinstance(tags, dict)
          and tags.get("purpose") == "rockstream-g02" and tags.get("run") == config["run"]
          and isinstance(properties, dict) and properties.get("provisioningState") == "Succeeded",
          "group_mismatch")
     status, inventory, _ = arm_request("GET", group_url + "/resources" + VERSION)
-    need(status == 200 and isinstance(inventory, dict) and inventory.get("value") == []
+    need(status == 200 and isinstance(inventory, dict) and isinstance(inventory.get("value"), list)
          and inventory.get("nextLink") is None, "inventory_unavailable_or_nonempty")
+    resources = inventory["value"]
+    if resources:
+        need("account_not_before" in config, "inventory_unavailable_or_nonempty")
+        check_account(config, scope, resources, arm_request, now)
     need(earliest <= now() < latest, "outside_window")
     status, _, request_id = arm_request("DELETE", group_url + VERSION)
     report = {"result": "delete_accepted" if status in (200, 202) else "inconclusive", "status": status}
@@ -114,8 +155,8 @@ def run(config, arm_request, now):
     return report
 
 
-def render(args):
-    keys = ("subscription", "run", "region", "created", "not_before", "expires")
+def render(args, finalizer=False):
+    keys = (*CONFIG_KEYS, "account_not_before") if finalizer else CONFIG_KEYS
     config = dict(zip(keys, args))
     scope_and_window(config)
     marker = "CONFIG = None  # Replaced by --render with the reviewed, immutable drill scope."
@@ -128,9 +169,15 @@ def main():
     try:
         if CONFIG is None:
             parser = argparse.ArgumentParser(description=__doc__)
-            parser.add_argument("--render", required=True, nargs=6,
-                                metavar=("SUBSCRIPTION", "RUN", "REGION", "CREATED", "NOT_BEFORE", "EXPIRES"))
-            render(parser.parse_args().render)
+            modes = parser.add_mutually_exclusive_group(required=True)
+            metavar = tuple(key.upper() for key in CONFIG_KEYS)
+            modes.add_argument("--render", nargs=6, metavar=metavar)
+            modes.add_argument("--render-finalizer", nargs=7, metavar=(*metavar, "ACCOUNT_NOT_BEFORE"))
+            args = parser.parse_args()
+            if args.render_finalizer is None:
+                render(args.render)
+            else:
+                render(args.render_finalizer, finalizer=True)
             return 0
         now = lambda: dt.datetime.now(dt.timezone.utc)
         _, _, earliest, latest = scope_and_window(CONFIG)

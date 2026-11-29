@@ -29,12 +29,21 @@ RESOURCE = {
     "location": CONFIG["region"], "tags": {"purpose": "rockstream-g02", "run": CONFIG["run"]},
     "properties": {"provisioningState": "Succeeded"},
 }
+FINALIZER = dict(CONFIG, account_not_before="2026-11-29T20:00:00Z")
+ACCOUNT_NAME = "rockstreamg02a4cb292cef3"
+ACCOUNT_SCOPE = SCOPE + "/providers/Microsoft.Storage/storageAccounts/" + ACCOUNT_NAME
+ACCOUNT_VERSION = "?api-version=2025-08-01"
+ACCOUNT_INVENTORY = {"id": ACCOUNT_SCOPE, "name": ACCOUNT_NAME, "type": "Microsoft.Storage/storageAccounts"}
+ACCOUNT = {
+    **ACCOUNT_INVENTORY, "kind": "StorageV2", "location": CONFIG["region"], "tags": RESOURCE["tags"],
+    "properties": {"creationTime": "2026-11-29T20:00:00.0000001Z"},
+}
 
 
 class EmptyGroupWatchdogTests(unittest.TestCase):
     def invoke(self, responses, times=None, config=CONFIG):
         calls = []
-        times = iter(times or [CONFIG["not_before"]] * 2)
+        times = iter(times or [CONFIG["not_before"]] * 3)
         responses = iter(responses)
 
         def call(method, url):
@@ -78,6 +87,50 @@ class EmptyGroupWatchdogTests(unittest.TestCase):
             self.invoke([(200, RESOURCE, None), (200, {"value": []}, None)],
                         [CONFIG["not_before"], CONFIG["expires"]])
 
+    def test_finalizer_accepts_empty_or_the_exact_owned_storage_account(self):
+        for rows, properties in (([], []), ([ACCOUNT_INVENTORY], [(200, ACCOUNT, None)])):
+            with self.subTest(rows=rows):
+                result, calls = self.invoke([(200, RESOURCE, None), (200, {"value": rows}, None),
+                                             *properties, (202, None, REQUEST)], config=FINALIZER)
+                self.assertEqual(result, {"result": "delete_accepted", "status": 202, "request_id": REQUEST})
+                self.assertEqual(calls, [
+                    ("GET", ENDPOINT + watchdog.VERSION),
+                    ("GET", ENDPOINT + "/resources" + watchdog.VERSION),
+                    *([("GET", watchdog.ARM + ACCOUNT_SCOPE + ACCOUNT_VERSION)] if rows else []),
+                    ("DELETE", ENDPOINT + watchdog.VERSION),
+                ])
+
+    def test_finalizer_refuses_unexpected_or_incomplete_inventory_before_account_get(self):
+        cases = [
+            {"value": [ACCOUNT_INVENTORY, RESOURCE]},
+            {"value": [dict(ACCOUNT_INVENTORY, id=ACCOUNT_SCOPE + "sibling")]},
+            {"value": [dict(ACCOUNT_INVENTORY, type="Microsoft.Storage/storageAccounts/containers")]},
+            {"value": [ACCOUNT_INVENTORY], "nextLink": "https://outside.invalid"},
+            {"value": {}},
+        ]
+        for inventory in cases:
+            with self.subTest(inventory=inventory), self.assertRaisesRegex(watchdog.Refused, "inventory"):
+                self.invoke([(200, RESOURCE, None), (200, inventory, None)], config=FINALIZER)
+
+    def test_finalizer_refuses_unbound_storage_account_before_delete(self):
+        for change in (
+            {"id": ACCOUNT_SCOPE + "sibling"}, {"name": ACCOUNT_NAME + "sibling"},
+            {"kind": "BlobStorage"}, {"location": "northeurope"},
+            {"tags": {"purpose": "rockstream-g02", "run": "other"}},
+            {"properties": {}}, {"properties": {"creationTime": "2026-02-30T20:00:00Z"}},
+            {"properties": {"creationTime": "2026-11-29T19:59:59.9999999Z"}},
+            {"properties": {"creationTime": "2026-11-29T21:00:00.0000001Z"}},
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(watchdog.Refused, "account"):
+                self.invoke([(200, RESOURCE, None), (200, {"value": [ACCOUNT_INVENTORY]}, None),
+                             (200, dict(ACCOUNT, **change), None)], config=FINALIZER)
+
+    def test_finalizer_rechecks_deadline_after_reading_storage_account(self):
+        with self.assertRaisesRegex(watchdog.Refused, "outside_window"):
+            self.invoke([(200, RESOURCE, None), (200, {"value": [ACCOUNT_INVENTORY]}, None),
+                         (200, ACCOUNT, None)],
+                        [CONFIG["not_before"], CONFIG["not_before"], CONFIG["expires"]], config=FINALIZER)
+
     def test_nonaccepted_delete_does_not_report_success_or_retry(self):
         for code in (301, 403, 404, 409, 429, 500):
             with self.subTest(code=code):
@@ -96,6 +149,20 @@ class EmptyGroupWatchdogTests(unittest.TestCase):
         rejected = subprocess.run([*args[:-1], "2026-11-30T19:35:05Z"],
                                   capture_output=True, text=True)
         self.assertEqual((rejected.returncode, json.loads(rejected.stdout)["reason"]), (2, "invalid_window"))
+
+    def test_finalizer_render_requires_a_separate_creation_bound(self):
+        path = Path(watchdog.__file__)
+        args = [sys.executable, str(path), "--render-finalizer", *CONFIG.values()]
+        output = subprocess.run([*args, FINALIZER["account_not_before"]], check=True,
+                                capture_output=True, text=True).stdout
+        variables = {"__name__": "fixture"}
+        exec(compile(output, str(path), "exec"), variables)
+        self.assertEqual(variables["CONFIG"], FINALIZER)
+        for bound in (CONFIG["expires"], "2026-11-29T19:35:03Z"):
+            with self.subTest(bound=bound):
+                rejected = subprocess.run([*args, bound], capture_output=True, text=True)
+                self.assertEqual((rejected.returncode, json.loads(rejected.stdout)["reason"]),
+                                 (2, "invalid_account_creation_bound"))
 
     def test_transport_does_not_follow_redirect_or_read_error_body(self):
         redirect = watchdog.NoRedirect()

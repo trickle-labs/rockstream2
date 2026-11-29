@@ -136,3 +136,46 @@ control group. A timeout, 403, or failed or late job leaves the drill
 inconclusive. Remove only the dedicated drill assets, disposable control, and
 custom role after retaining the results. Revalidate the actual campaign
 schedule, Blob containment, and billing evidence before test storage is seeded.
+
+## Arm the campaign group finalizer
+
+After the empty-group drill passes, create a new, exclusively managed campaign
+group and record its own creation receipt. Arm a separate one-time runbook for
+that group before provisioning its storage account. Use the same upload,
+readback, publication, and schedule verification procedure above with a fresh
+private `EVIDENCE_DIR`, distinct runbook and schedule names, and a fresh link ID.
+In place of `--render`, use:
+
+```sh
+python3 probes/g0-2/azure_empty_group_watchdog.py --render-finalizer \
+  "$SUBSCRIPTION" "$RUN" "$REGION" "$CREATED" "$START" "$EXPIRES" \
+  "$ACCOUNT_NOT_BEFORE" > "$EVIDENCE_DIR/runbook.py"
+```
+
+Record `ACCOUNT_NOT_BEFORE` independently in UTC after group creation and
+before the first account provisioning request. The finalizer accepts a complete
+empty inventory or exactly the derived `StorageV2` account named `rockstreamg02`
+plus the run UUID's first eleven hexadecimal digits. It reads that account's
+exact ARM ID and checks its type, location, run tags, and provider creation time
+against `ACCOUNT_NOT_BEFORE` and the current observation. Other inventory,
+pagination, unavailable account properties, and out-of-window execution leave
+cleanup inconclusive. The empty drill's `--render` mode still requires an empty
+inventory. [Storage account properties API](https://learn.microsoft.com/en-us/rest/api/storagerp/storage-accounts/get-properties?view=rest-storagerp-2025-08-01)
+
+Use the three group actions above plus `Microsoft.Storage/storageAccounts/read`
+in a separate custom role whose only assignable scope is this campaign group.
+Assign it to the finalizer's managed identity only at that scope. The finalizer
+uses no Blob credentials or data actions. Keep the scheduler outside the group
+it deletes, and keep the campaign group under exclusive ownership from creation
+through deletion. Only the authorized owner may provision its single account.
+Stop provisioning before the finalizer can start, and never reuse or recreate
+the group or account. ARM inventory and metadata checks are observations, so
+they cannot protect against a concurrent resource change before DELETE.
+
+Budget the linked finalizer and any separate Blob job before provisioning.
+Choose `START` after the lease-conditional Blob watchdog and its verification
+window. Leave time for ARM deletion and independent verification before the
+campaign's 24-hour ceiling. The finalizer still runs if the earlier Blob
+watchdog is inconclusive. Preserve that verdict and verify final account and
+group absence independently. ARM DELETE acceptance alone does not establish
+deletion, Blob cutoff, or final billing.
