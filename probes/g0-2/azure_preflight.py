@@ -15,6 +15,7 @@ import uuid
 
 MAX_INPUT_BYTES = 1_000_000
 ARM_API_VERSION = "2025-08-01"
+RESOURCE_GROUP_API_VERSION = "2021-04-01"
 SETTINGS = {
     "blob_soft_delete": ("service", "deleteRetentionPolicy", "enabled"),
     "container_soft_delete": ("service", "containerDeleteRetentionPolicy", "enabled"),
@@ -162,6 +163,22 @@ def read_cli_json(command, timeout=15):
 
 def capture(config, path):
     ids = validate_config(config)
+    return capture_snapshots(config["subscription_id"], ids, ARM_API_VERSION, path)
+
+
+def empty_group_ids(config):
+    ids = validate_config(config)
+    require(config["cleanup"]["scope"] == "disposable-container", "disposable group required")
+    group = ids["account"].split("/providers/", 1)[0]
+    return {"group": group, "inventory": group + "/resources"}
+
+
+def capture_empty_group(config, path):
+    ids = empty_group_ids(config)
+    return capture_snapshots(config["subscription_id"], ids, RESOURCE_GROUP_API_VERSION, path)
+
+
+def capture_snapshots(subscription, ids, api_version, path):
     require(not os.path.lexists(path), "snapshot output already exists")
     bundle = {}
     for name, resource_id in ids.items():
@@ -169,8 +186,8 @@ def capture(config, path):
         try:
             resource = read_cli_json([
                 "az", "rest", "--method", "get", "--url",
-                f"https://management.azure.com{resource_id}?api-version={ARM_API_VERSION}",
-                "--subscription", config["subscription_id"], "--only-show-errors", "--output", "json",
+                f"https://management.azure.com{resource_id}?api-version={api_version}",
+                "--subscription", subscription, "--only-show-errors", "--output", "json",
             ])
             bundle[name] = {"captured_at": captured_at, "resource": resource}
         except (OSError, subprocess.SubprocessError):
@@ -184,6 +201,26 @@ def capture(config, path):
     except OSError:
         raise Inconclusive("cannot write private snapshot output") from None
     return bundle
+
+
+def check_empty_group(config, bundles, now):
+    ids = empty_group_ids(config)
+    max_age = config["max_snapshot_age_seconds"]
+    group = snapshot(field(bundles, "group"), "group", now, max_age)
+    inventory = snapshot(field(bundles, "inventory"), "inventory", now, max_age)
+    identity = field(group, "id")
+    kind = field(group, "type")
+    require(isinstance(identity, str) and identity.lower() == ids["group"].lower()
+            and field(group, "name") == config["resource_group"]
+            and isinstance(kind, str) and kind.lower() == "microsoft.resources/resourcegroups",
+            "resource group identity mismatch")
+    require(field(group, "location") == config["region"]
+            and field(group, "properties", "provisioningState") == "Succeeded"
+            and group.get("managedBy") is None, "resource group configuration mismatch")
+    require(field(group, "tags", "purpose") == "rockstream-g02"
+            and field(group, "tags", "run") == config["run_id"], "resource group tags do not match the run")
+    require(field(inventory, "value") == [] and inventory.get("nextLink") is None,
+            "resource group inventory is incomplete or nonempty")
 
 
 def check(config, bundles, now):
@@ -216,11 +253,14 @@ def main():
     parser.add_argument("config", help="frozen nonsecret run configuration JSON")
     parser.add_argument("snapshots", help="nonsecret ARM snapshot bundle JSON")
     parser.add_argument("--capture", action="store_true", help="capture a new private snapshot bundle with the signed-in Azure CLI before checking it")
+    parser.add_argument("--empty-group", action="store_true",
+                        help="inspect the exact empty, tagged disposable resource group before provisioning storage")
     args = parser.parse_args()
     try:
         config = load_json(args.config)
-        bundles = capture(config, args.snapshots) if args.capture else load_json(args.snapshots)
-        check(config, bundles, dt.datetime.now(dt.timezone.utc))
+        capture_fn, check_fn = (capture_empty_group, check_empty_group) if args.empty_group else (capture, check)
+        bundles = capture_fn(config, args.snapshots) if args.capture else load_json(args.snapshots)
+        check_fn(config, bundles, dt.datetime.now(dt.timezone.utc))
     except Inconclusive as error:
         print(json.dumps({"result": "inconclusive", "reason": str(error)}))
         return 2

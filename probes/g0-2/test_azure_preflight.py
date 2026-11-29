@@ -9,7 +9,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from azure_preflight import Inconclusive, MAX_INPUT_BYTES, SETTINGS, capture, check, load_json, read_cli_json
+from azure_preflight import (
+    Inconclusive, MAX_INPUT_BYTES, SETTINGS, capture, capture_empty_group, check,
+    check_empty_group, load_json, read_cli_json,
+)
 
 NOW = dt.datetime(2026, 11, 29, 12, tzinfo=dt.timezone.utc)
 STAMP = "2026-11-29T12:00:00Z"
@@ -39,6 +42,23 @@ def example():
         "hasImmutabilityPolicy": False, "hasLegalHold": False}}
     return config, {name: {"captured_at": STAMP, "resource": resource} for name, resource in
                     (("account", account), ("service", service), ("container", container))}
+
+
+def empty_group_fixture():
+    config, _ = example()
+    run = "36a4a6ed-0ce8-478c-a831-655d9b187bdd"
+    name = "rockstream-g02-" + run
+    account = "rockstreamg0236a4a6ed0ce"
+    config.update(run_id=run, resource_group=name, container=name, account=account,
+                  primary_blob_endpoint=f"https://{account}.blob.core.windows.net/",
+                  cleanup={"scope": "disposable-container", "delete_container": True})
+    scope = f"/subscriptions/{SUB}/resourceGroups/{name}"
+    group = {"id": scope, "name": name, "type": "Microsoft.Resources/resourceGroups",
+             "location": config["region"], "tags": {"purpose": "rockstream-g02", "run": run},
+             "properties": {"provisioningState": "Succeeded"}}
+    snapshots = {"group": {"captured_at": STAMP, "resource": group},
+                 "inventory": {"captured_at": STAMP, "resource": {"value": []}}}
+    return config, scope, snapshots
 
 
 class AzurePreflightTests(unittest.TestCase):
@@ -150,6 +170,47 @@ class AzurePreflightTests(unittest.TestCase):
         self.assert_inconclusive(config, snapshots)
         config["settings"]["container_soft_delete"] = True
         self.assert_inconclusive(config, snapshots)
+
+    def test_empty_group_requires_identity_ownership_and_complete_empty_inventory(self):
+        config, scope, snapshots = empty_group_fixture()
+        check_empty_group(config, snapshots, NOW)
+        for key, change in (
+            ("group", {"id": scope + "-sibling"}),
+            ("group", {"tags": {"purpose": "rockstream-g02", "run": "sibling"}}),
+            ("group", {"managedBy": scope + "-external"}),
+            ("group", {"properties": {"provisioningState": "Deleting"}}),
+            ("inventory", {"value": [{"id": scope + "/providers/Other/resources/foreign"}]}),
+            ("inventory", {"nextLink": "https://outside.invalid/"}),
+            ("inventory", {"value": None}),
+        ):
+            with self.subTest(key=key, change=change):
+                altered = copy.deepcopy(snapshots)
+                altered[key]["resource"].update(change)
+                with self.assertRaises(Inconclusive):
+                    check_empty_group(config, altered, NOW)
+        snapshots["inventory"]["captured_at"] = "2026-11-29T11:00:00Z"
+        with self.assertRaises(Inconclusive):
+            check_empty_group(config, snapshots, NOW)
+
+    def test_empty_group_capture_only_lists_exact_scope_and_refuses_existing_account_mode(self):
+        config, scope, snapshots = empty_group_fixture()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "snapshots.json"
+            with patch("azure_preflight.read_cli_json") as query:
+                existing, _ = example()
+                with self.assertRaises(Inconclusive):
+                    capture_empty_group(existing, path)
+                query.assert_not_called()
+                query.side_effect = [snapshots[name]["resource"] for name in ("group", "inventory")]
+                capture_empty_group(config, path)
+                self.assertEqual([call.args[0] for call in query.call_args_list], [
+                    ["az", "rest", "--method", "get", "--url",
+                     f"https://management.azure.com{target}?api-version=2021-04-01",
+                     "--subscription", SUB, "--only-show-errors", "--output", "json"]
+                    for target in (scope, scope + "/resources")
+                ])
+                check_empty_group(config, load_json(path), dt.datetime.now(dt.timezone.utc))
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
 
     def test_missing_malformed_and_stale_snapshots_are_inconclusive(self):
         config, snapshots = example()
