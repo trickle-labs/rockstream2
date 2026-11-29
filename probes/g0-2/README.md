@@ -146,12 +146,14 @@ The nonsecret frozen config explicitly records `subscription_id`,
 `resource_group`, `account`, `container`, canonical Azure `region` (for example
 `norwayeast`), `kind` (`StorageV2`), `sku` (`Standard_ZRS` or `Standard_GZRS`),
 `access_tier` (`Hot`), `primary_blob_endpoint` (the account's public Azure
-Blob HTTPS endpoint), and `max_snapshot_age_seconds` (1–3600). Its `cleanup`
-object must be exactly `{"scope":"prefix-only","delete_container":false}`:
-this checker does not implement cleanup, and a separate watchdog must enforce
-that scope. Its `settings` object must explicitly contain each field below.
-`container_soft_delete` may be either boolean when it matches the snapshot;
-all other fields must be `false`:
+Blob HTTPS endpoint), and `max_snapshot_age_seconds` (1–3600). The existing
+account uses `{"scope":"prefix-only","delete_container":false}` for `cleanup`.
+The [disposable Azure profile](disposable-azure.md) uses
+`{"scope":"disposable-container","delete_container":true}`. The checker only
+compares evidence. A separate watchdog enforces the selected cleanup scope.
+The `settings` object must explicitly contain each field below.
+The owner-account profile permits either `container_soft_delete` value when it
+matches the snapshot. All other fields must be `false`:
 
 ```json
 {
@@ -166,9 +168,12 @@ all other fields must be `false`:
 }
 ```
 
-Container soft delete may remain enabled because the owner-designated container
-is preserved. Blob soft delete and versioning remain disallowed by this
-preflight because deleting a run prefix would otherwise leave retained data.
+Container soft delete may remain enabled for the preserved owner container.
+The disposable profile instead requires every listed setting to be `false`,
+including container soft delete. It also verifies exact run-derived resource
+names, the run and purpose tags on the account, and explicit disabling of Shared
+Key and blob public access. It does not prove that the scope was newly created
+for this run, so preserve the provisioning records separately.
 
 The snapshot bundle has three keys, `account`, `service`, and `container`. Each
 contains `captured_at` as a UTC ISO-8601 timestamp ending in `Z`, and `resource`

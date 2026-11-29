@@ -110,11 +110,25 @@ def validate_config(config):
     require(type(max_age) is int and 1 <= max_age <= 3600, "invalid snapshot age limit")
     cleanup = field(config, "cleanup")
     require(isinstance(cleanup, dict) and set(cleanup) == {"scope", "delete_container"}, "invalid frozen cleanup strategy")
-    require(cleanup["scope"] == "prefix-only" and cleanup["delete_container"] is False, "cleanup must be prefix-only and preserve the container")
+    disposable = cleanup["scope"] == "disposable-container" and cleanup["delete_container"] is True
+    require(disposable or (cleanup["scope"] == "prefix-only" and cleanup["delete_container"] is False),
+            "cleanup must preserve the container or designate a disposable run container")
+    if disposable:
+        run_id = field(config, "run_id")
+        try:
+            parsed = uuid.UUID(run_id) if isinstance(run_id, str) else None
+        except ValueError:
+            parsed = None
+        require(parsed is not None and parsed.version == 4 and str(parsed) == run_id,
+                "disposable cleanup requires a canonical UUIDv4 run ID")
+        run_name = f"rockstream-g02-{run_id}"
+        require(group == run_name and container == run_name and account == f"rockstreamg02{parsed.hex[:11]}",
+                "disposable resource names must match the run ID")
     safety = field(config, "settings")
     require(isinstance(safety, dict) and set(safety) == set(SETTINGS), "incomplete frozen settings")
     require(all(type(value) is bool for value in safety.values()), "frozen settings must be boolean")
-    require(all(not value for key, value in safety.items() if key != "container_soft_delete"), "frozen settings do not permit bounded cleanup")
+    require(all(not value for key, value in safety.items() if disposable or key != "container_soft_delete"),
+            "frozen settings do not permit bounded cleanup")
 
     account_id = f"/subscriptions/{subscription}/resourceGroups/{group}/providers/Microsoft.Storage/storageAccounts/{account}"
     service_id = account_id + "/blobServices/default"
@@ -185,6 +199,13 @@ def check(config, bundles, now):
     require(field(actual_account, "sku", "name") == config["sku"], "SKU mismatch")
     require(field(actual_account, "properties", "accessTier") == config["access_tier"], "access tier mismatch")
     require(field(actual_account, "properties", "primaryEndpoints", "blob") == config["primary_blob_endpoint"], "primary endpoint mismatch")
+    if config["cleanup"]["scope"] == "disposable-container":
+        require(field(actual_account, "tags", "purpose") == "rockstream-g02"
+                and field(actual_account, "tags", "run") == config["run_id"], "disposable account tags do not match the run")
+        require(field(actual_account, "properties", "allowSharedKeyAccess") is False,
+                "disposable account must explicitly disable Shared Key access")
+        require(field(actual_account, "properties", "allowBlobPublicAccess") is False,
+                "disposable account must explicitly disable blob public access")
     for setting, (source, *path) in SETTINGS.items():
         actual = field(resources[source], "properties", *path)
         require(type(actual) is bool and actual == config["settings"][setting], setting + " mismatch or unknown")

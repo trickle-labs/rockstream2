@@ -13,7 +13,12 @@ tier and primary endpoint before any confirmatory run.
 1. Record the resource group, account, one-time container name, run UUID,
    cleanup deadline, watchdog identity and cost visibility. Reserve fresh names
    for every run. Provision only the tagged run resources. Keep the owner
-   account and its container outside these bindings.
+   account and its container outside these bindings. The preflight binds the
+   canonical `run_id` UUIDv4 to group and container `rockstream-g02-<run_id>`
+   and to an account named `rockstreamg02` plus the first 11 UUID hex digits.
+   Record the account tags `purpose=rockstream-g02` and `run=<run_id>` at
+   creation. Disable Shared Key authorization and public blob access on the
+   disposable account.
 2. Verify account, Blob service and exact container configuration via read-only
    checks. For this environment, disable creation-time retention features and
    verify blob and container soft delete, versioning, point-in-time restore,
@@ -61,7 +66,8 @@ resource-specific Cost Management evidence and allow for reporting delay. If
 the watchdog, independent verification, or cost visibility is unavailable, the
 campaign stays inconclusive. [Azure storage cost accounting](https://learn.microsoft.com/en-us/azure/storage/common/storage-plan-manage-costs)
 
-The current standalone preflight covers the existing owner-account exception.
-Disposable-resource verification, scoped writer authentication, independent
-watchdog activation and the live drill remain required before qualifying this
-environment. Local Silo evidence remains applicable to local diagnostics.
+The standalone preflight checks the run names, tags, access and retention
+settings in supplied snapshots. Keep provisioning receipts and verify the
+remaining provider settings and scope separately. Scoped writer authentication,
+independent watchdog activation and the live drill remain required before
+qualifying this environment. Local Silo evidence applies to local diagnostics.
