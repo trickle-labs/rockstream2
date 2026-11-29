@@ -428,26 +428,22 @@ This is a bounded sequential takeover diagnostic, not a concurrent ownership
 protocol, crash interleaving, or provider qualification.
 
 The `dispatch_cap` connector in the [test-only SAS writer](SAS_WRITER.md)
-provides a per-worker allotment for
-HTTP dispatch attempts and declared request-body bytes. Admission is atomic
-across services sharing one budget; rejected requests do not reach the wrapped
-transport or consume allowance. An admitted request consumes its full allowance
-even when transport fails or is cancelled. The byte count is the declared body
-length, not response, wire or billed bytes. This connector is not wired into
-Azure or the local runner and does not authorize a cloud run. A caller must put
-it inside the mutation journal and outside the metrics and one-shot transport,
-so failed journal intents and budget rejections do not become transport attempts.
-A rejected mutation may leave a journal intent unresolved; that is not proof of
-provider quiescence. This process-local budget cannot survive a restart. A
-future supervisor must reserve disjoint attempt and byte allotments per worker,
-never reissue an allotment after a crash, and account for every worker and
-cleanup allowance against the campaign limit before launch. It must separately
-bound costs and response traffic and prove cleanup; this primitive does not.
+admits HTTP attempts and declared request bytes atomically across services
+sharing a worker budget. Rejected admissions consume no allowance and reach
+neither metrics nor transport. Admitted attempts stay charged after failure
+or cancellation. For each admitted attempt it also limits response body
+delivery to the SDK. An oversized body fails the response and stops later
+admissions to that budget. The metrics layer can observe the frame rejected
+by the body limit. Transport buffering, headers and provider billing need
+separate measurement. A rejected mutation can leave an unresolved journal
+intent. Both this budget and its response-overflow flag are process-local.
 
 The offline `worker_allotments.py` primitive writes one canonical frozen plan
 and exclusive, fsynced worker tickets in a dedicated private directory, separate
-from the writer journal directory. It checks the sum of predeclared attempts and
-body bytes against the campaign limits. Once a reservation returns successfully,
+from the writer journal directory. Version 1 reserves request attempts and body
+bytes for local use. Version 2 also checks the sum of each worker's allocated
+attempts times its response limit per attempt against `max_response_bytes`.
+Once a reservation returns successfully,
 the durable ticket prevents the same worker ID from being issued again after a
 process restart. The returned plan SHA-256 and directory device/inode anchor must
 be recorded in an independently durable immutable campaign record before any
@@ -480,8 +476,8 @@ independently durable campaign anchor assumptions above still apply.
 
 The primitive does not allocate cleanup automatically; the frozen plan must
 include disjoint writer and cleanup allowances. Independent scheduled cleanup,
-cost and response-traffic limits, and launch integration remain prerequisites
-for any cloud run.
+provider network and cost bounds, and a verified SAS launcher remain
+prerequisites for any cloud run.
 
 The synthetic mode also prints one `HTTP_SYNTHETIC_AGGREGATE` line from the
 actual object-store HTTP connector. It counts calls to its HTTP service,
