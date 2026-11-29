@@ -32,9 +32,9 @@ tier and primary endpoint before any confirmatory run.
    through private configuration. Keep it out of process arguments, journals
    and measurement output. [Azure user-delegation SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas)
 4. Give the independent watchdog Entra container read and delete access scoped
-   to that exact container. Bind deletion to the registered run, and match
-   the container's watchdog-owned lease ID if using a lease to identify its
-   generation. The provider rejects a wrong lease ID. The credential that owns
+   to that exact container. Bind deletion to the registered run and acquire an
+   active watchdog-owned container lease to identify its generation. The
+   provider rejects a wrong lease ID. The credential that owns
    the resource group and account stays with the scoped provisioning and final
    cleanup process. [Azure container deletion and lease preconditions](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container)
 
@@ -46,6 +46,17 @@ is accepted. After that interval they fail with 404. The provisioning process
 must never recreate the run name. Verify deletion through the primary endpoint
 after this interval. A missing blob inside a reachable container or an
 authorization failure leaves deletion inconclusive. [Azure Delete Container](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container#remarks)
+
+`python3 probes/g0-2/disposable_watchdog.py REGISTERED_CONFIG.json` is the
+cleanup worker for a previously verified and registered container. Its trusted
+launcher supplies the independent scoped Entra bearer token and active
+container lease through `ROCKSTREAM_G02_WATCHDOG_BEARER_TOKEN` and
+`ROCKSTREAM_G02_CONTAINER_LEASE_ID`. It attempts one lease-conditional DELETE,
+waits at least 30 seconds after a 202 response, and requires a primary
+`ContainerNotFound` observation. An unavailable response, failed precondition
+or different 404 is inconclusive. The worker does not schedule itself or
+verify fresh ownership at invocation. Use the registered configuration so
+snapshot expiry cannot prevent the scheduled cleanup of its exact target.
 
 Before creating any billable resources or writing campaign data, verify the
 independent watchdog against ADR 0015. The local drill must cover target
