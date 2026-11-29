@@ -21,7 +21,9 @@ def example():
         "container": "rockstream-two", "region": "norwayeast", "kind": "StorageV2",
         "sku": "Standard_ZRS", "access_tier": "Hot",
         "primary_blob_endpoint": "https://grovetest2.blob.core.windows.net/",
-        "max_snapshot_age_seconds": 600, "settings": {key: False for key in SETTINGS},
+        "max_snapshot_age_seconds": 600,
+        "cleanup": {"scope": "prefix-only", "delete_container": False},
+        "settings": {key: False for key in SETTINGS},
     }
     account = {"id": ACCOUNT_ID, "name": "grovetest2", "location": "norwayeast", "kind": "StorageV2",
                "sku": {"name": "Standard_ZRS"}, "properties": {"accessTier": "Hot",
@@ -70,7 +72,7 @@ class AzurePreflightTests(unittest.TestCase):
                 item[path[-1]] = value
                 self.assert_inconclusive(config, snapshots)
 
-    def test_every_retention_setting_must_be_explicit_false(self):
+    def test_every_retention_setting_must_be_explicit_and_match(self):
         for key, (name, *path) in SETTINGS.items():
             for value in (True, None, 0):
                 with self.subTest(setting=key, value=value):
@@ -92,6 +94,23 @@ class AzurePreflightTests(unittest.TestCase):
             config, snapshots = example()
             config["settings"][key] = True
             self.assert_inconclusive(config, snapshots)
+
+    def test_container_soft_delete_can_be_enabled_only_with_safe_cleanup(self):
+        for enabled in (False, True):
+            config, snapshots = example()
+            config["settings"]["container_soft_delete"] = enabled
+            snapshots["service"]["resource"]["properties"]["containerDeleteRetentionPolicy"]["enabled"] = enabled
+            check(config, snapshots, NOW)
+            for bad in (None, {}, {"scope": "account", "delete_container": False},
+                        {"scope": "prefix-only", "delete_container": True},
+                        {"scope": "prefix-only", "delete_container": 0},
+                        {"scope": "prefix-only", "delete_container": False, "delete_account": True}):
+                altered = copy.deepcopy(config)
+                if bad is None:
+                    del altered["cleanup"]
+                else:
+                    altered["cleanup"] = bad
+                self.assert_inconclusive(altered, snapshots)
 
     def test_missing_malformed_and_stale_snapshots_are_inconclusive(self):
         config, snapshots = example()

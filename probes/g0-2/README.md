@@ -29,9 +29,12 @@ The nonsecret frozen config explicitly records `subscription_id`,
 `resource_group`, `account`, `container`, canonical Azure `region` (for example
 `norwayeast`), `kind` (`StorageV2`), `sku` (`Standard_ZRS` or `Standard_GZRS`),
 `access_tier` (`Hot`), `primary_blob_endpoint` (the account's public Azure
-Blob HTTPS endpoint), and `max_snapshot_age_seconds` (1–3600). Its `settings`
-object must explicitly contain each field below set to `false`; this diagnostic
-does not establish bounded cleanup for enabled retention or immutability:
+Blob HTTPS endpoint), and `max_snapshot_age_seconds` (1–3600). Its `cleanup`
+object must be exactly `{"scope":"prefix-only","delete_container":false}`:
+this checker does not implement cleanup, and a separate watchdog must enforce
+that scope. Its `settings` object must explicitly contain each field below.
+`container_soft_delete` may be either boolean when it matches the snapshot;
+all other fields must be `false`:
 
 ```json
 {
@@ -45,6 +48,10 @@ does not establish bounded cleanup for enabled retention or immutability:
   "container_legal_hold": false
 }
 ```
+
+Container soft delete may remain enabled because the owner-designated container
+is preserved. Blob soft delete and versioning remain disallowed by this
+preflight because deleting a run prefix would otherwise leave retained data.
 
 The snapshot bundle has three keys, `account`, `service`, and `container`. Each
 contains `captured_at` as a UTC ISO-8601 timestamp ending in `Z`, and `resource`

@@ -95,9 +95,13 @@ def check(config, bundles, now):
     require(endpoint == f"https://{account}.blob.core.windows.net/", "invalid frozen primary endpoint")
     max_age = field(config, "max_snapshot_age_seconds")
     require(type(max_age) is int and 1 <= max_age <= 3600, "invalid snapshot age limit")
+    cleanup = field(config, "cleanup")
+    require(isinstance(cleanup, dict) and set(cleanup) == {"scope", "delete_container"}, "invalid frozen cleanup strategy")
+    require(cleanup["scope"] == "prefix-only" and cleanup["delete_container"] is False, "cleanup must be prefix-only and preserve the container")
     safety = field(config, "settings")
     require(isinstance(safety, dict) and set(safety) == set(SETTINGS), "incomplete frozen settings")
-    require(all(type(value) is bool and not value for value in safety.values()), "frozen settings do not permit bounded cleanup")
+    require(all(type(value) is bool for value in safety.values()), "frozen settings must be boolean")
+    require(all(not value for key, value in safety.items() if key != "container_soft_delete"), "frozen settings do not permit bounded cleanup")
 
     resources = {name: snapshot(field(bundles, name), name, now, max_age) for name in ("account", "service", "container")}
     account_id = f"/subscriptions/{subscription}/resourceGroups/{group}/providers/Microsoft.Storage/storageAccounts/{account}"
