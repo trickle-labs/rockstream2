@@ -41,7 +41,7 @@ except for the explicitly authorized account key below, a scoped short-lived
 identity and least privilege.
 
 For the owner-designated G0.2 test account `grovetest3` in resource group
-`grove`, the owner separately authorizes use or creation of the `rockstream-two`
+`grove`, the owner separately authorizes use of the existing `rockstream-two`
 container and use of an account access key. This exception applies only to that test
 account and container. The key grants account-wide data access; it does not
 provide container-scoped isolation or management-plane access. Use a unique
@@ -56,7 +56,8 @@ because other clients could depend on it.
 
 The default authorization is a maximum **USD 25 estimated total** for this G0.2
 campaign, including storage, requests, compute and network, with a 24-hour
-maximum lifetime for campaign resources or the owner-designated run prefix.
+maximum lifetime for campaign resources or the owner-designated run prefix and
+its data. The owner-designated account and container persist after the campaign.
 Before creation record the pricing assumptions, request/byte/workload caps,
 timeouts, resource identities and cleanup owner;
 stop before estimated cost reaches the limit or a cap is exhausted. [Azure Cost
