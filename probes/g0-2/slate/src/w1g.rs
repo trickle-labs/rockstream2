@@ -291,6 +291,16 @@ pub async fn run(
     Ok(())
 }
 
+async fn validate_checkpoint(index: &Db) -> Result<(), Box<dyn Error>> {
+    if index.get(b"_meta/applied_cut").await?.as_deref() != Some(b"2".as_slice()) {
+        return Err("invalid checkpoint cut".into());
+    }
+    if index.get(b"_meta/dirty").await?.is_some() {
+        return Err("checkpoint is dirty".into());
+    }
+    Ok(())
+}
+
 pub async fn recover(
     store: Arc<dyn ObjectStore>,
     namespace: &str,
@@ -345,6 +355,10 @@ pub async fn recover(
         target
     };
     let recovered = Db::open(target, store).await?;
+    // The dirty-instance negative control exercises the separate row check.
+    if !reuse_dirty {
+        validate_checkpoint(&recovered).await?;
+    }
     let baseline = golden.get(&2).ok_or("missing cut 2")?;
     let mut batch = WriteBatch::new();
     for region in ["North", "South"] {
@@ -426,4 +440,132 @@ pub async fn recover_history(
     reopened.close().await?;
     println!("HISTORY-RECOVERED");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slatedb::object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn recovery_rejects_registered_checkpoint_with_wrong_cut() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let namespace = "bad-cut-recovery";
+        let index = Db::open(format!("{namespace}/delta-index"), store.clone())
+            .await
+            .unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"North", b"-");
+        batch.put(b"South", b"3,3900");
+        batch.put(b"_meta/applied_cut", b"1");
+        index
+            .write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        let checkpoint = index
+            .create_checkpoint(
+                slatedb::config::CheckpointScope::All,
+                &slatedb::config::CheckpointOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"North", b"1,600");
+        batch.put(b"_meta/applied_cut", b"2");
+        batch.put(b"_meta/dirty", b"1");
+        index
+            .write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        index.close().await.unwrap();
+        let deltas = [
+            "North=2,3000\nSouth=1,700\n",
+            "North=-\nSouth=3,3900\n",
+            "North=1,600\nSouth=1,2500\n",
+        ];
+        let mut digests = Vec::new();
+        for (offset, delta) in deltas.iter().enumerate() {
+            store
+                .put(
+                    &Path::from(format!("{namespace}/deltas/{}", offset + 1)),
+                    (*delta).into(),
+                )
+                .await
+                .unwrap();
+            digests.push(format!("{:x}", Sha256::digest(delta.as_bytes())));
+        }
+        store
+            .put(
+                &Path::from(format!("{namespace}/root")),
+                format!("3:{}:{}", checkpoint.id, digests.join(",")).into(),
+            )
+            .await
+            .unwrap();
+        let error = recover(store, namespace, false).await.unwrap_err();
+        assert_eq!(error.to_string(), "invalid checkpoint cut");
+    }
+
+    #[tokio::test]
+    async fn checkpoint_rejects_wrong_or_dirty_marker_even_with_correct_rows() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let index = Db::open("checkpoint-validation", store).await.unwrap();
+        let mut batch = WriteBatch::new();
+        batch.put(b"North", b"-");
+        batch.put(b"South", b"3,3900");
+        index
+            .write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_checkpoint(&index).await.unwrap_err().to_string(),
+            "invalid checkpoint cut"
+        );
+        let mut batch = WriteBatch::new();
+        batch.put(b"_meta/applied_cut", b"1");
+        index
+            .write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_checkpoint(&index).await.unwrap_err().to_string(),
+            "invalid checkpoint cut"
+        );
+        let mut batch = WriteBatch::new();
+        batch.put(b"_meta/applied_cut", b"2");
+        batch.put(b"_meta/dirty", b"1");
+        index
+            .write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        assert_eq!(
+            validate_checkpoint(&index).await.unwrap_err().to_string(),
+            "checkpoint is dirty"
+        );
+        let mut batch = WriteBatch::new();
+        batch.delete(b"_meta/dirty");
+        index
+            .write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        validate_checkpoint(&index).await.unwrap();
+        index.close().await.unwrap();
+    }
 }
