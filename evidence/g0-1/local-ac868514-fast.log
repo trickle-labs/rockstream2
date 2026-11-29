@@ -1,0 +1,63 @@
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.12s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.17s
+     Running unittests src/lib.rs (target/debug/build/w1g-kernel/945ee0ddaf98f188/out/w1g_kernel-945ee0ddaf98f188)
+
+running 21 tests
+test tests::count_slice_outlives_producer_and_retains_budget ... ok
+test tests::failed_scratch_admission_releases_shared_ticket ... ok
+test tests::arrow_output_preserves_multibyte_and_embedded_null ... ok
+test tests::fixed_storage_reuses_slots_and_preserves_utf8_keys ... ok
+test tests::forgotten_output_remains_charged ... ok
+test tests::extracted_buffer_and_count_outputs_consume_slots ... ok
+test tests::competing_reservations_are_bounded ... ok
+test tests::invalid_inputs_and_late_order_failure_are_atomic ... ok
+test tests::late_order_error_releases_shared_ticket_and_state ... ok
+test tests::live_kernels_compete_for_their_shared_output_budget ... ok
+test tests::output_scratch_reservation_failure_is_reported ... ok
+test tests::output_scratch_limit_rejects_atomically_before_growth ... ok
+test tests::limits_and_bad_preimages_reject_the_whole_interval ... ok
+test tests::stale_reservation_observation_returns_contention_without_leaking ... ok
+test tests::retained_arrow_slices_hold_output_admission ... ok
+test tests::frozen_w1g_all_cuts ... ok
+test tests::shared_budget_outlives_destroyed_kernel_and_slices ... ok
+test tests::wrong_nested_type_is_rejected_before_recursive_memory_accounting ... ok
+test tests::state_and_region_limits_leave_state_unchanged ... ok
+test tests::configured_boundary_workload ... ok
+test tests::bounded_fanout_repeated_retractions_match_batch_oracle ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/w1g-oracle/b7ebd426e04e0360/out/w1g_oracle-b7ebd426e04e0360)
+
+running 1 test
+test tests::batch_matches_frozen_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests w1g_kernel
+
+running 1 test
+test crates/w1g-kernel/src/lib.rs - Kernel (line 223) - compile fail ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+
+   Doc-tests w1g_oracle
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+..........
+----------------------------------------------------------------------
+Ran 10 tests in 0.915s
+
+OK
+...
+----------------------------------------------------------------------
+Ran 3 tests in 0.284s
+
+OK
+dependency policy and direct/transitive negative controls passed
+omitted join cross-term detected at W1-G cut 2
+donor weighted inner join independent expectation passed
+PostgreSQL W1-G complete-cut comparisons passed

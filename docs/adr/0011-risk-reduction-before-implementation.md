@@ -93,3 +93,9 @@ independent review remain required. The existing queue-inclusive CI timing
 objective remains an objective, with measurement and investigation continuing
 as traffic permits; it is not claimed to have passed. This scope change does
 not itself decide G0.1 or change the historical observations.
+
+The [scoped G0.1 correctness decision](../../evidence/g0-1/scoped-correctness-decision.md)
+records an independently reviewed scoped pass from the local and exact-main
+fast checks, subject to applicable checks on its integration revision. The
+queue-inclusive timing objective remains under observation and is not claimed
+to have passed. This does not qualify the G0 milestone or a release.
