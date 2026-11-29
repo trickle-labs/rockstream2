@@ -1,9 +1,9 @@
 # User-delegation SAS writer prototype
 
 The explicit `delegation-sas` writer uses a container-scoped Azure user-delegation
-SAS. The non-test CLI rejects this mode until the disposable preflight, request
-budget and independent cleanup watchdog are integrated; no Azure campaign is
-authorized by this code. Existing Shared Key behavior remains the default.
+SAS. Direct invocation keeps the existing SAS restriction. The owner-side
+launcher below supplies a checked one-use handoff for the serialized probe.
+Existing Shared Key behavior remains the default.
 
 The test path accepts only a canonical UUIDv4 run, a container named
 `rockstream-g02-<uuid>`, and an account named `rockstreamg02` followed by the
@@ -39,3 +39,69 @@ cloud readiness. No SAS or signing key is printed in test output.
 ```sh
 cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --bin g0-2-slate-probe sas_
 ```
+
+## Launch one serialized Azure measurement
+
+The owner-side launcher can run the fixed serialized CAS probe after the
+required live trial, cost, ownership and cleanup evidence is available.
+Follow the [disposable Azure environment](disposable-azure.md) procedure
+for nonproduction scope, owner authorization, locks and policy, separate roles,
+cleanup, and the frozen pricing assumptions. Preserve those records alongside
+the owner plan and scope all claims to this one worker.
+
+Save the distinct, successfully composed trial's canonical receipt and its
+protected underlying records. In the same private trial directory, save the
+exact trial account's observed Azure Cost Management result with
+`azure_cost_evidence.py --owner-authorized-subscription-history` as
+`RUN_ID.storage-cost.json`. Use the UTC dates from the trial group's creation
+through its verified ARM absence and the billing currency. The launcher
+requires actual rows and revalidates this result against the exact prior
+account, scope and date range. It also checks a new account in the same
+provider profile, its current lease and retention state, and both live
+cleanup jobs.
+
+Freeze exactly one version-2 worker in the current allocation directory with
+the existing allotment helper. Keep the existing anchored plan digest and
+directory device and inode in the owner record. The separate budget
+specification records positive worker and cleanup allowances and estimates
+for requests, storage, compute, ingress, egress and other expenses. Include
+prior spending from this campaign in the estimate and retain the prices and
+assumptions used for each component. The total must be below USD 25.
+
+Use an absolute, owner-private JSON specification containing these fields.
+
+- `registration_directory`, `run_id`, and the current two-job `plan`.
+- `trial_directory`, `trial_run_id`, `trial_plan`, and the three-letter
+  billing `currency`.
+- `allocation_directory`, `worker_id`, `anchor`, the frozen `budget`, and
+  integer `timeout` in seconds from one through 120.
+- Separate empty private `journal_directory` and `evidence_directory`, and
+  absolute `sas_file` for the current scoped user-delegation SAS.
+- Absolute `binary` in an owner-private directory and the frozen
+  `binary_sha256` of the exact reviewed probe build.
+
+The `budget` object uses `version`, `run_id`, `worker_id`, `cleanup`, and
+`estimated_micro_usd`. The cleanup fields are `attempts`, `body_bytes`, and
+`response_bytes`. The estimate fields are `worker_requests`,
+`cleanup_requests`, `storage`, `compute`, `ingress`, `egress`, and `other`.
+All values are positive integer allowances or micro-USD estimates.
+
+```sh
+python3 probes/g0-2/azure_serialized_launch.py /absolute/private/launch.json
+```
+
+The launcher verifies the binary, persists the one-use intent, reservation and
+preflight evidence, and supplies the exact private grant through standard input
+with a minimal child environment. The probe verifies the allocation identity,
+frozen source of its caps, token digest and expiry, then claims this worker
+before opening transport. It expires the worker and further HTTP admissions
+at the fixed deadline. Keep the exclusive same-owner filesystem trust
+assumption of the allocation and journal. A failed or interrupted launch
+consumes the reservation. Leave the scheduled cleanup armed even if the
+worker exits successfully.
+
+The result distinguishes complete serialized measurements from journal
+uncertainty. Raw bounded stdout and stderr stay in the private evidence
+directory. A successful worker result covers the serialized diagnostic.
+Other Azure measurement modes, the layout decision, and actual billed usage
+require their separate qualification evidence.

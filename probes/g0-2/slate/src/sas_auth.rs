@@ -49,7 +49,7 @@ impl SasToken {
         let fd = openat(
             &directory,
             name,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(|_| invalid())?;
@@ -75,6 +75,11 @@ impl SasToken {
         }
         Self::parse(&token, now)
     }
+    pub(crate) fn matches_handoff(&self, sha256: &str, deadline: OffsetDateTime) -> bool {
+        use sha2::{Digest, Sha256};
+        deadline <= self.expires && format!("{:x}", Sha256::digest(self.raw.as_bytes())) == sha256
+    }
+
     pub(crate) fn parse(raw: &str, now: OffsetDateTime) -> io::Result<Self> {
         if raw.is_empty()
             || raw.len() > 4096
@@ -475,6 +480,7 @@ mod tests {
             let store = crate::store_from_env(
                 metrics.clone(),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
                 None,
                 Some(Arc::new(FakeConnector {
                     calls: calls.clone(),

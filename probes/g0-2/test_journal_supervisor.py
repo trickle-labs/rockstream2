@@ -18,6 +18,38 @@ class SupervisorTests(unittest.TestCase):
         self.directory = os.path.realpath(temp.name)
         self.run_id = str(uuid.uuid4())
 
+    def test_private_handoff_uses_fixed_child_and_minimal_environment(self):
+        parent = Path(self.directory)
+        journal, evidence = parent / "journal", parent / "evidence"
+        for path in (journal, evidence):
+            path.mkdir(mode=0o700)
+        child = parent / "probe"
+        child.write_text(f"#!{sys.executable}\n"
+                         "import os, sys\n"
+                         "assert sys.argv[1:] == ['azure-serialized-worker']\n"
+                         "assert 'ROCKSTREAM_G02_BACKEND' not in os.environ\n"
+                         "assert 'AZURE_STORAGE_ACCESS_KEY' not in os.environ\n"
+                         "sys.stdout.buffer.write(sys.stdin.buffer.read())\n")
+        child.chmod(0o700)
+        packet = b'{"private_test_data":"input"}\n'
+        with patch.dict(os.environ, {"AZURE_STORAGE_ACCESS_KEY": "not-propagated"}):
+            result = supervise(str(journal), self.run_id, [str(child), "azure-serialized-worker"], 3,
+                               evidence_directory=str(evidence), evidence_limit=1024, handoff=packet,
+                               verify_executable=lambda: None)
+        self.assertEqual(result["process"], {"state": "exited", "returncode": 0})
+        self.assertEqual((evidence / "stdout.bin").read_bytes(), packet)
+
+    def test_bad_handoff_cannot_spawn(self):
+        invocation = [sys.executable, "azure-serialized-worker"]
+        for args, packet, capture in ((invocation, b"", True), (invocation, b"x"*4097, True),
+                                       ([sys.executable, "-c", "pass"], b"x", True),
+                                       (invocation, b"x", False)):
+            with self.subTest(args=args, size=len(packet), capture=capture), patch("subprocess.Popen") as spawn:
+                captures = {"evidence_directory": self.directory, "evidence_limit": 16} if capture else {}
+                result = supervise(self.directory, self.run_id, args, 1, handoff=packet, **captures)
+                self.assertEqual(result["journal"]["reason"], "invalid_handoff")
+                spawn.assert_not_called()
+
     def test_nonempty_directory_and_missing_writer_are_distinct(self):
         sentinel = Path(self.directory) / "sentinel"
         sentinel.write_text("preserve")

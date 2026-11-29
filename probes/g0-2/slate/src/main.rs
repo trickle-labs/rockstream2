@@ -65,13 +65,22 @@ fn store_from_env(
     metrics: Arc<http_metrics::HttpMetrics>,
     copy_fatal: Arc<std::sync::atomic::AtomicBool>,
     metadata_fault: Option<Arc<metadata_response_loss::MetadataFault>>,
+    worker: Option<azure_metadata_worker::Worker>,
     #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let connector = || http_metrics::CountingConnector {
         inner: Arc::new(ReqwestConnector::default()),
         metrics: metrics.clone(),
     };
-    let backend = std::env::var("ROCKSTREAM_G02_BACKEND").unwrap_or_else(|_| "silo".into());
+    let delegated_worker = worker.is_some();
+    let deadline = worker
+        .as_ref()
+        .map(|worker| (worker.deadline, worker.expires));
+    let backend = if delegated_worker {
+        "azure".to_owned()
+    } else {
+        std::env::var("ROCKSTREAM_G02_BACKEND").unwrap_or_else(|_| "silo".into())
+    };
     let (store, prefix): (Arc<dyn ObjectStore>, Path) = match backend.as_str() {
         "silo" => (
             Arc::new(
@@ -88,20 +97,37 @@ fn store_from_env(
             Path::from("rockstream-g02-local"),
         ),
         "azure" => {
-            let auth =
-                std::env::var("ROCKSTREAM_G02_AZURE_AUTH").unwrap_or_else(|_| "shared-key".into());
+            let auth = if delegated_worker {
+                "delegation-sas".to_owned()
+            } else {
+                std::env::var("ROCKSTREAM_G02_AZURE_AUTH").unwrap_or_else(|_| "shared-key".into())
+            };
             #[cfg(not(test))]
-            if auth == "delegation-sas" {
+            if auth == "delegation-sas" && !delegated_worker {
                 return Err("SAS mode is disabled until disposable preflight and independent watchdog are wired".into());
             }
-            let run_id = std::env::var("ROCKSTREAM_G02_RUN_ID")?;
+            let (run_id, account, container, journal_directory, delegation) = match worker {
+                Some(worker) => (
+                    worker.run_id,
+                    worker.account,
+                    worker.container,
+                    worker.journal_directory,
+                    Some((worker.token, worker.limits)),
+                ),
+                None => (
+                    std::env::var("ROCKSTREAM_G02_RUN_ID")?,
+                    std::env::var("AZURE_STORAGE_ACCOUNT")?,
+                    std::env::var("AZURE_STORAGE_CONTAINER")?,
+                    std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?.into(),
+                    None,
+                ),
+            };
             let prefix = azure_run_prefix(&run_id)?;
             let journal = Arc::new(mutation_journal::MutationJournal::create(
-                std::path::Path::new(&std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?),
+                &journal_directory,
                 uuid::Uuid::parse_str(&run_id)?,
             )?);
-            let account = std::env::var("AZURE_STORAGE_ACCOUNT")?;
-            let container = std::env::var("AZURE_STORAGE_CONTAINER")?;
+            let (token, limits) = delegation.unzip();
             let transport: Arc<dyn HttpConnector> =
                 Arc::new(mutation_journal::OneShotConnector::new(false)?);
             #[cfg(test)]
@@ -112,11 +138,13 @@ fn store_from_env(
                     if !valid_sas_target(&run_id, &account, &container) {
                         return Err("invalid SAS account or run-owned container".into());
                     }
-                    let file = std::env::var("ROCKSTREAM_G02_AZURE_SAS_FILE")?;
-                    let token = sas_auth::SasToken::from_file(
-                        std::path::Path::new(&file),
-                        time::OffsetDateTime::now_utc(),
-                    )?;
+                    let token = match token {
+                        Some(token) => token,
+                        None => sas_auth::SasToken::from_file(
+                            std::path::Path::new(&std::env::var("ROCKSTREAM_G02_AZURE_SAS_FILE")?),
+                            time::OffsetDateTime::now_utc(),
+                        )?,
+                    };
                     Arc::new(sas_auth::SasConnector {
                         inner: transport,
                         token: Arc::new(token),
@@ -144,13 +172,19 @@ fn store_from_env(
             };
             let dispatch: Arc<dyn HttpConnector> = if auth == "delegation-sas" {
                 use mutation_journal::dispatch_cap::{CappedConnector, DispatchBudget};
-                let attempts =
-                    std::env::var("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS")?.parse::<u64>()?;
-                let bytes =
-                    std::env::var("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES")?.parse::<u64>()?;
-                let response_per_attempt =
-                    std::env::var("ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT")?
-                        .parse::<u64>()?;
+                let (attempts, bytes, response_per_attempt) = match limits {
+                    Some(limits) => (
+                        limits.attempts,
+                        limits.body_bytes,
+                        limits.response_bytes_per_attempt,
+                    ),
+                    None => (
+                        std::env::var("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS")?.parse::<u64>()?,
+                        std::env::var("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES")?.parse::<u64>()?,
+                        std::env::var("ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT")?
+                            .parse::<u64>()?,
+                    ),
+                };
                 attempts
                     .checked_mul(response_per_attempt)
                     .ok_or("SAS writer response allotment overflow")?;
@@ -159,11 +193,14 @@ fn store_from_env(
                 }
                 Arc::new(CappedConnector {
                     inner: counted,
-                    budget: Arc::new(DispatchBudget::new(
-                        attempts,
-                        bytes,
-                        usize::try_from(response_per_attempt)?,
-                    )),
+                    budget: Arc::new(
+                        DispatchBudget::new(
+                            attempts,
+                            bytes,
+                            usize::try_from(response_per_attempt)?,
+                        )
+                        .with_deadline(deadline),
+                    ),
                 })
             } else {
                 counted
@@ -175,7 +212,8 @@ fn store_from_env(
             };
             // This experimental adapter is reachable only in test builds while
             // SAS activation remains gated on the independent cloud watchdog.
-            let sync_requested = auth == "delegation-sas"
+            let sync_requested = !delegated_worker
+                && auth == "delegation-sas"
                 && std::env::var("ROCKSTREAM_G02_SYNC_COPY").as_deref() == Ok("1");
             let sync_client = if sync_requested {
                 Some(guarded.connect(&slatedb::object_store::client::ClientOptions::default())?)
@@ -274,9 +312,30 @@ async fn abort_on_sync_copy_fault<T>(
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).ok_or("missing mode")?;
-    let prefix = args.get(2).ok_or("missing prefix")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
     let copy_fatal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if mode == "azure-serialized-worker" {
+        if args.len() != 2 {
+            return Err("invalid Azure serialized worker invocation".into());
+        }
+        let worker = azure_metadata_worker::Worker::consume(
+            io::stdin().lock(),
+            time::OffsetDateTime::now_utc,
+        )?;
+        let deadline = tokio::time::Instant::from_std(worker.deadline);
+        let store = store_from_env(
+            http_metrics.clone(),
+            copy_fatal,
+            None,
+            Some(worker),
+            #[cfg(test)]
+            None,
+        )?;
+        return tokio::time::timeout_at(deadline, serialized::run(store, &http_metrics))
+            .await
+            .map_err(|_| "Azure serialized worker deadline elapsed")?;
+    }
+    let prefix = args.get(2).ok_or("missing prefix")?;
     #[cfg(not(test))]
     let copy_watch_enabled = std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
         && std::env::var("ROCKSTREAM_G02_AZURE_AUTH").as_deref() == Ok("delegation-sas")
@@ -313,6 +372,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         http_metrics.clone(),
         copy_fatal.clone(),
         metadata_fault.clone(),
+        None,
         #[cfg(test)]
         None,
     )?;
@@ -624,6 +684,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+mod azure_metadata_worker;
 mod azure_no_copy;
 mod azure_sync_copy;
 mod copy_claims;
@@ -751,6 +812,7 @@ mod tests {
                 Arc::new(http_metrics::HttpMetrics::default()),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 None,
+                None,
                 Some(Arc::new(FakeConnector(calls.clone()))),
             )
             .unwrap();
@@ -806,6 +868,7 @@ mod tests {
             assert!(store_from_env(
                 Arc::new(http_metrics::HttpMetrics::default()),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
                 None,
                 None,
             )
