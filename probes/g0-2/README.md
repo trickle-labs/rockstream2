@@ -334,6 +334,10 @@ steady-state measurement, billed request count or cloud cost estimate.
 
 The Silo run also prepares a fresh pair and launches each cold recovery in a
 separate process with a new temporary working directory, removed afterward.
+On Linux and macOS a fresh resource observer reports the probe's process peak
+RSS in bytes, samples allocated bytes within that directory about every 20 ms,
+and reports the final allocation before deletion. Sub-sample disk peaks and
+data outside that directory are outside the measurement.
 Both verify the exact frozen cut-3 rows. The hybrid open clones the registered
 cut-0 checkpoint; its replay reads and validates the first three committed
 deltas, then writes the final rows and applied-cut marker together in one durable

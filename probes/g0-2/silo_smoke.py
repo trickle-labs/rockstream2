@@ -5,6 +5,8 @@ import concurrent.futures
 import http.client
 import json
 import os
+from pathlib import Path
+import resource
 import selectors
 import subprocess
 import sys
@@ -193,8 +195,8 @@ def validate_layout_idle(result, kind):
 def validate_layout_cold(result, kind):
     try:
         lines = result.stdout.decode("ascii").splitlines()
-        if result.returncode != 0 or len(lines) != 3:
-            raise ValueError("expected three successful phase records")
+        if result.returncode != 0 or len(lines) != 4:
+            raise ValueError("expected three successful phase records and process resources")
         names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
         for line, phase in zip(lines, ("open", "replay", "read")):
             parts = line.split()
@@ -211,8 +213,66 @@ def validate_layout_cold(result, kind):
                     raise ValueError("invalid counter")
                 if not applicable and int(fields[name]) != 0:
                     raise ValueError("non-applicable phase has observations")
+        parts = lines[-1].split()
+        counters = ("peak_rss_bytes", "sampled_temp_peak_bytes", "remaining_temp_bytes", "samples")
+        if len(parts) != 6 or parts[:2] != ["LAYOUT-COLD-RESOURCES", f"layout={kind}"]:
+            raise ValueError("invalid process resource record")
+        observed = dict(item.split("=", 1) for item in parts[2:])
+        if tuple(observed) != counters or any(not value.isdecimal() for value in observed.values()):
+            raise ValueError("invalid process resource counters")
+        rss, peak, remaining, samples = (int(observed[name]) for name in counters)
+        if rss <= 0 or remaining > peak or samples < 1:
+            raise ValueError("inconsistent process resource counters")
     except (ValueError, UnicodeError) as exc:
         raise AssertionError(f"cold observation failed: {result.stdout!r} {result.stderr!r}") from exc
+
+
+def allocated_temp_bytes(directory):
+    total = 0
+    for entry in Path(directory).rglob("*"):
+        try:
+            total += entry.lstat().st_blocks * 512
+        except FileNotFoundError:
+            # A worker can remove an entry between enumeration and sampling.
+            continue
+    return total
+
+
+def cold_resource_worker(binary, prefix, kind):
+    # This process waits for only this probe, so RUSAGE_CHILDREN is per probe.
+    rss_multiplier = {"darwin": 1, "linux": 1024}[sys.platform]
+    args = [os.path.abspath(binary), "layout-cold", prefix, kind]
+    with tempfile.TemporaryDirectory(prefix="rockstream-g02-cold-") as directory, \
+            tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
+        env = {"PATH": os.defpath, "ROCKSTREAM_G02_BACKEND": "silo", "TMPDIR": directory}
+        peak = samples = 0
+        with subprocess.Popen(args, cwd=directory, env=env, stdin=subprocess.DEVNULL,
+                              stdout=stdout, stderr=stderr) as child:
+            deadline = time.monotonic() + 60
+            try:
+                while child.poll() is None:
+                    peak = max(peak, allocated_temp_bytes(directory))
+                    samples += 1
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(args, 60)
+                    time.sleep(min(0.02, remaining))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        last = allocated_temp_bytes(directory)
+        peak = max(peak, last)
+        samples += 1
+        rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * rss_multiplier
+        for file, output in ((stdout, sys.stdout.buffer), (stderr, sys.stderr.buffer)):
+            file.seek(0)
+            while chunk := file.read(65536):
+                output.write(chunk)
+        if child.returncode == 0:
+            print(f"LAYOUT-COLD-RESOURCES layout={kind} peak_rss_bytes={rss} "
+                  f"sampled_temp_peak_bytes={peak} remaining_temp_bytes={last} samples={samples}")
+        return child.returncode
 
 
 def validate_synthetic_baselines(output):
@@ -336,13 +396,10 @@ def slate_recovery(binary):
     expect((prepared.returncode, prepared.stdout), (0, b"LAYOUT-PREPARED\n"),
            f"cold preparation: {prepared.stderr!r}")
     for kind in ("pure", "hybrid"):
-        with tempfile.TemporaryDirectory(prefix="rockstream-g02-cold-") as temp:
-            cold_env = env.copy()
-            cold_env["TMPDIR"] = temp
-            cold = subprocess.run([os.path.abspath(binary), "layout-cold", "layout-cold", kind],
-                                  capture_output=True, timeout=60, env=cold_env, cwd=temp)
-            validate_layout_cold(cold, kind)
-            print(cold.stdout.decode().strip())
+        cold = subprocess.run([sys.executable, __file__, "--cold-resource-worker", binary, "layout-cold", kind],
+                              capture_output=True, timeout=65)
+        validate_layout_cold(cold, kind)
+        print(cold.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
     serialized = recover("serialized", "serialized")
@@ -463,4 +520,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "--cold-resource-worker":
+        sys.exit(cold_resource_worker(*sys.argv[2:]))
     main()
