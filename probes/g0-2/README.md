@@ -315,7 +315,13 @@ checkpoint, verifies its applied-cut and clean markers as well as its baseline
 rows, and applies the cut-3 changes from the root-selected history. A focused
 SlateDB regression rejects missing or wrong applied-cut and dirty markers even
 when the baseline rows match. Reusing the dirty live instance fails the baseline
-negative control. A separate run kills the keyed-history writer after cut-3
+negative control. The local runner also kills the hybrid writer after staging
+delta 3 before the root CAS, and again after the CAS before applying delta 3.
+Recovery checks which cuts are visible, verifies the unreferenced delta against
+the input fixture, and clones the same registered cut-2 checkpoint. Each
+hybrid crash case reopens the recovered cut-3 index, publishes cut 4 from
+the transaction fixture, and verifies the reopened index and all four retained
+cuts. A separate run kills the keyed-history writer after cut-3
 publication but before applying the history batch; recovery reconstructs that
 cut, writes its rows and checks them after reopening. Skipping replay fails its
 negative control. Both layouts receive writes derived from the same batch
