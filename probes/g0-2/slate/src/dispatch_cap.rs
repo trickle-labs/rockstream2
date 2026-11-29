@@ -1,30 +1,42 @@
 //! Process-local worker allotment; not a restart-safe campaign-wide budget.
 
 use async_trait::async_trait;
+use http_body_util::{BodyExt, Limited};
 use slatedb::object_store::{
     client::{
         ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
-        HttpResponse, HttpService,
+        HttpResponse, HttpResponseBody, HttpService,
     },
     Result,
 };
 use std::{
     io,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 #[derive(Debug)]
 pub struct DispatchBudget {
     max_attempts: u64,
     max_body_bytes: u64,
+    max_response_bytes_per_attempt: usize,
+    response_limit_exceeded: AtomicBool,
     used: Mutex<(u64, u64)>,
 }
 
 impl DispatchBudget {
-    pub fn new(max_attempts: u64, max_body_bytes: u64) -> Self {
+    pub fn new(
+        max_attempts: u64,
+        max_body_bytes: u64,
+        max_response_bytes_per_attempt: usize,
+    ) -> Self {
         Self {
             max_attempts,
             max_body_bytes,
+            max_response_bytes_per_attempt,
+            response_limit_exceeded: AtomicBool::new(false),
             used: Mutex::new((0, 0)),
         }
     }
@@ -37,6 +49,9 @@ impl DispatchBudget {
             )
         };
         let mut used = self.used.lock().map_err(|_| denied())?;
+        if self.response_limit_exceeded.load(Ordering::SeqCst) {
+            return Err(denied());
+        }
         let attempts = used
             .0
             .checked_add(1)
@@ -84,7 +99,23 @@ impl HttpService for CappedService {
         })?;
         self.budget.reserve(bytes)?;
         // Admitted requests remain charged even if transport fails or is cancelled.
-        self.inner.execute(request).await
+        let response = self.inner.execute(request).await?;
+        let budget = self.budget.clone();
+        Ok(response.map(|body| {
+            let limited = Limited::new(body, budget.max_response_bytes_per_attempt);
+            HttpResponseBody::new(limited.map_err(
+                move |error| match error.downcast::<HttpError>() {
+                    Ok(error) => *error,
+                    Err(_) => {
+                        budget.response_limit_exceeded.store(true, Ordering::SeqCst);
+                        HttpError::new(
+                            HttpErrorKind::Decode,
+                            io::Error::other("response body exceeds worker per-attempt allotment"),
+                        )
+                    }
+                },
+            ))
+        }))
     }
 }
 
@@ -126,7 +157,7 @@ mod tests {
     #[tokio::test]
     async fn denied_bytes_do_not_consume_an_attempt_and_transport_failure_does() {
         let calls = Arc::new(AtomicU64::new(0));
-        let budget = Arc::new(DispatchBudget::new(2, 3));
+        let budget = Arc::new(DispatchBudget::new(2, 3, 1024));
         let a = client(budget.clone(), calls.clone());
         let b = client(budget.clone(), calls.clone());
         assert!(a.execute(request(4)).await.is_err());
@@ -142,7 +173,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_attempts_share_one_exact_allotment() {
         let calls = Arc::new(AtomicU64::new(0));
-        let budget = Arc::new(DispatchBudget::new(7, 7));
+        let budget = Arc::new(DispatchBudget::new(7, 7, 1024));
         let client = Arc::new(client(budget.clone(), calls.clone()));
         let barrier = Arc::new(tokio::sync::Barrier::new(100));
         let tasks = (0..100).map(|_| {
@@ -158,15 +189,58 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 7);
         assert_eq!(*budget.used.lock().unwrap(), (7, 7));
     }
+    #[derive(Debug)]
+    struct StreamingResponse;
+
+    #[async_trait]
+    impl HttpService for StreamingResponse {
+        async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            use bytes::Bytes;
+            use http_body::Frame;
+            use http_body_util::StreamBody;
+            use slatedb::object_store::client::HttpResponseBody;
+
+            let frames = [b"ab", b"cd"].map(|data| Ok(Frame::data(Bytes::from_static(data))));
+            let body = StreamBody::new(futures_util::stream::iter(frames));
+            Ok(HttpResponse::new(HttpResponseBody::new(body)))
+        }
+    }
+
+    #[tokio::test]
+    async fn response_stream_cannot_exceed_the_per_attempt_allowance() {
+        let exact = CappedService {
+            inner: HttpClient::new(StreamingResponse),
+            budget: Arc::new(DispatchBudget::new(1, 0, 4)),
+        };
+        let response = exact.call(request(0)).await.unwrap();
+        assert_eq!(
+            response.into_body().bytes().await.unwrap().as_ref(),
+            b"abcd"
+        );
+
+        let client = CappedService {
+            inner: HttpClient::new(StreamingResponse),
+            budget: Arc::new(DispatchBudget::new(2, 3, 3)),
+        };
+        let response = client.call(request(0)).await.unwrap();
+        assert!(!response.headers().contains_key("content-length"));
+        let mut stream = response.into_body().bytes_stream();
+        use futures_util::StreamExt;
+        assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"ab");
+        assert!(stream.next().await.unwrap().is_err());
+        assert!(client.call(request(0)).await.is_err());
+        assert_eq!(*client.budget.used.lock().unwrap(), (1, 0));
+    }
+
     #[test]
     fn overflow_and_poison_fail_closed() {
-        let budget = DispatchBudget::new(u64::MAX, u64::MAX);
+        let budget = DispatchBudget::new(u64::MAX, u64::MAX, 1024);
         *budget.used.lock().unwrap() = (u64::MAX, 0);
         assert!(budget.reserve(0).is_err());
         *budget.used.lock().unwrap() = (0, u64::MAX);
         assert!(budget.reserve(1).is_err());
         assert_eq!(*budget.used.lock().unwrap(), (0, u64::MAX));
-        let poisoned = Arc::new(DispatchBudget::new(1, 1));
+        let poisoned = Arc::new(DispatchBudget::new(1, 1, 1024));
         let other = poisoned.clone();
         assert!(std::thread::spawn(move || {
             let _guard = other.used.lock().unwrap();
@@ -181,7 +255,7 @@ mod tests {
     async fn rejected_requests_do_not_reach_metrics_or_transport() {
         let metrics = Arc::new(crate::http_metrics::HttpMetrics::default());
         let calls = Arc::new(AtomicU64::new(0));
-        let budget = Arc::new(DispatchBudget::new(0, 100));
+        let budget = Arc::new(DispatchBudget::new(0, 100, 1024));
         let counted = crate::http_metrics::CountingConnector {
             inner: Arc::new(Fake(calls.clone())),
             metrics: metrics.clone(),
@@ -215,7 +289,7 @@ mod tests {
         let moved = dir.with_extension("moved");
         std::fs::rename(&dir, &moved).unwrap();
         let calls = Arc::new(AtomicU64::new(0));
-        let budget = Arc::new(DispatchBudget::new(1, 10));
+        let budget = Arc::new(DispatchBudget::new(1, 10, 1024));
         let capped = CappedConnector {
             inner: Arc::new(Fake(calls.clone())),
             budget: budget.clone(),

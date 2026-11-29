@@ -119,12 +119,22 @@ fn store_from_env(
                     std::env::var("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS")?.parse::<u64>()?;
                 let bytes =
                     std::env::var("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES")?.parse::<u64>()?;
+                let response_per_attempt =
+                    std::env::var("ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT")?
+                        .parse::<u64>()?;
+                attempts
+                    .checked_mul(response_per_attempt)
+                    .ok_or("SAS writer response allotment overflow")?;
                 if attempts == 0 {
                     return Err("SAS writer requires a positive attempt allotment".into());
                 }
                 Arc::new(CappedConnector {
                     inner: counted,
-                    budget: Arc::new(DispatchBudget::new(attempts, bytes)),
+                    budget: Arc::new(DispatchBudget::new(
+                        attempts,
+                        bytes,
+                        usize::try_from(response_per_attempt)?,
+                    )),
                 })
             } else {
                 counted

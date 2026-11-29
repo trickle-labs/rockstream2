@@ -16,11 +16,18 @@ This is intentionally narrower than the full Azure SAS format.
 
 The SDK is configured with an empty SAS credential so it builds request URLs
 without the secret. The validated query is attached only beneath the journal,
-worker dispatch cap and HTTP metrics. The test path requires explicit
-`ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS` and `ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES`
-allotments. A request rejected by the cap never reaches the counter or the
-transport. A future launcher must reserve each allotment durably before launch
-and refrain from reissuing it on a restart. SAS-mode mutations are all
+worker dispatch cap and HTTP metrics. The test path requires explicit worker
+attempt and request-body-byte allotments in `ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS`
+and `ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES`. It also requires
+`ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT`, a maximum number of
+response body bytes delivered to the SDK for each admitted request. A stream
+that exceeds the limit fails even without a Content-Length header and blocks
+later admissions. Requests already admitted remain charged. The frozen
+campaign can sum attempts times response allowance across workers before launch.
+Transport buffering, HTTP framing, headers, and provider-side operations are
+outside this body limit and need their own cost evidence. The trusted launcher
+must reserve each allotment durably before launch and refrain from reissuing it
+on a restart. SAS-mode mutations are all
 recorded as ambiguous. Provider error
 bodies are discarded and SAS-backed object-store errors, including streaming and
 multipart errors, are sanitized while preserving common error categories. The
