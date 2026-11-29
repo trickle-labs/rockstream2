@@ -529,6 +529,10 @@ mod tests {
             .env("ROCKSTREAM_G02_RUN_ID", RUN)
             .env("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS", "1")
             .env("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES", "1")
+            .env(
+                "ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT",
+                "1024",
+            )
             .env("AZURE_STORAGE_ACCOUNT", "rockstreamg0205ee9f39ef2")
             .env("AZURE_STORAGE_CONTAINER", format!("rockstream-g02-{RUN}"))
             .output();

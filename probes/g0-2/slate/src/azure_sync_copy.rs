@@ -501,6 +501,7 @@ mod tests {
             budget: Arc::new(DispatchBudget::new(
                 if variant == Some("cap-one") { 1 } else { 10 },
                 1024,
+                1024,
             )),
         };
         let journal = Arc::new(MutationJournal::create(&root.join("journal"), run).unwrap());

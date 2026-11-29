@@ -27,7 +27,7 @@ def launch(registration_directory, allocation_directory, journal_directory,
     require(read_registration(registration_directory, run_id) == registration, "registration changed")
     require(timestamp(registration["deadline"]) > dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=timeout),
             "registration deadline too close")
-    result = supervise(journal_directory, run_id, argv, timeout,
-                       {"attempts": worker["attempts"], "body_bytes": worker["body_bytes"]})
+    worker_limits = {key: value for key, value in worker.items() if key != "id"}
+    result = supervise(journal_directory, run_id, argv, timeout, worker_limits)
     result["watchdog_schedule"] = "unverified"
     return result

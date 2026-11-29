@@ -33,6 +33,39 @@ class WorkerAllotmentTests(unittest.TestCase):
                 create_plan(self.directory, {**self.plan, **changes})
         self.assertEqual(os.listdir(self.directory), [])
 
+    def test_v2_exact_response_allotments(self):
+        plan = {**self.plan, "version": 2, "max_response_bytes": 6,
+                "workers": [{**self.plan["workers"][0], "response_bytes_per_attempt": 2},
+                            {**self.plan["workers"][1], "response_bytes_per_attempt": 0}]}
+        anchor = create_plan(self.directory, plan)
+        for worker in plan["workers"]:
+            self.assertEqual(reserve_worker(self.directory, self.run, worker["id"], anchor), worker)
+            ticket = Path(self.directory) / f"worker-{worker['id']}.ticket"
+            self.assertEqual(json.loads(ticket.read_text()), {
+                "version": 2, "run_id": self.run, "plan_sha256": anchor["plan_sha256"], "worker": worker,
+            })
+
+    def test_v2_response_totals_and_schema_fail_closed(self):
+        worker = {**self.plan["workers"][0], "response_bytes_per_attempt": 2}
+        plan = {**self.plan, "version": 2, "max_response_bytes": MAX_U64, "workers": [worker]}
+        without_limit = {key: value for key, value in plan.items() if key != "max_response_bytes"}
+        invalid_plans = (
+            {**plan, "version": 1},
+            without_limit,
+            {**plan, "max_response_bytes": 5},
+            {**plan, "max_response_bytes": True},
+            {**plan, "workers": self.plan["workers"]},
+            {**plan, "workers": [{**worker, "response_bytes_per_attempt": False}]},
+            {**plan, "workers": [{**worker, "response_bytes_per_attempt": -1}]},
+            {**plan, "workers": [{**worker, "response_bytes_per_attempt": MAX_U64}]},
+            {**plan, "workers": [{**worker, "attempts": 1, "response_bytes_per_attempt": MAX_U64},
+                                 {**self.plan["workers"][1], "response_bytes_per_attempt": 1}]},
+        )
+        for candidate in invalid_plans:
+            with self.subTest(candidate=candidate), self.assertRaises(Inconclusive):
+                create_plan(self.directory, candidate)
+        self.assertEqual(os.listdir(self.directory), [])
+
     def test_one_ticket_per_worker_and_restart(self):
         digest = create_plan(self.directory, self.plan)
         with patch("worker_allotments.os.fsync", wraps=os.fsync) as sync:
