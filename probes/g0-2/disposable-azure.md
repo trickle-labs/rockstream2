@@ -153,3 +153,36 @@ settings in supplied snapshots. Keep provisioning receipts and verify the
 remaining provider settings and scope separately. Scoped writer authentication,
 independent watchdog activation and the live drill remain required before
 qualifying this environment. Local Silo evidence applies to local diagnostics.
+
+## Owner retained-object inventory diagnostic
+
+After all campaign writers and background writers are confirmed stopped, and
+before the registered cutoff, the separately signed-in owner may run:
+
+```sh
+python3 probes/g0-2/azure_retained_inventory.py PRIVATE_REGISTRATION_DIRECTORY RUN_ID --writers-stopped
+```
+
+The flag is an owner assertion, not verified writer fencing. The helper uses the
+owner Entra CLI identity, never the writer SAS, and issues only List Blobs reads
+for the exact registered primary account, container, and `rockstream-g02-RUN_ID/`
+prefix. It requests snapshots, versions, deleted and uncommitted blobs. Its
+private receipt binds the registration and records per-page response digests,
+request identifiers and redacted per-object identities and observed logical
+lengths; it does not retain names, opaque continuation markers, credentials or
+raw provider XML. It caps the complete traversal at 16 pages of at most 100
+items, 1 MB of response data and 45 seconds after the bounded token read, and
+refuses incomplete pages, unexpected scope, malformed states or duplicate
+entries. An incomplete traversal yields an inconclusive receipt; totals in it
+are partial observations, not an inventory.
+
+Even a complete list reports **inconclusive**, with uncommitted block bytes
+unknown: List Blobs can expose uncommitted-only blobs but does not establish
+whether committed blobs have uncommitted blocks. The reported current, version,
+snapshot and deleted logical lengths are not physical or billed retained bytes;
+sharing, retention, partial uncommitted blocks, charges and concurrent writes
+cannot be inferred from them. Raw responses are represented only by digests,
+so the receipt cannot independently reconstruct Azure's XML. The registration
+directory and the owner CLI identity must remain exclusively trusted; the
+helper does not verify the operator identity. This diagnostic does not change
+the retained-cost gate or replace billing evidence. See [List Blobs](https://learn.microsoft.com/en-us/rest/api/storageservices/list-blobs).
