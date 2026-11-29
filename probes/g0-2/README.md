@@ -97,6 +97,24 @@ result. The printed delta payload bytes and history value bytes omit keys,
 metadata, SlateDB internals and requests, so they are not comparable write
 amplification or cost measurements.
 
+The standalone pure-history diagnostic stores frozen W1-G result rows in a
+SlateDB instance using separate attempt keys and its own conditional object
+root, without reading hybrid delta objects. It checks all four root-selected
+cuts after closing and reopening the database, rejects a stale parent and an
+unpublished cut, and fails on a missing published row. Run it with:
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test pure_history
+```
+
+This test uses an in-memory object store in one process and is not in the root
+fast gate. It uses the frozen results as storage input; it does not replay W1-G
+transactions, run a real process crash, bound orphan/retained state, establish
+Azure behavior, measure cost, or compare equivalent layouts. Separate manual
+mutations replacing retained-cut selection with the latest cut and stale-parent
+CAS with an unconditional write were observed to fail; those source mutations
+are not injected by the test itself.
+
 A separate local group-commit exercise accepts two concurrently enqueued
 same-domain operations, composes their distinct outcomes in memory, and writes
 both in one conditional root update. It checks rejection of a stale CAS and
