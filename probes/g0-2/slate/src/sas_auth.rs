@@ -75,7 +75,7 @@ impl SasToken {
         }
         Self::parse(&token, now)
     }
-    fn parse(raw: &str, now: OffsetDateTime) -> io::Result<Self> {
+    pub(crate) fn parse(raw: &str, now: OffsetDateTime) -> io::Result<Self> {
         if raw.is_empty()
             || raw.len() > 4096
             || !raw.is_ascii()
@@ -217,6 +217,92 @@ impl fmt::Debug for SasService {
 #[async_trait]
 impl HttpService for SasService {
     async fn call(&self, mut request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        const COPY_MARKER: &str = "x-g02-internal-sync-copy";
+        let source = request.headers().get("x-ms-copy-source");
+        let marked = request.headers().get_all(COPY_MARKER).iter().count() == 1
+            && request
+                .headers()
+                .get(COPY_MARKER)
+                .is_some_and(|h| h == "put-from-url");
+        if source.is_some() != marked || request.headers().contains_key(COPY_MARKER) != marked {
+            return Err(denied());
+        }
+        if marked {
+            let source = source.and_then(|v| v.to_str().ok()).ok_or_else(denied)?;
+            let parsed = Url::parse(source).map_err(|_| denied())?;
+            let expected_host = format!("{}.blob.core.windows.net", self.account);
+            let expected_prefix = format!("/{}/{}/", self.container, self.container);
+            let safe_path = parsed.path().starts_with(&expected_prefix)
+                && parsed.path().len() > expected_prefix.len()
+                && parsed
+                    .path()
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+                && !parsed.path().split('/').any(|p| p == "." || p == "..");
+            let source_etag = request
+                .headers()
+                .get("x-ms-source-if-match")
+                .and_then(|v| v.to_str().ok());
+            let safe_etag = source_etag.is_some_and(|v| {
+                let b = v.as_bytes();
+                (3..=512).contains(&b.len())
+                    && b.first() == Some(&b'"')
+                    && b.last() == Some(&b'"')
+                    && b[1..b.len() - 1]
+                        .iter()
+                        .all(|x| *x == 0x21 || (0x23..=0x7e).contains(x))
+            });
+            if request.method().as_str() != "PUT"
+                || request.body().content_length() != 0
+                || request.headers().get_all("content-length").iter().count() != 1
+                || request
+                    .headers()
+                    .get("content-length")
+                    .is_none_or(|h| h != "0")
+                || request.headers().get_all("x-ms-blob-type").iter().count() != 1
+                || !safe_etag
+                || request
+                    .headers()
+                    .contains_key("x-ms-copy-source-authorization")
+                || request.headers().contains_key("if-match")
+                || request.headers().get_all("if-none-match").iter().count() > 1
+                || request
+                    .headers()
+                    .get("if-none-match")
+                    .is_some_and(|h| h != "*")
+                || request.headers().get_all("x-ms-copy-source").iter().count() != 1
+                || request
+                    .headers()
+                    .get_all("x-ms-source-if-match")
+                    .iter()
+                    .count()
+                    != 1
+                || request
+                    .headers()
+                    .get("x-ms-blob-type")
+                    .is_none_or(|h| h != "BlockBlob")
+                || request.headers().contains_key("x-ms-requires-sync")
+                || parsed.scheme() != "https"
+                || parsed.host_str() != Some(expected_host.as_str())
+                || parsed.port().is_some()
+                || !parsed.username().is_empty()
+                || parsed.password().is_some()
+                || parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || !safe_path
+                || source.len() + 1 + self.token.raw.len() > 2048
+                || parsed.as_str() != source
+            {
+                return Err(denied());
+            }
+            let secret_source = format!("{source}?{}", self.token.raw);
+            let mut value = secret_source
+                .parse::<reqwest::header::HeaderValue>()
+                .map_err(|_| denied())?;
+            value.set_sensitive(true);
+            request.headers_mut().insert("x-ms-copy-source", value);
+            request.headers_mut().remove(COPY_MARKER);
+        }
         let uri = request.uri();
         let host = format!("{}.blob.core.windows.net", self.account);
         let prefix = format!("/{}/", self.container);
@@ -388,6 +474,7 @@ mod tests {
             let metrics = Arc::new(crate::http_metrics::HttpMetrics::default());
             let store = crate::store_from_env(
                 metrics.clone(),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Some(Arc::new(FakeConnector {
                     calls: calls.clone(),
                     uris: Arc::default(),
