@@ -78,3 +78,25 @@ a maximum of four Blob dispatches and two fixed 22-byte request bodies, alongsid
 the independently budgeted cleanup and control-plane reads. Preserve any
 partial run as inconclusive. Use a fresh authorized scope for a new trial.
 Collect the sibling-control, finalizer, and retained-cost evidence before qualification. The full writer remains gated.
+
+## Join the completed trial evidence
+
+After the paired sibling observation and finalizer complete, run the read-only
+join from the same owner terminal and verified source checkout.
+
+```sh
+python3 probes/g0-2/azure_containment_evidence.py \
+  PRIVATE_REGISTRATION_DIRECTORY RUN_ID owner-plan.json SCHEDULED_FINALIZER_JOB_NAME
+```
+
+The join uses the generated target and sibling receipts in the pinned private
+registration directory. It verifies that they share the exact run, frozen plan,
+primary endpoint and ordered Blob cutoff job, then reads the named finalizer
+job and checks typed ARM absence. Keep the directory under exclusive owner
+control. A complete join writes `RUN_ID.containment.json` once, with hashes of
+the input receipts and the finalizer observation. An inconclusive result prints
+a scoped diagnostic and leaves the completion file absent.
+
+The joined receipt covers containment of this disposable trial. Keep the
+campaign's own authorization, live checks, actual costs and measurements with
+the existing qualification evidence.
