@@ -14,10 +14,11 @@ use std::{
     fmt,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc,
     },
     time::Duration,
 };
+use tokio::sync::Mutex;
 const MAX_SOURCE: u64 = 256 * 1024 * 1024;
 
 pub struct AzureSyncCopyStore {
@@ -129,6 +130,11 @@ impl AzureSyncCopyStore {
         Some(raw)
     }
     async fn attempt(&self, from: &Path, to: &Path, mode: os::CopyMode) -> os::Result<()> {
+        // Keep the next copy from dispatching until this one has a definitive result.
+        let mut left = self.left.lock().await;
+        if self.fatal.load(Ordering::SeqCst) {
+            return Err(failure());
+        }
         let (Some(source), Some(target)) = (self.url(from), self.url(to)) else {
             return Err(self.failed());
         };
@@ -175,10 +181,7 @@ impl AzureSyncCopyStore {
             .filter(|v| etag(v))
             .ok_or_else(|| self.failed())?
             .to_owned();
-        {
-            let mut left = self.left.lock().map_err(|_| self.failed())?;
-            *left = left.checked_sub(size).ok_or_else(|| self.failed())?;
-        }
+        *left = left.checked_sub(size).ok_or_else(|| self.failed())?;
         let mut put = HttpRequest::new(Vec::<u8>::new().into());
         *put.method_mut() = "PUT".parse().unwrap();
         *put.uri_mut() = target.parse().map_err(|_| self.failed())?;
@@ -286,7 +289,10 @@ mod tests {
         prefix::PrefixStore,
         ObjectStoreExt,
     };
-    use std::{os::unix::fs::DirBuilderExt, sync::atomic::AtomicUsize};
+    use std::{
+        os::unix::fs::DirBuilderExt,
+        sync::{atomic::AtomicUsize, Mutex},
+    };
     use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
     type Observed = Arc<Mutex<Vec<(String, bool, bool, bool)>>>;
     const RUN: &str = "05ee9f39-ef2b-4a88-b75c-942a5c8a84f6";
@@ -380,6 +386,9 @@ mod tests {
                     .get("x-ms-blob-type")
                     .is_some_and(|v| v == "BlockBlob"));
                 assert_eq!(r.body().content_length(), 0);
+                if self.variant == Some("yield-before-copy-result") {
+                    tokio::task::yield_now().await;
+                }
                 *response.status_mut() = self.status.try_into().unwrap();
                 if let Some(code) = self.code {
                     response
@@ -772,6 +781,22 @@ mod tests {
             ]
         );
     }
+    #[tokio::test]
+    async fn ambiguous_copy_stops_other_destinations_without_wire_attempts() {
+        let f = fixture_variant(202, None, 3, 9, Some("yield-before-copy-result"));
+        let source = Path::from("source");
+        let first = Path::from("dest-a");
+        let second = Path::from("dest-b");
+        let (failed, waiting) = tokio::join!(
+            f.store.copy(&source, &first),
+            f.store.copy(&source, &second)
+        );
+        assert!(failed.is_err() && waiting.is_err());
+        assert!(f.store.copy(&source, &Path::from("dest-c")).await.is_err());
+        assert!(f.fatal.load(Ordering::SeqCst));
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+    }
+
     #[tokio::test]
     async fn request_budget_prevents_copy_after_source_head() {
         let f = fixture_variant(201, None, 3, 3, Some("cap-one"));
