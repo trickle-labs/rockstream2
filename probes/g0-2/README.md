@@ -273,21 +273,33 @@ SlateDB instance using separate attempt keys and its own conditional object
 root, without reading hybrid delta objects. It compares each complete generated
 row map to the frozen results before staging, and checks all four root-selected
 cuts after closing and reopening the database. It rejects a stale parent and an
-unpublished cut, and fails on a missing published row. Run it with:
+unpublished cut, and fails on a missing published row. In the same run a
+separate hybrid root registers an empty cut-0 SlateDB checkpoint and up to four
+digest-bound immutable deltas; it limits their total serialized size to 128 bytes.
+At every cut the two representations are independently read and compared with
+each other and the frozen results. After closing both instances, the test clones
+the root-selected checkpoint rather than a deliberately dirtied live index,
+reconstructs all four retained cuts, and writes cut 3 into a writable clone that
+is closed and reopened. Corrupt or missing referenced deltas fail; an unreferenced
+cut 5 is not readable. Run it with:
 
 ```sh
 cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test pure_history
 ```
 
 This test uses an in-memory object store in one process and is not in the root
-fast gate. It does not run a real process crash, bound orphan/retained state,
-establish Azure behavior, measure cost, or compare equivalent layouts. A test
+fast gate. The fixed cut-0 checkpoint and four-delta limit are a small fixture,
+not a production serving overlay or bounded long-term retention. Replaying
+absolute row values does not prove zero double-apply. The test does not run a
+real process crash, establish Azure behavior, measure cost, or establish a full
+equal-work layout comparison. A test
 changes a valid transaction and confirms that generated rows differ from the
 frozen expected result; others reject a valid extra output region, invalid
 preimages and a missing epoch. Separate manual source mutations of the transaction
-input, complete-row comparison, retained-cut selection and stale-parent CAS were
-observed to fail the frozen-result or safety checks; those source mutations are
-not injected by the test itself.
+input, complete-row comparison, retained-cut selection, stale-parent CAS,
+hybrid delta replay and cloning the dirty live instance were observed to fail the
+frozen-result or safety checks; those source mutations are not injected by the
+test itself.
 
 The standalone native SlateDB snapshot check uses the W1-G transaction fixture,
 independent batch oracle and frozen results. It retains in-process snapshots at
