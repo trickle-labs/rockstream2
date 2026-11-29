@@ -54,12 +54,24 @@ fn store_from_env(
             Path::from("rockstream-g02-local"),
         ),
         "azure" => {
-            let prefix = azure_run_prefix(&std::env::var("ROCKSTREAM_G02_RUN_ID")?)?;
+            let run_id = std::env::var("ROCKSTREAM_G02_RUN_ID")?;
+            let prefix = azure_run_prefix(&run_id)?;
+            let journal = Arc::new(mutation_journal::MutationJournal::create(
+                std::path::Path::new(&std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?),
+                uuid::Uuid::parse_str(&run_id)?,
+            )?);
+            let guarded = mutation_journal::JournalConnector {
+                inner: Arc::new(mutation_journal::OneShotConnector::new(false)?),
+                journal,
+            };
             let store = MicrosoftAzureBuilder::new()
                 .with_account(std::env::var("AZURE_STORAGE_ACCOUNT")?)
                 .with_container_name(std::env::var("AZURE_STORAGE_CONTAINER")?)
                 .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
-                .with_http_connector(connector())
+                .with_http_connector(http_metrics::CountingConnector {
+                    inner: Arc::new(guarded),
+                    metrics: metrics.clone(),
+                })
                 .build()?;
             (Arc::new(store), prefix)
         }
@@ -297,6 +309,7 @@ mod http_metrics;
 #[cfg(not(test))]
 #[path = "../tests/pure_history.rs"]
 mod layout_compare;
+mod mutation_journal;
 mod overlay_probe;
 mod synthetic;
 mod w1g;
@@ -306,6 +319,33 @@ mod tests {
     use super::*;
     use futures_util::TryStreamExt;
     use slatedb::object_store::memory::InMemory;
+
+    #[test]
+    fn azure_requires_journal_before_store_construction() {
+        const CHILD: &str = "ROCKSTREAM_G02_JOURNAL_REQUIRED_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok("1") {
+            assert!(store_from_env(Arc::new(http_metrics::HttpMetrics::default())).is_err());
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::azure_requires_journal_before_store_construction",
+            ])
+            .env(CHILD, "1")
+            .env("ROCKSTREAM_G02_BACKEND", "azure")
+            .env(
+                "ROCKSTREAM_G02_RUN_ID",
+                "36a4a6ed-0ce8-478c-a831-655d9b187bdd",
+            )
+            .env("AZURE_STORAGE_ACCOUNT", "testaccount")
+            .env("AZURE_STORAGE_CONTAINER", "test-container")
+            .env("AZURE_STORAGE_ACCESS_KEY", "MDEyMzQ1Njc4OWFiY2RlZg==")
+            .env_remove("ROCKSTREAM_G02_JOURNAL_DIR")
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+    }
 
     #[test]
     fn azure_namespace_requires_a_v4_uuid() {

@@ -11,6 +11,71 @@ remains the default and uses `rockstream-g02-local/` in its disposable bucket.
 An account key grants account-wide data access; use only a dedicated test
 account and never commit or print credentials.
 
+The Azure backend additionally requires `ROCKSTREAM_G02_JOURNAL_DIR` to name an
+absolute, existing directory owned by the writer with no group or other access.
+All path components must be real directories, not symlinks; each ancestor must
+be owned by root or the writer and must not be group/other writable unless it
+has the sticky bit. Directory and file descriptors are opened without following
+symlinks, and the directory/file bindings are rechecked before each record.
+This is a **trusted-directory contract**: the writer and every process with the
+same OS identity or administrative access must not rename, replace, unlink, or
+otherwise alter the directory or journal while a run is active. Binding checks
+cannot defend against an adversary changing paths after a check. A separate
+watchdog must be able to access the same durable directory.
+
+Before invoking its configured HTTP transport for a mutation, the connector
+appends and fsyncs a versioned JSONL intent in a new per-process journal file.
+If recording fails, it does not call that transport. It
+fsyncs a corresponding outcome after the response; failure to record an outcome
+stops later mutations in that process, and the intent remains unresolved.
+The journal records a random attempt ID, HTTP method, SHA-256 of the encoded
+request path and declared body length; it never records URL queries, headers,
+credentials, signed source URLs, request bodies or error text. Path hashes are
+identifiers, not secrecy guarantees. A missing, truncated, malformed or
+`ambiguous` outcome must be treated as unresolved. HTTP 202, 408, 429, 5xx,
+transport errors, copy requests, and any query-bearing mutation (including
+multipart) are conservatively ambiguous. A terminal record describes only the
+observed response for one HTTP attempt, not a prefix-level cleanup verdict or
+proof that other attempts cannot complete later. Each process journal is capped
+at 8 MiB; exhaustion stops further writes and can leave an outcome unresolved.
+The Azure HTTP transport disables automatic redirects, reqwest's retry policy,
+connection pooling, and proxies; it uses HTTP/1, requires HTTPS, and has a
+30-second request timeout. The pinned underlying Hyper client can retry a request
+cancelled before it starts on a reused connection; HTTP/1 with no idle pool avoids
+that reuse path, but this has not been verified against every transport fault.
+SDK retries above that transport produce separate journaled attempts. These
+records track transport calls and assume the configured client does not send
+extra requests internally. A timeout leaves provider completion unresolved.
+
+The `journal_status.inspect` reader counts total and unresolved attempts
+from a directory descriptor pinned by the supervisor before launch. It expects
+a dedicated directory and stopped writers. It rejects partial or malformed
+records and cannot account for missing files.
+
+This journal is evidence for a future independent watchdog, not a watchdog,
+cleanup tool, automatic retry reconciliation, complete mutation inventory, or
+cloud-run authorization. A separate durable run record and a verified process
+or service in the required fault domain are still needed. Local fsync and the
+SIGKILL regression cover process death; they do not establish host-loss or
+power-loss durability. The journal has no credential management, and unverified
+restarts or outstanding asynchronous provider operations remain inconclusive.
+
+`journal_supervisor.py DIRECTORY RUN_ID TIMEOUT WRITER [ARGS...]` is a local-only
+single-child observation harness. It pins an initially empty private directory,
+starts the child with a minimal Silo-only environment, waits or sends SIGKILL on
+timeout, reaps that child, and feeds the pinned directory to `journal_status`.
+It reports process state separately from journal parse failures and unresolved
+attempts. Even `no_unresolved_observed` means only that the inspected files
+contain no unresolved records; quiescence and provider lifecycle remain
+unverified, cleanup is always disabled, and the command always exits 2. It does
+not sandbox the supplied executable or inspect/stop descendant processes. It
+is not an independent persistent service, has no durable run record or restart
+recovery, does not verify Azure lifecycle settings, and cannot authorize cleanup
+or cloud writes. A local regression runs the actual journal connector in a
+child, withholds a loopback server response until after the supervisor SIGKILLs
+and reaps it, and checks that the attempt remains unresolved while cleanup stays
+disabled. The trusted-directory contract above still applies.
+
 Azure support is an adapter for these exploratory probe modes, not a completed
 qualification harness. Before any cloud run, the requirements and resource
 policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
