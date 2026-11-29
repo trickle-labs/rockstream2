@@ -149,7 +149,42 @@ def mark_launch_intent(directory, run_id, worker_id, anchor):
         raise Inconclusive("launch intent unavailable or already consumed") from None
 
 
-def reserve_worker(directory, run_id, worker_id, anchor):
+def _read_plan(fd, run_id, anchor):
+    info = os.fstat(fd)
+    require((info.st_dev, info.st_ino) == (anchor["directory_device"], anchor["directory_inode"]),
+            "worker directory differs from campaign anchor")
+    plan_fd = os.open(PLAN_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+    with os.fdopen(plan_fd, "rb") as source:
+        info = os.fstat(source.fileno())
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid() and not info.st_mode & 0o077 and info.st_size <= MAX_PLAN_BYTES, "invalid worker plan file")
+        payload = source.read(MAX_PLAN_BYTES + 1)
+        after = os.stat(PLAN_NAME, dir_fd=fd, follow_symlinks=False)
+        require((info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_nlink) ==
+                (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns, after.st_nlink), "worker plan changed while reading")
+    plan = json.loads(payload, object_pairs_hook=unique_object)
+    validate_plan(plan)
+    require(payload == _encoded(plan) and plan["run_id"] == run_id
+            and hashlib.sha256(payload).hexdigest() == anchor["plan_sha256"], "worker plan changed or run mismatch")
+    return plan
+
+
+def read_plan(directory, run_id, worker_id, anchor):
+    """Read the anchored plan without consuming a worker or writing tickets."""
+    _validate_anchor(run_id, worker_id, anchor)
+    try:
+        fd = _directory(directory)
+        try:
+            _binding(directory, fd)
+            plan = _read_plan(fd, run_id, anchor)
+            _binding(directory, fd)
+            return plan
+        finally:
+            os.close(fd)
+    except (OSError, UnicodeError, ValueError, RecursionError):
+        raise Inconclusive("worker plan unavailable") from None
+
+
+def reserve_worker(directory, run_id, worker_id, anchor, *, single_v2_worker=False):
     """Reserve one predeclared worker once, without starting any process."""
     _validate_anchor(run_id, worker_id, anchor)
     expected_plan_sha256 = anchor["plan_sha256"]
@@ -157,23 +192,13 @@ def reserve_worker(directory, run_id, worker_id, anchor):
         fd = _directory(directory)
         try:
             _binding(directory, fd)
-            info = os.fstat(fd)
-            require((info.st_dev, info.st_ino) == (anchor["directory_device"], anchor["directory_inode"]),
-                    "worker directory differs from campaign anchor")
-            plan_fd = os.open(PLAN_NAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-            with os.fdopen(plan_fd, "rb") as source:
-                info = os.fstat(source.fileno())
-                require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid() and not info.st_mode & 0o077 and info.st_size <= MAX_PLAN_BYTES, "invalid worker plan file")
-                payload = source.read(MAX_PLAN_BYTES + 1)
-                after = os.stat(PLAN_NAME, dir_fd=fd, follow_symlinks=False)
-                require((info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns, info.st_nlink) ==
-                        (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns, after.st_nlink), "worker plan changed while reading")
-            plan = json.loads(payload, object_pairs_hook=unique_object)
-            validate_plan(plan)
-            require(payload == _encoded(plan) and plan["run_id"] == run_id
-                    and hashlib.sha256(payload).hexdigest() == expected_plan_sha256, "worker plan changed or run mismatch")
+            plan = _read_plan(fd, run_id, anchor)
             worker = next((item for item in plan["workers"] if item["id"] == worker_id), None)
             require(worker is not None, "worker is not predeclared")
+            if single_v2_worker:
+                require(plan["version"] == 2 and len(plan["workers"]) == 1
+                        and all(worker[key] > 0 for key in ("attempts", "body_bytes", "response_bytes_per_attempt")),
+                        "serialized workload requires one positive version-2 allotment")
             ticket = {"version": plan["version"], "run_id": run_id, "plan_sha256": expected_plan_sha256, "worker": worker}
             _binding(directory, fd)
             _create(fd, f"worker-{worker_id}.ticket", _encoded(ticket))

@@ -68,18 +68,13 @@ def observe(scope, response, first, last, *, resource_group=None, account=None, 
         require(first <= day <= last, "cost row is outside the requested dates")
 
 
-def capture(config, from_date, through_date, output, *, owner_subscription_history=False, expected_currency=None):
+def cost_query(config, first, last, *, owner_subscription_history=False):
     ids = validate_config(config)
     require(config["cleanup"]["scope"] == "disposable-container", "disposable cost scope required")
-    first, last = utc_date(from_date), utc_date(through_date)
     require(first <= last, "cost date range is reversed")
-    require(not os.path.lexists(output), "cost evidence output already exists")
     if owner_subscription_history:
-        require(isinstance(expected_currency, str) and re.fullmatch(r"[A-Z]{3}", expected_currency),
-                "historical query requires an expected currency")
         scope = f"/subscriptions/{config['subscription_id']}"
     else:
-        require(expected_currency is None, "currency requires historical query")
         scope = ids["account"].split("/providers/", 1)[0]
     url = f"https://management.azure.com{scope}/providers/Microsoft.CostManagement/query?api-version=2025-03-01"
     # Azure documents Usage as equivalent to ActualCost and uses PreTaxCost in its resource-group example.
@@ -102,6 +97,18 @@ def capture(config, from_date, through_date, output, *, owner_subscription_histo
             {"type": "Dimension", "name": "ResourceGroup"},
             {"type": "Dimension", "name": "ResourceId"},
         ]
+    return ids, scope, url, request
+
+
+def capture(config, from_date, through_date, output, *, owner_subscription_history=False, expected_currency=None):
+    first, last = utc_date(from_date), utc_date(through_date)
+    require(not os.path.lexists(output), "cost evidence output already exists")
+    if owner_subscription_history:
+        require(isinstance(expected_currency, str) and re.fullmatch(r"[A-Z]{3}", expected_currency),
+                "historical query requires an expected currency")
+    else:
+        require(expected_currency is None, "currency requires historical query")
+    ids, scope, url, request = cost_query(config, first, last, owner_subscription_history=owner_subscription_history)
     started_at = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
     result = {"result": "cost_rows_observed"}
     response = None
