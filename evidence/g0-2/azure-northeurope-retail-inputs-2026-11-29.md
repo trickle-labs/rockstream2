@@ -18,10 +18,10 @@ curl -fsS --get https://prices.azure.com/api/retail/prices \
 | Hot GZRS Write Operations | `af301652-6812-495f-8023-1fe980f67170` | $0.1165 | 10,000 operations |
 | Hot ZRS Read Operations (Hot GZRS SKU, non-primary candidate) | `c6a03c08-f5f3-4c03-bb76-54e3e7208b3a` | $0.004 | 10,000 operations |
 | GZRS List and Create Container Operations | `5c9c82e3-f01c-4c6a-85bc-9e83d5a4c04c` | $0.1165 | 10,000 operations |
-| All Other Operations (Hot GZRS SKU) | `24c57c5f-5b22-4a2e-8e31-fc67207abecc` | $0.004 | 10,000 operations |
+| All Other Operations (Hot GZRS SKU, non-primary candidate) | `24c57c5f-5b22-4a2e-8e31-fc67207abecc` | $0.004 | 10,000 operations |
 | Geo-Replication Data Transfer | `e6a69a3c-288b-4171-af54-744b271ea65a` | $0.00 | GB |
 | Geo-Replication v2 Data Transfer | `743df7ce-2318-440e-879c-fd0215669eaa` | $0.02 | GB |
 
-Azure lists separate geo-replication transfer charges for GZRS writes. Use the paid transfer meter when producing a conservative forecast until the active meter is verified. The read candidate has `isPrimaryMeterRegion: false`; verify the applicable billed read meter. Confirm which list and other operation meters apply, how bytes are charged during synchronous copies, and whether geo priority replication or any additional feature is active. See the [Blob Storage pricing breakdown](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/).
+Azure lists separate geo-replication transfer charges for GZRS writes. Use the paid transfer meter when producing a conservative forecast until the active meter is verified. The read and all-other candidates have `isPrimaryMeterRegion: false`; verify the applicable billed meters. Confirm how list operations are charged, how bytes are charged during synchronous copies, and whether geo priority replication or any additional feature is active. See the [Blob Storage pricing breakdown](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/).
 
 These observations supply inputs to the predeclared cost model. The campaign budget still needs measured or enforced request and byte ceilings for both candidates and cleanup, transfer and retention accounting, compute and watchdog costs, and a mechanism to preserve actual billing evidence. The price capture used public endpoints and made no storage-account mutation.
