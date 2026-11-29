@@ -612,6 +612,20 @@ whose later deeper bounds it did not execute. It is not an uninterrupted full
 checker run or a G0.3 pass. The archive records per-case arguments and traces,
 compound-fault limitations, and successful final inspection and cleanup.
 
+The [full evaluator-enabled campaign](full-a7e5-campaign.tar.gz) (SHA-256
+`2b3d705af4402b96385d43462af2a9eaf1334199d08331cb71207fd6455d4949`)
+ran the complete `models/g0/check.sh` in an isolated container from
+2026-11-28 15:59 UTC to 2026-11-29 07:00 UTC. The captured model and checker
+SHA-256 values were `4f052d1c73d18bce4331ab64c0706ac0bd7b0d8e50a81f12b252b1cc1c772650`
+and `a7e585923d4861340f313efcb30ef898a741e0edf9ee1385cfe9ec775ec4e234`.
+The launcher, checker, and container exited zero. The 125 recorded invocations
+include typecheck, the three-invariant 16-step check, a positive revision-guard
+check, 64 witnessed observations, and 58 negative controls with counterexamples.
+The archive includes arguments, raw output and traces, input hashes, container
+inspection, and cleanup. Some mutants combine faults; their counterexamples do
+not independently prove each guard. This bounded run does not establish real
+storage behavior, physical GC, or G0 qualification.
+
 The [parent control depth evidence](parent-control-depth.tar.gz) (SHA-256
 `8e9150114f3d3aaa68a7f3c1b1a40a3fa0fa23943aa94fe7564735866f63c389`)
 preserves the original 13-step `NoError` failure and a separate 14-step
