@@ -158,6 +158,17 @@ outcome remains unresolved. The diagnostic discards the result in-process; it
 does not inject a lost network response, exercise SDK retries, or qualify
 ambiguous-response handling.
 
+A separate exact-parent diagnostic records a real SlateDB checkpoint with
+value 10, creates an unregistered checkpoint with a different value, and stages
+different immutable deltas under old and new owner namespaces. A metadata CAS
+advances the owner generation; the stale owner's expected-parent CAS must fail
+both before and after the new owner publishes. Recovery reads the current root,
+clones the checkpoint named there, applies its named delta and verifies the
+independent expected value 15 after writable reopen. Negative controls produce
+105 from the unregistered checkpoint and 13 from the stale owner's delta.
+This is a bounded sequential takeover diagnostic, not a concurrent ownership
+protocol, crash interleaving, or provider qualification.
+
 The synthetic mode also prints one `HTTP_SYNTHETIC_AGGREGATE` line from the
 actual object-store HTTP connector. It counts calls to its HTTP service,
 including SDK retries, the declared request-body length for each attempt,
