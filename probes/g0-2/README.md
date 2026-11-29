@@ -17,6 +17,61 @@ policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
 still apply, including predeclared budgets and independent cleanup. This adapter
 does not provide a watchdog, cleanup, cost accounting, or resource verification.
 
+`python3 probes/g0-2/azure_preflight.py CONFIG.json SNAPSHOTS.json` performs an
+**offline snapshot comparison only**. It reads no credentials and makes no
+network requests. Exit 0 means the supplied snapshots match the frozen config;
+exit 2 means **inconclusive**. It does not establish snapshot authenticity,
+verify nonproduction status, check blob-level policies or existing data, check
+costs, test a cleanup watchdog, or authorize cloud writes. Those remain separate
+requirements. Do not put credentials in either input or in the repository.
+
+The nonsecret frozen config explicitly records `subscription_id`,
+`resource_group`, `account`, `container`, canonical Azure `region` (for example
+`norwayeast`), `kind` (`StorageV2`), `sku` (`Standard_ZRS` or `Standard_GZRS`),
+`access_tier` (`Hot`), `primary_blob_endpoint` (the account's public Azure
+Blob HTTPS endpoint), and `max_snapshot_age_seconds` (1–3600). Its `cleanup`
+object must be exactly `{"scope":"prefix-only","delete_container":false}`:
+this checker does not implement cleanup, and a separate watchdog must enforce
+that scope. Its `settings` object must explicitly contain each field below.
+`container_soft_delete` may be either boolean when it matches the snapshot;
+all other fields must be `false`:
+
+```json
+{
+  "blob_soft_delete": false,
+  "container_soft_delete": false,
+  "versioning": false,
+  "point_in_time_restore": false,
+  "account_object_immutability": false,
+  "container_object_immutability": false,
+  "container_immutability_policy": false,
+  "container_legal_hold": false
+}
+```
+
+Container soft delete may remain enabled because the owner-designated container
+is preserved. Blob soft delete and versioning remain disallowed by this
+preflight because deleting a run prefix would otherwise leave retained data.
+
+The snapshot bundle has three keys, `account`, `service`, and `container`. Each
+contains `captured_at` as a UTC ISO-8601 timestamp ending in `Z`, and `resource`
+as the corresponding unmodified Azure Resource Manager GET response body. The
+resource IDs must identify the configured account, its `blobServices/default`,
+and its specified container. In the `resource` bodies the checker requires the
+ARM fields `properties.immutableStorageWithVersioning.enabled`, service
+`properties.deleteRetentionPolicy.enabled`,
+`properties.containerDeleteRetentionPolicy.enabled`,
+`properties.isVersioningEnabled`, `properties.restorePolicy.enabled`, and
+container `properties.immutableStorageWithVersioning.enabled`,
+`properties.hasImmutabilityPolicy`, and `properties.hasLegalHold`. Missing,
+null, stale, or otherwise ambiguous fields are inconclusive rather than treated
+as disabled; some Azure accounts may not return all required fields. See the
+[account](https://learn.microsoft.com/en-us/rest/api/storagerp/storage-accounts/get-properties),
+[blob service](https://learn.microsoft.com/en-us/rest/api/storagerp/blob-services/get-service-properties),
+and [container](https://learn.microsoft.com/en-us/rest/api/storagerp/blob-containers/get)
+management API definitions for their response shapes. Matching `Standard_ZRS`
+does not imply GZRS: the frozen SKU and observed SKU must match exactly.
+
 Run `python3 probes/g0-2/silo_smoke.py` with Python 3, Docker and a curl build
 supporting `--aws-sigv4`. Docker must be running and localhost port 19020 must
 be free. The script pulls the pinned Silo image if necessary, starts a disposable
