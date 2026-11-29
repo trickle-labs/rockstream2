@@ -67,6 +67,36 @@ attempts remains necessary; no population timing percentile or G0.1 pass is
 claimed here. PR #44 remains an in-progress model change, so its results are
 not evidence for the final integration revision.
 
+## Same-head rerun diagnostic
+
+From 2026-11-28 16:29 UTC through 2026-11-29 04:22 UTC, 20 sequential
+reruns of [Fast checks run 46163842026](https://github.com/trickle-labs/rockstream2/actions/runs/46163842026)
+completed successfully, with one `fast` job per attempt. The frozen PR #44
+head was `f4b6a0b594f103b4de2130cd85ae99cecfa40e65` and base was
+`6fe19687d5f7eaf3714b366505ba6ccbab114313`. GitHub attempt numbers were 2–21.
+No attempted case had missing timing or a non-success outcome.
+
+| Measurement | Sample median | Sample nearest-rank P95 |
+| --- | ---: | ---: |
+| Request start to job start | 216.023 s | 1140.491 s |
+| Job execution | 63 s | 71 s |
+| Request start to job completion | 280.023 s | 1203.491 s |
+
+The [raw cohort and analysis](same-head-20-raw.tar.gz) has SHA-256
+`453a7e9ed30aa32f2444b09e9f2d0c8d275fbc2325d688aee5c078ae0f9d6206`.
+It includes recorded API responses, polling, request timestamps, sampler and
+analyzer sources, synthetic tests, and instructions to reproduce the analysis.
+Client request start precedes server acceptance; GitHub job timestamps have
+second precision. The sampler's identity checks are non-atomic and cannot rule
+out concurrent activity between checks. The percentile calculation excludes
+cases without complete attribution; failures or cancellations may lack final
+attribution, which can bias a sample, although none occurred in this cohort.
+
+These are correlated reruns of one PR head, not a representative sample of
+ordinary PR arrivals or the final integration revision. Their sample P95 is
+not a reliable population P95 and does not establish a G0.1 pass or alter the
+queue-inclusive objective. The long observed delays are largely queue time.
+
 ## Source and CI identity
 
 The observed implementation candidate was PR #17 head
