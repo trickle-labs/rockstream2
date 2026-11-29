@@ -3,14 +3,54 @@ import subprocess
 import sys
 import time
 import unittest
+import io
+import contextlib
 import http.client
 import http.server
 import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from silo_smoke import expect_http_metrics, expect_negative, expect_probe_isolation, request, slate_recovery, wait_for_ready
+from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
+                        run_freshness, slate_recovery, validate_freshness_output, wait_for_ready)
 from transport_fault import SingleFaultProxy
+
+
+class FreshnessSampleTests(unittest.TestCase):
+    def line(self, n, result="ok", published="1", elapsed="2"):
+        return f"FRESHNESS_SAMPLE round={n} result={result} published_us={published} elapsed_us={elapsed}\n".encode()
+
+    def test_complete_and_failed_partial_records(self):
+        validate_freshness_output(b"".join(self.line(n) for n in range(1, 9)), True)
+        validate_freshness_output(self.line(1) + self.line(2, "timeout", "none"), False)
+        validate_freshness_output(self.line(1, "error", "1", "2"), False)
+        validate_freshness_output(b"", False)
+
+    def test_malformed_and_impossible_records_rejected(self):
+        for record in (self.line(1, published="oops"), self.line(1, published="-1"),
+                       self.line(1, elapsed="NaN"), self.line(1, elapsed="-1"),
+                       self.line(1, published="3", elapsed="2"), self.line(1, published="none"),
+                       self.line(2), self.line(1, "error") + self.line(2)):
+            with self.subTest(record=record), self.assertRaises(AssertionError):
+                validate_freshness_output(record, False)
+        with self.assertRaises(AssertionError):
+            validate_freshness_output(self.line(1), True)
+
+    def test_process_timeout_preserves_partial_samples(self):
+        output = self.line(1)
+        failure = subprocess.TimeoutExpired("probe", 120, output=output)
+        with patch("silo_smoke.subprocess.run", side_effect=failure), contextlib.redirect_stdout(io.StringIO()) as captured:
+            with self.assertRaisesRegex(AssertionError, "process deadline"):
+                run_freshness("probe", {})
+        self.assertEqual(captured.getvalue().encode(), output)
+
+    def test_failed_process_preserves_failed_sample(self):
+        output = self.line(1, "timeout", "none")
+        result = SimpleNamespace(stdout=output, stderr=b"timeout", returncode=1)
+        with patch("silo_smoke.subprocess.run", return_value=result), contextlib.redirect_stdout(io.StringIO()) as captured:
+            with self.assertRaisesRegex(AssertionError, "diagnostic failed"):
+                run_freshness("probe", {})
+        self.assertEqual(captured.getvalue().encode(), output)
 
 
 class ReadinessTests(unittest.TestCase):

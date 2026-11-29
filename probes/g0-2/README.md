@@ -228,9 +228,12 @@ diagnostic. Each round creates an immutable value, conditionally updates one
 root, then reads and verifies the root and value before the next round starts.
 `published_us` is monotonic elapsed time from the start of the round through
 the successful root update; `elapsed_us` continues through both verified reads.
-The ten-second per-round timeout and any error emit a sample before stopping;
+A ten-second timeout bounds initialization and each round. A round timeout or
+error emits and flushes a sample before stopping;
 `published_us=none` means publication was not observed as successful. Initial
-root creation is outside the samples. These are local client-side round trips,
+root creation is outside the samples. The runner allows 120 seconds, preserves
+partial output if its process deadline expires, and treats incomplete runs as
+failures. These are local client-side round trips,
 not source-commit-to-durable-input, serving, network-wire, cloud latency, or
 percentile evidence. They do not establish a throughput or freshness budget,
 compare batching, or replace the serialized metadata baseline qualification.
