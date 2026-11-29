@@ -11,6 +11,8 @@ import sys
 import time
 import uuid
 
+from transport_fault import SingleFaultProxy
+
 IMAGE = "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329"
 USER = "rockstream-local"
 PASSWORD = "rockstream-local-test-only"
@@ -19,7 +21,7 @@ PORT = 19020
 BASE = f"http://127.0.0.1:{PORT}/g0-probe"
 
 
-def request(method, path="", value=None, condition=None):
+def request(method, path="", value=None, condition=None, base=BASE, expect_drop=False):
     command = ["curl", "--silent", "--show-error", "--max-time", "10", "--http1.1",
                "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{USER}:{PASSWORD}",
                "--request", method, "--include"]
@@ -28,7 +30,13 @@ def request(method, path="", value=None, condition=None):
     if value is not None:
         command += ["--data-binary", value]
     started = time.monotonic()
-    output = subprocess.check_output(command + [BASE + path])
+    result = subprocess.run(command + [base + path], capture_output=True)
+    if expect_drop:
+        if result.returncode == 0 or result.stdout:
+            raise AssertionError("faulted request unexpectedly received a response")
+        return None
+    result.check_returncode()
+    output = result.stdout
     elapsed_ms = (time.monotonic() - started) * 1000
     headers, body = output.split(b"\r\n\r\n", 1)
     lines = headers.decode("iso-8859-1").split("\r\n")
@@ -45,6 +53,32 @@ def expect(actual, expected, label):
 def expect_negative(result, marker, label):
     if result.returncode == 0 or marker not in result.stderr:
         raise AssertionError(f"{label}: {result.stderr!r}")
+
+
+def transport_reconciliation():
+    for drop_response, name in ((True, "committed"), (False, "uncommitted")):
+        path = f"/transport-{name}"
+        created = request("PUT", path, "0", "If-None-Match: *")
+        expect(created[0], 200, f"{name} create")
+        proxy = SingleFaultProxy(PORT, "/g0-probe" + path, drop_response)
+        with proxy as endpoint:
+            request("PUT", path, "1:a", f"If-Match: {created[1]}",
+                    base=endpoint + "/g0-probe", expect_drop=True)
+        expected = ("response", 200) if drop_response else ("request", None)
+        expect(proxy.result, expected, f"{name} delivered fault")
+
+        observed = request("GET", path)
+        expect(observed[0], 200, f"{name} observed root")
+        expect(observed[2], b"1:a" if drop_response else b"0", f"{name} initial outcome")
+        # Derive the later root from the observed state; do not fabricate A's outcome.
+        advanced = observed[2].decode() + ":b"
+        later = request("PUT", path, advanced, f"If-Match: {observed[1]}")
+        expect(later[0], 200, f"{name} later update")
+        expect(request("PUT", path, "1:a", f"If-Match: {created[1]}")[0],
+               412, f"{name} stale retry")
+        current = request("GET", path)
+        expect(current[2], advanced.encode(), f"{name} reconciled root")
+        expect(b":a" in current[2], drop_response, f"{name} outcome present")
 
 
 def wait_for_ready(process, timeout):
@@ -184,12 +218,14 @@ def main():
         if current[2] not in (b"racer-a", b"racer-b"):
             raise AssertionError(f"unexpected winning value: {current[2]!r}")
         expect(current[1], next(result[1] for result in writes if result[0] == 200), "current version")
+        transport_reconciliation()
         if len(sys.argv) == 2:
             slate_recovery(sys.argv[1])
         elif len(sys.argv) > 2:
             raise ValueError("usage: silo_smoke.py [slate-probe-binary]")
         print(json.dumps({"result": "pass", "image": IMAGE,
                           "slatedb_recovery": "pass" if len(sys.argv) == 2 else "not run",
+                          "lost_response_transport": "pass",
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],
                                         "concurrent_updates": [r[3] for r in writes], "read": current[3]}}, indent=2))

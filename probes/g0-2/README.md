@@ -18,14 +18,23 @@ Run the standalone readiness regression tests with:
 python3 -B -m unittest discover -s probes/g0-2 -p 'test_*.py' -v
 ```
 
-These tests use fake child processes, do not require Docker, and run in the
-workspace fast gate.
+These tests use fake child processes and a loopback HTTP server, do not require
+Docker, and run in the workspace fast gate. Loopback socket access is required.
 
 The assertions cover create-if-absent, duplicate creation, read-after-write,
 matching and stale expected-version writes, and two competing writes from the
 same version. The output includes individual local timings for diagnostics, not
 latency distributions or performance conclusions. The duplicate and stale
 writes must fail, and exactly one competing write must succeed.
+
+A loopback proxy also forwards an expected-parent PUT, reads Silo's successful
+response, and drops it before curl receives any response. The probe checks the
+proxy's recorded upstream status, advances the observed root with another
+operation, and confirms that a stale retry conflicts while the original outcome
+remains in the current root. Its negative control drops the request before it
+reaches Silo: a later update causes the same retry conflict, but the original
+outcome is absent and therefore unresolved. These are local HTTP transport faults
+for curl, not SDK retry tests or evidence of Azure behavior.
 
 To also exercise a small SlateDB recovery slice, build the pinned standalone
 probe and pass its executable to the same runner:
