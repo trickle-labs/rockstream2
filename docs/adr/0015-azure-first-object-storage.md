@@ -40,9 +40,9 @@ and container only as authorized below. Use a unique container/prefix and,
 except for the explicitly authorized account key below, a scoped short-lived
 identity and least privilege.
 
-For the owner-designated G0.2 test account `grovetest2` in resource group
-`grove`, the owner separately authorizes use of the existing `rockstream-two`
-container and an account access key. This exception applies only to that test
+For the owner-designated G0.2 test account `grovetest3` in resource group
+`grove`, the owner separately authorizes use or creation of the `rockstream-two`
+container and use of an account access key. This exception applies only to that test
 account and container. The key grants account-wide data access; it does not
 provide container-scoped isolation or management-plane access. Use a unique
 run prefix enforced at the storage boundary, never delete the account or
