@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""Compare frozen G0.2 settings with supplied Azure ARM snapshots; never contacts Azure."""
+"""Compare frozen G0.2 settings with Azure ARM snapshots."""
 
 import argparse
 import datetime as dt
+import io
 import json
+import os
 import re
+import select
+import subprocess
 import sys
+import time
 import uuid
 
 MAX_INPUT_BYTES = 1_000_000
+ARM_API_VERSION = "2025-08-01"
 SETTINGS = {
     "blob_soft_delete": ("service", "deleteRetentionPolicy", "enabled"),
     "container_soft_delete": ("service", "containerDeleteRetentionPolicy", "enabled"),
@@ -45,14 +51,21 @@ def unique_object(pairs):
     return result
 
 
-def load_json(path):
+def read_json(source):
     try:
-        with open(path, "rb") as source:
-            data = source.read(MAX_INPUT_BYTES + 1)
+        data = source.read(MAX_INPUT_BYTES + 1)
         require(len(data) <= MAX_INPUT_BYTES, "input exceeds size limit")
         return json.loads(data, object_pairs_hook=unique_object)
     except (OSError, UnicodeError, json.JSONDecodeError, RecursionError, ValueError):
         raise Inconclusive("cannot read or parse input") from None
+
+
+def load_json(path):
+    try:
+        with open(path, "rb") as source:
+            return read_json(source)
+    except OSError:
+        raise Inconclusive("cannot read input") from None
 
 
 def timestamp(value):
@@ -73,7 +86,7 @@ def snapshot(bundle, name, now, max_age):
     return value
 
 
-def check(config, bundles, now):
+def validate_config(config):
     require(isinstance(config, dict), "malformed frozen config")
     subscription = field(config, "subscription_id")
     try:
@@ -84,7 +97,7 @@ def check(config, bundles, now):
     account = field(config, "account")
     container = field(config, "container")
     region = field(config, "region")
-    require(isinstance(group, str) and re.fullmatch(r"[A-Za-z0-9_.()\-]{1,90}", group), "invalid resource group")
+    require(isinstance(group, str) and re.fullmatch(r"[A-Za-z0-9_.()\-]{1,90}", group) and not group.endswith("."), "invalid resource group")
     require(isinstance(account, str) and re.fullmatch(r"[a-z0-9]{3,24}", account), "invalid storage account")
     require(isinstance(container, str) and re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{1,61}[a-z0-9])", container) and "--" not in container, "invalid container")
     require(isinstance(region, str) and re.fullmatch(r"[a-z0-9]+", region), "invalid region")
@@ -103,31 +116,90 @@ def check(config, bundles, now):
     require(all(type(value) is bool for value in safety.values()), "frozen settings must be boolean")
     require(all(not value for key, value in safety.items() if key != "container_soft_delete"), "frozen settings do not permit bounded cleanup")
 
-    resources = {name: snapshot(field(bundles, name), name, now, max_age) for name in ("account", "service", "container")}
     account_id = f"/subscriptions/{subscription}/resourceGroups/{group}/providers/Microsoft.Storage/storageAccounts/{account}"
-    ids = {"account": account_id, "service": account_id + "/blobServices/default", "container": account_id + "/blobServices/default/containers/" + container}
+    service_id = account_id + "/blobServices/default"
+    return {"account": account_id, "service": service_id, "container": service_id + "/containers/" + container}
+
+
+def read_cli_json(command, timeout=15):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            while True:
+                ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                if not ready or time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                remaining = MAX_INPUT_BYTES + 1 - len(data)
+                chunk = os.read(process.stdout.fileno(), min(65536, remaining))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                require(len(data) <= MAX_INPUT_BYTES, "Azure CLI output exceeds size limit")
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+            if status != 0:
+                raise subprocess.CalledProcessError(status, command)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return read_json(io.BytesIO(data))
+
+
+def capture(config, path):
+    ids = validate_config(config)
+    require(not os.path.lexists(path), "snapshot output already exists")
+    bundle = {}
+    for name, resource_id in ids.items():
+        captured_at = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        try:
+            resource = read_cli_json([
+                "az", "rest", "--method", "get", "--url",
+                f"https://management.azure.com{resource_id}?api-version={ARM_API_VERSION}",
+                "--subscription", config["subscription_id"], "--only-show-errors", "--output", "json",
+            ])
+            bundle[name] = {"captured_at": captured_at, "resource": resource}
+        except (OSError, subprocess.SubprocessError):
+            raise Inconclusive(f"cannot capture {name} from Azure CLI") from None
+
+    encoded = json.dumps(bundle, separators=(",", ":")).encode()
+    require(len(encoded) <= MAX_INPUT_BYTES, "snapshot bundle exceeds size limit")
+    try:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as output:
+            output.write(encoded)
+    except OSError:
+        raise Inconclusive("cannot write private snapshot output") from None
+    return bundle
+
+
+def check(config, bundles, now):
+    ids = validate_config(config)
+    resources = {name: snapshot(field(bundles, name), name, now, config["max_snapshot_age_seconds"]) for name in ids}
     for name, resource in resources.items():
         actual = field(resource, "id")
         require(isinstance(actual, str) and actual.lower() == ids[name].lower(), name + " resource ID mismatch")
     actual_account = resources["account"]
-    require(field(actual_account, "name") == account, "account name mismatch")
-    require(field(actual_account, "location") == region, "region mismatch")
+    require(field(actual_account, "name") == config["account"], "account name mismatch")
+    require(field(actual_account, "location") == config["region"], "region mismatch")
     require(field(actual_account, "kind") == config["kind"], "account kind mismatch")
     require(field(actual_account, "sku", "name") == config["sku"], "SKU mismatch")
     require(field(actual_account, "properties", "accessTier") == config["access_tier"], "access tier mismatch")
-    require(field(actual_account, "properties", "primaryEndpoints", "blob") == endpoint, "primary endpoint mismatch")
+    require(field(actual_account, "properties", "primaryEndpoints", "blob") == config["primary_blob_endpoint"], "primary endpoint mismatch")
     for setting, (source, *path) in SETTINGS.items():
         actual = field(resources[source], "properties", *path)
-        require(type(actual) is bool and actual == safety[setting], setting + " mismatch or unknown")
+        require(type(actual) is bool and actual == config["settings"][setting], setting + " mismatch or unknown")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("config", help="frozen nonsecret run configuration JSON")
     parser.add_argument("snapshots", help="nonsecret ARM snapshot bundle JSON")
+    parser.add_argument("--capture", action="store_true", help="capture a new private snapshot bundle with the signed-in Azure CLI before checking it")
     args = parser.parse_args()
     try:
-        check(load_json(args.config), load_json(args.snapshots), dt.datetime.now(dt.timezone.utc))
+        config = load_json(args.config)
+        bundles = capture(config, args.snapshots) if args.capture else load_json(args.snapshots)
+        check(config, bundles, dt.datetime.now(dt.timezone.utc))
     except Inconclusive as error:
         print(json.dumps({"result": "inconclusive", "reason": str(error)}))
         return 2

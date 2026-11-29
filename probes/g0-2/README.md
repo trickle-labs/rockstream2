@@ -113,8 +113,13 @@ This suite does not run the Silo smoke test or qualify Azure.
 
 `python3 probes/g0-2/azure_preflight.py CONFIG.json SNAPSHOTS.json` performs an
 **offline snapshot comparison only**. It reads no credentials and makes no
-network requests. Exit 0 means the supplied snapshots match the frozen config;
-exit 2 means **inconclusive**. It does not establish snapshot authenticity,
+network requests. Add `--capture` to collect the three snapshots through an
+already signed-in Azure CLI with read access to the named resources. Capture
+uses three ARM GETs pinned to `2025-08-01` and writes a new private snapshot file
+at `SNAPSHOTS.json`. Keep the file outside the checkout because raw resource
+properties can contain private metadata. A storage account key cannot authorize
+these ARM requests. Exit 0 means the snapshots match the frozen config. Exit 2
+means **inconclusive**. The checker does not establish snapshot authenticity,
 verify nonproduction status, check blob-level policies or existing data, check
 costs, test a cleanup watchdog, or authorize cloud writes. Those remain separate
 requirements. Do not put credentials in either input or in the repository.
