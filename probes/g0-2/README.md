@@ -440,6 +440,22 @@ never reissue an allotment after a crash, and account for every worker and
 cleanup allowance against the campaign limit before launch. It must separately
 bound costs and response traffic and prove cleanup; this primitive does not.
 
+The offline `worker_allotments.py` primitive writes one canonical frozen plan
+and exclusive, fsynced worker tickets in a dedicated private directory, separate
+from the writer journal directory. It checks the sum of predeclared attempts and
+body bytes against the campaign limits and refuses to issue a worker ID twice,
+including after a restart or a partial ticket write. The returned plan SHA-256 and directory device/inode anchor must be recorded
+in an independently durable immutable campaign record before any reservation,
+and supplied again after restart; a missing or changed anchor is inconclusive. The directory must remain private, bound to the same inode, and
+protected from modification by other processes with the same operating-system
+identity. Losing or replacing this directory, deleting tickets, or restoring an
+older snapshot defeats non-reissue: the supervisor must treat those events as
+fatal and never recreate or roll back the directory for the same campaign.
+This primitive does not launch a worker or allocate cleanup automatically;
+the frozen plan must include disjoint writer and cleanup allowances. Independent
+scheduled cleanup, cost and response-traffic limits, and launch integration
+remain prerequisites for any cloud run.
+
 The synthetic mode also prints one `HTTP_SYNTHETIC_AGGREGATE` line from the
 actual object-store HTTP connector. It counts calls to its HTTP service,
 including SDK retries, the declared request-body length for each attempt,
