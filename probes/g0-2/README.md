@@ -82,6 +82,22 @@ policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
 still apply, including predeclared budgets and independent cleanup. This adapter
 does not provide a watchdog, cleanup, cost accounting, or resource verification.
 
+A standalone fake-transport regression checks the pinned Azure adapter's copy
+response handling without contacting Azure:
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test azure_copy_status
+```
+
+For fake HTTP 202 responses the adapter returns success for both `pending` and
+`success` copy status. Malformed `202/failed` and missing-status controls also
+return success, while fake HTTP 500 is an error. Thus an accepted copy is not
+proof that server-side copying completed. The test-only guard rejects requests
+with `x-ms-copy-source` before the fake transport; ordinary PUT still passes.
+This guard is **not installed in the probe** and does not establish that any
+previously accepted operation has stopped, cancel a copy, or make cleanup safe.
+The test does not contact Azure, prove provider behavior, or qualify G0.2.
+
 The standalone Rust probe tests run in a separate CI job on every pull request
 and main push. To run the same suite locally:
 
