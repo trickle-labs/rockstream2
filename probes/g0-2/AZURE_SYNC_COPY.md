@@ -25,12 +25,21 @@ failed rename leaves its source intact; successful rename uses the object-store
 trait's existing copy-then-delete semantics, which do not protect against a
 concurrent source change between copy and delete.
 
-The fake tests exercise the actual SlateDB Admin clone on an ambiguous response,
-SAS injection, source and target conditions, attempts and logical-byte limits,
-source metadata validation, retry suppression and source preservation. Azure has
-not been contacted. Real provider acceptance, source/destination billing,
-internal provider read counts, metadata behavior and complete workload
-qualification remain unverified. The claim directory and process-local byte
-allotment need trusted cross-process ownership and campaign-wide allocation.
-Both the non-test SAS mode and Azure layout modes remain blocked until the
-independent watchdog and disposable preflight are integrated and verified.
+The fake transport tests cover SAS injection, source and target conditions,
+attempt and logical-byte limits, source metadata validation, retry suppression
+and source preservation. The checkpoint clone test runs real SlateDB and its
+pinned Azure SDK through the configured journal, budget and scoped SAS stack.
+The fake service verifies the WAL copy's source HEAD and ETag condition and
+materializes the exact source bytes. The reopened clone reads the checkpoint's
+value and applied-cut marker after the source advances. A `202/pending` control
+stops the actual SlateDB clone future after one copy request. This test contacts
+no Azure service and does not establish provider conformance or billing behavior.
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml nonempty_checkpoint_clone
+```
+
+The non-test SAS handoff is limited to the fixed metadata suite. Synchronous
+copy and `layout-*` on Azure remain disabled. A live layout comparison also
+needs trusted cross-process claim ownership, campaign-wide copy-byte allocation
+and real provider evidence under the independent cleanup watchdog.

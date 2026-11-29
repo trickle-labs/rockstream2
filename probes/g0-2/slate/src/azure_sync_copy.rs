@@ -428,13 +428,17 @@ mod tests {
             Ok(response)
         }
     }
-    fn token() -> SasToken {
-        let now = OffsetDateTime::now_utc();
+    mod checkpoint_clone;
+
+    fn raw_token(now: OffsetDateTime) -> String {
         let fmt = |v: OffsetDateTime| v.format(&Rfc3339).unwrap();
         let start = fmt(now - TimeDuration::minutes(1));
         let end = fmt(now + TimeDuration::hours(1));
-        let raw=format!("sp=rcwdl&st={start}&se={end}&spr=https&sv=2023-11-03&sr=c&sig={SIG}%3D&skoid=4fb2d0b1-1f54-4848-8335-f3e1e0cbfa11&sktid=11812061-9aa7-4ef9-850c-1fa5c8e41983&skt={start}&ske={end}&sks=b&skv=2023-11-03");
-        SasToken::parse(&raw, now).unwrap()
+        format!("sp=rcwdl&st={start}&se={end}&spr=https&sv=2023-11-03&sr=c&sig={SIG}%3D&skoid=4fb2d0b1-1f54-4848-8335-f3e1e0cbfa11&sktid=11812061-9aa7-4ef9-850c-1fa5c8e41983&skt={start}&ske={end}&sks=b&skv=2023-11-03")
+    }
+    fn token() -> SasToken {
+        let now = OffsetDateTime::now_utc();
+        SasToken::parse(&raw_token(now), now).unwrap()
     }
     struct Fixture {
         root: std::path::PathBuf,
