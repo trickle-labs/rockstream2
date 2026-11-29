@@ -11,6 +11,31 @@ remains the default and uses `rockstream-g02-local/` in its disposable bucket.
 An account key grants account-wide data access; use only a dedicated test
 account and never commit or print credentials.
 
+The Azure backend additionally requires `ROCKSTREAM_G02_JOURNAL_DIR` to name an
+existing private directory (no group or other access). Before each mutating
+HTTP dispatch, its connector appends and fsyncs a versioned JSONL intent in a
+new per-process journal file; if this fails, that dispatch is not sent. It
+fsyncs a corresponding outcome after the response; failure to record an outcome
+stops later mutations in that process, and the intent remains unresolved.
+The journal records a random attempt ID, HTTP method, SHA-256 of the encoded
+request path and declared body length; it never records URL queries, headers,
+credentials, signed source URLs, request bodies or error text. Path hashes are
+identifiers, not secrecy guarantees. A missing, truncated, malformed or
+`ambiguous` outcome must be treated as unresolved. HTTP 202, 408, 429, 5xx,
+transport errors, copy requests, and any query-bearing mutation (including
+multipart) are conservatively ambiguous. A terminal record describes only the
+observed response for one HTTP attempt, not a prefix-level cleanup verdict or
+proof that other attempts cannot complete later. Each process journal is capped
+at 8 MiB; exhaustion stops further writes and can leave an outcome unresolved.
+
+This journal is evidence for a future independent watchdog, not a watchdog,
+cleanup tool, automatic retry reconciliation, complete mutation inventory, or
+cloud-run authorization. A separate durable run record and a verified process
+or service in the required fault domain are still needed. Local fsync and the
+SIGKILL regression cover process death; they do not establish host-loss or
+power-loss durability. The journal has no credential management, and unverified
+restarts or outstanding asynchronous provider operations remain inconclusive.
+
 Azure support is an adapter for these exploratory probe modes, not a completed
 qualification harness. Before any cloud run, the requirements and resource
 policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
