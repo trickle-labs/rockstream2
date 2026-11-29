@@ -467,7 +467,12 @@ multipart upload starts because its payload is not instrumented. The counters
 are API-boundary observations, not HTTP request counts, bytes consumed or wire
 bytes: retries, pagination, bulk operations and streaming may differ. They
 include setup, checkpointing, and clean close; they do not include idle costs
-or cloud billing. Delta counts also include checkpoint recovery; the separate
+or cloud billing. The separate `SYNTHETIC-BASELINE` records freeze these API
+counters after each path's initial reopen, validation, and close, before the
+delta-only checkpoint recovery and negative controls. This removes those later
+controls from the pair, but their retained data and validation work still differ;
+background requests can cross the sampling boundary. The original `SYNTHETIC`
+delta counts also include checkpoint recovery; the separate
 process-crash test below is outside those counts. The synthetic schemas and
 checkpoint schedules are minimal and are not a provider qualification or
 layout vote.

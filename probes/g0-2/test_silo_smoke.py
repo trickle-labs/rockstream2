@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
                         run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
-                        validate_layout_idle, wait_for_ready)
+                        validate_layout_idle, validate_synthetic_baselines, wait_for_ready)
 from transport_fault import SingleFaultProxy
 
 
@@ -206,6 +206,20 @@ class LayoutColdTests(unittest.TestCase):
                 validate_layout_cold(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "pure")
         with self.assertRaises(AssertionError):
             validate_layout_cold(SimpleNamespace(returncode=1, stdout=good, stderr=b"failed"), "pure")
+
+
+class SyntheticBaselineTests(unittest.TestCase):
+    def test_recovery_controls_are_excluded_and_missing_pairs_fail(self):
+        def record(label, layout, puts, gets):
+            return f"{label} layout=synthetic-{layout} updates=32 object_put_calls={puts} object_get_calls={gets}\n"
+        good = (record("SYNTHETIC-BASELINE", "delta", 2, 3) + record("SYNTHETIC", "delta", 4, 5)
+                + record("SYNTHETIC-BASELINE", "history", 6, 7) + record("SYNTHETIC", "history", 6, 7)).encode()
+        validate_synthetic_baselines(good)
+        for output in (good.replace(b"object_put_calls=2", b"object_put_calls=4", 1),
+                       good.replace(b"object_get_calls=3", b"object_get_calls=6", 1),
+                       good.replace(b"SYNTHETIC-BASELINE layout=synthetic-history", b"SYNTHETIC layout=synthetic-history")):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_synthetic_baselines(output)
 
 
 if __name__ == "__main__":

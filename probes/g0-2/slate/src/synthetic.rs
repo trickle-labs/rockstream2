@@ -126,6 +126,21 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
         }
     }
     reopened.close().await?;
+    // Freeze both layouts at the same lifecycle boundary, before delta-only
+    // recovery and negative controls. Background work may cross this boundary.
+    let baseline = [
+        counts.puts.load(Ordering::Relaxed),
+        counts.put_ok.load(Ordering::Relaxed),
+        counts.put_bytes.load(Ordering::Relaxed),
+        counts.put_ok_bytes.load(Ordering::Relaxed),
+        counts.gets.load(Ordering::Relaxed),
+        counts.get_ok.load(Ordering::Relaxed),
+        counts.get_range_bytes.load(Ordering::Relaxed),
+        counts.lists.load(Ordering::Relaxed),
+        counts.deletes.load(Ordering::Relaxed),
+        counts.copies.load(Ordering::Relaxed),
+        counts.multiparts.load(Ordering::Relaxed),
+    ];
     if delta_layout {
         // Recovery must use the registered checkpoint, not pre-checkpoint deltas.
         store.delete(&Path::from(format!("{name}/delta/1"))).await?;
@@ -169,6 +184,7 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
         0,
         "multipart payloads not measured"
     );
+    println!("SYNTHETIC-BASELINE layout={name} updates=32 object_put_calls={} object_put_success={} attempted_put_bytes={} successful_put_bytes={} object_get_calls={} object_get_success={} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts={}", baseline[0], baseline[1], baseline[2], baseline[3], baseline[4], baseline[5], baseline[6], baseline[7], baseline[8], baseline[9], baseline[10]);
     println!("SYNTHETIC layout={name} updates=32 object_put_calls={puts} object_put_success={put_ok} attempted_put_bytes={} successful_put_bytes={} object_get_calls={gets} object_get_success={get_ok} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts=0", counts.put_bytes.load(Ordering::Relaxed), counts.put_ok_bytes.load(Ordering::Relaxed), counts.get_range_bytes.load(Ordering::Relaxed), counts.lists.load(Ordering::Relaxed), counts.deletes.load(Ordering::Relaxed), counts.copies.load(Ordering::Relaxed));
     Ok(())
 }

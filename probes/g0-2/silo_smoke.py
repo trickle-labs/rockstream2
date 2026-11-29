@@ -215,6 +215,32 @@ def validate_layout_cold(result, kind):
         raise AssertionError(f"cold observation failed: {result.stdout!r} {result.stderr!r}") from exc
 
 
+def validate_synthetic_baselines(output):
+    try:
+        records = {}
+        for line in output.decode("ascii").splitlines():
+            parts = line.split()
+            if not parts or parts[0] not in ("SYNTHETIC", "SYNTHETIC-BASELINE"):
+                continue
+            fields = dict(part.split("=", 1) for part in parts[1:])
+            key = (parts[0], fields["layout"])
+            if key in records or fields["updates"] != "32":
+                raise ValueError("duplicate or invalid record")
+            records[key] = fields
+        for layout in ("synthetic-delta", "synthetic-history"):
+            baseline = records[("SYNTHETIC-BASELINE", layout)]
+            complete = records[("SYNTHETIC", layout)]
+            for field in ("object_put_calls", "object_get_calls"):
+                if not baseline[field].isascii() or not baseline[field].isdecimal() or not complete[field].isascii() or not complete[field].isdecimal():
+                    raise ValueError("invalid counters")
+                if int(baseline[field]) > int(complete[field]):
+                    raise ValueError("baseline exceeds complete run")
+                if layout == "synthetic-delta" and int(baseline[field]) == int(complete[field]):
+                    raise ValueError("delta recovery controls not excluded")
+    except (ValueError, UnicodeError, KeyError) as exc:
+        raise AssertionError(f"invalid synthetic baseline records: {output!r}") from exc
+
+
 def slate_recovery(binary):
     env = silo_environment()
 
@@ -329,6 +355,7 @@ def slate_recovery(binary):
     metrics = recover("synthetic", "synthetic")
     if metrics.returncode != 0 or metrics.stdout.count(b"SYNTHETIC layout=") != 2:
         raise AssertionError(f"synthetic experiment failed: {metrics.stdout!r} {metrics.stderr!r}")
+    validate_synthetic_baselines(metrics.stdout)
     expect_http_metrics(metrics.stdout)
     print(metrics.stdout.decode().strip())
     for prefix in ("replay-good", "replay-bad"):
