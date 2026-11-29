@@ -65,7 +65,8 @@ class AzureScheduleReadbackTests(unittest.TestCase):
                 runbook: {"id": runbook, "properties": {"state": "Published", "runtimeEnvironment": "Python-3.10",
                                                          "runbookType": "Python"}},
                 runbook + "/content": source[:-1] if role == "blob" else source,
-                schedule: {"id": schedule, "properties": {"isEnabled": True, "frequency": "OneTime", "timeZone": "UTC",
+                schedule: {"id": schedule, "properties": {"isEnabled": True, "frequency": "OneTime",
+                                                           "timeZone": "Etc/UTC" if role == "finalizer" else "UTC",
                                                            "startTime": starts.isoformat(), "nextRun": starts.isoformat()}},
                 account + "/jobSchedules": {"value": [{"id": link, "properties": {
                     "runbook": {"name": job["runbook"]}, "schedule": {"name": job["schedule"]}, "parameters": {},
@@ -186,6 +187,11 @@ class AzureScheduleReadbackTests(unittest.TestCase):
             with self.subTest(key=key), patch.dict(self.azure[schedule]["properties"], {key: value}):
                 with self.assertRaises(Inconclusive):
                     self.readback()
+        finalizer = self.plan["finalizer"]
+        schedule = finalizer["automation_account_id"] + "/schedules/" + finalizer["schedule"]
+        with patch.dict(self.azure[schedule]["properties"], {"nextRun": self.plan["blob"]["expires"]}):
+            with self.assertRaisesRegex(Inconclusive, "schedule is not enabled"):
+                self.readback()
         for end in (self.now - dt.timedelta(seconds=1), self.now + dt.timedelta(minutes=2)):
             with self.subTest(end=end), self.assertRaisesRegex(Inconclusive, "expired before completion"):
                 self.readback(now=iter((self.now, end)).__next__)

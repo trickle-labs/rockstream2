@@ -98,7 +98,7 @@ def verify_job(job, scope, subscription, source, starts):
     verify_id(resource, schedule_id)
     properties = field(resource, "properties")
     require(field(properties, "frequency") == "OneTime" and field(properties, "isEnabled") is True
-            and field(properties, "timeZone") == "UTC"
+            and field(properties, "timeZone") in ("UTC", "Etc/UTC")
             and provider_minute(field(properties, "startTime")) == starts
             and provider_minute(field(properties, "nextRun")) == starts, "schedule is not enabled at the expected instant")
 
