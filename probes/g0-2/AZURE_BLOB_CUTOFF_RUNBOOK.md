@@ -122,3 +122,9 @@ one link. Schedule windows and account ownership must stay fixed. Run the
 check again if its receipt expires or the owner changes an Azure resource.
 The receipt records what Azure exposes before launch. Keep the separate
 authorization, budget, ownership, and live cleanup evidence.
+
+## Observe the writer across cutoff
+
+Use the [disposable writer witness](AZURE_CUTOFF_WITNESS.md) before cutoff and
+again after the completed Blob job. It shares the existing private registration
+and verifies the exact scheduled job before issuing late requests.
