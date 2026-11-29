@@ -1,5 +1,6 @@
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -110,6 +111,82 @@ assert os.environ["ROCKSTREAM_G02_BACKEND"] == "silo"
                 result = supervise(self.directory, self.run_id, [sys.executable, "-c", "pass"], 1, limits)
                 self.assertEqual(result["journal"], {"state": "inconclusive", "reason": "invalid_input"})
                 child.assert_not_called()
+
+
+    def capture(self, program, limit, timeout=3):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        evidence = Path(os.path.realpath(temp.name))
+        result = supervise(self.directory, self.run_id, [sys.executable, "-c", program], timeout,
+                           evidence_directory=str(evidence), evidence_limit=limit)
+        return result, evidence
+
+    def test_evidence_captures_both_pipes_with_exact_bound_and_private_files(self):
+        program = """
+import os
+for _ in range(16):
+    os.write(2, b"err!" * 2048)
+    os.write(1, b"out!" * 2048)
+"""
+        result, evidence = self.capture(program, 131072)
+        self.assertEqual(result["process"], {"state": "exited", "returncode": 0})
+        self.assertEqual(result["evidence"], {"state": "complete", "stdout_bytes": 131072,
+                                              "stderr_bytes": 131072})
+        for name, value in (("stdout", b"out!"), ("stderr", b"err!")):
+            path = evidence / (name + ".bin")
+            self.assertEqual(path.read_bytes(), value * 32768)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(list(Path(self.directory).iterdir()), [])
+
+    def test_evidence_overflow_retains_only_bounded_prefix_and_reaps_writer(self):
+        for stream in (1, 2):
+            with self.subTest(stream=stream):
+                program = f"import os, time; os.write({stream}, b'x' * 17); time.sleep(60)"
+                result, evidence = self.capture(program, 16)
+                self.assertEqual(result["process"], {"state": "killed_after_evidence_failure", "returncode": -9})
+                name = "stdout" if stream == 1 else "stderr"
+                self.assertEqual(result["evidence"]["state"], "inconclusive")
+                self.assertEqual(result["evidence"]["reason"], "byte_limit_exceeded")
+                self.assertEqual(result["evidence"][name + "_bytes"], 16)
+                self.assertEqual((evidence / (name + ".bin")).read_bytes(), b"x" * 16)
+                self.assertEqual(result["cleanup"], "disabled")
+
+    def test_evidence_timeout_retains_observed_prefix_and_disclaims_completeness(self):
+        program = "import os, time; os.write(1, b'ready'); time.sleep(60)"
+        result, evidence = self.capture(program, 1024, timeout=0.5)
+        self.assertEqual(result["process"], {"state": "killed_after_timeout", "returncode": -9})
+        self.assertEqual(result["evidence"], {"state": "inconclusive", "reason": "timeout",
+                                              "stdout_bytes": 5, "stderr_bytes": 0})
+        self.assertEqual((evidence / "stdout.bin").read_bytes(), b"ready")
+
+    def test_evidence_capture_keeps_complete_output_from_signaled_writer(self):
+        program = "import os, signal; os.write(2, b'ready'); os.kill(os.getpid(), signal.SIGKILL)"
+        result, evidence = self.capture(program, 32)
+        self.assertEqual(result["process"], {"state": "signaled", "returncode": -9})
+        self.assertEqual(result["evidence"], {"state": "complete", "stdout_bytes": 0,
+                                              "stderr_bytes": 5})
+        self.assertEqual((evidence / "stderr.bin").read_bytes(), b"ready")
+
+    def test_evidence_refuses_journal_directory_or_existing_files_before_launch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            evidence = Path(os.path.realpath(directory))
+            sentinel = evidence / "stdout.bin"
+            sentinel.write_bytes(b"preserve")
+            with patch("journal_supervisor.subprocess.Popen") as child:
+                for candidate in (self.directory, str(evidence)):
+                    result = supervise(self.directory, self.run_id, [sys.executable, "-c", "pass"], 1,
+                                       evidence_directory=candidate, evidence_limit=16)
+                    self.assertEqual(result["process"]["state"], "not_started")
+                    self.assertEqual(result["evidence"]["state"], "inconclusive")
+                child.assert_not_called()
+            self.assertEqual(sentinel.read_bytes(), b"preserve")
+
+    def test_evidence_limit_requires_an_explicit_private_output_directory(self):
+        with patch("journal_supervisor.subprocess.Popen") as child:
+            result = supervise(self.directory, self.run_id, [sys.executable, "-c", "pass"], 1,
+                               evidence_limit=16)
+            self.assertEqual(result["journal"], {"state": "inconclusive", "reason": "invalid_input"})
+            child.assert_not_called()
 
 
 if __name__ == "__main__":

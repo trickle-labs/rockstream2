@@ -4,12 +4,17 @@ import argparse
 import json
 import math
 import os
+import selectors
 import signal
 import stat
 import subprocess
 import sys
+import time
+from contextlib import ExitStack
 
 from journal_status import Inconclusive, inspect, uuid4
+
+MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 
 
 def empty_pinned(directory):
@@ -27,7 +32,66 @@ def empty_pinned(directory):
         raise
 
 
-def supervise(directory, run_id, argv, timeout, worker_limits=None):
+def prepare_evidence(directory, journal_identity, stack):
+    fd, identity = empty_pinned(directory)
+    stack.callback(os.close, fd)
+    if identity == journal_identity:
+        raise Inconclusive("evidence and journal must be separate")
+    files = {}
+    for stream in ("stdout", "stderr"):
+        output = os.open(stream + ".bin", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                         0o600, dir_fd=fd)
+        stack.callback(os.close, output)
+        files[stream] = output
+    return fd, identity, files
+
+
+def drain_evidence(child, files, limit, deadline):
+    counts = dict.fromkeys(files, 0)
+    with selectors.DefaultSelector() as selected:
+        for stream in files:
+            selected.register(getattr(child, stream), selectors.EVENT_READ, stream)
+        while selected.get_map():
+            remaining_time = deadline - time.monotonic()
+            if remaining_time <= 0:
+                return "timeout"
+            for key, _ in selected.select(remaining_time):
+                stream = key.data
+                room = limit - counts[stream]
+                chunk = os.read(key.fd, min(64 * 1024, room + 1))
+                if not chunk:
+                    selected.unregister(key.fileobj)
+                    continue
+                saved = chunk[:room]
+                if os.write(files[stream], saved) != len(saved):
+                    raise OSError("short evidence write")
+                counts[stream] += len(saved)
+                if len(chunk) > room:
+                    return "byte_limit_exceeded"
+    return None
+
+
+def evidence_bytes(directory, fd, identity, files, limit):
+    current = os.stat(directory, follow_symlinks=False)
+    if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != identity:
+        raise Inconclusive("evidence directory binding changed")
+    counts = {}
+    for stream, output in files.items():
+        os.fsync(output)
+        held = os.fstat(output)
+        visible = os.stat(stream + ".bin", dir_fd=fd, follow_symlinks=False)
+        if ((visible.st_dev, visible.st_ino) != (held.st_dev, held.st_ino)
+                or not stat.S_ISREG(held.st_mode) or held.st_nlink != 1
+                or held.st_uid != os.geteuid() or held.st_mode & 0o077
+                or held.st_size > limit):
+            raise Inconclusive("evidence file binding changed")
+        counts[stream + "_bytes"] = held.st_size
+    os.fsync(fd)
+    return counts
+
+
+def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
+              evidence_directory=None, evidence_limit=None):
     result = {
         "process": {"state": "not_started"},
         "journal": {"state": "not_inspected"},
@@ -35,6 +99,11 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None):
         "provider_lifecycle": "unverified",
         "cleanup": "disabled",
     }
+    capture = evidence_directory is not None or evidence_limit is not None
+    if (capture and (not isinstance(evidence_directory, str) or not os.path.isabs(evidence_directory)
+                    or type(evidence_limit) is not int or not 0 < evidence_limit <= MAX_EVIDENCE_BYTES)):
+        result["journal"] = {"state": "inconclusive", "reason": "invalid_input"}
+        return result
     if (not uuid4(run_id) or not isinstance(argv, list) or not argv or
             not all(isinstance(item, str) and item for item in argv) or
             not isinstance(directory, str) or not os.path.isabs(directory) or
@@ -51,7 +120,14 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None):
     except (OSError, Inconclusive):
         result["journal"] = {"state": "inconclusive", "reason": "directory_unavailable_or_not_empty"}
         return result
+    stack = ExitStack()
     try:
+        if capture:
+            try:
+                evidence_fd, evidence_identity, outputs = prepare_evidence(evidence_directory, pinned, stack)
+            except (OSError, Inconclusive):
+                result["evidence"] = {"state": "inconclusive", "reason": "directory_unavailable_or_not_empty"}
+                return result
         env = {"PATH": os.defpath, "ROCKSTREAM_G02_BACKEND": "silo",
                "ROCKSTREAM_G02_RUN_ID": run_id, "ROCKSTREAM_G02_JOURNAL_DIR": directory}
         if worker_limits is not None:
@@ -61,16 +137,34 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None):
                 env["ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT"] = str(
                     worker_limits["response_bytes_per_attempt"])
         try:
-            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL, env=env)
+            sink = subprocess.PIPE if capture else subprocess.DEVNULL
+            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=sink, stderr=sink, env=env)
         except (OSError, ValueError):
+            if capture:
+                result["evidence"] = {"state": "inconclusive", "reason": "writer_not_launched"}
             result["process"] = {"state": "launch_failed"}
             result["journal"] = {"state": "inconclusive", "reason": "writer_not_launched"}
             return result
+        stop_reason = None
         try:
-            code = child.wait(timeout=timeout)
-            state = "exited" if code == 0 else "signaled" if code < 0 else "failed"
+            if capture:
+                stack.callback(child.stdout.close)
+                stack.callback(child.stderr.close)
+                deadline = time.monotonic() + timeout
+                stop_reason = drain_evidence(child, outputs, evidence_limit, deadline)
+                if stop_reason is None:
+                    code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            else:
+                code = child.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
+            stop_reason = "timeout"
+        except OSError:
+            if not capture:
+                raise
+            stop_reason = "capture_failed"
+        if stop_reason is not None:
+            if capture:
+                result["evidence"] = {"state": "inconclusive", "reason": stop_reason}
             try:
                 child.kill()
             except ProcessLookupError:
@@ -85,7 +179,18 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None):
                 result["process"] = {"state": "unreaped"}
                 result["journal"] = {"state": "not_inspected"}
                 return result
-            state = "killed_after_timeout" if code == -signal.SIGKILL else "failed"
+            if code == -signal.SIGKILL:
+                state = "killed_after_timeout" if stop_reason == "timeout" else "killed_after_evidence_failure"
+            else:
+                state = "failed"
+        else:
+            state = "exited" if code == 0 else "signaled" if code < 0 else "failed"
+        if capture:
+            evidence = result.setdefault("evidence", {"state": "complete"})
+            try:
+                evidence.update(evidence_bytes(evidence_directory, evidence_fd, evidence_identity, outputs, evidence_limit))
+            except (OSError, Inconclusive):
+                result["evidence"] = {"state": "inconclusive", "reason": "evidence_unavailable_or_changed"}
         result["process"] = {"state": state, "returncode": code}
         try:
             current = os.stat(directory, follow_symlinks=False)
@@ -98,17 +203,23 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None):
             result["journal"] = {"state": "inconclusive", "reason": "journal_or_directory_changed"}
         return result
     finally:
-        os.close(fd)
+        try:
+            stack.close()
+        finally:
+            os.close(fd)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--evidence-directory", help="separate, empty private output directory")
+    parser.add_argument("--evidence-limit", type=int, help="maximum captured bytes per stream")
     parser.add_argument("directory")
     parser.add_argument("run_id")
     parser.add_argument("timeout", type=float)
     parser.add_argument("writer", nargs=argparse.REMAINDER)
     args = parser.parse_args()
-    result = supervise(args.directory, args.run_id, args.writer, args.timeout)
+    result = supervise(args.directory, args.run_id, args.writer, args.timeout,
+                       evidence_directory=args.evidence_directory, evidence_limit=args.evidence_limit)
     print(json.dumps(result, sort_keys=True))
     return 2
 

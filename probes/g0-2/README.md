@@ -76,6 +76,18 @@ child, withholds a loopback server response until after the supervisor SIGKILLs
 and reaps it, and checks that the attempt remains unresolved while cleanup stays
 disabled. The trusted-directory contract above still applies.
 
+To preserve the writer's raw output, put
+`--evidence-directory DIR --evidence-limit BYTES` before the positional
+arguments. Use a separate, initially empty, owner-only directory. The
+supervisor creates private `stdout.bin` and `stderr.bin` files exclusively and
+drains both pipes within the writer's existing timeout. The cap applies to
+each stream and must be at most 8 MiB. On a cap breach, the supervisor preserves
+only the bounded prefixes, kills and reaps the direct child, and reports the
+evidence as inconclusive. A timeout, capture failure, or changed output binding
+also leaves evidence inconclusive. Capture reports byte counts separately from
+the journal and can contain sensitive writer data, so keep these files private.
+
+
 Azure support is an adapter for these exploratory probe modes, not a completed
 qualification harness. Before any cloud run, the requirements and resource
 policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
