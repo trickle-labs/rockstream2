@@ -88,6 +88,25 @@ group has no billing rows. After the campaign, allow for billing latency and
 collect the complete cost record at an authorized scope that remains visible
 after cleanup. The receipt represents one query result, and cannot establish
 that charges are final or account for charges outside the group.
+If the group has been deleted before delayed storage charges appear, a separately
+authorized owner with subscription-level Cost Management read access may run:
+
+```sh
+python3 probes/g0-2/azure_cost_evidence.py CONFIG.json FROM_UTC_DATE THROUGH_UTC_DATE COST_EVIDENCE.json --owner-authorized-subscription-history --expected-currency NOK
+```
+
+Replace `NOK` with the expected billing currency. This explicit option asserts
+the caller has separate owner authorization; the helper does not establish the
+caller's identity or grant access. The current group-scoped reader never expands
+its scope automatically. The subscription query has mandatory server-side
+`ResourceGroup` and `ResourceId` filters for the canonical run group and exact
+storage account; each returned row must match both, the requested dates, and the
+expected currency. Unsupported dimensions, no rows, continuation, or any
+mismatch are inconclusive; rejected responses are not retained. The result is
+only account-specific historical evidence, not a complete group cost record or
+proof that billing is final, and does not change campaign acceptance.
+[Cost Management filter dimensions](https://learn.microsoft.com/en-us/azure/cost-management-billing/costs/group-filter)
+
 [Azure Cost Management Query API](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage?view=rest-cost-management-2025-03-01)
 
 ## Containment and evidence
