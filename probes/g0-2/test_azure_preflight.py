@@ -1,0 +1,173 @@
+import copy
+import datetime as dt
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from azure_preflight import Inconclusive, SETTINGS, check, load_json
+
+NOW = dt.datetime(2026, 11, 29, 12, tzinfo=dt.timezone.utc)
+STAMP = "2026-11-29T12:00:00Z"
+SUB = "f8630753-f67d-4346-85ea-086f6f825ba4"
+ACCOUNT_ID = f"/subscriptions/{SUB}/resourceGroups/grove/providers/Microsoft.Storage/storageAccounts/grovetest2"
+
+
+def example():
+    config = {
+        "subscription_id": SUB, "resource_group": "grove", "account": "grovetest2",
+        "container": "rockstream-two", "region": "norwayeast", "kind": "StorageV2",
+        "sku": "Standard_ZRS", "access_tier": "Hot",
+        "primary_blob_endpoint": "https://grovetest2.blob.core.windows.net/",
+        "max_snapshot_age_seconds": 600,
+        "cleanup": {"scope": "prefix-only", "delete_container": False},
+        "settings": {key: False for key in SETTINGS},
+    }
+    account = {"id": ACCOUNT_ID, "name": "grovetest2", "location": "norwayeast", "kind": "StorageV2",
+               "sku": {"name": "Standard_ZRS"}, "properties": {"accessTier": "Hot",
+               "primaryEndpoints": {"blob": config["primary_blob_endpoint"]},
+               "immutableStorageWithVersioning": {"enabled": False}}}
+    service = {"id": ACCOUNT_ID + "/blobServices/default", "properties": {
+        "deleteRetentionPolicy": {"enabled": False}, "containerDeleteRetentionPolicy": {"enabled": False},
+        "isVersioningEnabled": False, "restorePolicy": {"enabled": False}}}
+    container = {"id": ACCOUNT_ID + "/blobServices/default/containers/rockstream-two", "properties": {
+        "immutableStorageWithVersioning": {"enabled": False},
+        "hasImmutabilityPolicy": False, "hasLegalHold": False}}
+    return config, {name: {"captured_at": STAMP, "resource": resource} for name, resource in
+                    (("account", account), ("service", service), ("container", container))}
+
+
+class AzurePreflightTests(unittest.TestCase):
+    def assert_inconclusive(self, config, snapshots):
+        with self.assertRaises(Inconclusive):
+            check(config, snapshots, NOW)
+
+    def test_exact_zrs_and_explicit_gzrs(self):
+        config, snapshots = example()
+        check(config, snapshots, NOW)
+        config["sku"] = "Standard_GZRS"
+        self.assert_inconclusive(config, snapshots)
+        snapshots["account"]["resource"]["sku"]["name"] = "Standard_GZRS"
+        check(config, snapshots, NOW)
+
+    def test_identity_and_configuration_must_match(self):
+        for name, path, value in (
+            ("account", ("id",), ACCOUNT_ID.replace(SUB, "00000000-0000-0000-0000-000000000000")),
+            ("account", ("name",), "otheraccount"),
+            ("account", ("location",), "westeurope"),
+            ("account", ("kind",), "BlobStorage"),
+            ("account", ("sku", "name"), "Standard_LRS"),
+            ("account", ("properties", "accessTier"), "Cool"),
+            ("account", ("properties", "primaryEndpoints", "blob"), "https://other.blob.core.windows.net/"),
+            ("service", ("id",), ACCOUNT_ID + "/blobServices/other"),
+            ("container", ("id",), ACCOUNT_ID + "/blobServices/default/containers/other"),
+        ):
+            with self.subTest(name=name, path=path):
+                config, snapshots = example()
+                item = snapshots[name]["resource"]
+                for key in path[:-1]:
+                    item = item[key]
+                item[path[-1]] = value
+                self.assert_inconclusive(config, snapshots)
+
+    def test_every_retention_setting_must_be_explicit_and_match(self):
+        for key, (name, *path) in SETTINGS.items():
+            for value in (True, None, 0):
+                with self.subTest(setting=key, value=value):
+                    config, snapshots = example()
+                    item = snapshots[name]["resource"]["properties"]
+                    for part in path[:-1]:
+                        item = item[part]
+                    item[path[-1]] = value
+                    self.assert_inconclusive(config, snapshots)
+            config, snapshots = example()
+            del config["settings"][key]
+            self.assert_inconclusive(config, snapshots)
+            config, snapshots = example()
+            item = snapshots[name]["resource"]["properties"]
+            for part in path[:-1]:
+                item = item[part]
+            del item[path[-1]]
+            self.assert_inconclusive(config, snapshots)
+            config, snapshots = example()
+            config["settings"][key] = True
+            self.assert_inconclusive(config, snapshots)
+
+    def test_container_soft_delete_can_be_enabled_only_with_safe_cleanup(self):
+        for enabled in (False, True):
+            config, snapshots = example()
+            config["settings"]["container_soft_delete"] = enabled
+            snapshots["service"]["resource"]["properties"]["containerDeleteRetentionPolicy"]["enabled"] = enabled
+            check(config, snapshots, NOW)
+            for bad in (None, {}, {"scope": "account", "delete_container": False},
+                        {"scope": "prefix-only", "delete_container": True},
+                        {"scope": "prefix-only", "delete_container": 0},
+                        {"scope": "prefix-only", "delete_container": False, "delete_account": True}):
+                altered = copy.deepcopy(config)
+                if bad is None:
+                    del altered["cleanup"]
+                else:
+                    altered["cleanup"] = bad
+                self.assert_inconclusive(altered, snapshots)
+
+    def test_missing_malformed_and_stale_snapshots_are_inconclusive(self):
+        config, snapshots = example()
+        for mutation in (
+            lambda b: b.pop("container"),
+            lambda b: b["account"]["resource"]["properties"].pop("primaryEndpoints"),
+            lambda b: b["service"].update(captured_at="2026-11-29T11:00:00Z"),
+            lambda b: b["service"].update(captured_at="2026-11-29T12:00:01Z"),
+            lambda b: b["service"].update(captured_at="bad"),
+            lambda b: b["container"].update(resource=[]),
+        ):
+            variant = copy.deepcopy(snapshots)
+            mutation(variant)
+            self.assert_inconclusive(config, variant)
+
+    def test_invalid_config_and_duplicate_json_keys_fail_closed(self):
+        config, snapshots = example()
+        for key, value in (("subscription_id", "bad"), ("account", "Bad"), ("container", "a--b"),
+                           ("sku", "Standard_LRS"), ("max_snapshot_age_seconds", True)):
+            altered = dict(config, **{key: value})
+            self.assert_inconclusive(altered, snapshots)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "duplicate.json"
+            path.write_text('{"name":"one","name":"two"}')
+            with self.assertRaises(Inconclusive):
+                load_json(path)
+
+    def test_cli_bad_json_is_inconclusive_without_echoing_input(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            snapshots = Path(directory) / "snapshots.json"
+            config.write_text('{"private_value":"should-not-appear"')
+            snapshots.write_text("{}")
+            program = Path(__file__).with_name("azure_preflight.py")
+            result = subprocess.run([sys.executable, str(program), str(config), str(snapshots)], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(json.loads(result.stdout)["result"], "inconclusive")
+            self.assertNotIn("should-not-appear", result.stdout + result.stderr)
+
+    def test_cli_matching_snapshot_passes_and_sku_mismatch_is_inconclusive(self):
+        config_data, snapshots_data = example()
+        now = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        for snapshot in snapshots_data.values():
+            snapshot["captured_at"] = now
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.json"
+            snapshots = Path(directory) / "snapshots.json"
+            config.write_text(json.dumps(config_data))
+            snapshots.write_text(json.dumps(snapshots_data))
+            program = Path(__file__).with_name("azure_preflight.py")
+            result = subprocess.run([sys.executable, str(program), str(config), str(snapshots)], capture_output=True, text=True)
+            self.assertEqual((result.returncode, json.loads(result.stdout)["result"]), (0, "pass"))
+            snapshots_data["account"]["resource"]["sku"]["name"] = "Standard_LRS"
+            snapshots.write_text(json.dumps(snapshots_data))
+            result = subprocess.run([sys.executable, str(program), str(config), str(snapshots)], capture_output=True, text=True)
+            self.assertEqual((result.returncode, json.loads(result.stdout)["result"]), (2, "inconclusive"))
+
+
+if __name__ == "__main__":
+    unittest.main()
