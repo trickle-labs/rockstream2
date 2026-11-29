@@ -19,22 +19,35 @@ def _number(value):
 
 
 def validate_plan(plan):
-    require(isinstance(plan, dict) and set(plan) == {"version", "run_id", "max_attempts", "max_body_bytes", "workers"}, "invalid worker plan")
-    require(type(plan["version"]) is int and plan["version"] == 1 and uuid4(plan["run_id"]), "invalid run ID or version")
-    require(_number(plan["max_attempts"]) and _number(plan["max_body_bytes"]), "invalid campaign limit")
+    require(isinstance(plan, dict) and type(plan.get("version")) is int and plan["version"] in (1, 2)
+            and uuid4(plan.get("run_id")), "invalid run ID or version")
+    plan_fields = {"version", "run_id", "max_attempts", "max_body_bytes", "workers"}
+    worker_fields = {"id", "attempts", "body_bytes"}
+    if plan["version"] == 2:
+        plan_fields.add("max_response_bytes")
+        worker_fields.add("response_bytes_per_attempt")
+    require(set(plan) == plan_fields, "invalid worker plan")
+    max_response_bytes = plan.get("max_response_bytes", 0)
+    require(_number(plan["max_attempts"]) and _number(plan["max_body_bytes"])
+            and _number(max_response_bytes), "invalid campaign limit")
     workers = plan["workers"]
     require(isinstance(workers, list) and 1 <= len(workers) <= MAX_WORKERS, "invalid worker count")
-    attempts = body_bytes = 0
+    attempts = body_bytes = response_bytes = 0
     ids = []
     for worker in workers:
-        require(isinstance(worker, dict) and set(worker) == {"id", "attempts", "body_bytes"}, "invalid worker")
-        require(uuid4(worker["id"]) and _number(worker["attempts"]) and _number(worker["body_bytes"]), "invalid worker allotment")
+        require(isinstance(worker, dict) and set(worker) == worker_fields, "invalid worker")
+        response_per_attempt = worker.get("response_bytes_per_attempt", 0)
+        require(uuid4(worker["id"]) and _number(worker["attempts"]) and _number(worker["body_bytes"])
+                and _number(response_per_attempt), "invalid worker allotment")
         ids.append(worker["id"])
         attempts += worker["attempts"]
         body_bytes += worker["body_bytes"]
-        require(attempts <= MAX_U64 and body_bytes <= MAX_U64, "worker totals overflow")
+        response_bytes += worker["attempts"] * response_per_attempt
+        require(attempts <= MAX_U64 and body_bytes <= MAX_U64 and response_bytes <= MAX_U64,
+                "worker totals overflow")
     require(ids == sorted(set(ids)), "worker IDs must be unique and sorted")
-    require(attempts <= plan["max_attempts"] and body_bytes <= plan["max_body_bytes"], "worker allotments exceed campaign limits")
+    require(attempts <= plan["max_attempts"] and body_bytes <= plan["max_body_bytes"]
+            and response_bytes <= max_response_bytes, "worker allotments exceed campaign limits")
 
 
 def _encoded(value):
@@ -161,7 +174,7 @@ def reserve_worker(directory, run_id, worker_id, anchor):
                     and hashlib.sha256(payload).hexdigest() == expected_plan_sha256, "worker plan changed or run mismatch")
             worker = next((item for item in plan["workers"] if item["id"] == worker_id), None)
             require(worker is not None, "worker is not predeclared")
-            ticket = {"version": 1, "run_id": run_id, "plan_sha256": expected_plan_sha256, "worker": worker}
+            ticket = {"version": plan["version"], "run_id": run_id, "plan_sha256": expected_plan_sha256, "worker": worker}
             _binding(directory, fd)
             _create(fd, f"worker-{worker_id}.ticket", _encoded(ticket))
             _binding(directory, fd)

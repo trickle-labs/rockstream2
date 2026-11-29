@@ -40,8 +40,10 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None):
             not isinstance(directory, str) or not os.path.isabs(directory) or
             type(timeout) not in (float, int) or not math.isfinite(timeout) or not 0 < timeout <= 120 or
             (worker_limits is not None and (not isinstance(worker_limits, dict) or
-             set(worker_limits) != {"attempts", "body_bytes"} or any(
-                 type(value) is not int or not 0 <= value < 2**64 for value in worker_limits.values())))):
+             set(worker_limits) not in ({"attempts", "body_bytes"},
+                                        {"attempts", "body_bytes", "response_bytes_per_attempt"}) or
+             any(type(value) is not int or not 0 <= value < 2**64 for value in worker_limits.values()) or
+             worker_limits["attempts"] * worker_limits.get("response_bytes_per_attempt", 0) >= 2**64))):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_input"}
         return result
     try:
@@ -55,6 +57,9 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None):
         if worker_limits is not None:
             env["ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS"] = str(worker_limits["attempts"])
             env["ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES"] = str(worker_limits["body_bytes"])
+            if "response_bytes_per_attempt" in worker_limits:
+                env["ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT"] = str(
+                    worker_limits["response_bytes_per_attempt"])
         try:
             child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, env=env)

@@ -34,8 +34,9 @@ class LocalWorkerLauncherTests(unittest.TestCase):
         config, snapshots = fixture(self.now)
         with patch("watchdog_schedule.capture", return_value=snapshots):
             register(self.registration, config, LEASE, stamp(self.now + dt.timedelta(seconds=60)), now=self.now)
-        self.anchor = create_plan(self.allocation, {"version": 1, "run_id": RUN, "max_attempts": 7,
-            "max_body_bytes": 13, "workers": [{"id": self.worker, "attempts": 7, "body_bytes": 13}]})
+        self.plan = {"version": 1, "run_id": RUN, "max_attempts": 7,
+                     "max_body_bytes": 13, "workers": [{"id": self.worker, "attempts": 7, "body_bytes": 13}]}
+        self.anchor = create_plan(self.allocation, self.plan)
         script = "import json,os,sys;open(sys.argv[1],'w').write(json.dumps(dict(os.environ)))"
         self.argv = [sys.executable, "-c", script, str(self.output)]
 
@@ -54,6 +55,7 @@ class LocalWorkerLauncherTests(unittest.TestCase):
         self.assertEqual(env["ROCKSTREAM_G02_BACKEND"], "silo")
         self.assertEqual(env["ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS"], "7")
         self.assertEqual(env["ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES"], "13")
+        self.assertNotIn("ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT", env)
         self.assertTrue(all(key not in env for key in secrets))
         self.assertTrue((Path(self.allocation) / f"launch-{self.worker}.intent").is_file())
         self.assertTrue((Path(self.allocation) / f"worker-{self.worker}.ticket").is_file())
@@ -72,6 +74,18 @@ class LocalWorkerLauncherTests(unittest.TestCase):
         self.assertNotEqual(restarted.returncode, 0)
         self.assertIn(b"already consumed", restarted.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_v2_response_allowance_reaches_real_local_child(self):
+        self.allocation += "-v2"
+        os.mkdir(self.allocation, 0o700)
+        plan = {**self.plan, "version": 2, "max_response_bytes": 119,
+                "workers": [{**self.plan["workers"][0], "response_bytes_per_attempt": 17}]}
+        self.anchor = create_plan(self.allocation, plan)
+        key = "ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT"
+        with patch.dict(os.environ, {key: "180"}):
+            result = self.invoke()
+        self.assertEqual(result["process"]["state"], "exited")
+        self.assertEqual(json.loads(self.output.read_text())[key], "17")
 
     def test_reservation_failure_and_incomplete_intent_never_launch(self):
         with patch("local_worker_launcher.reserve_worker", side_effect=Inconclusive("failed")), \

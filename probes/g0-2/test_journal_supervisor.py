@@ -102,6 +102,15 @@ assert os.environ["ROCKSTREAM_G02_BACKEND"] == "silo"
                 self.assertEqual(result["process"]["state"], "not_started")
                 self.assertEqual(result["cleanup"], "disabled")
 
+    def test_invalid_response_allowance_does_not_launch(self):
+        for response_per_attempt in (True, -1, 2**63):
+            with self.subTest(response_per_attempt=response_per_attempt), \
+                    patch("journal_supervisor.subprocess.Popen") as child:
+                limits = {"attempts": 2, "body_bytes": 13, "response_bytes_per_attempt": response_per_attempt}
+                result = supervise(self.directory, self.run_id, [sys.executable, "-c", "pass"], 1, limits)
+                self.assertEqual(result["journal"], {"state": "inconclusive", "reason": "invalid_input"})
+                child.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
