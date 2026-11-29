@@ -1,0 +1,116 @@
+# Azure Automation empty-group cleanup drill
+
+Run this drill in the owner-approved nonproduction subscription before
+provisioning billable test storage. The target is a freshly created
+`rockstream-g02-<UUID>` group with the matching run tags and a complete empty
+inventory. Record its successful creation receipt and creation time in UTC.
+Use a separate disposable group for the Automation account so it can execute
+and retain evidence while deleting the target. Keep both groups under exclusive
+management and never recreate a name during the drill. Cleanup never applies to
+any existing account or group.
+
+The owner uses their signed-in Azure CLI for setup and final verification.
+Create the new Automation account with a system-assigned managed identity. Its
+readback must show the `Free` SKU before you schedule anything. Free quota
+exhaustion leaves the drill inconclusive. Do not upgrade automatically. Verify
+the `Python-3.10` runtime exists in the new account before upload.
+[Automation account API](https://learn.microsoft.com/en-us/rest/api/automation/automation-account/create-or-update?view=rest-automation-2024-10-23) ·
+[Managed identities](https://learn.microsoft.com/en-us/azure/automation/enable-managed-identity-for-automation) ·
+[Free quota behavior](https://learn.microsoft.com/en-us/azure/automation/troubleshoot/runbooks#scenario-runbook-job-fails-because-allocated-quota-was-exceeded)
+
+## Install and arm
+
+Set these shell variables from the two freshly created groups and the verified
+Automation account. `SUBSCRIPTION`, `RUN`, `REGION`, and `CREATED` identify
+the drill target. `AUTOMATION_URL` identifies the new Automation account on
+`https://management.azure.com`, without a query. `AUTOMATION_REGION` identifies
+the Automation account's region. Set `START` sufficiently far ahead to complete an
+upload and ARM readback, and at least five minutes ahead when registering the
+schedule. `EXPIRES` must be after `START` and within 24 hours of `CREATED`.
+Use UTC timestamps in `YYYY-MM-DDTHH:MM:SSZ` form. Work in a private directory
+for evidence and use approved, verified repository source.
+
+Create a new custom role whose assignable scopes contain only
+`/subscriptions/$SUBSCRIPTION/resourceGroups/rockstream-g02-$RUN`. Grant its
+three actions to the new Automation account's identity at that exact group
+scope. Leave data actions empty. Retain the assignment and definition IDs for
+final cleanup.
+
+- `Microsoft.Resources/subscriptions/resourceGroups/read`
+- `Microsoft.Resources/subscriptions/resourceGroups/resources/read`
+- `Microsoft.Resources/subscriptions/resourceGroups/delete`
+
+Verify the assignment and ensure the identity has no broader grants. Stop if the
+owner cannot set this scope. Azure group DELETE cascades to children and offers
+no documented generation precondition. The runbook checks the complete empty
+inventory immediately before DELETE. Only the owner may manage that group, and
+it must remain empty from creation through deletion.
+[Azure custom roles](https://learn.microsoft.com/en-us/azure/role-based-access-control/custom-roles) ·
+[Resource group DELETE API](https://learn.microsoft.com/en-us/rest/api/resources/resource-groups/delete)
+
+Run the following in stages from the repository root. Check each command result
+before continuing. `EVIDENCE_DIR` is a fresh private directory.
+
+```sh
+umask 077
+api='api-version=2024-10-23'
+book=G02EmptyDrillCleanup
+book_url="$AUTOMATION_URL/runbooks/$book"
+
+python3 probes/g0-2/azure_empty_group_watchdog.py --render \
+  "$SUBSCRIPTION" "$RUN" "$REGION" "$CREATED" "$START" "$EXPIRES" \
+  > "$EVIDENCE_DIR/runbook.py"
+
+az rest --method put --subscription "$SUBSCRIPTION" --url "$book_url?$api" \
+  --body "{\"location\":\"$AUTOMATION_REGION\",\"properties\":{\"runbookType\":\"Python3\",\"runtimeEnvironment\":\"Python-3.10\",\"logVerbose\":false,\"logProgress\":false}}" \
+  --output json
+
+az rest --method put --subscription "$SUBSCRIPTION" --url "$book_url/draft/content?$api" \
+  --headers Content-Type=text/plain --body "@$EVIDENCE_DIR/runbook.py"
+```
+
+Draft upload and publish are asynchronous. After draft upload, read back the
+draft and compare bytes before publishing. Wait for the published state, then
+read back the published source and compare again. Check comparison exit status.
+
+```sh
+az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url/draft/content?$api" \
+  --output-file "$EVIDENCE_DIR/draft.py"
+cmp "$EVIDENCE_DIR/runbook.py" "$EVIDENCE_DIR/draft.py"
+az rest --method post --subscription "$SUBSCRIPTION" --url "$book_url/publish?$api"
+az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url?$api" \
+  --query '{state:properties.state,runtime:properties.runtimeEnvironment}' --output json
+az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url/content?$api" \
+  --output-file "$EVIDENCE_DIR/published.py"
+cmp "$EVIDENCE_DIR/runbook.py" "$EVIDENCE_DIR/published.py"
+```
+
+Create one UTC schedule and link it with a fresh `LINK_UUID`. Retain the returned
+schedule and link, and re-read both to verify the intended association. Set up
+no other trigger, and do not start the job manually.
+
+```sh
+schedule=G02EmptyDrillCleanupOnce
+az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/schedules/$schedule?$api" \
+  --body "{\"name\":\"$schedule\",\"properties\":{\"frequency\":\"OneTime\",\"timeZone\":\"UTC\",\"startTime\":\"$START\"}}" \
+  --output json
+az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/jobSchedules/$LINK_UUID?$api" \
+  --body "{\"properties\":{\"runbook\":{\"name\":\"$book\"},\"schedule\":{\"name\":\"$schedule\"}}}" \
+  --output json
+```
+
+[Runbook upload API](https://learn.microsoft.com/en-us/rest/api/automation/runbook-draft/replace-content?view=rest-automation-2024-10-23) ·
+[Runbook publish API](https://learn.microsoft.com/en-us/rest/api/automation/runbook/publish?view=rest-automation-2024-10-23) ·
+[Schedule link API](https://learn.microsoft.com/en-us/rest/api/automation/job-schedule/create?view=rest-automation-2024-10-23)
+
+## Observe and clean up
+
+Stop the test process and let the one-time schedule fire. Capture the job
+metadata and output from Azure. The job sends at most one DELETE, and
+`delete_accepted` records acceptance only. From a separate authorized read
+session, verify a typed `ResourceGroupNotFound` for the drill target after the
+scheduled job and continued existence of a separate, owner-created disposable
+control group. A timeout, 403, or failed or late job leaves the drill
+inconclusive. Remove only the dedicated drill assets, disposable control, and
+custom role after retaining the results. Revalidate the actual campaign
+schedule, Blob containment, and billing evidence before test storage is seeded.
