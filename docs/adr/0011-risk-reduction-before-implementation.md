@@ -49,6 +49,32 @@ completed with the stated witnesses and controls. The model still abstracts the
 object graph, namespace acquisition, data bytes and durable storage protocol;
 this observation does not qualify an implementation or approve the G0.3 gate.
 
+## G0.3 bounded model decision
+
+**Verdict: pass for the bounded protocol-model scope.** The model merged in
+[PR #44](https://github.com/trickle-labs/rockstream2/pull/44) has SHA-256
+`4f052d1c73d18bce4331ab64c0706ac0bd7b0d8e50a81f12b252b1cc1c772650`;
+its checker has SHA-256
+`a7e585923d4861340f313efcb30ef898a741e0edf9ee1385cfe9ec775ec4e234`.
+The [full campaign record](../../evidence/g0-3/README.md) preserves its
+commands, environment, traces and earlier failed bounds. The checker passed
+the three invariants through 16 steps, witnessed 64 observations and detected
+58 deliberate negative controls; selected witnesses and controls use up to 19
+steps. Independent agents audited the campaign and reviewed the model's stated
+abstractions for this bounded decision. The actual merged revision
+`8986733ef087fa6fda3fa51b21cab025d5924420` passed the
+[fast integration check](https://github.com/trickle-labs/rockstream2/actions/runs/46236683098).
+
+The model represents lost responses as delayed reconciliation, and GC as one
+logical object and pin with abstract age and deletion state. It does not prove
+real crash recovery, provider behavior, physical deletion or an unbounded
+protocol. Some negative controls combine guard bypasses; their witnesses do not
+isolate each guard. The model's [full limitations](../../models/g0/README.md)
+and the historical observations above remain part of this decision. This is
+not a storage-layout choice or qualification of the G0 milestone, G2, a
+provider, or a release. Human review of the completed milestone remains
+separate.
+
 ## G0.1 observation (inconclusive)
 
 The initial workspace, frozen W1-G fixture, independent batch and PostgreSQL
