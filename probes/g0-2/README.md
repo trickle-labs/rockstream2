@@ -81,6 +81,8 @@ qualification harness. Before any cloud run, the requirements and resource
 policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
 still apply, including predeclared budgets and independent cleanup. This adapter
 does not provide a watchdog, cleanup, cost accounting, or resource verification.
+See the [disposable Azure environment](disposable-azure.md) for the separate
+container approach and its provider evidence requirements.
 
 A standalone fake-transport regression checks the pinned Azure adapter's copy
 response handling without contacting Azure:
@@ -144,12 +146,14 @@ The nonsecret frozen config explicitly records `subscription_id`,
 `resource_group`, `account`, `container`, canonical Azure `region` (for example
 `norwayeast`), `kind` (`StorageV2`), `sku` (`Standard_ZRS` or `Standard_GZRS`),
 `access_tier` (`Hot`), `primary_blob_endpoint` (the account's public Azure
-Blob HTTPS endpoint), and `max_snapshot_age_seconds` (1–3600). Its `cleanup`
-object must be exactly `{"scope":"prefix-only","delete_container":false}`:
-this checker does not implement cleanup, and a separate watchdog must enforce
-that scope. Its `settings` object must explicitly contain each field below.
-`container_soft_delete` may be either boolean when it matches the snapshot;
-all other fields must be `false`:
+Blob HTTPS endpoint), and `max_snapshot_age_seconds` (1–3600). The existing
+account uses `{"scope":"prefix-only","delete_container":false}` for `cleanup`.
+The [disposable Azure profile](disposable-azure.md) uses
+`{"scope":"disposable-container","delete_container":true}`. The checker only
+compares evidence. A separate watchdog enforces the selected cleanup scope.
+The `settings` object must explicitly contain each field below.
+The owner-account profile permits either `container_soft_delete` value when it
+matches the snapshot. All other fields must be `false`:
 
 ```json
 {
@@ -164,9 +168,12 @@ all other fields must be `false`:
 }
 ```
 
-Container soft delete may remain enabled because the owner-designated container
-is preserved. Blob soft delete and versioning remain disallowed by this
-preflight because deleting a run prefix would otherwise leave retained data.
+Container soft delete may remain enabled for the preserved owner container.
+The disposable profile instead requires every listed setting to be `false`,
+including container soft delete. It also verifies exact run-derived resource
+names, the run and purpose tags on the account, and explicit disabling of Shared
+Key and blob public access. It does not prove that the scope was newly created
+for this run, so preserve the provisioning records separately.
 
 The snapshot bundle has three keys, `account`, `service`, and `container`. Each
 contains `captured_at` as a UTC ISO-8601 timestamp ending in `Z`, and `resource`
@@ -415,6 +422,23 @@ independent expected value 15 after writable reopen. Negative controls produce
 105 from the unregistered checkpoint and 13 from the stale owner's delta.
 This is a bounded sequential takeover diagnostic, not a concurrent ownership
 protocol, crash interleaving, or provider qualification.
+
+The `dispatch_cap` connector in the [test-only SAS writer](SAS_WRITER.md)
+provides a per-worker allotment for
+HTTP dispatch attempts and declared request-body bytes. Admission is atomic
+across services sharing one budget; rejected requests do not reach the wrapped
+transport or consume allowance. An admitted request consumes its full allowance
+even when transport fails or is cancelled. The byte count is the declared body
+length, not response, wire or billed bytes. This connector is not wired into
+Azure or the local runner and does not authorize a cloud run. A caller must put
+it inside the mutation journal and outside the metrics and one-shot transport,
+so failed journal intents and budget rejections do not become transport attempts.
+A rejected mutation may leave a journal intent unresolved; that is not proof of
+provider quiescence. This process-local budget cannot survive a restart. A
+future supervisor must reserve disjoint attempt and byte allotments per worker,
+never reissue an allotment after a crash, and account for every worker and
+cleanup allowance against the campaign limit before launch. It must separately
+bound costs and response traffic and prove cleanup; this primitive does not.
 
 The synthetic mode also prints one `HTTP_SYNTHETIC_AGGREGATE` line from the
 actual object-store HTTP connector. It counts calls to its HTTP service,

@@ -114,6 +114,43 @@ class AzurePreflightTests(unittest.TestCase):
                     altered["cleanup"] = bad
                 self.assert_inconclusive(altered, snapshots)
 
+    def test_disposable_cleanup_requires_exact_tagged_run_resources(self):
+        config, snapshots = example()
+        run = "36a4a6ed-0ce8-478c-a831-655d9b187bdd"
+        name = "rockstream-g02-" + run
+        account = "rockstreamg0236a4a6ed0ce"
+        config.update(run_id=run, resource_group=name, container=name, account=account,
+                      primary_blob_endpoint=f"https://{account}.blob.core.windows.net/",
+                      cleanup={"scope": "disposable-container", "delete_container": True})
+        account_id = f"/subscriptions/{SUB}/resourceGroups/{name}/providers/Microsoft.Storage/storageAccounts/{account}"
+        account_body = snapshots["account"]["resource"]
+        account_body.update(id=account_id, name=account, tags={"purpose": "rockstream-g02", "run": run})
+        account_body["properties"].update(allowSharedKeyAccess=False, allowBlobPublicAccess=False,
+                                          primaryEndpoints={"blob": config["primary_blob_endpoint"]})
+        snapshots["service"]["resource"]["id"] = account_id + "/blobServices/default"
+        snapshots["container"]["resource"]["id"] = account_id + "/blobServices/default/containers/" + name
+        check(config, snapshots, NOW)
+
+        for key, value in (("account", "grovetest3"), ("resource_group", "grove"),
+                           ("container", "rockstream-two"), ("run_id", run.upper()),
+                           ("run_id", run.replace("-478c-", "-178c-"))):
+            with self.subTest(key=key, value=value):
+                altered = dict(config, **{key: value})
+                if key == "account":
+                    altered["primary_blob_endpoint"] = f"https://{value}.blob.core.windows.net/"
+                self.assert_inconclusive(altered, snapshots)
+        for field_name, section, value in (("purpose", "tags", "other"), ("run", "tags", None),
+                                           ("allowSharedKeyAccess", "properties", True),
+                                           ("allowBlobPublicAccess", "properties", 0)):
+            with self.subTest(field=field_name):
+                altered = copy.deepcopy(snapshots)
+                altered["account"]["resource"][section][field_name] = value
+                self.assert_inconclusive(config, altered)
+        snapshots["service"]["resource"]["properties"]["containerDeleteRetentionPolicy"]["enabled"] = True
+        self.assert_inconclusive(config, snapshots)
+        config["settings"]["container_soft_delete"] = True
+        self.assert_inconclusive(config, snapshots)
+
     def test_missing_malformed_and_stale_snapshots_are_inconclusive(self):
         config, snapshots = example()
         for mutation in (

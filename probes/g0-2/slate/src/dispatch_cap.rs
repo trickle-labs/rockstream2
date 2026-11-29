@@ -1,0 +1,237 @@
+//! Process-local worker allotment; not a restart-safe campaign-wide budget.
+
+use async_trait::async_trait;
+use slatedb::object_store::{
+    client::{
+        ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
+        HttpResponse, HttpService,
+    },
+    Result,
+};
+use std::{
+    io,
+    sync::{Arc, Mutex},
+};
+
+#[derive(Debug)]
+pub struct DispatchBudget {
+    max_attempts: u64,
+    max_body_bytes: u64,
+    used: Mutex<(u64, u64)>,
+}
+
+impl DispatchBudget {
+    pub fn new(max_attempts: u64, max_body_bytes: u64) -> Self {
+        Self {
+            max_attempts,
+            max_body_bytes,
+            used: Mutex::new((0, 0)),
+        }
+    }
+
+    fn reserve(&self, bytes: u64) -> std::result::Result<(), HttpError> {
+        let denied = || {
+            HttpError::new(
+                HttpErrorKind::Unknown,
+                io::Error::other("dispatch allotment unavailable or exhausted"),
+            )
+        };
+        let mut used = self.used.lock().map_err(|_| denied())?;
+        let attempts = used
+            .0
+            .checked_add(1)
+            .filter(|n| *n <= self.max_attempts)
+            .ok_or_else(denied)?;
+        let bytes = used
+            .1
+            .checked_add(bytes)
+            .filter(|n| *n <= self.max_body_bytes)
+            .ok_or_else(denied)?;
+        *used = (attempts, bytes);
+        Ok(())
+    }
+}
+
+#[derive(Debug)]
+pub struct CappedConnector {
+    pub inner: Arc<dyn HttpConnector>,
+    pub budget: Arc<DispatchBudget>,
+}
+
+impl HttpConnector for CappedConnector {
+    fn connect(&self, options: &ClientOptions) -> Result<HttpClient> {
+        Ok(HttpClient::new(CappedService {
+            inner: self.inner.connect(options)?,
+            budget: self.budget.clone(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct CappedService {
+    inner: HttpClient,
+    budget: Arc<DispatchBudget>,
+}
+
+#[async_trait]
+impl HttpService for CappedService {
+    async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        let bytes = u64::try_from(request.body().content_length()).map_err(|_| {
+            HttpError::new(
+                HttpErrorKind::Unknown,
+                io::Error::other("request body length exceeds allotment"),
+            )
+        })?;
+        self.budget.reserve(bytes)?;
+        // Admitted requests remain charged even if transport fails or is cancelled.
+        self.inner.execute(request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[derive(Debug)]
+    struct Fake(Arc<AtomicU64>);
+    impl HttpConnector for Fake {
+        fn connect(&self, _: &ClientOptions) -> Result<HttpClient> {
+            Ok(HttpClient::new(FakeService(self.0.clone())))
+        }
+    }
+    #[derive(Debug)]
+    struct FakeService(Arc<AtomicU64>);
+    #[async_trait]
+    impl HttpService for FakeService {
+        async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Err(HttpError::new(
+                HttpErrorKind::Unknown,
+                io::Error::other("fake transport failure"),
+            ))
+        }
+    }
+    fn request(len: usize) -> HttpRequest {
+        HttpRequest::new(vec![0; len].into())
+    }
+    fn client(budget: Arc<DispatchBudget>, calls: Arc<AtomicU64>) -> HttpClient {
+        CappedConnector {
+            inner: Arc::new(Fake(calls)),
+            budget,
+        }
+        .connect(&ClientOptions::new())
+        .unwrap()
+    }
+    #[tokio::test]
+    async fn denied_bytes_do_not_consume_an_attempt_and_transport_failure_does() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let budget = Arc::new(DispatchBudget::new(2, 3));
+        let a = client(budget.clone(), calls.clone());
+        let b = client(budget.clone(), calls.clone());
+        assert!(a.execute(request(4)).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(a.execute(request(2)).await.is_err());
+        assert!(b.execute(request(2)).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(b.execute(request(1)).await.is_err());
+        assert!(a.execute(request(0)).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*budget.used.lock().unwrap(), (2, 3));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_attempts_share_one_exact_allotment() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let budget = Arc::new(DispatchBudget::new(7, 7));
+        let client = Arc::new(client(budget.clone(), calls.clone()));
+        let barrier = Arc::new(tokio::sync::Barrier::new(100));
+        let tasks = (0..100).map(|_| {
+            let client = client.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                client.execute(request(1)).await
+            })
+        });
+        let results = futures_util::future::join_all(tasks).await;
+        assert!(results.into_iter().all(|result| result.unwrap().is_err()));
+        assert_eq!(calls.load(Ordering::SeqCst), 7);
+        assert_eq!(*budget.used.lock().unwrap(), (7, 7));
+    }
+    #[test]
+    fn overflow_and_poison_fail_closed() {
+        let budget = DispatchBudget::new(u64::MAX, u64::MAX);
+        *budget.used.lock().unwrap() = (u64::MAX, 0);
+        assert!(budget.reserve(0).is_err());
+        *budget.used.lock().unwrap() = (0, u64::MAX);
+        assert!(budget.reserve(1).is_err());
+        assert_eq!(*budget.used.lock().unwrap(), (0, u64::MAX));
+        let poisoned = Arc::new(DispatchBudget::new(1, 1));
+        let other = poisoned.clone();
+        assert!(std::thread::spawn(move || {
+            let _guard = other.used.lock().unwrap();
+            panic!("poison test");
+        })
+        .join()
+        .is_err());
+        assert!(poisoned.reserve(0).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejected_requests_do_not_reach_metrics_or_transport() {
+        let metrics = Arc::new(crate::http_metrics::HttpMetrics::default());
+        let calls = Arc::new(AtomicU64::new(0));
+        let budget = Arc::new(DispatchBudget::new(0, 100));
+        let counted = crate::http_metrics::CountingConnector {
+            inner: Arc::new(Fake(calls.clone())),
+            metrics: metrics.clone(),
+        };
+        let capped = CappedConnector {
+            inner: Arc::new(counted),
+            budget: budget.clone(),
+        };
+        let client = capped.connect(&ClientOptions::new()).unwrap();
+        assert!(client.execute(request(5)).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(*budget.used.lock().unwrap(), (0, 0));
+        assert_eq!(
+            metrics
+                .class_snapshot()
+                .iter()
+                .map(|c| c.attempts)
+                .sum::<u64>(),
+            0
+        );
+    }
+    #[tokio::test]
+    async fn rejected_journal_intent_does_not_consume_allotment() {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("dispatch-cap-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let journal =
+            Arc::new(super::super::MutationJournal::create(&dir, uuid::Uuid::new_v4()).unwrap());
+        let moved = dir.with_extension("moved");
+        std::fs::rename(&dir, &moved).unwrap();
+        let calls = Arc::new(AtomicU64::new(0));
+        let budget = Arc::new(DispatchBudget::new(1, 10));
+        let capped = CappedConnector {
+            inner: Arc::new(Fake(calls.clone())),
+            budget: budget.clone(),
+        };
+        let guarded = super::super::JournalConnector {
+            inner: Arc::new(capped),
+            journal,
+            force_ambiguous: false,
+        };
+        let client = guarded.connect(&ClientOptions::new()).unwrap();
+        let mut req = request(5);
+        *req.method_mut() = "PUT".parse().unwrap();
+        *req.uri_mut() = "https://example.invalid/object?sig=secret".parse().unwrap();
+        assert!(client.execute(req).await.is_err());
+        assert_eq!(*budget.used.lock().unwrap(), (0, 0));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_dir_all(moved).unwrap();
+    }
+}
