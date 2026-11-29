@@ -189,6 +189,9 @@ def slate_recovery(binary):
     overlay = recover("overlay", "overlay")
     expect((overlay.returncode, overlay.stdout), (0, b"OVERLAY-CHECKPOINT\n"),
            f"overlay registration: {overlay.stderr!r}")
+    exact_parent = recover("exact-parent", "exact-parent")
+    expect((exact_parent.returncode, exact_parent.stdout), (0, b"EXACT-PARENT\n"),
+           f"exact-parent recovery: {exact_parent.stderr!r}")
     expect_probe_isolation()
     kill_at_ready("w1g-crash", "w1g-crash")
     recovered = recover("w1g-crash", "w1g-recover")
