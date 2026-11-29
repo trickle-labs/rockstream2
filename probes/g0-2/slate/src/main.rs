@@ -121,7 +121,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("pure crash diagnostic is local-only".into());
     }
     #[cfg(not(test))]
-    if mode.starts_with("layout-") && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure") {
+    if mode.starts_with("layout-")
+        && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    {
         return Err("layout comparison is disabled on Azure until copy completion is safe".into());
     }
     let store = store_from_env(

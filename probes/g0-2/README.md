@@ -314,8 +314,8 @@ comparison against its disposable object server, using the isolated run prefix.
 The local runner also prepares a separate intact copy of the same W1-G dataset,
 then opens each layout in a fresh process and checks all rows at the same frozen
 cut 3 before measuring. The pure index retains four published keyed versions and
-a stale attempt; the hybrid working index is recovered through cut 3 and retains
-its cut-0 checkpoint and four immutable deltas separately. Those physical states
+a stale attempt; the hybrid has a recovered cut-3 clone and retains its dirty
+working index, cut-0 checkpoint and four immutable deltas separately. Those physical states
 differ, so this does not establish equivalent retained-byte or idle costs. It reports
 HTTP service-call attempts and 4xx, 5xx and transport-error completions during a
 two-second post-open idle interval for each instance; setup, validation and
@@ -323,7 +323,8 @@ close are outside the interval. Requests may cross the interval boundary, so
 attempt and response counts need not correspond. Background work from opening
 may continue during the interval. The two windows run sequentially,
 with the same local server and cache state; this is not a cold-cache test,
-steady-state measurement, billed request count or cloud cost estimate. The
+steady-state measurement, billed request count or cloud cost estimate.
+
 The Silo run also prepares a fresh pair and launches each cold recovery in a
 separate process with a new temporary working directory, removed afterward.
 Both verify the exact frozen cut-3 rows. The hybrid open clones the registered
