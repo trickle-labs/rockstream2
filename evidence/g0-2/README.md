@@ -11,3 +11,7 @@ of an old checkout. The final smoke test and three focused Python tests passed.
 
 These are local diagnostic results. They do not qualify a real object-storage
 provider, establish cloud costs or latency, or select the G0.2 storage layout.
+
+The [North Europe retail price capture](azure-northeurope-retail-inputs-2026-11-29.md)
+records public rates for forecasting the GZRS campaign. It does not include
+usage, invoice data, or a G0.2 verdict.
