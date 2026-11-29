@@ -186,6 +186,9 @@ def slate_recovery(binary):
     print(comparison.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    overlay = recover("overlay", "overlay")
+    expect((overlay.returncode, overlay.stdout), (0, b"OVERLAY-CHECKPOINT\n"),
+           f"overlay registration: {overlay.stderr!r}")
     exact_parent = recover("exact-parent", "exact-parent")
     expect((exact_parent.returncode, exact_parent.stdout), (0, b"EXACT-PARENT\n"),
            f"exact-parent recovery: {exact_parent.stderr!r}")
