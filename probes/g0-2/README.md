@@ -81,8 +81,14 @@ A separate local group-commit exercise accepts two concurrently enqueued
 same-domain operations, composes their distinct outcomes in memory, and writes
 both in one conditional root update. It checks rejection of a stale CAS and
 that outcomes remain present after a later root advance. This is a two-operation
-experiment, not a production scheduler, ambiguous-response fault injection,
-fairness, bounded retry, or throughput qualification.
+experiment, not a production scheduler, fairness, bounded retry, or throughput
+qualification. A separate diagnostic discards a successful CAS result,
+advances the root with another operation, and verifies that the original
+operation's durable outcome is still discoverable even when retrying its old
+parent receives a precondition failure. A negative control with no recorded
+outcome remains unresolved. The diagnostic discards the result in-process; it
+does not inject a lost network response, exercise SDK retries, or qualify
+ambiguous-response handling.
 
 The synthetic experiment is predeclared as 32 sequential updates to one
 integer, with a new exclusive cut after each update. The delta prototype writes
