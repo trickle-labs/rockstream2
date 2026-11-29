@@ -1,4 +1,7 @@
-use crate::count::{CountingStore, Counts};
+use crate::{
+    count::{CountingStore, Counts},
+    http_metrics::{self, HttpMetrics},
+};
 use futures_util::StreamExt;
 use slatedb::object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use slatedb::{Db, WriteBatch};
@@ -6,9 +9,14 @@ use std::{
     error::Error,
     io::{self, Write},
     sync::{atomic::Ordering, Arc},
+    time::Instant,
 };
 
-async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(), Box<dyn Error>> {
+async fn exercise(
+    inner: Arc<dyn ObjectStore>,
+    delta_layout: bool,
+    metrics: Option<&HttpMetrics>,
+) -> Result<(), Box<dyn Error>> {
     let counts = Arc::new(Counts::default());
     let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
         inner,
@@ -19,9 +27,13 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
     } else {
         "synthetic-history"
     };
+    let before = metrics.map(HttpMetrics::class_snapshot);
+    let start = Instant::now();
     let db = Db::open(format!("{name}/index"), store.clone()).await?;
     let mut root_version = None;
     let mut checkpoint_id = String::new();
+    let mut checkpoint_cuts = Vec::new();
+    let mut published = 0_u32;
     let mut overlay: Vec<u32> = Vec::new();
     for cut in 1_u32..=32 {
         let value = cut.to_string();
@@ -72,24 +84,34 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
                         .await?
                         .into(),
                 );
+                checkpoint_cuts.push(cut);
                 overlay.clear();
             }
         } else {
             root_version = Some(write_history_cut(&db, &store, name, cut, root_version).await?);
         }
+        published = cut;
     }
-    assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
     let key = if delta_layout { "value" } else { "cut/32" };
     let checkpoint_value = if delta_layout {
         b"24".as_slice()
     } else {
         b"32".as_slice()
     };
-    assert_eq!(db.get(key).await?.as_deref(), Some(checkpoint_value));
-    if !delta_layout {
-        assert_eq!(db.get("cut/8").await?.as_deref(), Some(b"8".as_slice()));
+    // The one-process diagnostic also checks its still-open writer before closing.
+    if metrics.is_none() {
+        assert_eq!(db.get(key).await?.as_deref(), Some(checkpoint_value));
+        if !delta_layout {
+            assert_eq!(db.get("cut/8").await?.as_deref(), Some(b"8".as_slice()));
+        }
     }
     db.close().await?;
+    let elapsed = start.elapsed().as_micros();
+    let after = metrics.map(HttpMetrics::class_snapshot);
+    assert_eq!(published, 32);
+    let expected_checkpoints: &[u32] = if delta_layout { &[8, 16, 24] } else { &[] };
+    assert_eq!(checkpoint_cuts, expected_checkpoints);
+    assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
     let reopened = Db::open(format!("{name}/index"), store.clone()).await?;
     assert_eq!(reopened.get(key).await?.as_deref(), Some(checkpoint_value));
     let root = store
@@ -102,7 +124,7 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
     if delta_layout {
         let (root_cut, checkpoint) = root.split_once(':').ok_or("invalid synthetic root")?;
         assert_eq!(root_cut, "32");
-        assert!(!checkpoint.is_empty());
+        assert_eq!(checkpoint, checkpoint_id);
         registered_checkpoint = Some(checkpoint.to_owned());
         let mut reconstructed = 0_u32;
         for cut in 1_u32..=32 {
@@ -194,6 +216,15 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
     );
     println!("SYNTHETIC-BASELINE layout={name} updates=32 object_put_calls={} object_put_success={} attempted_put_bytes={} successful_put_bytes={} object_get_calls={} object_get_success={} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts={}", baseline[0], baseline[1], baseline[2], baseline[3], baseline[4], baseline[5], baseline[6], baseline[7], baseline[8], baseline[9], baseline[10]);
     println!("SYNTHETIC layout={name} updates=32 object_put_calls={puts} object_put_success={put_ok} attempted_put_bytes={} successful_put_bytes={} object_get_calls={gets} object_get_success={get_ok} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts=0", counts.put_bytes.load(Ordering::Relaxed), counts.put_ok_bytes.load(Ordering::Relaxed), counts.get_range_bytes.load(Ordering::Relaxed), counts.lists.load(Ordering::Relaxed), counts.deletes.load(Ordering::Relaxed), counts.copies.load(Ordering::Relaxed));
+    if let (Some(before), Some(after)) = (before, after) {
+        let (kind, checkpoints) = if delta_layout {
+            ("delta", "8,16,24")
+        } else {
+            ("history", "none")
+        };
+        println!("PAIRED-WRITE layout={kind} published={published} retained=32 checkpoints={checkpoints} elapsed_us={elapsed}");
+        report_paired_http(kind, "write", before, after)?;
+    }
     Ok(())
 }
 
@@ -228,16 +259,26 @@ pub async fn paired_read(
         ("preflight", before_preflight, before_read),
         ("read", before_read, after_read),
     ] {
-        for (index, class) in crate::http_metrics::CLASS_NAMES.into_iter().enumerate() {
-            let difference = after[index]
-                .checked_difference(before[index])
-                .ok_or("paired HTTP counter regressed")?;
-            let details = crate::http_metrics::format_class(class, difference);
-            let fields = details
-                .strip_prefix("HTTP_CLASS ")
-                .ok_or("invalid class record")?;
-            println!("PAIRED-HTTP layout={kind} phase={phase} {fields}");
-        }
+        report_paired_http(kind, phase, before, after)?;
+    }
+    Ok(())
+}
+
+fn report_paired_http(
+    kind: &str,
+    phase: &str,
+    before: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+    after: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+) -> Result<(), Box<dyn Error>> {
+    for (index, class) in http_metrics::CLASS_NAMES.into_iter().enumerate() {
+        let difference = after[index]
+            .checked_difference(before[index])
+            .ok_or("paired HTTP counter regressed")?;
+        let details = http_metrics::format_class(class, difference);
+        let fields = details
+            .strip_prefix("HTTP_CLASS ")
+            .ok_or("invalid class record")?;
+        println!("PAIRED-HTTP layout={kind} phase={phase} {fields}");
     }
     Ok(())
 }
@@ -582,10 +623,10 @@ pub async fn resume_replay(
     Ok(())
 }
 
-pub async fn run(inner: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
+async fn check_instrumentation(inner: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     let counts = Arc::new(Counts::default());
     let check: Arc<dyn ObjectStore> = Arc::new(CountingStore {
-        inner: inner.clone(),
+        inner,
         counts: counts.clone(),
     });
     let path = Path::from("instrumentation-check");
@@ -629,9 +670,29 @@ pub async fn run(inner: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
         ),
         (1, 1, 1)
     );
-    exercise(inner.clone(), true).await?;
-    exercise(inner, false).await?;
     Ok(())
+}
+
+pub async fn run(inner: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
+    check_instrumentation(inner.clone()).await?;
+    exercise(inner.clone(), true, None).await?;
+    exercise(inner, false, None).await
+}
+
+pub async fn paired_write(
+    inner: Arc<dyn ObjectStore>,
+    kind: &str,
+    metrics: &HttpMetrics,
+) -> Result<(), Box<dyn Error>> {
+    let delta = match kind {
+        "delta" => true,
+        "history" => false,
+        _ => return Err("invalid paired layout".into()),
+    };
+    if delta {
+        check_instrumentation(inner.clone()).await?;
+    }
+    exercise(inner, delta, Some(metrics)).await
 }
 
 #[cfg(test)]
@@ -642,8 +703,13 @@ mod tests {
     #[tokio::test]
     async fn paired_schedule_requires_all_retained_history_and_exact_results() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
-        exercise(store.clone(), true).await.unwrap();
-        exercise(store.clone(), false).await.unwrap();
+        let metrics = HttpMetrics::default();
+        paired_write(store.clone(), "delta", &metrics)
+            .await
+            .unwrap();
+        paired_write(store.clone(), "history", &metrics)
+            .await
+            .unwrap();
         paired_read(
             store.clone(),
             "delta",
@@ -701,6 +767,8 @@ mod tests {
 
     #[tokio::test]
     async fn synthetic_delta_restores_checkpoint_with_a_missing_old_delta() {
-        exercise(Arc::new(InMemory::new()), true).await.unwrap();
+        exercise(Arc::new(InMemory::new()), true, None)
+            .await
+            .unwrap();
     }
 }

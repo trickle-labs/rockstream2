@@ -571,9 +571,8 @@ one immutable value object and one conditional root update per cut, keeping at
 most eight pending entries and registering a checkpoint at cuts 8, 16 and 24,
 leaving cuts 25–32 pending. The history prototype writes each value under its
 cut in a durable SlateDB batch, then conditionally publishes its root. Each closes and reopens its instance,
-reads the root and checks all 32 stored cuts or replays the delta values;
-the history path also reads cut 8 before closing. They run separately on
-the same disposable Silo instance. Counters wrap the `object_store` interface,
+reads the root and checks all 32 stored cuts or replays the delta values. Both
+writers run in fresh processes on the same disposable Silo instance. Counters wrap the `object_store` interface,
 including calls issued by SlateDB: PUT attempts and successes and their payload
 sizes, GET calls and successes and response-advertised range sizes, LIST,
 delete-stream and COPY calls, and multipart starts. The experiment fails if a
@@ -599,6 +598,17 @@ rejected by the per-cut expected count. These recovery and negative-control
 operations are included in the delta counts only. The paths have different
 validation reads, so their counts do not establish equivalent end-to-end
 behavior.
+
+The paired synthetic writer measures each session from its initial open through
+successful writer close, including the 32 sequential root publications and
+layout-specific checkpoint work. `PAIRED-WRITE` reports elapsed time, the published
+and retained cut counts and the registered checkpoint cuts. The write-phase
+`PAIRED-HTTP` records report checked per-class connector deltas. The probe checks
+both final roots, every retained cut and the delta checkpoint schedule before
+emitting the observation. Reopen, verification, recovery and negative controls
+happen after the write-phase snapshot. The writers share the local server and
+OS caches, and asynchronous activity can cross the snapshot boundary. This
+compares the two synthetic write sessions under the same logical schedule.
 
 The local paired synthetic read diagnostic uses two fresh processes, one per
 layout. Each opens its index, checks the published root is cut 32 for each

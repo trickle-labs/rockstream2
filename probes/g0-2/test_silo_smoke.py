@@ -15,7 +15,7 @@ from unittest.mock import MagicMock, patch
 
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
                         run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
-                        validate_layout_idle, validate_paired_read, validate_serialized,
+                        validate_layout_idle, validate_paired_read, validate_paired_write, validate_serialized,
                         validate_synthetic_baselines, wait_for_ready)
 from transport_fault import SingleFaultProxy
 
@@ -318,6 +318,57 @@ class SyntheticBaselineTests(unittest.TestCase):
                        good.replace(b"SYNTHETIC-BASELINE layout=synthetic-history", b"SYNTHETIC layout=synthetic-history")):
             with self.subTest(output=output), self.assertRaises(AssertionError):
                 validate_synthetic_baselines(output)
+
+
+class PairedWriteTests(unittest.TestCase):
+    def test_requires_exact_writer_cut_schedule_and_bounded_complete_http_evidence(self):
+        def validate(output, kind="delta", returncode=0):
+            validate_paired_write(SimpleNamespace(returncode=returncode, stdout=output, stderr=b""), kind)
+
+        header = b"PAIRED-WRITE layout=delta published=32 retained=32 checkpoints=8,16,24 elapsed_us=4\n"
+        records = []
+        for cls in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+            puts, sent = (67, 1099) if cls == "put" else (0, 0)
+            records.append((f"PAIRED-HTTP layout=delta phase=write class={cls} attempts={puts} "
+                            f"request_body_declared_bytes={sent} status_2xx={puts} status_4xx=0 "
+                            "status_5xx=0 status_other=0 transport_errors=0 "
+                            "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
+                            "response_body_errors=0 response_length_unknown=0\n").encode())
+        good = header + b"".join(records)
+        validate(good)
+        history = (good.replace(b"layout=delta", b"layout=history")
+                   .replace(b"checkpoints=8,16,24", b"checkpoints=none")
+                   .replace(b"attempts=67", b"attempts=32")
+                   .replace(b"status_2xx=67", b"status_2xx=32")
+                   .replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=55"))
+        validate(history, "history")
+        with self.assertRaises(AssertionError):
+            validate(history.replace(b"request_body_declared_bytes=55", b"request_body_declared_bytes=54"),
+                     "history")
+        with self.assertRaises(AssertionError):
+            validate(good, returncode=1)
+        for bad in (
+            good.replace(b"published=32", b"published=31"),
+            good.replace(b"retained=32", b"retained=31"),
+            good.replace(b"8,16,24", b"8,16,32"),
+            good.replace(b"elapsed_us=4", b"elapsed_us=0"),
+            good.replace(b"elapsed_us=4", b"elapsed_us=18446744073709551616"),
+            good.replace(b"elapsed_us=4", b"elapsed_us=04"),
+            good.replace(b"elapsed_us=4", b"elapsed_us=4 elapsed_us=5"),
+            good.replace(b"attempts=67", b"attempts=-67"),
+            good.replace(b"status_2xx=67", b"status_2xx=66"),
+            good.replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=1098"),
+            good.replace(b"attempts=67", b"attempts=32")
+                .replace(b"status_2xx=67", b"status_2xx=32")
+                .replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=32"),
+            good.replace(b"phase=write", b"phase=read", 1),
+            good.replace(b"class=get", b"class=head"),
+            good + header,
+            good + records[0],
+            good.removesuffix(records[-1]),
+        ):
+            with self.subTest(bad=bad), self.assertRaises(AssertionError):
+                validate(bad)
 
 
 class PairedReadTests(unittest.TestCase):
