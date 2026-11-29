@@ -103,12 +103,30 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
+    if mode.starts_with("pure-crash")
+        && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    {
+        return Err("pure crash diagnostic is local-only".into());
+    }
     #[cfg(not(test))]
     if mode == "layout-compare" && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
     {
         return Err("layout comparison is disabled on Azure until copy completion is safe".into());
     }
     let store = store_from_env(http_metrics.clone())?;
+    if mode.starts_with("pure-crash") {
+        let isolated = isolate_store(store, Path::from(prefix.as_str()));
+        return match mode.as_str() {
+            "pure-crash-pre" => synthetic::history_crash(isolated, false).await,
+            "pure-crash-post" => synthetic::history_crash(isolated, true).await,
+            "pure-crash-pre-recover" => synthetic::history_crash_recover(isolated, 26, false).await,
+            "pure-crash-post-recover" => {
+                synthetic::history_crash_recover(isolated, 27, false).await
+            }
+            "pure-crash-pre-bad" => synthetic::history_crash_recover(isolated, 26, true).await,
+            _ => Err("invalid pure crash mode".into()),
+        };
+    }
     #[cfg(not(test))]
     if mode == "layout-compare" {
         layout_compare::run(isolate_store(store, Path::from(prefix.as_str()))).await?;

@@ -377,6 +377,18 @@ verifies 37 after reopening. A negative control restarts replay at cut 25 and
 must report the double-applied count 35. This tests one selected crash boundary,
 not every possible crash or concurrent owner transition.
 
+The same synthetic history writer is also killed at cut 27, once after its
+value and applied-cut marker become durable but before the conditional root
+update, and once immediately after that update succeeds. The former is the
+pure layout's visibility boundary corresponding to the hybrid's cut-27
+mid-replay check; SlateDB's atomic batch does not expose a separate durable
+mid-batch boundary here. A new process reads the root-selected value (26 before
+publication, 27 after), verifies the staged cut 27 survives, advances the root
+and a writable instance to cut 28, then reopens and checks the root, value and
+marker. A negative control that exposes the staged value before its root update
+fails. These selected local process crashes do not establish full parity with the
+hybrid crash or cloud qualification.
+
 This smoke test is **not G0.2 qualification**: it does not exercise a real
 provider, ambiguous responses, a complete group-commit scheduler, a full comparison of both storage layouts,
 general mid-apply recovery, complete checkpoint-based recovery or an integrated serving
