@@ -8,7 +8,7 @@ edition = "2021"
 [dependencies]
 async-trait = "0.1"
 futures-util = "0.3"
-slatedb = { version = "=0.17.0", features = ["aws"] }
+slatedb = { version = "=0.17.0", features = ["aws", "azure"] }
 sha2 = "=0.10.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 w1g-oracle = { path = "../../../crates/w1g-oracle" }
