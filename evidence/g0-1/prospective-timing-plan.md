@@ -9,10 +9,13 @@ distribution.
 
 ## Boundary and population
 
-Start at the UTC time when the commit integrating this plan into `main` is
-created. Record the integration commit and its GitHub commit timestamp before
-collecting. Observe the next 14 elapsed days, using a half-open window from
-that timestamp through, but not including, the same UTC time 14 days later.
+Start at GitHub's server-recorded `merged_at` UTC timestamp for the PR that
+integrates this plan into `main`. Record that PR number, `merged_at`, and its
+GitHub-reported merge commit before collecting. The planned observation window
+is the next 14 elapsed days, half-open from `merged_at` to the same UTC time 14
+days later. Independent review may assess available evidence earlier; this
+observation runs alongside other work and adds no fixed waiting period or new
+release barrier.
 Record every `pull_request`-triggered Fast checks run created in the window,
 including runs on PRs opened earlier, and every attempt of those runs. Do not
 manufacture PRs or rerun checks for this study. After the window closes, allow
@@ -29,12 +32,15 @@ independent review. A checkout identity change is also recorded and assessed;
 ordinary PR heads are expected to differ. No historical run is backfilled into
 the prospective window.
 
-Classify each PR from its recorded changed files and risk before interpreting
-timings: documentation/evidence-only changes, high-risk changes affecting
+Classify each run from its immutable, recorded base and head commit IDs and
+their changed-file diff before interpreting timings: documentation/evidence-only
+changes, high-risk changes affecting
 protocol, durable state, security, compatibility or architecture, and other
 implementation changes (ordinary). If a PR spans categories, use the highest
-risk; if its scope or risk cannot be established, mark it unclassified. Record
-the decision and basis, rather than silently excluding a case. Main pushes,
+risk; if its exact run-specific base/head or diff cannot be established, mark
+it unclassified. Current PR files are contextual only and cannot classify a
+superseded revision. Record the decision and basis, rather than silently
+excluding a case. Main pushes,
 reruns and superseded revisions are reported separately; a superseded original
 run remains in the count and outcome table. Canceled, failed, incomplete and
 missing cases remain visible and are never replaced with successes.
@@ -42,17 +48,24 @@ missing cases remain visible and are never replaced with successes.
 ## Capture and calculation
 
 Retain the exact read-only collection commands and UTC collection times, PR
-metadata and changed-file lists, the frozen workflow and hash, all matching run
-metadata, and attempt-specific jobs and conclusions. Paginate API results and
-record empty pages or counts so omissions can be detected. For example, use
+metadata, run-specific immutable head/base and their comparison, the frozen
+workflow and hash, all matching run metadata, and attempt-specific job and
+check identities, timestamps and conclusions. Also collect `push`-triggered
+Fast checks runs on `main` created in the same window for the separate main
+stratum. Paginate API results and record empty pages or counts so omissions
+can be detected; an unavailable page or API error is missing evidence, never
+an empty page. For example, use
 `gh api --paginate 'repos/trickle-labs/rockstream2/actions/workflows/fast.yml/runs?per_page=100&event=pull_request'`,
-`gh api --paginate 'repos/trickle-labs/rockstream2/pulls/NUMBER/files?per_page=100'`,
+`gh api --paginate 'repos/trickle-labs/rockstream2/actions/workflows/fast.yml/runs?per_page=100&event=push'`,
+`gh api --paginate 'repos/trickle-labs/rockstream2/compare/BASE...HEAD?per_page=100'`,
 and `gh api --paginate 'repos/trickle-labs/rockstream2/actions/runs/RUN/attempts/ATTEMPT/jobs?per_page=100'`
 with actual IDs substituted. Capture each run and each available attempt's
 metadata as well; record errors and missing pages rather than treating them as
-empty. Capture public metadata, not credentials or unredacted secret-bearing
-logs. Record job/runner/cache details available from those responses and do not
-infer cache warmth if it is not observed.
+empty. The compare API can limit the returned file list: establish its
+completeness from available metadata or a complete immutable local comparison;
+otherwise mark the run unclassified. Capture public metadata, not credentials
+or unredacted secret-bearing logs. Record job/runner/cache details available
+from those responses and do not infer cache warmth if it is not observed.
 
 For attempt 1, calculate queue from run creation to the first required job's
 start, each required job's execution, and wall time from run creation to the
@@ -75,8 +88,12 @@ queue or interpreting a canceled/missing result as a pass.
 
 ## Stopping and review
 
-Stop enrolling runs at the end of the 14-day window, complete the 24-hour
-capture allowance, and publish the full evidence and collection limitations.
+An independent reviewer may assess and report the evidence at any time,
+including an early inconclusive result or a sufficiency decision against the
+existing criteria; this plan does not require waiting for the window to close.
+If collection continues, stop enrolling runs at the end of the 14-day window,
+complete the 24-hour capture allowance, and publish the full evidence and
+collection limitations.
 Twenty distinct ordinary PRs is a practical observation target, not a new
 acceptance threshold or a claim of statistical confidence. If fewer arrive,
 still stop and report the available data and uncertainty; do not create work to
