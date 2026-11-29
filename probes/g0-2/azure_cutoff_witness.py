@@ -23,7 +23,7 @@ from azure_preflight import (
 )
 from azure_schedule_readback import fetch, job_scope, readback, stamp, verify_id
 from disposable_watchdog import AZURE_VERSION, CUTOFF_SECONDS, REQUEST_TIMEOUT_SECONDS
-from watchdog_schedule import pinned_directory, read_registration
+from watchdog_schedule import pinned_directory, read_registration, valid_lease
 from worker_allotments import _create, _encoded
 
 BODY = b"rockstream-g02-cutoff\n"
@@ -138,43 +138,56 @@ def json_payload(raw):
     return read_json(io.BytesIO(raw))
 
 
-def job_evidence(registration, plan, job_name, now):
-    config = registration["config"]
-    job = plan["blob"]
-    subscription = config["subscription_id"]
-    _, _, account = job_scope(job, subscription)
-    scheduled = timestamp(registration["deadline"])
+def validate_scheduled_job_name(job_name, link_id, scheduled):
+    """Bind the observed resource name to the exact link and planned UTC minute."""
     elapsed = scheduled - dt.datetime.min.replace(tzinfo=dt.timezone.utc)
     ticks = (elapsed.days * 86400 + elapsed.seconds) * 10_000_000 + elapsed.microseconds * 10
     parts = job_name.split("_") if isinstance(job_name, str) and len(job_name) <= 100 else []
-    require(len(parts) == 4 and parts[0] == "SCH" and parts[1] == job["link_id"]
+    require(valid_lease(link_id) and len(parts) == 4 and parts[0] == "SCH" and parts[1] == link_id
             and uuid_text(parts[2]) == parts[2] and parts[3] == str(ticks),
             "cutoff Automation job does not name the armed schedule link and minute")
+    return job_name
+
+
+def completed_job(subscription, job, job_name, scheduled, expires, source, now, minimum_seconds=0):
+    """Read the named scheduled job and match the exact source that executed."""
+    _, _, account = job_scope(job, subscription)
+    validate_scheduled_job_name(job_name, job["link_id"], scheduled)
     path = f"{account}/jobs/{job_name}"
     resource = fetch(subscription, path)
     verify_id(resource, path)
     info = field(resource, "properties")
     start, end = (provider_timestamp(field(info, key)) for key in ("startTime", "endTime"))
     job_id = uuid_text(field(info, "jobId"))
-    # Flooring to microseconds can hide a sub-microsecond shortage in the cutoff interval.
+    # Flooring to microseconds can hide a sub-microsecond shortage in the interval.
     require(job_id is not None and field(info, "status") == "Completed"
             and field(info, "runbook", "name") == job["runbook"] and info.get("runOn") in (None, "")
             and info.get("parameters") in (None, {}) and info.get("exception") in (None, "")
             and scheduled <= start
-            and start + dt.timedelta(seconds=CUTOFF_SECONDS) < end < min(timestamp(job["expires"]), now()),
+            and start + dt.timedelta(seconds=minimum_seconds) < end < min(expires, now()),
             "cutoff Automation job did not complete in its window")
-    source = render(registration, job["expires"]).encode("utf-8")
     actual = fetch(subscription, path + "/runbookContent", raw=True)
-    if actual.lstrip().startswith(b'"'):
+    expected = (source, source[:-1]) if source.endswith(b"\n") else (source,)
+    trimmed = actual.lstrip()
+    if actual not in expected and trimmed.startswith(b'"') and not trimmed.startswith(b'"""'):
         content = json_payload(actual)
         require(isinstance(content, str), "invalid cutoff job source")
         actual = content.encode("utf-8")
-    require(hashlib.sha256(source).hexdigest() == job["source_sha256"]
-            and (actual == source or (source.endswith(b"\n") and actual == source[:-1])),
+    require(hashlib.sha256(source).hexdigest() == job["source_sha256"] and actual in expected,
             "cutoff job source differs")
     output = json_payload(fetch(subscription, path + "/output", raw=True))
     if isinstance(output, str):
         output = json_payload(output.encode("utf-8"))
+    return {"job_name": job_name, "job_id": job_id, "start": stamp(start), "end": stamp(end)}, output
+
+
+def job_evidence(registration, plan, job_name, now):
+    job = plan["blob"]
+    source = render(registration, job["expires"]).encode("utf-8")
+    evidence, output = completed_job(
+        registration["config"]["subscription_id"], job, job_name, timestamp(registration["deadline"]),
+        timestamp(job["expires"]), source, now, minimum_seconds=CUTOFF_SECONDS,
+    )
     required = {"result", "delete_status", "delete_request_id", "delete_client_request_id",
                 "verification_status", "verification_request_id"}
     require(isinstance(output, dict) and set(output) == required
@@ -183,8 +196,7 @@ def job_evidence(registration, plan, job_name, now):
             and all(uuid_text(output[key]) for key in ("delete_request_id", "delete_client_request_id",
                                                        "verification_request_id")),
             "cutoff Automation job did not observe typed deletion")
-    return {"job_name": job_name, "job_id": job_id, "start": stamp(start), "end": stamp(end),
-            "delete_request_id": uuid_text(output["delete_request_id"]),
+    return {**evidence, "delete_request_id": uuid_text(output["delete_request_id"]),
             "delete_client_request_id": uuid_text(output["delete_client_request_id"]),
             "verification_request_id": uuid_text(output["verification_request_id"])}
 

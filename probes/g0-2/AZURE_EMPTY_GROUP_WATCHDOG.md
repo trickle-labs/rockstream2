@@ -194,3 +194,29 @@ campaign's 24-hour ceiling. The finalizer still runs if the earlier Blob
 watchdog is inconclusive. Preserve that verdict and verify final account and
 group absence independently. ARM DELETE acceptance alone does not establish
 deletion, Blob cutoff, or final billing.
+
+## Read the completed finalizer and verify ARM absence
+
+After the campaign finalizer completes, use the same verified source checkout,
+frozen disposable config, finalizer plan entry, and signed-in owner terminal
+used for schedule readback. Supply the full observed scheduled job resource
+name. Keep the new output file in an absolute private directory.
+
+```sh
+python3 probes/g0-2/azure_finalizer_evidence.py \
+  CONFIG.json finalizer-plan.json SCHEDULED_FINALIZER_JOB_NAME PRIVATE_OUTPUT.json
+```
+
+The verifier reads the job, exact executed source, and accepted DELETE report.
+It then performs up to two ARM GETs before the lifetime deadline. The group
+requires typed `ResourceGroupNotFound`. The account lookup requires a typed
+resource or parent-group absence. The receipt includes available request IDs,
+status codes, and the observation time. Missing authorization, a generic 404,
+or accepted deletion without subsequent typed absence is inconclusive.
+[Automation job content](https://learn.microsoft.com/en-us/rest/api/automation/job/get-runbook-content?view=rest-automation-2024-10-23) · [Resource group GET](https://learn.microsoft.com/en-us/rest/api/resources/resource-groups/get?view=rest-resources-2021-04-01)
+
+This receipt has `arm_absence_only` scope. Pair it with the exact trial's prior
+account and Blob witness and with retained-cost evidence to establish storage
+qualification. The owner ARM bearer travels only in memory to the pinned ARM
+endpoint. Retain any partial receipt and preserve the disposition if it
+remains inconclusive.
