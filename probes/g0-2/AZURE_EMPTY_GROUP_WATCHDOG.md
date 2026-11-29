@@ -12,8 +12,9 @@ any existing account or group.
 The owner uses their signed-in Azure CLI for setup and final verification.
 Create the new Automation account with a system-assigned managed identity.
 Record the returned SKU. Azure can return `Basic` even when the request asks for
-`Free`. For Basic, budget one cloud job at the applicable paid rate and the
-documented maximum sandbox runtime. Treat the subscription's free runtime
+`Free`. For Basic, budget one initial cloud job invocation plus up to three
+provider infrastructure retries, using the applicable paid rate and the maximum
+sandbox runtime for each invocation. Treat the subscription's free runtime
 allowance as unknown unless separately verified. Record that estimate against
 the authorized campaign budget before linking the one-time schedule. Keep
 watchers and optional paid integrations disabled. Free quota exhaustion leaves
@@ -22,7 +23,7 @@ account before upload.
 [Automation account API](https://learn.microsoft.com/en-us/rest/api/automation/automation-account/create-or-update?view=rest-automation-2024-10-23) ·
 [Managed identities](https://learn.microsoft.com/en-us/azure/automation/enable-managed-identity-for-automation) ·
 [Automation pricing](https://learn.microsoft.com/en-us/azure/automation/overview#pricing-for-azure-automation) ·
-[Sandbox runtime limit](https://learn.microsoft.com/en-us/azure/automation/automation-subscription-limits-faq)
+[Sandbox runtime and retries](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-execution#job-statuses)
 
 ## Install and arm
 
@@ -112,7 +113,7 @@ az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/jobSc
 ## Observe and clean up
 
 Stop the test process and let the one-time schedule fire. Capture the job
-metadata and output from Azure. The job sends at most one DELETE, and
+metadata and output from Azure. Each invocation sends at most one DELETE, and
 `delete_accepted` records acceptance only. From a separate authorized read
 session, verify a typed `ResourceGroupNotFound` for the drill target after the
 scheduled job and continued existence of a separate, owner-created disposable
