@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use slatedb::object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode};
+use slatedb::object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use slatedb::{Db, WriteBatch};
 use std::{
     collections::BTreeMap,
@@ -29,6 +29,31 @@ fn encode(row: Option<&(i64, i64)>) -> String {
     row.map_or_else(|| "-".to_owned(), |(count, sum)| format!("{count},{sum}"))
 }
 
+fn root_fields(root: &[u8]) -> Result<(u8, &str, Vec<&str>), Box<dyn Error>> {
+    let root = std::str::from_utf8(root)?;
+    let parts: Vec<_> = root.split(':').collect();
+    if parts.len() != 3 {
+        return Err("invalid root".into());
+    }
+    let cut: u8 = parts[0].parse()?;
+    let digests: Vec<_> = parts[2].split(',').collect();
+    if !(1..=4).contains(&cut) || digests.len() != usize::from(cut) {
+        return Err("invalid delta coverage".into());
+    }
+    Ok((cut, parts[1], digests))
+}
+
+#[derive(Debug)]
+struct UnpublishedHybridCut;
+
+impl std::fmt::Display for UnpublishedHybridCut {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("requested W1-G cut is outside the published root")
+    }
+}
+
+impl Error for UnpublishedHybridCut {}
+
 async fn reconstruct(
     store: &Arc<dyn ObjectStore>,
     namespace: &str,
@@ -39,19 +64,21 @@ async fn reconstruct(
         .await?
         .bytes()
         .await?;
-    let root = std::str::from_utf8(&root)?;
-    let parts: Vec<_> = root.split(':').collect();
-    if parts.len() != 3 {
-        return Err("invalid root".into());
-    }
-    let cut: u8 = parts[0].parse()?;
-    assert_eq!(cut, expected_cut);
-    if cut > 4 {
+    let (cut, _, digests) = root_fields(&root)?;
+    if cut != expected_cut {
         return Err("unexpected root cut".into());
     }
-    let digests: Vec<_> = parts[2].split(',').collect();
-    if digests.len() != usize::from(cut) {
-        return Err("invalid delta coverage".into());
+    reconstruct_at(store, namespace, cut, &digests).await
+}
+
+async fn reconstruct_at(
+    store: &Arc<dyn ObjectStore>,
+    namespace: &str,
+    cut: u8,
+    digests: &[&str],
+) -> Result<Groups, Box<dyn Error>> {
+    if cut == 0 || usize::from(cut) > digests.len() {
+        return Err(UnpublishedHybridCut.into());
     }
     let mut rows = Groups::new();
     for epoch_cut in 1..=cut {
@@ -80,12 +107,7 @@ async fn reconstruct(
     Ok(rows)
 }
 
-pub async fn run(
-    store: Arc<dyn ObjectStore>,
-    namespace: &str,
-    crash: &str,
-) -> Result<(), Box<dyn Error>> {
-    let fixture = include_str!("../../../../fixtures/w1g/transactions.csv");
+fn golden_cuts() -> Result<BTreeMap<u8, Groups>, Box<dyn Error>> {
     let golden = include_str!("../../../../fixtures/w1g/expected.csv");
     let mut expected = BTreeMap::<u8, Groups>::new();
     for line in golden
@@ -98,6 +120,12 @@ pub async fn run(
             .or_default()
             .insert(f[1].into(), (f[2].parse()?, f[3].parse()?));
     }
+    expected.insert(4, Groups::new());
+    Ok(expected)
+}
+
+fn input_cuts() -> Result<BTreeMap<u8, Groups>, Box<dyn Error>> {
+    let fixture = include_str!("../../../../fixtures/w1g/transactions.csv");
     let mut epochs = BTreeMap::<u8, Vec<&str>>::new();
     for line in fixture
         .lines()
@@ -106,19 +134,9 @@ pub async fn run(
         let epoch = line.split(',').next().ok_or("missing epoch")?.parse()?;
         epochs.entry(epoch).or_default().push(line);
     }
-    let index = Db::open(format!("{namespace}/delta-index"), store.clone()).await?;
-    let history = Db::open(format!("{namespace}/pure-history"), store.clone()).await?;
     let mut customers = BTreeMap::new();
     let mut orders = Orders::new();
-    let mut overlay = BTreeMap::<String, String>::new();
-    let mut root_version = None;
-    let mut snapshots = Vec::new();
-    let mut previous = Groups::new();
-    let mut checkpoint_id = String::new();
-    let mut digests = Vec::new();
-    let mut saw_overlay_difference = false;
-    let mut delta_payload_bytes = 0usize;
-    let mut history_value_bytes = 0usize;
+    let mut cuts = BTreeMap::new();
     for (epoch, lines) in epochs {
         for line in lines {
             let f: Vec<_> = line.split(',').collect();
@@ -139,13 +157,47 @@ pub async fn run(
         let cut = epoch.checked_add(1).ok_or("cut overflow")?;
         let result = evaluate(&customers, &orders);
         assert_eq!(result, w1g_oracle::evaluate(&customers, &orders));
+        cuts.insert(cut, result);
+    }
+    Ok(cuts)
+}
+
+fn delta_between(previous: &Groups, current: &Groups) -> String {
+    let mut delta = String::new();
+    for region in ["North", "South"] {
+        if previous.get(region) != current.get(region) {
+            let value = encode(current.get(region));
+            delta.push_str(&format!("{region}={value}\n"));
+        }
+    }
+    delta
+}
+
+pub async fn run(
+    store: Arc<dyn ObjectStore>,
+    namespace: &str,
+    crash: &str,
+) -> Result<(), Box<dyn Error>> {
+    let mut expected = golden_cuts()?;
+    let generated = input_cuts()?;
+    let index = Db::open(format!("{namespace}/delta-index"), store.clone()).await?;
+    let history = Db::open(format!("{namespace}/pure-history"), store.clone()).await?;
+    let mut overlay = BTreeMap::<String, String>::new();
+    let mut root_version = None;
+    let mut snapshots = Vec::new();
+    let mut previous = Groups::new();
+    let mut checkpoint_id = String::new();
+    let mut digests = Vec::new();
+    let mut saw_overlay_difference = false;
+    let mut delta_payload_bytes = 0usize;
+    let mut history_value_bytes = 0usize;
+    for (cut, result) in generated {
         assert_eq!(result, expected.remove(&cut).unwrap_or_default());
-        let mut delta = String::new();
+        let delta = delta_between(&previous, &result);
         let mut batch = WriteBatch::new();
         for region in ["North", "South"] {
             let value = encode(result.get(region));
             if value != encode(previous.get(region)) {
-                delta.push_str(&format!("{region}={value}\n"));
                 overlay.insert(region.to_owned(), value.clone());
                 if overlay.len() > 2 || overlay.values().map(String::len).sum::<usize>() > 128 {
                     return Err("W1-G overlay cap exceeded".into());
@@ -168,6 +220,11 @@ pub async fn run(
             delta.as_bytes()
         );
         digests.push(format!("{:x}", Sha256::digest(delta.as_bytes())));
+        if crash == "pre-root" && cut == 3 {
+            println!("READY");
+            io::stdout().flush()?;
+            std::future::pending::<()>().await;
+        }
         let mode = match root_version.take() {
             Some(version) => PutMode::Update(version),
             None => PutMode::Create,
@@ -301,46 +358,141 @@ async fn validate_checkpoint(index: &Db) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+pub(crate) enum CrashPoint {
+    BeforeCas,
+    AfterCas,
+    MidApply,
+}
+
+async fn publish_recovered_root(
+    store: &dyn ObjectStore,
+    path: &Path,
+    cut: u8,
+    checkpoint: uuid::Uuid,
+    digests: &[&str],
+    version: UpdateVersion,
+) -> Result<UpdateVersion, Box<dyn Error>> {
+    Ok(store
+        .put_opts(
+            path,
+            format!("{cut}:{checkpoint}:{}", digests.join(",")).into(),
+            PutMode::Update(version).into(),
+        )
+        .await?
+        .into())
+}
+
+async fn apply_index(
+    index: &Db,
+    cut: u8,
+    previous: &Groups,
+    current: &Groups,
+) -> Result<(), Box<dyn Error>> {
+    let mut batch = WriteBatch::new();
+    for region in ["North", "South"] {
+        if previous.get(region) != current.get(region) {
+            batch.put(region.as_bytes(), encode(current.get(region)).as_bytes());
+        }
+    }
+    batch.put(b"_meta/applied_cut", cut.to_string().as_bytes());
+    index.write(batch).await?.await_durable().await?;
+    Ok(())
+}
+
+async fn verify_index(index: &Db, cut: u8, expected: &Groups) -> Result<(), Box<dyn Error>> {
+    if index.get(b"_meta/applied_cut").await?.as_deref() != Some(cut.to_string().as_bytes())
+        || index.get(b"_meta/dirty").await?.is_some()
+    {
+        return Err("recovered W1-G index markers differ".into());
+    }
+    for region in ["North", "South"] {
+        if index.get(region.as_bytes()).await?.as_deref()
+            != Some(encode(expected.get(region)).as_bytes())
+        {
+            return Err("recovered W1-G index rows differ".into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn recover(
     store: Arc<dyn ObjectStore>,
     namespace: &str,
     reuse_dirty: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let root = store
-        .get(&Path::from(format!("{namespace}/root")))
-        .await?
-        .bytes()
-        .await?;
-    let root = std::str::from_utf8(&root)?;
-    let fields: Vec<_> = root.split(':').collect();
-    if fields.len() != 3 || fields[0] != "3" {
-        return Err("invalid recovery root".into());
+    recover_at(store, namespace, CrashPoint::MidApply, reuse_dirty, false).await
+}
+
+pub(crate) async fn recover_hybrid(
+    store: Arc<dyn ObjectStore>,
+    namespace: &str,
+    crash: CrashPoint,
+) -> Result<(), Box<dyn Error>> {
+    recover_at(store, namespace, crash, false, true).await
+}
+
+async fn recover_at(
+    store: Arc<dyn ObjectStore>,
+    namespace: &str,
+    crash: CrashPoint,
+    reuse_dirty: bool,
+    advance: bool,
+) -> Result<(), Box<dyn Error>> {
+    let path = Path::from(format!("{namespace}/root"));
+    let root = store.get(&path).await?;
+    let mut version = UpdateVersion {
+        e_tag: root.meta.e_tag.clone(),
+        version: root.meta.version.clone(),
+    };
+    let root = root.bytes().await?;
+    let (visible, checkpoint, mut digests) = root_fields(&root)?;
+    let expected_visible = if matches!(crash, CrashPoint::BeforeCas) {
+        2
+    } else {
+        3
+    };
+    if visible != expected_visible {
+        return Err("wrong published hybrid W1-G cut after crash".into());
     }
-    let checkpoint = uuid::Uuid::parse_str(fields[1])?;
-    let result = reconstruct(&store, namespace, 3).await?;
-    let mut golden = BTreeMap::<u8, Groups>::new();
-    for line in include_str!("../../../../fixtures/w1g/expected.csv")
-        .lines()
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
-    {
-        let f: Vec<_> = line.split(',').collect();
-        golden
-            .entry(f[0].parse()?)
-            .or_default()
-            .insert(f[1].into(), (f[2].parse()?, f[3].parse()?));
+    let checkpoint = uuid::Uuid::parse_str(checkpoint)?;
+    let golden = golden_cuts()?;
+    for cut in 1..=visible {
+        if reconstruct_at(&store, namespace, cut, &digests).await? != golden[&cut] {
+            return Err("retained hybrid W1-G cut differs after crash".into());
+        }
     }
-    assert_eq!(result, *golden.get(&3).ok_or("missing cut 3")?);
+    let generated = input_cuts()?;
+    if generated != golden {
+        return Err("complete generated W1-G rows differ from frozen results".into());
+    }
+    let staged_digest;
+    if visible == 2 {
+        match reconstruct_at(&store, namespace, 3, &digests).await {
+            Err(error) if error.is::<UnpublishedHybridCut>() => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err("unpublished hybrid W1-G cut was not excluded".into()),
+        }
+        let staged = store
+            .get(&Path::from(format!("{namespace}/deltas/3")))
+            .await?
+            .bytes()
+            .await?;
+        if staged.as_ref() != delta_between(&generated[&2], &generated[&3]).as_bytes() {
+            return Err("unpublished W1-G delta differs from generated input".into());
+        }
+        staged_digest = format!("{:x}", Sha256::digest(&staged));
+        digests.push(&staged_digest);
+    }
+
     let source = format!("{namespace}/delta-index");
-    let dirty = Db::open(source.clone(), store.clone()).await?;
-    assert_eq!(
-        dirty.get(b"_meta/dirty").await?.as_deref(),
-        Some(b"1".as_slice())
-    );
-    assert_eq!(
-        dirty.get(b"_meta/applied_cut").await?.as_deref(),
-        Some(b"2".as_slice())
-    );
-    dirty.close().await?;
+    let live = Db::open(source.clone(), store.clone()).await?;
+    let dirty_marker = matches!(crash, CrashPoint::MidApply).then_some(b"1".as_slice());
+    if live.get(b"_meta/dirty").await?.as_deref() != dirty_marker
+        || live.get(b"_meta/applied_cut").await?.as_deref() != Some(b"2".as_slice())
+    {
+        return Err("live hybrid W1-G index does not match the crash boundary".into());
+    }
+    live.close().await?;
     let target = if reuse_dirty {
         source.clone()
     } else {
@@ -354,19 +506,19 @@ pub async fn recover(
             .await?;
         target
     };
-    let recovered = Db::open(target, store).await?;
+    let recovered = Db::open(target.clone(), store.clone()).await?;
     // The dirty-instance negative control exercises the separate row check.
     if !reuse_dirty {
         validate_checkpoint(&recovered).await?;
     }
-    let baseline = golden.get(&2).ok_or("missing cut 2")?;
-    let mut batch = WriteBatch::new();
+    let cut_three = reconstruct_at(&store, namespace, 3, &digests).await?;
+    let baseline = &golden[&2];
     for region in ["North", "South"] {
         let actual = recovered.get(region.as_bytes()).await?;
         if reuse_dirty
             && region == "North"
-            && baseline.get(region) != result.get(region)
-            && actual.as_deref() == Some(encode(result.get(region)).as_bytes())
+            && baseline.get(region) != cut_three.get(region)
+            && actual.as_deref() == Some(encode(cut_three.get(region)).as_bytes())
         {
             return Err("negative-control: dirty checkpoint baseline mismatch".into());
         }
@@ -374,20 +526,53 @@ pub async fn recover(
             actual.as_deref(),
             Some(encode(baseline.get(region)).as_bytes())
         );
-        if baseline.get(region) != result.get(region) {
-            batch.put(region.as_bytes(), encode(result.get(region)).as_bytes());
+    }
+    if visible == 2 {
+        version =
+            publish_recovered_root(store.as_ref(), &path, 3, checkpoint, &digests, version).await?;
+    }
+    apply_index(&recovered, 3, baseline, &cut_three).await?;
+    verify_index(&recovered, 3, &golden[&3]).await?;
+    recovered.close().await?;
+    if !advance {
+        println!("W1G-RECOVERED");
+        return Ok(());
+    }
+
+    let recovered = Db::open(target.clone(), store.clone()).await?;
+    verify_index(&recovered, 3, &golden[&3]).await?;
+    let cut_four = &generated[&4];
+    let delta = delta_between(&cut_three, cut_four);
+    if delta.len() > 128 {
+        return Err("W1-G recovery delta exceeds overlay cap".into());
+    }
+    let digest = format!("{:x}", Sha256::digest(delta.as_bytes()));
+    store
+        .put_opts(
+            &Path::from(format!("{namespace}/deltas/4")),
+            delta.into(),
+            PutMode::Create.into(),
+        )
+        .await?;
+    digests.push(&digest);
+    publish_recovered_root(store.as_ref(), &path, 4, checkpoint, &digests, version).await?;
+    apply_index(&recovered, 4, &cut_three, cut_four).await?;
+    recovered.close().await?;
+
+    let reopened = Db::open(target, store.clone()).await?;
+    verify_index(&reopened, 4, &golden[&4]).await?;
+    let final_root = store.get(&path).await?.bytes().await?;
+    let (final_cut, final_checkpoint, final_digests) = root_fields(&final_root)?;
+    if final_cut != 4 || final_checkpoint != checkpoint.to_string() || final_digests != digests {
+        return Err("hybrid W1-G publication differs after writable recovery".into());
+    }
+    for cut in 1..=4 {
+        if reconstruct_at(&store, namespace, cut, &final_digests).await? != golden[&cut] {
+            return Err("retained hybrid W1-G cut differs after writable recovery".into());
         }
     }
-    batch.put(b"_meta/applied_cut", b"3");
-    recovered.write(batch).await?.await_durable().await?;
-    for region in ["North", "South"] {
-        assert_eq!(
-            recovered.get(region.as_bytes()).await?.as_deref(),
-            Some(encode(result.get(region)).as_bytes())
-        );
-    }
-    recovered.close().await?;
-    println!("W1G-RECOVERED");
+    reopened.close().await?;
+    println!("HYBRID-W1G-RECOVERED visible={visible} progressed=4 retained=4");
     Ok(())
 }
 

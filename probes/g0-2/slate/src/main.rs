@@ -430,6 +430,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("pure crash diagnostic is local-only".into());
     }
+    if mode.starts_with("w1g-hybrid-")
+        && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    {
+        return Err("hybrid W1-G crash diagnostic is local-only".into());
+    }
     #[cfg(not(test))]
     if mode.starts_with("layout-")
         && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
@@ -586,6 +591,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let kind = args.get(3).ok_or("missing paired layout")?;
         synthetic::paired_read(store, kind, &http_metrics).await?;
         return Ok(());
+    }
+    if mode.starts_with("w1g-hybrid-") {
+        use w1g::CrashPoint;
+        return match mode.as_str() {
+            "w1g-hybrid-pre-crash" => w1g::run(store, prefix, "pre-root").await,
+            "w1g-hybrid-post-crash" => w1g::run(store, prefix, "root").await,
+            "w1g-hybrid-mid-crash" => w1g::run(store, prefix, "mid").await,
+            "w1g-hybrid-pre-recover" => {
+                w1g::recover_hybrid(store, prefix, CrashPoint::BeforeCas).await
+            }
+            "w1g-hybrid-post-recover" => {
+                w1g::recover_hybrid(store, prefix, CrashPoint::AfterCas).await
+            }
+            "w1g-hybrid-mid-recover" => {
+                w1g::recover_hybrid(store, prefix, CrashPoint::MidApply).await
+            }
+            _ => Err("invalid hybrid W1-G crash mode".into()),
+        };
     }
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
