@@ -10,13 +10,19 @@ management and never recreate a name during the drill. Cleanup never applies to
 any existing account or group.
 
 The owner uses their signed-in Azure CLI for setup and final verification.
-Create the new Automation account with a system-assigned managed identity. Its
-readback must show the `Free` SKU before you schedule anything. Free quota
-exhaustion leaves the drill inconclusive. Do not upgrade automatically. Verify
-the `Python-3.10` runtime exists in the new account before upload.
+Create the new Automation account with a system-assigned managed identity.
+Record the returned SKU. Azure can return `Basic` even when the request asks for
+`Free`. For Basic, budget one cloud job at the applicable paid rate and the
+documented maximum sandbox runtime. Treat the subscription's free runtime
+allowance as unknown unless separately verified. Record that estimate against
+the authorized campaign budget before linking the one-time schedule. Keep
+watchers and optional paid integrations disabled. Free quota exhaustion leaves
+the drill inconclusive. Verify the `Python-3.10` runtime exists in the new
+account before upload.
 [Automation account API](https://learn.microsoft.com/en-us/rest/api/automation/automation-account/create-or-update?view=rest-automation-2024-10-23) ·
 [Managed identities](https://learn.microsoft.com/en-us/azure/automation/enable-managed-identity-for-automation) ·
-[Free quota behavior](https://learn.microsoft.com/en-us/azure/automation/troubleshoot/runbooks#scenario-runbook-job-fails-because-allocated-quota-was-exceeded)
+[Automation pricing](https://learn.microsoft.com/en-us/azure/automation/overview#pricing-for-azure-automation) ·
+[Sandbox runtime limit](https://learn.microsoft.com/en-us/azure/automation/automation-subscription-limits-faq)
 
 ## Install and arm
 

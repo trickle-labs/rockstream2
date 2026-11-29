@@ -1,5 +1,5 @@
-import copy
-import datetime as dt
+import contextlib
+from http.client import BadStatusLine
 import io
 import json
 from pathlib import Path
@@ -107,6 +107,17 @@ class EmptyGroupWatchdogTests(unittest.TestCase):
                                 io.BytesIO(b'private body'))
 
         self.assertEqual(watchdog.exchange(Redirect(), "GET", ENDPOINT, {}), (302, None, None))
+
+    def test_malformed_transport_response_is_redacted(self):
+        stdout = io.StringIO()
+        with (patch.object(watchdog, "CONFIG", CONFIG),
+              patch.object(watchdog, "scope_and_window", return_value=(
+                  GROUP, SCOPE, watchdog.utc("2000-01-01T00:00:00Z"), watchdog.utc("9999-01-01T00:00:00Z"))),
+              patch.object(watchdog, "managed_identity", side_effect=BadStatusLine("private synthetic response marker")),
+              contextlib.redirect_stdout(stdout)):
+            self.assertEqual(watchdog.main(), 2)
+        self.assertNotIn("private synthetic response marker", stdout.getvalue())
+        self.assertEqual(json.loads(stdout.getvalue())["reason"], "transport_or_configuration_failure")
 
     def test_identity_requests_arm_token_without_printing_it(self):
         with patch.dict("os.environ", {"IDENTITY_ENDPOINT": "http://localhost/identity",

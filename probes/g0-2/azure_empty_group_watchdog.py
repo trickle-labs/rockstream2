@@ -2,6 +2,7 @@
 
 import argparse
 import datetime as dt
+from http.client import HTTPException
 import json
 import os
 import re
@@ -143,7 +144,7 @@ def main():
         report = run(CONFIG, request, now)
     except Refused as error:
         report = {"result": "inconclusive", "reason": str(error)}
-    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+    except (OSError, HTTPException, ValueError, TypeError, OverflowError, RecursionError):
         report = {"result": "inconclusive", "reason": "transport_or_configuration_failure"}
     print(json.dumps(report, sort_keys=True))
     return 0 if report["result"] == "delete_accepted" else 2
