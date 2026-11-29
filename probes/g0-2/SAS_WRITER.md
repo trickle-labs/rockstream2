@@ -15,8 +15,13 @@ RFC 3339 start/expiry times, a currently valid delegation interval and a maximum
 This is intentionally narrower than the full Azure SAS format.
 
 The SDK is configured with an empty SAS credential so it builds request URLs
-without the secret. The validated query is attached only beneath the journal and
-HTTP metrics. SAS-mode mutations are all recorded as ambiguous. Provider error
+without the secret. The validated query is attached only beneath the journal,
+worker dispatch cap and HTTP metrics. The test path requires explicit
+`ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS` and `ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES`
+allotments. A request rejected by the cap never reaches the counter or the
+transport. A future launcher must reserve each allotment durably before launch
+and refrain from reissuing it on a restart. SAS-mode mutations are all
+recorded as ambiguous. Provider error
 bodies are discarded and SAS-backed object-store errors, including streaming and
 multipart errors, are sanitized while preserving common error categories. The
 transport rejects other hosts and containers. Fake SDK tests verify request

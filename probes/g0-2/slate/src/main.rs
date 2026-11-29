@@ -108,11 +108,28 @@ fn store_from_env(
                 }
                 _ => return Err("unknown Azure authentication mode".into()),
             };
+            let counted: Arc<dyn HttpConnector> = Arc::new(http_metrics::CountingConnector {
+                inner: transport,
+                metrics: metrics.clone(),
+            });
+            let dispatch: Arc<dyn HttpConnector> = if auth == "delegation-sas" {
+                use mutation_journal::dispatch_cap::{CappedConnector, DispatchBudget};
+                let attempts =
+                    std::env::var("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS")?.parse::<u64>()?;
+                let bytes =
+                    std::env::var("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES")?.parse::<u64>()?;
+                if attempts == 0 {
+                    return Err("SAS writer requires a positive attempt allotment".into());
+                }
+                Arc::new(CappedConnector {
+                    inner: counted,
+                    budget: Arc::new(DispatchBudget::new(attempts, bytes)),
+                })
+            } else {
+                counted
+            };
             let guarded = mutation_journal::JournalConnector {
-                inner: Arc::new(http_metrics::CountingConnector {
-                    inner: transport,
-                    metrics: metrics.clone(),
-                }),
+                inner: dispatch,
                 journal,
                 force_ambiguous: auth == "delegation-sas",
             };

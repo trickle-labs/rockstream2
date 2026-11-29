@@ -223,6 +223,7 @@ mod tests {
         let guarded = super::super::JournalConnector {
             inner: Arc::new(capped),
             journal,
+            force_ambiguous: false,
         };
         let client = guarded.connect(&ClientOptions::new()).unwrap();
         let mut req = request(5);

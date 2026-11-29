@@ -380,6 +380,80 @@ mod tests {
             .unwrap();
         root
     }
+    #[test]
+    fn configured_sas_store_caps_before_metrics_and_transport() {
+        const CHILD: &str = "ROCKSTREAM_G02_SAS_BUDGET_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok("1") {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let metrics = Arc::new(crate::http_metrics::HttpMetrics::default());
+            let store = crate::store_from_env(
+                metrics.clone(),
+                Some(Arc::new(FakeConnector {
+                    calls: calls.clone(),
+                    uris: Arc::default(),
+                    status: 412,
+                    reflected: String::new(),
+                })),
+            )
+            .unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(async {
+                let path = Path::from("probe");
+                for (value, expected_calls) in [("xx", 0), ("x", 1), ("x", 1)] {
+                    let result = store
+                        .put_opts(&path, value.into(), PutMode::Create.into())
+                        .await;
+                    assert!(result.is_err());
+                    assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+                    assert_eq!(
+                        metrics
+                            .class_snapshot()
+                            .iter()
+                            .map(|row| row.attempts)
+                            .sum::<u64>(),
+                        expected_calls as u64,
+                    );
+                }
+            });
+            return;
+        }
+
+        use std::os::unix::fs::PermissionsExt;
+        let root = directory();
+        let credential = root.join("token");
+        std::fs::write(&credential, token(OffsetDateTime::now_utc())).unwrap();
+        std::fs::set_permissions(&credential, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let journal = root.join("journal");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal)
+            .unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .args([
+                "--exact",
+                "sas_auth::tests::configured_sas_store_caps_before_metrics_and_transport",
+            ])
+            .env(CHILD, "1")
+            .env("ROCKSTREAM_G02_BACKEND", "azure")
+            .env("ROCKSTREAM_G02_AZURE_AUTH", "delegation-sas")
+            .env("ROCKSTREAM_G02_AZURE_SAS_FILE", credential)
+            .env("ROCKSTREAM_G02_JOURNAL_DIR", journal)
+            .env("ROCKSTREAM_G02_RUN_ID", RUN)
+            .env("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS", "1")
+            .env("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES", "1")
+            .env("AZURE_STORAGE_ACCOUNT", "rockstreamg0205ee9f39ef2")
+            .env("AZURE_STORAGE_CONTAINER", format!("rockstream-g02-{RUN}"))
+            .output();
+        std::fs::remove_dir_all(root).unwrap();
+        let result = result.unwrap();
+        assert!(
+            result.status.success(),
+            "{} {}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
     #[tokio::test]
     async fn sdk_attaches_sas_below_journal_and_redacts_status_errors() {
         let root = directory();

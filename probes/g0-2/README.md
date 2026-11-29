@@ -397,7 +397,8 @@ independent expected value 15 after writable reopen. Negative controls produce
 This is a bounded sequential takeover diagnostic, not a concurrent ownership
 protocol, crash interleaving, or provider qualification.
 
-The offline `dispatch_cap` connector provides a per-worker allotment for
+The `dispatch_cap` connector in the [test-only SAS writer](SAS_WRITER.md)
+provides a per-worker allotment for
 HTTP dispatch attempts and declared request-body bytes. Admission is atomic
 across services sharing one budget; rejected requests do not reach the wrapped
 transport or consume allowance. An admitted request consumes its full allowance
