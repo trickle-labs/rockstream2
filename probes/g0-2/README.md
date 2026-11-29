@@ -357,10 +357,33 @@ instrumentation setup and both candidate runs together, not one layout. The
 body-length sum is not bytes actually sent; a failed request can send fewer or
 none. Status counts describe returned headers, not whether a response body was
 fully read. Concurrent work may still be in flight when counters are sampled.
-This does not count response-body bytes, headers, TLS/wire bytes, provider
+This aggregate does not count headers, TLS/wire bytes, provider
 billed transactions, retained bytes or network cost. It records no URLs,
 headers, bodies, credentials or object names. Independent transport and
 provider-meter evidence is still required for G0.2 cost comparisons.
+
+The same report emits `HTTP_CLASS` lines for known GET, HEAD, list, PUT,
+delete, copy, block and block-list request shapes, plus an `other` class for
+unknown or ambiguous shapes. Each includes attempt and response-status counts,
+pre-header transport errors, declared request-body bytes, response body bytes
+polled by the downstream HTTP consumer, response-body errors observed during
+polling, and response `Content-Length` bytes where a single valid value is
+present; missing or invalid lengths are counted separately. The HTTP consumer
+can be SDK retry/error handling rather than the final probe caller. A response
+can count as 2xx and later report a body error; dropped or partly read bodies do
+not contribute unread bytes or unobserved errors. Neither the consumed count
+nor `Content-Length` measures network traffic. A HEAD response can
+advertise the object size even though no response body is transferred.
+`Content-Length` is untrusted header metadata. Classification examines known request
+markers without recording their values; it is not an Azure billing-operation
+mapping, and the `other` class must not be silently ignored. Counters use checked
+arithmetic. Per-class snapshots support checked differences, but are not atomic
+across counters: compare only after the measured activity has stopped. For Azure
+the counter wraps the one-shot transport inside the journal, so a journal error
+before transport invocation is not an HTTP attempt. Silo uses its existing
+transport, which may perform internal redirect or retry work not visible to
+the connector counter. None of these counters measures billed transactions,
+actual wire bytes, retained data, cross-region transfer or compute cost.
 
 The synthetic experiment is predeclared as 32 sequential updates to one
 integer, incremented by one at each new exclusive cut. The delta prototype writes

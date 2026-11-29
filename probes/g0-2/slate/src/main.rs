@@ -70,17 +70,18 @@ fn store_from_env(
             #[cfg(test)]
             let transport = azure_transport.unwrap_or(transport);
             let guarded = mutation_journal::JournalConnector {
-                inner: transport,
+                inner: Arc::new(http_metrics::CountingConnector {
+                    inner: transport,
+                    metrics: metrics.clone(),
+                }),
+
                 journal,
             };
             let store = MicrosoftAzureBuilder::new()
                 .with_account(std::env::var("AZURE_STORAGE_ACCOUNT")?)
                 .with_container_name(std::env::var("AZURE_STORAGE_CONTAINER")?)
                 .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
-                .with_http_connector(http_metrics::CountingConnector {
-                    inner: Arc::new(guarded),
-                    metrics: metrics.clone(),
-                })
+                .with_http_connector(guarded)
                 .build()?;
             let guarded: Arc<dyn ObjectStore> =
                 Arc::new(azure_no_copy::AzureNoCopyStore::new(Arc::new(store)));
