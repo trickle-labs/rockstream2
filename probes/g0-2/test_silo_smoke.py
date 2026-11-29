@@ -1,6 +1,8 @@
 import os
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 import io
@@ -196,16 +198,37 @@ class LayoutColdTests(unittest.TestCase):
         def line(phase, applicable, elapsed):
             return (f"LAYOUT-COLD layout=pure cut=3 phase={phase} applicable={applicable} "
                     f"elapsed_us={elapsed} http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0\n")
-        good = (line("open", 1, 5) + line("replay", 0, 0) + line("read", 1, 9)).encode()
+        good = (line("open", 1, 5) + line("replay", 0, 0) + line("read", 1, 9)
+                + "LAYOUT-COLD-RESOURCES layout=pure peak_rss_bytes=1000 "
+                  "sampled_temp_peak_bytes=512 remaining_temp_bytes=0 samples=2\n").encode()
         validate_layout_cold(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "pure")
         for output in (good.replace(b"cut=3", b"cut=2", 1),
                        good.replace(b"phase=replay", b"phase=read"),
                        good.replace(b"applicable=0", b"applicable=1"),
-                       good.replace(b"elapsed_us=0", b"elapsed_us=1"), good[:-8]):
+                       good.replace(b"elapsed_us=0", b"elapsed_us=1"),
+                       good.replace(b"peak_rss_bytes=1000", b"peak_rss_bytes=0"),
+                       good.replace(b"remaining_temp_bytes=0", b"remaining_temp_bytes=1024"), good[:-8]):
             with self.subTest(output=output), self.assertRaises(AssertionError):
                 validate_layout_cold(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "pure")
         with self.assertRaises(AssertionError):
             validate_layout_cold(SimpleNamespace(returncode=1, stdout=good, stderr=b"failed"), "pure")
+
+    def test_resource_worker_reports_its_child_and_allocated_disk(self):
+        worker = Path(__file__).with_name("silo_smoke.py")
+        with tempfile.TemporaryDirectory() as directory:
+            fixture = Path(directory) / "cold-child"
+            fixture.write_text("#!/bin/sh\nprintf 'fixture\\n'\ndd if=/dev/zero of=spill bs=4096 count=8 2>/dev/null\n")
+            fixture.chmod(0o700)
+            result = subprocess.run([sys.executable, str(worker), "--cold-resource-worker", str(fixture), "probe", "pure"],
+                                    capture_output=True, timeout=5, check=True)
+        output = result.stdout.decode("ascii").splitlines()
+        self.assertEqual(output[0], "fixture")
+        header, layout, *counters = output[1].split()
+        self.assertEqual((header, layout), ("LAYOUT-COLD-RESOURCES", "layout=pure"))
+        values = {name: int(value) for name, value in (counter.split("=") for counter in counters)}
+        self.assertGreater(values["peak_rss_bytes"], 0)
+        self.assertGreater(values["remaining_temp_bytes"], 0)
+        self.assertGreaterEqual(values["sampled_temp_peak_bytes"], values["remaining_temp_bytes"])
 
 
 class SyntheticBaselineTests(unittest.TestCase):
