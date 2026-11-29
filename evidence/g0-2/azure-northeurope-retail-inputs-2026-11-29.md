@@ -16,7 +16,9 @@ curl -fsS --get https://prices.azure.com/api/retail/prices \
 | --- | --- | ---: | --- |
 | Hot GZRS Data Stored, first tier | `a305851e-12bf-471e-99c1-898fa2c65f66` | $0.0426 | GB-month |
 | Hot GZRS Write Operations | `af301652-6812-495f-8023-1fe980f67170` | $0.1165 | 10,000 operations |
-| Hot Read Operations | `43235116-3f85-49f7-a20c-63636a0631eb` | $0.004 | 10,000 operations |
+| Hot ZRS Read Operations (Hot GZRS SKU) | `c6a03c08-f5f3-4c03-bb76-54e3e7208b3a` | $0.004 | 10,000 operations |
+| GZRS List and Create Container Operations | `5c9c82e3-f01c-4c6a-85bc-9e83d5a4c04c` | $0.1165 | 10,000 operations |
+| All Other Operations (Hot GZRS SKU) | `24c57c5f-5b22-4a2e-8e31-fc67207abecc` | $0.004 | 10,000 operations |
 | Geo-Replication Data Transfer | `e6a69a3c-288b-4171-af54-744b271ea65a` | $0.00 | GB |
 | Geo-Replication v2 Data Transfer | `743df7ce-2318-440e-879c-fd0215669eaa` | $0.02 | GB |
 
