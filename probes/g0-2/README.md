@@ -23,9 +23,9 @@ otherwise alter the directory or journal while a run is active. Binding checks
 cannot defend against an adversary changing paths after a check. A separate
 watchdog must be able to access the same durable directory.
 
-Before each mutating
-HTTP dispatch, its connector appends and fsyncs a versioned JSONL intent in a
-new per-process journal file; if this fails, that dispatch is not sent. It
+Before invoking its configured HTTP transport for a mutation, the connector
+appends and fsyncs a versioned JSONL intent in a new per-process journal file.
+If recording fails, it does not call that transport. It
 fsyncs a corresponding outcome after the response; failure to record an outcome
 stops later mutations in that process, and the intent remains unresolved.
 The journal records a random attempt ID, HTTP method, SHA-256 of the encoded
@@ -43,9 +43,14 @@ connection pooling, and proxies; it uses HTTP/1, requires HTTPS, and has a
 30-second request timeout. The pinned underlying Hyper client can retry a request
 cancelled before it starts on a reused connection; HTTP/1 with no idle pool avoids
 that reuse path, but this has not been verified against every transport fault.
-SDK retries
-above that transport produce separate journaled attempts; a timeout does not
-prove the provider abandoned a request.
+SDK retries above that transport produce separate journaled attempts. These
+records track transport calls and assume the configured client does not send
+extra requests internally. A timeout leaves provider completion unresolved.
+
+The `journal_status.inspect` reader counts total and unresolved attempts
+from a directory descriptor pinned by the supervisor before launch. It expects
+a dedicated directory and stopped writers. It rejects partial or malformed
+records and cannot account for missing files.
 
 This journal is evidence for a future independent watchdog, not a watchdog,
 cleanup tool, automatic retry reconciliation, complete mutation inventory, or
