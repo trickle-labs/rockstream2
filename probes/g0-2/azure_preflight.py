@@ -3,12 +3,14 @@
 
 import argparse
 import datetime as dt
+import io
 import json
 import os
 import re
+import select
 import subprocess
 import sys
-import tempfile
+import time
 import uuid
 
 MAX_INPUT_BYTES = 1_000_000
@@ -119,6 +121,31 @@ def validate_config(config):
     return {"account": account_id, "service": service_id, "container": service_id + "/containers/" + container}
 
 
+def read_cli_json(command, timeout=15):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as process:
+        try:
+            while True:
+                ready, _, _ = select.select([process.stdout], [], [], max(0, deadline - time.monotonic()))
+                if not ready or time.monotonic() >= deadline:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                remaining = MAX_INPUT_BYTES + 1 - len(data)
+                chunk = os.read(process.stdout.fileno(), min(65536, remaining))
+                if not chunk:
+                    break
+                data.extend(chunk)
+                require(len(data) <= MAX_INPUT_BYTES, "Azure CLI output exceeds size limit")
+            status = process.wait(timeout=max(0, deadline - time.monotonic()))
+            if status != 0:
+                raise subprocess.CalledProcessError(status, command)
+        finally:
+            if process.poll() is None:
+                process.kill()
+    return read_json(io.BytesIO(data))
+
+
 def capture(config, path):
     ids = validate_config(config)
     require(not os.path.lexists(path), "snapshot output already exists")
@@ -126,16 +153,12 @@ def capture(config, path):
     for name, resource_id in ids.items():
         captured_at = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
         try:
-            with tempfile.TemporaryFile() as response:
-                subprocess.run(
-                    ["az", "rest", "--method", "get", "--url",
-                     f"https://management.azure.com{resource_id}?api-version={ARM_API_VERSION}",
-                     "--subscription", config["subscription_id"], "--only-show-errors", "--output", "json"],
-                    stdin=subprocess.DEVNULL, stdout=response, stderr=subprocess.DEVNULL,
-                    check=True, timeout=15,
-                )
-                response.seek(0)
-                bundle[name] = {"captured_at": captured_at, "resource": read_json(response)}
+            resource = read_cli_json([
+                "az", "rest", "--method", "get", "--url",
+                f"https://management.azure.com{resource_id}?api-version={ARM_API_VERSION}",
+                "--subscription", config["subscription_id"], "--only-show-errors", "--output", "json",
+            ])
+            bundle[name] = {"captured_at": captured_at, "resource": resource}
         except (OSError, subprocess.SubprocessError):
             raise Inconclusive(f"cannot capture {name} from Azure CLI") from None
 

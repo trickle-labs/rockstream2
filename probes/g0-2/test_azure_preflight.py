@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from azure_preflight import Inconclusive, SETTINGS, capture, check, load_json
+from azure_preflight import Inconclusive, MAX_INPUT_BYTES, SETTINGS, capture, check, load_json, read_cli_json
 
 NOW = dt.datetime(2026, 11, 29, 12, tzinfo=dt.timezone.utc)
 STAMP = "2026-11-29T12:00:00Z"
@@ -174,18 +174,17 @@ class AzurePreflightTests(unittest.TestCase):
         config, snapshots = example()
         requested = []
 
-        def response(command, *, stdin, stdout, stderr, check, timeout):
+        def response(command):
             item = list(snapshots.values())[len(requested)]["resource"]
             self.assertEqual(command, [
                 "az", "rest", "--method", "get", "--url",
                 f"https://management.azure.com{item['id']}?api-version=2025-08-01",
                 "--subscription", SUB, "--only-show-errors", "--output", "json",
             ])
-            self.assertEqual((stdin, stderr, check, timeout), (subprocess.DEVNULL, subprocess.DEVNULL, True, 15))
             requested.append(item["id"])
-            stdout.write(json.dumps(item).encode())
+            return item
 
-        with tempfile.TemporaryDirectory() as directory, patch("azure_preflight.subprocess.run", side_effect=response):
+        with tempfile.TemporaryDirectory() as directory, patch("azure_preflight.read_cli_json", side_effect=response):
             path = Path(directory) / "snapshots.json"
             bundle = capture(config, path)
             check(config, bundle, dt.datetime.now(dt.timezone.utc))
@@ -198,7 +197,7 @@ class AzurePreflightTests(unittest.TestCase):
 
     def test_capture_fails_closed_without_writing_on_cli_failure(self):
         config, _ = example()
-        with tempfile.TemporaryDirectory() as directory, patch("azure_preflight.subprocess.run") as run:
+        with tempfile.TemporaryDirectory() as directory, patch("azure_preflight.read_cli_json") as run:
             path = Path(directory) / "snapshots.json"
             for group in ("../other", ".."):
                 with self.assertRaisesRegex(Inconclusive, "invalid resource group"):
@@ -209,6 +208,17 @@ class AzurePreflightTests(unittest.TestCase):
                 capture(config, path)
             self.assertNotIn("private", str(failure.exception))
             self.assertFalse(path.exists())
+
+    def test_cli_output_is_capped_and_timeout_covers_pipe_drain(self):
+        response = [sys.executable, "-c", "print('{}')"]
+        self.assertEqual(read_cli_json(response), {})
+        overflow = [sys.executable, "-c",
+                    f"import os, time; os.write(1, b' ' * {MAX_INPUT_BYTES + 1}); time.sleep(30)"]
+        with self.assertRaisesRegex(Inconclusive, "output exceeds size limit"):
+            read_cli_json(overflow, timeout=2)
+        slow = [sys.executable, "-c", "import time; time.sleep(30)"]
+        with self.assertRaises(subprocess.TimeoutExpired):
+            read_cli_json(slow, timeout=0.1)
 
 
 if __name__ == "__main__":
