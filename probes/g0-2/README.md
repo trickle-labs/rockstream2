@@ -334,6 +334,10 @@ steady-state measurement, billed request count or cloud cost estimate.
 
 The Silo run also prepares a fresh pair and launches each cold recovery in a
 separate process with a new temporary working directory, removed afterward.
+On Linux and macOS a fresh resource observer reports the probe's process peak
+RSS in bytes, samples allocated bytes within that directory about every 20 ms,
+and reports the final allocation before deletion. Sub-sample disk peaks and
+data outside that directory are outside the measurement.
 Both verify the exact frozen cut-3 rows. The hybrid open clones the registered
 cut-0 checkpoint; its replay reads and validates the first three committed
 deltas, then writes the final rows and applied-cut marker together in one durable
@@ -460,6 +464,19 @@ modification by other processes with the same operating-system identity. Losing
 or replacing this directory, deleting tickets, or restoring an older snapshot
 defeats non-reissue: the supervisor must treat those events as fatal and never
 recreate or roll back the directory for the same campaign.
+
+The separate `local_worker_launcher.py` function reads the matching watchdog
+registration, durably creates a one-use launch intent, reserves the worker ticket,
+rechecks the registration and deadline, and invokes the local journal supervisor
+with the exact allotment in a minimal child environment. It forces the Silo backend
+and does not forward the watchdog credential or the parent environment. The Silo
+backend does not enforce these cap variables; the local tests verify their values.
+An intent or reservation failure prevents launch, and a prior intent prevents reuse after
+restart. The watcher registration does not prove an independent task was actually
+scheduled; the result explicitly marks the schedule unverified. This is a local
+process integration test, not a SAS launcher, a host-loss test, a cleanup service,
+or authorization for an Azure operation. The same protected directory and
+independently durable campaign anchor assumptions above still apply.
 
 The primitive does not allocate cleanup automatically; the frozen plan must
 include disjoint writer and cleanup allowances. Independent scheduled cleanup,

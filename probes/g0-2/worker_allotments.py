@@ -107,14 +107,38 @@ def create_plan(directory, plan):
         raise Inconclusive("worker plan could not be durably created") from None
 
 
-def reserve_worker(directory, run_id, worker_id, anchor):
-    """Reserve one predeclared worker once, without starting any process."""
+def _validate_anchor(run_id, worker_id, anchor):
     require(uuid4(run_id) and uuid4(worker_id) and isinstance(anchor, dict)
             and set(anchor) == {"plan_sha256", "directory_device", "directory_inode"}
             and isinstance(anchor["plan_sha256"], str) and len(anchor["plan_sha256"]) == 64
             and all(c in "0123456789abcdef" for c in anchor["plan_sha256"])
             and _number(anchor["directory_device"]) and _number(anchor["directory_inode"]),
             "invalid run, worker or campaign anchor")
+
+
+def mark_launch_intent(directory, run_id, worker_id, anchor):
+    """Permanently consume the launch opportunity before reserving a worker."""
+    _validate_anchor(run_id, worker_id, anchor)
+    try:
+        fd = _directory(directory)
+        try:
+            _binding(directory, fd)
+            info = os.fstat(fd)
+            require((info.st_dev, info.st_ino) == (anchor["directory_device"], anchor["directory_inode"]),
+                    "worker directory differs from campaign anchor")
+            record = {"version": 1, "run_id": run_id, "worker_id": worker_id,
+                      "plan_sha256": anchor["plan_sha256"]}
+            _create(fd, f"launch-{worker_id}.intent", _encoded(record))
+            _binding(directory, fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        raise Inconclusive("launch intent unavailable or already consumed") from None
+
+
+def reserve_worker(directory, run_id, worker_id, anchor):
+    """Reserve one predeclared worker once, without starting any process."""
+    _validate_anchor(run_id, worker_id, anchor)
     expected_plan_sha256 = anchor["plan_sha256"]
     try:
         fd = _directory(directory)

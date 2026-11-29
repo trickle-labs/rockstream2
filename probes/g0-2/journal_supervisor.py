@@ -27,7 +27,7 @@ def empty_pinned(directory):
         raise
 
 
-def supervise(directory, run_id, argv, timeout):
+def supervise(directory, run_id, argv, timeout, worker_limits=None):
     result = {
         "process": {"state": "not_started"},
         "journal": {"state": "not_inspected"},
@@ -38,7 +38,10 @@ def supervise(directory, run_id, argv, timeout):
     if (not uuid4(run_id) or not isinstance(argv, list) or not argv or
             not all(isinstance(item, str) and item for item in argv) or
             not isinstance(directory, str) or not os.path.isabs(directory) or
-            type(timeout) not in (float, int) or not math.isfinite(timeout) or not 0 < timeout <= 120):
+            type(timeout) not in (float, int) or not math.isfinite(timeout) or not 0 < timeout <= 120 or
+            (worker_limits is not None and (not isinstance(worker_limits, dict) or
+             set(worker_limits) != {"attempts", "body_bytes"} or any(
+                 type(value) is not int or not 0 <= value < 2**64 for value in worker_limits.values())))):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_input"}
         return result
     try:
@@ -49,6 +52,9 @@ def supervise(directory, run_id, argv, timeout):
     try:
         env = {"PATH": os.defpath, "ROCKSTREAM_G02_BACKEND": "silo",
                "ROCKSTREAM_G02_RUN_ID": run_id, "ROCKSTREAM_G02_JOURNAL_DIR": directory}
+        if worker_limits is not None:
+            env["ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS"] = str(worker_limits["attempts"])
+            env["ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES"] = str(worker_limits["body_bytes"])
         try:
             child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL, env=env)
