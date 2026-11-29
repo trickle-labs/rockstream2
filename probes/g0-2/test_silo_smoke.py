@@ -21,19 +21,70 @@ from transport_fault import SingleFaultProxy
 
 
 class SerializedEvidenceTests(unittest.TestCase):
-    def test_connected_conflict_and_no_listing_are_required(self):
-        good = (b"SERIALIZED-CAS operations=8 attempts=15 list_calls=0 observed=8 elapsed_us=15\n"
-                b"SERIALIZED HTTP_CLASS class=put attempts=15\n"
-                b"SERIALIZED HTTP_CLASS class=get attempts=7\n"
-                b"SERIALIZED HTTP_CLASS class=list attempts=0\n")
-        validate_serialized(SimpleNamespace(returncode=0, stdout=good, stderr=b""))
-        for altered in (good.replace(b"class=put attempts=15", b"class=put attempts=0"),
-                        good.replace(b"class=get attempts=7", b"class=get attempts=0"),
-                        good.replace(b"class=list attempts=0", b"class=list attempts=1"),
-                        good.replace(b"class=list attempts=0", b"class=list attempts=x"),
-                        good + b"SERIALIZED HTTP_CLASS class=list attempts=0\n"):
-            with self.subTest(altered=altered), self.assertRaises(AssertionError):
-                validate_serialized(SimpleNamespace(returncode=0, stdout=altered, stderr=b""))
+    def fixture(self):
+        lines = ["SERIALIZED-CAS operations=8 attempts=15 list_calls=0 observed=8 elapsed_us=15"]
+        lines.extend(f"SERIALIZED-CAS-SAMPLE id={index} position={8-index} execution_us={index+1}"
+                     for index in range(8))
+        classes = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
+        for name in classes:
+            attempts, ok, conflicts = {"get": (7, 7, 0), "put": (15, 8, 7)}.get(name, (0, 0, 0))
+            sent = 71 if name == "put" else 0
+            received = 49 if name == "get" else 0
+            lines.append(
+                f"SERIALIZED HTTP_CLASS class={name} attempts={attempts} request_body_declared_bytes={sent} "
+                f"status_2xx={ok} status_4xx={conflicts} status_5xx=0 status_other=0 transport_errors=0 "
+                f"response_content_length_advertised_bytes={received} response_body_consumed_bytes={received} "
+                "response_body_errors=0 response_length_unknown=0")
+        return lines
+
+    def result(self, lines, *, returncode=0):
+        return SimpleNamespace(returncode=returncode, stdout=("\n".join(lines) + "\n").encode(), stderr=b"")
+
+    def test_missing_operation_or_request_class_cannot_pass(self):
+        lines = self.fixture()
+        validate_serialized(self.result(lines))
+        for index in (3, len(lines)-1):
+            with self.subTest(index=index), self.assertRaises(AssertionError):
+                validate_serialized(self.result(lines[:index] + lines[index+1:]))
+
+    def test_impossible_or_incomplete_measurements_cannot_pass(self):
+        lines = self.fixture()
+        controls = (
+            (0, "observed=8", "observed=7"),
+            (1, "position=8", "position=7"),
+            (1, "id=0", "id=1"),
+            (1, "execution_us=1", "execution_us=16"),
+            (9, "attempts=7", "attempts=6"),
+            (11, "attempts=0", "attempts=1"),
+            (10, "request_body_declared_bytes=0", "request_body_declared_bytes=1"),
+            (12, "status_2xx=8", "status_2xx=9"),
+            (12, "attempts=15", "attempts=x"),
+            (12, "request_body_declared_bytes=71", "request_body_declared_bytes=-1"),
+        )
+        for index, prior, changed in controls:
+            altered = list(lines)
+            self.assertIn(prior, altered[index])
+            altered[index] = altered[index].replace(prior, changed)
+            with self.subTest(changed=changed), self.assertRaises(AssertionError):
+                validate_serialized(self.result(altered))
+        for result in (self.result(lines + [lines[-1]]), self.result(lines, returncode=1)):
+            with self.subTest(result=result.returncode), self.assertRaises(AssertionError):
+                validate_serialized(result)
+
+    def test_disconnected_body_counters_cannot_pass(self):
+        lines = self.fixture()
+        for index, before, after in ((9, "response_body_consumed_bytes=49", "response_body_consumed_bytes=0"),
+                                     (12, "request_body_declared_bytes=71", "request_body_declared_bytes=70")):
+            altered = list(lines)
+            altered[index] = altered[index].replace(before, after)
+            with self.subTest(after=after), self.assertRaises(AssertionError):
+                validate_serialized(self.result(altered))
+
+    def test_retains_measurements_by_operation_and_request_class(self):
+        evidence = validate_serialized(self.result(self.fixture()))
+        self.assertEqual(evidence["batch"]["elapsed_us"], 15)
+        self.assertEqual(evidence["operations"][0], {"id": 0, "position": 8, "execution_us": 1})
+        self.assertEqual(evidence["http"]["put"]["status_4xx"], 7)
 
 
 class FreshnessSampleTests(unittest.TestCase):

@@ -180,18 +180,66 @@ def run_freshness(binary, env):
 
 
 def validate_serialized(result):
-    if result.returncode != 0 or not result.stdout.startswith(b"SERIALIZED-CAS operations=8 "):
-        raise AssertionError(f"serialized CAS failed: {result.stdout!r} {result.stderr!r}")
-    lines = result.stdout.splitlines()
-    attempts = {}
-    for name in (b"put", b"get", b"list"):
-        prefix = b"SERIALIZED HTTP_CLASS class=" + name + b" attempts="
-        rows = [line[len(prefix):].split(maxsplit=1) for line in lines if line.startswith(prefix)]
-        if len(rows) != 1 or not rows[0] or not rows[0][0].isdigit():
-            raise AssertionError(f"invalid serialized HTTP attempts for {name!r}")
-        attempts[name] = int(rows[0][0])
-    if attempts[b"put"] <= 8 or attempts[b"get"] == 0 or attempts[b"list"] != 0:
-        raise AssertionError(f"missing conflict or unexpected list in serialized HTTP attempts: {attempts!r}")
+    """Decode one complete successful serialized CAS measurement."""
+    classes = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
+    response_counts = ("status_2xx", "status_4xx", "status_5xx", "status_other", "transport_errors")
+    counters = ("attempts", "request_body_declared_bytes", *response_counts,
+                "response_content_length_advertised_bytes", "response_body_consumed_bytes",
+                "response_body_errors", "response_length_unknown")
+
+    def record(line, label, names):
+        parts = line.split()
+        if parts[:len(label)] != label or len(parts) != len(label) + len(names):
+            raise ValueError("unexpected record shape")
+        values = {}
+        for name, part in zip(names, parts[len(label):]):
+            key, _, value = part.partition("=")
+            if key != name or not value.isdecimal() or len(value) > 39:
+                raise ValueError("invalid record field")
+            parsed = int(value)
+            bits = 128 if name in ("elapsed_us", "execution_us") else 64
+            if parsed >= 2**bits:
+                raise ValueError("record field exceeds its integer range")
+            values[name] = parsed
+        return values
+
+    try:
+        if result.returncode != 0 or len(result.stdout) > 32768:
+            raise ValueError("worker failed or output exceeds the record limit")
+        lines = result.stdout.decode("ascii").splitlines()
+        if len(lines) != 1 + 8 + len(classes):
+            raise ValueError("missing or extra measurement records")
+        batch = record(lines[0], ["SERIALIZED-CAS"],
+                       ("operations", "attempts", "list_calls", "observed", "elapsed_us"))
+        if (batch["operations"] != 8 or batch["observed"] != 8 or batch["list_calls"]
+                or not 8 < batch["attempts"] <= 8 * 64):
+            raise ValueError("incomplete or unbounded serialized batch")
+        samples = [record(line, ["SERIALIZED-CAS-SAMPLE"], ("id", "position", "execution_us"))
+                   for line in lines[1:9]]
+        if ([sample["id"] for sample in samples] != list(range(8))
+                or {sample["position"] for sample in samples} != set(range(1, 9))
+                or any(sample["execution_us"] > batch["elapsed_us"] for sample in samples)):
+            raise ValueError("invalid operation positions or timing window")
+        http = {name: record(line, ["SERIALIZED", "HTTP_CLASS", f"class={name}"], counters)
+                for name, line in zip(classes, lines[9:])}
+        if any(sum(row[name] for name in response_counts) != row["attempts"] for row in http.values()):
+            raise ValueError("HTTP requests and outcomes differ")
+        puts, reads = http["put"], http["get"]
+        conflicts = batch["attempts"] - 8
+        if any(any(row.values()) for name, row in http.items() if name not in ("put", "get")):
+            raise ValueError("unexpected connector activity outside root writes and reads")
+        if (puts["attempts"] < batch["attempts"] or puts["status_2xx"] != 8
+                or puts["status_4xx"] < conflicts or reads["status_2xx"] < conflicts):
+            raise ValueError("connector did not observe the expected writes and conflict reads")
+        # The eight accepted root bodies are 1, 3, ..., 15 bytes. Every other PUT
+        # has a nonempty root body, and every conflict read sees a nonempty root.
+        minimum_write_bytes = 64 + puts["attempts"] - 8
+        if (puts["request_body_declared_bytes"] < minimum_write_bytes
+                or reads["response_body_consumed_bytes"] < conflicts):
+            raise ValueError("connector body counters miss required root data")
+        return {"batch": batch, "operations": samples, "http": http}
+    except (ValueError, UnicodeError) as error:
+        raise AssertionError(f"invalid serialized CAS evidence: {error}") from error
 
 
 def validate_layout_idle(result, kind):
