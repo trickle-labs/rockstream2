@@ -12,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
-                        run_freshness, slate_recovery, validate_freshness_output, wait_for_ready)
+                        run_freshness, slate_recovery, validate_freshness_output, validate_layout_idle, wait_for_ready)
 from transport_fault import SingleFaultProxy
 
 
@@ -175,6 +175,19 @@ class BackendIsolationTests(unittest.TestCase):
         for call in (popen.call_args, run.call_args):
             self.assertEqual(call.kwargs["env"]["ROCKSTREAM_G02_BACKEND"], "silo")
             self.assertNotIn("AZURE_STORAGE_ACCESS_KEY", call.kwargs["env"])
+
+
+class LayoutIdleTests(unittest.TestCase):
+    def test_only_expected_numeric_complete_observations_pass(self):
+        good = b"LAYOUT-IDLE layout=pure elapsed_ms=2000 http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0\n"
+        validate_layout_idle(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "pure")
+        for output in (good.replace(b"pure", b"hybrid"),
+                       good.replace(b"2000", b"1999"),
+                       good.replace(b"attempts=0", b"attempts=x")):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_layout_idle(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "pure")
+        with self.assertRaises(AssertionError):
+            validate_layout_idle(SimpleNamespace(returncode=1, stdout=good, stderr=b"bad"), "pure")
 
 
 if __name__ == "__main__":

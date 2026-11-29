@@ -202,6 +202,16 @@ impl HttpMetrics {
         std::array::from_fn(|index| self.classes[index].snapshot())
     }
 
+    #[cfg(not(test))]
+    pub fn idle_counts(&self) -> [u64; 4] {
+        [
+            self.attempts.load(Ordering::Relaxed),
+            self.status_4xx.load(Ordering::Relaxed),
+            self.status_5xx.load(Ordering::Relaxed),
+            self.transport_errors.load(Ordering::Relaxed),
+        ]
+    }
+
     pub fn report(&self, success: bool) {
         println!("HTTP_SYNTHETIC_AGGREGATE outcome={} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={}",
             if success { "pass" } else { "fail" }, self.attempts.load(Ordering::Relaxed), self.request_body_declared_bytes.load(Ordering::Relaxed),

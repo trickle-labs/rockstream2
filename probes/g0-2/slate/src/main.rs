@@ -121,8 +121,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return Err("pure crash diagnostic is local-only".into());
     }
     #[cfg(not(test))]
-    if mode == "layout-compare" && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
-    {
+    if mode.starts_with("layout-") && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure") {
         return Err("layout comparison is disabled on Azure until copy completion is safe".into());
     }
     let store = store_from_env(
@@ -144,9 +143,47 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
     }
     #[cfg(not(test))]
-    if mode == "layout-compare" {
-        layout_compare::run(isolate_store(store, Path::from(prefix.as_str()))).await?;
-        println!("LAYOUT-COMPARED");
+    if mode == "layout-compare" || mode == "layout-prepare" {
+        let store = isolate_store(store, Path::from(prefix.as_str()));
+        if mode == "layout-prepare" {
+            layout_compare::prepare_idle(store).await?;
+            println!("LAYOUT-PREPARED");
+        } else {
+            layout_compare::run(store).await?;
+            println!("LAYOUT-COMPARED");
+        }
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    if mode == "layout-idle" {
+        let store = isolate_store(store, Path::from(prefix.as_str()));
+        let kind = args.get(3).ok_or("missing layout")?;
+        let (path, key, expected) = match kind.as_str() {
+            "pure" => (
+                "pure-history/index",
+                "attempt/attempt-2/South",
+                b"3,3900".as_slice(),
+            ),
+            "hybrid" => ("hybrid/recovered", "South", b"1,2500".as_slice()),
+            _ => return Err("invalid layout".into()),
+        };
+        let db = Db::open(path, store).await?;
+        if db.get(key).await?.as_deref() != Some(expected) {
+            return Err("idle dataset mismatch".into());
+        }
+        let before = http_metrics.idle_counts();
+        let start = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let elapsed = start.elapsed().as_millis();
+        let after = http_metrics.idle_counts();
+        let mut delta = [0; 4];
+        for index in 0..delta.len() {
+            delta[index] = after[index]
+                .checked_sub(before[index])
+                .ok_or("idle counter regressed")?;
+        }
+        db.close().await?;
+        println!("LAYOUT-IDLE layout={kind} elapsed_ms={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
         return Ok(());
     }
 

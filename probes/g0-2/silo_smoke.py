@@ -176,6 +176,19 @@ def run_freshness(binary, env):
         raise AssertionError(f"freshness diagnostic failed: {result.stderr!r}")
 
 
+def validate_layout_idle(result, kind):
+    fields = result.stdout.decode("ascii").split()
+    names = ("elapsed_ms", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
+    if (result.returncode != 0 or len(fields) != 7 or
+            fields[:2] != ["LAYOUT-IDLE", f"layout={kind}"] or
+            any(not field.startswith(name + "=") or
+                not field[len(name) + 1:].isascii() or
+                not field[len(name) + 1:].isdecimal()
+                for name, field in zip(names, fields[2:])) or
+            int(fields[2][11:]) < 2000):
+        raise AssertionError(f"idle observation failed: {result.stdout!r} {result.stderr!r}")
+
+
 def slate_recovery(binary):
     env = silo_environment()
 
@@ -228,6 +241,14 @@ def slate_recovery(binary):
         layouts = recover(prefix, "layout-compare")
         expect((layouts.returncode, layouts.stdout), (0, b"LAYOUT-COMPARED\n"),
                f"layout comparison for {prefix}: {layouts.stderr!r}")
+    prepared = recover("layout-idle", "layout-prepare")
+    expect((prepared.returncode, prepared.stdout), (0, b"LAYOUT-PREPARED\n"),
+           f"idle preparation: {prepared.stderr!r}")
+    for kind in ("pure", "hybrid"):
+        idle = subprocess.run([binary, "layout-idle", "layout-idle", kind],
+                              capture_output=True, timeout=60, env=env)
+        validate_layout_idle(idle, kind)
+        print(idle.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
     serialized = recover("serialized", "serialized")
