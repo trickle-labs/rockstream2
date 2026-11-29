@@ -106,22 +106,25 @@ fn store_from_env(
             if auth == "delegation-sas" && !delegated_worker {
                 return Err("SAS mode is disabled until disposable preflight and independent watchdog are wired".into());
             }
-            let (run_id, account, container, journal_directory, delegation) = match worker {
-                Some(worker) => (
-                    worker.run_id,
-                    worker.account,
-                    worker.container,
-                    worker.journal_directory,
-                    Some((worker.token, worker.limits)),
-                ),
-                None => (
-                    std::env::var("ROCKSTREAM_G02_RUN_ID")?,
-                    std::env::var("AZURE_STORAGE_ACCOUNT")?,
-                    std::env::var("AZURE_STORAGE_CONTAINER")?,
-                    std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?.into(),
-                    None,
-                ),
-            };
+            let (run_id, account, container, journal_directory, delegation, admitted_copy) =
+                match worker {
+                    Some(worker) => (
+                        worker.run_id,
+                        worker.account,
+                        worker.container,
+                        worker.journal_directory,
+                        Some((worker.token, worker.limits)),
+                        worker.copy,
+                    ),
+                    None => (
+                        std::env::var("ROCKSTREAM_G02_RUN_ID")?,
+                        std::env::var("AZURE_STORAGE_ACCOUNT")?,
+                        std::env::var("AZURE_STORAGE_CONTAINER")?,
+                        std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?.into(),
+                        None,
+                        None,
+                    ),
+                };
             let prefix = azure_run_prefix(&run_id)?;
             let journal = Arc::new(mutation_journal::MutationJournal::create(
                 &journal_directory,
@@ -210,16 +213,31 @@ fn store_from_env(
                 journal,
                 force_ambiguous: auth == "delegation-sas",
             };
-            // This experimental adapter is reachable only in test builds while
-            // SAS activation remains gated on the independent cloud watchdog.
-            let sync_requested = !delegated_worker
-                && auth == "delegation-sas"
-                && std::env::var("ROCKSTREAM_G02_SYNC_COPY").as_deref() == Ok("1");
-            let sync_client = if sync_requested {
-                Some(guarded.connect(&slatedb::object_store::client::ClientOptions::default())?)
-            } else {
-                None
+            let copy_config = match admitted_copy {
+                Some(copy) => Some((
+                    copy.directory,
+                    Some((copy.device, copy.inode)),
+                    copy.max_bytes,
+                )),
+                None if !delegated_worker
+                    && auth == "delegation-sas"
+                    && std::env::var("ROCKSTREAM_G02_SYNC_COPY").as_deref() == Ok("1") =>
+                {
+                    Some((
+                        std::env::var("ROCKSTREAM_G02_COPY_CLAIMS_DIR")?.into(),
+                        None,
+                        std::env::var("ROCKSTREAM_G02_COPY_MAX_BYTES")?.parse::<u64>()?,
+                    ))
+                }
+                None => None,
             };
+            let sync_client = copy_config
+                .map(|config| {
+                    guarded
+                        .connect(&slatedb::object_store::client::ClientOptions::default())
+                        .map(|client| (client, config))
+                })
+                .transpose()?;
             let builder = MicrosoftAzureBuilder::new()
                 .with_account(account.clone())
                 .with_container_name(container.clone())
@@ -239,24 +257,27 @@ fn store_from_env(
             } else {
                 Arc::new(store)
             };
-            let guarded: Arc<dyn ObjectStore> = if let Some(client) = sync_client {
-                let claims = std::env::var("ROCKSTREAM_G02_COPY_CLAIMS_DIR")?;
-                let max_bytes = std::env::var("ROCKSTREAM_G02_COPY_MAX_BYTES")?.parse::<u64>()?;
-                Arc::new(azure_sync_copy::AzureSyncCopyStore::new(
-                    store,
-                    client,
-                    azure_sync_copy::CopyConfig {
-                        account,
-                        container,
-                        run: uuid::Uuid::parse_str(&run_id)?,
-                        claims_dir: std::path::PathBuf::from(claims),
-                        max_bytes,
-                    },
-                    copy_fatal.clone(),
-                )?)
-            } else {
-                Arc::new(azure_no_copy::AzureNoCopyStore::new(store))
-            };
+            let guarded: Arc<dyn ObjectStore> =
+                if let Some((client, (claims_dir, claim_binding, max_bytes))) = sync_client {
+                    Arc::new(
+                        azure_sync_copy::AzureSyncCopyStore::new(
+                            store,
+                            client,
+                            azure_sync_copy::CopyConfig {
+                                account,
+                                container,
+                                run: uuid::Uuid::parse_str(&run_id)?,
+                                claims_dir,
+                                claim_binding,
+                                max_bytes,
+                            },
+                            copy_fatal.clone(),
+                        )?
+                        .with_metrics(metrics),
+                    )
+                } else {
+                    Arc::new(azure_no_copy::AzureNoCopyStore::new(store))
+                };
             (guarded, prefix)
         }
         _ => return Err("unknown ROCKSTREAM_G02_BACKEND".into()),
@@ -308,36 +329,80 @@ async fn abort_on_sync_copy_fault<T>(
     }
 }
 
+#[cfg(not(test))]
+async fn run_azure_layout(
+    store: Arc<dyn ObjectStore>,
+    metrics: &http_metrics::HttpMetrics,
+) -> Result<(), Box<dyn Error>> {
+    let control = isolate_store(store.clone(), Path::from("copy-control"));
+    let checkpoint = azure_sync_copy::prepare_copy_control(control.clone()).await?;
+    azure_sync_copy::verify_copy_control(control, checkpoint).await?;
+    layout_compare::prepare_idle(isolate_store(store, Path::from("layout-comparison"))).await?;
+    let classes = metrics.class_snapshot();
+    let copies = classes[5].responses_2xx;
+    let logical_bytes = metrics.copied_logical_bytes();
+    if copies == 0 || logical_bytes == 0 {
+        return Err("nonempty checkpoint copy was not observed".into());
+    }
+    for (name, snapshot) in http_metrics::CLASS_NAMES.into_iter().zip(classes) {
+        println!("LAYOUT {}", http_metrics::format_class(name, snapshot));
+    }
+    println!("AZURE-LAYOUT-COMPARED copies={copies} logical_bytes={logical_bytes}");
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).ok_or("missing mode")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
     let copy_fatal = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if mode == "azure-serialized-worker" {
+    if matches!(
+        mode.as_str(),
+        "azure-serialized-worker" | "azure-layout-worker"
+    ) {
         if args.len() != 2 {
-            return Err("invalid Azure serialized worker invocation".into());
+            return Err("invalid Azure worker invocation".into());
         }
+        let layout = mode == "azure-layout-worker";
         let worker = azure_metadata_worker::Worker::consume(
             io::stdin().lock(),
             time::OffsetDateTime::now_utc,
+            layout,
         )?;
         let deadline = tokio::time::Instant::from_std(worker.deadline);
-        let fault = Arc::new(metadata_response_loss::MetadataFault::new(&worker.run_id)?);
+        let fault = if layout {
+            None
+        } else {
+            Some(Arc::new(metadata_response_loss::MetadataFault::new(
+                &worker.run_id,
+            )?))
+        };
         let store = store_from_env(
             http_metrics.clone(),
-            copy_fatal,
-            Some(fault.clone()),
+            copy_fatal.clone(),
+            fault.clone(),
             Some(worker),
             #[cfg(test)]
             None,
         )?;
-        return tokio::time::timeout_at(
-            deadline,
-            azure_metadata_suite::run(store, &fault, &http_metrics),
-        )
-        .await
-        .map_err(|_| "Azure metadata worker deadline elapsed")?;
+        let run = async {
+            if let Some(fault) = fault {
+                return azure_metadata_suite::run(store, &fault, &http_metrics).await;
+            }
+            #[cfg(not(test))]
+            return abort_on_sync_copy_fault(
+                run_azure_layout(store, &http_metrics),
+                copy_fatal,
+                true,
+            )
+            .await;
+            #[cfg(test)]
+            Err("Azure layout command is unavailable in the unit-test binary".into())
+        };
+        return tokio::time::timeout_at(deadline, run)
+            .await
+            .map_err(|_| "Azure worker deadline elapsed")?;
     }
     let prefix = args.get(2).ok_or("missing prefix")?;
     #[cfg(not(test))]

@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Mutex;
-const MAX_SOURCE: u64 = 256 * 1024 * 1024;
+pub(crate) const MAX_SOURCE: u64 = 256 * 1024 * 1024;
 
 pub struct AzureSyncCopyStore {
     inner: Arc<dyn ObjectStore>,
@@ -30,6 +30,7 @@ pub struct AzureSyncCopyStore {
     claims: CopyClaims,
     left: Mutex<u64>,
     fatal: Arc<AtomicBool>,
+    metrics: Option<Arc<crate::http_metrics::HttpMetrics>>,
 }
 impl fmt::Debug for AzureSyncCopyStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -74,6 +75,7 @@ pub struct CopyConfig {
     pub container: String,
     pub run: uuid::Uuid,
     pub claims_dir: std::path::PathBuf,
+    pub claim_binding: Option<(u64, u64)>,
     pub max_bytes: u64,
 }
 impl AzureSyncCopyStore {
@@ -88,6 +90,7 @@ impl AzureSyncCopyStore {
             container,
             run,
             claims_dir,
+            claim_binding,
             max_bytes,
         } = config;
         let expected = format!("rockstream-g02-{run}");
@@ -104,10 +107,16 @@ impl AzureSyncCopyStore {
             container,
             prefix: Path::from(expected),
             client,
-            claims: CopyClaims::open(&claims_dir, run)?,
+            claims: CopyClaims::open(&claims_dir, run, claim_binding)?,
             left: Mutex::new(max_bytes),
             fatal,
+            metrics: None,
         })
+    }
+
+    pub(crate) fn with_metrics(mut self, metrics: Arc<crate::http_metrics::HttpMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
     fn failed(&self) -> os::Error {
         self.fatal.store(true, Ordering::SeqCst);
@@ -229,6 +238,9 @@ impl AzureSyncCopyStore {
             .map_err(|_| self.failed())?
             .map_err(|_| self.failed())?;
         if response.status().as_u16() == 201 {
+            if let Some(metrics) = &self.metrics {
+                metrics.record_copy_bytes(size);
+            }
             pending.definitive = true;
             return Ok(());
         }
@@ -292,6 +304,83 @@ impl ObjectStore for AzureSyncCopyStore {
     async fn copy_opts(&self, from: &Path, to: &Path, o: os::CopyOptions) -> os::Result<()> {
         self.attempt(from, to, o.mode).await
     }
+}
+
+fn copy_control_settings() -> slatedb::config::Settings {
+    slatedb::config::Settings {
+        compactor_options: None,
+        garbage_collector_options: None,
+        ..slatedb::config::Settings::default()
+    }
+}
+
+pub(crate) async fn prepare_copy_control(
+    store: Arc<dyn ObjectStore>,
+) -> Result<uuid::Uuid, Box<dyn std::error::Error>> {
+    use slatedb::{
+        config::{CheckpointOptions, CheckpointScope, CloseOptions},
+        Db, WriteBatch,
+    };
+    let source = Db::builder("source", store.clone())
+        .with_settings(copy_control_settings())
+        .build()
+        .await?;
+    let mut batch = WriteBatch::new();
+    batch.put("value", "checkpoint value");
+    batch.put("_meta/applied_cut", "1");
+    source.write(batch).await?.await_durable().await?;
+    let checkpoint = source
+        .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
+        .await?;
+    let mut batch = WriteBatch::new();
+    batch.put("value", "newer value");
+    batch.put("_meta/applied_cut", "2");
+    source.write(batch).await?.await_durable().await?;
+    assert_eq!(
+        source.get("value").await?.as_deref(),
+        Some(b"newer value".as_slice())
+    );
+    assert_eq!(
+        source.get("_meta/applied_cut").await?.as_deref(),
+        Some(b"2".as_slice())
+    );
+    source
+        .close_with_options(CloseOptions::default().with_flush_type(None))
+        .await?;
+
+    Ok(checkpoint.id)
+}
+
+pub(crate) async fn verify_copy_control(
+    store: Arc<dyn ObjectStore>,
+    checkpoint: uuid::Uuid,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use slatedb::{
+        admin::{AdminBuilder, CloneSourceSpec},
+        config::CloseOptions,
+        Db,
+    };
+    let admin = AdminBuilder::new("clone", store.clone()).build();
+    admin
+        .create_clone_builder_from_source(CloneSourceSpec::with_checkpoint("source", checkpoint))
+        .build()
+        .await?;
+    let clone = Db::builder("clone", store.clone())
+        .with_settings(copy_control_settings())
+        .build()
+        .await?;
+    assert_eq!(
+        clone.get("value").await?.as_deref(),
+        Some(b"checkpoint value".as_slice())
+    );
+    assert_eq!(
+        clone.get("_meta/applied_cut").await?.as_deref(),
+        Some(b"1".as_slice())
+    );
+    clone
+        .close_with_options(CloseOptions::default().with_flush_type(None))
+        .await?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -525,6 +614,7 @@ mod tests {
                 container: name.clone(),
                 run,
                 claims_dir: root.join(RUN),
+                claim_binding: None,
                 max_bytes: limit,
             },
             fatal.clone(),

@@ -13,10 +13,23 @@ import tempfile
 import time
 from contextlib import ExitStack
 
+from azure_preflight import unique_object
 from journal_status import Inconclusive, inspect, uuid4
 
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_HANDOFF_BYTES = 4096
+HANDOFF_COMMANDS = {2: "azure-serialized-worker", 3: "azure-layout-worker"}
+
+
+def handoff_matches(packet, command):
+    try:
+        grant = json.loads(packet, object_pairs_hook=unique_object)
+    except (Inconclusive, ValueError, RecursionError):
+        return False
+    if not isinstance(grant, dict) or type(grant.get("version")) is not int:
+        return False
+    version = grant["version"]
+    return HANDOFF_COMMANDS.get(version) == command and ("copy" in grant) == (version == 3)
 
 
 def empty_pinned(directory):
@@ -117,12 +130,13 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
              worker_limits["attempts"] * worker_limits.get("response_bytes_per_attempt", 0) >= 2**64))):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_input"}
         return result
-    if (handoff is None and verify_executable is not None) or (handoff is not None and (
+    if (handoff is None and (verify_executable is not None
+                             or len(argv) > 1 and argv[1] in HANDOFF_COMMANDS.values())) or (handoff is not None and (
                                 not isinstance(handoff, bytes) or not callable(verify_executable)
                                 or not 0 < len(handoff) <= MAX_HANDOFF_BYTES
                                 or not capture or worker_limits is not None
-                                or len(argv) != 2 or argv[1] != "azure-serialized-worker"
-                                or not os.path.isabs(argv[0]))):
+                                or len(argv) != 2 or not os.path.isabs(argv[0])
+                                or not handoff_matches(handoff, argv[1]))):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_handoff"}
         return result
     try:

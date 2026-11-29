@@ -39,7 +39,8 @@ no Azure service and does not establish provider conformance or billing behavior
 cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml nonempty_checkpoint_clone
 ```
 
-The non-test SAS handoff is limited to the fixed metadata suite. Synchronous
-copy and `layout-*` on Azure remain disabled. A live layout comparison also
-needs trusted cross-process claim ownership, campaign-wide copy-byte allocation
-and real provider evidence under the independent cleanup watchdog.
+An admitted layout worker enables this adapter only for the fixed W1-G and
+nonempty checkpoint diagnostics described in [the owner launcher](SAS_WRITER.md).
+The SAS handoff binds the exact claim directory inode and the logical-byte
+allowance. Standalone layout modes still refuse Azure. Real Azure copy behavior
+and cross-process claim reuse remain unverified.

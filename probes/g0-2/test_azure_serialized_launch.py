@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from azure_preflight import Inconclusive
-from azure_serialized_launch import launch, validate_metadata_output
+from azure_serialized_launch import launch, validate_layout_output, validate_metadata_output
 import test_silo_smoke
 
 
@@ -80,7 +80,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             owner_plan_sha256="b" * 64, budget_sha256="c" * 64, containment_sha256="d" * 64,
             cost_sha256="e" * 64, estimated_total_micro_usd=10_000_000, live_readback=b'{"schedules":"fixture"}',
         )
-        self.packet = json.dumps({"expires_unix": int(self.now.timestamp()) + 20}).encode()
+        self.packet = json.dumps({"version": 2, "expires_unix": int(self.now.timestamp()) + 20}).encode()
 
     def test_only_approved_fixed_worker_uses_private_input_and_validates_evidence(self):
         archive = self.root / "allocation" / f"launch-{self.worker}.preflight.json"
@@ -105,6 +105,51 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         self.assertEqual(contents["budget"], self.spec["budget"])
         self.assertEqual(contents["readback"], {"schedules": "fixture"})
         self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+
+    def layout_output(self):
+        records = []
+        for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+            count = int(kind in ("get", "head", "put", "copy"))
+            records.append((f"LAYOUT HTTP_CLASS class={kind} attempts={count} request_body_declared_bytes=0 "
+                            f"status_2xx={count} status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 "
+                            "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
+                            "response_body_errors=0 response_length_unknown=0\n").encode())
+        return b"".join(records) + b"AZURE-LAYOUT-COMPARED copies=1 logical_bytes=17\n"
+
+    def test_layout_uses_exact_private_v3_handoff_and_checks_success(self):
+        claims = self.root / self.run
+        claims.mkdir(mode=0o700)
+        self.spec["copy"] = {"directory": str(claims), "max_bytes": 17}
+        output = self.layout_output()
+        program = self.binary.read_bytes().replace(b"azure-serialized-worker", b"azure-layout-worker")
+        program = program.replace(repr(self.output).encode(), repr(output).encode())
+        self.binary.write_bytes(program)
+        self.spec["binary_sha256"] = hashlib.sha256(program).hexdigest()
+        packet = json.dumps({**json.loads(self.packet), "version": 3, "copy": self.spec["copy"]}).encode()
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+             patch("azure_serialized_launch.issue_grant", return_value=packet) as issue:
+            result = launch(self.spec, lambda: self.now)
+        self.assertEqual(issue.call_args.kwargs["copy"], self.spec["copy"])
+        self.assertEqual(result["measurement"], {
+            "state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()})
+
+    def test_layout_output_requires_complete_ordered_rows_and_positive_bounded_copy(self):
+        output = self.layout_output()
+        self.assertEqual(validate_layout_output(output, 17), 2)
+        for changed in (
+            output.replace(b"class=get", b"class=head", 1),
+            output.replace(b"copies=1", b"copies=0"),
+            output.replace(b"copies=1", b"copies=2"),
+            output.replace(b"class=put attempts=1", b"class=put attempts=2"),
+            output.replace(b"status_2xx=1", b"status_2xx=0"),
+            output.replace(b"logical_bytes=17", b"logical_bytes=18"),
+            output.replace(b"logical_bytes=17", b"logical_bytes=0"),
+            output.replace(b"logical_bytes=17", b"logical_bytes=18446744073709551616"),
+            output.replace(b"copies=1 ", b"copies=1  "),
+            output[:-1],
+        ):
+            with self.subTest(changed=changed[-120:]), self.assertRaises((Inconclusive, ValueError)):
+                validate_layout_output(changed, 17)
 
     def test_wrong_or_incomplete_suite_fail_closed(self):
         for changed in (

@@ -3,6 +3,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 from urllib.parse import urlencode
@@ -158,6 +159,58 @@ class MetadataAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(Inconclusive, "already consumed"):
             self.grant(prepared)
         self.assertEqual(os.listdir(self.journal), [])
+
+    def test_layout_grant_binds_claim_directory_in_archive_and_consumes_same_run(self):
+        path = self.directory(CURRENT)
+        prepared = self.prepare()
+        payload = json.loads(self.grant(prepared, copy={"directory": path, "max_bytes": 4096}))
+        archived = Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes()
+        record = json.loads(archived)
+        self.assertEqual(payload["version"], 3)
+        self.assertEqual(record["version"], 3)
+        self.assertEqual(payload["copy"], {
+            "directory": path, "device": os.stat(path).st_dev, "inode": os.stat(path).st_ino,
+            "max_bytes": 4096,
+        })
+        self.assertEqual(record["copy"], payload["copy"])
+        self.assertEqual(payload["preflight_sha256"], hashlib.sha256(archived).hexdigest())
+        with self.assertRaisesRegex(Inconclusive, "already consumed"):
+            self.grant(prepared)
+
+    def test_copy_directory_or_limit_refusal_does_not_consume_run(self):
+        prepared = self.prepare()
+        path = self.directory(CURRENT)
+        Path(path, "sentinel").touch()
+        for options in (
+            {"directory": path, "max_bytes": 0},
+            {"directory": path, "max_bytes": True},
+            {"directory": path, "max_bytes": 256 * 1024 * 1024 + 1},
+            {"directory": self.journal, "max_bytes": 1},
+            {"directory": path, "max_bytes": 1},
+        ):
+            with self.subTest(options=options), self.assertRaises(Inconclusive):
+                self.grant(prepared, copy=options)
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        self.assertEqual(json.loads(self.grant(prepared))["version"], 2)
+
+    def test_replaced_copy_directory_cannot_publish_grant(self):
+        prepared = self.prepare()
+        path = Path(self.directory(CURRENT))
+        reserve = admission.reserve_worker
+
+        def replace_after_reservation(*args, **kwargs):
+            result = reserve(*args, **kwargs)
+            path.rename(path.with_name("previous-claims"))
+            path.mkdir(mode=0o700)
+            return result
+
+        with patch("azure_metadata_admission.reserve_worker", side_effect=replace_after_reservation), \
+             self.assertRaisesRegex(Inconclusive, "claims directory changed"):
+            self.grant(prepared, copy={"directory": str(path), "max_bytes": 4096})
+        self.assertFalse(Path(self.allocations, f"grant-{WORKER}.json").exists())
+        self.assertFalse(Path(self.allocations, f"launch-{WORKER}.preflight.json").exists())
+        with self.assertRaisesRegex(Inconclusive, "already consumed"):
+            self.grant(prepared)
 
     def test_reject_prior_scope_cost_query_rows_and_age_before_live_reads(self):
         def invalid_cost():

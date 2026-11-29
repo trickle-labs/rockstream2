@@ -14,12 +14,23 @@ pub(crate) struct CopyClaims {
 }
 
 impl CopyClaims {
-    pub(crate) fn open(directory: &Path, run: uuid::Uuid) -> io::Result<Self> {
+    pub(crate) fn open(
+        directory: &Path,
+        run: uuid::Uuid,
+        binding: Option<(u64, u64)>,
+    ) -> io::Result<Self> {
         if directory.file_name().and_then(|name| name.to_str()) != Some(run.to_string().as_str()) {
             return Err(io::Error::other("claim directory must be named by run ID"));
         }
+        let file = trusted_directory(directory)?;
+        let metadata = file.metadata()?;
+        if binding.is_some_and(|expected| expected != (metadata.dev(), metadata.ino())) {
+            return Err(io::Error::other(
+                "claim directory identity differs from grant",
+            ));
+        }
         Ok(Self {
-            directory: trusted_directory(directory)?,
+            directory: file,
             directory_path: directory.to_owned(),
         })
     }

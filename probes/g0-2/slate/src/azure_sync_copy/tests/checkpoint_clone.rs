@@ -1,26 +1,27 @@
 //! Exercise only the Blob requests issued by this nonempty checkpoint clone.
 use super::{raw_token, ACCOUNT, RUN};
-use crate::{abort_on_sync_copy_fault, http_metrics::HttpMetrics, store_from_env};
+use crate::{
+    abort_on_sync_copy_fault,
+    azure_metadata_worker::{CopyGrant, Worker},
+    http_metrics::HttpMetrics,
+    sas_auth::SasToken,
+    store_from_env,
+};
 use http_body_util::BodyExt;
-use slatedb::{
-    admin::{AdminBuilder, CloneSourceSpec},
-    config::{CheckpointOptions, CheckpointScope, CloseOptions, Settings},
-    object_store::{
-        self as os,
-        client::{
-            ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse,
-            HttpService,
-        },
-        signer::Url,
+use slatedb::object_store::{
+    self as os,
+    client::{
+        ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService,
     },
-    Db, WriteBatch,
+    signer::Url,
 };
 use std::{
     collections::BTreeMap,
     error::Error,
     fs::{self, DirBuilder, OpenOptions},
     io::Write,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::PathBuf,
     process::Command,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -32,6 +33,7 @@ use time::OffsetDateTime;
 
 const LAST_MODIFIED: &str = "Tue, 29 Sep 2026 10:00:00 GMT";
 const CHILD: &str = "ROCKSTREAM_G02_CHECKPOINT_CLONE_CHILD";
+const ROOT: &str = "ROCKSTREAM_G02_CHECKPOINT_CLONE_TEST_ROOT";
 
 #[derive(Clone)]
 struct Blob {
@@ -223,80 +225,47 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         ..Backend::default()
     }));
     let fatal = Arc::new(AtomicBool::new(false));
+    let metrics = Arc::new(HttpMetrics::default());
+    let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
+    let directory = root.join(RUN);
+    let claims = directory.metadata()?;
+    let now = OffsetDateTime::now_utc();
+    let worker = Worker {
+        run_id: RUN.to_owned(),
+        account: ACCOUNT.to_owned(),
+        container: format!("rockstream-g02-{RUN}"),
+        token: SasToken::from_file(&root.join("token"), now)?,
+        limits: serde_json::from_value(serde_json::json!({
+            "id": RUN, "attempts": 256, "body_bytes": 10000000, "response_bytes_per_attempt": 2000000,
+        }))?,
+        journal_directory: root.join("journal"),
+        expires: now + time::Duration::seconds(8),
+        deadline: std::time::Instant::now() + Duration::from_secs(8),
+        copy: Some(CopyGrant {
+            directory,
+            device: claims.dev(),
+            inode: claims.ino(),
+            max_bytes: 10000000,
+        }),
+    };
     let store = store_from_env(
-        Arc::new(HttpMetrics::default()),
+        metrics.clone(),
         fatal.clone(),
         None,
-        None,
+        Some(worker),
         Some(Arc::new(Connector(provider.clone()))),
     )?;
-    // The fixture copies a durable WAL without unrelated housekeeping or a final memtable flush.
-    let settings = Settings {
-        compactor_options: None,
-        garbage_collector_options: None,
-        ..Settings::default()
-    };
-    let source = Db::builder("source", store.clone())
-        .with_settings(settings.clone())
-        .build()
-        .await?;
-    let mut batch = WriteBatch::new();
-    batch.put("value", "checkpoint value");
-    batch.put("_meta/applied_cut", "1");
-    source.write(batch).await?.await_durable().await?;
-    let checkpoint = source
-        .create_checkpoint(CheckpointScope::Durable, &CheckpointOptions::default())
-        .await?;
-    let mut batch = WriteBatch::new();
-    batch.put("value", "newer value");
-    batch.put("_meta/applied_cut", "2");
-    source.write(batch).await?.await_durable().await?;
-    assert_eq!(
-        source.get("value").await?.as_deref(),
-        Some(b"newer value".as_slice())
-    );
-    assert_eq!(
-        source.get("_meta/applied_cut").await?.as_deref(),
-        Some(b"2".as_slice())
-    );
-    source
-        .close_with_options(CloseOptions::default().with_flush_type(None))
-        .await?;
-
+    let checkpoint = super::super::prepare_copy_control(store.clone()).await?;
     provider.lock().unwrap().copy_heads.clear();
-    let admin = AdminBuilder::new("clone", store.clone()).build();
     let result = abort_on_sync_copy_fault(
-        async {
-            admin
-                .create_clone_builder_from_source(CloneSourceSpec::with_checkpoint(
-                    "source",
-                    checkpoint.id,
-                ))
-                .build()
-                .await?;
-            let clone = Db::builder("clone", store.clone())
-                .with_settings(settings)
-                .build()
-                .await?;
-            assert_eq!(
-                clone.get("value").await?.as_deref(),
-                Some(b"checkpoint value".as_slice())
-            );
-            assert_eq!(
-                clone.get("_meta/applied_cut").await?.as_deref(),
-                Some(b"1".as_slice())
-            );
-            clone
-                .close_with_options(CloseOptions::default().with_flush_type(None))
-                .await?;
-            Ok(())
-        },
+        super::super::verify_copy_control(store, checkpoint),
         fatal.clone(),
         true,
     )
     .await;
     let provider = provider.lock().unwrap();
     if pending_copy {
+        assert_eq!(metrics.copied_logical_bytes(), 0);
         assert_eq!(
             result.unwrap_err().to_string(),
             "synchronous copy outcome inconclusive; stopping run"
@@ -323,9 +292,16 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
                 .any(|(_, dest)| provider.clone_reads.contains(dest)),
             "clone must read at least one copied WAL blob"
         );
-        for (source, dest) in &provider.copies {
-            assert_eq!(provider.blobs[source].body, provider.blobs[dest].body);
-        }
+        let bytes = provider
+            .copies
+            .iter()
+            .map(|(source, dest)| {
+                assert_eq!(provider.blobs[source].body, provider.blobs[dest].body);
+                provider.blobs[source].body.len() as u64
+            })
+            .sum::<u64>();
+        assert!(bytes > 0);
+        assert_eq!(metrics.copied_logical_bytes(), bytes);
     }
     Ok(())
 }
@@ -361,19 +337,10 @@ fn nonempty_checkpoint_clone_uses_guarded_synchronous_wal_copies() {
         let result = Command::new(std::env::current_exe().unwrap()).env_clear()
             .args(["--exact", "azure_sync_copy::tests::checkpoint_clone::nonempty_checkpoint_clone_uses_guarded_synchronous_wal_copies"])
             .env(CHILD, outcome)
-            .env("ROCKSTREAM_G02_BACKEND", "azure")
-            .env("ROCKSTREAM_G02_AZURE_AUTH", "delegation-sas")
-            .env("ROCKSTREAM_G02_RUN_ID", RUN)
-            .env("AZURE_STORAGE_ACCOUNT", ACCOUNT)
-            .env("AZURE_STORAGE_CONTAINER", format!("rockstream-g02-{RUN}"))
-            .env("ROCKSTREAM_G02_JOURNAL_DIR", root.join("journal"))
-            .env("ROCKSTREAM_G02_AZURE_SAS_FILE", token)
-            .env("ROCKSTREAM_G02_SYNC_COPY", "1")
-            .env("ROCKSTREAM_G02_COPY_CLAIMS_DIR", root.join(RUN))
-            .env("ROCKSTREAM_G02_COPY_MAX_BYTES", "10000000")
-            .env("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS", "256")
-            .env("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES", "10000000")
-            .env("ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT", "2000000")
+            .env(ROOT, &root)
+            // Admitted layout ignores the environment-controlled backend and copy selector.
+            .env("ROCKSTREAM_G02_BACKEND", "unrecognized")
+            .env("ROCKSTREAM_G02_SYNC_COPY", "0")
             .output();
         fs::remove_dir_all(&root).unwrap();
         let output = result.unwrap();
