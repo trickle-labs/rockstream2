@@ -210,6 +210,14 @@ def slate_recovery(binary):
         raise AssertionError(f"synthetic experiment failed: {metrics.stdout!r} {metrics.stderr!r}")
     expect_http_metrics(metrics.stdout)
     print(metrics.stdout.decode().strip())
+    for prefix in ("replay-good", "replay-bad"):
+        kill_at_ready("replay-crash", prefix)
+    resumed = recover("replay-good", "replay-resume")
+    expect((resumed.returncode, resumed.stdout), (0, b"REPLAY-RECOVERED\n"),
+           f"writable replay recovery: {resumed.stderr!r}")
+    mutant = recover("replay-bad", "replay-resume-bad")
+    expect_negative(mutant, b"negative-control: replayed increments produced 35 instead of 32",
+                    "double replay negative control was not detected")
 
 
 def main():
