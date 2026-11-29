@@ -245,19 +245,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     #[cfg(not(test))]
     if mode == "synthetic-paired-read" {
         let kind = args.get(3).ok_or("missing paired layout")?;
-        let before = http_metrics.idle_counts();
-        synthetic::paired_read(store, kind).await?;
-        let after = http_metrics.idle_counts();
-        let mut delta = [0; 4];
-        for i in 0..4 {
-            delta[i] = after[i]
-                .checked_sub(before[i])
-                .ok_or("paired counter regressed")?;
-        }
-        println!(
-            "PAIRED-HTTP layout={kind} attempts={} status_4xx={} status_5xx={} transport_errors={}",
-            delta[0], delta[1], delta[2], delta[3]
-        );
+        synthetic::paired_read(store, kind, &http_metrics).await?;
         return Ok(());
     }
     if mode == "w1g" {

@@ -495,8 +495,8 @@ reads and verifies all 32 retained history values or delta objects; the delta-1 
 this check. The history layout looks up each saved cut; the delta
 layout reconstructs each cut by reading its retained increments from cut 1.
 Opening and closing the measured instance and the four reads are included in
-each candidate's elapsed time and object-store API class counts. Aggregate
-HTTP attempt/status counts include the preflight as well as the measured phase.
+each candidate's elapsed time and object-store API class counts. HTTP counts by operation class and byte observations are reported separately
+for preflight and the same measured read phase.
 The preflight warms caches before the measured reads, and the two sequential
 processes share the local server and OS caches. Object-store API counts and
 aggregate HTTP attempts are not provider billing meters, and asynchronous calls can cross observation boundaries.

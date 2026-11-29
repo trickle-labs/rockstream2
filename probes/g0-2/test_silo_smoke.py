@@ -224,10 +224,14 @@ class SyntheticBaselineTests(unittest.TestCase):
 
 class PairedReadTests(unittest.TestCase):
     def test_requires_both_records_and_exact_workload(self):
-        good = (b"PAIRED-READ layout=delta root=32 retained=32 queries=4 elapsed_us=4 object_get_calls=80 object_get_success=80 advertised_get_bytes=80 object_put_calls=0 list_calls=0 delete_stream_calls=0 copy_calls=0 multipart_starts=0\n"
-                b"PAIRED-HTTP layout=delta attempts=80 status_4xx=0 status_5xx=0 transport_errors=0\n")
+        header = b"PAIRED-READ layout=delta root=32 retained=32 queries=4 elapsed_us=4 object_get_calls=80 object_get_success=80 advertised_get_bytes=80 object_put_calls=0 list_calls=0 delete_stream_calls=0 copy_calls=0 multipart_starts=0\n"
+        records = []
+        for phase in ("preflight", "read"):
+            for cls in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+                records.append((f"PAIRED-HTTP layout=delta phase={phase} class={cls} attempts=80 request_body_declared_bytes=0 status_2xx=0 status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 response_body_errors=0 response_length_unknown=0\n").encode())
+        good = header + b"".join(records)
         validate_paired_read(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "delta")
-        for output in (good.replace(b"retained=32", b"retained=31"), good.replace(b"queries=4", b"queries=3"), good.replace(b"attempts=80", b"attempts=x"), good.splitlines()[0]):
+        for output in (good.replace(b"retained=32", b"retained=31"), good.replace(b"queries=4", b"queries=3"), good.replace(b"attempts=80", b"attempts=x", 1), good.replace(b"phase=read", b"phase=preflight", 1), good.replace(b"class=get attempts=80", b"class=get attempts=0", 1), good.rsplit(b"\n", 2)[0]):
             with self.subTest(output=output), self.assertRaises(AssertionError):
                 validate_paired_read(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "delta")
 

@@ -69,7 +69,6 @@ pub struct ClassSnapshot {
 }
 
 impl ClassSnapshot {
-    #[allow(dead_code)]
     pub fn checked_difference(self, before: Self) -> Option<Self> {
         Some(Self {
             attempts: self.attempts.checked_sub(before.attempts)?,
@@ -224,7 +223,7 @@ impl HttpMetrics {
     }
 }
 
-fn format_class(name: &str, metrics: ClassSnapshot) -> String {
+pub(crate) fn format_class(name: &str, metrics: ClassSnapshot) -> String {
     format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_length_unknown={}",
         metrics.attempts, metrics.request_bytes, metrics.responses_2xx, metrics.responses_4xx,
         metrics.responses_5xx, metrics.responses_other, metrics.transport_errors,

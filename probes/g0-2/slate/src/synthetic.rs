@@ -199,13 +199,19 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
 
 /// Four independent historical reads at the same published cut and retention
 /// obligation. This is a diagnostic read mix, not a production layout vote.
-pub async fn paired_read(inner: Arc<dyn ObjectStore>, kind: &str) -> Result<(), Box<dyn Error>> {
+pub async fn paired_read(
+    inner: Arc<dyn ObjectStore>,
+    kind: &str,
+    metrics: &crate::http_metrics::HttpMetrics,
+) -> Result<(), Box<dyn Error>> {
     let (name, delta) = match kind {
         "delta" => ("synthetic-delta", true),
         "history" => ("synthetic-history", false),
         _ => return Err("invalid paired layout".into()),
     };
+    let before_preflight = metrics.class_snapshot();
     verify_paired_retention(&inner, name, delta).await?;
+    let before_read = metrics.class_snapshot();
     let counts = Arc::new(Counts::default());
     let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
         inner,
@@ -216,7 +222,23 @@ pub async fn paired_read(inner: Arc<dyn ObjectStore>, kind: &str) -> Result<(), 
     read_schedule(&db, &store, name, delta).await?;
     db.close().await?;
     let elapsed = start.elapsed().as_micros();
+    let after_read = metrics.class_snapshot();
     println!("PAIRED-READ layout={kind} root=32 retained=32 queries=4 elapsed_us={elapsed} object_get_calls={} object_get_success={} advertised_get_bytes={} object_put_calls={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts={}", counts.gets.load(Ordering::Relaxed), counts.get_ok.load(Ordering::Relaxed), counts.get_range_bytes.load(Ordering::Relaxed), counts.puts.load(Ordering::Relaxed), counts.lists.load(Ordering::Relaxed), counts.deletes.load(Ordering::Relaxed), counts.copies.load(Ordering::Relaxed), counts.multiparts.load(Ordering::Relaxed));
+    for (phase, before, after) in [
+        ("preflight", before_preflight, before_read),
+        ("read", before_read, after_read),
+    ] {
+        for (index, class) in crate::http_metrics::CLASS_NAMES.into_iter().enumerate() {
+            let difference = after[index]
+                .checked_difference(before[index])
+                .ok_or("paired HTTP counter regressed")?;
+            let details = crate::http_metrics::format_class(class, difference);
+            let fields = details
+                .strip_prefix("HTTP_CLASS ")
+                .ok_or("invalid class record")?;
+            println!("PAIRED-HTTP layout={kind} phase={phase} {fields}");
+        }
+    }
     Ok(())
 }
 
@@ -622,18 +644,42 @@ mod tests {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         exercise(store.clone(), true).await.unwrap();
         exercise(store.clone(), false).await.unwrap();
-        paired_read(store.clone(), "delta").await.unwrap();
-        paired_read(store.clone(), "history").await.unwrap();
+        paired_read(
+            store.clone(),
+            "delta",
+            &crate::http_metrics::HttpMetrics::default(),
+        )
+        .await
+        .unwrap();
+        paired_read(
+            store.clone(),
+            "history",
+            &crate::http_metrics::HttpMetrics::default(),
+        )
+        .await
+        .unwrap();
         store
             .delete(&Path::from("synthetic-delta/delta/1"))
             .await
             .unwrap();
-        assert!(paired_read(store.clone(), "delta").await.is_err());
+        assert!(paired_read(
+            store.clone(),
+            "delta",
+            &crate::http_metrics::HttpMetrics::default()
+        )
+        .await
+        .is_err());
         store
             .put(&Path::from("synthetic-delta/delta/1"), "2".into())
             .await
             .unwrap();
-        assert!(paired_read(store.clone(), "delta").await.is_err());
+        assert!(paired_read(
+            store.clone(),
+            "delta",
+            &crate::http_metrics::HttpMetrics::default()
+        )
+        .await
+        .is_err());
         let db = Db::open("synthetic-history/index", store.clone())
             .await
             .unwrap();
@@ -644,7 +690,13 @@ mod tests {
             .await
             .unwrap();
         db.close().await.unwrap();
-        assert!(paired_read(store, "history").await.is_err());
+        assert!(paired_read(
+            store,
+            "history",
+            &crate::http_metrics::HttpMetrics::default()
+        )
+        .await
+        .is_err());
     }
 
     #[tokio::test]
