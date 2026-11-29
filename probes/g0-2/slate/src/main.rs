@@ -596,6 +596,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         use w1g::CrashPoint;
         return match mode.as_str() {
             "w1g-hybrid-pre-crash" => w1g::run(store, prefix, "pre-root").await,
+            "w1g-hybrid-post-crash" => w1g::run(store, prefix, "root").await,
+            "w1g-hybrid-mid-crash" => w1g::run(store, prefix, "mid").await,
             "w1g-hybrid-pre-recover" => w1g::recover_hybrid(store, prefix, CrashPoint::BeforeCas).await,
             "w1g-hybrid-post-recover" => w1g::recover_hybrid(store, prefix, CrashPoint::AfterCas).await,
             "w1g-hybrid-mid-recover" => w1g::recover_hybrid(store, prefix, CrashPoint::MidApply).await,

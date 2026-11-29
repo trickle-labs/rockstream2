@@ -528,19 +528,22 @@ def slate_recovery(binary):
     expect((exact_parent.returncode, exact_parent.stdout), (0, b"EXACT-PARENT\n"),
            f"exact-parent recovery: {exact_parent.stderr!r}")
     expect_probe_isolation()
-    for stage, kill_mode, visible in (
-        ("pre", "w1g-hybrid-pre-crash", 2),
-        ("post", "w1g-root-crash", 3),
-        ("mid", "w1g-crash", 3),
-    ):
+    for stage, visible in (("pre", 2), ("post", 3), ("mid", 3)):
         prefix = f"hybrid-w1g-{stage}"
+        kill_mode = f"w1g-hybrid-{stage}-crash"
+        recover_mode = f"w1g-hybrid-{stage}-recover"
+        for mode in (kill_mode, recover_mode):
+            azure = subprocess.run([binary, mode, prefix], capture_output=True, timeout=10,
+                                   env={"ROCKSTREAM_G02_BACKEND": "azure"})
+            expect_negative(azure, b"hybrid W1-G crash diagnostic is local-only",
+                            f"hybrid W1-G mode {mode} was admitted on Azure")
         kill_at_ready(kill_mode, prefix)
         if stage != "mid":
             wrong_phase = "post" if stage == "pre" else "pre"
             mutant = recover(prefix, f"w1g-hybrid-{wrong_phase}-recover")
             expect_negative(mutant, b"wrong published hybrid W1-G cut after crash",
                             f"hybrid W1-G {stage} recovery accepted the wrong publication")
-        recovered = recover(prefix, f"w1g-hybrid-{stage}-recover")
+        recovered = recover(prefix, recover_mode)
         marker = f"HYBRID-W1G-RECOVERED visible={visible} progressed=4 retained=4\n".encode()
         expect((recovered.returncode, recovered.stdout), (0, marker),
                f"hybrid W1-G {stage} recovery: {recovered.stderr!r}")
