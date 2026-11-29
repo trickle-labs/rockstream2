@@ -9,7 +9,7 @@ import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from silo_smoke import expect_negative, expect_probe_isolation, request, slate_recovery, wait_for_ready
+from silo_smoke import expect_http_metrics, expect_negative, expect_probe_isolation, request, slate_recovery, wait_for_ready
 from transport_fault import SingleFaultProxy
 
 
@@ -91,6 +91,15 @@ class TransportFaultTests(unittest.TestCase):
                     server.shutdown()
                     thread.join(timeout=5)
                     server.server_close()
+
+
+class HttpMetricTests(unittest.TestCase):
+    def test_actual_probe_output_must_include_nonzero_http_attempts(self):
+        expect_http_metrics(b"SYNTHETIC layout=delta\nHTTP_SYNTHETIC_AGGREGATE outcome=pass attempts=2\n")
+        for bad in (b"", b"HTTP_SYNTHETIC_AGGREGATE outcome=fail attempts=1\n", b"HTTP_SYNTHETIC_AGGREGATE outcome=pass attempts=0\n",
+                    b"HTTP_SYNTHETIC_AGGREGATE outcome=pass attempts=1\nHTTP_SYNTHETIC_AGGREGATE outcome=pass attempts=2\n"):
+            with self.subTest(output=bad), self.assertRaises(AssertionError):
+                expect_http_metrics(bad)
 
 
 class BackendIsolationTests(unittest.TestCase):
