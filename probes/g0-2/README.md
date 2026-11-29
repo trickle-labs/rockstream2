@@ -61,6 +61,15 @@ policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
 still apply, including predeclared budgets and independent cleanup. This adapter
 does not provide a watchdog, cleanup, cost accounting, or resource verification.
 
+The standalone Rust probe tests run in a separate CI job on every pull request
+and main push. To run the same suite locally:
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml
+```
+
+This suite does not run the Silo smoke test or qualify Azure.
+
 `python3 probes/g0-2/azure_preflight.py CONFIG.json SNAPSHOTS.json` performs an
 **offline snapshot comparison only**. It reads no credentials and makes no
 network requests. Exit 0 means the supplied snapshots match the frozen config;
