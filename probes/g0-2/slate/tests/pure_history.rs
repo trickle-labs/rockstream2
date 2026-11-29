@@ -27,6 +27,67 @@ fn fixture() -> Result<BTreeMap<u8, Rows>, Box<dyn Error>> {
     Ok(cuts)
 }
 
+fn transaction_results(input: &str) -> Result<BTreeMap<u8, Rows>, Box<dyn Error>> {
+    let mut epochs = BTreeMap::<u8, Vec<&str>>::new();
+    for line in input
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let epoch = line.split(',').next().ok_or("missing epoch")?.parse()?;
+        epochs.entry(epoch).or_default().push(line);
+    }
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
+    let mut cuts = BTreeMap::new();
+    for (epoch, lines) in epochs {
+        if usize::from(epoch) != cuts.len() || epoch >= 4 {
+            return Err("invalid W1-G epoch sequence".into());
+        }
+        for line in lines {
+            let fields: Vec<_> = line.split(',').collect();
+            if fields.len() != 6 {
+                return Err("invalid W1-G transaction".into());
+            }
+            let id = fields[3].parse::<i64>()?;
+            match (fields[1], fields[2]) {
+                ("customer", "1") => {
+                    if customers.insert(id, fields[4].to_owned()).is_some() {
+                        return Err("duplicate customer".into());
+                    }
+                }
+                ("customer", "-1") => {
+                    if customers.remove(&id).as_deref() != Some(fields[4]) {
+                        return Err("customer preimage mismatch".into());
+                    }
+                }
+                ("order", "1") => {
+                    if orders
+                        .insert(id, (fields[4].parse()?, fields[5].parse()?))
+                        .is_some()
+                    {
+                        return Err("duplicate order".into());
+                    }
+                }
+                ("order", "-1") => {
+                    if orders.remove(&id) != Some((fields[4].parse()?, fields[5].parse()?)) {
+                        return Err("order preimage mismatch".into());
+                    }
+                }
+                _ => return Err("invalid W1-G relation or weight".into()),
+            }
+        }
+        let rows = w1g_oracle::evaluate(&customers, &orders)
+            .into_iter()
+            .map(|(region, (count, sum))| (region, format!("{count},{sum}")))
+            .collect();
+        cuts.insert(epoch + 1, rows);
+    }
+    if cuts.len() != 4 {
+        return Err("missing W1-G epoch".into());
+    }
+    Ok(cuts)
+}
+
 async fn stage(db: &Db, attempt: &str, rows: &Rows) -> Result<(), Box<dyn Error>> {
     let mut batch = WriteBatch::new();
     for region in ["North", "South"] {
@@ -80,6 +141,8 @@ async fn pure_history_has_its_own_root_and_retained_cuts_after_reopen() -> Resul
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut db = Db::open("pure-history/index", store.clone()).await?;
     let expected = fixture()?;
+    let transactions = include_str!("../../../../fixtures/w1g/transactions.csv");
+    let generated = transaction_results(transactions)?;
     let mut attempts = Vec::new();
     let mut root_version: Option<UpdateVersion> = None;
     let mut stale_version = None;
@@ -115,7 +178,7 @@ async fn pure_history_has_its_own_root_and_retained_cuts_after_reopen() -> Resul
         stage(
             &db,
             attempt,
-            expected.get(&cut).ok_or("missing fixture cut")?,
+            generated.get(&cut).ok_or("missing generated cut")?,
         )
         .await?;
         if cut == 3 {
@@ -157,4 +220,46 @@ async fn pure_history_has_its_own_root_and_retained_cuts_after_reopen() -> Resul
         .contains("missing published history row"));
     db.close().await?;
     Ok(())
+}
+
+#[test]
+fn changed_valid_transaction_changes_generated_rows_against_frozen_oracle(
+) -> Result<(), Box<dyn Error>> {
+    let transactions = include_str!("../../../../fixtures/w1g/transactions.csv");
+    if transactions.matches("0,order,1,101,1,1000").count() != 1
+        || transactions.matches("2,order,-1,101,1,1000").count() != 1
+    {
+        return Err("W1-G mutation target not found exactly once".into());
+    }
+    let changed = transactions
+        .replace("0,order,1,101,1,1000", "0,order,1,101,1,1001")
+        .replace("2,order,-1,101,1,1000", "2,order,-1,101,1,1001");
+    let generated = transaction_results(&changed)?;
+    let expected = fixture()?;
+    assert_eq!(
+        generated[&1].get("North").map(String::as_str),
+        Some("2,3001")
+    );
+    assert_ne!(generated[&1], expected[&1]);
+    assert_eq!(generated[&3], expected[&3]);
+    Ok(())
+}
+
+#[test]
+fn invalid_or_incomplete_transactions_are_rejected() {
+    let transactions = include_str!("../../../../fixtures/w1g/transactions.csv");
+    let bad_preimage = transactions.replacen("2,order,-1,101,1,1000", "2,order,-1,101,1,999", 1);
+    assert!(transaction_results(&bad_preimage)
+        .unwrap_err()
+        .to_string()
+        .contains("preimage mismatch"));
+    let missing_last_epoch = transactions
+        .lines()
+        .filter(|line| !line.starts_with("3,"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(transaction_results(&missing_last_epoch)
+        .unwrap_err()
+        .to_string()
+        .contains("missing W1-G epoch"));
 }
