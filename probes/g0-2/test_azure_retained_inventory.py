@@ -152,3 +152,8 @@ class InventoryTests(unittest.TestCase):
         records = blob(self.prefix + "x", 17, "<VersionId>2026-11-29T10:00:00.0000000Z</VersionId>")
         entries, _ = self.parse(records)
         self.assertEqual([(item["state"], item["logical_bytes"]) for item in entries], [("version", 17)])
+
+    def test_optional_false_deleted_marker_cannot_hide_duplicate(self):
+        records = blob(self.prefix + "same") + blob(self.prefix + "same", extra="<Deleted>false</Deleted>")
+        with self.assertRaises(Inconclusive):
+            self.parse(records)

@@ -72,7 +72,7 @@ def parse_page(raw, config, prefix, expected_marker, seen):
                 and (current is None if version is None else bool(version))
                 and (snapshot is None or snapshot) and text_of(blob, "HasVersionsOnly", False) in (None, "false"),
                 "unknown retained state")
-        identity = hashlib.sha256(_encoded([name, version, snapshot, deleted])).hexdigest()
+        identity = hashlib.sha256(_encoded([name, version, snapshot, deleted == "true"])).hexdigest()
         require(identity not in seen, "duplicate list entry")
         seen.add(identity)
         properties = one(blob, "Properties")
