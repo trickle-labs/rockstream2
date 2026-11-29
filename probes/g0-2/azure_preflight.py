@@ -136,7 +136,7 @@ def validate_config(config):
     return {"account": account_id, "service": service_id, "container": service_id + "/containers/" + container}
 
 
-def read_cli_json(command, timeout=15):
+def read_cli_bytes(command, timeout=15):
     deadline = time.monotonic() + timeout
     data = bytearray()
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -158,7 +158,11 @@ def read_cli_json(command, timeout=15):
         finally:
             if process.poll() is None:
                 process.kill()
-    return read_json(io.BytesIO(data))
+    return bytes(data)
+
+
+def read_cli_json(command, timeout=15):
+    return read_json(io.BytesIO(read_cli_bytes(command, timeout)))
 
 
 def capture(config, path):
