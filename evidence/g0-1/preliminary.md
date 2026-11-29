@@ -97,6 +97,9 @@ ordinary PR arrivals or the final integration revision. Their sample P95 is
 not a reliable population P95 and does not establish a G0.1 pass or alter the
 queue-inclusive objective. The long observed delays are largely queue time.
 
+The [prospective ordinary-PR timing plan](prospective-timing-plan.md) specifies
+the next observation window and accounting; it records no new result.
+
 ## Source and CI identity
 
 The observed implementation candidate was PR #17 head
