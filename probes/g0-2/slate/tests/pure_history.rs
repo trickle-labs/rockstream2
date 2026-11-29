@@ -1,12 +1,14 @@
-//! Independent pure-SlateDB history diagnostic. Not a layout qualification.
+//! Local W1-G storage-layout diagnostic. Not a layout qualification.
 
+use sha2::{Digest, Sha256};
 use slatedb::{
-    object_store::{
-        memory::InMemory, path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion,
-    },
+    object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion},
     Db, WriteBatch,
 };
 use std::{collections::BTreeMap, error::Error, sync::Arc};
+
+#[cfg(test)]
+use slatedb::object_store::memory::InMemory;
 
 type Rows = BTreeMap<String, String>;
 
@@ -135,20 +137,96 @@ async fn read_cut(
     Ok(rows)
 }
 
-#[tokio::test]
-async fn pure_history_has_its_own_root_and_retained_cuts_after_reopen() -> Result<(), Box<dyn Error>>
-{
-    exercise_pure_history(include_str!("../../../../fixtures/w1g/transactions.csv")).await
+async fn read_hybrid_cut(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    cut: usize,
+) -> Result<Rows, Box<dyn Error>> {
+    let body = store.get(&Path::from("hybrid/root")).await?.bytes().await?;
+    let fields: Vec<_> = std::str::from_utf8(&body)?.split(':').collect();
+    if fields.len() != 3 {
+        return Err("invalid hybrid root".into());
+    }
+    let upper: usize = fields[0].parse()?;
+    let _checkpoint = uuid::Uuid::parse_str(fields[1])?;
+    let digests: Vec<_> = fields[2].split(',').collect();
+    if upper == 0 || upper > 4 || digests.len() != upper || cut == 0 || cut > upper {
+        return Err("invalid or unretained hybrid cut".into());
+    }
+    let mut rows = Rows::new();
+    for region in ["North", "South"] {
+        if let Some(value) = db.get(region).await? {
+            rows.insert(region.to_owned(), std::str::from_utf8(&value)?.to_owned());
+        }
+    }
+    for epoch in 1..=cut {
+        let delta = store
+            .get(&Path::from(format!("hybrid/delta/{epoch}")))
+            .await?
+            .bytes()
+            .await?;
+        if format!("{:x}", Sha256::digest(&delta)) != digests[epoch - 1] {
+            return Err("hybrid delta digest mismatch".into());
+        }
+        let mut seen = BTreeMap::new();
+        for line in std::str::from_utf8(&delta)?.lines() {
+            let (region, value) = line.split_once('=').ok_or("invalid hybrid delta")?;
+            if !["North", "South"].contains(&region) || seen.insert(region, ()).is_some() {
+                return Err("invalid or duplicate hybrid region".into());
+            }
+            if value == "-" {
+                rows.remove(region);
+            } else {
+                rows.insert(region.to_owned(), value.to_owned());
+            }
+        }
+    }
+    Ok(rows)
 }
 
-async fn exercise_pure_history(transactions: &str) -> Result<(), Box<dyn Error>> {
+#[tokio::test]
+async fn pure_history_and_hybrid_match_at_retained_cuts_after_reopen() -> Result<(), Box<dyn Error>>
+{
+    run(Arc::new(InMemory::new())).await
+}
+
+pub(crate) async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
+    exercise_layouts(
+        include_str!("../../../../fixtures/w1g/transactions.csv"),
+        store,
+    )
+    .await
+}
+
+async fn exercise_layouts(
+    transactions: &str,
+    store: Arc<dyn ObjectStore>,
+) -> Result<(), Box<dyn Error>> {
     let expected = fixture()?;
     let generated = transaction_results(transactions)?;
     if generated != expected {
         return Err("complete generated W1-G rows differ from frozen results".into());
     }
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut db = Db::open("pure-history/index", store.clone()).await?;
+    let hybrid = Db::open("hybrid/index", store.clone()).await?;
+    let checkpoint = hybrid
+        .create_checkpoint(
+            slatedb::config::CheckpointScope::All,
+            &slatedb::config::CheckpointOptions::default(),
+        )
+        .await?;
+    let hybrid_root = Path::from("hybrid/root");
+    let mut hybrid_version: UpdateVersion = store
+        .put_opts(
+            &hybrid_root,
+            format!("0:{}:", checkpoint.id).into(),
+            PutMode::Create.into(),
+        )
+        .await?
+        .into();
+    let mut digests = Vec::new();
+    let mut overlay_bytes = 0usize;
+    let mut previous = Rows::new();
     let mut attempts = Vec::new();
     let mut root_version: Option<UpdateVersion> = None;
     let mut stale_version = None;
@@ -199,14 +277,133 @@ async fn exercise_pure_history(transactions: &str) -> Result<(), Box<dyn Error>>
         if cut == 1 {
             stale_version = root_version.clone();
         }
-        assert_eq!(read_cut(&db, &store, cut.into()).await?, expected[&cut]);
+        let current = generated.get(&cut).ok_or("missing generated cut")?;
+        let mut delta = String::new();
+        for region in ["North", "South"] {
+            if previous.get(region) != current.get(region) {
+                delta.push_str(&format!(
+                    "{region}={}\n",
+                    current.get(region).map(String::as_str).unwrap_or("-")
+                ));
+            }
+        }
+        overlay_bytes = overlay_bytes
+            .checked_add(delta.len())
+            .ok_or("hybrid overlay overflow")?;
+        if digests.len() >= 4 || overlay_bytes > 128 {
+            return Err("hybrid overlay cap".into());
+        }
+        store
+            .put_opts(
+                &Path::from(format!("hybrid/delta/{cut}")),
+                delta.clone().into(),
+                PutMode::Create.into(),
+            )
+            .await?;
+        digests.push(format!("{:x}", Sha256::digest(delta.as_bytes())));
+        hybrid_version = store
+            .put_opts(
+                &hybrid_root,
+                format!("{cut}:{}:{}", checkpoint.id, digests.join(",")).into(),
+                PutMode::Update(hybrid_version).into(),
+            )
+            .await?
+            .into();
+        previous = current.clone();
+        let pure = read_cut(&db, &store, cut.into()).await?;
+        let hybrid_rows = read_hybrid_cut(&hybrid, &store, cut.into()).await?;
+        assert_eq!(pure, expected[&cut]);
+        assert_eq!(hybrid_rows, expected[&cut]);
+        assert_eq!(hybrid_rows, pure);
     }
+    // Deliberately diverge the live instance from its root-selected checkpoint.
+    let mut dirty = WriteBatch::new();
+    dirty.put("North", "999,999");
+    dirty.put("_meta/dirty", "1");
+    hybrid.write(dirty).await?.await_durable().await?;
     db.close().await?;
+    hybrid.close().await?;
 
     let db = Db::open("pure-history/index", store.clone()).await?;
+    let mut reopened_write = WriteBatch::new();
+    reopened_write.put("diagnostic/reopen-write", "ok");
+    db.write(reopened_write).await?.await_durable().await?;
+    assert_eq!(
+        db.get("diagnostic/reopen-write").await?.as_deref(),
+        Some(b"ok".as_slice())
+    );
+    let hybrid_root_data = store.get(&hybrid_root).await?.bytes().await?;
+    let hybrid_root_text = std::str::from_utf8(&hybrid_root_data)?;
+    let checkpoint_id = uuid::Uuid::parse_str(
+        hybrid_root_text
+            .split(':')
+            .nth(1)
+            .ok_or("missing registered checkpoint")?,
+    )?;
+    let admin = slatedb::admin::AdminBuilder::new("hybrid/recovered", store.clone()).build();
+    admin
+        .create_clone_builder_from_source(slatedb::admin::CloneSourceSpec::with_checkpoint(
+            "hybrid/index",
+            checkpoint_id,
+        ))
+        .build()
+        .await?;
+    let recovered = Db::open("hybrid/recovered", store.clone()).await?;
+    assert!(recovered.get("_meta/applied_cut").await?.is_none());
+    assert!(recovered.get("_meta/dirty").await?.is_none());
+    assert!(recovered.get("North").await?.is_none());
+    assert!(recovered.get("South").await?.is_none());
+    store
+        .put_opts(
+            &Path::from("hybrid/delta/5"),
+            "South=999,999".into(),
+            PutMode::Create.into(),
+        )
+        .await?;
+    assert!(read_hybrid_cut(&recovered, &store, 5).await.is_err());
     for cut in 1_u8..=4 {
-        assert_eq!(read_cut(&db, &store, cut.into()).await?, expected[&cut]);
+        let pure = read_cut(&db, &store, cut.into()).await?;
+        let hybrid_rows = read_hybrid_cut(&recovered, &store, cut.into()).await?;
+        assert_eq!(pure, expected[&cut]);
+        assert_eq!(hybrid_rows, expected[&cut]);
+        assert_eq!(hybrid_rows, pure);
     }
+    let replay = read_hybrid_cut(&recovered, &store, 3).await?;
+    let mut batch = WriteBatch::new();
+    for region in ["North", "South"] {
+        if let Some(value) = replay.get(region) {
+            batch.put(region, value);
+        } else {
+            batch.delete(region);
+        }
+    }
+    batch.put("_meta/applied_cut", "3");
+    recovered.write(batch).await?.await_durable().await?;
+    recovered.close().await?;
+    let recovered = Db::open("hybrid/recovered", store.clone()).await?;
+    assert_eq!(
+        recovered.get("_meta/applied_cut").await?.as_deref(),
+        Some(b"3".as_slice())
+    );
+    for region in ["North", "South"] {
+        assert_eq!(
+            recovered.get(region).await?.as_deref(),
+            expected[&3].get(region).map(|v| v.as_bytes())
+        );
+    }
+    recovered.close().await?;
+    let hybrid = Db::open("hybrid/index", store.clone()).await?;
+    store
+        .put(&Path::from("hybrid/delta/2"), "South=999,999".into())
+        .await?;
+    assert!(read_hybrid_cut(&hybrid, &store, 2)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("digest mismatch"));
+    store.delete(&Path::from("hybrid/delta/2")).await?;
+    assert!(read_hybrid_cut(&hybrid, &store, 2).await.is_err());
+    hybrid.close().await?;
     assert_eq!(
         read_cut(&db, &store, 2)
             .await?
@@ -242,7 +439,7 @@ async fn unexpected_generated_region_is_rejected_before_staging() -> Result<(), 
     );
     let generated = transaction_results(&changed)?;
     assert_eq!(generated[&1].get("East").map(String::as_str), Some("1,42"));
-    assert!(exercise_pure_history(&changed)
+    assert!(exercise_layouts(&changed, Arc::new(InMemory::new()))
         .await
         .unwrap_err()
         .to_string()
@@ -290,4 +487,18 @@ fn invalid_or_incomplete_transactions_are_rejected() {
         .unwrap_err()
         .to_string()
         .contains("missing W1-G epoch"));
+}
+
+#[test]
+fn azure_mode_is_blocked_before_credentials_are_read() {
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
+        .args(["layout-compare", "layout-compare"])
+        .env("ROCKSTREAM_G02_BACKEND", "azure")
+        .env_remove("AZURE_STORAGE_ACCOUNT")
+        .env_remove("AZURE_STORAGE_ACCESS_KEY")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr)
+        .contains("layout comparison is disabled on Azure until copy completion is safe"));
 }

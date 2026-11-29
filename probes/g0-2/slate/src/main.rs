@@ -108,6 +108,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("pure crash diagnostic is local-only".into());
     }
+    #[cfg(not(test))]
+    if mode == "layout-compare" && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    {
+        return Err("layout comparison is disabled on Azure until copy completion is safe".into());
+    }
     let store = store_from_env(http_metrics.clone())?;
     if mode.starts_with("pure-crash") {
         let isolated = isolate_store(store, Path::from(prefix.as_str()));
@@ -121,6 +126,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "pure-crash-pre-bad" => synthetic::history_crash_recover(isolated, 26, true).await,
             _ => Err("invalid pure crash mode".into()),
         };
+    }
+    #[cfg(not(test))]
+    if mode == "layout-compare" {
+        layout_compare::run(isolate_store(store, Path::from(prefix.as_str()))).await?;
+        println!("LAYOUT-COMPARED");
+        return Ok(());
     }
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
@@ -313,6 +324,9 @@ mod count;
 mod exact_parent;
 mod group;
 mod http_metrics;
+#[cfg(not(test))]
+#[path = "../tests/pure_history.rs"]
+mod layout_compare;
 mod mutation_journal;
 mod overlay_probe;
 mod synthetic;
