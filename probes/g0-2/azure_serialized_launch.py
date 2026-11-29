@@ -1,4 +1,4 @@
-"""Launch the approved Azure metadata diagnostics and retain their private output."""
+"""Launch one approved Azure diagnostic and retain its private output."""
 
 import argparse
 import datetime as dt
@@ -13,10 +13,10 @@ from types import SimpleNamespace
 
 from azure_cutoff_witness import private_bytes
 from azure_empty_group_watchdog import Refused
-from azure_metadata_admission import issue_grant, prepare
+from azure_metadata_admission import issue_grant, layout_copy_options, prepare
 from azure_preflight import Inconclusive, read_json, require
 from journal_supervisor import supervise
-from silo_smoke import validate_freshness_output, validate_serialized
+from silo_smoke import ordered_fields, unsigned_counter, validate_freshness_output, validate_serialized
 from watchdog_schedule import pinned_directory
 
 MAX_INPUT = 65536
@@ -96,8 +96,46 @@ def validate_metadata_output(output):
     return put_attempts + 1
 
 
+def validate_layout_output(output, max_bytes):
+    require(len(output) <= 8192 and output.isascii(), "layout output exceeds the bounded ASCII record")
+    lines = output.decode("ascii").splitlines(keepends=True)
+    classes = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
+    require(len(lines) == len(classes) + 1 and all(line == " ".join(line.split()) + "\n" for line in lines),
+            "incomplete or noncanonical layout comparison")
+    keys = ("class", "attempts", "request_body_declared_bytes", "status_2xx", "status_4xx",
+            "status_5xx", "status_other", "transport_errors", "response_content_length_advertised_bytes",
+            "response_body_consumed_bytes", "response_body_errors", "response_length_unknown")
+    measurements = {}
+    for kind, line in zip(classes, lines):
+        require(line.startswith("LAYOUT "), "unexpected layout record")
+        fields = ordered_fields(line.removeprefix("LAYOUT "), "HTTP_CLASS", keys)
+        require(fields["class"] == kind, "invalid layout HTTP class order")
+        row = {key: unsigned_counter(fields[key]) for key in keys[1:]}
+        require(sum(row[key] for key in keys[3:8]) == row["attempts"], "layout HTTP outcomes differ")
+        measurements[kind] = row
+    puts = measurements["put"]
+    # Four pure roots, one hybrid setup root, four hybrid updates and four deltas.
+    require(measurements["get"]["status_2xx"] > 0 and measurements["head"]["status_2xx"] > 0
+            and puts["status_2xx"] >= 13 and puts["status_4xx"] > 0,
+            "missing layout reads, fixed writes or stale-root rejection")
+    summary = ordered_fields(lines[-1], "AZURE-LAYOUT-COMPARED", ("copies", "logical_bytes"))
+    copies = unsigned_counter(summary["copies"])
+    logical_bytes = unsigned_counter(summary["logical_bytes"])
+    copy = measurements["copy"]
+    require(0 < copies == copy["status_2xx"] <= copy["attempts"]
+            and 0 < logical_bytes <= max_bytes, "invalid layout copy totals")
+    return sum(measurements[kind]["attempts"] for kind in ("put", "delete", "copy", "block", "blocklist"))
+
+
 def launch(spec, now):
-    require(isinstance(spec, dict) and set(spec) == FIELDS, "invalid serialized launch specification")
+    require(isinstance(spec, dict) and set(spec) in (FIELDS, FIELDS | {"copy"}),
+            "invalid Azure launch specification")
+    layout = "copy" in spec
+    if layout:
+        copy_directory, copy_cap = layout_copy_options(spec["copy"], spec["run_id"])
+        require(os.path.realpath(copy_directory) not in {
+            os.path.realpath(spec[name]) for name in ("trial_directory", "evidence_directory")
+        }, "worker copy claims directory must be separate")
     binary = spec["binary"]
     expected = spec["binary_sha256"]
     original = binary_identity(binary, expected)
@@ -110,7 +148,8 @@ def launch(spec, now):
     )
     require(binary_identity(binary, expected) == original, "probe binary changed after admission")
     packet = issue_grant(prepared, journal_directory=spec["journal_directory"], sas_file=spec["sas_file"],
-                         binary_sha256=expected, budget=spec["budget"], now=now)
+                         binary_sha256=expected, budget=spec["budget"], now=now,
+                         **({"copy": spec["copy"]} if layout else {}))
     expires_unix = json.loads(packet)["expires_unix"]
 
     def verify_executable():
@@ -118,8 +157,9 @@ def launch(spec, now):
         require(now().timestamp() < expires_unix, "worker handoff expired before launch")
     remaining = expires_unix - now().timestamp()
     require(0 < remaining <= spec["timeout"], "worker handoff expired before launch")
+    command = "azure-layout-worker" if layout else "azure-serialized-worker"
     result = supervise(
-        spec["journal_directory"], spec["run_id"], [binary, "azure-serialized-worker"], remaining,
+        spec["journal_directory"], spec["run_id"], [binary, command], remaining,
         evidence_directory=spec["evidence_directory"], evidence_limit=EVIDENCE_BYTES_PER_STREAM, handoff=packet,
         verify_executable=verify_executable,
     )
@@ -132,11 +172,12 @@ def launch(spec, now):
             finally:
                 os.close(directory)
             require(len(output) == result["evidence"]["stdout_bytes"], "worker evidence length changed")
-            writes = validate_metadata_output(output)
             journal = result["journal"]
             require(journal.get("state") == "unresolved" and journal["files"] == 1
-                    and journal["attempts"] == journal["unresolved"] == writes,
-                    "worker journal does not match the observed and withheld writes")
+                    and journal["attempts"] == journal["unresolved"], "worker journal is incomplete")
+            observed = (journal["attempts"] >= validate_layout_output(output, copy_cap) if layout
+                        else journal["attempts"] == validate_metadata_output(output))
+            require(observed, "worker journal does not match the observed mutations")
         except (AssertionError, Inconclusive, OSError, ValueError):
             return result
         result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()}

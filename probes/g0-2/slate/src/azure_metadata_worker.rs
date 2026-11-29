@@ -31,6 +31,16 @@ struct Grant {
     sas_sha256: String,
     preflight_sha256: String,
     expires_unix: i64,
+    copy: Option<CopyGrant>,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CopyGrant {
+    pub(crate) directory: PathBuf,
+    pub(crate) device: u64,
+    pub(crate) inode: u64,
+    pub(crate) max_bytes: u64,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -66,6 +76,8 @@ struct Preflight {
     worker_id: String,
     plan_sha256: String,
     estimated_total_micro_usd: u64,
+    version: Option<u8>,
+    copy: Option<CopyGrant>,
 }
 
 #[derive(Deserialize)]
@@ -84,6 +96,7 @@ pub(crate) struct Worker {
     pub(crate) journal_directory: PathBuf,
     pub(crate) expires: OffsetDateTime,
     pub(crate) deadline: std::time::Instant,
+    pub(crate) copy: Option<CopyGrant>,
 }
 
 fn refused() -> io::Error {
@@ -134,11 +147,19 @@ fn sha256(value: &str) -> bool {
 }
 
 impl Worker {
-    pub(crate) fn consume(reader: impl Read, now: impl Fn() -> OffsetDateTime) -> io::Result<Self> {
-        Self::consume_inner(reader, now).map_err(|_| refused())
+    pub(crate) fn consume(
+        reader: impl Read,
+        now: impl Fn() -> OffsetDateTime,
+        layout: bool,
+    ) -> io::Result<Self> {
+        Self::consume_inner(reader, now, layout).map_err(|_| refused())
     }
 
-    fn consume_inner(reader: impl Read, now: impl Fn() -> OffsetDateTime) -> io::Result<Self> {
+    fn consume_inner(
+        reader: impl Read,
+        now: impl Fn() -> OffsetDateTime,
+        layout: bool,
+    ) -> io::Result<Self> {
         let bytes = bounded(reader, MAX_CONTROL_BYTES)?;
         let grant: Grant = decode(&bytes)?;
         let run = run_uuid(&grant.run_id)?;
@@ -146,8 +167,10 @@ impl Worker {
         let expires =
             OffsetDateTime::from_unix_timestamp(grant.expires_unix).map_err(|_| refused())?;
         let started = now();
-        if grant.version != 2
-            || !sha256(&grant.plan_sha256)
+        if !matches!(
+            (layout, grant.version, &grant.copy),
+            (false, 2, None) | (true, 3, Some(_))
+        ) || !sha256(&grant.plan_sha256)
             || !sha256(&grant.sas_sha256)
             || !sha256(&grant.preflight_sha256)
             || expires <= started
@@ -219,6 +242,8 @@ impl Worker {
         if preflight.run_id != grant.run_id
             || preflight.worker_id != grant.worker_id
             || preflight.plan_sha256 != grant.plan_sha256
+            || preflight.version != layout.then_some(3)
+            || preflight.copy != grant.copy
             || !(1..25_000_000).contains(&preflight.estimated_total_micro_usd)
         {
             return Err(refused());
@@ -228,6 +253,19 @@ impl Worker {
             || (journal.dev(), journal.ino()) == (metadata.dev(), metadata.ino())
         {
             return Err(refused());
+        }
+        if let Some(copy) = &grant.copy {
+            let claims = trusted_directory(&copy.directory)?.metadata()?;
+            let binding = (copy.device, copy.inode);
+            if copy.directory.file_name().and_then(|part| part.to_str())
+                != Some(grant.run_id.as_str())
+                || binding != (claims.dev(), claims.ino())
+                || binding == (metadata.dev(), metadata.ino())
+                || binding == (journal.dev(), journal.ino())
+                || !(1..=crate::azure_sync_copy::MAX_SOURCE).contains(&copy.max_bytes)
+            {
+                return Err(refused());
+            }
         }
         let token = SasToken::from_file(&grant.sas_file, now())?;
         let remaining: std::time::Duration = (expires - now()).try_into().map_err(|_| refused())?;
@@ -252,12 +290,13 @@ impl Worker {
             journal_directory: grant.journal_directory,
             expires,
             deadline,
+            copy: grant.copy,
         })
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -266,13 +305,13 @@ mod tests {
     const RUN: &str = "3ff7f2ae-8664-414f-b960-cb70c8e470da";
     const WORKER: &str = "e2ce7768-d4b0-461b-b0f0-8b0db97c6f9c";
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         directory: PathBuf,
         started: OffsetDateTime,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let directory = std::env::temp_dir()
                 .canonicalize()
                 .unwrap()
@@ -365,8 +404,36 @@ mod tests {
         }
 
         fn consume(&self, packet: &Value) -> io::Result<Worker> {
+            self.consume_as(packet, false)
+        }
+
+        pub(crate) fn consume_as(&self, packet: &Value, layout: bool) -> io::Result<Worker> {
             let bytes = self.json(&format!("grant-{WORKER}.json"), packet);
-            Worker::consume(bytes.as_slice(), || self.started)
+            Worker::consume(bytes.as_slice(), || self.started, layout)
+        }
+
+        pub(crate) fn install_layout(&self) -> Value {
+            let mut grant = self.install_with_limits(60, 1024, 10 * 1024 * 1024, 2 * 1024 * 1024);
+            let claims = self.directory.join(RUN);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&claims)
+                .unwrap();
+            let info = claims.metadata().unwrap();
+            let copy = json!({
+                "directory": claims, "device": info.dev(), "inode": info.ino(), "max_bytes": 4096,
+            });
+            let record_name = format!("launch-{WORKER}.preflight.json");
+            let mut record: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&record_name)).unwrap())
+                    .unwrap();
+            record["version"] = json!(3);
+            record["copy"] = copy.clone();
+            let archive = self.json(&record_name, &record);
+            grant["version"] = json!(3);
+            grant["copy"] = copy;
+            grant["preflight_sha256"] = json!(format!("{:x}", Sha256::digest(archive)));
+            grant
         }
 
         fn unclaimed(&self) {
@@ -405,6 +472,38 @@ mod tests {
         let fixture = Fixture::new();
         let grant = fixture.install_with_limits(60, 75, 186, 15);
         assert!(fixture.consume(&grant).is_ok());
+    }
+
+    #[test]
+    fn layout_requires_the_exact_copy_archive_and_claim_binding() {
+        let fixture = Fixture::new();
+        let metadata = fixture.install(60);
+        assert!(fixture.consume_as(&metadata, true).is_err());
+        fixture.unclaimed();
+
+        let grant = fixture.install_layout();
+        assert!(fixture.consume(&grant).is_err());
+        let mut changed = grant.clone();
+        changed["copy"]["max_bytes"] = json!(8192);
+        assert!(fixture.consume_as(&changed, true).is_err());
+        fixture.unclaimed();
+        let worker = fixture.consume_as(&grant, true).unwrap();
+        assert_eq!(worker.copy.unwrap().max_bytes, 4096);
+        assert!(fixture.consume_as(&grant, true).is_err());
+    }
+
+    #[test]
+    fn layout_refuses_a_replaced_claim_directory_before_claim() {
+        let fixture = Fixture::new();
+        let grant = fixture.install_layout();
+        let original = fixture.directory.join(RUN);
+        std::fs::rename(&original, fixture.directory.join("previous")).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(original)
+            .unwrap();
+        assert!(fixture.consume_as(&grant, true).is_err());
+        fixture.unclaimed();
     }
 
     #[test]
@@ -506,10 +605,13 @@ mod tests {
         }
 
         let bytes = fixture.json(&format!("grant-{WORKER}.json"), &good);
-        assert!(Worker::consume(&bytes[..bytes.len() - 1], || fixture.started).is_err());
-        assert!(
-            Worker::consume(&b" ".repeat(MAX_CONTROL_BYTES + 1)[..], || fixture.started).is_err()
-        );
+        assert!(Worker::consume(&bytes[..bytes.len() - 1], || fixture.started, false).is_err());
+        assert!(Worker::consume(
+            &b" ".repeat(MAX_CONTROL_BYTES + 1)[..],
+            || fixture.started,
+            false
+        )
+        .is_err());
 
         std::fs::remove_file(
             fixture

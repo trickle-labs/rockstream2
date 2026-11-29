@@ -112,3 +112,30 @@ The launcher checks the full ordered measurement, the connector counters
 and the journal count, which includes the deliberately withheld write. Raw
 bounded stdout and stderr stay in the private evidence directory. Live
 layout measurements and actual billed usage require separate evidence.
+
+## Launch one Azure W1-G layout diagnostic
+
+Use the same owner launcher and admission inputs with one additional field
+`copy`. Give it an absolute path `directory` to a separate, empty, private
+copy-claims directory named by the run UUID, and a positive integer
+`max_bytes` of at most 268,435,456. Freeze this logical copy allowance with
+the request, transport byte and cost ceilings. The request body of Put Blob
+From URL is empty. Allow for the copy's provider-side reads and writes in the
+cost estimate as well as the connector requests.
+
+The version-3 handoff binds the copy directory identity and allowance in the
+grant and preflight. Each registration can admit one worker across both
+diagnostics. Run the metadata suite and the layout diagnostic on separately
+registered disposable runs.
+
+The layout worker writes a nonempty checkpoint, advances the source, and
+verifies that the reopened clone sees the older value and marker. It also
+runs both W1-G layouts against the frozen rows and checks all four retained
+cuts. The two stages use separate namespaces inside the authorized run prefix.
+It verifies that a positive number of logical bytes were copied and retains
+the connector counts in the bounded private evidence. If any copy is ambiguous,
+the whole worker stops. Leave cleanup armed after exit as for metadata.
+
+These observations cover the fixed W1-G comparison and copy conformance.
+Cross-process crash recovery, phase-specific latency and resource use, the
+synthetic workload, and real billing need their own live evidence.

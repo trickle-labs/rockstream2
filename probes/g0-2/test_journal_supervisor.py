@@ -31,7 +31,7 @@ class SupervisorTests(unittest.TestCase):
                          "assert 'AZURE_STORAGE_ACCESS_KEY' not in os.environ\n"
                          "sys.stdout.buffer.write(sys.stdin.buffer.read())\n")
         child.chmod(0o700)
-        packet = b'{"private_test_data":"input"}\n'
+        packet = b'{"version":2,"private_test_data":"input"}\n'
         with patch.dict(os.environ, {"AZURE_STORAGE_ACCESS_KEY": "not-propagated"}):
             result = supervise(str(journal), self.run_id, [str(child), "azure-serialized-worker"], 3,
                                evidence_directory=str(evidence), evidence_limit=1024, handoff=packet,
@@ -47,6 +47,25 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(args=args, size=len(packet), capture=capture), patch("subprocess.Popen") as spawn:
                 captures = {"evidence_directory": self.directory, "evidence_limit": 16} if capture else {}
                 result = supervise(self.directory, self.run_id, args, 1, handoff=packet, **captures)
+                self.assertEqual(result["journal"]["reason"], "invalid_handoff")
+                spawn.assert_not_called()
+
+    def test_layout_handoff_requires_matching_exact_command(self):
+        layout = [sys.executable, "azure-layout-worker"]
+        metadata = [sys.executable, "azure-serialized-worker"]
+        for argv, packet in (
+            (layout, None),
+            (layout, b'{"version":2}'),
+            (layout, b'{"version":3}'),
+            (layout, b'{"version":2,"version":3,"copy":{}}'),
+            (metadata, b'{"version":3,"copy":{}}'),
+            (metadata, b'{"version":2,"copy":{}}'),
+            (layout + ["extra"], b'{"version":3,"copy":{}}'),
+        ):
+            with self.subTest(argv=argv, packet=packet), patch("subprocess.Popen") as spawn:
+                result = supervise(self.directory, self.run_id, argv, 1,
+                                   evidence_directory=self.directory, evidence_limit=1024,
+                                   handoff=packet, verify_executable=lambda: None)
                 self.assertEqual(result["journal"]["reason"], "invalid_handoff")
                 spawn.assert_not_called()
 

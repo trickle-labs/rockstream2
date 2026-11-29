@@ -23,6 +23,7 @@ pub struct HttpMetrics {
     status_5xx: AtomicU64,
     status_other: AtomicU64,
     transport_errors: AtomicU64,
+    copied_logical_bytes: AtomicU64,
     classes: [ClassCounters; CLASS_NAMES.len()],
 }
 
@@ -197,6 +198,16 @@ fn add(counter: &AtomicU64, value: u64) {
 }
 
 impl HttpMetrics {
+    pub(crate) fn record_copy_bytes(&self, bytes: u64) {
+        // This is the total from a single copy adapter with a bounded allowance.
+        self.copied_logical_bytes
+            .fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn copied_logical_bytes(&self) -> u64 {
+        self.copied_logical_bytes.load(Ordering::Relaxed)
+    }
+
     pub fn class_snapshot(&self) -> [ClassSnapshot; CLASS_NAMES.len()] {
         std::array::from_fn(|index| self.classes[index].snapshot())
     }

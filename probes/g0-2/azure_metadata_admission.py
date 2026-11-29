@@ -25,6 +25,7 @@ from worker_allotments import _create, _encoded, mark_launch_intent, read_plan, 
 PROFILE = ("region", "kind", "sku", "access_tier")
 GRANT_BYTES = 4096
 PREFLIGHT_BYTES = 2_004_096
+MAX_LAYOUT_COPY_BYTES = 256 * 1024 * 1024
 
 
 def digest(payload):
@@ -159,7 +160,33 @@ def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_
     )
 
 
-def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now):
+def layout_copy_options(copy, run_id):
+    require(isinstance(copy, dict) and set(copy) == {"directory", "max_bytes"},
+            "invalid layout copy allotment")
+    directory, maximum = copy["directory"], copy["max_bytes"]
+    require(isinstance(directory, str) and os.path.isabs(directory)
+            and os.path.normpath(directory) == directory and os.path.basename(directory) == run_id,
+            "copy claims directory must be named by the run UUID")
+    require(type(maximum) is int and 0 < maximum <= MAX_LAYOUT_COPY_BYTES,
+            "invalid layout logical copy byte cap")
+    return directory, maximum
+
+
+def pin_layout_copy(copy, run_id, other_directories):
+    path, maximum = layout_copy_options(copy, run_id)
+    require(os.path.realpath(path) not in set(map(os.path.realpath, other_directories)),
+            "worker copy claims directory must be separate")
+    directory = pinned_directory(path)
+    try:
+        with os.scandir(directory) as entries:
+            require(next(entries, None) is None, "worker copy claims directory must be empty")
+        info = os.fstat(directory)
+        return {"directory": path, "device": info.st_dev, "inode": info.st_ino, "max_bytes": maximum}
+    finally:
+        os.close(directory)
+
+
+def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now, copy=None):
     """Consume the run and worker and persist the exact preflight and grant."""
     require(isinstance(prepared, PreparedAdmission), "owner preparation unavailable")
     require(isinstance(binary_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", binary_sha256)
@@ -189,7 +216,10 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     finally:
         os.close(journal)
 
+    bound_copy = pin_layout_copy(copy, prepared.run_id, with_directories) if copy is not None else None
+    layout = {"version": 3, "copy": bound_copy} if bound_copy is not None else {}
     record = _encoded({
+        **layout,
         "run_id": prepared.run_id, "worker_id": worker_id, "binary_sha256": binary_sha256,
         "plan_sha256": prepared.plan_sha256, "owner_plan_sha256": prepared.owner_plan_sha256,
         "registration_sha256": prepared.registration_sha256, "budget": budget, "budget_sha256": prepared.budget_sha256,
@@ -218,9 +248,12 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
         mark_launch_intent(allocation_directory, prepared.run_id, worker_id, anchor)
         reserve_worker(allocation_directory, prepared.run_id, worker_id, anchor, single_v2_worker=True)
         check_current()
+        if bound_copy is not None:
+            require(pin_layout_copy(copy, prepared.run_id, with_directories) == bound_copy,
+                    "worker copy claims directory changed")
         require(now().timestamp() < expires_unix, "worker grant expired before publication")
         payload = _encoded({
-            "version": 2, "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
+            "version": 2, **layout, "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
             "allocation_directory": allocation_directory, "journal_directory": journal_directory,
             "journal_device": journal_info.st_dev, "journal_inode": journal_info.st_ino, "sas_file": sas_file,
             "sas_sha256": digest(sas), "preflight_sha256": digest(record), "expires_unix": expires_unix,

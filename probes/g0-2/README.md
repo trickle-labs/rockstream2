@@ -526,10 +526,12 @@ process integration test, not a SAS launcher, a host-loss test, a cleanup servic
 or authorization for an Azure operation. The same protected directory and
 independently durable campaign anchor assumptions above still apply.
 
-The [owner Azure launcher](SAS_WRITER.md) admits one fixed metadata suite
+The [owner Azure launcher](SAS_WRITER.md) admits one fixed diagnostic per run,
 using protected inputs, current provider readback, and prior containment and
-cost evidence. The suite covers create-if-absent, serialized CAS, sequential freshness and
-response loss. Layout modes keep their existing restrictions. Cloud results require a separate live run.
+cost evidence. The metadata suite covers create-if-absent, serialized CAS,
+sequential freshness and response loss. The layout diagnostic checks a nonempty
+checkpoint clone and retained W1-G cuts in both layouts. Cloud results require
+a live run through the owner launcher.
 
 The primitive does not allocate cleanup automatically; the frozen plan must
 include disjoint writer and cleanup allowances. Independent scheduled cleanup,

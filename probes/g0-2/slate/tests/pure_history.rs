@@ -527,7 +527,10 @@ async fn exercise_layouts(
             db.close().await?;
             db = Db::open("pure-history/index", store.clone()).await?;
             assert_eq!(read_cut(&db, &store, 2).await?, expected[&2]);
-            assert!(read_cut(&db, &store, 3).await.is_err());
+            assert!(read_cut(&db, &store, 3)
+                .await
+                .unwrap_err()
+                .is::<UnretainedHistoryCut>());
         }
         let attempt = PURE_ATTEMPTS[usize::from(cut - 1)];
         stage(
@@ -537,7 +540,10 @@ async fn exercise_layouts(
         )
         .await?;
         if cut == 3 {
-            assert!(read_cut(&db, &store, 3).await.is_err());
+            assert!(read_cut(&db, &store, 3)
+                .await
+                .unwrap_err()
+                .is::<UnretainedHistoryCut>());
         }
         attempts.push(attempt);
         root_version =
@@ -765,6 +771,10 @@ fn invalid_or_incomplete_transactions_are_rejected() {
 
 #[test]
 fn azure_mode_is_blocked_before_credentials_are_read() {
+    // Cargo supplies the executable for this integration test, not the bin unit-test copy.
+    let Some(binary) = option_env!("CARGO_BIN_EXE_g0-2-slate-probe") else {
+        return;
+    };
     for mode in [
         "layout-compare",
         "layout-prepare",
@@ -776,7 +786,7 @@ fn azure_mode_is_blocked_before_credentials_are_read() {
         "layout-pure-w1g-post-recover",
         "layout-pure-w1g-pre-bad",
     ] {
-        let result = std::process::Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
+        let result = std::process::Command::new(binary)
             .args([mode, "layout-idle", "pure"])
             .env("ROCKSTREAM_G02_BACKEND", "azure")
             .env_remove("AZURE_STORAGE_ACCOUNT")
