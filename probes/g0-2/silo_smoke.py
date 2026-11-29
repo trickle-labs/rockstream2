@@ -175,6 +175,10 @@ def slate_recovery(binary):
     print(comparison.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    serialized = recover("serialized", "serialized")
+    if serialized.returncode != 0 or not serialized.stdout.startswith(b"SERIALIZED-CAS operations=8 "):
+        raise AssertionError(f"serialized CAS failed: {serialized.stdout!r} {serialized.stderr!r}")
+    print(serialized.stdout.decode().strip())
     expect_probe_isolation()
     kill_at_ready("w1g-crash", "w1g-crash")
     recovered = recover("w1g-crash", "w1g-recover")
