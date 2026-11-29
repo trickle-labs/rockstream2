@@ -79,6 +79,17 @@ def timestamp(value):
     return result
 
 
+def provider_timestamp(value):
+    """Read Azure's UTC timestamps at Python's microsecond precision."""
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,7}))?(?:Z|\+00:00)",
+        value,
+    ) if isinstance(value, str) else None
+    require(match is not None, "invalid provider UTC timestamp")
+    fraction = (match[2] or "")[:6].ljust(6, "0")
+    return timestamp(f"{match[1]}.{fraction}Z")
+
+
 def snapshot(bundle, name, now, max_age):
     age = (now - timestamp(field(bundle, "captured_at"))).total_seconds()
     require(0 <= age <= max_age, name + " snapshot is stale or from the future")

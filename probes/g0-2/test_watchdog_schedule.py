@@ -75,6 +75,14 @@ class ScheduleTests(unittest.TestCase):
                     register(self.directory, config, lease, deadline, now=self.now)
                 self.assertFalse(os.path.exists(os.path.join(self.directory, RUN + ".json")))
 
+    def test_seven_digit_storage_creation_time_is_normalized_for_registration(self):
+        self.now = dt.datetime(2026, 11, 29, 20, 43, tzinfo=dt.timezone.utc)
+        self.config, self.snapshots = fixture(self.now)
+        account = self.snapshots["account"]["resource"]["properties"]
+        account["creationTime"] = "2026-11-29T20:42:55.7633306Z"
+        self.assertEqual(self.arm()["result"], "registered")
+        self.assertEqual(read_registration(self.directory, RUN)["created_at"], "2026-11-29T20:42:55.763330Z")
+
     def test_registration_is_private_exclusive_and_directory_bound(self):
         result = self.arm()
         self.assertEqual(result["result"], "registered")

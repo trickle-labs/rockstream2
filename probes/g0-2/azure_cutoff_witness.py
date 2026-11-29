@@ -18,7 +18,9 @@ from urllib.parse import parse_qsl
 
 from azure_blob_cutoff_runbook import render
 from azure_empty_group_watchdog import Refused
-from azure_preflight import Inconclusive, capture, check, field, load_json, read_json, require, timestamp, validate_config
+from azure_preflight import (
+    Inconclusive, capture, check, field, load_json, provider_timestamp, read_json, require, timestamp, validate_config,
+)
 from azure_schedule_readback import fetch, job_scope, readback, stamp, verify_id
 from disposable_watchdog import AZURE_VERSION, CUTOFF_SECONDS, REQUEST_TIMEOUT_SECONDS
 from watchdog_schedule import pinned_directory, read_registration
@@ -31,11 +33,6 @@ REQUEST_TIME = dt.timedelta(seconds=REQUEST_TIMEOUT_SECONDS)
 PHASE_TIME = 2 * REQUEST_TIME
 TOKEN_FIELDS = {"sp", "st", "se", "spr", "sv", "sr", "sig", "skoid", "sktid", "skt", "ske", "sks", "skv"}
 MAX_PRIVATE_BYTES = 65536
-
-
-def provider_utc(value):
-    require(isinstance(value, str), "missing provider UTC timestamp")
-    return timestamp(value.removesuffix("+00:00") + "Z" if value.endswith("+00:00") else value)
 
 
 def uuid_text(value):
@@ -81,7 +78,7 @@ def parse_sas(raw, now, finalizer_start, lifetime_end):
             and all(uuid_text(values[key]) for key in ("skoid", "sktid"))
             and all(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", values[key]) for key in ("sv", "skv")),
             "invalid witness SAS scope")
-    start, end, key_start, key_end = (provider_utc(values[key]) for key in ("st", "se", "skt", "ske"))
+    start, end, key_start, key_end = (provider_timestamp(values[key]) for key in ("st", "se", "skt", "ske"))
     require(key_start <= start <= now < finalizer_start <= end <= min(key_end, lifetime_end)
             and key_end - key_start <= dt.timedelta(days=7), "witness SAS does not span the cutoff window")
 
@@ -157,13 +154,14 @@ def job_evidence(registration, plan, job_name, now):
     resource = fetch(subscription, path)
     verify_id(resource, path)
     info = field(resource, "properties")
-    start, end = (provider_utc(field(info, key)) for key in ("startTime", "endTime"))
+    start, end = (provider_timestamp(field(info, key)) for key in ("startTime", "endTime"))
     job_id = uuid_text(field(info, "jobId"))
+    # Flooring to microseconds can hide a sub-microsecond shortage in the cutoff interval.
     require(job_id is not None and field(info, "status") == "Completed"
             and field(info, "runbook", "name") == job["runbook"] and info.get("runOn") in (None, "")
             and info.get("parameters") in (None, {}) and info.get("exception") in (None, "")
             and scheduled <= start
-            and start + dt.timedelta(seconds=CUTOFF_SECONDS) <= end <= min(timestamp(job["expires"]), now()),
+            and start + dt.timedelta(seconds=CUTOFF_SECONDS) < end < min(timestamp(job["expires"]), now()),
             "cutoff Automation job did not complete in its window")
     source = render(registration, job["expires"]).encode("utf-8")
     actual = fetch(subscription, path + "/runbookContent", raw=True)
@@ -200,7 +198,7 @@ def before(directory, registration_dir, registration, plan, sas, binding, now):
     container = field(snapshots, "container", "resource", "properties")
     require(field(container, "leaseStatus") == "Locked" and field(container, "leaseState") == "Leased"
             and field(container, "leaseDuration") == "Infinite"
-            and provider_utc(field(snapshots, "account", "resource", "properties", "creationTime"))
+            and provider_timestamp(field(snapshots, "account", "resource", "properties", "creationTime"))
             == timestamp(registration["created_at"]), "registered account or active lease differs")
     receipt = readback(registration, plan, now)
     check(config, snapshots, now())
@@ -261,7 +259,7 @@ def witness(phase, registration_dir, run_id, plan, sas_path, job_name, now):
     require((phase == "before" and job_name is None) or (phase == "after" and job_name is not None),
             "invalid witness phase or cutoff job name")
     finalizer_start = timestamp(field(plan, "finalizer", "starts"))
-    lifetime_end = provider_utc(field(plan, "finalizer", "group_created")) + dt.timedelta(hours=24)
+    lifetime_end = timestamp(field(plan, "finalizer", "group_created")) + dt.timedelta(hours=24)
     sas = load_sas(sas_path, now(), finalizer_start, lifetime_end)
     binding = {field_name: hashlib.sha256(content).hexdigest() for field_name, content in (
         ("sas_sha256", sas), ("registration_sha256", _encoded(registration)), ("plan_sha256", _encoded(plan)),

@@ -43,18 +43,19 @@ class CutoffWitnessTests(unittest.TestCase):
         for resource in self.snapshots.values():
             resource["captured_at"] = stamp(self.now)
         self.snapshots["account"]["resource"]["properties"]["creationTime"] = timestamp(
-            self.registration["created_at"]).isoformat()
+            self.registration["created_at"]).strftime("%Y-%m-%dT%H:%M:%S.%f") + "6Z"
         self.snapshots["container"]["resource"]["properties"].update(
             leaseStatus="Locked", leaseState="Leased", leaseDuration="Infinite")
         account = self.plan["blob"]["automation_account_id"]
         link = self.plan["blob"]["link_id"]
         self.job_name = f"SCH_{link}_{NAME_SUFFIX}_639315817800000000"
         self.job_path = f"{account}/jobs/{self.job_name}"
-        end = self.blob_start + dt.timedelta(seconds=45)
+        self.job_start = "2026-11-29T20:43:26.9253753+00:00"
+        self.job_end = "2026-11-29T20:44:12.0000001+00:00"
         self.job = {
             "id": self.job_path,
             "properties": {"jobId": JOB, "status": "Completed", "runbook": {"name": self.plan["blob"]["runbook"]},
-                           "startTime": self.blob_start.isoformat(), "endTime": end.isoformat(), "parameters": {}},
+                           "startTime": self.job_start, "endTime": self.job_end, "parameters": {}},
         }
         published = self.schedule.azure[f"{account}/runbooks/{self.plan['blob']['runbook']}/content"]
         self.output = {"result": "container_cutoff_observed", "delete_status": 202, "verification_status": 404,
@@ -98,7 +99,7 @@ class CutoffWitnessTests(unittest.TestCase):
     def invoke_before_cutoff(self):
         result = self.invoke("before")
         self.assertEqual(result["result"], "before_witness_observed")
-        self.now = self.blob_start + dt.timedelta(minutes=1)
+        self.now = self.blob_start + dt.timedelta(minutes=2)
         return result
 
     def test_two_invocations_pin_same_capability_and_exact_four_requests(self):
@@ -208,6 +209,15 @@ class CutoffWitnessTests(unittest.TestCase):
         self.now = self.finalizer_start
         with self.assertRaises(Inconclusive):
             self.invoke("after")
+        self.assertEqual(self.transport.request.call_count, 2)
+
+    def test_job_window_refuses_imprecise_short_cutoff_or_expiry_boundary(self):
+        self.invoke_before_cutoff()
+        self.now = self.blob_start + dt.timedelta(minutes=4)
+        for end in ("2026-11-29T20:43:56.9253752+00:00", self.plan["blob"]["expires"]):
+            self.job["properties"]["endTime"] = end
+            with self.subTest(end=end), self.assertRaisesRegex(Inconclusive, "complete in its window"):
+                self.invoke("after")
         self.assertEqual(self.transport.request.call_count, 2)
 
     def test_non_typed_head_never_reads_or_writes_again(self):

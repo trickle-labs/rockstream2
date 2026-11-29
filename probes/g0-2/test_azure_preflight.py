@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from azure_preflight import (
     Inconclusive, MAX_INPUT_BYTES, SETTINGS, capture, capture_empty_group, check,
-    check_empty_group, load_json, read_cli_json,
+    check_empty_group, load_json, provider_timestamp, read_cli_json,
 )
 
 NOW = dt.datetime(2026, 11, 29, 12, tzinfo=dt.timezone.utc)
@@ -65,6 +65,20 @@ class AzurePreflightTests(unittest.TestCase):
     def assert_inconclusive(self, config, snapshots):
         with self.assertRaises(Inconclusive):
             check(config, snapshots, NOW)
+
+    def test_provider_timestamps_require_explicit_utc_and_preserve_microseconds(self):
+        for value, microseconds in (
+            ("2026-11-29T20:43:26Z", 0),
+            ("2026-11-29T20:43:26.9Z", 900000),
+            ("2026-11-29T20:43:26.9253753+00:00", 925375),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(provider_timestamp(value), dt.datetime(
+                    2026, 11, 29, 20, 43, 26, microseconds, tzinfo=dt.timezone.utc))
+        for value in ("2026-11-29T20:43:26.92537531Z", "2026-11-29T20:43:26+01:00",
+                      "2026-11-29T20:43:26-00:00", "2026-11-29T20:43:26", "2026-13-29T20:43:26Z"):
+            with self.subTest(value=value), self.assertRaises(Inconclusive):
+                provider_timestamp(value)
 
     def test_exact_zrs_and_explicit_gzrs(self):
         config, snapshots = example()
