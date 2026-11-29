@@ -397,6 +397,22 @@ independent expected value 15 after writable reopen. Negative controls produce
 This is a bounded sequential takeover diagnostic, not a concurrent ownership
 protocol, crash interleaving, or provider qualification.
 
+The offline `dispatch_cap` connector provides a per-worker allotment for
+HTTP dispatch attempts and declared request-body bytes. Admission is atomic
+across services sharing one budget; rejected requests do not reach the wrapped
+transport or consume allowance. An admitted request consumes its full allowance
+even when transport fails or is cancelled. The byte count is the declared body
+length, not response, wire or billed bytes. This connector is not wired into
+Azure or the local runner and does not authorize a cloud run. A caller must put
+it inside the mutation journal and outside the metrics and one-shot transport,
+so failed journal intents and budget rejections do not become transport attempts.
+A rejected mutation may leave a journal intent unresolved; that is not proof of
+provider quiescence. This process-local budget cannot survive a restart. A
+future supervisor must reserve disjoint attempt and byte allotments per worker,
+never reissue an allotment after a crash, and account for every worker and
+cleanup allowance against the campaign limit before launch. It must separately
+bound costs and response traffic and prove cleanup; this primitive does not.
+
 The synthetic mode also prints one `HTTP_SYNTHETIC_AGGREGATE` line from the
 actual object-store HTTP connector. It counts calls to its HTTP service,
 including SDK retries, the declared request-body length for each attempt,
