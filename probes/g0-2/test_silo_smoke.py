@@ -12,7 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
-                        run_freshness, slate_recovery, validate_freshness_output, wait_for_ready)
+                        run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
+                        validate_layout_idle, validate_paired_read, validate_synthetic_baselines, wait_for_ready)
 from transport_fault import SingleFaultProxy
 
 
@@ -175,6 +176,64 @@ class BackendIsolationTests(unittest.TestCase):
         for call in (popen.call_args, run.call_args):
             self.assertEqual(call.kwargs["env"]["ROCKSTREAM_G02_BACKEND"], "silo")
             self.assertNotIn("AZURE_STORAGE_ACCESS_KEY", call.kwargs["env"])
+
+
+class LayoutIdleTests(unittest.TestCase):
+    def test_only_expected_numeric_complete_observations_pass(self):
+        good = b"LAYOUT-IDLE layout=pure elapsed_ms=2000 http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0\n"
+        validate_layout_idle(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "pure")
+        for output in (good.replace(b"pure", b"hybrid"),
+                       good.replace(b"2000", b"1999"),
+                       good.replace(b"attempts=0", b"attempts=x")):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_layout_idle(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "pure")
+        with self.assertRaises(AssertionError):
+            validate_layout_idle(SimpleNamespace(returncode=1, stdout=good, stderr=b"bad"), "pure")
+
+
+class LayoutColdTests(unittest.TestCase):
+    def test_phase_records_and_negative_controls(self):
+        def line(phase, applicable, elapsed):
+            return (f"LAYOUT-COLD layout=pure cut=3 phase={phase} applicable={applicable} "
+                    f"elapsed_us={elapsed} http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0\n")
+        good = (line("open", 1, 5) + line("replay", 0, 0) + line("read", 1, 9)).encode()
+        validate_layout_cold(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "pure")
+        for output in (good.replace(b"cut=3", b"cut=2", 1),
+                       good.replace(b"phase=replay", b"phase=read"),
+                       good.replace(b"applicable=0", b"applicable=1"),
+                       good.replace(b"elapsed_us=0", b"elapsed_us=1"), good[:-8]):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_layout_cold(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "pure")
+        with self.assertRaises(AssertionError):
+            validate_layout_cold(SimpleNamespace(returncode=1, stdout=good, stderr=b"failed"), "pure")
+
+
+class SyntheticBaselineTests(unittest.TestCase):
+    def test_recovery_controls_are_excluded_and_missing_pairs_fail(self):
+        def record(label, layout, puts, gets):
+            return f"{label} layout=synthetic-{layout} updates=32 object_put_calls={puts} object_get_calls={gets}\n"
+        good = (record("SYNTHETIC-BASELINE", "delta", 2, 3) + record("SYNTHETIC", "delta", 4, 5)
+                + record("SYNTHETIC-BASELINE", "history", 6, 7) + record("SYNTHETIC", "history", 6, 7)).encode()
+        validate_synthetic_baselines(good)
+        for output in (good.replace(b"object_put_calls=2", b"object_put_calls=4", 1),
+                       good.replace(b"object_get_calls=3", b"object_get_calls=6", 1),
+                       good.replace(b"SYNTHETIC-BASELINE layout=synthetic-history", b"SYNTHETIC layout=synthetic-history")):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_synthetic_baselines(output)
+
+
+class PairedReadTests(unittest.TestCase):
+    def test_requires_both_records_and_exact_workload(self):
+        header = b"PAIRED-READ layout=delta root=32 retained=32 queries=4 elapsed_us=4 object_get_calls=80 object_get_success=80 advertised_get_bytes=80 object_put_calls=0 list_calls=0 delete_stream_calls=0 copy_calls=0 multipart_starts=0\n"
+        records = []
+        for phase in ("preflight", "read"):
+            for cls in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+                records.append((f"PAIRED-HTTP layout=delta phase={phase} class={cls} attempts=80 request_body_declared_bytes=0 status_2xx=0 status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 response_body_errors=0 response_length_unknown=0\n").encode())
+        good = header + b"".join(records)
+        validate_paired_read(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "delta")
+        for output in (good.replace(b"retained=32", b"retained=31"), good.replace(b"queries=4", b"queries=3"), good.replace(b"attempts=80", b"attempts=x", 1), good.replace(b"phase=read", b"phase=preflight", 1), good.replace(b"class=get attempts=80", b"class=get attempts=0", 1), good.rsplit(b"\n", 2)[0]):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_paired_read(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "delta")
 
 
 if __name__ == "__main__":

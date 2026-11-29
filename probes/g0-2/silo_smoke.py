@@ -8,6 +8,7 @@ import os
 import selectors
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -176,6 +177,101 @@ def run_freshness(binary, env):
         raise AssertionError(f"freshness diagnostic failed: {result.stderr!r}")
 
 
+def validate_layout_idle(result, kind):
+    fields = result.stdout.decode("ascii").split()
+    names = ("elapsed_ms", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
+    if (result.returncode != 0 or len(fields) != 7 or
+            fields[:2] != ["LAYOUT-IDLE", f"layout={kind}"] or
+            any(not field.startswith(name + "=") or
+                not field[len(name) + 1:].isascii() or
+                not field[len(name) + 1:].isdecimal()
+                for name, field in zip(names, fields[2:])) or
+            int(fields[2][11:]) < 2000):
+        raise AssertionError(f"idle observation failed: {result.stdout!r} {result.stderr!r}")
+
+
+def validate_layout_cold(result, kind):
+    try:
+        lines = result.stdout.decode("ascii").splitlines()
+        if result.returncode != 0 or len(lines) != 3:
+            raise ValueError("expected three successful phase records")
+        names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
+        for line, phase in zip(lines, ("open", "replay", "read")):
+            parts = line.split()
+            if len(parts) != 10 or parts[0] != "LAYOUT-COLD":
+                raise ValueError("invalid phase record")
+            fields = dict(item.split("=", 1) for item in parts[1:])
+            if tuple(fields) != names or fields["layout"] != kind or fields["cut"] != "3" or fields["phase"] != phase:
+                raise ValueError("invalid phase identity")
+            applicable = not (kind == "pure" and phase == "replay")
+            if fields["applicable"] != str(int(applicable)):
+                raise ValueError("incorrect applicability")
+            for name in names[4:]:
+                if not fields[name].isascii() or not fields[name].isdecimal():
+                    raise ValueError("invalid counter")
+                if not applicable and int(fields[name]) != 0:
+                    raise ValueError("non-applicable phase has observations")
+    except (ValueError, UnicodeError) as exc:
+        raise AssertionError(f"cold observation failed: {result.stdout!r} {result.stderr!r}") from exc
+
+
+def validate_synthetic_baselines(output):
+    try:
+        records = {}
+        for line in output.decode("ascii").splitlines():
+            parts = line.split()
+            if not parts or parts[0] not in ("SYNTHETIC", "SYNTHETIC-BASELINE"):
+                continue
+            fields = dict(part.split("=", 1) for part in parts[1:])
+            key = (parts[0], fields["layout"])
+            if key in records or fields["updates"] != "32":
+                raise ValueError("duplicate or invalid record")
+            records[key] = fields
+        for layout in ("synthetic-delta", "synthetic-history"):
+            baseline = records[("SYNTHETIC-BASELINE", layout)]
+            complete = records[("SYNTHETIC", layout)]
+            for field in ("object_put_calls", "object_get_calls"):
+                if not baseline[field].isascii() or not baseline[field].isdecimal() or not complete[field].isascii() or not complete[field].isdecimal():
+                    raise ValueError("invalid counters")
+                if int(baseline[field]) > int(complete[field]):
+                    raise ValueError("baseline exceeds complete run")
+                if layout == "synthetic-delta" and int(baseline[field]) == int(complete[field]):
+                    raise ValueError("delta recovery controls not excluded")
+    except (ValueError, UnicodeError, KeyError) as exc:
+        raise AssertionError(f"invalid synthetic baseline records: {output!r}") from exc
+
+
+def validate_paired_read(result, kind):
+    try:
+        if result.returncode != 0:
+            raise ValueError("paired read failed")
+        lines = result.stdout.decode("ascii").splitlines()
+        classes = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
+        if len(lines) != 1 + 2 * len(classes):
+            raise ValueError("expected both complete phase records")
+        parts = lines[0].split()
+        keys = ("layout", "root", "retained", "queries", "elapsed_us", "object_get_calls", "object_get_success", "advertised_get_bytes", "object_put_calls", "list_calls", "delete_stream_calls", "copy_calls", "multipart_starts")
+        fields = dict(part.split("=", 1) for part in parts[1:])
+        if parts[0] != "PAIRED-READ" or len(parts) != len(keys) + 1 or tuple(fields) != keys or fields["layout"] != kind:
+            raise ValueError("invalid paired record")
+        if any(not fields[key].isascii() or not fields[key].isdecimal() for key in keys[1:]):
+            raise ValueError("invalid paired counters")
+        if (fields["root"], fields["retained"], fields["queries"]) != ("32", "32", "4"):
+            raise ValueError("wrong workload")
+        http_keys = ("layout", "phase", "class", "attempts", "request_body_declared_bytes", "status_2xx", "status_4xx", "status_5xx", "status_other", "transport_errors", "response_content_length_advertised_bytes", "response_body_consumed_bytes", "response_body_errors", "response_length_unknown")
+        for line, (phase, cls) in zip(lines[1:], ((p, c) for p in ("preflight", "read") for c in classes)):
+            parts = line.split()
+            fields = dict(part.split("=", 1) for part in parts[1:])
+            if parts[0] != "PAIRED-HTTP" or len(parts) != len(http_keys) + 1 or tuple(fields) != http_keys or (fields["layout"], fields["phase"], fields["class"]) != (kind, phase, cls):
+                raise ValueError("invalid HTTP phase or class")
+            if any(not fields[key].isascii() or not fields[key].isdecimal() for key in http_keys[3:]):
+                raise ValueError("invalid HTTP counters")
+            if cls == "get" and int(fields["attempts"]) == 0:
+                raise ValueError("HTTP GET activity missing from phase")
+    except (IndexError, ValueError, UnicodeError, KeyError) as exc:
+        raise AssertionError(f"invalid paired read: {result.stdout!r} {result.stderr!r}") from exc
+
+
 def slate_recovery(binary):
     env = silo_environment()
 
@@ -228,6 +324,25 @@ def slate_recovery(binary):
         layouts = recover(prefix, "layout-compare")
         expect((layouts.returncode, layouts.stdout), (0, b"LAYOUT-COMPARED\n"),
                f"layout comparison for {prefix}: {layouts.stderr!r}")
+    prepared = recover("layout-idle", "layout-prepare")
+    expect((prepared.returncode, prepared.stdout), (0, b"LAYOUT-PREPARED\n"),
+           f"idle preparation: {prepared.stderr!r}")
+    for kind in ("pure", "hybrid"):
+        idle = subprocess.run([binary, "layout-idle", "layout-idle", kind],
+                              capture_output=True, timeout=60, env=env)
+        validate_layout_idle(idle, kind)
+        print(idle.stdout.decode().strip())
+    prepared = recover("layout-cold", "layout-prepare")
+    expect((prepared.returncode, prepared.stdout), (0, b"LAYOUT-PREPARED\n"),
+           f"cold preparation: {prepared.stderr!r}")
+    for kind in ("pure", "hybrid"):
+        with tempfile.TemporaryDirectory(prefix="rockstream-g02-cold-") as temp:
+            cold_env = env.copy()
+            cold_env["TMPDIR"] = temp
+            cold = subprocess.run([os.path.abspath(binary), "layout-cold", "layout-cold", kind],
+                                  capture_output=True, timeout=60, env=cold_env, cwd=temp)
+            validate_layout_cold(cold, kind)
+            print(cold.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
     serialized = recover("serialized", "serialized")
@@ -271,8 +386,14 @@ def slate_recovery(binary):
     metrics = recover("synthetic", "synthetic")
     if metrics.returncode != 0 or metrics.stdout.count(b"SYNTHETIC layout=") != 2:
         raise AssertionError(f"synthetic experiment failed: {metrics.stdout!r} {metrics.stderr!r}")
+    validate_synthetic_baselines(metrics.stdout)
     expect_http_metrics(metrics.stdout)
     print(metrics.stdout.decode().strip())
+    for kind in ("delta", "history"):
+        paired = subprocess.run([binary, "synthetic-paired-read", "unused", kind],
+                                capture_output=True, timeout=60, env=env)
+        validate_paired_read(paired, kind)
+        print(paired.stdout.decode().strip())
     for prefix in ("replay-good", "replay-bad"):
         kill_at_ready("replay-crash", prefix)
     resumed = recover("replay-good", "replay-resume")
