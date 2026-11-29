@@ -1,8 +1,12 @@
 use sha2::{Digest, Sha256};
 use slatedb::config::{CheckpointOptions, CheckpointScope};
 use slatedb::object_store::{
-    aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, client::ReqwestConnector, path::Path,
-    prefix::PrefixStore, ObjectStore, ObjectStoreExt,
+    aws::AmazonS3Builder,
+    azure::MicrosoftAzureBuilder,
+    client::{HttpConnector, ReqwestConnector},
+    path::Path,
+    prefix::PrefixStore,
+    ObjectStore, ObjectStoreExt,
 };
 use slatedb::Db;
 use slatedb::WriteBatch;
@@ -32,6 +36,7 @@ fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectSto
 
 fn store_from_env(
     metrics: Arc<http_metrics::HttpMetrics>,
+    #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let connector = || http_metrics::CountingConnector {
         inner: Arc::new(ReqwestConnector::default()),
@@ -60,8 +65,12 @@ fn store_from_env(
                 std::path::Path::new(&std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?),
                 uuid::Uuid::parse_str(&run_id)?,
             )?);
+            let transport: Arc<dyn HttpConnector> =
+                Arc::new(mutation_journal::OneShotConnector::new(false)?);
+            #[cfg(test)]
+            let transport = azure_transport.unwrap_or(transport);
             let guarded = mutation_journal::JournalConnector {
-                inner: Arc::new(mutation_journal::OneShotConnector::new(false)?),
+                inner: transport,
                 journal,
             };
             let store = MicrosoftAzureBuilder::new()
@@ -73,7 +82,9 @@ fn store_from_env(
                     metrics: metrics.clone(),
                 })
                 .build()?;
-            (Arc::new(store), prefix)
+            let guarded: Arc<dyn ObjectStore> =
+                Arc::new(azure_no_copy::AzureNoCopyStore::new(Arc::new(store)));
+            (guarded, prefix)
         }
         _ => return Err("unknown ROCKSTREAM_G02_BACKEND".into()),
     };
@@ -108,13 +119,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("layout comparison is disabled on Azure until copy completion is safe".into());
     }
-    let store = store_from_env(http_metrics.clone())?;
+    let store = store_from_env(
+        http_metrics.clone(),
+        #[cfg(test)]
+        None,
+    )?;
     #[cfg(not(test))]
     if mode == "layout-compare" {
         layout_compare::run(isolate_store(store, Path::from(prefix.as_str()))).await?;
         println!("LAYOUT-COMPARED");
         return Ok(());
     }
+
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
     }
@@ -302,6 +318,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+mod azure_no_copy;
 mod count;
 mod exact_parent;
 mod group;
@@ -320,11 +337,100 @@ mod tests {
     use futures_util::TryStreamExt;
     use slatedb::object_store::memory::InMemory;
 
+    #[derive(Debug)]
+    struct FakeConnector(Arc<std::sync::atomic::AtomicUsize>);
+    impl HttpConnector for FakeConnector {
+        fn connect(
+            &self,
+            _: &slatedb::object_store::client::ClientOptions,
+        ) -> slatedb::object_store::Result<slatedb::object_store::client::HttpClient> {
+            Ok(slatedb::object_store::client::HttpClient::new(FakeService(
+                self.0.clone(),
+            )))
+        }
+    }
+    #[derive(Debug)]
+    struct FakeService(Arc<std::sync::atomic::AtomicUsize>);
+    #[async_trait::async_trait]
+    impl slatedb::object_store::client::HttpService for FakeService {
+        async fn call(
+            &self,
+            _: slatedb::object_store::client::HttpRequest,
+        ) -> Result<
+            slatedb::object_store::client::HttpResponse,
+            slatedb::object_store::client::HttpError,
+        > {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let mut response =
+                slatedb::object_store::client::HttpResponse::new(Vec::<u8>::new().into());
+            *response.status_mut() = 202.try_into().unwrap();
+            response
+                .headers_mut()
+                .insert("x-ms-copy-status", "pending".parse().unwrap());
+            Ok(response)
+        }
+    }
+
+    #[test]
+    fn azure_constructor_rejects_copy_before_http_dispatch() {
+        const CHILD: &str = "ROCKSTREAM_G02_GUARD_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok("1") {
+            let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store = store_from_env(
+                Arc::new(http_metrics::HttpMetrics::default()),
+                Some(Arc::new(FakeConnector(calls.clone()))),
+            )
+            .unwrap();
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            let result = runtime.block_on(store.copy(&Path::from("source"), &Path::from("dest")));
+            assert!(matches!(
+                result,
+                Err(slatedb::object_store::Error::NotSupported { .. })
+            ));
+            assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
+            return;
+        }
+        use std::os::unix::fs::DirBuilderExt;
+        let journal_dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("g02-journal-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal_dir)
+            .unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("ROCKSTREAM_G02_JOURNAL_DIR", &journal_dir)
+            .args([
+                "--exact",
+                "tests::azure_constructor_rejects_copy_before_http_dispatch",
+            ])
+            .env(CHILD, "1")
+            .env("ROCKSTREAM_G02_BACKEND", "azure")
+            .env(
+                "ROCKSTREAM_G02_RUN_ID",
+                "36a4a6ed-0ce8-478c-a831-655d9b187bdd",
+            )
+            .env("AZURE_STORAGE_ACCOUNT", "testaccount")
+            .env("AZURE_STORAGE_CONTAINER", "test-container")
+            .env("AZURE_STORAGE_ACCESS_KEY", "MDEyMzQ1Njc4OWFiY2RlZg==")
+            .output();
+        std::fs::remove_dir_all(&journal_dir).unwrap();
+        let child = child.unwrap();
+        assert!(
+            child.status.success(),
+            "child failed: {} {}",
+            String::from_utf8_lossy(&child.stdout),
+            String::from_utf8_lossy(&child.stderr)
+        );
+    }
+
     #[test]
     fn azure_requires_journal_before_store_construction() {
         const CHILD: &str = "ROCKSTREAM_G02_JOURNAL_REQUIRED_TEST_CHILD";
         if std::env::var(CHILD).as_deref() == Ok("1") {
-            assert!(store_from_env(Arc::new(http_metrics::HttpMetrics::default())).is_err());
+            assert!(store_from_env(Arc::new(http_metrics::HttpMetrics::default()), None).is_err());
             return;
         }
         let child = std::process::Command::new(std::env::current_exe().unwrap())
