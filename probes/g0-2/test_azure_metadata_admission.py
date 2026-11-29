@@ -1,0 +1,300 @@
+import copy
+import datetime as dt
+import hashlib
+import json
+import os
+import unittest
+from unittest.mock import patch
+from urllib.parse import urlencode
+
+import azure_metadata_admission as admission
+import test_azure_containment_evidence as containment
+from azure_budget import COMPONENTS, USD_LIMIT_MICRO
+from azure_cost_evidence import cost_query
+from azure_preflight import Inconclusive, timestamp
+from test_watchdog_schedule import ACCOUNT, LEASE, RUN, fixture, stamp
+from watchdog_schedule import register
+from worker_allotments import _create, _encoded, create_plan
+
+CURRENT = "137a809d-9bf0-4b25-a231-f5218d77bdc3"
+WORKER = "28bee679-07a2-41aa-9b39-dcc56c7f2ca2"
+
+
+class MetadataAdmissionTests(unittest.TestCase):
+    def setUp(self):
+        self.prior = containment.ContainmentEvidenceTests()
+        self.prior.setUp()
+        self.addCleanup(self.prior.doCleanups)
+        self.trial_report = self.prior.invoke()
+        self.now = self.prior.now + dt.timedelta(days=2)
+        self.cost_path = self.prior.directory / f"{RUN}.storage-cost.json"
+        prior_config = self.prior.config
+        first = timestamp(self.prior.plan["finalizer"]["group_created"]).date()
+        last = timestamp(self.trial_report["observed_at"]).date()
+        prior_ids, cost_scope, cost_url, request = cost_query(prior_config, first, last, owner_subscription_history=True)
+        self.cost = {
+            "started_at": stamp(self.now - dt.timedelta(minutes=30)), "url": cost_url, "request": request,
+            "status": {"result": "cost_rows_observed"},
+            "response": {"id": f"{cost_scope}/providers/Microsoft.CostManagement/query/{WORKER}", "properties": {
+                "columns": [{"name": name, "type": kind} for name, kind in (
+                    ("PreTaxCost", "Number"), ("ResourceGroup", "String"), ("ResourceId", "String"),
+                    ("UsageDate", "Number"), ("Currency", "String"),
+                )],
+                "rows": [[0.83, prior_config["resource_group"], prior_ids["account"],
+                          int(first.strftime("%Y%m%d")), "NOK"]],
+            }},
+        }
+        self.write_cost(self.cost)
+        self.registration = self.directory("current-registration")
+        self.allocations = self.directory("allocations")
+        self.journal = self.directory("journal")
+        config, snapshots = fixture(self.now)
+        account = "rockstreamg02137a809d9bf"
+        # The exact provider ownership and ARM paths are the only fixture substitutions.
+        self.config, self.snapshots = (json.loads(json.dumps(value).replace(RUN, CURRENT).replace(ACCOUNT, account))
+                                       for value in (config, snapshots))
+        self.config["max_snapshot_age_seconds"] = 300
+        self.snapshots["container"]["resource"]["properties"].update(
+            leaseStatus="Locked", leaseState="Leased", leaseDuration="Infinite")
+        with patch("watchdog_schedule.capture", return_value=self.snapshots):
+            register(self.registration, self.config, LEASE,
+                     stamp(self.now + dt.timedelta(minutes=10)), now=self.now)
+        self.plan = copy.deepcopy(self.prior.plan)
+        self.plan["finalizer"]["group_created"] = stamp(self.now - dt.timedelta(minutes=1))
+        self.snapshots_read = self.patch("azure_metadata_admission.capture_storage_registration",
+                                         return_value=self.snapshots)
+        self.schedules = self.patch("azure_metadata_admission.readback", return_value={
+            "result": "schedules_observed", "run_id": CURRENT,
+            "observed_at": stamp(self.now), "valid_until": stamp(self.now + dt.timedelta(minutes=4)),
+        })
+        self.authorization = self.patch("azure_metadata_admission.observe_cleanup_authorization",
+                                        return_value={"group": {"run_id": CURRENT}})
+        self.worker_plan = {
+            "version": 2, "run_id": CURRENT, "max_attempts": 100, "max_body_bytes": 1024,
+            "max_response_bytes": 69632, "workers": [
+                {"id": WORKER, "attempts": 64, "body_bytes": 512, "response_bytes_per_attempt": 1024},
+            ],
+        }
+        self.anchor = create_plan(self.allocations, self.worker_plan)
+        self.budget = {
+            "version": 1, "run_id": CURRENT, "worker_id": WORKER,
+            "cleanup": {"attempts": 8, "body_bytes": 64, "response_bytes": 1024},
+            "estimated_micro_usd": dict.fromkeys(COMPONENTS, 1000),
+        }
+        start = stamp(self.now - dt.timedelta(seconds=1))
+        end = stamp(self.now + dt.timedelta(minutes=2))
+        self.raw_sas = urlencode({
+            "sp": "rcwdl", "st": start, "se": end, "spr": "https", "sv": "2023-11-03",
+            "sr": "c", "sig": "A" * 43 + "=", "skoid": WORKER, "sktid": CURRENT,
+            "skt": start, "ske": end, "sks": "b", "skv": "2023-11-03",
+        }).encode()
+        self.sas_path = self.prior.directory / "worker.sas"
+        self.sas_path.write_bytes(self.raw_sas + b"\n")
+        self.sas_path.chmod(0o600)
+
+    def patch(self, target, **kwargs):
+        enrolled = patch(target, **kwargs)
+        self.addCleanup(enrolled.stop)
+        return enrolled.start()
+
+    def directory(self, name):
+        path = self.prior.directory / name
+        path.mkdir(mode=0o700)
+        return str(path)
+
+    def write_cost(self, receipt):
+        self.cost_path.write_bytes(json.dumps(receipt, separators=(",", ":")).encode())
+        self.cost_path.chmod(0o600)
+
+    def prepare(self, **kwargs):
+        inputs = {
+            "trial_directory": str(self.prior.directory), "trial_run_id": RUN,
+            "trial_plan": self.prior.plan, "currency": "NOK", "timeout": 60,
+            "allocation_directory": self.allocations, "worker_id": WORKER, "anchor": self.anchor,
+            "budget": self.budget,
+            "now": lambda: self.now,
+        }
+        return admission.prepare(self.registration, CURRENT, self.plan, **{**inputs, **kwargs})
+
+    def grant(self, prepared, **kwargs):
+        return admission.issue_grant(prepared, journal_directory=self.journal,
+                                     sas_file=str(self.sas_path), binary_sha256="b" * 64,
+                                     now=lambda: self.now, **{"budget": self.budget, **kwargs})
+
+    def test_exact_prior_and_live_scope_issue_identical_grant_once(self):
+        prepared = self.prepare()
+        self.snapshots_read.assert_called_once()
+        self.schedules.assert_called_once()
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        self.assertEqual(prepared.estimated_total_micro_usd, 7000)
+        self.assertEqual(prepared.budget_sha256, hashlib.sha256(_encoded(self.budget)).hexdigest())
+        self.assertEqual(json.loads(prepared.live_readback), {
+            "storage": self.snapshots, "schedules": self.schedules.return_value,
+            "cleanup_authorization": self.authorization.return_value,
+        })
+        payload = self.grant(prepared)
+        with open(f"{self.allocations}/launch-{WORKER}.preflight.json", "rb") as preflight:
+            preflight_bytes = preflight.read()
+        record = json.loads(preflight_bytes)
+        self.assertEqual(record["binary_sha256"], "b" * 64)
+        self.assertEqual(record["registration_sha256"], prepared.registration_sha256)
+        self.assertEqual(record["budget"], self.budget)
+        self.assertEqual(record["readback"], json.loads(prepared.live_readback))
+        self.assertEqual(json.loads(payload), {
+            "version": 1, "run_id": CURRENT, "worker_id": WORKER,
+            "plan_sha256": self.anchor["plan_sha256"], "allocation_directory": self.allocations,
+            "directory_device": self.anchor["directory_device"], "directory_inode": self.anchor["directory_inode"],
+            "journal_directory": self.journal, "journal_device": os.stat(self.journal).st_dev,
+            "journal_inode": os.stat(self.journal).st_ino, "sas_file": str(self.sas_path),
+            "preflight_sha256": hashlib.sha256(preflight_bytes).hexdigest(),
+            "sas_sha256": hashlib.sha256(self.raw_sas).hexdigest(),
+            "expires_unix": int((self.now + dt.timedelta(seconds=60)).timestamp()),
+        })
+        self.assertNotIn(self.raw_sas, payload)
+        with open(f"{self.allocations}/grant-{WORKER}.json", "rb") as stored:
+            self.assertEqual(stored.read(), payload)
+        with open(f"{self.allocations}/worker-{WORKER}.ticket", "rb") as ticket:
+            self.assertEqual(json.load(ticket)["worker"], self.worker_plan["workers"][0])
+        with self.assertRaisesRegex(Inconclusive, "already consumed"):
+            self.grant(prepared)
+        self.assertEqual(os.listdir(self.journal), [])
+
+    def test_reject_prior_scope_cost_query_rows_and_age_before_live_reads(self):
+        def invalid_cost():
+            with self.assertRaises(Inconclusive):
+                self.prepare()
+            self.snapshots_read.assert_not_called()
+        for change in ("wrong url", "empty rows", "wrong date", "wrong account", "wrong currency", "future"):
+            with self.subTest(change=change):
+                evidence = copy.deepcopy(self.cost)
+                if change == "wrong url":
+                    evidence["url"] = "https://private.invalid/"
+                if change == "empty rows":
+                    evidence["response"]["properties"]["rows"] = []
+                if change == "wrong date":
+                    evidence["request"]["timePeriod"]["from"] = "2026-11-28T00:00:00Z"
+                if change == "wrong account":
+                    evidence["response"]["properties"]["rows"][0][2] = "sibling"
+                if change == "wrong currency":
+                    evidence["response"]["properties"]["rows"][0][4] = "USD"
+                if change == "future":
+                    evidence["started_at"] = stamp(self.now + dt.timedelta(seconds=1))
+                self.write_cost(evidence)
+                invalid_cost()
+        self.write_cost(self.cost)
+        with self.assertRaises(Inconclusive):
+            self.prepare(trial_directory=self.registration, trial_run_id=CURRENT)
+        self.snapshots_read.assert_not_called()
+        self.schedules.assert_not_called()
+
+    def test_changed_prior_witness_cannot_authorize_live_reads(self):
+        target = self.prior.directory / f"{RUN}.cutoff-before.json"
+        record = json.loads(target.read_bytes())
+        record["write"]["request_id"] = WORKER
+        target.write_bytes(_encoded(record))
+        with self.assertRaisesRegex(Inconclusive, "target witness receipts changed"):
+            self.prepare()
+        self.snapshots_read.assert_not_called()
+
+    def test_stale_current_schedule_or_snapshot_refuses_before_issuance(self):
+        original = self.schedules.return_value["valid_until"]
+        self.schedules.return_value["valid_until"] = stamp(self.now + dt.timedelta(seconds=59))
+        with self.assertRaisesRegex(Inconclusive, "stale"):
+            self.prepare()
+        self.schedules.return_value["valid_until"] = original
+        self.snapshots["account"]["captured_at"] = stamp(self.now - dt.timedelta(seconds=290))
+        with self.assertRaisesRegex(Inconclusive, "stale"):
+            self.prepare()
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+
+    def test_grant_expiry_and_sas_replacement_fail_before_ticket(self):
+        prepared = self.prepare()
+        original_now = self.now
+        self.now = prepared.deadline
+        with self.assertRaisesRegex(Inconclusive, "expired"):
+            self.grant(prepared)
+        self.now = original_now
+        self.sas_path.write_bytes(b"untrusted inputs")
+        with self.assertRaises(Inconclusive):
+            self.grant(prepared)
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+
+    def test_v1_zero_or_multi_worker_plan_never_publishes_grant(self):
+        for variant in ("v1", "zero", "multi"):
+            with self.subTest(variant=variant):
+                directory = self.directory(variant)
+                plan = copy.deepcopy(self.worker_plan)
+                if variant == "v1":
+                    plan["version"] = 1
+                    del plan["max_response_bytes"]
+                    del plan["workers"][0]["response_bytes_per_attempt"]
+                if variant == "zero":
+                    plan["workers"][0]["response_bytes_per_attempt"] = 0
+                if variant == "multi":
+                    plan["workers"] += [{"id": LEASE, "attempts": 1, "body_bytes": 1, "response_bytes_per_attempt": 1}]
+                    plan["max_response_bytes"] += 1
+                anchor = create_plan(directory, plan)
+                with self.assertRaises(Inconclusive):
+                    self.prepare(allocation_directory=directory, anchor=anchor)
+                self.assertEqual(os.listdir(directory), ["worker-plan.json"])
+                self.snapshots_read.assert_not_called()
+
+    def test_invalid_frozen_spend_or_cleanup_budget_precedes_live_reads(self):
+        for budget in (
+            {**self.budget, "estimated_micro_usd": {**self.budget["estimated_micro_usd"], "other": USD_LIMIT_MICRO}},
+            {**self.budget, "cleanup": {**self.budget["cleanup"], "attempts": 100}},
+        ):
+            with self.subTest(budget=budget), self.assertRaises(Inconclusive):
+                self.prepare(budget=budget)
+        self.snapshots_read.assert_not_called()
+        self.schedules.assert_not_called()
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+
+    def test_grant_persistence_failure_keeps_worker_consumed(self):
+        prepared = self.prepare()
+        def fail_grant(directory, name, data):
+            if name.startswith("grant-"):
+                raise OSError("simulated sync fault")
+            _create(directory, name, data)
+        with patch("azure_metadata_admission._create", side_effect=fail_grant):
+            with self.assertRaises(OSError):
+                self.grant(prepared)
+        self.assertEqual(set(os.listdir(self.allocations)), {
+            "worker-plan.json", f"launch-{WORKER}.intent", f"worker-{WORKER}.ticket",
+            f"launch-{WORKER}.preflight.json",
+        })
+        with self.assertRaisesRegex(Inconclusive, "already consumed"):
+            self.grant(prepared)
+
+    def test_second_fresh_allocation_cannot_issue_same_run_again(self):
+        first = self.prepare()
+        separate = self.directory("second-allocations")
+        anchor = create_plan(separate, self.worker_plan)
+        second = self.prepare(allocation_directory=separate, anchor=anchor)
+        self.grant(first)
+        with self.assertRaisesRegex(Inconclusive, "run intent.*already consumed"):
+            self.grant(second)
+        self.assertEqual(os.listdir(separate), ["worker-plan.json"])
+
+    def test_refuses_changed_budget_or_current_cleanup_authorization_before_issuance(self):
+        self.authorization.side_effect = Inconclusive("cleanup role differs")
+        with self.assertRaisesRegex(Inconclusive, "cleanup role differs"):
+            self.prepare()
+        self.authorization.side_effect = None
+        prepared = self.prepare()
+        with self.assertRaisesRegex(Inconclusive, "frozen budget differs"):
+            modified = {**self.budget, "estimated_micro_usd": dict.fromkeys(COMPONENTS, 999)}
+            self.grant(prepared, budget=modified)
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+
+    def test_replaced_allocation_inode_never_publishes_grant(self):
+        prepared = self.prepare()
+        os.rename(self.allocations, self.allocations + "-moved")
+        os.mkdir(self.allocations, 0o700)
+        with self.assertRaisesRegex(Inconclusive, "directory differs"):
+            self.grant(prepared)
+        self.assertEqual(os.listdir(self.allocations), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

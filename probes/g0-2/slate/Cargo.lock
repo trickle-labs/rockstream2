@@ -784,6 +784,8 @@ dependencies = [
  "http-body-util",
  "reqwest",
  "rustix",
+ "serde",
+ "serde_json",
  "sha2",
  "slatedb",
  "time",

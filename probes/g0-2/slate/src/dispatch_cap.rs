@@ -22,6 +22,7 @@ pub struct DispatchBudget {
     max_attempts: u64,
     max_body_bytes: u64,
     max_response_bytes_per_attempt: usize,
+    deadline: Option<(std::time::Instant, time::OffsetDateTime)>,
     response_limit_exceeded: AtomicBool,
     used: Mutex<(u64, u64)>,
 }
@@ -36,9 +37,18 @@ impl DispatchBudget {
             max_attempts,
             max_body_bytes,
             max_response_bytes_per_attempt,
+            deadline: None,
             response_limit_exceeded: AtomicBool::new(false),
             used: Mutex::new((0, 0)),
         }
+    }
+
+    pub(crate) fn with_deadline(
+        mut self,
+        deadline: Option<(std::time::Instant, time::OffsetDateTime)>,
+    ) -> Self {
+        self.deadline = deadline;
+        self
     }
 
     fn reserve(&self, bytes: u64) -> std::result::Result<(), HttpError> {
@@ -49,7 +59,11 @@ impl DispatchBudget {
             )
         };
         let mut used = self.used.lock().map_err(|_| denied())?;
-        if self.response_limit_exceeded.load(Ordering::SeqCst) {
+        if self.response_limit_exceeded.load(Ordering::SeqCst)
+            || self.deadline.is_some_and(|(deadline, expires)| {
+                std::time::Instant::now() >= deadline || time::OffsetDateTime::now_utc() >= expires
+            })
+        {
             return Err(denied());
         }
         let attempts = used
@@ -123,6 +137,26 @@ impl HttpService for CappedService {
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn dispatch_at_either_deadline_is_refused() {
+        let budget = || DispatchBudget::new(1, 1, 1);
+        let now = time::OffsetDateTime::now_utc();
+        assert!(budget()
+            .with_deadline(Some((
+                std::time::Instant::now(),
+                now + time::Duration::hours(1)
+            )))
+            .reserve(1)
+            .is_err());
+        assert!(budget()
+            .with_deadline(Some((
+                std::time::Instant::now() + std::time::Duration::from_secs(1),
+                now
+            )))
+            .reserve(1)
+            .is_err());
+    }
 
     #[derive(Debug)]
     struct Fake(Arc<AtomicU64>);

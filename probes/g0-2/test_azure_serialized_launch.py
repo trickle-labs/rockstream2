@@ -1,0 +1,119 @@
+import datetime as dt
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+import uuid
+
+from azure_preflight import Inconclusive
+from azure_serialized_launch import launch
+import test_silo_smoke
+
+
+class AzureSerializedLaunchTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        for name in ("current", "prior", "allocation", "journal", "evidence", "installed"):
+            (self.root / name).mkdir(mode=0o700)
+        self.now = dt.datetime(2026, 11, 30, 12, 0, tzinfo=dt.timezone.utc)
+        self.run = str(uuid.uuid4())
+        self.worker = str(uuid.uuid4())
+        journal = self.root / "journal"
+        output = test_silo_smoke.SerializedEvidenceTests().result(
+            test_silo_smoke.SerializedEvidenceTests().fixture()).stdout
+        binary = self.root / "installed" / "probe"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys, uuid\n"
+            "assert sys.argv[1:] == ['azure-serialized-worker']\n"
+            "assert 'AZURE_STORAGE_ACCESS_KEY' not in os.environ\n"
+            "assert 'ROCKSTREAM_G02_BACKEND' not in os.environ\n"
+            "packet = json.load(sys.stdin)\n"
+            f"assert packet['expires_unix'] == {int(self.now.timestamp()) + 20}\n"
+            f"root = pathlib.Path({str(journal)!r})\n"
+            f"path = root / ({self.run!r} + '-' + str(uuid.uuid4()) + '.jsonl')\n"
+            f"body = [{{'version': 1, 'event': 'run', 'run_id': {self.run!r}}}]\n"
+            "for counter in range(16):\n"
+            "    entry = str(uuid.uuid4())\n"
+            "    body.extend([{'version': 1, 'event': 'dispatch', 'id': entry, 'method': 'PUT', "
+            "'path_sha256': 'a' * 64, 'body_bytes': 1}, {'version': 1, 'event': 'outcome', "
+            "'id': entry, 'state': 'ambiguous', 'status': 201}])\n"
+            "fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)\n"
+            "with os.fdopen(fd, 'w') as stream:\n"
+            "    for record in body: stream.write(json.dumps(record) + '\\n')\n"
+            f"sys.stdout.buffer.write({output!r})\n"
+        )
+        binary.chmod(0o700)
+        self.output = output
+        self.binary = binary
+        self.spec = {
+            "registration_directory": str(self.root / "current"), "run_id": self.run, "plan": {},
+            "trial_directory": str(self.root / "prior"), "trial_run_id": str(uuid.uuid4()), "trial_plan": {},
+            "currency": "USD", "timeout": 20, "allocation_directory": str(self.root / "allocation"),
+            "worker_id": self.worker, "budget": {"example": "owner protected data"},
+            "journal_directory": str(journal), "evidence_directory": str(self.root / "evidence"),
+            "sas_file": str(self.root / "current" / "sas"), "binary": str(binary),
+            "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+            "anchor": {
+                "plan_sha256": "a" * 64, "directory_device": (self.root / "allocation").stat().st_dev,
+                "directory_inode": (self.root / "allocation").stat().st_ino,
+            },
+        }
+        self.prepared = SimpleNamespace(
+            owner_plan_sha256="b" * 64, budget_sha256="c" * 64, containment_sha256="d" * 64,
+            cost_sha256="e" * 64, estimated_total_micro_usd=10_000_000, live_readback=b'{"schedules":"fixture"}',
+        )
+        self.packet = json.dumps({"expires_unix": int(self.now.timestamp()) + 20}).encode()
+
+    def test_only_approved_fixed_worker_uses_private_input_and_validates_evidence(self):
+        archive = self.root / "allocation" / f"launch-{self.worker}.preflight.json"
+
+        def issue_grant(prepared, *, budget, binary_sha256, **_):
+            self.assertEqual(binary_sha256, self.spec["binary_sha256"])
+            archive.write_text(json.dumps({"budget": budget, "readback": json.loads(prepared.live_readback)}))
+            archive.chmod(0o600)
+            return self.packet
+
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared) as prepare, \
+             patch("azure_serialized_launch.issue_grant", side_effect=issue_grant) as issue, \
+             patch.dict(os.environ, {"AZURE_STORAGE_ACCESS_KEY": "excluded"}):
+            result = launch(self.spec, lambda: self.now)
+        self.assertEqual(prepare.call_args.kwargs["budget"], self.spec["budget"])
+        self.assertEqual(issue.call_args.args, (self.prepared,))
+        self.assertEqual(result["process"]["state"], "exited")
+        self.assertEqual(result["journal"]["state"], "unresolved")
+        self.assertEqual(result["measurement"], {
+            "state": "observed", "stdout_sha256": hashlib.sha256(self.output).hexdigest()})
+        contents = json.loads(archive.read_text())
+        self.assertEqual(contents["budget"], self.spec["budget"])
+        self.assertEqual(contents["readback"], {"schedules": "fixture"})
+        self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+
+    def test_refusal_changed_binary_and_expired_grant_never_spawn(self):
+        options = (("refused", Inconclusive("no billing rows")), ("changed", None), ("expired", None))
+        for name, error in options:
+            with self.subTest(name=name), \
+                 patch("azure_serialized_launch.prepare", return_value=self.prepared, side_effect=error), \
+                 patch("azure_serialized_launch.issue_grant") as issue, patch("azure_serialized_launch.supervise") as spawn:
+                if name == "changed":
+                    def changed(*args, **kwargs):
+                        self.binary.write_bytes(self.binary.read_bytes() + b"\n")
+                        return self.prepared
+                    with patch("azure_serialized_launch.prepare", side_effect=changed):
+                        with self.assertRaises(Inconclusive):
+                            launch(self.spec, lambda: self.now)
+                    self.binary.write_bytes(self.binary.read_bytes()[:-1])
+                else:
+                    issue.return_value = b'{"expires_unix":1}'
+                    with self.assertRaises(Inconclusive):
+                        launch(self.spec, lambda: self.now)
+                if name != "expired":
+                    issue.assert_not_called()
+                spawn.assert_not_called()

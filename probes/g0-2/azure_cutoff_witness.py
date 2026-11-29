@@ -201,9 +201,8 @@ def job_evidence(registration, plan, job_name, now):
             "verification_request_id": uuid_text(output["verification_request_id"])}
 
 
-def before(directory, registration_dir, registration, plan, sas, binding, now):
+def capture_storage_registration(registration_dir, registration, now):
     config = registration["config"]
-    run_id = config["run_id"]
     with tempfile.TemporaryDirectory(prefix=".g02-cutoff-", dir=registration_dir) as scratch:
         snapshots = capture(config, os.path.join(scratch, "snapshot.json"))
         check(config, snapshots, now())
@@ -212,6 +211,13 @@ def before(directory, registration_dir, registration, plan, sas, binding, now):
             and field(container, "leaseDuration") == "Infinite"
             and provider_timestamp(field(snapshots, "account", "resource", "properties", "creationTime"))
             == timestamp(registration["created_at"]), "registered account or active lease differs")
+    return snapshots
+
+
+def before(directory, registration_dir, registration, plan, sas, binding, now):
+    config = registration["config"]
+    run_id = config["run_id"]
+    snapshots = capture_storage_registration(registration_dir, registration, now)
     receipt = readback(registration, plan, now)
     check(config, snapshots, now())
     snapshot_age = dt.timedelta(seconds=config["max_snapshot_age_seconds"])

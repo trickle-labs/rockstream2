@@ -218,14 +218,11 @@ def capture_snapshots(subscription, ids, api_version, path):
     return bundle
 
 
-def check_empty_group(config, bundles, now):
-    ids = empty_group_ids(config)
-    max_age = config["max_snapshot_age_seconds"]
-    group = snapshot(field(bundles, "group"), "group", now, max_age)
-    inventory = snapshot(field(bundles, "inventory"), "inventory", now, max_age)
+def check_group_identity(config, group):
+    expected = empty_group_ids(config)["group"]
     identity = field(group, "id")
     kind = field(group, "type")
-    require(isinstance(identity, str) and identity.lower() == ids["group"].lower()
+    require(isinstance(identity, str) and identity.lower() == expected.lower()
             and field(group, "name") == config["resource_group"]
             and isinstance(kind, str) and kind.lower() == "microsoft.resources/resourcegroups",
             "resource group identity mismatch")
@@ -234,6 +231,14 @@ def check_empty_group(config, bundles, now):
             and group.get("managedBy") is None, "resource group configuration mismatch")
     require(field(group, "tags", "purpose") == "rockstream-g02"
             and field(group, "tags", "run") == config["run_id"], "resource group tags do not match the run")
+    return expected
+
+
+def check_empty_group(config, bundles, now):
+    max_age = config["max_snapshot_age_seconds"]
+    group = snapshot(field(bundles, "group"), "group", now, max_age)
+    check_group_identity(config, group)
+    inventory = snapshot(field(bundles, "inventory"), "inventory", now, max_age)
     require(field(inventory, "value") == [] and inventory.get("nextLink") is None,
             "resource group inventory is incomplete or nonempty")
 

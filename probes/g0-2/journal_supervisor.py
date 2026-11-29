@@ -1,4 +1,4 @@
-"""Local one-writer journal observation; never performs provider cleanup."""
+"""Observe one writer and its journal. Provider cleanup runs independently."""
 
 import argparse
 import json
@@ -9,12 +9,14 @@ import signal
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 from contextlib import ExitStack
 
 from journal_status import Inconclusive, inspect, uuid4
 
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
+MAX_HANDOFF_BYTES = 4096
 
 
 def empty_pinned(directory):
@@ -91,7 +93,7 @@ def evidence_bytes(directory, fd, identity, files, limit):
 
 
 def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
-              evidence_directory=None, evidence_limit=None):
+              evidence_directory=None, evidence_limit=None, handoff=None, verify_executable=None):
     result = {
         "process": {"state": "not_started"},
         "journal": {"state": "not_inspected"},
@@ -115,6 +117,14 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
              worker_limits["attempts"] * worker_limits.get("response_bytes_per_attempt", 0) >= 2**64))):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_input"}
         return result
+    if (handoff is None and verify_executable is not None) or (handoff is not None and (
+                                not isinstance(handoff, bytes) or not callable(verify_executable)
+                                or not 0 < len(handoff) <= MAX_HANDOFF_BYTES
+                                or not capture or worker_limits is not None
+                                or len(argv) != 2 or argv[1] != "azure-serialized-worker"
+                                or not os.path.isabs(argv[0]))):
+        result["journal"] = {"state": "inconclusive", "reason": "invalid_handoff"}
+        return result
     try:
         fd, pinned = empty_pinned(directory)
     except (OSError, Inconclusive):
@@ -137,9 +147,17 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
                 env["ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT"] = str(
                     worker_limits["response_bytes_per_attempt"])
         try:
+            source = subprocess.DEVNULL
+            if handoff is not None:
+                source = stack.enter_context(tempfile.TemporaryFile(mode="w+b"))
+                source.write(handoff)
+                source.seek(0)
+                env = {"PATH": os.defpath}
             sink = subprocess.PIPE if capture else subprocess.DEVNULL
-            child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=sink, stderr=sink, env=env)
-        except (OSError, ValueError):
+            if verify_executable is not None:
+                verify_executable()
+            child = subprocess.Popen(argv, stdin=source, stdout=sink, stderr=sink, env=env)
+        except (Inconclusive, OSError, ValueError):
             if capture:
                 result["evidence"] = {"state": "inconclusive", "reason": "writer_not_launched"}
             result["process"] = {"state": "launch_failed"}

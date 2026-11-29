@@ -491,6 +491,7 @@ mod tests {
                 metrics.clone(),
                 Arc::new(AtomicBool::new(false)),
                 Some(fault.clone()),
+                None,
                 Some(Arc::new(FakeConnector(upstream.clone()))),
             )
             .unwrap();

@@ -79,6 +79,27 @@ def verified_witnesses(directory, registration, plan):
     return binding, hashes, control
 
 
+def verify_finalizer_observation(arm, ids, run_id, finalizer_job_name, scheduled, expiry, lifetime, now):
+    require(field(arm, "result") == "finalizer_absence_observed",
+            "typed ARM absence is inconclusive")
+    group = ids["account"].split("/providers/", 1)[0]
+    job = field(arm, "finalizer_job")
+    account_error = field(arm, "account_lookup", "absence_code")
+    require(field(arm, "evidence_scope") == "arm_absence_only" and field(arm, "run_id") == run_id
+            and field(arm, "group_id") == group and field(arm, "account_id") == ids["account"]
+            and field(job, "job_name") == finalizer_job_name and uuid_text(field(job, "job_id"))
+            and field(arm, "group_lookup", "status") == 404
+            and field(arm, "group_lookup", "absence_code") == "ResourceGroupNotFound"
+            and field(arm, "account_lookup", "status") == 404
+            and isinstance(account_error, str) and account_error in ABSENCE_CODES,
+            "finalizer evidence scope or job differs")
+    start, end = (timestamp(field(job, key)) for key in ("start", "end"))
+    observed = timestamp(field(arm, "observed_at"))
+    require(scheduled <= start < end < expiry and end <= observed <= now() < lifetime,
+            "finalizer evidence order differs")
+    return observed
+
+
 def compose(registration_directory, run_id, plan, finalizer_job_name, now):
     registration = read_registration(registration_directory, run_id)
     config = registration["config"]
@@ -102,23 +123,7 @@ def compose(registration_directory, run_id, plan, finalizer_job_name, now):
                 and scheduled < now() < lifetime, "finalizer verification window differs")
 
         arm = observe(config, finalizer, finalizer_job_name, now)
-        require(field(arm, "result") == "finalizer_absence_observed",
-                "typed ARM absence is inconclusive")
-        group = ids["account"].split("/providers/", 1)[0]
-        job = field(arm, "finalizer_job")
-        account_error = field(arm, "account_lookup", "absence_code")
-        require(field(arm, "evidence_scope") == "arm_absence_only" and field(arm, "run_id") == run_id
-                and field(arm, "group_id") == group and field(arm, "account_id") == ids["account"]
-                and field(job, "job_name") == finalizer_job_name and uuid_text(field(job, "job_id"))
-                and field(arm, "group_lookup", "status") == 404
-                and field(arm, "group_lookup", "absence_code") == "ResourceGroupNotFound"
-                and field(arm, "account_lookup", "status") == 404
-                and isinstance(account_error, str) and account_error in ABSENCE_CODES,
-                "finalizer evidence scope or job differs")
-        start, end = (timestamp(field(job, key)) for key in ("start", "end"))
-        observed = timestamp(field(arm, "observed_at"))
-        require(scheduled <= start < end < expiry and end <= observed <= now() < lifetime,
-                "finalizer evidence order differs")
+        observed = verify_finalizer_observation(arm, ids, run_id, finalizer_job_name, scheduled, expiry, lifetime, now)
 
         current = pinned_directory(registration_directory)
         try:
