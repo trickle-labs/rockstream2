@@ -1,0 +1,10 @@
+fast	Run fast checks	2026-11-29T12:10:32.7375780Z test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+fast	Run fast checks	2026-11-29T12:10:32.7388401Z test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+fast	Run fast checks	2026-11-29T12:10:32.7787920Z test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+fast	Run fast checks	2026-11-29T12:10:32.7897623Z test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+fast	Run fast checks	2026-11-29T12:10:36.4276823Z Ran 10 tests in 3.601s
+fast	Run fast checks	2026-11-29T12:10:36.7349216Z Ran 3 tests in 0.259s
+fast	Run fast checks	2026-11-29T12:10:36.9160992Z dependency policy and direct/transitive negative controls passed
+fast	Run fast checks	2026-11-29T12:10:36.9336490Z omitted join cross-term detected at W1-G cut 2
+fast	Run fast checks	2026-11-29T12:10:36.9336764Z donor weighted inner join independent expectation passed
+fast	Run fast checks	2026-11-29T12:10:37.1670704Z PostgreSQL W1-G complete-cut comparisons passed

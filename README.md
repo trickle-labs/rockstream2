@@ -65,7 +65,7 @@ Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 001
 
 The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
 
-### G0.1 fast checks (in progress)
+### G0.1 fast checks
 
 With Rust 1.100.0, Python 3, PostgreSQL 17 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
@@ -73,7 +73,7 @@ local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
 `scripts/check-fast.sh`. The check creates only temporary tables in database
 `postgres`. It checks formatting, clippy, Rust batch results, dependency and
 cross-term negative controls, and the PostgreSQL W1-G cuts. This is not G0
-qualification; CI timing, independent review and donor inventory remain open. The dependency
+qualification; the queue-inclusive CI timing objective and broader donor inventory remain open. See the [scoped G0.1 decision](evidence/g0-1/scoped-correctness-decision.md). The dependency
 policy checks the complete all-features resolved graph for paths between
 workspace crates, including paths through external dependencies. Resolved path
 dependencies must be workspace members.

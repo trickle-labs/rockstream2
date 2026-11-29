@@ -1,0 +1,17 @@
+{
+  "command": "scripts/check-fast.sh",
+  "revision": "ac8685147f6dda5f1e2f4708cc4fd150e7ca3ff4",
+  "started_utc": "2026-11-29T12:04:45.179427+00:00",
+  "duration_seconds": 2.242270417,
+  "exit_code": 0,
+  "postgres_image": "postgres:17.6",
+  "offline": true,
+  "build": "warm after a preceding successful clean-target check",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "machine": "arm64",
+  "rustc": "rustc 1.100.0 (0ef1bc386 2026-11-09) (Homebrew)",
+  "cargo": "cargo 1.100.0 (3acc79c0c 2026-11-05) (Homebrew)",
+  "python": "3.9.6",
+  "postgres_image_id": "sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929",
+  "database_scope": "disposable loopback PostgreSQL container, removed after run"
+}
