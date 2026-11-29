@@ -1,0 +1,65 @@
+# Disposable Azure qualification environment
+
+The owner-designated account's refreshed Blob service configuration had blob
+versioning, point-in-time restore and seven-day blob soft delete enabled. It
+fails the prefix-only cleanup preflight. For the alternative authorized by
+[ADR 0015](../../docs/adr/0015-azure-first-object-storage.md), use fresh,
+uniquely named and tagged resources in a verified nonproduction subscription.
+Prefer standard GPv2 Hot ZRS in Norway East and record the actual region, SKU,
+tier and primary endpoint before any confirmatory run.
+
+## Provisioning and access
+
+1. Record the resource group, account, one-time container name, run UUID,
+   cleanup deadline, watchdog identity and cost visibility. Reserve fresh names
+   for every run. Provision only the tagged run resources. Keep the owner
+   account and its container outside these bindings.
+2. Verify account, Blob service and exact container configuration via read-only
+   checks. For this environment, disable creation-time retention features and
+   verify blob and container soft delete, versioning, point-in-time restore,
+   immutability policies, legal holds, leases, inherited locks and applicable
+   policy before writing. Keep raw configuration evidence private. Use the
+   account's primary Blob endpoint for all workload and verification requests.
+3. Give the writer a short-lived HTTPS-only user-delegation SAS scoped to the
+   run container, with the blob operations required by the measured workload.
+   The writer can create and delete blobs within that container and cannot
+   create or delete the container. Send the credential directly to the writer
+   through private configuration. Keep it out of process arguments, journals
+   and measurement output. [Azure user-delegation SAS](https://learn.microsoft.com/en-us/rest/api/storageservices/create-user-delegation-sas)
+4. Give the independent watchdog Entra container read and delete access scoped
+   to that exact container. Bind deletion to the registered run, and match
+   the container's watchdog-owned lease ID if using a lease to identify its
+   generation. The provider rejects a wrong lease ID. The credential that owns
+   the resource group and account stays with the scoped provisioning and final
+   cleanup process. [Azure container deletion and lease preconditions](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container)
+
+## Containment and evidence
+
+Use container deletion to fence late requests at the provider. Azure documents
+that blob operations can continue for up to 30 seconds after a container DELETE
+is accepted. After that interval they fail with 404. The provisioning process
+must never recreate the run name. Verify deletion through the primary endpoint
+after this interval. A missing blob inside a reachable container or an
+authorization failure leaves deletion inconclusive. [Azure Delete Container](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container#remarks)
+
+Before provisioning, drill the independently scheduled watchdog locally after
+killing the writer. In the separate live provider drill, preserve a successful scoped operation
+before deletion, the DELETE outcome and provider request ID if available, and
+authorized operations after the cutoff. Keep the same scoped writer credential
+valid through those cutoff observations. Check the exact container's absence
+and the continued existence of a sibling control. Record ambiguous outcomes
+and provider errors. Do not report successful containment from a timeout or
+successful dispatch alone.
+
+The 30-second contract covers API accessibility. Verify final deletion of the
+owned account and group and record retained data and charges separately. Before
+provisioning, freeze workload, request and byte caps within ADR 0015's USD 25
+estimate, and schedule cleanup with margin inside the 24-hour lifetime. Use
+resource-specific Cost Management evidence and allow for reporting delay. If
+the watchdog, independent verification, or cost visibility is unavailable, the
+campaign stays inconclusive. [Azure storage cost accounting](https://learn.microsoft.com/en-us/azure/storage/common/storage-plan-manage-costs)
+
+The current standalone preflight covers the existing owner-account exception.
+Disposable-resource verification, scoped writer authentication, independent
+watchdog activation and the live drill remain required before qualifying this
+environment. Local Silo evidence remains applicable to local diagnostics.

@@ -81,6 +81,8 @@ qualification harness. Before any cloud run, the requirements and resource
 policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
 still apply, including predeclared budgets and independent cleanup. This adapter
 does not provide a watchdog, cleanup, cost accounting, or resource verification.
+See the [disposable Azure environment](disposable-azure.md) for the separate
+container approach and its provider evidence requirements.
 
 A standalone fake-transport regression checks the pinned Azure adapter's copy
 response handling without contacting Azure:
