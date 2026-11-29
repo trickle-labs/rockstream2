@@ -5,7 +5,7 @@ use std::{
     thread,
 };
 
-fn outcome(root: &[u8], operation: &str) -> Result<Option<u8>, Box<dyn Error>> {
+fn decode(root: &[u8]) -> Result<(u8, u8, u8), Box<dyn Error>> {
     let text = std::str::from_utf8(root)?;
     let fields: Vec<_> = text.split(':').collect();
     if fields.len() != 3 {
@@ -17,11 +17,37 @@ fn outcome(root: &[u8], operation: &str) -> Result<Option<u8>, Box<dyn Error>> {
     if a > head || b > head || (a != 0 && a == b) {
         return Err("invalid outcomes".into());
     }
+    Ok((head, a, b))
+}
+
+fn outcome(root: &[u8], operation: &str) -> Result<Option<u8>, Box<dyn Error>> {
+    let (_, a, b) = decode(root)?;
     Ok(match operation {
         "a" if a != 0 => Some(a),
         "b" if b != 0 => Some(b),
         _ => None,
     })
+}
+
+async fn advance_b(store: &dyn ObjectStore, path: &Path) -> Result<(), Box<dyn Error>> {
+    let observed = store.get(path).await?;
+    let update = slatedb::object_store::UpdateVersion {
+        e_tag: observed.meta.e_tag.clone(),
+        version: observed.meta.version.clone(),
+    };
+    let (head, a, b) = decode(&observed.bytes().await?)?;
+    if b != 0 {
+        return Err("operation b already recorded".into());
+    }
+    let next = head.checked_add(1).ok_or("head overflow")?;
+    store
+        .put_opts(
+            path,
+            format!("{next}:{a}:{next}").into(),
+            PutMode::Update(update).into(),
+        )
+        .await?;
+    Ok(())
 }
 
 async fn lost_response(store: &dyn ObjectStore) -> Result<(), Box<dyn Error>> {
@@ -38,15 +64,7 @@ async fn lost_response(store: &dyn ObjectStore) -> Result<(), Box<dyn Error>> {
             PutMode::Update(initial.clone().into()).into(),
         )
         .await?;
-    let observed = store.get(&path).await?;
-    let version = observed.meta.e_tag.clone();
-    let update = slatedb::object_store::UpdateVersion {
-        e_tag: version,
-        version: observed.meta.version.clone(),
-    };
-    store
-        .put_opts(&path, "2:1:2".into(), PutMode::Update(update).into())
-        .await?;
+    advance_b(store, &path).await?;
 
     let retry = store
         .put_opts(
@@ -63,8 +81,25 @@ async fn lost_response(store: &dyn ObjectStore) -> Result<(), Box<dyn Error>> {
     assert_eq!(outcome(&latest, "a")?, Some(1));
     assert_eq!(outcome(&latest, "b")?, Some(2));
     assert_eq!(outcome(&latest, "unknown")?, None);
-    // A conflict from the retry alone does not prove that the operation failed.
-    assert!(outcome(b"2:0:2", "a")?.is_none());
+    // A competing advance can also cause a conflict without a recorded outcome.
+    let missing = Path::from("group/missing-response-root");
+    let initial = store
+        .put_opts(&missing, "0:0:0".into(), PutMode::Create.into())
+        .await?;
+    advance_b(store, &missing).await?;
+    assert!(matches!(
+        store
+            .put_opts(
+                &missing,
+                "1:1:0".into(),
+                PutMode::Update(initial.into()).into()
+            )
+            .await,
+        Err(slatedb::object_store::Error::Precondition { .. })
+    ));
+    let latest = store.get(&missing).await?.bytes().await?;
+    assert_eq!(outcome(&latest, "a")?, None);
+    assert_eq!(outcome(&latest, "b")?, Some(1));
     Ok(())
 }
 
@@ -143,8 +178,10 @@ pub async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{lost_response, outcome};
-    use slatedb::object_store::memory::InMemory;
+    use super::{advance_b, lost_response, outcome};
+    use slatedb::object_store::{
+        memory::InMemory, path::Path, ObjectStore, ObjectStoreExt, PutMode,
+    };
 
     #[test]
     fn reconciles_only_valid_recorded_outcomes() {
@@ -160,5 +197,18 @@ mod tests {
     #[tokio::test]
     async fn reconciles_after_discarded_response_and_later_root() {
         lost_response(&InMemory::new()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn advance_preserves_observed_outcome() {
+        let store = InMemory::new();
+        let path = Path::from("root");
+        store
+            .put_opts(&path, "7:3:0".into(), PutMode::Create.into())
+            .await
+            .unwrap();
+        advance_b(&store, &path).await.unwrap();
+        let root = store.get(&path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(root.as_ref(), b"8:3:8");
     }
 }
