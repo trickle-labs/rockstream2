@@ -136,6 +136,46 @@ def wait_for_ready(process, timeout):
     return None, bytes(stderr)
 
 
+def validate_freshness_output(output, success):
+    lines = output.decode("ascii").splitlines()
+    if len(lines) > 8 or (success and len(lines) != 8):
+        raise AssertionError("incorrect freshness sample count")
+    for index, sample in enumerate(lines, 1):
+        fields = sample.split()
+        if len(fields) != 5 or fields[:2] != ["FRESHNESS_SAMPLE", f"round={index}"]:
+            raise AssertionError(f"invalid freshness sample: {sample!r}")
+        if fields[2] not in ("result=ok", "result=error", "result=timeout"):
+            raise AssertionError(f"invalid freshness outcome: {sample!r}")
+        if fields[2] != "result=ok" and (success or index != len(lines)):
+            raise AssertionError(f"invalid failed sample position: {sample!r}")
+        if not fields[3].startswith("published_us=") or not fields[4].startswith("elapsed_us="):
+            raise AssertionError(f"invalid freshness timing: {sample!r}")
+        published, elapsed = fields[3][13:], fields[4][11:]
+        if not elapsed.isascii() or not elapsed.isdecimal():
+            raise AssertionError(f"invalid elapsed time: {sample!r}")
+        if published == "none":
+            if fields[2] == "result=ok":
+                raise AssertionError(f"missing publication time: {sample!r}")
+        elif (not published.isascii() or not published.isdecimal()
+              or int(published) > int(elapsed)):
+            raise AssertionError(f"invalid publication time: {sample!r}")
+
+
+def run_freshness(binary, env):
+    try:
+        result = subprocess.run([binary, "freshness", "freshness"], capture_output=True,
+                                timeout=120, env=env)
+    except subprocess.TimeoutExpired as error:
+        output = error.stdout or b""
+        print(output.decode("utf-8", errors="replace"), end="", flush=True)
+        validate_freshness_output(output, False)
+        raise AssertionError("freshness diagnostic exceeded its process deadline") from error
+    print(result.stdout.decode("utf-8", errors="replace"), end="", flush=True)
+    validate_freshness_output(result.stdout, result.returncode == 0)
+    if result.returncode != 0:
+        raise AssertionError(f"freshness diagnostic failed: {result.stderr!r}")
+
+
 def slate_recovery(binary):
     env = silo_environment()
 
@@ -190,6 +230,11 @@ def slate_recovery(binary):
                f"layout comparison for {prefix}: {layouts.stderr!r}")
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    serialized = recover("serialized", "serialized")
+    if serialized.returncode != 0 or not serialized.stdout.startswith(b"SERIALIZED-CAS operations=8 "):
+        raise AssertionError(f"serialized CAS failed: {serialized.stdout!r} {serialized.stderr!r}")
+    print(serialized.stdout.decode().strip())
+    run_freshness(binary, env)
     overlay = recover("overlay", "overlay")
     expect((overlay.returncode, overlay.stdout), (0, b"OVERLAY-CHECKPOINT\n"),
            f"overlay registration: {overlay.stderr!r}")
@@ -209,6 +254,20 @@ def slate_recovery(binary):
     expect((recovered.returncode, recovered.stdout), (0, b"HISTORY-RECOVERED\n"), f"history recovery: {recovered.stderr!r}")
     mutant = recover("history-crash-bad", "w1g-history-bad")
     expect_negative(mutant, b"negative-control: missing history replay", "history replay negative control was not detected")
+    kill_at_ready("pure-crash-pre", "pure-crash-before-cas")
+    mutant = recover("pure-crash-before-cas", "pure-crash-pre-bad")
+    expect_negative(mutant, b"negative-control: unpublished history became visible",
+                    "unpublished staged value was not detected")
+    recovered = recover("pure-crash-before-cas", "pure-crash-pre-recover")
+    expect((recovered.returncode, recovered.stdout), (0, b"PURE-HISTORY-RECOVERED visible=26 progressed=28\n"),
+           f"pure pre-CAS recovery: {recovered.stderr!r}")
+    kill_at_ready("pure-crash-post", "pure-crash-after-cas")
+    mutant = recover("pure-crash-after-cas", "pure-crash-pre-recover")
+    expect_negative(mutant, b"wrong published cut after crash",
+                    "post-CAS recovery accepted the prior cut")
+    recovered = recover("pure-crash-after-cas", "pure-crash-post-recover")
+    expect((recovered.returncode, recovered.stdout), (0, b"PURE-HISTORY-RECOVERED visible=27 progressed=28\n"),
+           f"pure post-CAS recovery: {recovered.stderr!r}")
     metrics = recover("synthetic", "synthetic")
     if metrics.returncode != 0 or metrics.stdout.count(b"SYNTHETIC layout=") != 2:
         raise AssertionError(f"synthetic experiment failed: {metrics.stdout!r} {metrics.stderr!r}")
