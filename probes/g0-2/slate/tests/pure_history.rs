@@ -314,6 +314,13 @@ async fn exercise_layouts(transactions: &str) -> Result<(), Box<dyn Error>> {
     hybrid.close().await?;
 
     let db = Db::open("pure-history/index", store.clone()).await?;
+    let mut reopened_write = WriteBatch::new();
+    reopened_write.put("diagnostic/reopen-write", "ok");
+    db.write(reopened_write).await?.await_durable().await?;
+    assert_eq!(
+        db.get("diagnostic/reopen-write").await?.as_deref(),
+        Some(b"ok".as_slice())
+    );
     let hybrid_root_data = store.get(&hybrid_root).await?.bytes().await?;
     let hybrid_root_text = std::str::from_utf8(&hybrid_root_data)?;
     let checkpoint_id = uuid::Uuid::parse_str(
