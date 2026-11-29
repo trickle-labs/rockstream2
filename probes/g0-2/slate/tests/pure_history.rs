@@ -2,12 +2,13 @@
 
 use sha2::{Digest, Sha256};
 use slatedb::{
-    object_store::{
-        memory::InMemory, path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion,
-    },
+    object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion},
     Db, WriteBatch,
 };
 use std::{collections::BTreeMap, error::Error, sync::Arc};
+
+#[cfg(test)]
+use slatedb::object_store::memory::InMemory;
 
 type Rows = BTreeMap<String, String>;
 
@@ -186,16 +187,26 @@ async fn read_hybrid_cut(
 #[tokio::test]
 async fn pure_history_and_hybrid_match_at_retained_cuts_after_reopen() -> Result<(), Box<dyn Error>>
 {
-    exercise_layouts(include_str!("../../../../fixtures/w1g/transactions.csv")).await
+    run(Arc::new(InMemory::new())).await
 }
 
-async fn exercise_layouts(transactions: &str) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
+    exercise_layouts(
+        include_str!("../../../../fixtures/w1g/transactions.csv"),
+        store,
+    )
+    .await
+}
+
+async fn exercise_layouts(
+    transactions: &str,
+    store: Arc<dyn ObjectStore>,
+) -> Result<(), Box<dyn Error>> {
     let expected = fixture()?;
     let generated = transaction_results(transactions)?;
     if generated != expected {
         return Err("complete generated W1-G rows differ from frozen results".into());
     }
-    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut db = Db::open("pure-history/index", store.clone()).await?;
     let hybrid = Db::open("hybrid/index", store.clone()).await?;
     let checkpoint = hybrid
@@ -428,7 +439,7 @@ async fn unexpected_generated_region_is_rejected_before_staging() -> Result<(), 
     );
     let generated = transaction_results(&changed)?;
     assert_eq!(generated[&1].get("East").map(String::as_str), Some("1,42"));
-    assert!(exercise_layouts(&changed)
+    assert!(exercise_layouts(&changed, Arc::new(InMemory::new()))
         .await
         .unwrap_err()
         .to_string()
@@ -476,4 +487,18 @@ fn invalid_or_incomplete_transactions_are_rejected() {
         .unwrap_err()
         .to_string()
         .contains("missing W1-G epoch"));
+}
+
+#[test]
+fn azure_mode_is_blocked_before_credentials_are_read() {
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
+        .args(["layout-compare", "layout-compare"])
+        .env("ROCKSTREAM_G02_BACKEND", "azure")
+        .env_remove("AZURE_STORAGE_ACCOUNT")
+        .env_remove("AZURE_STORAGE_ACCESS_KEY")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr)
+        .contains("layout comparison is disabled on Azure until copy completion is safe"));
 }

@@ -267,8 +267,12 @@ cut 5 is not readable. Run it with:
 cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test pure_history
 ```
 
-This test uses an in-memory object store in one process and is not in the root
-fast gate. The fixed cut-0 checkpoint and four-delta limit are a small fixture,
+The test uses an in-memory object store in one process and is not in the root
+fast gate. Passing the probe binary to the Silo runner also executes this same
+comparison against its disposable object server, using the isolated run prefix.
+The `layout-compare` mode rejects Azure until copy-completion handling is safe;
+the shared store parameter does not authorize or qualify cloud testing. The
+fixed cut-0 checkpoint and four-delta limit are a small fixture,
 not a production serving overlay or bounded long-term retention. Replaying
 absolute row values does not prove zero double-apply. The test does not run a
 real process crash, establish Azure behavior, measure cost, or establish a full
