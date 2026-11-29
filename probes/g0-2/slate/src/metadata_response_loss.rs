@@ -337,6 +337,7 @@ mod tests {
         objects: BTreeMap<String, (u8, Vec<u8>)>,
         requests: Vec<(String, String, u16)>,
         accept_without_writing: bool,
+        ignore_create_condition: bool,
     }
 
     #[derive(Clone)]
@@ -362,15 +363,29 @@ mod tests {
     impl HttpService for FakeConnector {
         async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
             let name = format!("rockstream-g02-{RUN}");
-            let prefix = format!("/{name}/{name}/metadata-response-loss/");
+            let prefix = format!("/{name}/{name}/");
             let uri = request.uri();
             assert_eq!(
                 uri.host(),
                 Some("rockstreamg0205ee9f39ef2.blob.core.windows.net")
             );
             assert_eq!(uri.scheme_str(), Some("https"));
-            let key = uri.path().strip_prefix(&prefix).unwrap().to_owned();
-            assert!(["accepted-then-dropped", "never-dispatched"].contains(&key.as_str()));
+            let key = uri.path().strip_prefix(&prefix).unwrap();
+            let key = key
+                .strip_prefix("metadata-response-loss/")
+                .unwrap_or(key)
+                .to_owned();
+            assert!(
+                [
+                    "accepted-then-dropped",
+                    "never-dispatched",
+                    "conditional-create/root",
+                    "serialized/owner-a/root",
+                    "freshness/root"
+                ]
+                .contains(&key.as_str())
+                    || (1..=8).any(|round| key == format!("freshness/delta-{round}"))
+            );
             let query = uri.query().unwrap();
             assert!(query.contains("sr=c") && query.contains("sig="));
             let (parts, body) = request.into_parts();
@@ -401,7 +416,9 @@ mod tests {
                         }
                         _ => false,
                     };
-                    if condition_matches {
+                    if condition_matches
+                        || (backend.ignore_create_condition && key == "conditional-create/root")
+                    {
                         let next = current.map_or(1, |entry| entry.0 + 1);
                         version = Some(next);
                         let phantom_acceptance = backend.accept_without_writing
@@ -483,6 +500,7 @@ mod tests {
             let mutant = kind == "phantom-acceptance";
             let upstream = Arc::new(Mutex::new(FakeAzure {
                 accept_without_writing: mutant,
+                ignore_create_condition: kind == "ignored-create",
                 ..Default::default()
             }));
             let metrics = Arc::new(HttpMetrics::default());
@@ -496,7 +514,11 @@ mod tests {
             )
             .unwrap();
             let runtime = tokio::runtime::Runtime::new().unwrap();
-            let result = runtime.block_on(run(store, &fault, &metrics));
+            let result = if kind == "suite" || kind == "ignored-create" {
+                runtime.block_on(crate::azure_metadata_suite::run(store, &fault, &metrics))
+            } else {
+                runtime.block_on(run(store, &fault, &metrics))
+            };
             let upstream = upstream.lock().unwrap();
             if mutant {
                 assert_eq!(
@@ -506,7 +528,30 @@ mod tests {
                 assert_eq!(upstream.requests.len(), 3);
                 return;
             }
+            if kind == "ignored-create" {
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    "duplicate create did not return AlreadyExists"
+                );
+                assert_eq!(upstream.requests.len(), 2);
+                return;
+            }
             result.unwrap();
+            if kind == "suite" {
+                assert_eq!(upstream.objects["conditional-create/root"].1, b"first");
+                assert_eq!(upstream.objects["freshness/root"].1, b"8");
+                assert_eq!(upstream.objects["accepted-then-dropped"].1, b"2:1:2");
+                assert_eq!(upstream.objects["never-dispatched"].1, b"1:0:1");
+                assert_eq!(
+                    upstream
+                        .requests
+                        .iter()
+                        .filter(|(_, method, _)| method == "PUT")
+                        .count(),
+                    42
+                );
+                return;
+            }
             assert_eq!(upstream.objects["accepted-then-dropped"].1, b"2:1:2");
             assert_eq!(upstream.objects["never-dispatched"].1, b"1:0:1");
             let actual: Vec<_> = upstream
@@ -540,7 +585,7 @@ mod tests {
             return;
         }
 
-        for kind in ["positive", "phantom-acceptance"] {
+        for kind in ["positive", "phantom-acceptance", "suite", "ignored-create"] {
             let parent = std::fs::canonicalize(std::env::temp_dir()).unwrap();
             let root = parent.join(format!("g02-response-loss-{}", uuid::Uuid::new_v4()));
             std::fs::DirBuilder::new()
@@ -566,8 +611,8 @@ mod tests {
                 .env("AZURE_STORAGE_CONTAINER", format!("rockstream-g02-{RUN}"))
                 .env("ROCKSTREAM_G02_AZURE_SAS_FILE", secret)
                 .env("ROCKSTREAM_G02_JOURNAL_DIR", &journal)
-                .env("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS", "14")
-                .env("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES", "40")
+                .env("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS", if kind == "suite" { "75" } else { "14" })
+                .env("ROCKSTREAM_G02_WORKER_MAX_BODY_BYTES", if kind == "suite" { "1024" } else { "40" })
                 .env("ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT", "512")
                 .output()
                 .unwrap();
@@ -601,6 +646,13 @@ mod tests {
                 assert_eq!(stdout.matches("AZURE-METADATA-LOSS case=").count(), 2);
                 assert_eq!(evidence.matches("\"status\":null").count(), 2);
                 assert_eq!(evidence.matches("\"event\":\"dispatch\"").count(), 8);
+            } else if kind == "suite" {
+                assert_eq!(stdout.matches("FRESHNESS_SAMPLE round=").count(), 8);
+                assert_eq!(stdout.matches("AZURE-METADATA-LOSS case=").count(), 2);
+                assert!(stdout.contains("AZURE-METADATA-SUITE get_attempts=32 get_successes=32"));
+                assert!(stdout.contains("put_attempts=42 put_successes=32 put_rejections=10"));
+                assert_eq!(evidence.matches("\"status\":null").count(), 2);
+                assert_eq!(evidence.matches("\"event\":\"dispatch\"").count(), 43);
             }
         }
     }

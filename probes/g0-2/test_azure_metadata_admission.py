@@ -141,7 +141,7 @@ class MetadataAdmissionTests(unittest.TestCase):
         self.assertEqual(record["budget"], self.budget)
         self.assertEqual(record["readback"], json.loads(prepared.live_readback))
         self.assertEqual(json.loads(payload), {
-            "version": 1, "run_id": CURRENT, "worker_id": WORKER,
+            "version": 2, "run_id": CURRENT, "worker_id": WORKER,
             "plan_sha256": self.anchor["plan_sha256"], "allocation_directory": self.allocations,
             "directory_device": self.anchor["directory_device"], "directory_inode": self.anchor["directory_inode"],
             "journal_directory": self.journal, "journal_device": os.stat(self.journal).st_dev,
