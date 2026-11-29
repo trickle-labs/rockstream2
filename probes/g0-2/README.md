@@ -60,6 +60,22 @@ SIGKILL regression cover process death; they do not establish host-loss or
 power-loss durability. The journal has no credential management, and unverified
 restarts or outstanding asynchronous provider operations remain inconclusive.
 
+`journal_supervisor.py DIRECTORY RUN_ID TIMEOUT WRITER [ARGS...]` is a local-only
+single-child observation harness. It pins an initially empty private directory,
+starts the child with a minimal Silo-only environment, waits or sends SIGKILL on
+timeout, reaps that child, and feeds the pinned directory to `journal_status`.
+It reports process state separately from journal parse failures and unresolved
+attempts. Even `no_unresolved_observed` means only that the inspected files
+contain no unresolved records; quiescence and provider lifecycle remain
+unverified, cleanup is always disabled, and the command always exits 2. It does
+not sandbox the supplied executable or inspect/stop descendant processes. It
+is not an independent persistent service, has no durable run record or restart
+recovery, does not verify Azure lifecycle settings, and cannot authorize cleanup
+or cloud writes. A local regression runs the actual journal connector in a
+child, withholds a loopback server response until after the supervisor SIGKILLs
+and reaps it, and checks that the attempt remains unresolved while cleanup stays
+disabled. The trusted-directory contract above still applies.
+
 Azure support is an adapter for these exploratory probe modes, not a completed
 qualification harness. Before any cloud run, the requirements and resource
 policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
