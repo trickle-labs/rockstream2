@@ -26,6 +26,10 @@ fn azure_run_prefix(run_id: &str) -> Result<Path, Box<dyn Error>> {
     Ok(Path::from(format!("rockstream-g02-{id}")))
 }
 
+fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectStore> {
+    Arc::new(PrefixStore::new(store, prefix))
+}
+
 fn store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let backend = std::env::var("ROCKSTREAM_G02_BACKEND").unwrap_or_else(|_| "silo".into());
     let (store, prefix): (Arc<dyn ObjectStore>, Path) = match backend.as_str() {
@@ -53,7 +57,7 @@ fn store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
         }
         _ => return Err("unknown ROCKSTREAM_G02_BACKEND".into()),
     };
-    Ok(Arc::new(PrefixStore::new(store, prefix)))
+    Ok(isolate_store(store, prefix))
 }
 
 impl Overlay {
@@ -260,6 +264,7 @@ mod w1g;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::TryStreamExt;
     use slatedb::object_store::memory::InMemory;
 
     #[test]
@@ -277,7 +282,7 @@ mod tests {
     #[tokio::test]
     async fn prefixes_confine_hard_coded_paths_and_deletes() {
         let base = Arc::new(InMemory::new());
-        let store = PrefixStore::new(
+        let store = isolate_store(
             base.clone(),
             azure_run_prefix("36a4a6ed-0ce8-478c-a831-655d9b187bdd").unwrap(),
         );
@@ -306,6 +311,28 @@ mod tests {
                 .as_ref(),
             b"run data"
         );
+        let sibling =
+            Path::from("rockstream-g02-36a4a6ed-0ce8-478c-a831-655d9b187bdd-sibling/group/root");
+        base.put(&sibling, "sibling".into()).await.unwrap();
+        let listed: Vec<_> = store.list(None).try_collect().await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].location, unrelated);
+        let offset_listed: Vec<_> = store
+            .list_with_offset(None, &Path::from("a"))
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(offset_listed.len(), 1);
+        assert_eq!(offset_listed[0].location, unrelated);
+        let delimited = store.list_with_delimiter(None).await.unwrap();
+        assert!(delimited.objects.is_empty());
+        assert_eq!(delimited.common_prefixes, vec![Path::from("group")]);
+        let unwrapped: Vec<_> = base.list(None).try_collect().await.unwrap();
+        assert_ne!(
+            unwrapped.len(),
+            listed.len(),
+            "negative control: an unwrapped store exposes siblings"
+        );
         store.delete(&unrelated).await.unwrap();
         assert!(base.get(&qualified).await.is_err());
         assert_eq!(
@@ -317,6 +344,16 @@ mod tests {
                 .unwrap()
                 .as_ref(),
             b"untouched"
+        );
+        assert_eq!(
+            base.get(&sibling)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"sibling"
         );
     }
 }
