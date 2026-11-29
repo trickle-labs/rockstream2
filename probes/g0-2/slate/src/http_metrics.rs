@@ -542,6 +542,7 @@ mod tests {
         let connector = JournalConnector {
             inner: Arc::new(counted),
             journal,
+            force_ambiguous: false,
         };
         let client = connector.connect(&ClientOptions::new()).unwrap();
         assert!(client
