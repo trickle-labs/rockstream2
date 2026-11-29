@@ -71,6 +71,25 @@ arming for the campaign's own group before provisioning billable storage. The
 empty group drill verifies the scheduler and control-plane scope. The later
 lease-bound Blob drill verifies data-plane containment.
 
+## Cost Management receipt
+
+Query only the disposable run's resource group with the qualified billing-read
+identity. Capture a specified range of UTC usage dates in a private directory:
+
+```sh
+python3 probes/g0-2/azure_cost_evidence.py CONFIG.json FROM_UTC_DATE THROUGH_UTC_DATE COST_EVIDENCE.json
+```
+
+Dates use `YYYY-MM-DD`. The receipt preserves the scoped query, returned JSON,
+and classification. The command prints status only. No rows, missing access,
+or a continuation link leave evidence inconclusive. Confirm access through a
+previously authorized disposable drill with reported charges if the fresh
+group has no billing rows. After the campaign, allow for billing latency and
+collect the complete cost record at an authorized scope that remains visible
+after cleanup. The receipt represents one query result, and cannot establish
+that charges are final or account for charges outside the group.
+[Azure Cost Management Query API](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage?view=rest-cost-management-2025-03-01)
+
 ## Containment and evidence
 
 Use container deletion to fence late requests at the provider. Azure documents
