@@ -442,7 +442,8 @@ that connector. Setup and the final duplicate, retention and read-path checks
 run outside the timing window. These observations cover eight operations and
 connector-visible bytes. The local harness verifies every operation record and
 HTTP class, checks that the positions form one complete sequence, and reconciles
-the observed writes and conflict reads against the batch. Sustained throughput
+the observed writes and conflict reads against the batch. It also checks the
+minimum body bytes implied by the observed root operations. Sustained throughput
 and billed requests require separate evidence.
 
 The Silo runner also emits eight `FRESHNESS_SAMPLE` lines for a sequential

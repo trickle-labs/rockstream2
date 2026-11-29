@@ -224,11 +224,19 @@ def validate_serialized(result):
                 for name, line in zip(classes, lines[9:])}
         if any(sum(row[name] for name in response_counts) != row["attempts"] for row in http.values()):
             raise ValueError("HTTP requests and outcomes differ")
-        puts, reads, lists = (http[name] for name in ("put", "get", "list"))
+        puts, reads = http["put"], http["get"]
         conflicts = batch["attempts"] - 8
+        if any(any(row.values()) for name, row in http.items() if name not in ("put", "get")):
+            raise ValueError("unexpected connector activity outside root writes and reads")
         if (puts["attempts"] < batch["attempts"] or puts["status_2xx"] != 8
-                or puts["status_4xx"] < conflicts or reads["status_2xx"] < conflicts or lists["attempts"]):
-            raise ValueError("connector did not observe the expected writes, conflict reads and zero lists")
+                or puts["status_4xx"] < conflicts or reads["status_2xx"] < conflicts):
+            raise ValueError("connector did not observe the expected writes and conflict reads")
+        # The eight accepted root bodies are 1, 3, ..., 15 bytes. Every other PUT
+        # has a nonempty root body, and every conflict read sees a nonempty root.
+        minimum_write_bytes = 64 + puts["attempts"] - 8
+        if (puts["request_body_declared_bytes"] < minimum_write_bytes
+                or reads["response_body_consumed_bytes"] < conflicts):
+            raise ValueError("connector body counters miss required root data")
         return {"batch": batch, "operations": samples, "http": http}
     except (ValueError, UnicodeError) as error:
         raise AssertionError(f"invalid serialized CAS evidence: {error}") from error
