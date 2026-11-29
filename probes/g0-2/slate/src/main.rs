@@ -47,6 +47,7 @@ fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectSto
 
 fn store_from_env(
     metrics: Arc<http_metrics::HttpMetrics>,
+    copy_fatal: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let connector = || http_metrics::CountingConnector {
@@ -133,9 +134,18 @@ fn store_from_env(
                 journal,
                 force_ambiguous: auth == "delegation-sas",
             };
+            // This experimental adapter is reachable only in test builds while
+            // SAS activation remains gated on the independent cloud watchdog.
+            let sync_requested = auth == "delegation-sas"
+                && std::env::var("ROCKSTREAM_G02_SYNC_COPY").as_deref() == Ok("1");
+            let sync_client = if sync_requested {
+                Some(guarded.connect(&slatedb::object_store::client::ClientOptions::default())?)
+            } else {
+                None
+            };
             let builder = MicrosoftAzureBuilder::new()
-                .with_account(account)
-                .with_container_name(container)
+                .with_account(account.clone())
+                .with_container_name(container.clone())
                 .with_http_connector(guarded);
             let store = match auth.as_str() {
                 "shared-key" => builder
@@ -152,8 +162,24 @@ fn store_from_env(
             } else {
                 Arc::new(store)
             };
-            let guarded: Arc<dyn ObjectStore> =
-                Arc::new(azure_no_copy::AzureNoCopyStore::new(store));
+            let guarded: Arc<dyn ObjectStore> = if let Some(client) = sync_client {
+                let claims = std::env::var("ROCKSTREAM_G02_COPY_CLAIMS_DIR")?;
+                let max_bytes = std::env::var("ROCKSTREAM_G02_COPY_MAX_BYTES")?.parse::<u64>()?;
+                Arc::new(azure_sync_copy::AzureSyncCopyStore::new(
+                    store,
+                    client,
+                    azure_sync_copy::CopyConfig {
+                        account,
+                        container,
+                        run: uuid::Uuid::parse_str(&run_id)?,
+                        claims_dir: std::path::PathBuf::from(claims),
+                        max_bytes,
+                    },
+                    copy_fatal.clone(),
+                )?)
+            } else {
+                Arc::new(azure_no_copy::AzureNoCopyStore::new(store))
+            };
             (guarded, prefix)
         }
         _ => return Err("unknown ROCKSTREAM_G02_BACKEND".into()),
@@ -178,12 +204,44 @@ impl Overlay {
     }
 }
 
+async fn abort_on_sync_copy_fault<T>(
+    future: impl std::future::Future<Output = Result<T, Box<dyn Error>>>,
+    fatal: Arc<std::sync::atomic::AtomicBool>,
+    enabled: bool,
+) -> Result<T, Box<dyn Error>> {
+    if !enabled {
+        return future.await;
+    }
+    let watch = async {
+        loop {
+            if fatal.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = watch => Err("synchronous copy outcome inconclusive; stopping run".into()),
+        result = future => {
+            if fatal.load(std::sync::atomic::Ordering::SeqCst) {
+                Err("synchronous copy outcome inconclusive; stopping run".into())
+            } else { result }
+        },
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
+    let copy_fatal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    #[cfg(not(test))]
+    let copy_watch_enabled = std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+        && std::env::var("ROCKSTREAM_G02_AZURE_AUTH").as_deref() == Ok("delegation-sas")
+        && std::env::var("ROCKSTREAM_G02_SYNC_COPY").as_deref() == Ok("1");
     if mode == "synthetic-paired-read"
         && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
     {
@@ -202,6 +260,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let store = store_from_env(
         http_metrics.clone(),
+        copy_fatal.clone(),
         #[cfg(test)]
         None,
     )?;
@@ -222,10 +281,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "layout-compare" || mode == "layout-prepare" {
         let store = isolate_store(store, Path::from(prefix.as_str()));
         if mode == "layout-prepare" {
-            layout_compare::prepare_idle(store).await?;
+            abort_on_sync_copy_fault(
+                layout_compare::prepare_idle(store),
+                copy_fatal.clone(),
+                copy_watch_enabled,
+            )
+            .await?;
             println!("LAYOUT-PREPARED");
         } else {
-            layout_compare::run(store).await?;
+            abort_on_sync_copy_fault(
+                layout_compare::run(store),
+                copy_fatal.clone(),
+                copy_watch_enabled,
+            )
+            .await?;
             println!("LAYOUT-COMPARED");
         }
         return Ok(());
@@ -266,7 +335,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let mut phases = Vec::new();
         let before = http_metrics.idle_counts();
         let start = std::time::Instant::now();
-        let db = layout_compare::cold_open(&store, kind).await?;
+        let db = abort_on_sync_copy_fault(
+            layout_compare::cold_open(&store, kind),
+            copy_fatal.clone(),
+            copy_watch_enabled,
+        )
+        .await?;
         phases.push((
             "open",
             1,
@@ -511,6 +585,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 mod azure_no_copy;
+mod azure_sync_copy;
+mod copy_claims;
 mod count;
 mod exact_parent;
 mod freshness;
@@ -547,6 +623,28 @@ mod tests {
             &container
         ));
         assert!(!valid_sas_target(id, account, &(container + "-sibling")));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_copy_cancels_retrying_layout_future() {
+        let fatal = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let signal = fatal.clone();
+        let trigger = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            signal.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            abort_on_sync_copy_fault(
+                std::future::pending::<Result<(), Box<dyn Error>>>(),
+                fatal,
+                true,
+            ),
+        )
+        .await
+        .expect("abort must not wait for retry loop");
+        assert!(result.is_err());
+        trigger.await.unwrap();
     }
 
     #[derive(Debug)]
@@ -590,6 +688,7 @@ mod tests {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let store = store_from_env(
                 Arc::new(http_metrics::HttpMetrics::default()),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 Some(Arc::new(FakeConnector(calls.clone()))),
             )
             .unwrap();
@@ -642,7 +741,12 @@ mod tests {
     fn azure_requires_journal_before_store_construction() {
         const CHILD: &str = "ROCKSTREAM_G02_JOURNAL_REQUIRED_TEST_CHILD";
         if std::env::var(CHILD).as_deref() == Ok("1") {
-            assert!(store_from_env(Arc::new(http_metrics::HttpMetrics::default()), None).is_err());
+            assert!(store_from_env(
+                Arc::new(http_metrics::HttpMetrics::default()),
+                Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None
+            )
+            .is_err());
             return;
         }
         let child = std::process::Command::new(std::env::current_exe().unwrap())
