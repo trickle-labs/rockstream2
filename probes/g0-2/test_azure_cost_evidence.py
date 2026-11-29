@@ -63,14 +63,14 @@ class AzureCostEvidenceTests(unittest.TestCase):
         self.output = self.directory / "cost.json"
         self.call = self.directory / "call.json"
 
-    def invoke(self, reply=None, *, frozen=None, start=START, end=END, error=""):
+    def invoke(self, reply=None, *, frozen=None, start=START, end=END, error="", extra=()):
         frozen_path = self.directory / "config.json"
         frozen_path.write_text(json.dumps(config() if frozen is None else frozen))
         script = Path(__file__).with_name("azure_cost_evidence.py")
         env = dict(os.environ, PATH=f"{self.directory}:{os.environ.get('PATH', '')}",
                    G02_FAKE_AZ_CALL=str(self.call), G02_FAKE_AZ_RESPONSE="" if reply is None else json.dumps(reply),
                    G02_FAKE_AZ_ERROR=error)
-        result = subprocess.run([sys.executable, str(script), str(frozen_path), start, end, str(self.output)],
+        result = subprocess.run([sys.executable, str(script), str(frozen_path), start, end, str(self.output), *extra],
                                 capture_output=True, text=True, env=env, timeout=5)
         self.assertEqual(result.stderr, "")
         return result.returncode, json.loads(result.stdout)
@@ -133,3 +133,57 @@ class AzureCostEvidenceTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(self.output.read_text(), "existing")
         self.assertFalse(self.call.exists())
+
+    def test_owner_history_filters_and_checks_exact_identity(self):
+        account = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/{config()['account']}"
+        subscription = f"/subscriptions/{SUB}"
+        reply = {"id": f"{subscription}/providers/Microsoft.CostManagement/query/9af9459d-441d-4055-9ed0-83d4c4a363fb",
+                 "properties": {"columns": [{"name": n, "type": t} for n, t in (
+                     ("PreTaxCost", "Number"), ("ResourceGroup", "String"), ("ResourceId", "String"),
+                     ("UsageDate", "Number"), ("Currency", "String"))],
+                     "rows": [[COST, GROUP, account, 20261129, "NOK"]], "nextLink": None}}
+        flags = ("--owner-authorized-subscription-history", "--expected-currency", "NOK")
+        code, status = self.invoke(reply, extra=flags)
+        self.assertEqual((code, status), (0, {"result": "cost_rows_observed"}))
+        argv = json.loads(self.call.read_text())
+        self.assertIn(f"https://management.azure.com{subscription}/providers/Microsoft.CostManagement/query?api-version=2025-03-01", argv)
+        dataset = json.loads(argv[argv.index("--body") + 1])["dataset"]
+        self.assertEqual(dataset["filter"], {"and": [
+            {"dimensions": {"name": "ResourceGroup", "operator": "In", "values": [GROUP]}},
+            {"dimensions": {"name": "ResourceId", "operator": "In", "values": [account]}},
+        ]})
+        self.assertEqual([g["name"] for g in dataset["grouping"]], ["ResourceGroup", "ResourceId"])
+        self.assertEqual(json.loads(self.output.read_text())["response"], reply)
+        self.output.unlink()
+        for kind in ("empty", "sibling_group", "sibling_account", "other_subscription", "date", "currency", "pagination", "columns", "provider_error"):
+            with self.subTest(kind=kind):
+                bad = json.loads(json.dumps(reply))
+                row = bad["properties"]["rows"][0]
+                if kind == "empty": bad["properties"]["rows"] = []
+                if kind == "sibling_group": row[1] += "-sibling"
+                if kind == "sibling_account": row[2] += "-sibling"
+                if kind == "other_subscription": bad["id"] = bad["id"].replace(SUB, "00000000-0000-0000-0000-000000000000")
+                if kind == "date": row[3] = 20261130
+                if kind == "currency": row[4] = "USD"
+                if kind == "pagination": bad["properties"]["nextLink"] = "secret opaque continuation"
+                if kind == "columns": bad["properties"]["columns"][2]["name"] = "ResourceType"
+                code, result = self.invoke(bad, extra=flags, error="secret provider error" if kind == "provider_error" else "")
+                self.assertEqual(code, 2)
+                self.assertEqual(result["result"], "inconclusive")
+                self.assertNotIn("secret", repr(result))
+                self.assertIsNone(json.loads(self.output.read_text())["response"])
+                self.output.unlink()
+
+    def test_history_requires_currency_and_canonical_disposable_before_dispatch(self):
+        for frozen, flags in (
+            (config(), ("--owner-authorized-subscription-history",)),
+            (config(), ("--owner-authorized-subscription-history", "--expected-currency", "nok")),
+            (config(), ("--expected-currency", "NOK")),
+            (dict(config(), account="rockstreamg0236a4a6ed0cf"),
+             ("--owner-authorized-subscription-history", "--expected-currency", "NOK")),
+        ):
+            with self.subTest(frozen=frozen, flags=flags):
+                code, _ = self.invoke(response(), frozen=frozen, extra=flags)
+                self.assertEqual(code, 2)
+                self.assertFalse(self.call.exists())
+                self.assertFalse(self.output.exists())

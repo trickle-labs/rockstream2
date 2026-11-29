@@ -79,6 +79,17 @@ def timestamp(value):
     return result
 
 
+def provider_timestamp(value):
+    """Read Azure's UTC timestamps at Python's microsecond precision."""
+    match = re.fullmatch(
+        r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,7}))?(?:Z|\+00:00)",
+        value,
+    ) if isinstance(value, str) else None
+    require(match is not None, "invalid provider UTC timestamp")
+    fraction = (match[2] or "")[:6].ljust(6, "0")
+    return timestamp(f"{match[1]}.{fraction}Z")
+
+
 def snapshot(bundle, name, now, max_age):
     age = (now - timestamp(field(bundle, "captured_at"))).total_seconds()
     require(0 <= age <= max_age, name + " snapshot is stale or from the future")
@@ -136,7 +147,7 @@ def validate_config(config):
     return {"account": account_id, "service": service_id, "container": service_id + "/containers/" + container}
 
 
-def read_cli_json(command, timeout=15):
+def read_cli_bytes(command, timeout=15):
     deadline = time.monotonic() + timeout
     data = bytearray()
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -158,7 +169,11 @@ def read_cli_json(command, timeout=15):
         finally:
             if process.poll() is None:
                 process.kill()
-    return read_json(io.BytesIO(data))
+    return bytes(data)
+
+
+def read_cli_json(command, timeout=15):
+    return read_json(io.BytesIO(read_cli_bytes(command, timeout)))
 
 
 def capture(config, path):

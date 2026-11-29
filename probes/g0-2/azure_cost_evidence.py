@@ -26,7 +26,7 @@ def utc_date(value):
     return day
 
 
-def observe(scope, response, first, last):
+def observe(scope, response, first, last, *, resource_group=None, account=None, expected_currency=None):
     response_id = field(response, "id")
     prefix = f"{scope}/providers/Microsoft.CostManagement/query/".lower()
     require(isinstance(response_id, str) and response_id.lower().startswith(prefix)
@@ -37,20 +37,30 @@ def observe(scope, response, first, last):
     # shortcut: one response page is evidence only when complete. Capture pagination separately if needed.
     require(properties.get("nextLink") is None, "paginated cost data")
     require(isinstance(rows, list) and rows, "no reported cost rows")
+    expected_columns = EXPECTED_COLUMNS if account is None else {
+        "PreTaxCost": "Number", "ResourceGroup": "String", "ResourceId": "String",
+        "UsageDate": "Number", "Currency": "String",
+    }
     columns = field(properties, "columns")
-    require(isinstance(columns, list) and len(columns) == len(EXPECTED_COLUMNS), "unexpected cost columns")
+    require(isinstance(columns, list) and len(columns) == len(expected_columns), "unexpected cost columns")
     names = [field(column, "name") for column in columns]
-    require(all(isinstance(name, str) for name in names) and set(names) == set(EXPECTED_COLUMNS)
-            and all(field(column, "type") == EXPECTED_COLUMNS[name] for name, column in zip(names, columns)),
+    require(all(isinstance(name, str) for name in names) and set(names) == set(expected_columns)
+            and all(field(column, "type") == expected_columns[name] for name, column in zip(names, columns)),
             "unexpected cost columns")
     for row in rows:
         require(isinstance(row, list) and len(row) == len(names), "malformed cost row")
         data = dict(zip(names, row))
         cost, usage, currency = data["PreTaxCost"], data["UsageDate"], data["Currency"]
         require((type(cost) is int or (type(cost) is float and math.isfinite(cost)))
-                and isinstance(data["ResourceType"], str)
+                and (account is not None or isinstance(data["ResourceType"], str))
                 and isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency)
                 and type(usage) is int and len(str(usage)) == 8, "malformed cost row")
+        if account is not None:
+            require(isinstance(data["ResourceGroup"], str)
+                    and data["ResourceGroup"].casefold() == resource_group.casefold()
+                    and isinstance(data["ResourceId"], str)
+                    and data["ResourceId"].casefold() == account.casefold()
+                    and currency == expected_currency, "unexpected cost row identity or currency")
         try:
             day = dt.datetime.strptime(str(usage), "%Y%m%d").date()
         except ValueError:
@@ -58,13 +68,19 @@ def observe(scope, response, first, last):
         require(first <= day <= last, "cost row is outside the requested dates")
 
 
-def capture(config, from_date, through_date, output):
+def capture(config, from_date, through_date, output, *, owner_subscription_history=False, expected_currency=None):
     ids = validate_config(config)
     require(config["cleanup"]["scope"] == "disposable-container", "disposable cost scope required")
     first, last = utc_date(from_date), utc_date(through_date)
     require(first <= last, "cost date range is reversed")
     require(not os.path.lexists(output), "cost evidence output already exists")
-    scope = ids["account"].split("/providers/", 1)[0]
+    if owner_subscription_history:
+        require(isinstance(expected_currency, str) and re.fullmatch(r"[A-Z]{3}", expected_currency),
+                "historical query requires an expected currency")
+        scope = f"/subscriptions/{config['subscription_id']}"
+    else:
+        require(expected_currency is None, "currency requires historical query")
+        scope = ids["account"].split("/providers/", 1)[0]
     url = f"https://management.azure.com{scope}/providers/Microsoft.CostManagement/query?api-version=2025-03-01"
     # Azure documents Usage as equivalent to ActualCost and uses PreTaxCost in its resource-group example.
     request = {
@@ -77,6 +93,15 @@ def capture(config, from_date, through_date, output):
             "grouping": [{"type": "Dimension", "name": "ResourceType"}],
         },
     }
+    if owner_subscription_history:
+        request["dataset"]["filter"] = {"and": [
+            {"dimensions": {"name": "ResourceGroup", "operator": "In", "values": [config["resource_group"]]}},
+            {"dimensions": {"name": "ResourceId", "operator": "In", "values": [ids["account"]]}},
+        ]}
+        request["dataset"]["grouping"] = [
+            {"type": "Dimension", "name": "ResourceGroup"},
+            {"type": "Dimension", "name": "ResourceId"},
+        ]
     started_at = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
     result = {"result": "cost_rows_observed"}
     response = None
@@ -90,9 +115,15 @@ def capture(config, from_date, through_date, output):
         result = {"result": "inconclusive", "reason": "no usable Azure cost response"}
     else:
         try:
-            observe(scope, response, first, last)
+            observe(scope, response, first, last,
+                    resource_group=config["resource_group"] if owner_subscription_history else None,
+                    account=ids["account"] if owner_subscription_history else None,
+                    expected_currency=expected_currency)
         except Inconclusive as error:
             result = {"result": "inconclusive", "reason": str(error)}
+            # Do not retain unexpected subscription data in the historical receipt.
+            if owner_subscription_history:
+                response = None
     evidence = {"started_at": started_at, "url": url, "request": request, "response": response, "status": result}
     try:
         encoded = json.dumps(evidence, allow_nan=False, separators=(",", ":")).encode()
@@ -110,9 +141,14 @@ def main():
     parser.add_argument("from_date", help="first UTC usage date (YYYY-MM-DD)")
     parser.add_argument("through_date", help="final UTC usage date (YYYY-MM-DD)")
     parser.add_argument("output", help="new private evidence file")
+    parser.add_argument("--owner-authorized-subscription-history", action="store_true",
+                        help="owner-authorized filtered subscription query for a deleted run group")
+    parser.add_argument("--expected-currency", help="required ISO currency code for subscription history")
     args = parser.parse_args()
     try:
-        result = capture(load_json(args.config), args.from_date, args.through_date, args.output)
+        result = capture(load_json(args.config), args.from_date, args.through_date, args.output,
+                         owner_subscription_history=args.owner_authorized_subscription_history,
+                         expected_currency=args.expected_currency)
     except Inconclusive as error:
         result = {"result": "inconclusive", "reason": str(error)}
     print(json.dumps(result))

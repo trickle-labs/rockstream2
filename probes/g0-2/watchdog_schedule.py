@@ -14,7 +14,9 @@ import tempfile
 import time
 import uuid
 
-from azure_preflight import Inconclusive, capture, check, field, load_json, read_cli_json, require, timestamp, validate_config
+from azure_preflight import (
+    Inconclusive, capture, check, field, load_json, provider_timestamp, read_cli_json, require, timestamp, validate_config,
+)
 from disposable_watchdog import verify_cutoff
 
 MAX_RECORD_BYTES = 65536
@@ -69,8 +71,8 @@ def register(directory, config, lease_id, deadline, now=None):
             snapshots = capture(config, os.path.join(tmp, "snapshot.json"))
             verified = dt.datetime.now(dt.timezone.utc) if now is None else now
             check(config, snapshots, verified)
-            created = timestamp(field(snapshots["account"]["resource"], "properties", "creationTime"))
-            require(created <= verified and verified < deadline and
+            created = provider_timestamp(field(snapshots["account"]["resource"], "properties", "creationTime"))
+            require(created < verified < deadline and
                     deadline <= created + dt.timedelta(hours=24, seconds=-MARGIN_SECONDS),
                     "deadline outside resource lifetime")
         info = os.fstat(fd)
