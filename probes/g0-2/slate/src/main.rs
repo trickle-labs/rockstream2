@@ -115,6 +115,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
+    if mode == "synthetic-paired-read"
+        && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    {
+        return Err("paired synthetic read diagnostic is local-only".into());
+    }
     if mode.starts_with("pure-crash")
         && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
     {
@@ -235,6 +240,24 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
         }
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    if mode == "synthetic-paired-read" {
+        let kind = args.get(3).ok_or("missing paired layout")?;
+        let before = http_metrics.idle_counts();
+        synthetic::paired_read(store, kind).await?;
+        let after = http_metrics.idle_counts();
+        let mut delta = [0; 4];
+        for i in 0..4 {
+            delta[i] = after[i]
+                .checked_sub(before[i])
+                .ok_or("paired counter regressed")?;
+        }
+        println!(
+            "PAIRED-HTTP layout={kind} attempts={} status_4xx={} status_5xx={} transport_errors={}",
+            delta[0], delta[1], delta[2], delta[3]
+        );
         return Ok(());
     }
     if mode == "w1g" {

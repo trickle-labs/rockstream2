@@ -487,6 +487,24 @@ operations are included in the delta counts only. The paths have different
 validation reads, so their counts do not establish equivalent end-to-end
 behavior.
 
+The local paired synthetic read diagnostic uses two fresh processes, one per
+layout. Each opens its index, checks the published root is cut 32 for each
+query, and reads cuts 8, 16, 24 and 32 in that order, comparing each integer
+with the independently expected cut number. A preflight outside the timed phase
+reads and verifies all 32 retained history values or delta objects; the delta-1 negative control restores its object before
+this check. The history layout looks up each saved cut; the delta
+layout reconstructs each cut by reading its retained increments from cut 1.
+Opening and closing the measured instance and the four reads are included in
+each candidate's elapsed time and object-store API class counts. Aggregate
+HTTP attempt/status counts include the preflight as well as the measured phase.
+The preflight warms caches before the measured reads, and the two sequential
+processes share the local server and OS caches. Object-store API counts and
+aggregate HTTP attempts are not provider billing meters, and asynchronous calls can cross observation boundaries.
+This equal logical query schedule does not equalize physical retention, data
+representation, cache state, checkpoints, integrity protection or writes; the
+delta synthetic root does not digest-bind its increments. It is a bounded local
+diagnostic, not a qualified benchmark or evidence of Azure cost.
+
 After the synthetic experiment, two additional processes each clone the
 registered cut-24 checkpoint and begin replaying non-idempotent `+1` deltas.
 The runner sends SIGKILL after the cut-27 value and applied-cut marker are

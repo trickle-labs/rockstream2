@@ -241,6 +241,28 @@ def validate_synthetic_baselines(output):
         raise AssertionError(f"invalid synthetic baseline records: {output!r}") from exc
 
 
+def validate_paired_read(result, kind):
+    try:
+        if result.returncode != 0:
+            raise ValueError("paired read failed")
+        lines = result.stdout.decode("ascii").splitlines()
+        if len(lines) != 2:
+            raise ValueError("expected paired data and HTTP records")
+        expected = (("PAIRED-READ", ("layout", "root", "retained", "queries", "elapsed_us", "object_get_calls", "object_get_success", "advertised_get_bytes", "object_put_calls", "list_calls", "delete_stream_calls", "copy_calls", "multipart_starts")),
+                    ("PAIRED-HTTP", ("layout", "attempts", "status_4xx", "status_5xx", "transport_errors")))
+        for line, (label, keys) in zip(lines, expected):
+            parts = line.split()
+            fields = dict(part.split("=", 1) for part in parts[1:])
+            if parts[0] != label or len(parts) != len(keys) + 1 or tuple(fields) != keys or fields["layout"] != kind:
+                raise ValueError("invalid paired record")
+            if any(not fields[key].isascii() or not fields[key].isdecimal() for key in keys[1:]):
+                raise ValueError("invalid paired counters")
+            if label == "PAIRED-READ" and (fields["root"], fields["retained"], fields["queries"]) != ("32", "32", "4"):
+                raise ValueError("wrong workload")
+    except (IndexError, ValueError, UnicodeError, KeyError) as exc:
+        raise AssertionError(f"invalid paired read: {result.stdout!r} {result.stderr!r}") from exc
+
+
 def slate_recovery(binary):
     env = silo_environment()
 
@@ -358,6 +380,11 @@ def slate_recovery(binary):
     validate_synthetic_baselines(metrics.stdout)
     expect_http_metrics(metrics.stdout)
     print(metrics.stdout.decode().strip())
+    for kind in ("delta", "history"):
+        paired = subprocess.run([binary, "synthetic-paired-read", "unused", kind],
+                                capture_output=True, timeout=60, env=env)
+        validate_paired_read(paired, kind)
+        print(paired.stdout.decode().strip())
     for prefix in ("replay-good", "replay-bad"):
         kill_at_ready("replay-crash", prefix)
     resumed = recover("replay-good", "replay-resume")

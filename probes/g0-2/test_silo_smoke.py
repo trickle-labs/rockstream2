@@ -13,7 +13,7 @@ from unittest.mock import MagicMock, patch
 
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
                         run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
-                        validate_layout_idle, validate_synthetic_baselines, wait_for_ready)
+                        validate_layout_idle, validate_paired_read, validate_synthetic_baselines, wait_for_ready)
 from transport_fault import SingleFaultProxy
 
 
@@ -220,6 +220,16 @@ class SyntheticBaselineTests(unittest.TestCase):
                        good.replace(b"SYNTHETIC-BASELINE layout=synthetic-history", b"SYNTHETIC layout=synthetic-history")):
             with self.subTest(output=output), self.assertRaises(AssertionError):
                 validate_synthetic_baselines(output)
+
+
+class PairedReadTests(unittest.TestCase):
+    def test_requires_both_records_and_exact_workload(self):
+        good = (b"PAIRED-READ layout=delta root=32 retained=32 queries=4 elapsed_us=4 object_get_calls=80 object_get_success=80 advertised_get_bytes=80 object_put_calls=0 list_calls=0 delete_stream_calls=0 copy_calls=0 multipart_starts=0\n"
+                b"PAIRED-HTTP layout=delta attempts=80 status_4xx=0 status_5xx=0 transport_errors=0\n")
+        validate_paired_read(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "delta")
+        for output in (good.replace(b"retained=32", b"retained=31"), good.replace(b"queries=4", b"queries=3"), good.replace(b"attempts=80", b"attempts=x"), good.splitlines()[0]):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_paired_read(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "delta")
 
 
 if __name__ == "__main__":
