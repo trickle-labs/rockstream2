@@ -111,7 +111,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let store = store_from_env(http_metrics.clone())?;
     #[cfg(not(test))]
     if mode == "layout-compare" {
-        layout_compare::run(store).await?;
+        layout_compare::run(isolate_store(store, Path::from(prefix.as_str()))).await?;
         println!("LAYOUT-COMPARED");
         return Ok(());
     }
