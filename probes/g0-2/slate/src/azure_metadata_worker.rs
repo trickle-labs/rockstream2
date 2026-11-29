@@ -194,9 +194,10 @@ impl Worker {
             || ticket.run_id != grant.run_id
             || ticket.plan_sha256 != grant.plan_sha256
             || limits.id != grant.worker_id
-            || limits.attempts == 0
-            || limits.body_bytes == 0
-            || limits.response_bytes_per_attempt == 0
+            // Minimum possible fixed-suite work. The owner's actual budget also allows retries.
+            || limits.attempts < 75
+            || limits.body_bytes < 186
+            || limits.response_bytes_per_attempt < 15
             || limits
                 .attempts
                 .checked_mul(limits.response_bytes_per_attempt)
@@ -304,12 +305,22 @@ mod tests {
         }
 
         fn install(&self, token_lifetime: i64) -> Value {
-            let worker = json!({"id": WORKER, "attempts": 40, "body_bytes": 1024,
-                "response_bytes_per_attempt": 4096});
+            self.install_with_limits(token_lifetime, 80, 1024, 4096)
+        }
+
+        fn install_with_limits(
+            &self,
+            token_lifetime: i64,
+            attempts: u64,
+            body: u64,
+            response: u64,
+        ) -> Value {
+            let worker = json!({"id": WORKER, "attempts": attempts, "body_bytes": body,
+                "response_bytes_per_attempt": response});
             let plan = self.json(
                 "worker-plan.json",
                 &json!({"version": 2, "run_id": RUN,
-                "max_attempts": 40, "max_body_bytes": 1024, "max_response_bytes": 163840,
+                "max_attempts": attempts, "max_body_bytes": body, "max_response_bytes": attempts * response,
                 "workers": [worker.clone()]}),
             );
             let plan_hash = format!("{:x}", Sha256::digest(plan));
@@ -376,11 +387,24 @@ mod tests {
         let worker = fixture.consume(&grant).unwrap();
         assert_eq!(worker.account, "rockstreamg023ff7f2ae866");
         assert_eq!(worker.container, format!("rockstream-g02-{RUN}"));
-        assert_eq!(worker.limits.attempts, 40);
+        assert_eq!(worker.limits.attempts, 80);
         assert_eq!(worker.limits.body_bytes, 1024);
         assert_eq!(worker.limits.response_bytes_per_attempt, 4096);
         assert!(fixture.directory.join("claim-serialized").is_file());
         assert!(fixture.consume(&grant).is_err());
+    }
+
+    #[test]
+    fn rejects_each_impossible_suite_allotment_before_claim() {
+        for (attempts, body, response) in [(74, 186, 15), (75, 185, 15), (75, 186, 14)] {
+            let fixture = Fixture::new();
+            let grant = fixture.install_with_limits(60, attempts, body, response);
+            assert!(fixture.consume(&grant).is_err());
+            fixture.unclaimed();
+        }
+        let fixture = Fixture::new();
+        let grant = fixture.install_with_limits(60, 75, 186, 15);
+        assert!(fixture.consume(&grant).is_ok());
     }
 
     #[test]

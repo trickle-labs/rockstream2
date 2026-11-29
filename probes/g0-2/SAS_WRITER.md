@@ -48,9 +48,10 @@ create-if-absent, measures serialized CAS and eight sequential freshness
 rounds, then proves both a suppressed accepted response and a withheld
 request. It uses one anchored allotment, journal and deadline. Allow for all
 phases, including the withheld request that consumes a slot without reaching
-transport. The deterministic fake-provider run consumed 75 attempt slots.
-This count is an observation, with retries and heavier contention charged
-against the supplied caps when they occur.
+transport. Admission rejects caps below 75 attempts, 186 total request-body
+bytes, or 15 response-body bytes per attempt because the suite cannot finish
+with less. The live allotment also needs headroom for provider error bodies,
+contention and retries.
 Follow the [disposable Azure environment](disposable-azure.md) procedure
 for nonproduction scope, owner authorization, locks and policy, separate roles,
 cleanup, and the frozen pricing assumptions. Preserve those records alongside

@@ -71,6 +71,12 @@ class SerializedEvidenceTests(unittest.TestCase):
             with self.subTest(result=result.returncode), self.assertRaises(AssertionError):
                 validate_serialized(result)
 
+    def test_eight_same_parent_writers_require_seven_conflicts(self):
+        lines = self.fixture()
+        lines[0] = lines[0].replace("attempts=15", "attempts=14")
+        with self.assertRaises(AssertionError):
+            validate_serialized(self.result(lines))
+
     def test_disconnected_body_counters_cannot_pass(self):
         lines = self.fixture()
         for index, before, after in ((9, "response_body_consumed_bytes=49", "response_body_consumed_bytes=0"),

@@ -211,8 +211,9 @@ def validate_serialized(result):
             raise ValueError("missing or extra measurement records")
         batch = record(lines[0], ["SERIALIZED-CAS"],
                        ("operations", "attempts", "list_calls", "observed", "elapsed_us"))
+        # Eight first attempts share one parent, so at least seven must conflict.
         if (batch["operations"] != 8 or batch["observed"] != 8 or batch["list_calls"]
-                or not 8 < batch["attempts"] <= 8 * 64):
+                or not 15 <= batch["attempts"] <= 8 * 64):
             raise ValueError("incomplete or unbounded serialized batch")
         samples = [record(line, ["SERIALIZED-CAS-SAMPLE"], ("id", "position", "execution_us"))
                    for line in lines[1:9]]
