@@ -116,6 +116,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "serialized" {
         return serialized::run(store).await;
     }
+    if mode == "exact-parent" {
+        return exact_parent::run(store).await;
+    }
     if mode == "synthetic" {
         let result = synthetic::run(store).await;
         http_metrics.report(result.is_ok());
@@ -271,6 +274,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 mod count;
+mod exact_parent;
 mod group;
 mod http_metrics;
 mod serialized;
