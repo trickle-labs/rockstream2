@@ -162,6 +162,19 @@ Retry attempts are bounded; other errors stop the probe. This fixed-size local
 diagnostic does not qualify ambiguous outcomes, owner fencing, SDK request
 counts, cloud latency, or production throughput.
 
+The synthetic mode also prints one `HTTP_SYNTHETIC_AGGREGATE` line from the
+actual object-store HTTP connector. It counts calls to its HTTP service,
+including SDK retries, the declared request-body length for each attempt,
+returned status classes and service errors before a response. The line covers
+instrumentation setup and both candidate runs together, not one layout. The
+body-length sum is not bytes actually sent; a failed request can send fewer or
+none. Status counts describe returned headers, not whether a response body was
+fully read. Concurrent work may still be in flight when counters are sampled.
+This does not count response-body bytes, headers, TLS/wire bytes, provider
+billed transactions, retained bytes or network cost. It records no URLs,
+headers, bodies, credentials or object names. Independent transport and
+provider-meter evidence is still required for G0.2 cost comparisons.
+
 The synthetic experiment is predeclared as 32 sequential updates to one
 integer, with a new exclusive cut after each update. The delta prototype writes
 one immutable value object and one conditional root update per cut, keeping at
