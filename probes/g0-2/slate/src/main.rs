@@ -104,6 +104,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "group" {
         return group::run(store).await;
     }
+    if mode == "overlay" {
+        return overlay_probe::run(store).await;
+    }
     if mode == "synthetic" {
         return synthetic::run(store).await;
     }
@@ -258,6 +261,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 mod count;
 mod group;
+mod overlay_probe;
 mod synthetic;
 mod w1g;
 

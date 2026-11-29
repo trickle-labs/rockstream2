@@ -175,6 +175,9 @@ def slate_recovery(binary):
     print(comparison.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    overlay = recover("overlay", "overlay")
+    expect((overlay.returncode, overlay.stdout), (0, b"OVERLAY-CHECKPOINT\n"),
+           f"overlay registration: {overlay.stderr!r}")
     expect_probe_isolation()
     kill_at_ready("w1g-crash", "w1g-crash")
     recovered = recover("w1g-crash", "w1g-recover")
