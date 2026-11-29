@@ -85,6 +85,16 @@ the root and checks that a stale root version cannot overwrite the registration.
 One in-memory overlay instance rejects byte- and count-cap exhaustion, stays
 full after a failed registration, and is trimmed only after registration succeeds.
 This is a synthetic admission exercise, not a complete serving overlay.
+An additional focused overlay diagnostic publishes two immutable deltas,
+fills independent count and byte limits, and creates a real SlateDB checkpoint
+at cut 1. A stale root CAS must leave that checkpoint unregistered and the
+overlay full, blocking cut 3. After a successful registration, the diagnostic
+loads the checkpoint named by the root, trims only cut 1, and verifies that
+checkpoint plus remaining overlay still serves both published keys; cut 3 can
+then be admitted. Separate negative controls deliberately trim before
+registration or discard the trailing cut and check that each loses an expected
+key. This is a small single-owner diagnostic, not a production serving path or
+proof for concurrent registration, crash recovery, or physical memory use.
 For a split update it kills the writer after its first durable chunk and dirty
 marker; a fresh instance replays from the empty initial base, while a negative
 control that reuses the dirty instance fails. This tests one interval and one
