@@ -30,6 +30,17 @@ fn azure_run_prefix(run_id: &str) -> Result<Path, Box<dyn Error>> {
     Ok(Path::from(format!("rockstream-g02-{id}")))
 }
 
+fn valid_sas_target(run_id: &str, account: &str, container: &str) -> bool {
+    let Ok(id) = uuid::Uuid::parse_str(run_id) else {
+        return false;
+    };
+    let compact = id.simple().to_string();
+    id.get_version_num() == 4
+        && run_id == id.to_string()
+        && container == format!("rockstream-g02-{id}")
+        && account == format!("rockstreamg02{}", &compact[..11])
+}
+
 fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectStore> {
     Arc::new(PrefixStore::new(store, prefix))
 }
@@ -65,26 +76,67 @@ fn store_from_env(
                 std::path::Path::new(&std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?),
                 uuid::Uuid::parse_str(&run_id)?,
             )?);
+            let account = std::env::var("AZURE_STORAGE_ACCOUNT")?;
+            let container = std::env::var("AZURE_STORAGE_CONTAINER")?;
+            let auth =
+                std::env::var("ROCKSTREAM_G02_AZURE_AUTH").unwrap_or_else(|_| "shared-key".into());
+            #[cfg(not(test))]
+            if auth == "delegation-sas" {
+                return Err("SAS mode is disabled until disposable preflight and independent watchdog are wired".into());
+            }
             let transport: Arc<dyn HttpConnector> =
                 Arc::new(mutation_journal::OneShotConnector::new(false)?);
             #[cfg(test)]
             let transport = azure_transport.unwrap_or(transport);
+            let transport: Arc<dyn HttpConnector> = match auth.as_str() {
+                "shared-key" => transport,
+                "delegation-sas" => {
+                    if !valid_sas_target(&run_id, &account, &container) {
+                        return Err("invalid SAS account or run-owned container".into());
+                    }
+                    let file = std::env::var("ROCKSTREAM_G02_AZURE_SAS_FILE")?;
+                    let token = sas_auth::SasToken::from_file(
+                        std::path::Path::new(&file),
+                        time::OffsetDateTime::now_utc(),
+                    )?;
+                    Arc::new(sas_auth::SasConnector {
+                        inner: transport,
+                        token: Arc::new(token),
+                        account: account.clone(),
+                        container: container.clone(),
+                    })
+                }
+                _ => return Err("unknown Azure authentication mode".into()),
+            };
             let guarded = mutation_journal::JournalConnector {
                 inner: Arc::new(http_metrics::CountingConnector {
                     inner: transport,
                     metrics: metrics.clone(),
                 }),
-
                 journal,
+                force_ambiguous: auth == "delegation-sas",
             };
-            let store = MicrosoftAzureBuilder::new()
-                .with_account(std::env::var("AZURE_STORAGE_ACCOUNT")?)
-                .with_container_name(std::env::var("AZURE_STORAGE_CONTAINER")?)
-                .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
-                .with_http_connector(guarded)
-                .build()?;
+            let builder = MicrosoftAzureBuilder::new()
+                .with_account(account)
+                .with_container_name(container)
+                .with_http_connector(guarded);
+            let store = match auth.as_str() {
+                "shared-key" => builder
+                    .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
+                    .build()?,
+                "delegation-sas" => builder
+                    .with_sas_authorization(Vec::<(String, String)>::new())
+                    .build()
+                    .map_err(|_| "Azure SAS store construction failed")?,
+                _ => unreachable!(),
+            };
+            let store: Arc<dyn ObjectStore> = if auth == "delegation-sas" {
+                Arc::new(sas_redact::RedactedStore(Arc::new(store)))
+            } else {
+                Arc::new(store)
+            };
             let guarded: Arc<dyn ObjectStore> =
-                Arc::new(azure_no_copy::AzureNoCopyStore::new(Arc::new(store)));
+                Arc::new(azure_no_copy::AzureNoCopyStore::new(store));
             (guarded, prefix)
         }
         _ => return Err("unknown ROCKSTREAM_G02_BACKEND".into()),
@@ -354,6 +406,8 @@ mod http_metrics;
 mod layout_compare;
 mod mutation_journal;
 mod overlay_probe;
+mod sas_auth;
+mod sas_redact;
 mod serialized;
 mod synthetic;
 mod w1g;
@@ -363,6 +417,22 @@ mod tests {
     use super::*;
     use futures_util::TryStreamExt;
     use slatedb::object_store::memory::InMemory;
+
+    #[test]
+    fn sas_target_requires_canonical_run_owned_account_and_container() {
+        let id = "05ee9f39-ef2b-4a88-b75c-942a5c8a84f6";
+        let account = "rockstreamg0205ee9f39ef2";
+        let container = format!("rockstream-g02-{id}");
+        assert!(valid_sas_target(id, account, &container));
+        assert!(!valid_sas_target(id, "grovetest3", &container));
+        assert!(!valid_sas_target(id, account, "rockstream-two"));
+        assert!(!valid_sas_target(
+            &id.to_ascii_uppercase(),
+            account,
+            &container
+        ));
+        assert!(!valid_sas_target(id, account, &(container + "-sibling")));
+    }
 
     #[derive(Debug)]
     struct FakeConnector(Arc<std::sync::atomic::AtomicUsize>);

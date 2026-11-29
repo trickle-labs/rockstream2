@@ -59,7 +59,7 @@ pub struct MutationJournal {
     file_name: String,
 }
 
-fn trusted_directory(path: &Path) -> io::Result<File> {
+pub(crate) fn trusted_directory(path: &Path) -> io::Result<File> {
     use rustix::fs::{open, openat, Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     let mut parts = path.components();
@@ -182,6 +182,7 @@ impl MutationJournal {
 pub struct JournalConnector {
     pub inner: Arc<dyn HttpConnector>,
     pub journal: Arc<MutationJournal>,
+    pub force_ambiguous: bool,
 }
 
 impl HttpConnector for JournalConnector {
@@ -189,6 +190,7 @@ impl HttpConnector for JournalConnector {
         Ok(HttpClient::new(JournalService {
             inner: self.inner.connect(options)?,
             journal: self.journal.clone(),
+            force_ambiguous: self.force_ambiguous,
         }))
     }
 }
@@ -197,6 +199,7 @@ impl HttpConnector for JournalConnector {
 struct JournalService {
     inner: HttpClient,
     journal: Arc<MutationJournal>,
+    force_ambiguous: bool,
 }
 
 fn journal_error() -> HttpError {
@@ -240,7 +243,8 @@ impl HttpService for JournalService {
                     .headers()
                     .get("x-ms-copy-status")
                     .is_some_and(|v| v != "success");
-                let terminal = !is_copy
+                let terminal = !self.force_ambiguous
+                    && !is_copy
                     && !copy_pending
                     && !has_query
                     && matches!(
@@ -350,7 +354,30 @@ mod tests {
         JournalService {
             inner: HttpClient::new(fake),
             journal,
+            force_ambiguous: false,
         }
+    }
+
+    #[tokio::test]
+    async fn sas_force_ambiguous_even_without_query() {
+        let dir = directory();
+        let journal = Arc::new(MutationJournal::create(&dir, uuid::Uuid::new_v4()).unwrap());
+        let guarded = JournalService {
+            inner: HttpClient::new(fake(Arc::new(AtomicUsize::new(0)), 201, false)),
+            journal,
+            force_ambiguous: true,
+        };
+        assert_eq!(
+            guarded
+                .call(request("PUT"))
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            201
+        );
+        assert!(contents(&dir).contains("\"state\":\"ambiguous\""));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn fake(calls: Arc<AtomicUsize>, status: u16, error: bool) -> FakeService {
@@ -408,6 +435,7 @@ mod tests {
         let guarded = JournalService {
             inner: HttpClient::new(connector.0),
             journal,
+            force_ambiguous: false,
         };
         let (addr, server) = redirect_server();
         let mut req = request("PUT");
@@ -611,6 +639,7 @@ mod tests {
             .with_http_connector(JournalConnector {
                 inner: Arc::new(FakeConnector(calls.clone())),
                 journal,
+                force_ambiguous: false,
             })
             .build()
             .unwrap();
@@ -716,6 +745,7 @@ mod tests {
             let guarded = JournalService {
                 inner: HttpClient::new(OneShotConnector::new(true).unwrap().0),
                 journal,
+                force_ambiguous: false,
             };
             let mut req = request("PUT");
             *req.uri_mut() = format!(
