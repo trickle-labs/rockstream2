@@ -35,23 +35,49 @@ disposable-test or nonproduction designation; mere uniqueness or access does
 not establish that scope. If none is identifiable, stop rather than choose a
 production target. Create a fresh,
 uniquely named and tagged `rockstream-g02` resource group and storage account;
-never reuse or delete an existing account, group, or unrelated data. Use a
-unique container/prefix, scoped short-lived identity and least privilege.
+never delete an existing account, group, or unrelated data. Reuse an account
+and container only as authorized below. Use a unique container/prefix and,
+except for the explicitly authorized account key below, a scoped short-lived
+identity and least privilege.
+
+For the owner-designated G0.2 test account `grovetest2` in resource group
+`grove`, the owner separately authorizes use of the existing `rockstream-two`
+container and an account access key. This exception applies only to that test
+account and container. The key grants account-wide data access; it does not
+provide container-scoped isolation or management-plane access. Use a unique
+run prefix enforced at the storage boundary, never delete the account or
+container, and delete only objects created under that run prefix. Keep the key
+in a private, untracked local file, never print it or include it in commands,
+logs, artifacts or repository files; remove the local copy after the campaign.
+Confirm the test-only scope, actual account configuration, cost visibility and
+the independent, prefix-scoped cleanup watchdog before billable probe runs.
+The owner may rotate the key after the campaign; do not rotate it autonomously
+because other clients could depend on it.
 
 The default authorization is a maximum **USD 25 estimated total** for this G0.2
 campaign, including storage, requests, compute and network, with a 24-hour
-maximum resource lifetime. Before creation record the pricing assumptions,
-request/byte/workload caps, timeouts, resource identities and cleanup owner;
+maximum lifetime for campaign resources or the owner-designated run prefix.
+Before creation record the pricing assumptions, request/byte/workload caps,
+timeouts, resource identities and cleanup owner;
 stop before estimated cost reaches the limit or a cap is exhausted. [Azure Cost
 Management budgets](https://learn.microsoft.com/en-us/azure/cost-management/tutorial-acm-create-budgets)
 are delayed alerts, not hard spending stops: use explicit
 workload limits and an independent automatic cleanup watchdog as well, and
-do not claim a guaranteed billing ceiling. Before creating billable resources,
-verify the watchdog can delete only this run's tagged resources after expiry,
-including if the test process stops. Delete them promptly after the run or on
-failure, verify deletion, and preserve cleanup and final cost evidence. If
-access, cost visibility or dependable scoped cleanup is unavailable, record the
-blocker and continue independent work; do not create resources speculatively.
+do not claim a guaranteed billing ceiling. Before creating billable resources
+or writing campaign data,
+verify the watchdog deletes only this run's tagged resources or, for the
+owner-designated account, objects under the exact run prefix after expiry even
+if the test process stops. For the owner-designated account key, the prefix
+restriction is enforced by software, not by credential permissions: test exact
+run-prefix boundaries including adversarial sibling prefixes and verify an
+independent watchdog drill after the test process is killed. Before writing,
+inspect versioning, soft deletion, immutability and leases; prove bounded
+cleanup of all created versions or refuse configurations that cannot meet the
+lifetime and cost limits. Delete campaign resources or the run prefix promptly
+after the run or on failure, verify deletion, and record retained versions,
+retained-byte charges, cleanup and final cost evidence. If access, cost
+visibility or dependable cleanup is unavailable, record the blocker and
+continue independent work; do not create resources speculatively.
 Never put credentials in the repository, issue, PR or logs. The local
 [Silo probe](https://github.com/trickle-labs/rockstream2/pull/18) remains a
 diagnostic; real Azure evidence and the existing rubric still govern G0.2.
