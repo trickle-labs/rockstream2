@@ -1,6 +1,6 @@
 use crate::count::{CountingStore, Counts};
 use futures_util::StreamExt;
-use slatedb::object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode};
+use slatedb::object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
 use slatedb::{Db, WriteBatch};
 use std::{
     error::Error,
@@ -75,24 +75,7 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
                 overlay.clear();
             }
         } else {
-            let mut batch = WriteBatch::new();
-            batch.put(format!("cut/{cut}"), value.as_bytes());
-            batch.put(b"_meta/applied_cut", value.as_bytes());
-            db.write(batch).await?.await_durable().await?;
-            let mode = match root_version.take() {
-                Some(v) => PutMode::Update(v),
-                None => PutMode::Create,
-            };
-            root_version = Some(
-                store
-                    .put_opts(
-                        &Path::from(format!("{name}/root")),
-                        value.clone().into(),
-                        mode.into(),
-                    )
-                    .await?
-                    .into(),
-            );
+            root_version = Some(write_history_cut(&db, &store, name, cut, root_version).await?);
         }
     }
     assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
@@ -187,6 +170,117 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
         "multipart payloads not measured"
     );
     println!("SYNTHETIC layout={name} updates=32 object_put_calls={puts} object_put_success={put_ok} attempted_put_bytes={} successful_put_bytes={} object_get_calls={gets} object_get_success={get_ok} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts=0", counts.put_bytes.load(Ordering::Relaxed), counts.put_ok_bytes.load(Ordering::Relaxed), counts.get_range_bytes.load(Ordering::Relaxed), counts.lists.load(Ordering::Relaxed), counts.deletes.load(Ordering::Relaxed), counts.copies.load(Ordering::Relaxed));
+    Ok(())
+}
+
+async fn write_history_cut(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    cut: u32,
+    previous: Option<UpdateVersion>,
+) -> Result<UpdateVersion, Box<dyn Error>> {
+    stage_history_cut(db, cut).await?;
+    publish_history_cut(store, name, cut, previous).await
+}
+
+async fn stage_history_cut(db: &Db, cut: u32) -> Result<(), Box<dyn Error>> {
+    let value = cut.to_string();
+    let mut batch = WriteBatch::new();
+    batch.put(format!("cut/{cut}"), value.as_bytes());
+    batch.put(b"_meta/applied_cut", value.as_bytes());
+    db.write(batch).await?.await_durable().await?;
+    Ok(())
+}
+
+async fn publish_history_cut(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    cut: u32,
+    previous: Option<UpdateVersion>,
+) -> Result<UpdateVersion, Box<dyn Error>> {
+    let mode = previous.map_or(PutMode::Create, PutMode::Update);
+    Ok(store
+        .put_opts(
+            &Path::from(format!("{name}/root")),
+            cut.to_string().into(),
+            mode.into(),
+        )
+        .await?
+        .into())
+}
+
+pub async fn history_crash(
+    store: Arc<dyn ObjectStore>,
+    post_cas: bool,
+) -> Result<(), Box<dyn Error>> {
+    let name = "synthetic-history";
+    let db = Db::open(format!("{name}/index"), store.clone()).await?;
+    let mut version = None;
+    for cut in 1..=26 {
+        version = Some(write_history_cut(&db, &store, name, cut, version).await?);
+    }
+    stage_history_cut(&db, 27).await?;
+    if post_cas {
+        publish_history_cut(&store, name, 27, version).await?;
+    }
+    println!("READY");
+    io::stdout().flush()?;
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+pub async fn history_crash_recover(
+    store: Arc<dyn ObjectStore>,
+    expected: u32,
+    bad: bool,
+) -> Result<(), Box<dyn Error>> {
+    let name = "synthetic-history";
+    if expected != 26 && expected != 27 {
+        return Err("invalid expected cut".into());
+    }
+    let path = Path::from(format!("{name}/root"));
+    let result = store.get(&path).await?;
+    let mut version = UpdateVersion {
+        e_tag: result.meta.e_tag.clone(),
+        version: result.meta.version.clone(),
+    };
+    let body = result.bytes().await?;
+    let root: u32 = std::str::from_utf8(&body)?.parse()?;
+    if root != expected {
+        return Err("wrong published cut after crash".into());
+    }
+    let db = Db::open(format!("{name}/index"), store.clone()).await?;
+    let selected = if bad { 27 } else { root };
+    let value = db
+        .get(format!("cut/{selected}"))
+        .await?
+        .ok_or("missing selected value")?;
+    if value.as_ref() != expected.to_string().as_bytes() {
+        return Err("negative-control: unpublished history became visible".into());
+    }
+    if db.get("cut/27").await?.as_deref() != Some(b"27".as_slice())
+        || db.get("_meta/applied_cut").await?.as_deref() != Some(b"27".as_slice())
+    {
+        return Err("durable staged cut missing".into());
+    }
+    if bad {
+        return Err("negative-control unexpectedly matched".into());
+    }
+    if expected == 26 {
+        version = publish_history_cut(&store, name, 27, Some(version)).await?;
+    }
+    write_history_cut(&db, &store, name, 28, Some(version)).await?;
+    db.close().await?;
+    let reopened = Db::open(format!("{name}/index"), store.clone()).await?;
+    if reopened.get("cut/28").await?.as_deref() != Some(b"28".as_slice())
+        || reopened.get("_meta/applied_cut").await?.as_deref() != Some(b"28".as_slice())
+        || store.get(&path).await?.bytes().await?.as_ref() != b"28"
+    {
+        return Err("writable progress was not durable".into());
+    }
+    reopened.close().await?;
+    println!("PURE-HISTORY-RECOVERED visible={expected} progressed=28");
     Ok(())
 }
 

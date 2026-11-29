@@ -205,6 +205,20 @@ def slate_recovery(binary):
     expect((recovered.returncode, recovered.stdout), (0, b"HISTORY-RECOVERED\n"), f"history recovery: {recovered.stderr!r}")
     mutant = recover("history-crash-bad", "w1g-history-bad")
     expect_negative(mutant, b"negative-control: missing history replay", "history replay negative control was not detected")
+    kill_at_ready("pure-crash-pre", "pure-crash-before-cas")
+    mutant = recover("pure-crash-before-cas", "pure-crash-pre-bad")
+    expect_negative(mutant, b"negative-control: unpublished history became visible",
+                    "unpublished staged value was not detected")
+    recovered = recover("pure-crash-before-cas", "pure-crash-pre-recover")
+    expect((recovered.returncode, recovered.stdout), (0, b"PURE-HISTORY-RECOVERED visible=26 progressed=28\n"),
+           f"pure pre-CAS recovery: {recovered.stderr!r}")
+    kill_at_ready("pure-crash-post", "pure-crash-after-cas")
+    mutant = recover("pure-crash-after-cas", "pure-crash-pre-recover")
+    expect_negative(mutant, b"wrong published cut after crash",
+                    "post-CAS recovery accepted the prior cut")
+    recovered = recover("pure-crash-after-cas", "pure-crash-post-recover")
+    expect((recovered.returncode, recovered.stdout), (0, b"PURE-HISTORY-RECOVERED visible=27 progressed=28\n"),
+           f"pure post-CAS recovery: {recovered.stderr!r}")
     metrics = recover("synthetic", "synthetic")
     if metrics.returncode != 0 or metrics.stdout.count(b"SYNTHETIC layout=") != 2:
         raise AssertionError(f"synthetic experiment failed: {metrics.stdout!r} {metrics.stderr!r}")
