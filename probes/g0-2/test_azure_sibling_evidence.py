@@ -53,7 +53,7 @@ class SiblingTests(unittest.TestCase):
                                 "delete_request_id": REQUEST, "delete_client_request_id": REQUEST, "verification_request_id": REQUEST}}
         for phase, value in (("before", first), ("after", final)):
             path = self.directory / f"{RUN}.cutoff-{phase}.json"
-            path.write_text(json.dumps(value))
+            path.write_bytes(_encoded(value))
             path.chmod(0o600)
         self.now += dt.timedelta(seconds=1)
         return before
@@ -79,6 +79,19 @@ class SiblingTests(unittest.TestCase):
             self.assertNotIn("fake.owner.token", path.read_text())
         self.assertNotIn("sig=", repr(self.token_read.call_args_list))
         self.assertEqual(after["cutoff_job"]["job_name"], self.job_name)
+
+        self.assertEqual(after["target_witness_sha256"], {
+            phase: hashlib.sha256((self.directory / f"{RUN}.{phase}.json").read_bytes()).hexdigest()
+            for phase in ("cutoff-before", "cutoff-after")
+        })
+
+    def test_after_rejects_noncanonical_target_before_owner_read(self):
+        self.prepare()
+        path = self.directory / f"{RUN}.cutoff-before.json"
+        path.write_text(json.dumps(json.loads(path.read_text()), indent=2))
+        with self.assertRaisesRegex(Inconclusive, "noncanonical target witness"):
+            self.sibling("after")
+        self.head.assert_called_once()
 
     def test_missing_ambiguous_and_changed_container_are_inconclusive(self):
         for item in (response(404, "ContainerNotFound"), response(403), response(200, etag=None),
@@ -110,11 +123,11 @@ class SiblingTests(unittest.TestCase):
         saved = json.loads(path.read_text())
         bad = json.loads(path.read_text())
         bad["cutoff_job"]["job_name"] = "different"
-        path.write_text(json.dumps(bad))
+        path.write_bytes(_encoded(bad))
         path.chmod(0o600)
         with self.assertRaises(Inconclusive):
             self.sibling("after")
-        path.write_text(json.dumps(saved))
+        path.write_bytes(_encoded(saved))
         path.chmod(0o600)
         self.assertEqual(self.head.call_count, 1)
         self.plan["blob"]["link_id"] = REQUEST
@@ -135,7 +148,7 @@ class SiblingTests(unittest.TestCase):
         path = self.directory / f"{RUN}.cutoff-after.json"
         for bad in ([], None, "bad"):
             with self.subTest(bad=bad):
-                path.write_text(json.dumps(bad))
+                path.write_bytes(_encoded(bad))
                 path.chmod(0o600)
                 with self.assertRaises(Inconclusive):
                     self.sibling("after")

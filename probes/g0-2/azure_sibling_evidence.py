@@ -80,8 +80,13 @@ def run(phase, registration_dir, run_id, plan, now):
             job = None
         else:
             prior = json_payload(private_bytes(directory, f"{run_id}.sibling-before.json", MAX_PRIVATE_BYTES))
-            first = json_payload(private_bytes(directory, f"{run_id}.cutoff-before.json", MAX_PRIVATE_BYTES))
-            final = json_payload(private_bytes(directory, f"{run_id}.cutoff-after.json", MAX_PRIVATE_BYTES))
+            target_bytes = {
+                phase: private_bytes(directory, f"{run_id}.{phase}.json", MAX_PRIVATE_BYTES)
+                for phase in ("cutoff-before", "cutoff-after")
+            }
+            first, final = (json_payload(target_bytes[phase]) for phase in ("cutoff-before", "cutoff-after"))
+            require(_encoded(first) == target_bytes["cutoff-before"]
+                    and _encoded(final) == target_bytes["cutoff-after"], "noncanonical target witness receipt")
             intent_before = json_payload(private_bytes(directory, f"{run_id}.cutoff-before.intent", MAX_PRIVATE_BYTES))
             intent_after = json_payload(private_bytes(directory, f"{run_id}.cutoff-after.intent", MAX_PRIVATE_BYTES))
             require(all(isinstance(value, dict) for value in (prior, first, final, intent_before, intent_after)),
@@ -117,6 +122,9 @@ def run(phase, registration_dir, run_id, plan, now):
                   "observation": observation, "observed_at": stamp(now())}
         if job is not None:
             report["cutoff_job"] = job
+            report["target_witness_sha256"] = {
+                phase: hashlib.sha256(raw).hexdigest() for phase, raw in target_bytes.items()
+            }
         _create(directory, prefix + ".json", _encoded(report))
         return report
     finally:

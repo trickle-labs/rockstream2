@@ -65,7 +65,8 @@ python3 probes/g0-2/azure_sibling_evidence.py after PRIVATE_REGISTRATION_DIRECTO
 ```
 
 The second observation checks the sealed local witness and schedule linkage,
-requires the same ETag and records the exact completed job. Missing, changed,
+requires the same ETag and records the exact completed job and SHA-256
+digests of the two canonical target receipts it validated. Missing, changed,
 unauthorized, ambiguous or late reads are inconclusive. It trusts the same
 exclusively controlled private registration directory as the witness; it does
 not independently re-fetch the completed job. Keep the account, registration,
@@ -78,3 +79,27 @@ a maximum of four Blob dispatches and two fixed 22-byte request bodies, alongsid
 the independently budgeted cleanup and control-plane reads. Preserve any
 partial run as inconclusive. Use a fresh authorized scope for a new trial.
 Collect the sibling-control, finalizer, and retained-cost evidence before qualification. The full writer remains gated.
+
+## Join the completed trial evidence
+
+After the paired sibling observation and finalizer complete, run the read-only
+join from the same owner terminal and verified source checkout.
+
+```sh
+python3 probes/g0-2/azure_containment_evidence.py \
+  PRIVATE_REGISTRATION_DIRECTORY RUN_ID owner-plan.json SCHEDULED_FINALIZER_JOB_NAME
+```
+
+The join uses the generated target and sibling receipts in the pinned private
+registration directory. It matches the target receipt bytes to the sibling
+record, verifies their run, frozen plan, primary endpoint and ordered Blob
+cutoff job, then invokes the live finalizer verifier itself to check the
+named job and typed ARM absence. Keep the directory under exclusive owner
+control. A complete join writes `RUN_ID.containment.json` once, with hashes of
+the input receipts and the finalizer observation. An inconclusive result prints
+a scoped diagnostic. Treat any partial file left by a write or sync failure as
+inconclusive and preserve it under the same owner protection.
+
+The joined receipt covers containment of this disposable trial. Keep the
+campaign's own authorization, live checks, actual costs and measurements with
+the existing qualification evidence.
