@@ -495,9 +495,9 @@ be recorded in an independently durable immutable campaign record before any
 reservation, and supplied again after restart; a missing or changed anchor is
 inconclusive.
 
-The primitive never launches workers. A future supervisor must durably mark each
-reservation in progress before attempting it and launch only after reservation
-returns successfully. It must treat an interrupted or failed reservation as
+The primitive does not launch workers. Launchers durably mark each reservation
+in progress before attempting it and launch only after reservation succeeds.
+They treat an interrupted or failed reservation as
 consumed even if its partially written ticket disappears after a machine crash:
 the ticket is not guaranteed durable until both file and directory fsync succeed.
 The directory must remain private, bound to the same inode, and protected from
@@ -518,6 +518,11 @@ scheduled; the result explicitly marks the schedule unverified. This is a local
 process integration test, not a SAS launcher, a host-loss test, a cleanup service,
 or authorization for an Azure operation. The same protected directory and
 independently durable campaign anchor assumptions above still apply.
+
+The [owner Azure launcher](SAS_WRITER.md) admits one fixed serialized baseline
+using protected inputs, current provider readback, and prior containment and
+cost evidence. The other probe modes remain local or behind their existing
+shared-key interface. Cloud results require a separate live run.
 
 The primitive does not allocate cleanup automatically; the frozen plan must
 include disjoint writer and cleanup allowances. Independent scheduled cleanup,
