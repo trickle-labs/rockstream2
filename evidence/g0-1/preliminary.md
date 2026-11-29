@@ -1,10 +1,13 @@
 # G0.1 preliminary evidence
 
-**Verdict: inconclusive.** The implementation and bounded checks below are
-reviewable. The integration observations below do not establish a reliable
-queue-inclusive CI duration under five minutes, and the human review of the
-completed milestone is still pending. This record does not
-unlock G1, mark G0 complete, or change branch protection. Apply the acceptance criteria in
+**Initial verdict: inconclusive.** The implementation and bounded checks below
+were reviewable, but the integration observations did not establish a reliable
+queue-inclusive CI duration under five minutes. The human review of the completed
+milestone remains separate. The owner subsequently removed ordinary-PR sample
+completion and timing objective attainment from the G0.1 and G1 prerequisites.
+The queue-inclusive timing objective and its measurement remain; no timing
+pass is claimed. This scope change does not itself decide G0.1, unlock G1, mark
+G0 complete, or change branch protection. Apply the current criteria in
 [qualification](../../docs/planning/qualification.md#g0-feasibility-decisions).
 
 ## Main integration observations

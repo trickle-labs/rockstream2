@@ -75,7 +75,7 @@ not a storage-layout choice or qualification of the G0 milestone, G2, a
 provider, or a release. Human review of the completed milestone remains
 separate.
 
-## G0.1 observation (inconclusive)
+## Initial G0.1 observation (inconclusive)
 
 The initial workspace, frozen W1-G fixture, independent batch and PostgreSQL
 checks, negative controls, and seeded donor register are available for review.
@@ -85,3 +85,11 @@ approve the implementation or unlock G1. Successful checks on actual main
 integration revisions are now recorded alongside a queue-inclusive timing
 miss; G0.4 remains required, and the human reviews the completed milestone.
 This observation does not change the decisions or invariants in this ADR.
+
+The owner subsequently removed ordinary-PR timing-sample completion and timing
+objective attainment from the G0.1 and G1 prerequisites. Successful local and
+exact-integration CI checks, the independent oracle, negative controls and
+independent review remain required. The existing queue-inclusive CI timing
+objective remains an objective, with measurement and investigation continuing
+as traffic permits; it is not claimed to have passed. This scope change does
+not itself decide G0.1 or change the historical observations.

@@ -14,8 +14,8 @@ integrates this plan into `main`. Record that PR number, `merged_at`, and its
 GitHub-reported merge commit before collecting. The planned observation window
 is the next 14 elapsed days, half-open from `merged_at` to the same UTC time 14
 days later. Independent review may assess available evidence earlier; this
-observation runs alongside other work and adds no fixed waiting period or new
-release barrier.
+observation runs alongside other work; completing the sample or attaining the
+timing objective is not a prerequisite for the G0.1 decision or G1.
 Record every `pull_request`-triggered Fast checks run created in the window,
 including runs on PRs opened earlier, and every attempt of those runs. Do not
 manufacture PRs or rerun checks for this study. After the window closes, allow
