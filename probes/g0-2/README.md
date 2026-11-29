@@ -17,6 +17,26 @@ policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
 still apply, including predeclared budgets and independent cleanup. This adapter
 does not provide a watchdog, cleanup, cost accounting, or resource verification.
 
+The Azure diagnostic store currently rejects copy and rename operations with
+`NotSupported` before sending a request. This intentionally blocks Azure runs of
+copy-dependent modes, including the synthetic instrumentation copy and some
+SlateDB checkpoint/WAL clone paths; Silo retains its normal copy behavior. The
+restriction avoids interpreting an Azure `202/pending` copy as completed or
+retrying an already-started copy. It does not cancel previously accepted copies,
+settle ordinary in-flight writes, provide the independent watchdog or make Azure
+runs safe. A local fake-transport regression exercises the actual SlateDB Admin
+retry path and the pre-dispatch rejection without contacting Azure:
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test copy_retry
+```
+
+The regression shows that a hypothetical post-response `Unknown` error is not
+retried by the object-store HTTP layer but is retried by SlateDB's Admin layer.
+Its pre-dispatch `NotSupported` control is truthful because nothing was sent; it
+must not be used to relabel an already-accepted pending copy. This is a bounded
+local test, not provider conformance or cleanup evidence.
+
 Run `python3 probes/g0-2/silo_smoke.py` with Python 3, Docker and a curl build
 supporting `--aws-sigv4`. Docker must be running and localhost port 19020 must
 be free. The script pulls the pinned Silo image if necessary, starts a disposable
