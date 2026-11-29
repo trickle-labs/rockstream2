@@ -8,6 +8,8 @@ from azure_preflight import require
 from worker_allotments import MAX_U64, _number, validate_plan
 
 USD_LIMIT_MICRO = 25_000_000
+# Blob delete/readback, ARM group/account checks and independent readbacks.
+MIN_CLEANUP_ATTEMPTS = 8
 COMPONENTS = ("worker_requests", "cleanup_requests", "storage", "compute", "ingress", "egress", "other")
 
 
@@ -36,6 +38,9 @@ def validate_serialized_budget(plan, budget):
     component must include all previous spend or estimates in this campaign;
     the USD 25 allowance is not renewed per worker. This validator checks
     declared bounds, not real charges, identity, or actual cleanup execution.
+    Eight cleanup attempts cover only the successful Blob and ARM disposal and
+    independent readback sequence; retries, Automation and MSI tokens, and
+    control-plane preflight and billing reads need separate cost headroom.
     """
     validate_plan(plan)
     require(plan["version"] == 2 and len(plan["workers"]) == 1, "single version-2 worker required")
@@ -48,7 +53,8 @@ def validate_serialized_budget(plan, budget):
             "budget does not match worker plan")
     cleanup = budget["cleanup"]
     require(isinstance(cleanup, dict) and set(cleanup) == {"attempts", "body_bytes", "response_bytes"}
-            and all(_positive(value) for value in cleanup.values()), "invalid cleanup allotment")
+            and all(_positive(value) for value in cleanup.values())
+            and cleanup["attempts"] >= MIN_CLEANUP_ATTEMPTS, "invalid cleanup allotment")
     require(all(_positive(worker[name]) for name in ("attempts", "body_bytes", "response_bytes_per_attempt")),
             "worker allotment must be positive")
     worker_response = _multiply(worker["attempts"], worker["response_bytes_per_attempt"])

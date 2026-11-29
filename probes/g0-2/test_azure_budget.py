@@ -10,11 +10,11 @@ WORKER = "68c82e68-a4da-4d78-8a50-b4a8c40bcdd9"
 
 
 def example():
-    plan = {"version": 2, "run_id": RUN, "max_attempts": 12, "max_body_bytes": 150,
+    plan = {"version": 2, "run_id": RUN, "max_attempts": 18, "max_body_bytes": 150,
             "max_response_bytes": 450, "workers": [{"id": WORKER, "attempts": 10, "body_bytes": 100,
                                                        "response_bytes_per_attempt": 40}]}
     budget = {"version": 1, "run_id": RUN, "worker_id": WORKER,
-              "cleanup": {"attempts": 2, "body_bytes": 50, "response_bytes": 50},
+              "cleanup": {"attempts": 8, "body_bytes": 50, "response_bytes": 50},
               "estimated_micro_usd": dict.fromkeys(("worker_requests", "cleanup_requests", "storage", "compute", "ingress", "egress", "other"), 100)}
     return plan, budget
 
@@ -97,3 +97,11 @@ class AzureBudgetTests(unittest.TestCase):
         budget["estimated_micro_usd"]["unreviewed"] = 1
         with self.assertRaises(Inconclusive):
             validate_serialized_budget(plan, budget)
+
+    def test_cleanup_requires_at_least_eight_attempts(self):
+        plan, budget = example()
+        budget["cleanup"]["attempts"] = 7
+        with self.assertRaises(Inconclusive):
+            validate_serialized_budget(plan, budget)
+        budget["cleanup"]["attempts"] = 8
+        self.assertEqual(validate_serialized_budget(plan, budget)["estimated_total_micro_usd"], 700)
