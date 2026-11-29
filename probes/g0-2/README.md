@@ -327,8 +327,9 @@ steady-state measurement, billed request count or cloud cost estimate. The
 The Silo run also prepares a fresh pair and launches each cold recovery in a
 separate process with a new temporary working directory, removed afterward.
 Both verify the exact frozen cut-3 rows. The hybrid open clones the registered
-cut-0 checkpoint; its replay validates and applies the first three committed deltas. The
-pure open uses its already materialized versioned index and has no replay phase.
+cut-0 checkpoint; its replay reads and validates the first three committed
+deltas, then writes the final rows and applied-cut marker together in one durable
+batch. The pure open uses its already materialized versioned index and has no replay phase.
 Each reports elapsed time and HTTP counter differences for open, replay, and
 read/validation separately; asynchronous calls can cross phase boundaries. The
 process-local memory and temporary directories are fresh, but the shared Silo
