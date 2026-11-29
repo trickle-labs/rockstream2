@@ -5,12 +5,10 @@ use slatedb::{
     object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion},
     Db, WriteBatch,
 };
-use std::{
-    collections::BTreeMap,
-    error::Error,
-    io::{self, Write},
-    sync::Arc,
-};
+use std::{collections::BTreeMap, error::Error, sync::Arc};
+
+#[cfg(not(test))]
+use std::io::{self, Write};
 
 #[cfg(test)]
 use slatedb::object_store::memory::InMemory;
@@ -18,6 +16,17 @@ use slatedb::object_store::memory::InMemory;
 type Rows = BTreeMap<String, String>;
 
 const PURE_ATTEMPTS: [&str; 4] = ["attempt-1", "attempt-2", "attempt-3", "attempt-4"];
+
+#[derive(Debug)]
+struct UnretainedHistoryCut;
+
+impl std::fmt::Display for UnretainedHistoryCut {
+    fn fmt(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        output.write_str("invalid or unretained history cut")
+    }
+}
+
+impl Error for UnretainedHistoryCut {}
 
 fn fixture() -> Result<BTreeMap<u8, Rows>, Box<dyn Error>> {
     let mut cuts = BTreeMap::<u8, Rows>::new();
@@ -128,8 +137,11 @@ async fn read_cut(
         .ok_or("invalid history root")?;
     let upper: usize = upper.parse()?;
     let attempts: Vec<_> = attempts.split(',').collect();
-    if upper == 0 || upper > 4 || attempts.len() != upper || cut == 0 || cut > upper {
-        return Err("invalid or unretained history cut".into());
+    if upper == 0 || upper > 4 || attempts.len() != upper {
+        return Err("invalid history root".into());
+    }
+    if cut == 0 || cut > upper {
+        return Err(UnretainedHistoryCut.into());
     }
     read_attempt(db, attempts[cut - 1]).await
 }
@@ -164,6 +176,7 @@ async fn publish_pure_history(
         .into())
 }
 
+#[cfg(not(test))]
 pub(crate) async fn crash_pure_w1g(
     store: Arc<dyn ObjectStore>,
     after_publication: bool,
@@ -187,6 +200,7 @@ pub(crate) async fn crash_pure_w1g(
     Ok(())
 }
 
+#[cfg(not(test))]
 pub(crate) async fn recover_pure_w1g(
     store: Arc<dyn ObjectStore>,
     visible: u8,
@@ -200,7 +214,8 @@ pub(crate) async fn recover_pure_w1g(
         e_tag: root.meta.e_tag.clone(),
         version: root.meta.version.clone(),
     };
-    if root.bytes().await?.as_ref() != root_body(&PURE_ATTEMPTS[..usize::from(visible)]).as_bytes() {
+    if root.bytes().await?.as_ref() != root_body(&PURE_ATTEMPTS[..usize::from(visible)]).as_bytes()
+    {
         return Err("wrong published W1-G cut after crash".into());
     }
     let expected = fixture()?;
@@ -214,17 +229,23 @@ pub(crate) async fn recover_pure_w1g(
     if staged != expected[&3] {
         return Err("durable staged W1-G attempt differs after crash".into());
     }
+    let generated = transaction_results(include_str!("../../../../fixtures/w1g/transactions.csv"))?;
     if visible == 2 {
         if ignore_root && staged != expected[&visible] {
             return Err("negative-control: unpublished W1-G history became visible".into());
         }
-        if ignore_root || read_cut(&db, &store, 3).await.is_ok() {
-            return Err("unpublished W1-G cut was not excluded".into());
+        if ignore_root {
+            return Err("negative-control unexpectedly matched".into());
+        }
+        match read_cut(&db, &store, 3).await {
+            Err(error) if error.is::<UnretainedHistoryCut>() => {}
+            Err(error) => return Err(error),
+            Ok(_) => return Err("unpublished W1-G cut was not excluded".into()),
         }
         version = publish_pure_history(store.as_ref(), &PURE_ATTEMPTS[..3], Some(version)).await?;
     }
     // The cut-3 attempt is already durable in both cases. Recovery stages only cut 4.
-    stage(&db, PURE_ATTEMPTS[3], &expected[&4]).await?;
+    stage(&db, PURE_ATTEMPTS[3], &generated[&4]).await?;
     publish_pure_history(store.as_ref(), &PURE_ATTEMPTS, Some(version)).await?;
     db.close().await?;
 
@@ -284,6 +305,33 @@ async fn read_hybrid_cut(
         }
     }
     Ok(rows)
+}
+
+#[tokio::test]
+async fn unpublished_cut_is_distinct_from_root_failures() -> Result<(), Box<dyn Error>> {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let db = Db::open("pure-history/index", store.clone()).await?;
+    assert!(!read_cut(&db, &store, 3)
+        .await
+        .unwrap_err()
+        .is::<UnretainedHistoryCut>());
+
+    let path = Path::from("pure-history/root");
+    store.put(&path, "2:attempt-1".into()).await?;
+    assert!(!read_cut(&db, &store, 3)
+        .await
+        .unwrap_err()
+        .is::<UnretainedHistoryCut>());
+
+    store
+        .put(&path, root_body(&PURE_ATTEMPTS[..2]).into())
+        .await?;
+    assert!(read_cut(&db, &store, 3)
+        .await
+        .unwrap_err()
+        .is::<UnretainedHistoryCut>());
+    db.close().await?;
+    Ok(())
 }
 
 #[tokio::test]
@@ -492,9 +540,8 @@ async fn exercise_layouts(
             assert!(read_cut(&db, &store, 3).await.is_err());
         }
         attempts.push(attempt);
-        root_version = Some(
-            publish_pure_history(store.as_ref(), &attempts, root_version.take()).await?,
-        );
+        root_version =
+            Some(publish_pure_history(store.as_ref(), &attempts, root_version.take()).await?);
         if cut == 1 {
             stale_version = root_version.clone();
         }
