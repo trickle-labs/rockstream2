@@ -23,7 +23,38 @@ Silo is for local development, CI and bounded fault/latency injection. Run the s
 
 While obtaining scoped access, continue G1 when its own foundation prerequisites pass and extend disposable G0.2 probes, including equivalent candidate representations, negative controls and crash/recovery tests. Do not lock a layout, merge dependent G2 implementation or qualify a cloud profile using local evidence alone. On real Azure, complete the full G0.2 rubric: serialized one-operation-per-CAS metadata baseline, conditional create/update and lost-response reconciliation, sequential round trips, exact equivalent candidate work and complete costs, bounded overlays/trailing state, post-publication and mid-apply process kill/reopen, retained-cut lookup, and cold recovery. Batching/paging still require ADR 0014's measured triggers. Record real request charges and relevant compute/network/retained-state cost under the chosen pricing configuration; preserve inconclusive runs.
 
-Before execution supply a named disposable resource/container, temporary least-privilege credentials via a trusted environment, explicit spend/time limits, workload/size limits and cleanup ownership. Never put credentials in the repository, issue, PR or logs; no production resources or privileged operations. The owner has confirmed availability, not provisioned access or spend authorization. G0.2 remains blocked for real-cloud runs until the resource, scoped access and budgets exist; the existing [issue #16](https://github.com/trickle-labs/rockstream2/issues/16) and [local probe PR #18](https://github.com/trickle-labs/rockstream2/pull/18) remain the implementation/evidence lane.
+## Autonomous disposable test authority
+
+For G0.2 the owner authorizes an agent to provision, use and delete only its
+own disposable Azure test resources without further per-step approval. Prefer
+Norway East with Standard GPv2 Hot ZRS and the primary endpoint; if unavailable,
+select an available European region with the same ZRS profile and record why.
+LRS is a separately named weaker diagnostic, not a substitute for the default
+zone-loss envelope. Select an unambiguous enabled subscription with a verified
+disposable-test or nonproduction designation; mere uniqueness or access does
+not establish that scope. If none is identifiable, stop rather than choose a
+production target. Create a fresh,
+uniquely named and tagged `rockstream-g02` resource group and storage account;
+never reuse or delete an existing account, group, or unrelated data. Use a
+unique container/prefix, scoped short-lived identity and least privilege.
+
+The default authorization is a maximum **USD 25 estimated total** for this G0.2
+campaign, including storage, requests, compute and network, with a 24-hour
+maximum resource lifetime. Before creation record the pricing assumptions,
+request/byte/workload caps, timeouts, resource identities and cleanup owner;
+stop before estimated cost reaches the limit or a cap is exhausted. [Azure Cost
+Management budgets](https://learn.microsoft.com/en-us/azure/cost-management/tutorial-acm-create-budgets)
+are delayed alerts, not hard spending stops: use explicit
+workload limits and an independent automatic cleanup watchdog as well, and
+do not claim a guaranteed billing ceiling. Before creating billable resources,
+verify the watchdog can delete only this run's tagged resources after expiry,
+including if the test process stops. Delete them promptly after the run or on
+failure, verify deletion, and preserve cleanup and final cost evidence. If
+access, cost visibility or dependable scoped cleanup is unavailable, record the
+blocker and continue independent work; do not create resources speculatively.
+Never put credentials in the repository, issue, PR or logs. The local
+[Silo probe](https://github.com/trickle-labs/rockstream2/pull/18) remains a
+diagnostic; real Azure evidence and the existing rubric still govern G0.2.
 
 ## Consequences and qualification
 
