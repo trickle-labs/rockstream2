@@ -45,7 +45,8 @@ class InventoryTests(unittest.TestCase):
 
     def test_rejects_outside_duplicate_missing_and_ambiguous(self):
         cases = (blob(self.prefix + "x", "unknown"), blob(self.prefix + "x", "-1"),
-                 blob(self.prefix + "x", 1, "<VersionId>v1</VersionId>"),
+                 blob(self.prefix + "x", 1, "<IsCurrentVersion>false</IsCurrentVersion>"),
+                 blob(self.prefix + "x", "1" * 21),
                  blob(self.prefix + "x", 1, "<HasVersionsOnly>true</HasVersionsOnly>"),
                  blob(self.prefix[:-1] + "-sibling/x"), blob(self.prefix + "x") * 2,
                  blob(self.prefix + "x").replace("<Name>", '<Name Encoded="true">'))
@@ -146,3 +147,8 @@ class InventoryTests(unittest.TestCase):
                                    monotonic=lambda: next(moments))
         self.assertFalse(report["complete_listing"])
         self.assertEqual(report["reason"], "incomplete_inventory")
+
+    def test_historical_version_can_omit_current_marker(self):
+        records = blob(self.prefix + "x", 17, "<VersionId>2026-11-29T10:00:00.0000000Z</VersionId>")
+        entries, _ = self.parse(records)
+        self.assertEqual([(item["state"], item["logical_bytes"]) for item in entries], [("version", 17)])

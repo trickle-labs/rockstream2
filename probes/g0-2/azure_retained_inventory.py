@@ -69,7 +69,7 @@ def parse_page(raw, config, prefix, expected_marker, seen):
         deleted = text_of(blob, "Deleted", False)
         require(current in (None, "true", "false") and deleted in (None, "true", "false")
                 and not (version is not None and snapshot is not None)
-                and (current is None if version is None else bool(version) and current is not None)
+                and (current is None if version is None else bool(version))
                 and (snapshot is None or snapshot) and text_of(blob, "HasVersionsOnly", False) in (None, "false"),
                 "unknown retained state")
         identity = hashlib.sha256(_encoded([name, version, snapshot, deleted])).hexdigest()
@@ -82,11 +82,11 @@ def parse_page(raw, config, prefix, expected_marker, seen):
         if not etag or not modified:
             state, size = "uncommitted_unknown", None
         else:
-            require(length is not None and re.fullmatch(r"[0-9]+", length) and int(length) <= MAX_U64,
+            require(length is not None and re.fullmatch(r"[0-9]{1,20}", length) and int(length) <= MAX_U64,
                     "unknown retained size")
             size = int(length)
             state = ("deleted" if deleted == "true" else "snapshot" if snapshot is not None else
-                     "version" if version is not None and current == "false" else "current")
+                     "version" if version is not None and current != "true" else "current")
         entries.append({"identity_sha256": identity, "state": state, "logical_bytes": size})
     marker = text_of(root, "NextMarker")
     require(len(marker.encode("utf-8")) <= 4096, "continuation too large")
