@@ -138,11 +138,17 @@ async fn read_cut(
 #[tokio::test]
 async fn pure_history_has_its_own_root_and_retained_cuts_after_reopen() -> Result<(), Box<dyn Error>>
 {
+    exercise_pure_history(include_str!("../../../../fixtures/w1g/transactions.csv")).await
+}
+
+async fn exercise_pure_history(transactions: &str) -> Result<(), Box<dyn Error>> {
+    let expected = fixture()?;
+    let generated = transaction_results(transactions)?;
+    if generated != expected {
+        return Err("complete generated W1-G rows differ from frozen results".into());
+    }
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let mut db = Db::open("pure-history/index", store.clone()).await?;
-    let expected = fixture()?;
-    let transactions = include_str!("../../../../fixtures/w1g/transactions.csv");
-    let generated = transaction_results(transactions)?;
     let mut attempts = Vec::new();
     let mut root_version: Option<UpdateVersion> = None;
     let mut stale_version = None;
@@ -219,6 +225,28 @@ async fn pure_history_has_its_own_root_and_retained_cuts_after_reopen() -> Resul
         .to_string()
         .contains("missing published history row"));
     db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn unexpected_generated_region_is_rejected_before_staging() -> Result<(), Box<dyn Error>> {
+    let original = include_str!("../../../../fixtures/w1g/transactions.csv");
+    let anchor = "0,customer,1,2,South,\n";
+    if original.matches(anchor).count() != 1 {
+        return Err("W1-G extra-region mutation target not found exactly once".into());
+    }
+    let changed = original.replacen(
+        anchor,
+        "0,customer,1,2,South,\n0,customer,1,3,East,\n0,order,1,105,3,42\n",
+        1,
+    );
+    let generated = transaction_results(&changed)?;
+    assert_eq!(generated[&1].get("East").map(String::as_str), Some("1,42"));
+    assert!(exercise_pure_history(&changed)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("complete generated W1-G rows differ from frozen results"));
     Ok(())
 }
 

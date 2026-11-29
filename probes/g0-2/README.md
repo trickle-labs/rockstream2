@@ -109,10 +109,10 @@ amplification or cost measurements.
 The standalone pure-history diagnostic applies the W1-G transaction fixture to
 its batch oracle at each complete epoch, then stores the resulting rows in a
 SlateDB instance using separate attempt keys and its own conditional object
-root, without reading hybrid delta objects. It checks all four root-selected
-cuts against the frozen expected results after closing and reopening the database,
-rejects a stale parent and an unpublished cut, and fails on a missing published
-row. Run it with:
+root, without reading hybrid delta objects. It compares each complete generated
+row map to the frozen results before staging, and checks all four root-selected
+cuts after closing and reopening the database. It rejects a stale parent and an
+unpublished cut, and fails on a missing published row. Run it with:
 
 ```sh
 cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test pure_history
@@ -122,10 +122,11 @@ This test uses an in-memory object store in one process and is not in the root
 fast gate. It does not run a real process crash, bound orphan/retained state,
 establish Azure behavior, measure cost, or compare equivalent layouts. A test
 changes a valid transaction and confirms that generated rows differ from the
-frozen expected result; another rejects invalid preimages and a missing epoch.
-Separate manual source mutations of the transaction input, retained-cut selection
-and stale-parent CAS were observed to fail the frozen-result or safety assertions;
-those source mutations are not injected by the test itself.
+frozen expected result; others reject a valid extra output region, invalid
+preimages and a missing epoch. Separate manual source mutations of the transaction
+input, complete-row comparison, retained-cut selection and stale-parent CAS were
+observed to fail the frozen-result or safety checks; those source mutations are
+not injected by the test itself.
 
 The standalone native SlateDB snapshot check uses the W1-G transaction fixture,
 independent batch oracle and frozen results. It retains in-process snapshots at
