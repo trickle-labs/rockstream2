@@ -194,13 +194,140 @@ pub(crate) async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error
     exercise_layouts(
         include_str!("../../../../fixtures/w1g/transactions.csv"),
         store,
+        true,
     )
     .await
+}
+
+pub(crate) async fn validate_idle_cut(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+) -> Result<(), Box<dyn Error>> {
+    match kind {
+        "pure" => {
+            let root = store
+                .get(&Path::from("pure-history/root"))
+                .await?
+                .bytes()
+                .await?;
+            if root.as_ref() != b"4:attempt-1,attempt-2,attempt-3,attempt-4" {
+                return Err("idle pure root mismatch".into());
+            }
+        }
+        "hybrid" => {
+            if db.get("_meta/applied_cut").await?.as_deref() != Some(b"3".as_slice()) {
+                return Err("idle hybrid applied cut mismatch".into());
+            }
+            if db.get("_meta/dirty").await?.is_some() {
+                return Err("idle hybrid index is dirty".into());
+            }
+        }
+        _ => return Err("invalid layout".into()),
+    }
+    let mut rows = Rows::new();
+    let mut scan = db.scan(..).await?;
+    while let Some(entry) = scan.next().await? {
+        let key = std::str::from_utf8(&entry.key)?;
+        let region = match kind {
+            "pure" => match key.strip_prefix("attempt/attempt-3/") {
+                Some(region) => region,
+                None => continue,
+            },
+            "hybrid" if key.starts_with("_meta/") => continue,
+            "hybrid" => key,
+            _ => unreachable!(),
+        };
+        if entry.value.as_ref() != b"-" {
+            rows.insert(
+                region.to_owned(),
+                std::str::from_utf8(&entry.value)?.to_owned(),
+            );
+        }
+    }
+    if rows != fixture()?[&3] {
+        return Err("idle cut-3 rows differ from frozen results".into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn prepare_idle(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
+    exercise_layouts(
+        include_str!("../../../../fixtures/w1g/transactions.csv"),
+        store,
+        false,
+    )
+    .await
+}
+
+pub(crate) async fn cold_open(
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+) -> Result<Db, Box<dyn Error>> {
+    match kind {
+        "pure" => Ok(Db::open("pure-history/index", store.clone()).await?),
+        "hybrid" => {
+            let body = store.get(&Path::from("hybrid/root")).await?.bytes().await?;
+            let fields: Vec<_> = std::str::from_utf8(&body)?.split(':').collect();
+            if fields.len() != 3 || fields[0] != "4" || fields[2].split(',').count() != 4 {
+                return Err("invalid cold hybrid root".into());
+            }
+            let checkpoint = uuid::Uuid::parse_str(fields[1])?;
+            let admin =
+                slatedb::admin::AdminBuilder::new("hybrid/cold-recovered", store.clone()).build();
+            admin
+                .create_clone_builder_from_source(slatedb::admin::CloneSourceSpec::with_checkpoint(
+                    "hybrid/index",
+                    checkpoint,
+                ))
+                .build()
+                .await?;
+            let db = Db::open("hybrid/cold-recovered", store.clone()).await?;
+            if db.get("_meta/applied_cut").await?.is_some()
+                || db.get("_meta/dirty").await?.is_some()
+                || db.get("North").await?.is_some()
+                || db.get("South").await?.is_some()
+            {
+                return Err("cold checkpoint is not the expected empty cut 0".into());
+            }
+            Ok(db)
+        }
+        _ => Err("invalid layout".into()),
+    }
+}
+
+pub(crate) async fn cold_replay(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+) -> Result<(), Box<dyn Error>> {
+    match kind {
+        "pure" => Ok(()),
+        "hybrid" => {
+            let rows = read_hybrid_cut(db, store, 3).await?;
+            if rows != fixture()?[&3] {
+                return Err("cold replay differs from frozen cut 3".into());
+            }
+            let mut batch = WriteBatch::new();
+            for region in ["North", "South"] {
+                if let Some(value) = rows.get(region) {
+                    batch.put(region, value);
+                } else {
+                    batch.delete(region);
+                }
+            }
+            batch.put("_meta/applied_cut", "3");
+            db.write(batch).await?.await_durable().await?;
+            Ok(())
+        }
+        _ => Err("invalid layout".into()),
+    }
 }
 
 async fn exercise_layouts(
     transactions: &str,
     store: Arc<dyn ObjectStore>,
+    test_controls: bool,
 ) -> Result<(), Box<dyn Error>> {
     let expected = fixture()?;
     let generated = transaction_results(transactions)?;
@@ -353,14 +480,16 @@ async fn exercise_layouts(
     assert!(recovered.get("_meta/dirty").await?.is_none());
     assert!(recovered.get("North").await?.is_none());
     assert!(recovered.get("South").await?.is_none());
-    store
-        .put_opts(
-            &Path::from("hybrid/delta/5"),
-            "South=999,999".into(),
-            PutMode::Create.into(),
-        )
-        .await?;
-    assert!(read_hybrid_cut(&recovered, &store, 5).await.is_err());
+    if test_controls {
+        store
+            .put_opts(
+                &Path::from("hybrid/delta/5"),
+                "South=999,999".into(),
+                PutMode::Create.into(),
+            )
+            .await?;
+        assert!(read_hybrid_cut(&recovered, &store, 5).await.is_err());
+    }
     for cut in 1_u8..=4 {
         let pure = read_cut(&db, &store, cut.into()).await?;
         let hybrid_rows = read_hybrid_cut(&recovered, &store, cut.into()).await?;
@@ -392,18 +521,20 @@ async fn exercise_layouts(
         );
     }
     recovered.close().await?;
-    let hybrid = Db::open("hybrid/index", store.clone()).await?;
-    store
-        .put(&Path::from("hybrid/delta/2"), "South=999,999".into())
-        .await?;
-    assert!(read_hybrid_cut(&hybrid, &store, 2)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("digest mismatch"));
-    store.delete(&Path::from("hybrid/delta/2")).await?;
-    assert!(read_hybrid_cut(&hybrid, &store, 2).await.is_err());
-    hybrid.close().await?;
+    if test_controls {
+        let hybrid = Db::open("hybrid/index", store.clone()).await?;
+        store
+            .put(&Path::from("hybrid/delta/2"), "South=999,999".into())
+            .await?;
+        assert!(read_hybrid_cut(&hybrid, &store, 2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("digest mismatch"));
+        store.delete(&Path::from("hybrid/delta/2")).await?;
+        assert!(read_hybrid_cut(&hybrid, &store, 2).await.is_err());
+        hybrid.close().await?;
+    }
     assert_eq!(
         read_cut(&db, &store, 2)
             .await?
@@ -413,14 +544,16 @@ async fn exercise_layouts(
     );
     assert!(read_cut(&db, &store, 4).await?.is_empty());
     assert!(read_cut(&db, &store, 5).await.is_err());
-    let mut corrupt = WriteBatch::new();
-    corrupt.delete("attempt/attempt-2/South");
-    db.write(corrupt).await?.await_durable().await?;
-    assert!(read_cut(&db, &store, 2)
-        .await
-        .unwrap_err()
-        .to_string()
-        .contains("missing published history row"));
+    if test_controls {
+        let mut corrupt = WriteBatch::new();
+        corrupt.delete("attempt/attempt-2/South");
+        db.write(corrupt).await?.await_durable().await?;
+        assert!(read_cut(&db, &store, 2)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("missing published history row"));
+    }
     db.close().await?;
     Ok(())
 }
@@ -439,7 +572,7 @@ async fn unexpected_generated_region_is_rejected_before_staging() -> Result<(), 
     );
     let generated = transaction_results(&changed)?;
     assert_eq!(generated[&1].get("East").map(String::as_str), Some("1,42"));
-    assert!(exercise_layouts(&changed, Arc::new(InMemory::new()))
+    assert!(exercise_layouts(&changed, Arc::new(InMemory::new()), true)
         .await
         .unwrap_err()
         .to_string()
@@ -491,14 +624,71 @@ fn invalid_or_incomplete_transactions_are_rejected() {
 
 #[test]
 fn azure_mode_is_blocked_before_credentials_are_read() {
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
-        .args(["layout-compare", "layout-compare"])
-        .env("ROCKSTREAM_G02_BACKEND", "azure")
-        .env_remove("AZURE_STORAGE_ACCOUNT")
-        .env_remove("AZURE_STORAGE_ACCESS_KEY")
-        .output()
-        .unwrap();
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr)
-        .contains("layout comparison is disabled on Azure until copy completion is safe"));
+    for mode in [
+        "layout-compare",
+        "layout-prepare",
+        "layout-idle",
+        "layout-cold",
+    ] {
+        let result = std::process::Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
+            .args([mode, "layout-idle", "pure"])
+            .env("ROCKSTREAM_G02_BACKEND", "azure")
+            .env_remove("AZURE_STORAGE_ACCOUNT")
+            .env_remove("AZURE_STORAGE_ACCESS_KEY")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr)
+            .contains("layout comparison is disabled on Azure until copy completion is safe"));
+    }
+}
+
+#[tokio::test]
+async fn idle_preparation_retains_published_fixture() -> Result<(), Box<dyn Error>> {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    prepare_idle(store.clone()).await?;
+    let pure = Db::open("pure-history/index", store.clone()).await?;
+    validate_idle_cut(&pure, &store, "pure").await?;
+    let mut bad = WriteBatch::new();
+    bad.put("attempt/attempt-3/East", "999,999");
+    pure.write(bad).await?.await_durable().await?;
+    assert!(validate_idle_cut(&pure, &store, "pure").await.is_err());
+    pure.close().await?;
+    assert!(store.get(&Path::from("hybrid/delta/2")).await.is_ok());
+    let hybrid = Db::open("hybrid/recovered", store.clone()).await?;
+    validate_idle_cut(&hybrid, &store, "hybrid").await?;
+    let mut dirty = WriteBatch::new();
+    dirty.put("_meta/dirty", "1");
+    hybrid.write(dirty).await?.await_durable().await?;
+    assert!(validate_idle_cut(&hybrid, &store, "hybrid").await.is_err());
+    let mut bad = WriteBatch::new();
+    bad.delete("_meta/dirty");
+    bad.put("East", "999,999");
+    hybrid.write(bad).await?.await_durable().await?;
+    assert!(validate_idle_cut(&hybrid, &store, "hybrid").await.is_err());
+    hybrid.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_reopen_checks_frozen_rows_and_rejects_missing_delta() -> Result<(), Box<dyn Error>> {
+    let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+    prepare_idle(store.clone()).await?;
+    for kind in ["pure", "hybrid"] {
+        let db = cold_open(&store, kind).await?;
+        cold_replay(&db, &store, kind).await?;
+        validate_idle_cut(&db, &store, kind).await?;
+        if kind == "hybrid" {
+            db.put("East", "999,999").await?.await_durable().await?;
+            assert!(validate_idle_cut(&db, &store, kind).await.is_err());
+        }
+        db.close().await?;
+    }
+    let missing: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+    prepare_idle(missing.clone()).await?;
+    missing.delete(&Path::from("hybrid/delta/2")).await?;
+    let db = cold_open(&missing, "hybrid").await?;
+    assert!(cold_replay(&db, &missing, "hybrid").await.is_err());
+    db.close().await?;
+    Ok(())
 }

@@ -184,13 +184,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
+    if mode == "synthetic-paired-read"
+        && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    {
+        return Err("paired synthetic read diagnostic is local-only".into());
+    }
     if mode.starts_with("pure-crash")
         && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
     {
         return Err("pure crash diagnostic is local-only".into());
     }
     #[cfg(not(test))]
-    if mode == "layout-compare" && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    if mode.starts_with("layout-")
+        && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
     {
         return Err("layout comparison is disabled on Azure until copy completion is safe".into());
     }
@@ -213,12 +219,104 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
     }
     #[cfg(not(test))]
-    if mode == "layout-compare" {
-        layout_compare::run(isolate_store(store, Path::from(prefix.as_str()))).await?;
-        println!("LAYOUT-COMPARED");
+    if mode == "layout-compare" || mode == "layout-prepare" {
+        let store = isolate_store(store, Path::from(prefix.as_str()));
+        if mode == "layout-prepare" {
+            layout_compare::prepare_idle(store).await?;
+            println!("LAYOUT-PREPARED");
+        } else {
+            layout_compare::run(store).await?;
+            println!("LAYOUT-COMPARED");
+        }
         return Ok(());
     }
-
+    #[cfg(not(test))]
+    if mode == "layout-idle" {
+        let store = isolate_store(store, Path::from(prefix.as_str()));
+        let kind = args.get(3).ok_or("missing layout")?;
+        let path = match kind.as_str() {
+            "pure" => "pure-history/index",
+            "hybrid" => "hybrid/recovered",
+            _ => return Err("invalid layout".into()),
+        };
+        let db = Db::open(path, store.clone()).await?;
+        layout_compare::validate_idle_cut(&db, &store, kind).await?;
+        let before = http_metrics.idle_counts();
+        let start = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let elapsed = start.elapsed().as_millis();
+        let after = http_metrics.idle_counts();
+        let mut delta = [0; 4];
+        for index in 0..delta.len() {
+            delta[index] = after[index]
+                .checked_sub(before[index])
+                .ok_or("idle counter regressed")?;
+        }
+        db.close().await?;
+        println!("LAYOUT-IDLE layout={kind} elapsed_ms={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    if mode == "layout-cold" {
+        let store = isolate_store(store, Path::from(prefix.as_str()));
+        let kind = args.get(3).ok_or("missing layout")?;
+        if kind != "pure" && kind != "hybrid" {
+            return Err("invalid layout".into());
+        }
+        let mut phases = Vec::new();
+        let before = http_metrics.idle_counts();
+        let start = std::time::Instant::now();
+        let db = layout_compare::cold_open(&store, kind).await?;
+        phases.push((
+            "open",
+            1,
+            start.elapsed().as_micros(),
+            before,
+            http_metrics.idle_counts(),
+        ));
+        if kind == "hybrid" {
+            let before = http_metrics.idle_counts();
+            let start = std::time::Instant::now();
+            layout_compare::cold_replay(&db, &store, kind).await?;
+            phases.push((
+                "replay",
+                1,
+                start.elapsed().as_micros(),
+                before,
+                http_metrics.idle_counts(),
+            ));
+        } else {
+            let counts = http_metrics.idle_counts();
+            phases.push(("replay", 0, 0, counts, counts));
+        }
+        let before = http_metrics.idle_counts();
+        let start = std::time::Instant::now();
+        layout_compare::validate_idle_cut(&db, &store, kind).await?;
+        phases.push((
+            "read",
+            1,
+            start.elapsed().as_micros(),
+            before,
+            http_metrics.idle_counts(),
+        ));
+        db.close().await?;
+        for (phase, applicable, elapsed, before, after) in phases {
+            let mut delta = [0; 4];
+            for i in 0..4 {
+                delta[i] = after[i]
+                    .checked_sub(before[i])
+                    .ok_or("cold counter regressed")?;
+            }
+            println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
+        }
+        return Ok(());
+    }
+    #[cfg(not(test))]
+    if mode == "synthetic-paired-read" {
+        let kind = args.get(3).ok_or("missing paired layout")?;
+        synthetic::paired_read(store, kind, &http_metrics).await?;
+        return Ok(());
+    }
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
     }

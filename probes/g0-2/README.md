@@ -318,9 +318,35 @@ cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test pure_his
 The test uses an in-memory object store in one process and is not in the root
 fast gate. Passing the probe binary to the Silo runner also executes this same
 comparison against its disposable object server, using the isolated run prefix.
-The `layout-compare` mode rejects Azure until copy-completion handling is safe;
-the shared store parameter does not authorize or qualify cloud testing. The
-fixed cut-0 checkpoint and four-delta limit are a small fixture,
+The local runner also prepares a separate intact copy of the same W1-G dataset,
+then opens each layout in a fresh process and checks all rows at the same frozen
+cut 3 before measuring. The pure index retains four published keyed versions and
+a stale attempt; the hybrid has a recovered cut-3 clone and retains its dirty
+working index, cut-0 checkpoint and four immutable deltas separately. Those physical states
+differ, so this does not establish equivalent retained-byte or idle costs. It reports
+HTTP service-call attempts and 4xx, 5xx and transport-error completions during a
+two-second post-open idle interval for each instance; setup, validation and
+close are outside the interval. Requests may cross the interval boundary, so
+attempt and response counts need not correspond. Background work from opening
+may continue during the interval. The two windows run sequentially,
+with the same local server and cache state; this is not a cold-cache test,
+steady-state measurement, billed request count or cloud cost estimate.
+
+The Silo run also prepares a fresh pair and launches each cold recovery in a
+separate process with a new temporary working directory, removed afterward.
+Both verify the exact frozen cut-3 rows. The hybrid open clones the registered
+cut-0 checkpoint; its replay reads and validates the first three committed
+deltas, then writes the final rows and applied-cut marker together in one durable
+batch. The pure open uses its already materialized versioned index and has no replay phase.
+Each reports elapsed time and HTTP counter differences for open, replay, and
+read/validation separately; asynchronous calls can cross phase boundaries. The
+process-local memory and temporary directories are fresh, but the shared Silo
+server and OS caches are not cleared. The layouts retain different physical data,
+and their open and replay work differ, so this is neither equal-work or physical
+retention parity nor an Azure, cold-hardware, or billing measurement.
+`layout-*` modes reject Azure until copy-completion handling is safe; the shared
+store parameter does not authorize or qualify cloud testing. The fixed cut-0
+checkpoint and four-delta limit are a small fixture,
 not a production serving overlay or bounded long-term retention. Replaying
 absolute row values does not prove zero double-apply. The test does not run a
 real process crash, establish Azure behavior, measure cost, or establish a full
@@ -466,7 +492,12 @@ multipart upload starts because its payload is not instrumented. The counters
 are API-boundary observations, not HTTP request counts, bytes consumed or wire
 bytes: retries, pagination, bulk operations and streaming may differ. They
 include setup, checkpointing, and clean close; they do not include idle costs
-or cloud billing. Delta counts also include checkpoint recovery; the separate
+or cloud billing. The separate `SYNTHETIC-BASELINE` records freeze these API
+counters after each path's initial reopen, validation, and close, before the
+delta-only checkpoint recovery and negative controls. This removes those later
+controls from the pair, but their retained data and validation work still differ;
+background requests can cross the sampling boundary. The original `SYNTHETIC`
+delta counts also include checkpoint recovery; the separate
 process-crash test below is outside those counts. The synthetic schemas and
 checkpoint schedules are minimal and are not a provider qualification or
 layout vote.
@@ -479,6 +510,24 @@ rejected by the per-cut expected count. These recovery and negative-control
 operations are included in the delta counts only. The paths have different
 validation reads, so their counts do not establish equivalent end-to-end
 behavior.
+
+The local paired synthetic read diagnostic uses two fresh processes, one per
+layout. Each opens its index, checks the published root is cut 32 for each
+query, and reads cuts 8, 16, 24 and 32 in that order, comparing each integer
+with the independently expected cut number. A preflight outside the timed phase
+reads and verifies all 32 retained history values or delta objects; the delta-1 negative control restores its object before
+this check. The history layout looks up each saved cut; the delta
+layout reconstructs each cut by reading its retained increments from cut 1.
+Opening and closing the measured instance and the four reads are included in
+each candidate's elapsed time and object-store API class counts. HTTP counts by operation class and byte observations are reported separately
+for preflight and the same measured read phase.
+The preflight warms caches before the measured reads, and the two sequential
+processes share the local server and OS caches. Object-store API counts and
+aggregate HTTP attempts are not provider billing meters, and asynchronous calls can cross observation boundaries.
+This equal logical query schedule does not equalize physical retention, data
+representation, cache state, checkpoints, integrity protection or writes; the
+delta synthetic root does not digest-bind its increments. It is a bounded local
+diagnostic, not a qualified benchmark or evidence of Azure cost.
 
 After the synthetic experiment, two additional processes each clone the
 registered cut-24 checkpoint and begin replaying non-idempotent `+1` deltas.

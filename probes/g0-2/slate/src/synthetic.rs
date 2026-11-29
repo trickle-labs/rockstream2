@@ -126,6 +126,21 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
         }
     }
     reopened.close().await?;
+    // Freeze both layouts at the same lifecycle boundary, before delta-only
+    // recovery and negative controls. Background work may cross this boundary.
+    let baseline = [
+        counts.puts.load(Ordering::Relaxed),
+        counts.put_ok.load(Ordering::Relaxed),
+        counts.put_bytes.load(Ordering::Relaxed),
+        counts.put_ok_bytes.load(Ordering::Relaxed),
+        counts.gets.load(Ordering::Relaxed),
+        counts.get_ok.load(Ordering::Relaxed),
+        counts.get_range_bytes.load(Ordering::Relaxed),
+        counts.lists.load(Ordering::Relaxed),
+        counts.deletes.load(Ordering::Relaxed),
+        counts.copies.load(Ordering::Relaxed),
+        counts.multiparts.load(Ordering::Relaxed),
+    ];
     if delta_layout {
         // Recovery must use the registered checkpoint, not pre-checkpoint deltas.
         store.delete(&Path::from(format!("{name}/delta/1"))).await?;
@@ -133,6 +148,14 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
             .as_deref()
             .ok_or("missing registered checkpoint")?;
         recover_checkpoint(store.clone(), name, checkpoint, "recovered-index", false).await?;
+        // The paired read phase promises every logical cut remains available.
+        store
+            .put_opts(
+                &Path::from(format!("{name}/delta/1")),
+                "1".into(),
+                PutMode::Create.into(),
+            )
+            .await?;
         for cut in [27_u32, 32] {
             let path = Path::from(format!("{name}/delta/{cut}"));
             store.delete(&path).await?;
@@ -169,7 +192,130 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
         0,
         "multipart payloads not measured"
     );
+    println!("SYNTHETIC-BASELINE layout={name} updates=32 object_put_calls={} object_put_success={} attempted_put_bytes={} successful_put_bytes={} object_get_calls={} object_get_success={} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts={}", baseline[0], baseline[1], baseline[2], baseline[3], baseline[4], baseline[5], baseline[6], baseline[7], baseline[8], baseline[9], baseline[10]);
     println!("SYNTHETIC layout={name} updates=32 object_put_calls={puts} object_put_success={put_ok} attempted_put_bytes={} successful_put_bytes={} object_get_calls={gets} object_get_success={get_ok} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts=0", counts.put_bytes.load(Ordering::Relaxed), counts.put_ok_bytes.load(Ordering::Relaxed), counts.get_range_bytes.load(Ordering::Relaxed), counts.lists.load(Ordering::Relaxed), counts.deletes.load(Ordering::Relaxed), counts.copies.load(Ordering::Relaxed));
+    Ok(())
+}
+
+/// Four independent historical reads at the same published cut and retention
+/// obligation. This is a diagnostic read mix, not a production layout vote.
+pub async fn paired_read(
+    inner: Arc<dyn ObjectStore>,
+    kind: &str,
+    metrics: &crate::http_metrics::HttpMetrics,
+) -> Result<(), Box<dyn Error>> {
+    let (name, delta) = match kind {
+        "delta" => ("synthetic-delta", true),
+        "history" => ("synthetic-history", false),
+        _ => return Err("invalid paired layout".into()),
+    };
+    let before_preflight = metrics.class_snapshot();
+    verify_paired_retention(&inner, name, delta).await?;
+    let before_read = metrics.class_snapshot();
+    let counts = Arc::new(Counts::default());
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+        inner,
+        counts: counts.clone(),
+    });
+    let start = std::time::Instant::now();
+    let db = Db::open(format!("{name}/index"), store.clone()).await?;
+    read_schedule(&db, &store, name, delta).await?;
+    db.close().await?;
+    let elapsed = start.elapsed().as_micros();
+    let after_read = metrics.class_snapshot();
+    println!("PAIRED-READ layout={kind} root=32 retained=32 queries=4 elapsed_us={elapsed} object_get_calls={} object_get_success={} advertised_get_bytes={} object_put_calls={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts={}", counts.gets.load(Ordering::Relaxed), counts.get_ok.load(Ordering::Relaxed), counts.get_range_bytes.load(Ordering::Relaxed), counts.puts.load(Ordering::Relaxed), counts.lists.load(Ordering::Relaxed), counts.deletes.load(Ordering::Relaxed), counts.copies.load(Ordering::Relaxed), counts.multiparts.load(Ordering::Relaxed));
+    for (phase, before, after) in [
+        ("preflight", before_preflight, before_read),
+        ("read", before_read, after_read),
+    ] {
+        for (index, class) in crate::http_metrics::CLASS_NAMES.into_iter().enumerate() {
+            let difference = after[index]
+                .checked_difference(before[index])
+                .ok_or("paired HTTP counter regressed")?;
+            let details = crate::http_metrics::format_class(class, difference);
+            let fields = details
+                .strip_prefix("HTTP_CLASS ")
+                .ok_or("invalid class record")?;
+            println!("PAIRED-HTTP layout={kind} phase={phase} {fields}");
+        }
+    }
+    Ok(())
+}
+
+async fn verify_paired_retention(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    delta: bool,
+) -> Result<(), Box<dyn Error>> {
+    let db = Db::open(format!("{name}/index"), store.clone()).await?;
+    for cut in 1_u32..=32 {
+        if delta {
+            let value = store
+                .get(&Path::from(format!("{name}/delta/{cut}")))
+                .await?
+                .bytes()
+                .await?;
+            if value.as_ref() != b"1" {
+                return Err("missing or invalid retained increment".into());
+            }
+        } else {
+            let value = db
+                .get(format!("cut/{cut}"))
+                .await?
+                .ok_or("missing retained history cut")?;
+            if value.as_ref() != cut.to_string().as_bytes() {
+                return Err("invalid retained history cut".into());
+            }
+        }
+    }
+    db.close().await?;
+    Ok(())
+}
+
+async fn read_schedule(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    delta: bool,
+) -> Result<(), Box<dyn Error>> {
+    for cut in [8_u32, 16, 24, 32] {
+        let root = store
+            .get(&Path::from(format!("{name}/root")))
+            .await?
+            .bytes()
+            .await?;
+        let root = std::str::from_utf8(&root)?;
+        if delta {
+            let (published, checkpoint) = root.split_once(':').ok_or("invalid delta root")?;
+            if published != "32" || uuid::Uuid::parse_str(checkpoint).is_err() {
+                return Err("unexpected delta root".into());
+            }
+        } else if root != "32" {
+            return Err("unexpected history root".into());
+        }
+        let result = if delta {
+            let mut total = 0_u32;
+            for epoch in 1..=cut {
+                let bytes = store
+                    .get(&Path::from(format!("{name}/delta/{epoch}")))
+                    .await?
+                    .bytes()
+                    .await?;
+                let n = std::str::from_utf8(&bytes)?.parse::<u32>()?;
+                total = total.checked_add(n).ok_or("paired sum overflow")?;
+            }
+            total
+        } else {
+            let bytes = db
+                .get(format!("cut/{cut}"))
+                .await?
+                .ok_or("missing retained history cut")?;
+            std::str::from_utf8(&bytes)?.parse::<u32>()?
+        };
+        if result != cut {
+            return Err("paired read differs from expected cut".into());
+        }
+    }
     Ok(())
 }
 
@@ -492,6 +638,66 @@ pub async fn run(inner: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
 mod tests {
     use super::*;
     use slatedb::object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn paired_schedule_requires_all_retained_history_and_exact_results() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        exercise(store.clone(), true).await.unwrap();
+        exercise(store.clone(), false).await.unwrap();
+        paired_read(
+            store.clone(),
+            "delta",
+            &crate::http_metrics::HttpMetrics::default(),
+        )
+        .await
+        .unwrap();
+        paired_read(
+            store.clone(),
+            "history",
+            &crate::http_metrics::HttpMetrics::default(),
+        )
+        .await
+        .unwrap();
+        store
+            .delete(&Path::from("synthetic-delta/delta/1"))
+            .await
+            .unwrap();
+        assert!(paired_read(
+            store.clone(),
+            "delta",
+            &crate::http_metrics::HttpMetrics::default()
+        )
+        .await
+        .is_err());
+        store
+            .put(&Path::from("synthetic-delta/delta/1"), "2".into())
+            .await
+            .unwrap();
+        assert!(paired_read(
+            store.clone(),
+            "delta",
+            &crate::http_metrics::HttpMetrics::default()
+        )
+        .await
+        .is_err());
+        let db = Db::open("synthetic-history/index", store.clone())
+            .await
+            .unwrap();
+        db.put("cut/17", "99")
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        assert!(paired_read(
+            store,
+            "history",
+            &crate::http_metrics::HttpMetrics::default()
+        )
+        .await
+        .is_err());
+    }
 
     #[tokio::test]
     async fn synthetic_delta_restores_checkpoint_with_a_missing_old_delta() {
