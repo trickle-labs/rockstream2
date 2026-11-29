@@ -19,7 +19,7 @@ from worker_allotments import create_plan
 
 class LocalWorkerLauncherTests(unittest.TestCase):
     def setUp(self):
-        temp = tempfile.TemporaryDirectory(dir="/private/tmp")
+        temp = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"))
         self.addCleanup(temp.cleanup)
         root = Path(os.path.realpath(temp.name))
         self.registration = root / "registration"
