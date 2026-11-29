@@ -70,6 +70,12 @@ fn store_from_env(
             Path::from("rockstream-g02-local"),
         ),
         "azure" => {
+            let auth =
+                std::env::var("ROCKSTREAM_G02_AZURE_AUTH").unwrap_or_else(|_| "shared-key".into());
+            #[cfg(not(test))]
+            if auth == "delegation-sas" {
+                return Err("SAS mode is disabled until disposable preflight and independent watchdog are wired".into());
+            }
             let run_id = std::env::var("ROCKSTREAM_G02_RUN_ID")?;
             let prefix = azure_run_prefix(&run_id)?;
             let journal = Arc::new(mutation_journal::MutationJournal::create(
@@ -78,12 +84,6 @@ fn store_from_env(
             )?);
             let account = std::env::var("AZURE_STORAGE_ACCOUNT")?;
             let container = std::env::var("AZURE_STORAGE_CONTAINER")?;
-            let auth =
-                std::env::var("ROCKSTREAM_G02_AZURE_AUTH").unwrap_or_else(|_| "shared-key".into());
-            #[cfg(not(test))]
-            if auth == "delegation-sas" {
-                return Err("SAS mode is disabled until disposable preflight and independent watchdog are wired".into());
-            }
             let transport: Arc<dyn HttpConnector> =
                 Arc::new(mutation_journal::OneShotConnector::new(false)?);
             #[cfg(test)]
