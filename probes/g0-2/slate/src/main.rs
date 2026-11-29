@@ -151,6 +151,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "w1g-history-recover" || mode == "w1g-history-bad" {
         return w1g::recover_history(store, prefix, mode == "w1g-history-bad").await;
     }
+    if mode == "freshness" {
+        return freshness::run(store.as_ref()).await;
+    }
     if mode == "group" {
         return group::run(store).await;
     }
@@ -325,6 +328,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 mod count;
 mod exact_parent;
+mod freshness;
 mod group;
 mod http_metrics;
 #[cfg(not(test))]
