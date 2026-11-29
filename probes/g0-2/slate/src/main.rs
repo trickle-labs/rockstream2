@@ -1,8 +1,8 @@
 use sha2::{Digest, Sha256};
 use slatedb::config::{CheckpointOptions, CheckpointScope};
 use slatedb::object_store::{
-    aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, path::Path, prefix::PrefixStore,
-    ObjectStore, ObjectStoreExt,
+    aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, client::ReqwestConnector, path::Path,
+    prefix::PrefixStore, ObjectStore, ObjectStoreExt,
 };
 use slatedb::Db;
 use slatedb::WriteBatch;
@@ -30,7 +30,13 @@ fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectSto
     Arc::new(PrefixStore::new(store, prefix))
 }
 
-fn store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+fn store_from_env(
+    metrics: Arc<http_metrics::HttpMetrics>,
+) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+    let connector = || http_metrics::CountingConnector {
+        inner: Arc::new(ReqwestConnector::default()),
+        metrics: metrics.clone(),
+    };
     let backend = std::env::var("ROCKSTREAM_G02_BACKEND").unwrap_or_else(|_| "silo".into());
     let (store, prefix): (Arc<dyn ObjectStore>, Path) = match backend.as_str() {
         "silo" => (
@@ -42,6 +48,7 @@ fn store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
                     .with_access_key_id("rockstream-local")
                     .with_secret_access_key("rockstream-local-test-only")
                     .with_allow_http(true)
+                    .with_http_connector(connector())
                     .build()?,
             ),
             Path::from("rockstream-g02-local"),
@@ -52,6 +59,7 @@ fn store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
                 .with_account(std::env::var("AZURE_STORAGE_ACCOUNT")?)
                 .with_container_name(std::env::var("AZURE_STORAGE_CONTAINER")?)
                 .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
+                .with_http_connector(connector())
                 .build()?;
             (Arc::new(store), prefix)
         }
@@ -82,7 +90,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
-    let store = store_from_env()?;
+    let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
+    let store = store_from_env(http_metrics.clone())?;
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
     }
@@ -108,7 +117,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return overlay_probe::run(store).await;
     }
     if mode == "synthetic" {
-        return synthetic::run(store).await;
+        let result = synthetic::run(store).await;
+        http_metrics.report(result.is_ok());
+        return result;
     }
     let root = Path::from(format!("{prefix}/root"));
     if mode == "publish" || mode == "publish-corrupt" {
@@ -261,6 +272,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 }
 mod count;
 mod group;
+mod http_metrics;
 mod overlay_probe;
 mod synthetic;
 mod w1g;

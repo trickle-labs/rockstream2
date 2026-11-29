@@ -62,6 +62,17 @@ def expect_negative(result, marker, label):
         raise AssertionError(f"{label}: {result.stderr!r}")
 
 
+def expect_http_metrics(output):
+    lines = [line for line in output.splitlines() if line.startswith(b"HTTP_SYNTHETIC_AGGREGATE ")]
+    if len(lines) != 1:
+        raise AssertionError("synthetic HTTP metrics missing or duplicated")
+    fields = dict(field.split(b"=", 1) for field in lines[0].split()[1:])
+    if fields.get(b"outcome") != b"pass":
+        raise AssertionError("synthetic HTTP metrics report an incomplete run")
+    if int(fields[b"attempts"]) <= 0:
+        raise AssertionError("synthetic HTTP attempt counter did not observe any requests")
+
+
 def transport_reconciliation():
     for drop_response, name in ((True, "committed"), (False, "uncommitted")):
         path = f"/transport-{name}"
@@ -194,6 +205,7 @@ def slate_recovery(binary):
     metrics = recover("synthetic", "synthetic")
     if metrics.returncode != 0 or metrics.stdout.count(b"SYNTHETIC layout=") != 2:
         raise AssertionError(f"synthetic experiment failed: {metrics.stdout!r} {metrics.stderr!r}")
+    expect_http_metrics(metrics.stdout)
     print(metrics.stdout.decode().strip())
 
 
