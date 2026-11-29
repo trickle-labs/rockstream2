@@ -44,11 +44,29 @@ class WorkerAllotmentTests(unittest.TestCase):
         self.assertEqual(ticket.stat().st_mode & 0o777, 0o600)
         with self.assertRaises(Inconclusive):
             reserve_worker(self.directory, self.run, self.ids[0], digest)
-        source = "from worker_allotments import reserve_worker; import sys,json; reserve_worker(*sys.argv[1:])"
-        env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": os.path.dirname(__file__)}
-        cmd = [sys.executable, "-c", source, self.directory, self.run, self.ids[0], json.dumps(digest)]
-        self.assertNotEqual(subprocess.run(cmd, env=env, capture_output=True).returncode, 0)
-        self.assertEqual(reserve_worker(self.directory, self.run, self.ids[1], digest), self.plan["workers"][1])
+        source = """
+import json, sys
+from azure_preflight import Inconclusive
+from worker_allotments import reserve_worker
+try:
+    reserve_worker(*sys.argv[1:4], json.loads(sys.argv[4]))
+except Inconclusive as exc:
+    print(str(exc), file=sys.stderr)
+    sys.exit(23)
+"""
+        env = {"PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONPATH": os.path.abspath(os.path.dirname(__file__))}
+        def child(worker):
+            cmd = [sys.executable, "-c", source, self.directory, self.run, worker, json.dumps(digest)]
+            return subprocess.run(cmd, env=env, capture_output=True, timeout=10)
+        duplicate = child(self.ids[0])
+        self.assertEqual(duplicate.returncode, 23, duplicate.stderr)
+        self.assertIn(b"already consumed", duplicate.stderr)
+        fresh = child(self.ids[1])
+        self.assertEqual(fresh.returncode, 0, fresh.stderr)
+        # Negative control: deleting the ticket makes this same child succeed.
+        ticket.unlink()
+        mutant = child(self.ids[0])
+        self.assertEqual(mutant.returncode, 0, mutant.stderr)
 
     def test_race_exactly_one_wins(self):
         digest = create_plan(self.directory, self.plan)
