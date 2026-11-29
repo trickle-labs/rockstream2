@@ -154,6 +154,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "group" {
         return group::run(store).await;
     }
+    if mode == "serialized" {
+        return serialized::run(store).await;
+    }
     if mode == "overlay" {
         return overlay_probe::run(store).await;
     }
@@ -329,6 +332,7 @@ mod http_metrics;
 mod layout_compare;
 mod mutation_journal;
 mod overlay_probe;
+mod serialized;
 mod synthetic;
 mod w1g;
 

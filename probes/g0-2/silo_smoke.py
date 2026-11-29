@@ -190,6 +190,10 @@ def slate_recovery(binary):
                f"layout comparison for {prefix}: {layouts.stderr!r}")
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    serialized = recover("serialized", "serialized")
+    if serialized.returncode != 0 or not serialized.stdout.startswith(b"SERIALIZED-CAS operations=8 "):
+        raise AssertionError(f"serialized CAS failed: {serialized.stdout!r} {serialized.stderr!r}")
+    print(serialized.stdout.decode().strip())
     overlay = recover("overlay", "overlay")
     expect((overlay.returncode, overlay.stdout), (0, b"OVERLAY-CHECKPOINT\n"),
            f"overlay registration: {overlay.stderr!r}")

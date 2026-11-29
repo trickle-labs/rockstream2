@@ -313,6 +313,16 @@ outcome remains unresolved. The diagnostic discards the result in-process; it
 does not inject a lost network response, exercise SDK retries, or qualify
 ambiguous-response handling.
 
+An independent serialized-CAS baseline submits eight distinct operations
+concurrently in one preallocated owner namespace. Each operation attempts its
+own root CAS, retries definitive conflicts using a GET of the known root key,
+and records its stable ID in the root. The experiment checks one distinct
+outcome per operation, at least one real conflicting attempt, a duplicate
+submission that performs no additional write, and zero object-store list calls.
+Retry attempts are bounded; other errors stop the probe. This fixed-size local
+diagnostic does not qualify ambiguous outcomes, owner fencing, SDK request
+counts, cloud latency, or production throughput.
+
 A separate exact-parent diagnostic records a real SlateDB checkpoint with
 value 10, creates an unregistered checkpoint with a different value, and stages
 different immutable deltas under old and new owner namespaces. A metadata CAS
