@@ -31,8 +31,9 @@ Set these shell variables from the two freshly created groups and the verified
 Automation account. `SUBSCRIPTION`, `RUN`, `REGION`, and `CREATED` identify
 the drill target. `AUTOMATION_URL` identifies the new Automation account on
 `https://management.azure.com`, without a query. `AUTOMATION_REGION` identifies
-the Automation account's region. Set `START` sufficiently far ahead to complete an
-upload and ARM readback, and at least five minutes ahead when registering the
+the Automation account's region. Set `START` on a whole UTC minute, sufficiently
+far ahead to complete upload and ARM readback, and at least five minutes ahead
+when registering the schedule. Azure truncated the seconds in the live drill
 schedule. `EXPIRES` must be after `START` and within 24 hours of `CREATED`.
 Use UTC timestamps in `YYYY-MM-DDTHH:MM:SSZ` form. Work in a private directory
 for evidence and use approved, verified repository source.
@@ -116,6 +117,20 @@ verify_source "$EVIDENCE_DIR/published.py" &&
 az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/schedules/$schedule?$api" \
   --body "{\"name\":\"$schedule\",\"properties\":{\"frequency\":\"OneTime\",\"timeZone\":\"UTC\",\"startTime\":\"$START\"}}" \
   --output json &&
+schedule_readback=$(az rest --method get --subscription "$SUBSCRIPTION" \
+  --url "$AUTOMATION_URL/schedules/$schedule?$api" \
+  --query '{start:properties.startTime,enabled:properties.isEnabled}' --output json) &&
+python3 - "$START" "$schedule_readback" <<'PYTHON' &&
+import datetime as dt
+import json
+import sys
+
+start = dt.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
+schedule = json.loads(sys.argv[2])
+actual = dt.datetime.fromisoformat(schedule["start"].replace("Z", "+00:00"))
+if schedule["enabled"] is not True or actual != start:
+    raise SystemExit("Schedule readback differs; no job linked")
+PYTHON
 az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/jobSchedules/$LINK_UUID?$api" \
   --body "{\"properties\":{\"runbook\":{\"name\":\"$book\"},\"schedule\":{\"name\":\"$schedule\"}}}" \
   --output json
