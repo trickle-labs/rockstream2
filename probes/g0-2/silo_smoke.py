@@ -179,6 +179,21 @@ def run_freshness(binary, env):
         raise AssertionError(f"freshness diagnostic failed: {result.stderr!r}")
 
 
+def validate_serialized(result):
+    if result.returncode != 0 or not result.stdout.startswith(b"SERIALIZED-CAS operations=8 "):
+        raise AssertionError(f"serialized CAS failed: {result.stdout!r} {result.stderr!r}")
+    lines = result.stdout.splitlines()
+    attempts = {}
+    for name in (b"put", b"get", b"list"):
+        prefix = b"SERIALIZED HTTP_CLASS class=" + name + b" attempts="
+        rows = [line[len(prefix):].split(maxsplit=1) for line in lines if line.startswith(prefix)]
+        if len(rows) != 1 or not rows[0] or not rows[0][0].isdigit():
+            raise AssertionError(f"invalid serialized HTTP attempts for {name!r}")
+        attempts[name] = int(rows[0][0])
+    if attempts[b"put"] <= 8 or attempts[b"get"] == 0 or attempts[b"list"] != 0:
+        raise AssertionError(f"missing conflict or unexpected list in serialized HTTP attempts: {attempts!r}")
+
+
 def validate_layout_idle(result, kind):
     fields = result.stdout.decode("ascii").split()
     names = ("elapsed_ms", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
@@ -197,10 +212,10 @@ def validate_layout_cold(result, kind):
         lines = result.stdout.decode("ascii").splitlines()
         if result.returncode != 0 or len(lines) != 4:
             raise ValueError("expected three successful phase records and process resources")
-        names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
+        names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors", "request_body_declared_bytes", "response_body_consumed_bytes")
         for line, phase in zip(lines, ("open", "replay", "read")):
             parts = line.split()
-            if len(parts) != 10 or parts[0] != "LAYOUT-COLD":
+            if len(parts) != 12 or parts[0] != "LAYOUT-COLD":
                 raise ValueError("invalid phase record")
             fields = dict(item.split("=", 1) for item in parts[1:])
             if tuple(fields) != names or fields["layout"] != kind or fields["cut"] != "3" or fields["phase"] != phase:
@@ -403,8 +418,7 @@ def slate_recovery(binary):
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
     serialized = recover("serialized", "serialized")
-    if serialized.returncode != 0 or not serialized.stdout.startswith(b"SERIALIZED-CAS operations=8 "):
-        raise AssertionError(f"serialized CAS failed: {serialized.stdout!r} {serialized.stderr!r}")
+    validate_serialized(serialized)
     print(serialized.stdout.decode().strip())
     run_freshness(binary, env)
     overlay = recover("overlay", "overlay")

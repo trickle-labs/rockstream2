@@ -242,6 +242,22 @@ reaches Silo: a later update causes the same retry conflict, but the original
 outcome is absent and therefore unresolved. These are local HTTP transport faults
 for curl, not SDK retry tests or evidence of Azure behavior.
 
+The separate `azure-metadata-loss` diagnostic exercises the pinned Azure SDK
+with the delegated SAS stack and the existing worker caps. On a known root it
+suppresses one conditional PUT response above the transport after observing an
+HTTP 201. The control stops the same bounded operation before transport. Both
+return an unknown outcome to the SDK. The probe reads each root directly,
+advances a second operation, requires a stale retry to fail, and reconciles
+both durable outcomes without LIST. The transport counters distinguish the
+suppressed 201 from the withheld attempt, while the mutation journal retains
+both attempted operations as ambiguous. The injected fault is at the client
+transport boundary. The tests use independent fake Azure state and include a
+false 201 that must fail reconciliation. The non-test SAS gate still applies.
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml azure_metadata_response_loss
+```
+
 To also exercise a small SlateDB recovery slice, build the pinned standalone
 probe and pass its executable to the same runner:
 
@@ -355,7 +371,11 @@ cut-0 checkpoint; its replay reads and validates the first three committed
 deltas, then writes the final rows and applied-cut marker together in one durable
 batch. The pure open uses its already materialized versioned index and has no replay phase.
 Each reports elapsed time and HTTP counter differences for open, replay, and
-read/validation separately; asynchronous calls can cross phase boundaries. The
+read/validation separately. These include connector-declared request body bytes
+and response body bytes consumed by the SDK, summed across HTTP classes; they
+are neither transmitted wire bytes nor billed usage. Pure replay is explicitly
+non-applicable with zero counters. Asynchronous calls can cross phase boundaries,
+and snapshots across classes are not atomic. The
 process-local memory and temporary directories are fresh, but the shared Silo
 server and OS caches are not cleared. The layouts retain different physical data,
 and their open and replay work differ, so this is neither equal-work or physical
@@ -409,9 +429,19 @@ own root CAS, retries definitive conflicts using a GET of the known root key,
 and records its stable ID in the root. The experiment checks one distinct
 outcome per operation, at least one real conflicting attempt, a duplicate
 submission that performs no additional write, and zero object-store list calls.
-Retry attempts are bounded; other errors stop the probe. This fixed-size local
-diagnostic does not qualify ambiguous outcomes, owner fencing, SDK request
-counts, cloud latency, or production throughput.
+Retry attempts are bounded; other errors stop the probe. The
+`SERIALIZED-CAS` record covers the overlapping submission window. It reports
+elapsed time, observed positions, and logical write attempts. This success
+marker follows validation. A returned submission or validation error after
+measurement emits `SERIALIZED-CAS-FAILED`.
+Each `SERIALIZED-CAS-SAMPLE` records a position and execution time from the
+operation's first poll to its result. The position is `none` when completion
+was unobserved. The `SERIALIZED HTTP_CLASS` records show connector request and
+body-counter changes during the same window, including retries that reached
+that connector. Setup and the final duplicate, retention and read-path checks
+run outside the timing window. These observations cover eight operations and
+connector-visible bytes. Sustained throughput and billed requests require
+separate evidence.
 
 The Silo runner also emits eight `FRESHNESS_SAMPLE` lines for a sequential
 diagnostic. Each round creates an immutable value, conditionally updates one

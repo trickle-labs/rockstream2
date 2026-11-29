@@ -16,6 +16,22 @@ use std::{
     sync::Arc,
 };
 
+fn cold_byte_difference(
+    before: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+    after: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+) -> Option<(u64, u64)> {
+    before.into_iter().zip(after).try_fold(
+        (0u64, 0u64),
+        |(requests, responses), (before, after)| {
+            let delta = after.checked_difference(before)?;
+            Some((
+                requests.checked_add(delta.request_bytes)?,
+                responses.checked_add(delta.response_consumed_bytes)?,
+            ))
+        },
+    )
+}
+
 struct Overlay {
     deltas: Vec<Vec<u8>>,
     byte_cap: usize,
@@ -48,6 +64,7 @@ fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectSto
 fn store_from_env(
     metrics: Arc<http_metrics::HttpMetrics>,
     copy_fatal: Arc<std::sync::atomic::AtomicBool>,
+    metadata_fault: Option<Arc<metadata_response_loss::MetadataFault>>,
     #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let connector = || http_metrics::CountingConnector {
@@ -113,6 +130,18 @@ fn store_from_env(
                 inner: transport,
                 metrics: metrics.clone(),
             });
+            let counted: Arc<dyn HttpConnector> = match metadata_fault {
+                Some(fault) if auth == "delegation-sas" => {
+                    Arc::new(metadata_response_loss::FaultConnector {
+                        inner: counted,
+                        fault,
+                    })
+                }
+                Some(_) => {
+                    return Err("metadata response loss requires Azure delegation SAS".into())
+                }
+                None => counted,
+            };
             let dispatch: Arc<dyn HttpConnector> = if auth == "delegation-sas" {
                 use mutation_journal::dispatch_cap::{CappedConnector, DispatchBudget};
                 let attempts =
@@ -268,12 +297,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("layout comparison is disabled on Azure until copy completion is safe".into());
     }
+    let metadata_fault = if mode == "azure-metadata-loss" {
+        if std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() != Ok("azure")
+            || std::env::var("ROCKSTREAM_G02_AZURE_AUTH").as_deref() != Ok("delegation-sas")
+        {
+            return Err("metadata response loss requires Azure delegation SAS".into());
+        }
+        Some(Arc::new(metadata_response_loss::MetadataFault::new(
+            &std::env::var("ROCKSTREAM_G02_RUN_ID")?,
+        )?))
+    } else {
+        None
+    };
     let store = store_from_env(
         http_metrics.clone(),
         copy_fatal.clone(),
+        metadata_fault.clone(),
         #[cfg(test)]
         None,
     )?;
+    if let Some(fault) = metadata_fault {
+        return metadata_response_loss::run(store, &fault, &http_metrics).await;
+    }
     if mode.starts_with("pure-crash") {
         let isolated = isolate_store(store, Path::from(prefix.as_str()));
         return match mode.as_str() {
@@ -343,7 +388,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             return Err("invalid layout".into());
         }
         let mut phases = Vec::new();
-        let before = http_metrics.idle_counts();
+        let counts = || (http_metrics.idle_counts(), http_metrics.class_snapshot());
+        let before = counts();
         let start = std::time::Instant::now();
         let db = abort_on_sync_copy_fault(
             layout_compare::cold_open(&store, kind),
@@ -351,47 +397,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
             copy_watch_enabled,
         )
         .await?;
-        phases.push((
-            "open",
-            1,
-            start.elapsed().as_micros(),
-            before,
-            http_metrics.idle_counts(),
-        ));
+        phases.push(("open", 1, start.elapsed().as_micros(), before, counts()));
         if kind == "hybrid" {
-            let before = http_metrics.idle_counts();
+            let before = counts();
             let start = std::time::Instant::now();
             layout_compare::cold_replay(&db, &store, kind).await?;
-            phases.push((
-                "replay",
-                1,
-                start.elapsed().as_micros(),
-                before,
-                http_metrics.idle_counts(),
-            ));
+            phases.push(("replay", 1, start.elapsed().as_micros(), before, counts()));
         } else {
-            let counts = http_metrics.idle_counts();
-            phases.push(("replay", 0, 0, counts, counts));
+            let snapshot = counts();
+            phases.push(("replay", 0, 0, snapshot, snapshot));
         }
-        let before = http_metrics.idle_counts();
+        let before = counts();
         let start = std::time::Instant::now();
         layout_compare::validate_idle_cut(&db, &store, kind).await?;
-        phases.push((
-            "read",
-            1,
-            start.elapsed().as_micros(),
-            before,
-            http_metrics.idle_counts(),
-        ));
+        phases.push(("read", 1, start.elapsed().as_micros(), before, counts()));
         db.close().await?;
         for (phase, applicable, elapsed, before, after) in phases {
             let mut delta = [0; 4];
             for i in 0..4 {
-                delta[i] = after[i]
-                    .checked_sub(before[i])
+                delta[i] = after.0[i]
+                    .checked_sub(before.0[i])
                     .ok_or("cold counter regressed")?;
             }
-            println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
+            let (request_bytes, response_bytes) = cold_byte_difference(before.1, after.1)
+                .ok_or("cold HTTP byte counter regressed or overflowed")?;
+            println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={} request_body_declared_bytes={request_bytes} response_body_consumed_bytes={response_bytes}", delta[0], delta[1], delta[2], delta[3]);
         }
         return Ok(());
     }
@@ -426,7 +456,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return group::run(store).await;
     }
     if mode == "serialized" {
-        return serialized::run(store).await;
+        return serialized::run(store, &http_metrics).await;
     }
     if mode == "overlay" {
         return overlay_probe::run(store).await;
@@ -605,6 +635,7 @@ mod http_metrics;
 #[cfg(not(test))]
 #[path = "../tests/pure_history.rs"]
 mod layout_compare;
+mod metadata_response_loss;
 mod mutation_journal;
 mod overlay_probe;
 mod sas_auth;
@@ -615,6 +646,26 @@ mod w1g;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_byte_differences_sum_classes_and_reject_regression_or_overflow() {
+        use crate::http_metrics::{ClassSnapshot, CLASS_NAMES};
+        let mut before = [ClassSnapshot::default(); CLASS_NAMES.len()];
+        let mut after = before;
+        before[0].request_bytes = 2;
+        after[0].request_bytes = 5;
+        after[1].request_bytes = 7;
+        after[0].response_consumed_bytes = 11;
+        after[1].response_consumed_bytes = 13;
+        assert_eq!(super::cold_byte_difference(before, after), Some((10, 24)));
+        assert_eq!(super::cold_byte_difference(after, before), None);
+        after[0].request_bytes = u64::MAX;
+        assert_eq!(
+            super::cold_byte_difference([ClassSnapshot::default(); CLASS_NAMES.len()], after),
+            None
+        );
+        assert_eq!(super::cold_byte_difference(after, after), Some((0, 0)));
+    }
+
     use super::*;
     use futures_util::TryStreamExt;
     use slatedb::object_store::memory::InMemory;
@@ -699,6 +750,7 @@ mod tests {
             let store = store_from_env(
                 Arc::new(http_metrics::HttpMetrics::default()),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
                 Some(Arc::new(FakeConnector(calls.clone()))),
             )
             .unwrap();
@@ -754,7 +806,8 @@ mod tests {
             assert!(store_from_env(
                 Arc::new(http_metrics::HttpMetrics::default()),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                None
+                None,
+                None,
             )
             .is_err());
             return;
