@@ -69,12 +69,15 @@ python3 probes/g0-2/azure_empty_group_watchdog.py --render \
   > "$EVIDENCE_DIR/runbook.py"
 
 az rest --method put --subscription "$SUBSCRIPTION" --url "$book_url?$api" \
-  --body "{\"location\":\"$AUTOMATION_REGION\",\"properties\":{\"runbookType\":\"Python3\",\"runtimeEnvironment\":\"Python-3.10\",\"logVerbose\":false,\"logProgress\":false}}" \
+  --body "{\"location\":\"$AUTOMATION_REGION\",\"properties\":{\"runbookType\":\"Python\",\"runtimeEnvironment\":\"Python-3.10\",\"logVerbose\":false,\"logProgress\":false}}" \
   --output json
 
 az rest --method put --subscription "$SUBSCRIPTION" --url "$book_url/draft/content?$api" \
   --headers Content-Type=text/plain --body "@$EVIDENCE_DIR/runbook.py"
 ```
+
+The runtime-linked Python job uses `runbookType: Python`. Azure rejects
+`Python3` when `runtimeEnvironment` is supplied.
 
 Draft upload and publish are asynchronous. After draft upload, read back the
 draft and compare bytes before publishing. Wait for the published state, then
