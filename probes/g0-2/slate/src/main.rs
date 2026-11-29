@@ -116,6 +116,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "serialized" {
         return serialized::run(store).await;
     }
+    if mode == "overlay" {
+        return overlay_probe::run(store).await;
+    }
     if mode == "exact-parent" {
         return exact_parent::run(store).await;
     }
@@ -277,6 +280,7 @@ mod count;
 mod exact_parent;
 mod group;
 mod http_metrics;
+mod overlay_probe;
 mod serialized;
 mod synthetic;
 mod w1g;

@@ -190,6 +190,9 @@ def slate_recovery(binary):
     if serialized.returncode != 0 or not serialized.stdout.startswith(b"SERIALIZED-CAS operations=8 "):
         raise AssertionError(f"serialized CAS failed: {serialized.stdout!r} {serialized.stderr!r}")
     print(serialized.stdout.decode().strip())
+    overlay = recover("overlay", "overlay")
+    expect((overlay.returncode, overlay.stdout), (0, b"OVERLAY-CHECKPOINT\n"),
+           f"overlay registration: {overlay.stderr!r}")
     exact_parent = recover("exact-parent", "exact-parent")
     expect((exact_parent.returncode, exact_parent.stdout), (0, b"EXACT-PARENT\n"),
            f"exact-parent recovery: {exact_parent.stderr!r}")
