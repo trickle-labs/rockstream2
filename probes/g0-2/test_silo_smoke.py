@@ -12,7 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
-                        run_freshness, slate_recovery, validate_freshness_output, validate_layout_idle, wait_for_ready)
+                        run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
+                        validate_layout_idle, wait_for_ready)
 from transport_fault import SingleFaultProxy
 
 
@@ -188,6 +189,23 @@ class LayoutIdleTests(unittest.TestCase):
                 validate_layout_idle(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "pure")
         with self.assertRaises(AssertionError):
             validate_layout_idle(SimpleNamespace(returncode=1, stdout=good, stderr=b"bad"), "pure")
+
+
+class LayoutColdTests(unittest.TestCase):
+    def test_phase_records_and_negative_controls(self):
+        def line(phase, applicable, elapsed):
+            return (f"LAYOUT-COLD layout=pure cut=3 phase={phase} applicable={applicable} "
+                    f"elapsed_us={elapsed} http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0\n")
+        good = (line("open", 1, 5) + line("replay", 0, 0) + line("read", 1, 9)).encode()
+        validate_layout_cold(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "pure")
+        for output in (good.replace(b"cut=3", b"cut=2", 1),
+                       good.replace(b"phase=replay", b"phase=read"),
+                       good.replace(b"applicable=0", b"applicable=1"),
+                       good.replace(b"elapsed_us=0", b"elapsed_us=1"), good[:-8]):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_layout_cold(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "pure")
+        with self.assertRaises(AssertionError):
+            validate_layout_cold(SimpleNamespace(returncode=1, stdout=good, stderr=b"failed"), "pure")
 
 
 if __name__ == "__main__":

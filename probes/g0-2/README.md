@@ -324,6 +324,17 @@ attempt and response counts need not correspond. Background work from opening
 may continue during the interval. The two windows run sequentially,
 with the same local server and cache state; this is not a cold-cache test,
 steady-state measurement, billed request count or cloud cost estimate. The
+The Silo run also prepares a fresh pair and launches each cold recovery in a
+separate process with a new temporary working directory, removed afterward.
+Both verify the exact frozen cut-3 rows. The hybrid open clones the registered
+cut-0 checkpoint; its replay validates and applies the first three committed deltas. The
+pure open uses its already materialized versioned index and has no replay phase.
+Each reports elapsed time and HTTP counter differences for open, replay, and
+read/validation separately; asynchronous calls can cross phase boundaries. The
+process-local memory and temporary directories are fresh, but the shared Silo
+server and OS caches are not cleared. The layouts retain different physical data,
+and their open and replay work differ, so this is neither equal-work or physical
+retention parity nor an Azure, cold-hardware, or billing measurement.
 `layout-*` modes reject Azure until copy-completion handling is safe; the shared
 store parameter does not authorize or qualify cloud testing. The fixed cut-0
 checkpoint and four-delta limit are a small fixture,

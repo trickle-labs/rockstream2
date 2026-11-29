@@ -260,6 +260,70 @@ pub(crate) async fn prepare_idle(store: Arc<dyn ObjectStore>) -> Result<(), Box<
     .await
 }
 
+pub(crate) async fn cold_open(
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+) -> Result<Db, Box<dyn Error>> {
+    match kind {
+        "pure" => Ok(Db::open("pure-history/index", store.clone()).await?),
+        "hybrid" => {
+            let body = store.get(&Path::from("hybrid/root")).await?.bytes().await?;
+            let fields: Vec<_> = std::str::from_utf8(&body)?.split(':').collect();
+            if fields.len() != 3 || fields[0] != "4" || fields[2].split(',').count() != 4 {
+                return Err("invalid cold hybrid root".into());
+            }
+            let checkpoint = uuid::Uuid::parse_str(fields[1])?;
+            let admin =
+                slatedb::admin::AdminBuilder::new("hybrid/cold-recovered", store.clone()).build();
+            admin
+                .create_clone_builder_from_source(slatedb::admin::CloneSourceSpec::with_checkpoint(
+                    "hybrid/index",
+                    checkpoint,
+                ))
+                .build()
+                .await?;
+            let db = Db::open("hybrid/cold-recovered", store.clone()).await?;
+            if db.get("_meta/applied_cut").await?.is_some()
+                || db.get("_meta/dirty").await?.is_some()
+                || db.get("North").await?.is_some()
+                || db.get("South").await?.is_some()
+            {
+                return Err("cold checkpoint is not the expected empty cut 0".into());
+            }
+            Ok(db)
+        }
+        _ => Err("invalid layout".into()),
+    }
+}
+
+pub(crate) async fn cold_replay(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+) -> Result<(), Box<dyn Error>> {
+    match kind {
+        "pure" => Ok(()),
+        "hybrid" => {
+            let rows = read_hybrid_cut(db, store, 3).await?;
+            if rows != fixture()?[&3] {
+                return Err("cold replay differs from frozen cut 3".into());
+            }
+            let mut batch = WriteBatch::new();
+            for region in ["North", "South"] {
+                if let Some(value) = rows.get(region) {
+                    batch.put(region, value);
+                } else {
+                    batch.delete(region);
+                }
+            }
+            batch.put("_meta/applied_cut", "3");
+            db.write(batch).await?.await_durable().await?;
+            Ok(())
+        }
+        _ => Err("invalid layout".into()),
+    }
+}
+
 async fn exercise_layouts(
     transactions: &str,
     store: Arc<dyn ObjectStore>,
@@ -560,7 +624,12 @@ fn invalid_or_incomplete_transactions_are_rejected() {
 
 #[test]
 fn azure_mode_is_blocked_before_credentials_are_read() {
-    for mode in ["layout-compare", "layout-prepare", "layout-idle"] {
+    for mode in [
+        "layout-compare",
+        "layout-prepare",
+        "layout-idle",
+        "layout-cold",
+    ] {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
             .args([mode, "layout-idle", "pure"])
             .env("ROCKSTREAM_G02_BACKEND", "azure")
@@ -598,5 +667,28 @@ async fn idle_preparation_retains_published_fixture() -> Result<(), Box<dyn Erro
     hybrid.write(bad).await?.await_durable().await?;
     assert!(validate_idle_cut(&hybrid, &store, "hybrid").await.is_err());
     hybrid.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_reopen_checks_frozen_rows_and_rejects_missing_delta() -> Result<(), Box<dyn Error>> {
+    let store: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+    prepare_idle(store.clone()).await?;
+    for kind in ["pure", "hybrid"] {
+        let db = cold_open(&store, kind).await?;
+        cold_replay(&db, &store, kind).await?;
+        validate_idle_cut(&db, &store, kind).await?;
+        if kind == "hybrid" {
+            db.put("East", "999,999").await?.await_durable().await?;
+            assert!(validate_idle_cut(&db, &store, kind).await.is_err());
+        }
+        db.close().await?;
+    }
+    let missing: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+    prepare_idle(missing.clone()).await?;
+    missing.delete(&Path::from("hybrid/delta/2")).await?;
+    let db = cold_open(&missing, "hybrid").await?;
+    assert!(cold_replay(&db, &missing, "hybrid").await.is_err());
+    db.close().await?;
     Ok(())
 }

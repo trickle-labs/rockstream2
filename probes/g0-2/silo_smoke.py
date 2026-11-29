@@ -8,6 +8,7 @@ import os
 import selectors
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 
@@ -189,6 +190,31 @@ def validate_layout_idle(result, kind):
         raise AssertionError(f"idle observation failed: {result.stdout!r} {result.stderr!r}")
 
 
+def validate_layout_cold(result, kind):
+    try:
+        lines = result.stdout.decode("ascii").splitlines()
+        if result.returncode != 0 or len(lines) != 3:
+            raise ValueError("expected three successful phase records")
+        names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
+        for line, phase in zip(lines, ("open", "replay", "read")):
+            parts = line.split()
+            if len(parts) != 10 or parts[0] != "LAYOUT-COLD":
+                raise ValueError("invalid phase record")
+            fields = dict(item.split("=", 1) for item in parts[1:])
+            if tuple(fields) != names or fields["layout"] != kind or fields["cut"] != "3" or fields["phase"] != phase:
+                raise ValueError("invalid phase identity")
+            applicable = not (kind == "pure" and phase == "replay")
+            if fields["applicable"] != str(int(applicable)):
+                raise ValueError("incorrect applicability")
+            for name in names[4:]:
+                if not fields[name].isascii() or not fields[name].isdecimal():
+                    raise ValueError("invalid counter")
+                if not applicable and int(fields[name]) != 0:
+                    raise ValueError("non-applicable phase has observations")
+    except (ValueError, UnicodeError) as exc:
+        raise AssertionError(f"cold observation failed: {result.stdout!r} {result.stderr!r}") from exc
+
+
 def slate_recovery(binary):
     env = silo_environment()
 
@@ -249,6 +275,17 @@ def slate_recovery(binary):
                               capture_output=True, timeout=60, env=env)
         validate_layout_idle(idle, kind)
         print(idle.stdout.decode().strip())
+    prepared = recover("layout-cold", "layout-prepare")
+    expect((prepared.returncode, prepared.stdout), (0, b"LAYOUT-PREPARED\n"),
+           f"cold preparation: {prepared.stderr!r}")
+    for kind in ("pure", "hybrid"):
+        with tempfile.TemporaryDirectory(prefix="rockstream-g02-cold-") as temp:
+            cold_env = env.copy()
+            cold_env["TMPDIR"] = temp
+            cold = subprocess.run([os.path.abspath(binary), "layout-cold", "layout-cold", kind],
+                                  capture_output=True, timeout=60, env=cold_env, cwd=temp)
+            validate_layout_cold(cold, kind)
+            print(cold.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
     serialized = recover("serialized", "serialized")

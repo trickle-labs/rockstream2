@@ -180,7 +180,61 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("LAYOUT-IDLE layout={kind} elapsed_ms={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
         return Ok(());
     }
-
+    #[cfg(not(test))]
+    if mode == "layout-cold" {
+        let store = isolate_store(store, Path::from(prefix.as_str()));
+        let kind = args.get(3).ok_or("missing layout")?;
+        if kind != "pure" && kind != "hybrid" {
+            return Err("invalid layout".into());
+        }
+        let mut phases = Vec::new();
+        let before = http_metrics.idle_counts();
+        let start = std::time::Instant::now();
+        let db = layout_compare::cold_open(&store, kind).await?;
+        phases.push((
+            "open",
+            1,
+            start.elapsed().as_micros(),
+            before,
+            http_metrics.idle_counts(),
+        ));
+        if kind == "hybrid" {
+            let before = http_metrics.idle_counts();
+            let start = std::time::Instant::now();
+            layout_compare::cold_replay(&db, &store, kind).await?;
+            phases.push((
+                "replay",
+                1,
+                start.elapsed().as_micros(),
+                before,
+                http_metrics.idle_counts(),
+            ));
+        } else {
+            let counts = http_metrics.idle_counts();
+            phases.push(("replay", 0, 0, counts, counts));
+        }
+        let before = http_metrics.idle_counts();
+        let start = std::time::Instant::now();
+        layout_compare::validate_idle_cut(&db, &store, kind).await?;
+        phases.push((
+            "read",
+            1,
+            start.elapsed().as_micros(),
+            before,
+            http_metrics.idle_counts(),
+        ));
+        db.close().await?;
+        for (phase, applicable, elapsed, before, after) in phases {
+            let mut delta = [0; 4];
+            for i in 0..4 {
+                delta[i] = after[i]
+                    .checked_sub(before[i])
+                    .ok_or("cold counter regressed")?;
+            }
+            println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
+        }
+        return Ok(());
+    }
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
     }
