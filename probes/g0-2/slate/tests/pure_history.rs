@@ -199,6 +199,58 @@ pub(crate) async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error
     .await
 }
 
+pub(crate) async fn validate_idle_cut(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+) -> Result<(), Box<dyn Error>> {
+    match kind {
+        "pure" => {
+            let root = store
+                .get(&Path::from("pure-history/root"))
+                .await?
+                .bytes()
+                .await?;
+            if root.as_ref() != b"4:attempt-1,attempt-2,attempt-3,attempt-4" {
+                return Err("idle pure root mismatch".into());
+            }
+        }
+        "hybrid" => {
+            if db.get("_meta/applied_cut").await?.as_deref() != Some(b"3".as_slice()) {
+                return Err("idle hybrid applied cut mismatch".into());
+            }
+            if db.get("_meta/dirty").await?.is_some() {
+                return Err("idle hybrid index is dirty".into());
+            }
+        }
+        _ => return Err("invalid layout".into()),
+    }
+    let mut rows = Rows::new();
+    let mut scan = db.scan(..).await?;
+    while let Some(entry) = scan.next().await? {
+        let key = std::str::from_utf8(&entry.key)?;
+        let region = match kind {
+            "pure" => match key.strip_prefix("attempt/attempt-3/") {
+                Some(region) => region,
+                None => continue,
+            },
+            "hybrid" if key.starts_with("_meta/") => continue,
+            "hybrid" => key,
+            _ => unreachable!(),
+        };
+        if entry.value.as_ref() != b"-" {
+            rows.insert(
+                region.to_owned(),
+                std::str::from_utf8(&entry.value)?.to_owned(),
+            );
+        }
+    }
+    if rows != fixture()?[&3] {
+        return Err("idle cut-3 rows differ from frozen results".into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn prepare_idle(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     exercise_layouts(
         include_str!("../../../../fixtures/w1g/transactions.csv"),
@@ -527,14 +579,24 @@ async fn idle_preparation_retains_published_fixture() -> Result<(), Box<dyn Erro
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     prepare_idle(store.clone()).await?;
     let pure = Db::open("pure-history/index", store.clone()).await?;
-    assert_eq!(read_cut(&pure, &store, 2).await?, fixture()?[&2]);
+    validate_idle_cut(&pure, &store, "pure").await?;
+    let mut bad = WriteBatch::new();
+    bad.put("attempt/attempt-3/East", "999,999");
+    pure.write(bad).await?.await_durable().await?;
+    assert!(validate_idle_cut(&pure, &store, "pure").await.is_err());
     pure.close().await?;
     assert!(store.get(&Path::from("hybrid/delta/2")).await.is_ok());
-    let hybrid = Db::open("hybrid/recovered", store).await?;
-    assert_eq!(
-        hybrid.get("South").await?.as_deref(),
-        Some(b"1,2500".as_slice())
-    );
+    let hybrid = Db::open("hybrid/recovered", store.clone()).await?;
+    validate_idle_cut(&hybrid, &store, "hybrid").await?;
+    let mut dirty = WriteBatch::new();
+    dirty.put("_meta/dirty", "1");
+    hybrid.write(dirty).await?.await_durable().await?;
+    assert!(validate_idle_cut(&hybrid, &store, "hybrid").await.is_err());
+    let mut bad = WriteBatch::new();
+    bad.delete("_meta/dirty");
+    bad.put("East", "999,999");
+    hybrid.write(bad).await?.await_durable().await?;
+    assert!(validate_idle_cut(&hybrid, &store, "hybrid").await.is_err());
     hybrid.close().await?;
     Ok(())
 }

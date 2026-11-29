@@ -158,19 +158,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "layout-idle" {
         let store = isolate_store(store, Path::from(prefix.as_str()));
         let kind = args.get(3).ok_or("missing layout")?;
-        let (path, key, expected) = match kind.as_str() {
-            "pure" => (
-                "pure-history/index",
-                "attempt/attempt-2/South",
-                b"3,3900".as_slice(),
-            ),
-            "hybrid" => ("hybrid/recovered", "South", b"1,2500".as_slice()),
+        let path = match kind.as_str() {
+            "pure" => "pure-history/index",
+            "hybrid" => "hybrid/recovered",
             _ => return Err("invalid layout".into()),
         };
-        let db = Db::open(path, store).await?;
-        if db.get(key).await?.as_deref() != Some(expected) {
-            return Err("idle dataset mismatch".into());
-        }
+        let db = Db::open(path, store.clone()).await?;
+        layout_compare::validate_idle_cut(&db, &store, kind).await?;
         let before = http_metrics.idle_counts();
         let start = std::time::Instant::now();
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;

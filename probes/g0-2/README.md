@@ -312,7 +312,11 @@ The test uses an in-memory object store in one process and is not in the root
 fast gate. Passing the probe binary to the Silo runner also executes this same
 comparison against its disposable object server, using the isolated run prefix.
 The local runner also prepares a separate intact copy of the same W1-G dataset,
-then opens each layout in a fresh process and checks a known row. It reports
+then opens each layout in a fresh process and checks all rows at the same frozen
+cut 3 before measuring. The pure index retains four published keyed versions and
+a stale attempt; the hybrid working index is recovered through cut 3 and retains
+its cut-0 checkpoint and four immutable deltas separately. Those physical states
+differ, so this does not establish equivalent retained-byte or idle costs. It reports
 HTTP service-call attempts and 4xx, 5xx and transport-error completions during a
 two-second post-open idle interval for each instance; setup, validation and
 close are outside the interval. Requests may cross the interval boundary, so
