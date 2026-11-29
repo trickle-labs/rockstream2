@@ -329,26 +329,39 @@ async fn abort_on_sync_copy_fault<T>(
     }
 }
 
-#[cfg(not(test))]
 async fn run_azure_layout(
     store: Arc<dyn ObjectStore>,
     metrics: &http_metrics::HttpMetrics,
-) -> Result<(), Box<dyn Error>> {
+) -> Result<String, Box<dyn Error>> {
+    use std::fmt::Write;
     let control = isolate_store(store.clone(), Path::from("copy-control"));
     let checkpoint = azure_sync_copy::prepare_copy_control(control.clone()).await?;
+    let before_copy = metrics.class_snapshot()[5].responses_2xx;
+    let before_bytes = metrics.copied_logical_bytes();
     azure_sync_copy::verify_copy_control(control, checkpoint).await?;
+    if metrics.class_snapshot()[5].responses_2xx <= before_copy
+        || metrics.copied_logical_bytes() <= before_bytes
+    {
+        return Err("nonempty checkpoint copy was not observed".into());
+    }
+
     layout_compare::prepare_idle(isolate_store(store, Path::from("layout-comparison"))).await?;
     let classes = metrics.class_snapshot();
     let copies = classes[5].responses_2xx;
     let logical_bytes = metrics.copied_logical_bytes();
-    if copies == 0 || logical_bytes == 0 {
-        return Err("nonempty checkpoint copy was not observed".into());
-    }
+    let mut report = String::new();
     for (name, snapshot) in http_metrics::CLASS_NAMES.into_iter().zip(classes) {
-        println!("LAYOUT {}", http_metrics::format_class(name, snapshot));
+        writeln!(
+            report,
+            "LAYOUT {}",
+            http_metrics::format_class(name, snapshot)
+        )?;
     }
-    println!("AZURE-LAYOUT-COMPARED copies={copies} logical_bytes={logical_bytes}");
-    Ok(())
+    writeln!(
+        report,
+        "AZURE-LAYOUT-COMPARED copies={copies} logical_bytes={logical_bytes}"
+    )?;
+    Ok(report)
 }
 
 #[tokio::main]
@@ -390,15 +403,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
             if let Some(fault) = fault {
                 return azure_metadata_suite::run(store, &fault, &http_metrics).await;
             }
-            #[cfg(not(test))]
-            return abort_on_sync_copy_fault(
-                run_azure_layout(store, &http_metrics),
-                copy_fatal,
-                true,
-            )
-            .await;
-            #[cfg(test)]
-            Err("Azure layout command is unavailable in the unit-test binary".into())
+            let report =
+                abort_on_sync_copy_fault(run_azure_layout(store, &http_metrics), copy_fatal, true)
+                    .await?;
+            io::stdout().lock().write_all(report.as_bytes())?;
+            Ok(())
         };
         return tokio::time::timeout_at(deadline, run)
             .await
@@ -787,7 +796,6 @@ mod exact_parent;
 mod freshness;
 mod group;
 mod http_metrics;
-#[cfg(not(test))]
 #[path = "../tests/pure_history.rs"]
 mod layout_compare;
 mod metadata_response_loss;

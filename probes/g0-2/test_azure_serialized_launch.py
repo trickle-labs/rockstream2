@@ -109,9 +109,10 @@ class AzureSerializedLaunchTests(unittest.TestCase):
     def layout_output(self):
         records = []
         for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
-            count = int(kind in ("get", "head", "put", "copy"))
-            records.append((f"LAYOUT HTTP_CLASS class={kind} attempts={count} request_body_declared_bytes=0 "
-                            f"status_2xx={count} status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 "
+            count = 13 if kind == "put" else int(kind in ("get", "head", "copy"))
+            rejected = int(kind == "put")
+            records.append((f"LAYOUT HTTP_CLASS class={kind} attempts={count + rejected} request_body_declared_bytes=0 "
+                            f"status_2xx={count} status_4xx={rejected} status_5xx=0 status_other=0 transport_errors=0 "
                             "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
                             "response_body_errors=0 response_length_unknown=0\n").encode())
         return b"".join(records) + b"AZURE-LAYOUT-COMPARED copies=1 logical_bytes=17\n"
@@ -135,12 +136,13 @@ class AzureSerializedLaunchTests(unittest.TestCase):
 
     def test_layout_output_requires_complete_ordered_rows_and_positive_bounded_copy(self):
         output = self.layout_output()
-        self.assertEqual(validate_layout_output(output, 17), 2)
+        self.assertEqual(validate_layout_output(output, 17), 15)
         for changed in (
             output.replace(b"class=get", b"class=head", 1),
             output.replace(b"copies=1", b"copies=0"),
             output.replace(b"copies=1", b"copies=2"),
-            output.replace(b"class=put attempts=1", b"class=put attempts=2"),
+            output.replace(b"class=put attempts=14", b"class=put attempts=15"),
+            output.replace(b"class=put attempts=14", b"class=put attempts=13").replace(b"status_2xx=13", b"status_2xx=12"),
             output.replace(b"status_2xx=1", b"status_2xx=0"),
             output.replace(b"logical_bytes=17", b"logical_bytes=18"),
             output.replace(b"logical_bytes=17", b"logical_bytes=0"),

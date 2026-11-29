@@ -296,7 +296,7 @@ impl Worker {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{json, Value};
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
@@ -305,13 +305,13 @@ mod tests {
     const RUN: &str = "3ff7f2ae-8664-414f-b960-cb70c8e470da";
     const WORKER: &str = "e2ce7768-d4b0-461b-b0f0-8b0db97c6f9c";
 
-    struct Fixture {
+    pub(crate) struct Fixture {
         directory: PathBuf,
         started: OffsetDateTime,
     }
 
     impl Fixture {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             let directory = std::env::temp_dir()
                 .canonicalize()
                 .unwrap()
@@ -407,13 +407,13 @@ mod tests {
             self.consume_as(packet, false)
         }
 
-        fn consume_as(&self, packet: &Value, layout: bool) -> io::Result<Worker> {
+        pub(crate) fn consume_as(&self, packet: &Value, layout: bool) -> io::Result<Worker> {
             let bytes = self.json(&format!("grant-{WORKER}.json"), packet);
             Worker::consume(bytes.as_slice(), || self.started, layout)
         }
 
-        fn install_layout(&self) -> Value {
-            let mut grant = self.install(60);
+        pub(crate) fn install_layout(&self) -> Value {
+            let mut grant = self.install_with_limits(60, 1024, 10 * 1024 * 1024, 2 * 1024 * 1024);
             let claims = self.directory.join(RUN);
             std::fs::DirBuilder::new()
                 .mode(0o700)

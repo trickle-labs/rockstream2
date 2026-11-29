@@ -1,11 +1,7 @@
-//! Exercise only the Blob requests issued by this nonempty checkpoint clone.
-use super::{raw_token, ACCOUNT, RUN};
+//! Exercise the fixed layout worker against a fixture-scoped fake Blob transport.
 use crate::{
-    abort_on_sync_copy_fault,
-    azure_metadata_worker::{CopyGrant, Worker},
-    http_metrics::HttpMetrics,
-    sas_auth::SasToken,
-    store_from_env,
+    abort_on_sync_copy_fault, azure_metadata_worker::tests::Fixture, http_metrics::HttpMetrics,
+    run_azure_layout, store_from_env,
 };
 use http_body_util::BodyExt;
 use slatedb::object_store::{
@@ -16,24 +12,24 @@ use slatedb::object_store::{
     signer::Url,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs::{self, DirBuilder, OpenOptions},
-    io::Write,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::PathBuf,
-    process::Command,
+    fs,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
-use time::OffsetDateTime;
 
-const LAST_MODIFIED: &str = "Tue, 29 Sep 2026 10:00:00 GMT";
-const CHILD: &str = "ROCKSTREAM_G02_CHECKPOINT_CLONE_CHILD";
-const ROOT: &str = "ROCKSTREAM_G02_CHECKPOINT_CLONE_TEST_ROOT";
+// Model newly created objects so SlateDB does not run its aged-blob removal path.
+fn http_date() -> String {
+    let format = time::format_description::parse_borrowed::<2>(
+        "[weekday repr:short], [day] [month repr:short] [year] [hour]:[minute]:[second] GMT",
+    )
+    .unwrap();
+    time::OffsetDateTime::now_utc().format(&format).unwrap()
+}
 
 #[derive(Clone)]
 struct Blob {
@@ -51,11 +47,17 @@ struct Backend {
     blobs: BTreeMap<String, Blob>,
     copy_heads: BTreeMap<String, String>,
     copies: Vec<(String, String)>,
-    clone_reads: Vec<String>,
+    destination_reads: Vec<(String, bool)>,
+    layout_requests: usize,
     pending_copy: bool,
 }
 #[derive(Clone)]
-struct Connector(Arc<Mutex<Backend>>);
+struct Connector {
+    provider: Arc<Mutex<Backend>>,
+    account: String,
+    container: String,
+    last_modified: String,
+}
 impl std::fmt::Debug for Connector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CheckpointCloneFake")
@@ -72,12 +74,13 @@ impl HttpService for Connector {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let (parts, body) = request.into_parts();
         let body = body.collect().await?.to_bytes();
-        let container = format!("rockstream-g02-{RUN}");
+        let container = &self.container;
+        let last_modified = &self.last_modified;
         let url = Url::parse(&parts.uri.to_string()).unwrap();
         assert_eq!(url.scheme(), "https");
         assert_eq!(
             url.host_str().unwrap(),
-            format!("{ACCOUNT}.blob.core.windows.net")
+            format!("{}.blob.core.windows.net", self.account)
         );
         assert!(url.query_pairs().any(|(k, _)| k == "sig"));
         let key = url
@@ -86,8 +89,17 @@ impl HttpService for Connector {
             .unwrap()
             .trim_start_matches('/');
         let run_prefix = format!("{container}/");
-        assert!(key.is_empty() || key.starts_with(&run_prefix));
-        let mut provider = self.0.lock().unwrap();
+        let scope = |key: &str| {
+            let key = key
+                .strip_prefix(&run_prefix)
+                .expect("run-scoped object key");
+            assert!(key.starts_with("copy-control/") || key.starts_with("layout-comparison/"));
+            key.starts_with("layout-comparison/")
+        };
+        let mut provider = self.provider.lock().unwrap();
+        if !key.is_empty() && scope(key) {
+            provider.layout_requests += 1;
+        }
         let mut response = HttpResponse::new(Vec::<u8>::new().into());
         let header = |name| {
             parts
@@ -100,7 +112,9 @@ impl HttpService for Connector {
         let status = match parts.method.as_str() {
             "GET" if url.query_pairs().any(|(k, v)| k == "comp" && v == "list") => {
                 let prefix = url.query_pairs().find(|(k, _)| k == "prefix").unwrap().1;
-                assert!(prefix.starts_with(&run_prefix));
+                if scope(prefix.as_ref()) {
+                    provider.layout_requests += 1;
+                }
                 let mut xml = String::from("<EnumerationResults><Blobs>");
                 for (name, blob) in provider
                     .blobs
@@ -111,46 +125,49 @@ impl HttpService for Connector {
                     assert!(name
                         .bytes()
                         .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte)));
-                    write!(xml, "<Blob><Name>{name}</Name><Properties><Last-Modified>{LAST_MODIFIED}</Last-Modified><Content-Length>{}</Content-Length><Content-Type>application/octet-stream</Content-Type><Etag>{}</Etag></Properties></Blob>", blob.body.len(), blob.etag()).unwrap();
+                    write!(xml, "<Blob><Name>{name}</Name><Properties><Last-Modified>{last_modified}</Last-Modified><Content-Length>{}</Content-Length><Content-Type>application/octet-stream</Content-Type><Etag>{}</Etag></Properties></Blob>", blob.body.len(), blob.etag()).unwrap();
                 }
                 xml.push_str("</Blobs><NextMarker/></EnumerationResults>");
                 bytes = xml.into_bytes();
                 200
             }
-            "HEAD" | "GET" => match provider.blobs.get(key).cloned() {
-                None => 404,
-                Some(blob) => {
-                    if parts.method == "HEAD" {
-                        provider.copy_heads.insert(key.into(), blob.etag());
-                        metadata = Some((blob.etag(), blob.body.len()));
-                        200
-                    } else {
-                        if key.starts_with(&format!("{run_prefix}clone/")) {
-                            provider.clone_reads.push(key.into());
-                        }
-                        if let Some(range) = header("range").or_else(|| header("x-ms-range")) {
-                            let (start, end) = range
-                                .strip_prefix("bytes=")
-                                .unwrap()
-                                .split_once('-')
-                                .unwrap();
-                            let start = start.parse::<usize>().unwrap();
-                            let end = end.parse::<usize>().unwrap_or(blob.body.len() - 1);
-                            bytes.extend_from_slice(&blob.body[start..=end]);
-                            metadata = Some((blob.etag(), bytes.len()));
-                            let value = format!("bytes {start}-{end}/{}", blob.body.len());
-                            response
-                                .headers_mut()
-                                .insert("content-range", value.parse().unwrap());
-                            206
-                        } else {
+            "HEAD" | "GET" => {
+                if key.starts_with(&format!("{run_prefix}copy-control/clone/wal/")) {
+                    let read_body = parts.method == "GET" && provider.blobs.contains_key(key);
+                    provider.destination_reads.push((key.into(), read_body));
+                }
+                match provider.blobs.get(key).cloned() {
+                    None => 404,
+                    Some(blob) => {
+                        if parts.method == "HEAD" {
+                            provider.copy_heads.insert(key.into(), blob.etag());
                             metadata = Some((blob.etag(), blob.body.len()));
-                            bytes = blob.body;
                             200
+                        } else {
+                            if let Some(range) = header("range").or_else(|| header("x-ms-range")) {
+                                let (start, end) = range
+                                    .strip_prefix("bytes=")
+                                    .unwrap()
+                                    .split_once('-')
+                                    .unwrap();
+                                let start = start.parse::<usize>().unwrap();
+                                let end = end.parse::<usize>().unwrap_or(blob.body.len() - 1);
+                                bytes.extend_from_slice(&blob.body[start..=end]);
+                                metadata = Some((blob.etag(), bytes.len()));
+                                let value = format!("bytes {start}-{end}/{}", blob.body.len());
+                                response
+                                    .headers_mut()
+                                    .insert("content-range", value.parse().unwrap());
+                                206
+                            } else {
+                                metadata = Some((blob.etag(), blob.body.len()));
+                                bytes = blob.body;
+                                200
+                            }
                         }
                     }
                 }
-            },
+            }
             "PUT" => {
                 assert_eq!(header("x-ms-blob-type"), Some("BlockBlob"));
                 let current = provider.blobs.get(key);
@@ -175,8 +192,20 @@ impl HttpService for Connector {
                         .path()
                         .strip_prefix(&format!("/{container}/"))
                         .unwrap();
-                    assert!(source.starts_with(&format!("{run_prefix}source/wal/")));
-                    assert!(key.starts_with(&format!("{run_prefix}clone/wal/")));
+                    let allowed = [
+                        ("copy-control/source/wal/", "copy-control/clone/wal/"),
+                        (
+                            "layout-comparison/hybrid/index/wal/",
+                            "layout-comparison/hybrid/recovered/wal/",
+                        ),
+                    ];
+                    assert!(allowed.iter().any(|(from, to)| {
+                        source
+                            .strip_prefix(&format!("{run_prefix}{from}"))
+                            .is_some_and(|suffix| {
+                                key.strip_prefix(&format!("{run_prefix}{to}")) == Some(suffix)
+                            })
+                    }));
                     let blob = provider.blobs.get(source).unwrap().clone();
                     assert_eq!(header("x-ms-source-if-match"), Some(blob.etag().as_str()));
                     assert_eq!(provider.copy_heads.remove(source).unwrap(), blob.etag());
@@ -208,7 +237,7 @@ impl HttpService for Connector {
         let headers = response.headers_mut();
         let length = if let Some((etag, length)) = metadata {
             headers.insert("etag", etag.parse().unwrap());
-            headers.insert("last-modified", LAST_MODIFIED.parse().unwrap());
+            headers.insert("last-modified", last_modified.parse().unwrap());
             headers.insert("x-ms-blob-type", "BlockBlob".parse().unwrap());
             length
         } else {
@@ -226,45 +255,69 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
     }));
     let fatal = Arc::new(AtomicBool::new(false));
     let metrics = Arc::new(HttpMetrics::default());
-    let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
-    let directory = root.join(RUN);
-    let claims = directory.metadata()?;
-    let now = OffsetDateTime::now_utc();
-    let worker = Worker {
-        run_id: RUN.to_owned(),
-        account: ACCOUNT.to_owned(),
-        container: format!("rockstream-g02-{RUN}"),
-        token: SasToken::from_file(&root.join("token"), now)?,
-        limits: serde_json::from_value(serde_json::json!({
-            "id": RUN, "attempts": 256, "body_bytes": 10000000, "response_bytes_per_attempt": 2000000,
-        }))?,
-        journal_directory: root.join("journal"),
-        expires: now + time::Duration::seconds(8),
-        deadline: std::time::Instant::now() + Duration::from_secs(8),
-        copy: Some(CopyGrant {
-            directory,
-            device: claims.dev(),
-            inode: claims.ino(),
-            max_bytes: 10000000,
-        }),
+    let fixture = Fixture::new();
+    let grant = fixture.install_layout();
+    let worker = fixture.consume_as(&grant, true)?;
+    let backend = Connector {
+        provider: provider.clone(),
+        account: worker.account.clone(),
+        container: worker.container.clone(),
+        last_modified: http_date(),
     };
+    let run_prefix = format!("{}/", worker.container);
+    let run_id = worker.run_id.clone();
+    let journal = worker.journal_directory.clone();
     let store = store_from_env(
         metrics.clone(),
         fatal.clone(),
         None,
         Some(worker),
-        Some(Arc::new(Connector(provider.clone()))),
+        Some(Arc::new(backend)),
     )?;
-    let checkpoint = super::super::prepare_copy_control(store.clone()).await?;
-    provider.lock().unwrap().copy_heads.clear();
-    let result = abort_on_sync_copy_fault(
-        super::super::verify_copy_control(store, checkpoint),
-        fatal.clone(),
-        true,
-    )
-    .await;
+    let result =
+        abort_on_sync_copy_fault(run_azure_layout(store, &metrics), fatal.clone(), true).await;
+    let files = fs::read_dir(journal)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(files.len(), 1);
+    let name = files[0].file_name();
+    let name = name.to_str().unwrap();
+    assert!(name.starts_with(&format!("{run_id}-")) && name.ends_with(".jsonl"));
+    let records: Vec<serde_json::Value> = fs::read_to_string(files[0].path())?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(records[0]["event"], "run");
+    assert_eq!(records[0]["run_id"], run_id);
+    let mut dispatches = BTreeSet::new();
+    let mut unresolved = BTreeSet::new();
+    let mut pending_statuses = 0;
+    for record in &records[1..] {
+        let id = record["id"].as_str().unwrap();
+        match record["event"].as_str().unwrap() {
+            "dispatch" => assert!(dispatches.insert(id)),
+            "outcome" => {
+                assert_eq!(record["state"], "ambiguous");
+                assert!(unresolved.insert(id));
+                pending_statuses += usize::from(record["status"] == 202);
+            }
+            event => panic!("unexpected journal event {event}"),
+        }
+    }
+    assert_eq!(dispatches, unresolved);
+    let class_counts = metrics.class_snapshot();
+    let mutation_attempts: u64 = ["put", "delete", "copy", "block", "blocklist"]
+        .into_iter()
+        .map(|kind| {
+            let index = crate::http_metrics::CLASS_NAMES
+                .iter()
+                .position(|name| *name == kind)
+                .unwrap();
+            class_counts[index].attempts
+        })
+        .sum();
+    assert!(dispatches.len() as u64 >= mutation_attempts);
     let provider = provider.lock().unwrap();
     if pending_copy {
+        assert_eq!(pending_statuses, 1);
         assert_eq!(metrics.copied_logical_bytes(), 0);
         assert_eq!(
             result.unwrap_err().to_string(),
@@ -277,19 +330,39 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
             "a pending result must prevent redispatch"
         );
         assert!(!provider.blobs.contains_key(&provider.copies[0].1));
-        assert!(provider.clone_reads.is_empty());
+        assert!(provider
+            .destination_reads
+            .iter()
+            .all(|(key, _)| key != &provider.copies[0].1));
+        assert_eq!(provider.layout_requests, 0);
     } else {
-        result?;
+        let receipt = result?;
+        assert_eq!(pending_statuses, 0);
         assert!(!fatal.load(Ordering::SeqCst));
+        assert!(provider.layout_requests > 0);
+        assert_eq!(
+            provider.blobs[&format!("{run_prefix}layout-comparison/pure-history/root")].body,
+            b"4:attempt-1,attempt-2,attempt-3,attempt-4"
+        );
+        assert!(
+            provider.blobs[&format!("{run_prefix}layout-comparison/hybrid/root")]
+                .body
+                .starts_with(b"4:")
+        );
+        for cut in 1..=4 {
+            assert!(provider
+                .blobs
+                .contains_key(&format!("{run_prefix}layout-comparison/hybrid/delta/{cut}")));
+        }
         assert!(
             !provider.copies.is_empty(),
             "a nonempty checkpoint must exercise the copy adapter"
         );
         assert!(
-            provider
-                .copies
+            provider.copies.iter().any(|(_, dest)| provider
+                .destination_reads
                 .iter()
-                .any(|(_, dest)| provider.clone_reads.contains(dest)),
+                .any(|(key, read_body)| key == dest && *read_body)),
             "clone must read at least one copied WAL blob"
         );
         let bytes = provider
@@ -302,53 +375,36 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
             .sum::<u64>();
         assert!(bytes > 0);
         assert_eq!(metrics.copied_logical_bytes(), bytes);
+        let mut lines = receipt.lines();
+        for class in crate::http_metrics::CLASS_NAMES {
+            assert!(lines
+                .next()
+                .unwrap()
+                .starts_with(&format!("LAYOUT HTTP_CLASS class={class} ")));
+        }
+        assert_eq!(
+            lines.next(),
+            Some(
+                format!(
+                    "AZURE-LAYOUT-COMPARED copies={} logical_bytes={bytes}",
+                    provider.copies.len()
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(lines.next(), None);
+        print!("{receipt}");
+        println!("FAKE-LAYOUT-JOURNAL unresolved={}", unresolved.len());
     }
     Ok(())
 }
 
-#[test]
-fn nonempty_checkpoint_clone_uses_guarded_synchronous_wal_copies() {
-    if let Ok(outcome) = std::env::var(CHILD) {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
-            tokio::time::timeout(Duration::from_secs(8), exercise(outcome == "pending"))
-                .await
-                .expect("local clone harness timed out")
-                .unwrap();
-        });
-        return;
-    }
-    for outcome in ["committed", "pending"] {
-        let root = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(format!("g02-checkpoint-clone-{}", uuid::Uuid::new_v4()));
-        for folder in [&root, &root.join("journal"), &root.join(RUN)] {
-            DirBuilder::new().mode(0o700).create(folder).unwrap();
-        }
-        let token = root.join("token");
-        OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&token)
-            .unwrap()
-            .write_all(raw_token(OffsetDateTime::now_utc()).as_bytes())
+#[tokio::test]
+async fn nonempty_checkpoint_clone_uses_guarded_synchronous_wal_copies() {
+    for pending_copy in [false, true] {
+        tokio::time::timeout(Duration::from_secs(15), exercise(pending_copy))
+            .await
+            .expect("local layout harness timed out")
             .unwrap();
-        let result = Command::new(std::env::current_exe().unwrap()).env_clear()
-            .args(["--exact", "azure_sync_copy::tests::checkpoint_clone::nonempty_checkpoint_clone_uses_guarded_synchronous_wal_copies"])
-            .env(CHILD, outcome)
-            .env(ROOT, &root)
-            // Admitted layout ignores the environment-controlled backend and copy selector.
-            .env("ROCKSTREAM_G02_BACKEND", "unrecognized")
-            .env("ROCKSTREAM_G02_SYNC_COPY", "0")
-            .output();
-        fs::remove_dir_all(&root).unwrap();
-        let output = result.unwrap();
-        assert!(
-            output.status.success(),
-            "{outcome}: {} {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
 }

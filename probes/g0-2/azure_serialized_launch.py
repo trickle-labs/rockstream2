@@ -113,8 +113,11 @@ def validate_layout_output(output, max_bytes):
         row = {key: unsigned_counter(fields[key]) for key in keys[1:]}
         require(sum(row[key] for key in keys[3:8]) == row["attempts"], "layout HTTP outcomes differ")
         measurements[kind] = row
-    require(all(measurements[kind]["status_2xx"] > 0 for kind in ("get", "head", "put")),
-            "missing layout read, source check, or ordinary write")
+    puts = measurements["put"]
+    # Four pure roots, one hybrid setup root, four hybrid updates and four deltas.
+    require(measurements["get"]["status_2xx"] > 0 and measurements["head"]["status_2xx"] > 0
+            and puts["status_2xx"] >= 13 and puts["status_4xx"] > 0,
+            "missing layout reads, fixed writes or stale-root rejection")
     summary = ordered_fields(lines[-1], "AZURE-LAYOUT-COMPARED", ("copies", "logical_bytes"))
     copies = unsigned_counter(summary["copies"])
     logical_bytes = unsigned_counter(summary["logical_bytes"])
