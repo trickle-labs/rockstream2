@@ -5,12 +5,19 @@ use slatedb::{
     object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion},
     Db, WriteBatch,
 };
-use std::{collections::BTreeMap, error::Error, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    io::{self, Write},
+    sync::Arc,
+};
 
 #[cfg(test)]
 use slatedb::object_store::memory::InMemory;
 
 type Rows = BTreeMap<String, String>;
+
+const PURE_ATTEMPTS: [&str; 4] = ["attempt-1", "attempt-2", "attempt-3", "attempt-4"];
 
 fn fixture() -> Result<BTreeMap<u8, Rows>, Box<dyn Error>> {
     let mut cuts = BTreeMap::<u8, Rows>::new();
@@ -124,10 +131,14 @@ async fn read_cut(
     if upper == 0 || upper > 4 || attempts.len() != upper || cut == 0 || cut > upper {
         return Err("invalid or unretained history cut".into());
     }
+    read_attempt(db, attempts[cut - 1]).await
+}
+
+async fn read_attempt(db: &Db, attempt: &str) -> Result<Rows, Box<dyn Error>> {
     let mut rows = Rows::new();
     for region in ["North", "South"] {
         let value = db
-            .get(format!("attempt/{}/{region}", attempts[cut - 1]))
+            .get(format!("attempt/{attempt}/{region}"))
             .await?
             .ok_or("missing published history row")?;
         if value.as_ref() != b"-" {
@@ -135,6 +146,97 @@ async fn read_cut(
         }
     }
     Ok(rows)
+}
+
+async fn publish_pure_history(
+    store: &dyn ObjectStore,
+    attempts: &[&str],
+    version: Option<UpdateVersion>,
+) -> Result<UpdateVersion, Box<dyn Error>> {
+    let mode = version.map_or(PutMode::Create, PutMode::Update);
+    Ok(store
+        .put_opts(
+            &Path::from("pure-history/root"),
+            root_body(attempts).into(),
+            mode.into(),
+        )
+        .await?
+        .into())
+}
+
+pub(crate) async fn crash_pure_w1g(
+    store: Arc<dyn ObjectStore>,
+    after_publication: bool,
+) -> Result<(), Box<dyn Error>> {
+    let generated = transaction_results(include_str!("../../../../fixtures/w1g/transactions.csv"))?;
+    if generated != fixture()? {
+        return Err("complete generated W1-G rows differ from frozen results".into());
+    }
+    let db = Db::open("pure-history/index", store.clone()).await?;
+    let mut version = None;
+    for cut in 1_u8..=3 {
+        let selected = &PURE_ATTEMPTS[..usize::from(cut)];
+        stage(&db, selected[selected.len() - 1], &generated[&cut]).await?;
+        if cut < 3 || after_publication {
+            version = Some(publish_pure_history(store.as_ref(), selected, version).await?);
+        }
+    }
+    println!("READY");
+    io::stdout().flush()?;
+    std::future::pending::<()>().await;
+    Ok(())
+}
+
+pub(crate) async fn recover_pure_w1g(
+    store: Arc<dyn ObjectStore>,
+    visible: u8,
+    ignore_root: bool,
+) -> Result<(), Box<dyn Error>> {
+    if !matches!(visible, 2 | 3) {
+        return Err("invalid expected pure W1-G crash cut".into());
+    }
+    let root = store.get(&Path::from("pure-history/root")).await?;
+    let mut version = UpdateVersion {
+        e_tag: root.meta.e_tag.clone(),
+        version: root.meta.version.clone(),
+    };
+    if root.bytes().await?.as_ref() != root_body(&PURE_ATTEMPTS[..usize::from(visible)]).as_bytes() {
+        return Err("wrong published W1-G cut after crash".into());
+    }
+    let expected = fixture()?;
+    let db = Db::open("pure-history/index", store.clone()).await?;
+    for cut in 1..=visible {
+        if read_cut(&db, &store, usize::from(cut)).await? != expected[&cut] {
+            return Err("retained W1-G history differs after crash".into());
+        }
+    }
+    let staged = read_attempt(&db, PURE_ATTEMPTS[2]).await?;
+    if staged != expected[&3] {
+        return Err("durable staged W1-G attempt differs after crash".into());
+    }
+    if visible == 2 {
+        if ignore_root && staged != expected[&visible] {
+            return Err("negative-control: unpublished W1-G history became visible".into());
+        }
+        if ignore_root || read_cut(&db, &store, 3).await.is_ok() {
+            return Err("unpublished W1-G cut was not excluded".into());
+        }
+        version = publish_pure_history(store.as_ref(), &PURE_ATTEMPTS[..3], Some(version)).await?;
+    }
+    // The cut-3 attempt is already durable in both cases. Recovery stages only cut 4.
+    stage(&db, PURE_ATTEMPTS[3], &expected[&4]).await?;
+    publish_pure_history(store.as_ref(), &PURE_ATTEMPTS, Some(version)).await?;
+    db.close().await?;
+
+    let db = Db::open("pure-history/index", store.clone()).await?;
+    for cut in 1_u8..=4 {
+        if read_cut(&db, &store, usize::from(cut)).await? != expected[&cut] {
+            return Err("retained W1-G history differs after writable recovery".into());
+        }
+    }
+    db.close().await?;
+    println!("PURE-W1G-RECOVERED visible={visible} progressed=4 retained=4");
+    Ok(())
 }
 
 async fn read_hybrid_cut(
@@ -379,13 +481,7 @@ async fn exercise_layouts(
             assert_eq!(read_cut(&db, &store, 2).await?, expected[&2]);
             assert!(read_cut(&db, &store, 3).await.is_err());
         }
-        let attempt = match cut {
-            1 => "attempt-1",
-            2 => "attempt-2",
-            3 => "attempt-3",
-            4 => "attempt-4",
-            _ => unreachable!(),
-        };
+        let attempt = PURE_ATTEMPTS[usize::from(cut - 1)];
         stage(
             &db,
             attempt,
@@ -396,11 +492,9 @@ async fn exercise_layouts(
             assert!(read_cut(&db, &store, 3).await.is_err());
         }
         attempts.push(attempt);
-        let mode = root_version.take().map_or(PutMode::Create, PutMode::Update);
-        let version = store
-            .put_opts(&root, root_body(&attempts).into(), mode.into())
-            .await?;
-        root_version = Some(version.into());
+        root_version = Some(
+            publish_pure_history(store.as_ref(), &attempts, root_version.take()).await?,
+        );
         if cut == 1 {
             stale_version = root_version.clone();
         }
@@ -629,6 +723,11 @@ fn azure_mode_is_blocked_before_credentials_are_read() {
         "layout-prepare",
         "layout-idle",
         "layout-cold",
+        "layout-pure-w1g-pre",
+        "layout-pure-w1g-post",
+        "layout-pure-w1g-pre-recover",
+        "layout-pure-w1g-post-recover",
+        "layout-pure-w1g-pre-bad",
     ] {
         let result = std::process::Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
             .args([mode, "layout-idle", "pure"])

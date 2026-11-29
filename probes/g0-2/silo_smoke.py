@@ -540,6 +540,20 @@ def slate_recovery(binary):
     expect((recovered.returncode, recovered.stdout), (0, b"HISTORY-RECOVERED\n"), f"history recovery: {recovered.stderr!r}")
     mutant = recover("history-crash-bad", "w1g-history-bad")
     expect_negative(mutant, b"negative-control: missing history replay", "history replay negative control was not detected")
+    kill_at_ready("layout-pure-w1g-pre", "pure-w1g-before-cas")
+    mutant = recover("pure-w1g-before-cas", "layout-pure-w1g-pre-bad")
+    expect_negative(mutant, b"negative-control: unpublished W1-G history became visible",
+                    "pure W1-G recovery did not detect bypass of the publication root")
+    recovered = recover("pure-w1g-before-cas", "layout-pure-w1g-pre-recover")
+    expect((recovered.returncode, recovered.stdout), (0, b"PURE-W1G-RECOVERED visible=2 progressed=4 retained=4\n"),
+           f"pure W1-G pre-CAS recovery: {recovered.stderr!r}")
+    kill_at_ready("layout-pure-w1g-post", "pure-w1g-after-cas")
+    mutant = recover("pure-w1g-after-cas", "layout-pure-w1g-pre-recover")
+    expect_negative(mutant, b"wrong published W1-G cut after crash",
+                    "pure W1-G post-CAS recovery accepted the prior cut")
+    recovered = recover("pure-w1g-after-cas", "layout-pure-w1g-post-recover")
+    expect((recovered.returncode, recovered.stdout), (0, b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n"),
+           f"pure W1-G post-CAS recovery: {recovered.stderr!r}")
     kill_at_ready("pure-crash-pre", "pure-crash-before-cas")
     mutant = recover("pure-crash-before-cas", "pure-crash-pre-bad")
     expect_negative(mutant, b"negative-control: unpublished history became visible",

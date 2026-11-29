@@ -399,6 +399,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
     }
     #[cfg(not(test))]
+    if mode.starts_with("layout-pure-w1g-") {
+        let isolated = isolate_store(store, Path::from(prefix.as_str()));
+        return match mode.as_str() {
+            "layout-pure-w1g-pre" => layout_compare::crash_pure_w1g(isolated, false).await,
+            "layout-pure-w1g-post" => layout_compare::crash_pure_w1g(isolated, true).await,
+            "layout-pure-w1g-pre-recover" => layout_compare::recover_pure_w1g(isolated, 2, false).await,
+            "layout-pure-w1g-post-recover" => layout_compare::recover_pure_w1g(isolated, 3, false).await,
+            "layout-pure-w1g-pre-bad" => layout_compare::recover_pure_w1g(isolated, 2, true).await,
+            _ => Err("invalid pure W1-G crash mode".into()),
+        };
+    }
+    #[cfg(not(test))]
     if mode == "layout-compare" || mode == "layout-prepare" {
         let store = isolate_store(store, Path::from(prefix.as_str()));
         if mode == "layout-prepare" {

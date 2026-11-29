@@ -346,6 +346,13 @@ cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test pure_his
 The test uses an in-memory object store in one process and is not in the root
 fast gate. Passing the probe binary to the Silo runner also executes this same
 comparison against its disposable object server, using the isolated run prefix.
+It also kills two independent pure-history writers after cut 3's attempt is
+durable. One stops before the pure root CAS and must recover cut 2. The other
+stops after the CAS and must recover cut 3. Recovery checks every published cut
+against the W1-G fixture, reuses the durable cut-3 attempt, and publishes cut 4.
+A second reopen verifies all four retained cuts. Negative controls reject
+reading the unpublished attempt directly or selecting cut 2 after cut 3 was
+published.
 The local runner also prepares a separate intact copy of the same W1-G dataset,
 then opens each layout in a fresh process and checks all rows at the same frozen
 cut 3 before measuring. The pure index retains four published keyed versions and
