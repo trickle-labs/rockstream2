@@ -1,4 +1,4 @@
-# G0.3 protocol model (draft)
+# G0.3 protocol model
 
 `protocol.qnt` is a bounded abstraction of one publication group, two
 partitions and one reclaimable object, not the production metadata implementation.
@@ -162,6 +162,6 @@ competing publication is an atomic abstract action rather than a second prepared
 receipt set. GC models one pin and one retire request, not complete reachability
 traversal or physical deletion retries. The complete retention and
 retry protocol is omitted; reader leases and real-time grace periods
-belong to G4.0. Independent safety review must judge these limitations before
-this model is cited for G0.3; no implementation, provider or G0 gate is
-qualified by these checks.
+belong to G4.0. Independent safety review found these limitations acceptable
+for the bounded G0.3 evidence in [the campaign record](../../evidence/g0-3/README.md).
+No implementation, provider or G0 gate is qualified by these checks.
