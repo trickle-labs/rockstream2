@@ -42,8 +42,10 @@ must never recreate the run name. Verify deletion through the primary endpoint
 after this interval. A missing blob inside a reachable container or an
 authorization failure leaves deletion inconclusive. [Azure Delete Container](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container#remarks)
 
-Before provisioning, drill the independently scheduled watchdog locally after
-killing the writer. In the separate live provider drill, preserve a successful scoped operation
+Before creating any billable resources or writing campaign data, verify the
+independent watchdog against ADR 0015. The local drill must cover target
+binding, the cleanup deadline and writer death. The live provider drill is
+subject to the same pre-creation gate. Preserve a successful scoped operation
 before deletion, the DELETE outcome and provider request ID if available, and
 authorized operations after the cutoff. Keep the same scoped writer credential
 valid through those cutoff observations. Check the exact container's absence
