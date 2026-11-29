@@ -45,10 +45,11 @@ def text_of(parent, name, required=True):
 
 
 def parse_page(raw, config, prefix, expected_marker, seen):
-    require(b"<!" not in raw, "invalid list response")
     try:
-        root = ET.fromstring(raw)
-    except (ET.ParseError, ValueError):
+        xml = raw.decode("utf-8", "strict")
+        require("<!" not in xml and "\x00" not in xml, "invalid list response")
+        root = ET.fromstring(xml)
+    except (ET.ParseError, UnicodeError, ValueError):
         raise Inconclusive("invalid list response") from None
     require(root.tag == "EnumerationResults" and root.attrib == {
         "ServiceEndpoint": config["primary_blob_endpoint"], "ContainerName": config["container"]},
@@ -56,7 +57,7 @@ def parse_page(raw, config, prefix, expected_marker, seen):
     require(text_of(root, "Prefix") == prefix and (text_of(root, "Marker", False) or "") == expected_marker,
             "unexpected list continuation")
     blobs = one(root, "Blobs")
-    require(not blobs.attrib and not (blobs.text or "").strip(), "malformed blob list")
+    require(not blobs.attrib and not (blobs.text or "").strip() and len(blobs) <= 100, "malformed blob list")
     entries = []
     for blob in blobs:
         require(blob.tag == "Blob" and not blob.attrib, "unknown list entry")
@@ -162,6 +163,7 @@ def run(directory_path, run_id, writers_stopped, now, monotonic=time.monotonic):
                     signal.signal(signal.SIGALRM, previous)
                 require(monotonic() < end and now() < deadline, "inventory time limit")
                 items, next_marker = parse_page(raw, config, prefix, marker, seen)
+                require(monotonic() < end and now() < deadline, "inventory time limit")
                 pages.append(receipt)
                 entries.extend(items)
                 if not next_marker:

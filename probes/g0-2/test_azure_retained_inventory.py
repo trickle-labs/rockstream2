@@ -125,3 +125,24 @@ class InventoryTests(unittest.TestCase):
             report = inventory.run(str(self.fixture.directory), RUN, True, lambda: self.fixture.now)
         self.assertFalse(report["complete_listing"])
         self.assertEqual(len(report["pages"]), 1)
+
+    def test_non_utf8_doctype_and_oversized_page_are_rejected(self):
+        dangerous = '<!DOCTYPE a [<!ENTITY x "boom">]><a>&x;</a>'
+        for encoding in ("utf-16", "utf-32"):
+            with self.subTest(encoding=encoding), self.assertRaises(Inconclusive):
+                inventory.parse_page(dangerous.encode(encoding), self.config, self.prefix, "", set())
+        with self.assertRaises(Inconclusive):
+            self.parse("".join(blob(self.prefix + str(n)) for n in range(101)))
+
+    def test_deadline_after_parsing_refuses_completion(self):
+        raw = page(self.config, self.prefix)
+        def fake_fetch(*args):
+            return raw, {"request_id": RUN, "client_request_id": RUN,
+                         "response_sha256": "a" * 64, "response_bytes": len(raw)}
+        moments = iter((0, 1, 2, 46))
+        with patch("azure_retained_inventory.read_cli_bytes", return_value=b"fake.owner.token"), \
+                patch("azure_retained_inventory.fetch_page", side_effect=fake_fetch):
+            report = inventory.run(str(self.fixture.directory), RUN, True, lambda: self.fixture.now,
+                                   monotonic=lambda: next(moments))
+        self.assertFalse(report["complete_listing"])
+        self.assertEqual(report["reason"], "incomplete_inventory")

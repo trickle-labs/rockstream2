@@ -176,6 +176,11 @@ refuses incomplete pages, unexpected scope, malformed states or duplicate
 entries. An incomplete traversal yields an inconclusive receipt; totals in it
 are partial observations, not an inventory.
 
+`complete_listing` means complete only for that requested include set; it does
+not cover Azure hierarchical-namespace-only `deletedwithversions`, which Azure
+says cannot be combined with `deleted`. Unexpected version-only placeholders
+are rejected.
+
 Even a complete list reports **inconclusive**, with uncommitted block bytes
 unknown: List Blobs can expose uncommitted-only blobs but does not establish
 whether committed blobs have uncommitted blocks. The reported current, version,
