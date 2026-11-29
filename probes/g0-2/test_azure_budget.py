@@ -10,9 +10,9 @@ WORKER = "68c82e68-a4da-4d78-8a50-b4a8c40bcdd9"
 
 
 def example():
-    plan = {"version": 2, "run_id": RUN, "max_attempts": 18, "max_body_bytes": 150,
-            "max_response_bytes": 450, "workers": [{"id": WORKER, "attempts": 10, "body_bytes": 100,
-                                                       "response_bytes_per_attempt": 40}]}
+    plan = {"version": 2, "run_id": RUN, "max_attempts": 83, "max_body_bytes": 236,
+            "max_response_bytes": 1175, "workers": [{"id": WORKER, "attempts": 75, "body_bytes": 186,
+                                                        "response_bytes_per_attempt": 15}]}
     budget = {"version": 1, "run_id": RUN, "worker_id": WORKER,
               "cleanup": {"attempts": 8, "body_bytes": 50, "response_bytes": 50},
               "estimated_micro_usd": dict.fromkeys(("worker_requests", "cleanup_requests", "storage", "compute", "ingress", "egress", "other"), 100)}
@@ -23,7 +23,7 @@ class AzureBudgetTests(unittest.TestCase):
     def test_exact_caps_and_estimate(self):
         plan, budget = example()
         self.assertEqual(validate_serialized_budget(plan, budget),
-                         {"estimated_total_micro_usd": 700, "worker_response_bytes": 400})
+                         {"estimated_total_micro_usd": 700, "worker_response_bytes": 1125})
         budget["estimated_micro_usd"]["other"] = USD_LIMIT_MICRO - 601
         self.assertEqual(validate_serialized_budget(plan, budget)["estimated_total_micro_usd"], USD_LIMIT_MICRO - 1)
         budget["estimated_micro_usd"]["other"] += 1
@@ -77,6 +77,14 @@ class AzureBudgetTests(unittest.TestCase):
         bad["workers"].append(copy.deepcopy(bad["workers"][0]))
         with self.assertRaises(Inconclusive):
             validate_serialized_budget(bad, budget)
+
+    def test_below_any_fixed_workload_minimum_is_refused(self):
+        plan, budget = example()
+        for field in ("attempts", "body_bytes", "response_bytes_per_attempt"):
+            bad = copy.deepcopy(plan)
+            bad["workers"][0][field] -= 1
+            with self.subTest(field=field), self.assertRaisesRegex(Inconclusive, "fixed metadata workload"):
+                validate_serialized_budget(bad, budget)
 
     def test_two_distinct_valid_workers_do_not_fit_serialized_launch(self):
         plan, budget = example()

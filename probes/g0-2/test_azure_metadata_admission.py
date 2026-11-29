@@ -71,8 +71,8 @@ class MetadataAdmissionTests(unittest.TestCase):
                                         return_value={"group": {"run_id": CURRENT}})
         self.worker_plan = {
             "version": 2, "run_id": CURRENT, "max_attempts": 100, "max_body_bytes": 1024,
-            "max_response_bytes": 69632, "workers": [
-                {"id": WORKER, "attempts": 64, "body_bytes": 512, "response_bytes_per_attempt": 1024},
+            "max_response_bytes": 82944, "workers": [
+                {"id": WORKER, "attempts": 80, "body_bytes": 512, "response_bytes_per_attempt": 1024},
             ],
         }
         self.anchor = create_plan(self.allocations, self.worker_plan)

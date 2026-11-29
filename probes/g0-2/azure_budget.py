@@ -1,4 +1,4 @@
-"""Validate owner-declared, bounded cost estimates for one serialized Azure worker.
+"""Validate owner-declared, bounded cost estimates for one Azure metadata worker.
 
 Pure validation only: neither the declared amounts nor provider prices are
 verified here. The caller must bind the frozen plan and budget to its launch.
@@ -10,6 +10,9 @@ from worker_allotments import MAX_U64, _number, validate_plan
 USD_LIMIT_MICRO = 25_000_000
 # Blob delete/readback, ARM group/account checks and independent readbacks.
 MIN_CLEANUP_ATTEMPTS = 8
+# One complete suite needs 32 GETs and 43 PUTs, including the withheld PUT.
+# The PUT bodies total at least 71 + 10 + 65 + 40 bytes. The final CAS root is 15 bytes.
+MIN_METADATA = {"attempts": 75, "body_bytes": 186, "response_bytes_per_attempt": 15}
 COMPONENTS = ("worker_requests", "cleanup_requests", "storage", "compute", "ingress", "egress", "other")
 
 
@@ -55,8 +58,8 @@ def validate_serialized_budget(plan, budget):
     require(isinstance(cleanup, dict) and set(cleanup) == {"attempts", "body_bytes", "response_bytes"}
             and all(_positive(value) for value in cleanup.values())
             and cleanup["attempts"] >= MIN_CLEANUP_ATTEMPTS, "invalid cleanup allotment")
-    require(all(_positive(worker[name]) for name in ("attempts", "body_bytes", "response_bytes_per_attempt")),
-            "worker allotment must be positive")
+    require(all(worker[name] >= minimum for name, minimum in MIN_METADATA.items()),
+            "worker allotment cannot complete the fixed metadata workload")
     worker_response = _multiply(worker["attempts"], worker["response_bytes_per_attempt"])
     require(_add(worker["attempts"], cleanup["attempts"]) <= plan["max_attempts"]
             and _add(worker["body_bytes"], cleanup["body_bytes"]) <= plan["max_body_bytes"]
