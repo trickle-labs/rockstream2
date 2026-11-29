@@ -91,7 +91,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
+    #[cfg(not(test))]
+    if mode == "layout-compare" && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    {
+        return Err("layout comparison is disabled on Azure until copy completion is safe".into());
+    }
     let store = store_from_env(http_metrics.clone())?;
+    #[cfg(not(test))]
+    if mode == "layout-compare" {
+        layout_compare::run(store).await?;
+        println!("LAYOUT-COMPARED");
+        return Ok(());
+    }
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
     }
@@ -283,6 +294,9 @@ mod count;
 mod exact_parent;
 mod group;
 mod http_metrics;
+#[cfg(not(test))]
+#[path = "../tests/pure_history.rs"]
+mod layout_compare;
 mod overlay_probe;
 mod synthetic;
 mod w1g;

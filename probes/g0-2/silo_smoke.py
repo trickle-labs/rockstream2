@@ -184,6 +184,9 @@ def slate_recovery(binary):
     if comparison.returncode != 0 or not comparison.stdout.startswith(b"W1G-COMPARED "):
         raise AssertionError(f"W1-G layouts failed: {comparison.stdout!r} {comparison.stderr!r}")
     print(comparison.stdout.decode().strip())
+    layouts = recover("layout-compare", "layout-compare")
+    expect((layouts.returncode, layouts.stdout), (0, b"LAYOUT-COMPARED\n"),
+           f"layout comparison: {layouts.stderr!r}")
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
     overlay = recover("overlay", "overlay")
