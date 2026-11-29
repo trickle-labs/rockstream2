@@ -5,6 +5,69 @@ use std::{
     thread,
 };
 
+fn outcome(root: &[u8], operation: &str) -> Result<Option<u8>, Box<dyn Error>> {
+    let text = std::str::from_utf8(root)?;
+    let fields: Vec<_> = text.split(':').collect();
+    if fields.len() != 3 {
+        return Err("invalid outcome root".into());
+    }
+    let head = fields[0].parse::<u8>()?;
+    let a = fields[1].parse::<u8>()?;
+    let b = fields[2].parse::<u8>()?;
+    if a > head || b > head || (a != 0 && a == b) {
+        return Err("invalid outcomes".into());
+    }
+    Ok(match operation {
+        "a" if a != 0 => Some(a),
+        "b" if b != 0 => Some(b),
+        _ => None,
+    })
+}
+
+async fn lost_response(store: &dyn ObjectStore) -> Result<(), Box<dyn Error>> {
+    let path = Path::from("group/lost-response-root");
+    let initial = store
+        .put_opts(&path, "0:0:0".into(), PutMode::Create.into())
+        .await?;
+
+    // Discard the successful result as if its response were lost in transit.
+    store
+        .put_opts(
+            &path,
+            "1:1:0".into(),
+            PutMode::Update(initial.clone().into()).into(),
+        )
+        .await?;
+    let observed = store.get(&path).await?;
+    let version = observed.meta.e_tag.clone();
+    let update = slatedb::object_store::UpdateVersion {
+        e_tag: version,
+        version: observed.meta.version.clone(),
+    };
+    store
+        .put_opts(&path, "2:1:2".into(), PutMode::Update(update).into())
+        .await?;
+
+    let retry = store
+        .put_opts(
+            &path,
+            "1:1:0".into(),
+            PutMode::Update(initial.into()).into(),
+        )
+        .await;
+    assert!(matches!(
+        retry,
+        Err(slatedb::object_store::Error::Precondition { .. })
+    ));
+    let latest = store.get(&path).await?.bytes().await?;
+    assert_eq!(outcome(&latest, "a")?, Some(1));
+    assert_eq!(outcome(&latest, "b")?, Some(2));
+    assert_eq!(outcome(&latest, "unknown")?, None);
+    // A conflict from the retry alone does not prove that the operation failed.
+    assert!(outcome(b"2:0:2", "a")?.is_none());
+    Ok(())
+}
+
 pub async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     let path = Path::from("group/root");
     let initial = store
@@ -73,6 +136,29 @@ pub async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     assert_eq!(fields[2].parse::<u8>()?, outcomes[1]);
     assert_ne!(outcomes[0], outcomes[1]);
     assert!([1, 2].contains(&outcomes[0]) && [1, 2].contains(&outcomes[1]));
+    lost_response(store.as_ref()).await?;
     println!("GROUP-COMMIT");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{lost_response, outcome};
+    use slatedb::object_store::memory::InMemory;
+
+    #[test]
+    fn reconciles_only_valid_recorded_outcomes() {
+        assert_eq!(outcome(b"2:1:2", "a").unwrap(), Some(1));
+        assert_eq!(outcome(b"2:1:2", "b").unwrap(), Some(2));
+        assert_eq!(outcome(b"2:0:2", "a").unwrap(), None);
+        assert_eq!(outcome(b"2:1:2", "unknown").unwrap(), None);
+        for malformed in ["2:1", "2:1:2:3", "2:3:0", "2:1:1", "x:1:2"] {
+            assert!(outcome(malformed.as_bytes(), "a").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn reconciles_after_discarded_response_and_later_root() {
+        lost_response(&InMemory::new()).await.unwrap();
+    }
 }
