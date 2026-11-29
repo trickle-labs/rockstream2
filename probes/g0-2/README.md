@@ -409,9 +409,19 @@ own root CAS, retries definitive conflicts using a GET of the known root key,
 and records its stable ID in the root. The experiment checks one distinct
 outcome per operation, at least one real conflicting attempt, a duplicate
 submission that performs no additional write, and zero object-store list calls.
-Retry attempts are bounded; other errors stop the probe. This fixed-size local
-diagnostic does not qualify ambiguous outcomes, owner fencing, SDK request
-counts, cloud latency, or production throughput.
+Retry attempts are bounded; other errors stop the probe. The
+`SERIALIZED-CAS` record covers the overlapping submission window. It reports
+elapsed time, observed positions, and logical write attempts. This success
+marker follows validation. A returned submission or validation error after
+measurement emits `SERIALIZED-CAS-FAILED`.
+Each `SERIALIZED-CAS-SAMPLE` records a position and execution time from the
+operation's first poll to its result. The position is `none` when completion
+was unobserved. The `SERIALIZED HTTP_CLASS` records show connector request and
+body-counter changes during the same window, including retries that reached
+that connector. Setup and the final duplicate, retention and read-path checks
+run outside the timing window. These observations cover eight operations and
+connector-visible bytes. Sustained throughput and billed requests require
+separate evidence.
 
 The Silo runner also emits eight `FRESHNESS_SAMPLE` lines for a sequential
 diagnostic. Each round creates an immutable value, conditionally updates one

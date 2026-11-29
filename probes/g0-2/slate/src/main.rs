@@ -426,7 +426,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         return group::run(store).await;
     }
     if mode == "serialized" {
-        return serialized::run(store).await;
+        return serialized::run(store, &http_metrics).await;
     }
     if mode == "overlay" {
         return overlay_probe::run(store).await;
