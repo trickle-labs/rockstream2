@@ -1,5 +1,9 @@
 //! Per-HTTP-attempt evidence only; not a cleanup or quiescence barrier.
 
+#[allow(dead_code)]
+#[path = "dispatch_cap.rs"]
+pub mod dispatch_cap;
+
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use slatedb::object_store::{
