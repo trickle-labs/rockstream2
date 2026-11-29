@@ -340,10 +340,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let copy_watch_enabled = std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
         && std::env::var("ROCKSTREAM_G02_AZURE_AUTH").as_deref() == Ok("delegation-sas")
         && std::env::var("ROCKSTREAM_G02_SYNC_COPY").as_deref() == Ok("1");
-    if mode == "synthetic-paired-read"
-        && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
+    if matches!(
+        mode.as_str(),
+        "synthetic-paired-read" | "synthetic-paired-write"
+    ) && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
     {
-        return Err("paired synthetic read diagnostic is local-only".into());
+        return Err("paired synthetic diagnostic is local-only".into());
     }
     if mode.starts_with("pure-crash")
         && std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() == Ok("azure")
@@ -523,6 +525,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     if mode == "exact-parent" {
         return exact_parent::run(store).await;
+    }
+    if mode == "synthetic-paired-write" {
+        let kind = args.get(3).ok_or("missing paired layout")?;
+        let result = synthetic::paired_write(store, kind, &http_metrics).await;
+        http_metrics.report(result.is_ok());
+        return result;
     }
     if mode == "synthetic" {
         let result = synthetic::run(store).await;

@@ -364,33 +364,75 @@ def validate_synthetic_baselines(output):
         raise AssertionError(f"invalid synthetic baseline records: {output!r}") from exc
 
 
+def ordered_fields(line, tag, keys):
+    parts = line.split()
+    fields = dict(part.split("=", 1) for part in parts[1:])
+    if len(parts) != len(keys) + 1 or parts[0] != tag or tuple(fields) != keys:
+        raise ValueError("invalid evidence record")
+    return fields
+
+
+def unsigned_counter(value):
+    if not value.isascii() or not value.isdecimal() or len(value) > 20:
+        raise ValueError("invalid unsigned counter")
+    counter = int(value)
+    if not 0 <= counter <= 2**64 - 1 or str(counter) != value:
+        raise ValueError("noncanonical or out-of-range counter")
+    return counter
+
+
+def validate_paired_http(lines, kind, phases, required_class):
+    classes = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
+    if len(lines) != len(phases) * len(classes):
+        raise ValueError("missing or extra HTTP phase record")
+    keys = ("layout", "phase", "class", "attempts", "request_body_declared_bytes", "status_2xx",
+            "status_4xx", "status_5xx", "status_other", "transport_errors",
+            "response_content_length_advertised_bytes", "response_body_consumed_bytes",
+            "response_body_errors", "response_length_unknown")
+    for line, (phase, cls) in zip(lines, ((p, c) for p in phases for c in classes)):
+        fields = ordered_fields(line, "PAIRED-HTTP", keys)
+        if (fields["layout"], fields["phase"], fields["class"]) != (kind, phase, cls):
+            raise ValueError("invalid HTTP phase or class")
+        counters = {key: unsigned_counter(fields[key]) for key in keys[3:]}
+        if cls == required_class and counters["attempts"] == 0:
+            raise ValueError("required HTTP activity missing from phase")
+        if cls == required_class == "put" and not (
+                counters["attempts"] >= counters["status_2xx"] >= 32
+                and counters["request_body_declared_bytes"] > 0):
+            raise ValueError("published updates are missing successful HTTP PUT evidence")
+
+
+def validate_paired_write(result, kind):
+    try:
+        if result.returncode != 0:
+            raise ValueError("paired writer failed")
+        lines = [line for line in result.stdout.decode("ascii").splitlines()
+                 if line.startswith("PAIRED-")]
+        keys = ("layout", "published", "retained", "checkpoints", "elapsed_us")
+        fields = ordered_fields(lines[0], "PAIRED-WRITE", keys)
+        checkpoints = {"delta": "8,16,24", "history": "none"}[kind]
+        expected = (kind, "32", "32", checkpoints)
+        if tuple(fields[key] for key in keys[:-1]) != expected:
+            raise ValueError("incorrect writer cuts or checkpoints")
+        if unsigned_counter(fields["elapsed_us"]) == 0:
+            raise ValueError("missing writer elapsed time")
+        validate_paired_http(lines[1:], kind, ("write",), "put")
+    except (IndexError, ValueError, UnicodeError, KeyError) as exc:
+        raise AssertionError(f"invalid paired write: {result.stdout!r} {result.stderr!r}") from exc
+
+
 def validate_paired_read(result, kind):
     try:
         if result.returncode != 0:
             raise ValueError("paired read failed")
         lines = result.stdout.decode("ascii").splitlines()
-        classes = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
-        if len(lines) != 1 + 2 * len(classes):
-            raise ValueError("expected both complete phase records")
-        parts = lines[0].split()
         keys = ("layout", "root", "retained", "queries", "elapsed_us", "object_get_calls", "object_get_success", "advertised_get_bytes", "object_put_calls", "list_calls", "delete_stream_calls", "copy_calls", "multipart_starts")
-        fields = dict(part.split("=", 1) for part in parts[1:])
-        if parts[0] != "PAIRED-READ" or len(parts) != len(keys) + 1 or tuple(fields) != keys or fields["layout"] != kind:
-            raise ValueError("invalid paired record")
-        if any(not fields[key].isascii() or not fields[key].isdecimal() for key in keys[1:]):
-            raise ValueError("invalid paired counters")
-        if (fields["root"], fields["retained"], fields["queries"]) != ("32", "32", "4"):
+        fields = ordered_fields(lines[0], "PAIRED-READ", keys)
+        if (fields["layout"], fields["root"], fields["retained"], fields["queries"]) != (kind, "32", "32", "4"):
             raise ValueError("wrong workload")
-        http_keys = ("layout", "phase", "class", "attempts", "request_body_declared_bytes", "status_2xx", "status_4xx", "status_5xx", "status_other", "transport_errors", "response_content_length_advertised_bytes", "response_body_consumed_bytes", "response_body_errors", "response_length_unknown")
-        for line, (phase, cls) in zip(lines[1:], ((p, c) for p in ("preflight", "read") for c in classes)):
-            parts = line.split()
-            fields = dict(part.split("=", 1) for part in parts[1:])
-            if parts[0] != "PAIRED-HTTP" or len(parts) != len(http_keys) + 1 or tuple(fields) != http_keys or (fields["layout"], fields["phase"], fields["class"]) != (kind, phase, cls):
-                raise ValueError("invalid HTTP phase or class")
-            if any(not fields[key].isascii() or not fields[key].isdecimal() for key in http_keys[3:]):
-                raise ValueError("invalid HTTP counters")
-            if cls == "get" and int(fields["attempts"]) == 0:
-                raise ValueError("HTTP GET activity missing from phase")
+        for key in keys[4:]:
+            unsigned_counter(fields[key])
+        validate_paired_http(lines[1:], kind, ("preflight", "read"), "get")
     except (IndexError, ValueError, UnicodeError, KeyError) as exc:
         raise AssertionError(f"invalid paired read: {result.stdout!r} {result.stderr!r}") from exc
 
@@ -502,12 +544,16 @@ def slate_recovery(binary):
     recovered = recover("pure-crash-after-cas", "pure-crash-post-recover")
     expect((recovered.returncode, recovered.stdout), (0, b"PURE-HISTORY-RECOVERED visible=27 progressed=28\n"),
            f"pure post-CAS recovery: {recovered.stderr!r}")
-    metrics = recover("synthetic", "synthetic")
-    if metrics.returncode != 0 or metrics.stdout.count(b"SYNTHETIC layout=") != 2:
-        raise AssertionError(f"synthetic experiment failed: {metrics.stdout!r} {metrics.stderr!r}")
-    validate_synthetic_baselines(metrics.stdout)
-    expect_http_metrics(metrics.stdout)
-    print(metrics.stdout.decode().strip())
+    synthetic_outputs = []
+    for kind in ("delta", "history"):
+        writer = subprocess.run([binary, "synthetic-paired-write", "unused", kind],
+                                capture_output=True, timeout=60, env=env)
+        validate_paired_write(writer, kind)
+        expect_http_metrics(writer.stdout)
+        synthetic_outputs.append(writer.stdout)
+    validate_synthetic_baselines(b"".join(synthetic_outputs))
+    for output in synthetic_outputs:
+        print(output.decode().strip())
     for kind in ("delta", "history"):
         paired = subprocess.run([binary, "synthetic-paired-read", "unused", kind],
                                 capture_output=True, timeout=60, env=env)
