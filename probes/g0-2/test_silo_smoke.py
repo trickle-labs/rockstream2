@@ -15,8 +15,25 @@ from unittest.mock import MagicMock, patch
 
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
                         run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
-                        validate_layout_idle, validate_paired_read, validate_synthetic_baselines, wait_for_ready)
+                        validate_layout_idle, validate_paired_read, validate_serialized,
+                        validate_synthetic_baselines, wait_for_ready)
 from transport_fault import SingleFaultProxy
+
+
+class SerializedEvidenceTests(unittest.TestCase):
+    def test_connected_conflict_and_no_listing_are_required(self):
+        good = (b"SERIALIZED-CAS operations=8 attempts=15 list_calls=0 observed=8 elapsed_us=15\n"
+                b"SERIALIZED HTTP_CLASS class=put attempts=15\n"
+                b"SERIALIZED HTTP_CLASS class=get attempts=7\n"
+                b"SERIALIZED HTTP_CLASS class=list attempts=0\n")
+        validate_serialized(SimpleNamespace(returncode=0, stdout=good, stderr=b""))
+        for altered in (good.replace(b"class=put attempts=15", b"class=put attempts=0"),
+                        good.replace(b"class=get attempts=7", b"class=get attempts=0"),
+                        good.replace(b"class=list attempts=0", b"class=list attempts=1"),
+                        good.replace(b"class=list attempts=0", b"class=list attempts=x"),
+                        good + b"SERIALIZED HTTP_CLASS class=list attempts=0\n"):
+            with self.subTest(altered=altered), self.assertRaises(AssertionError):
+                validate_serialized(SimpleNamespace(returncode=0, stdout=altered, stderr=b""))
 
 
 class FreshnessSampleTests(unittest.TestCase):
