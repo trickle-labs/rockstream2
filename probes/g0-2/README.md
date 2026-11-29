@@ -52,6 +52,9 @@ cargo build --locked --manifest-path probes/g0-2/slate/Cargo.toml
 python3 probes/g0-2/silo_smoke.py probes/g0-2/slate/target/debug/g0-2-slate-probe
 ```
 
+The runner checks the Silo bucket after the production probe runs: its group
+root must exist under the local run prefix and must not exist outside it.
+
 The Rust probe stages one immutable counter delta and an unreferenced decoy,
 conditionally creates a published root naming the delta and its SHA-256, and
 verifies that digest before applying the delta and applied-cut marker in one durable

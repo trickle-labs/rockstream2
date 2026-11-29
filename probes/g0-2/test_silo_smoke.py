@@ -6,7 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from silo_smoke import expect_negative, slate_recovery, wait_for_ready
+from silo_smoke import expect_negative, expect_probe_isolation, slate_recovery, wait_for_ready
 
 
 class ReadinessTests(unittest.TestCase):
@@ -52,6 +52,16 @@ class NegativeControlTests(unittest.TestCase):
 
 
 class BackendIsolationTests(unittest.TestCase):
+    def test_probe_isolation_rejects_unwrapped_store(self):
+        with patch("silo_smoke.request", side_effect=[(200,), (404,)]):
+            expect_probe_isolation()
+        with patch("silo_smoke.request", side_effect=[(404,), (200,)]):
+            with self.assertRaisesRegex(AssertionError, "inside the run prefix"):
+                expect_probe_isolation()
+        with patch("silo_smoke.request", side_effect=[(200,), (200,)]):
+            with self.assertRaisesRegex(AssertionError, "outside the run prefix"):
+                expect_probe_isolation()
+
     def test_recovery_processes_override_inherited_azure_backend(self):
         child = MagicMock(returncode=-9)
         child.communicate.return_value = (b"", b"")

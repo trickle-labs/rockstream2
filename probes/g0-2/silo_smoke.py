@@ -54,6 +54,13 @@ def expect_negative(result, marker, label):
         raise AssertionError(f"{label}: {result.stderr!r}")
 
 
+def expect_probe_isolation():
+    expect(request("GET", "/rockstream-g02-local/group/root")[0], 200,
+           "probe root must be inside the run prefix")
+    expect(request("GET", "/group/root")[0], 404,
+           "probe root must not be outside the run prefix")
+
+
 def wait_for_ready(process, timeout):
     deadline = time.monotonic() + timeout
     stdout = bytearray()
@@ -134,6 +141,7 @@ def slate_recovery(binary):
     print(comparison.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    expect_probe_isolation()
     kill_at_ready("w1g-crash", "w1g-crash")
     recovered = recover("w1g-crash", "w1g-recover")
     expect((recovered.returncode, recovered.stdout), (0, b"W1G-RECOVERED\n"), f"W1-G checkpoint recovery: {recovered.stderr!r}")
