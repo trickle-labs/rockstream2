@@ -67,8 +67,10 @@ SlateDB instances are closed and reopened for retained-state checks. The W1-G
 root binds the ordered deltas by SHA-256; corrupt and missing deltas are rejected.
 Another W1-G run receives SIGKILL after publishing cut 3 and durably writing
 only the first chunk to the cut-2 index. Recovery clones the registered cut-2
-checkpoint, verifies its baseline, and applies the cut-3 changes from the
-root-selected history. Reusing the dirty live instance fails the baseline
+checkpoint, verifies its applied-cut and clean markers as well as its baseline
+rows, and applies the cut-3 changes from the root-selected history. A focused
+SlateDB regression rejects missing or wrong applied-cut and dirty markers even
+when the baseline rows match. Reusing the dirty live instance fails the baseline
 negative control. A separate run kills the keyed-history writer after cut-3
 publication but before applying the history batch; recovery reconstructs that
 cut, writes its rows and checks them after reopening. Skipping replay fails its
