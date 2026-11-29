@@ -115,6 +115,21 @@ mutations replacing retained-cut selection with the latest cut and stale-parent
 CAS with an unconditional write were observed to fail; those source mutations
 are not injected by the test itself.
 
+The standalone native SlateDB snapshot check uses the W1-G transaction fixture,
+independent batch oracle and frozen results. It retains in-process snapshots at
+all four cuts, then checks each after later writes and deletes. Run it with:
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test native_history
+```
+
+This test uses SlateDB's in-memory object store and is not part of the root fast
+gate. It checks only in-process retained-cut reads; it does not test restart or
+crash recovery, Azure, bounded retention, resource or cost amplification, or an
+equivalent comparison between layouts. A separate manual substitution of live
+reads for snapshot reads was observed to fail the cut-1 oracle; that substitution
+is not a fault injected by the test itself.
+
 A separate local group-commit exercise accepts two concurrently enqueued
 same-domain operations, composes their distinct outcomes in memory, and writes
 both in one conditional root update. It checks rejection of a stale CAS and
