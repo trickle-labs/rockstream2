@@ -223,6 +223,18 @@ outcome remains unresolved. The diagnostic discards the result in-process; it
 does not inject a lost network response, exercise SDK retries, or qualify
 ambiguous-response handling.
 
+The Silo runner also emits eight `FRESHNESS_SAMPLE` lines for a sequential
+diagnostic. Each round creates an immutable value, conditionally updates one
+root, then reads and verifies the root and value before the next round starts.
+`published_us` is monotonic elapsed time from the start of the round through
+the successful root update; `elapsed_us` continues through both verified reads.
+The ten-second per-round timeout and any error emit a sample before stopping;
+`published_us=none` means publication was not observed as successful. Initial
+root creation is outside the samples. These are local client-side round trips,
+not source-commit-to-durable-input, serving, network-wire, cloud latency, or
+percentile evidence. They do not establish a throughput or freshness budget,
+compare batching, or replace the serialized metadata baseline qualification.
+
 A separate exact-parent diagnostic records a real SlateDB checkpoint with
 value 10, creates an unregistered checkpoint with a different value, and stages
 different immutable deltas under old and new owner namespaces. A metadata CAS

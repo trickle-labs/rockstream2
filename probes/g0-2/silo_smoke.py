@@ -186,6 +186,16 @@ def slate_recovery(binary):
     print(comparison.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    freshness = recover("freshness", "freshness")
+    samples = freshness.stdout.decode().splitlines()
+    if freshness.returncode != 0 or len(samples) != 8:
+        raise AssertionError(f"freshness diagnostic failed: {freshness.stdout!r} {freshness.stderr!r}")
+    for index, sample in enumerate(samples, 1):
+        fields = sample.split()
+        if (len(fields) != 5 or fields[:3] != ["FRESHNESS_SAMPLE", f"round={index}", "result=ok"]
+                or not fields[3].startswith("published_us=") or not fields[4].startswith("elapsed_us=")):
+            raise AssertionError(f"invalid freshness sample: {sample!r}")
+    print(freshness.stdout.decode(), end="")
     overlay = recover("overlay", "overlay")
     expect((overlay.returncode, overlay.stdout), (0, b"OVERLAY-CHECKPOINT\n"),
            f"overlay registration: {overlay.stderr!r}")
