@@ -21,6 +21,13 @@ PORT = 19020
 BASE = f"http://127.0.0.1:{PORT}/g0-probe"
 
 
+def silo_environment():
+    env = os.environ.copy()
+    env["ROCKSTREAM_G02_BACKEND"] = "silo"
+    env.pop("AZURE_STORAGE_ACCESS_KEY", None)
+    return env
+
+
 def request(method, path="", value=None, condition=None, base=BASE, expect_drop=False):
     command = ["curl", "--silent", "--show-error", "--max-time", "10", "--http1.1",
                "--aws-sigv4", "aws:amz:us-east-1:s3", "--user", f"{USER}:{PASSWORD}",
@@ -30,7 +37,7 @@ def request(method, path="", value=None, condition=None, base=BASE, expect_drop=
     if value is not None:
         command += ["--data-binary", value]
     started = time.monotonic()
-    result = subprocess.run(command + [base + path], capture_output=True)
+    result = subprocess.run(command + [base + path], capture_output=True, env=silo_environment())
     if expect_drop:
         if result.returncode == 0 or result.stdout:
             raise AssertionError("faulted request unexpectedly received a response")
@@ -81,6 +88,13 @@ def transport_reconciliation():
         expect(b":a" in current[2], drop_response, f"{name} outcome present")
 
 
+def expect_probe_isolation():
+    expect(request("GET", "/rockstream-g02-local/group/root")[0], 200,
+           "probe root must be inside the run prefix")
+    expect(request("GET", "/group/root")[0], 404,
+           "probe root must not be outside the run prefix")
+
+
 def wait_for_ready(process, timeout):
     deadline = time.monotonic() + timeout
     stdout = bytearray()
@@ -112,8 +126,10 @@ def wait_for_ready(process, timeout):
 
 
 def slate_recovery(binary):
+    env = silo_environment()
+
     def kill_at_ready(mode, prefix):
-        process = subprocess.Popen([binary, mode, prefix], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        process = subprocess.Popen([binary, mode, prefix], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
         line = None
         stderr = b""
         try:
@@ -127,7 +143,7 @@ def slate_recovery(binary):
         expect(process.returncode, -9, f"{mode} SIGKILL")
 
     def recover(prefix, mode="recover"):
-        return subprocess.run([binary, mode, prefix], capture_output=True, timeout=60)
+        return subprocess.run([binary, mode, prefix], capture_output=True, timeout=60, env=env)
 
     kill_at_ready("publish", "crash-after-publish")
     result = recover("crash-after-publish")
@@ -159,6 +175,7 @@ def slate_recovery(binary):
     print(comparison.stdout.decode().strip())
     group = recover("group", "group")
     expect((group.returncode, group.stdout), (0, b"GROUP-COMMIT\n"), f"group commit: {group.stderr!r}")
+    expect_probe_isolation()
     kill_at_ready("w1g-crash", "w1g-crash")
     recovered = recover("w1g-crash", "w1g-recover")
     expect((recovered.returncode, recovered.stdout), (0, b"W1G-RECOVERED\n"), f"W1-G checkpoint recovery: {recovered.stderr!r}")
@@ -183,7 +200,7 @@ def main():
         subprocess.run(["docker", "run", "-d", "--rm", "--name", NAME,
                         "-p", f"127.0.0.1:{PORT}:9000", "-e", f"MINIO_ROOT_USER={USER}",
                         "-e", f"MINIO_ROOT_PASSWORD={PASSWORD}", IMAGE, "server", "/data"],
-                       check=True, stdout=subprocess.DEVNULL)
+                       check=True, stdout=subprocess.DEVNULL, env=silo_environment())
         started = True
         for attempt in range(30):
             try:
@@ -231,7 +248,8 @@ def main():
                                         "concurrent_updates": [r[3] for r in writes], "read": current[3]}}, indent=2))
     finally:
         if started:
-            subprocess.run(["docker", "stop", NAME], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["docker", "stop", NAME], check=True, stdout=subprocess.DEVNULL,
+                           env=silo_environment())
 
 
 if __name__ == "__main__":
