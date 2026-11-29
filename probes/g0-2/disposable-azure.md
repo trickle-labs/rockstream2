@@ -148,7 +148,7 @@ resource-specific Cost Management evidence and allow for reporting delay. If
 the watchdog, independent verification, or cost visibility is unavailable, the
 campaign stays inconclusive. [Azure storage cost accounting](https://learn.microsoft.com/en-us/azure/storage/common/storage-plan-manage-costs)
 
-The serialized worker admission also rereads the current target group and the
+The metadata worker admission also rereads the current target group and the
 two exact cleanup assignments, including assignments inherited at each scope.
 Use dedicated system-assigned identities and keep their permissions fixed
 throughout the run. Have the owner verify any delegation outside the RBAC

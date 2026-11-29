@@ -1,4 +1,4 @@
-"""Launch one approved serialized CAS measurement and retain its private output."""
+"""Launch the approved Azure metadata diagnostics and retain their private output."""
 
 import argparse
 import datetime as dt
@@ -16,7 +16,7 @@ from azure_empty_group_watchdog import Refused
 from azure_metadata_admission import issue_grant, prepare
 from azure_preflight import Inconclusive, read_json, require
 from journal_supervisor import supervise
-from silo_smoke import validate_serialized
+from silo_smoke import validate_freshness_output, validate_serialized
 from watchdog_schedule import pinned_directory
 
 MAX_INPUT = 65536
@@ -59,6 +59,43 @@ def binary_identity(path, expected_digest):
         os.close(directory)
 
 
+def validate_metadata_output(output):
+    lines = output.splitlines(keepends=True)
+    require(len(lines) == 30, "incomplete metadata suite")
+    creation = re.fullmatch(rb"AZURE-CONDITIONAL-CREATE result=preserved create_us=([0-9]{1,39}) "
+                            rb"duplicate_us=([0-9]{1,39}) read_us=([0-9]{1,39})\n", lines[0])
+    require(creation and all(int(value) < 2**128 for value in creation.groups()),
+            "invalid conditional-create result")
+    serialized = validate_serialized(SimpleNamespace(returncode=0, stdout=b"".join(lines[1:19])))
+    require(all(len(line) <= 160 and line.endswith(b"\n") for line in lines[19:27]),
+            "invalid freshness sample length")
+    validate_freshness_output(b"".join(lines[19:27]), True)
+    require(lines[27:29] == [
+        b"AZURE-METADATA-LOSS case=accepted-then-dropped delivered=201 transport_attempts=1 "
+        b"sdk_error=unknown stale_retry=precondition outcome_a=present\n",
+        b"AZURE-METADATA-LOSS case=never-dispatched delivered=0 transport_attempts=0 "
+        b"sdk_error=unknown stale_retry=precondition outcome_a=absent\n",
+    ], "invalid response-loss outcomes")
+    summary = re.fullmatch(
+        rb"AZURE-METADATA-SUITE get_attempts=([0-9]{1,20}) get_successes=([0-9]{1,20}) "
+        rb"get_consumed_bytes=([0-9]{1,20}) put_attempts=([0-9]{1,20}) put_successes=([0-9]{1,20}) "
+        rb"put_rejections=([0-9]{1,20}) put_declared_bytes=([0-9]{1,20})\n", lines[29],
+    )
+    require(summary, "invalid metadata suite counters")
+    counters = tuple(map(int, summary.groups()))
+    require(all(value < 2**64 for value in counters), "metadata counter exceeds u64")
+    get_attempts, get_successes, get_bytes, put_attempts, put_successes, put_rejections, put_bytes = counters
+    get, put = serialized["http"]["get"], serialized["http"]["put"]
+    # Outside the serialized round there are two final root reads plus 23
+    # other reads, and 27 connector PUTs. The withheld PUT is counted above transport.
+    require(get_attempts >= get["attempts"] + 25 and get_attempts >= get_successes
+            and get_successes == get["status_2xx"] + 25 and get_bytes >= get["response_body_consumed_bytes"] + 129
+            and put_attempts >= put["attempts"] + 27 and put_attempts >= put_successes + put_rejections
+            and put_successes == put["status_2xx"] + 24 and put_rejections >= put["status_4xx"] + 3
+            and put_bytes >= put["request_body_declared_bytes"] + 110, "incomplete metadata suite counters")
+    return put_attempts + 1
+
+
 def launch(spec, now):
     require(isinstance(spec, dict) and set(spec) == FIELDS, "invalid serialized launch specification")
     binary = spec["binary"]
@@ -95,13 +132,12 @@ def launch(spec, now):
             finally:
                 os.close(directory)
             require(len(output) == result["evidence"]["stdout_bytes"], "worker evidence length changed")
-            measurements = validate_serialized(SimpleNamespace(returncode=0, stdout=output))
+            writes = validate_metadata_output(output)
             journal = result["journal"]
-            minimum_writes = measurements["http"]["put"]["attempts"] + 1
-            require(journal.get("state") == "unresolved"
-                    and journal["attempts"] >= minimum_writes and journal["attempts"] == journal["unresolved"],
-                    "worker journal does not cover all observed writes")
-        except (AssertionError, Inconclusive, OSError):
+            require(journal.get("state") == "unresolved" and journal["files"] == 1
+                    and journal["attempts"] == journal["unresolved"] == writes,
+                    "worker journal does not match the observed and withheld writes")
+        except (AssertionError, Inconclusive, OSError, ValueError):
             return result
         result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()}
     return result

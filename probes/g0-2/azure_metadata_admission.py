@@ -220,7 +220,7 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
         check_current()
         require(now().timestamp() < expires_unix, "worker grant expired before publication")
         payload = _encoded({
-            "version": 1, "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
+            "version": 2, "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
             "allocation_directory": allocation_directory, "journal_directory": journal_directory,
             "journal_device": journal_info.st_dev, "journal_inode": journal_info.st_ino, "sas_file": sas_file,
             "sas_sha256": digest(sas), "preflight_sha256": digest(record), "expires_unix": expires_unix,

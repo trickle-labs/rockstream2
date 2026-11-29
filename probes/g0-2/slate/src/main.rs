@@ -323,17 +323,21 @@ async fn main() -> Result<(), Box<dyn Error>> {
             time::OffsetDateTime::now_utc,
         )?;
         let deadline = tokio::time::Instant::from_std(worker.deadline);
+        let fault = Arc::new(metadata_response_loss::MetadataFault::new(&worker.run_id)?);
         let store = store_from_env(
             http_metrics.clone(),
             copy_fatal,
-            None,
+            Some(fault.clone()),
             Some(worker),
             #[cfg(test)]
             None,
         )?;
-        return tokio::time::timeout_at(deadline, serialized::run(store, &http_metrics))
-            .await
-            .map_err(|_| "Azure serialized worker deadline elapsed")?;
+        return tokio::time::timeout_at(
+            deadline,
+            azure_metadata_suite::run(store, &fault, &http_metrics),
+        )
+        .await
+        .map_err(|_| "Azure metadata worker deadline elapsed")?;
     }
     let prefix = args.get(2).ok_or("missing prefix")?;
     #[cfg(not(test))]
@@ -692,6 +696,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     Ok(())
 }
+mod azure_metadata_suite;
 mod azure_metadata_worker;
 mod azure_no_copy;
 mod azure_sync_copy;

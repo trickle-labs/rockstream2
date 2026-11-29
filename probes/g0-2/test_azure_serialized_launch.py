@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from azure_preflight import Inconclusive
-from azure_serialized_launch import launch
+from azure_serialized_launch import launch, validate_metadata_output
 import test_silo_smoke
 
 
@@ -26,8 +26,18 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         self.run = str(uuid.uuid4())
         self.worker = str(uuid.uuid4())
         journal = self.root / "journal"
-        output = test_silo_smoke.SerializedEvidenceTests().result(
-            test_silo_smoke.SerializedEvidenceTests().fixture()).stdout
+        output = (
+            b"AZURE-CONDITIONAL-CREATE result=preserved create_us=5 duplicate_us=3 read_us=2\n"
+            + test_silo_smoke.SerializedEvidenceTests().result(
+                test_silo_smoke.SerializedEvidenceTests().fixture()).stdout
+            + b"".join(test_silo_smoke.FreshnessSampleTests().line(n) for n in range(1, 9))
+            + b"AZURE-METADATA-LOSS case=accepted-then-dropped delivered=201 transport_attempts=1 "
+              b"sdk_error=unknown stale_retry=precondition outcome_a=present\n"
+            + b"AZURE-METADATA-LOSS case=never-dispatched delivered=0 transport_attempts=0 "
+              b"sdk_error=unknown stale_retry=precondition outcome_a=absent\n"
+            + b"AZURE-METADATA-SUITE get_attempts=32 get_successes=32 get_consumed_bytes=178 "
+              b"put_attempts=42 put_successes=32 put_rejections=10 put_declared_bytes=181\n"
+        )
         binary = self.root / "installed" / "probe"
         binary.write_text(
             f"#!{sys.executable}\n"
@@ -40,7 +50,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             f"root = pathlib.Path({str(journal)!r})\n"
             f"path = root / ({self.run!r} + '-' + str(uuid.uuid4()) + '.jsonl')\n"
             f"body = [{{'version': 1, 'event': 'run', 'run_id': {self.run!r}}}]\n"
-            "for counter in range(16):\n"
+            "for counter in range(43):\n"
             "    entry = str(uuid.uuid4())\n"
             "    body.extend([{'version': 1, 'event': 'dispatch', 'id': entry, 'method': 'PUT', "
             "'path_sha256': 'a' * 64, 'body_bytes': 1}, {'version': 1, 'event': 'outcome', "
@@ -95,6 +105,34 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         self.assertEqual(contents["budget"], self.spec["budget"])
         self.assertEqual(contents["readback"], {"schedules": "fixture"})
         self.assertEqual(archive.stat().st_mode & 0o777, 0o600)
+
+    def test_wrong_or_incomplete_suite_fail_closed(self):
+        for changed in (
+            self.output.split(b"AZURE-METADATA-SUITE")[0],
+            self.output.replace(b"result=preserved", b"result=overwritten"),
+            self.output.replace(b"outcome_a=absent", b"outcome_a=present"),
+            self.output.replace(b"round=8", b"round=7"),
+            self.output.replace(b"put_attempts=42", b"put_attempts=41"),
+            self.output.replace(b"get_consumed_bytes=178", b"get_consumed_bytes=177"),
+        ):
+            with self.subTest(changed=changed[-150:]), self.assertRaises((AssertionError, Inconclusive)):
+                validate_metadata_output(changed)
+
+    def test_unjournaled_or_extra_write_cannot_pass(self):
+        for writes in (42, 44):
+            with self.subTest(writes=writes):
+                self.binary.write_bytes(self.binary.read_bytes().replace(b"range(43)", f"range({writes})".encode()))
+                self.spec["binary_sha256"] = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+                with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+                     patch("azure_serialized_launch.issue_grant", return_value=self.packet):
+                    result = launch(self.spec, lambda: self.now)
+                self.assertEqual(result["process"]["state"], "exited")
+                self.assertEqual(result["journal"]["attempts"], writes)
+                self.assertEqual(result["measurement"], {"state": "inconclusive"})
+                self.binary.write_bytes(self.binary.read_bytes().replace(f"range({writes})".encode(), b"range(43)"))
+                for name in ("journal", "evidence"):
+                    for file in (self.root / name).iterdir():
+                        file.unlink()
 
     def test_refusal_changed_binary_and_expired_grant_never_spawn(self):
         options = (("refused", Inconclusive("no billing rows")), ("changed", None), ("expired", None))

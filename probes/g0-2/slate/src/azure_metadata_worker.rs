@@ -146,7 +146,7 @@ impl Worker {
         let expires =
             OffsetDateTime::from_unix_timestamp(grant.expires_unix).map_err(|_| refused())?;
         let started = now();
-        if grant.version != 1
+        if grant.version != 2
             || !sha256(&grant.plan_sha256)
             || !sha256(&grant.sas_sha256)
             || !sha256(&grant.preflight_sha256)
@@ -342,7 +342,7 @@ mod tests {
             let metadata = self.directory.metadata().unwrap();
             let journal = self.directory.join("journal").metadata().unwrap();
             json!({
-                "version": 1, "run_id": RUN, "worker_id": WORKER, "plan_sha256": plan_hash,
+                "version": 2, "run_id": RUN, "worker_id": WORKER, "plan_sha256": plan_hash,
                 "allocation_directory": self.directory, "directory_device": metadata.dev(),
                 "directory_inode": metadata.ino(), "journal_directory": self.directory.join("journal"),
                 "journal_device": journal.dev(), "journal_inode": journal.ino(),
@@ -381,6 +381,15 @@ mod tests {
         assert_eq!(worker.limits.response_bytes_per_attempt, 4096);
         assert!(fixture.directory.join("claim-serialized").is_file());
         assert!(fixture.consume(&grant).is_err());
+    }
+
+    #[test]
+    fn rejects_the_previous_serialized_only_grant() {
+        let fixture = Fixture::new();
+        let mut grant = fixture.install(60);
+        grant["version"] = json!(1);
+        assert!(fixture.consume(&grant).is_err());
+        fixture.unclaimed();
     }
 
     #[tokio::test]

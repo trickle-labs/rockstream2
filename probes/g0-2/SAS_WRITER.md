@@ -2,7 +2,7 @@
 
 The explicit `delegation-sas` writer uses a container-scoped Azure user-delegation
 SAS. Direct invocation keeps the existing SAS restriction. The owner-side
-launcher below supplies a checked one-use handoff for the serialized probe.
+launcher below supplies a checked one-use handoff for the metadata suite.
 Existing Shared Key behavior remains the default.
 
 The test path accepts only a canonical UUIDv4 run, a container named
@@ -40,10 +40,17 @@ cloud readiness. No SAS or signing key is printed in test output.
 cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --bin g0-2-slate-probe sas_
 ```
 
-## Launch one serialized Azure measurement
+## Launch one Azure metadata suite
 
-The owner-side launcher can run the fixed serialized CAS probe after the
-required live trial, cost, ownership and cleanup evidence is available.
+The owner-side launcher runs one fixed suite after the required live trial,
+cost, ownership and cleanup evidence is available. It checks duplicate
+create-if-absent, measures serialized CAS and eight sequential freshness
+rounds, then proves both a suppressed accepted response and a withheld
+request. It uses one anchored allotment, journal and deadline. Allow for all
+phases, including the withheld request that consumes a slot without reaching
+transport. The deterministic fake-provider run consumed 75 attempt slots.
+This count is an observation, with retries and heavier contention charged
+against the supplied caps when they occur.
 Follow the [disposable Azure environment](disposable-azure.md) procedure
 for nonproduction scope, owner authorization, locks and policy, separate roles,
 cleanup, and the frozen pricing assumptions. Preserve those records alongside
@@ -91,7 +98,7 @@ python3 probes/g0-2/azure_serialized_launch.py /absolute/private/launch.json
 ```
 
 The launcher verifies the binary, persists the one-use intent, reservation and
-preflight evidence, and supplies the exact private grant through standard input
+preflight evidence, and supplies the exact version-2 private grant through standard input
 with a minimal child environment. The probe verifies the allocation identity,
 frozen source of its caps, token digest and expiry, then claims this worker
 before opening transport. It expires the worker and further HTTP admissions
@@ -100,8 +107,7 @@ assumption of the allocation and journal. A failed or interrupted launch
 consumes the reservation. Leave the scheduled cleanup armed even if the
 worker exits successfully.
 
-The result distinguishes complete serialized measurements from journal
-uncertainty. Raw bounded stdout and stderr stay in the private evidence
-directory. A successful worker result covers the serialized diagnostic.
-Other Azure measurement modes, the layout decision, and actual billed usage
-require their separate qualification evidence.
+The launcher checks the full ordered measurement, the connector counters
+and the journal count, which includes the deliberately withheld write. Raw
+bounded stdout and stderr stay in the private evidence directory. Live
+layout measurements and actual billed usage require separate evidence.
