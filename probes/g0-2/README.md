@@ -17,6 +17,15 @@ policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
 still apply, including predeclared budgets and independent cleanup. This adapter
 does not provide a watchdog, cleanup, cost accounting, or resource verification.
 
+The standalone Rust probe tests run in a separate CI job on every pull request
+and main push. To run the same suite locally:
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml
+```
+
+This suite does not run the Silo smoke test or qualify Azure.
+
 Run `python3 probes/g0-2/silo_smoke.py` with Python 3, Docker and a curl build
 supporting `--aws-sigv4`. Docker must be running and localhost port 19020 must
 be free. The script pulls the pinned Silo image if necessary, starts a disposable
