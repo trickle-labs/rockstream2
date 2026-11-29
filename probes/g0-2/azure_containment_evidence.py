@@ -46,6 +46,9 @@ def verified_witnesses(directory, registration, plan):
     before = results["cutoff-before"]
     after = results["cutoff-after"]
     sibling = results["sibling-after"]
+    require(field(sibling, "target_witness_sha256") ==
+            {phase: hashes[phase] for phase in ("cutoff-before", "cutoff-after")},
+            "target witness receipts changed after sibling validation")
     job = field(after, "cutoff_job")
     require(field(sibling, "binding") == binding and field(sibling, "cutoff_job") == job
             and field(sibling, "sibling") == "rockstream-g02-control-" + run_id.replace("-", "")[:8],

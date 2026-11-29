@@ -55,6 +55,10 @@ class ContainmentEvidenceTests(unittest.TestCase):
                               "observation": {**self.receipt(200), "etag_sha256": "a" * 64},
                               "cutoff_job": blob_job},
         }
+        self.records["sibling-after"]["target_witness_sha256"] = {
+            phase: hashlib.sha256(_encoded(self.records[phase])).hexdigest()
+            for phase in ("cutoff-before", "cutoff-after")
+        }
         for name in self.records:
             self.write(name, self.records[name])
         account = validate_config(self.config)["account"]
@@ -130,6 +134,18 @@ class ContainmentEvidenceTests(unittest.TestCase):
         self.now = self.finalizer_start
         with self.assertRaises(Inconclusive):
             self.invoke()
+        self.observe.assert_not_called()
+        self.assertFalse(self.report_path.exists())
+
+    def test_same_run_target_receipt_swap_is_rejected_before_finalizer(self):
+        for phase, operation in (("cutoff-before", "read"), ("cutoff-after", "late_write")):
+            with self.subTest(phase=phase):
+                record = copy.deepcopy(self.records[phase])
+                record[operation]["request_id"] = OTHER
+                self.write(phase, record)
+                with self.assertRaisesRegex(Inconclusive, "target witness receipts changed"):
+                    self.invoke()
+                self.write(phase, self.records[phase])
         self.observe.assert_not_called()
         self.assertFalse(self.report_path.exists())
 
