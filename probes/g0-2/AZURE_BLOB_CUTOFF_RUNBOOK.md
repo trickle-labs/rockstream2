@@ -83,7 +83,10 @@ and budget evidence. Run the two-schedule check before starting the writer.
 
 After linking the Blob cutoff and ARM finalizer, run the owner-side check from
 the same verified source tree that generated their published Python. Use the
-owner's signed-in Azure CLI and retain the result in a private directory.
+owner's signed-in Azure CLI in a POSIX terminal with a writable `/dev/stdout`
+alias and retain the result in a private directory. Azure CLI uses that alias
+to transfer raw published bytes through a bounded pipe. An environment that
+blocks opening the alias leaves either schedule readback inconclusive.
 
 ```sh
 python3 probes/g0-2/azure_schedule_readback.py \
