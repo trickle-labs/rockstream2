@@ -16,6 +16,22 @@ use std::{
     sync::Arc,
 };
 
+fn cold_byte_difference(
+    before: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+    after: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+) -> Option<(u64, u64)> {
+    before.into_iter().zip(after).try_fold(
+        (0u64, 0u64),
+        |(requests, responses), (before, after)| {
+            let delta = after.checked_difference(before)?;
+            Some((
+                requests.checked_add(delta.request_bytes)?,
+                responses.checked_add(delta.response_consumed_bytes)?,
+            ))
+        },
+    )
+}
+
 struct Overlay {
     deltas: Vec<Vec<u8>>,
     byte_cap: usize,
@@ -343,7 +359,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             return Err("invalid layout".into());
         }
         let mut phases = Vec::new();
-        let before = http_metrics.idle_counts();
+        let counts = || (http_metrics.idle_counts(), http_metrics.class_snapshot());
+        let before = counts();
         let start = std::time::Instant::now();
         let db = abort_on_sync_copy_fault(
             layout_compare::cold_open(&store, kind),
@@ -351,47 +368,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
             copy_watch_enabled,
         )
         .await?;
-        phases.push((
-            "open",
-            1,
-            start.elapsed().as_micros(),
-            before,
-            http_metrics.idle_counts(),
-        ));
+        phases.push(("open", 1, start.elapsed().as_micros(), before, counts()));
         if kind == "hybrid" {
-            let before = http_metrics.idle_counts();
+            let before = counts();
             let start = std::time::Instant::now();
             layout_compare::cold_replay(&db, &store, kind).await?;
-            phases.push((
-                "replay",
-                1,
-                start.elapsed().as_micros(),
-                before,
-                http_metrics.idle_counts(),
-            ));
+            phases.push(("replay", 1, start.elapsed().as_micros(), before, counts()));
         } else {
-            let counts = http_metrics.idle_counts();
-            phases.push(("replay", 0, 0, counts, counts));
+            let snapshot = counts();
+            phases.push(("replay", 0, 0, snapshot, snapshot));
         }
-        let before = http_metrics.idle_counts();
+        let before = counts();
         let start = std::time::Instant::now();
         layout_compare::validate_idle_cut(&db, &store, kind).await?;
-        phases.push((
-            "read",
-            1,
-            start.elapsed().as_micros(),
-            before,
-            http_metrics.idle_counts(),
-        ));
+        phases.push(("read", 1, start.elapsed().as_micros(), before, counts()));
         db.close().await?;
         for (phase, applicable, elapsed, before, after) in phases {
             let mut delta = [0; 4];
             for i in 0..4 {
-                delta[i] = after[i]
-                    .checked_sub(before[i])
+                delta[i] = after.0[i]
+                    .checked_sub(before.0[i])
                     .ok_or("cold counter regressed")?;
             }
-            println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={}", delta[0], delta[1], delta[2], delta[3]);
+            let (request_bytes, response_bytes) = cold_byte_difference(before.1, after.1)
+                .ok_or("cold HTTP byte counter regressed or overflowed")?;
+            println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={} request_body_declared_bytes={request_bytes} response_body_consumed_bytes={response_bytes}", delta[0], delta[1], delta[2], delta[3]);
         }
         return Ok(());
     }
@@ -615,6 +616,26 @@ mod w1g;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn cold_byte_differences_sum_classes_and_reject_regression_or_overflow() {
+        use crate::http_metrics::{ClassSnapshot, CLASS_NAMES};
+        let mut before = [ClassSnapshot::default(); CLASS_NAMES.len()];
+        let mut after = before;
+        before[0].request_bytes = 2;
+        after[0].request_bytes = 5;
+        after[1].request_bytes = 7;
+        after[0].response_consumed_bytes = 11;
+        after[1].response_consumed_bytes = 13;
+        assert_eq!(super::cold_byte_difference(before, after), Some((10, 24)));
+        assert_eq!(super::cold_byte_difference(after, before), None);
+        after[0].request_bytes = u64::MAX;
+        assert_eq!(
+            super::cold_byte_difference([ClassSnapshot::default(); CLASS_NAMES.len()], after),
+            None
+        );
+        assert_eq!(super::cold_byte_difference(after, after), Some((0, 0)));
+    }
+
     use super::*;
     use futures_util::TryStreamExt;
     use slatedb::object_store::memory::InMemory;

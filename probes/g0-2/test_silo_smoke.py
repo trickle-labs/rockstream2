@@ -214,15 +214,22 @@ class LayoutColdTests(unittest.TestCase):
     def test_phase_records_and_negative_controls(self):
         def line(phase, applicable, elapsed):
             return (f"LAYOUT-COLD layout=pure cut=3 phase={phase} applicable={applicable} "
-                    f"elapsed_us={elapsed} http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0\n")
+                    f"elapsed_us={elapsed} http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0 "
+                    f"request_body_declared_bytes=0 response_body_consumed_bytes=0\n")
         good = (line("open", 1, 5) + line("replay", 0, 0) + line("read", 1, 9)
                 + "LAYOUT-COLD-RESOURCES layout=pure peak_rss_bytes=1000 "
                   "sampled_temp_peak_bytes=512 remaining_temp_bytes=0 samples=2\n").encode()
         validate_layout_cold(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "pure")
+        with_bytes = good.replace(b"request_body_declared_bytes=0", b"request_body_declared_bytes=7", 1)
+        with_bytes = with_bytes.replace(b"response_body_consumed_bytes=0", b"response_body_consumed_bytes=11", 1)
+        validate_layout_cold(SimpleNamespace(returncode=0, stdout=with_bytes, stderr=b""), "pure")
         for output in (good.replace(b"cut=3", b"cut=2", 1),
                        good.replace(b"phase=replay", b"phase=read"),
                        good.replace(b"applicable=0", b"applicable=1"),
                        good.replace(b"elapsed_us=0", b"elapsed_us=1"),
+                       good.replace(b"request_body_declared_bytes=0", b"request_body_declared_bytes=1", 2).replace(b"request_body_declared_bytes=1", b"request_body_declared_bytes=0", 1),
+                       good.replace(b"response_body_consumed_bytes=0", b"response_body_consumed_bytes=x", 1),
+                       good.replace(b"response_body_consumed_bytes=0", b"response_body_consumed_bytes=1", 2).replace(b"response_body_consumed_bytes=1", b"response_body_consumed_bytes=0", 1),
                        good.replace(b"peak_rss_bytes=1000", b"peak_rss_bytes=0"),
                        good.replace(b"remaining_temp_bytes=0", b"remaining_temp_bytes=1024"), good[:-8]):
             with self.subTest(output=output), self.assertRaises(AssertionError):

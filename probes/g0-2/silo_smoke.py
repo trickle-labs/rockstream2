@@ -212,10 +212,10 @@ def validate_layout_cold(result, kind):
         lines = result.stdout.decode("ascii").splitlines()
         if result.returncode != 0 or len(lines) != 4:
             raise ValueError("expected three successful phase records and process resources")
-        names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors")
+        names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors", "request_body_declared_bytes", "response_body_consumed_bytes")
         for line, phase in zip(lines, ("open", "replay", "read")):
             parts = line.split()
-            if len(parts) != 10 or parts[0] != "LAYOUT-COLD":
+            if len(parts) != 12 or parts[0] != "LAYOUT-COLD":
                 raise ValueError("invalid phase record")
             fields = dict(item.split("=", 1) for item in parts[1:])
             if tuple(fields) != names or fields["layout"] != kind or fields["cut"] != "3" or fields["phase"] != phase:

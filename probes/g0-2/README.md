@@ -355,7 +355,11 @@ cut-0 checkpoint; its replay reads and validates the first three committed
 deltas, then writes the final rows and applied-cut marker together in one durable
 batch. The pure open uses its already materialized versioned index and has no replay phase.
 Each reports elapsed time and HTTP counter differences for open, replay, and
-read/validation separately; asynchronous calls can cross phase boundaries. The
+read/validation separately. These include connector-declared request body bytes
+and response body bytes consumed by the SDK, summed across HTTP classes; they
+are neither transmitted wire bytes nor billed usage. Pure replay is explicitly
+non-applicable with zero counters. Asynchronous calls can cross phase boundaries,
+and snapshots across classes are not atomic. The
 process-local memory and temporary directories are fresh, but the shared Silo
 server and OS caches are not cleared. The layouts retain different physical data,
 and their open and replay work differ, so this is neither equal-work or physical
