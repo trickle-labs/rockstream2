@@ -328,16 +328,23 @@ class PairedWriteTests(unittest.TestCase):
         header = b"PAIRED-WRITE layout=delta published=32 retained=32 checkpoints=8,16,24 elapsed_us=4\n"
         records = []
         for cls in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
-            puts = 32 if cls == "put" else 0
+            puts, sent = (67, 1099) if cls == "put" else (0, 0)
             records.append((f"PAIRED-HTTP layout=delta phase=write class={cls} attempts={puts} "
-                            f"request_body_declared_bytes={puts} status_2xx={puts} status_4xx=0 "
+                            f"request_body_declared_bytes={sent} status_2xx={puts} status_4xx=0 "
                             "status_5xx=0 status_other=0 transport_errors=0 "
                             "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
                             "response_body_errors=0 response_length_unknown=0\n").encode())
         good = header + b"".join(records)
         validate(good)
-        validate(good.replace(b"layout=delta", b"layout=history")
-                 .replace(b"checkpoints=8,16,24", b"checkpoints=none"), "history")
+        history = (good.replace(b"layout=delta", b"layout=history")
+                   .replace(b"checkpoints=8,16,24", b"checkpoints=none")
+                   .replace(b"attempts=67", b"attempts=32")
+                   .replace(b"status_2xx=67", b"status_2xx=32")
+                   .replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=55"))
+        validate(history, "history")
+        with self.assertRaises(AssertionError):
+            validate(history.replace(b"request_body_declared_bytes=55", b"request_body_declared_bytes=54"),
+                     "history")
         with self.assertRaises(AssertionError):
             validate(good, returncode=1)
         for bad in (
@@ -348,9 +355,12 @@ class PairedWriteTests(unittest.TestCase):
             good.replace(b"elapsed_us=4", b"elapsed_us=18446744073709551616"),
             good.replace(b"elapsed_us=4", b"elapsed_us=04"),
             good.replace(b"elapsed_us=4", b"elapsed_us=4 elapsed_us=5"),
-            good.replace(b"attempts=32", b"attempts=-32"),
-            good.replace(b"status_2xx=32", b"status_2xx=31"),
-            good.replace(b"request_body_declared_bytes=32", b"request_body_declared_bytes=0"),
+            good.replace(b"attempts=67", b"attempts=-67"),
+            good.replace(b"status_2xx=67", b"status_2xx=66"),
+            good.replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=1098"),
+            good.replace(b"attempts=67", b"attempts=32")
+                .replace(b"status_2xx=67", b"status_2xx=32")
+                .replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=32"),
             good.replace(b"phase=write", b"phase=read", 1),
             good.replace(b"class=get", b"class=head"),
             good + header,

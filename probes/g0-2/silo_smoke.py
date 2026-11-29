@@ -396,10 +396,19 @@ def validate_paired_http(lines, kind, phases, required_class):
         counters = {key: unsigned_counter(fields[key]) for key in keys[3:]}
         if cls == required_class and counters["attempts"] == 0:
             raise ValueError("required HTTP activity missing from phase")
-        if cls == required_class == "put" and not (
-                counters["attempts"] >= counters["status_2xx"] >= 32
-                and counters["request_body_declared_bytes"] > 0):
-            raise ValueError("published updates are missing successful HTTP PUT evidence")
+        if cls == required_class == "put":
+            # Count only direct publications, independent of SlateDB's internal PUTs.
+            min_puts = 32
+            min_bytes = sum(len(str(cut)) for cut in range(1, 33))
+            if kind == "delta":
+                # Each cut adds a one-byte delta and a colon in its root body.
+                # Cuts 9–32 carry a 36-byte UUID. Each checkpoint adds its own root PUT.
+                min_puts += 32 + 3
+                min_bytes += 32 + 32 + 24 * 36
+                min_bytes += sum(len(str(cut)) + 1 + 36 for cut in (8, 16, 24))
+            if not (counters["attempts"] >= counters["status_2xx"] >= min_puts
+                    and counters["request_body_declared_bytes"] >= min_bytes):
+                raise ValueError("write phase has fewer PUTs or bytes than direct publications require")
 
 
 def validate_paired_write(result, kind):

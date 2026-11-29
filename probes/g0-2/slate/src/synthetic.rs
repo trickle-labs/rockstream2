@@ -92,6 +92,19 @@ async fn exercise(
         }
         published = cut;
     }
+    let key = if delta_layout { "value" } else { "cut/32" };
+    let checkpoint_value = if delta_layout {
+        b"24".as_slice()
+    } else {
+        b"32".as_slice()
+    };
+    // The one-process diagnostic also checks its still-open writer before closing.
+    if metrics.is_none() {
+        assert_eq!(db.get(key).await?.as_deref(), Some(checkpoint_value));
+        if !delta_layout {
+            assert_eq!(db.get("cut/8").await?.as_deref(), Some(b"8".as_slice()));
+        }
+    }
     db.close().await?;
     let elapsed = start.elapsed().as_micros();
     let after = metrics.map(HttpMetrics::class_snapshot);
@@ -99,12 +112,6 @@ async fn exercise(
     let expected_checkpoints: &[u32] = if delta_layout { &[8, 16, 24] } else { &[] };
     assert_eq!(checkpoint_cuts, expected_checkpoints);
     assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
-    let key = if delta_layout { "value" } else { "cut/32" };
-    let checkpoint_value = if delta_layout {
-        b"24".as_slice()
-    } else {
-        b"32".as_slice()
-    };
     let reopened = Db::open(format!("{name}/index"), store.clone()).await?;
     assert_eq!(reopened.get(key).await?.as_deref(), Some(checkpoint_value));
     let root = store
