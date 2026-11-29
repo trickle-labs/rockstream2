@@ -47,7 +47,7 @@ def fixture(now):
 
 class ScheduleTests(unittest.TestCase):
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(dir="/private/tmp")
+        self.temp = tempfile.TemporaryDirectory(dir=os.path.realpath("/tmp"))
         self.addCleanup(self.temp.cleanup)
         self.directory = os.path.realpath(self.temp.name)
         os.chmod(self.directory, 0o700)
