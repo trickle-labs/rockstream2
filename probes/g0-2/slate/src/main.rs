@@ -61,7 +61,7 @@ fn store_from_env(
                 uuid::Uuid::parse_str(&run_id)?,
             )?);
             let guarded = mutation_journal::JournalConnector {
-                inner: Arc::new(ReqwestConnector::default()),
+                inner: Arc::new(mutation_journal::OneShotConnector::new(false)?),
                 journal,
             };
             let store = MicrosoftAzureBuilder::new()

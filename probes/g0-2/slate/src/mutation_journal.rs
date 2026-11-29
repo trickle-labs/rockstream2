@@ -10,14 +10,39 @@ use slatedb::object_store::{
     Result,
 };
 use std::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{self, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
-    path::Path,
+    os::unix::fs::{MetadataExt, PermissionsExt},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
 const JOURNAL_BYTES_LIMIT: usize = 8 * 1024 * 1024;
+
+#[derive(Debug)]
+pub struct OneShotConnector(reqwest::Client);
+
+impl OneShotConnector {
+    pub fn new(allow_http: bool) -> std::result::Result<Self, reqwest::Error> {
+        Ok(Self(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .no_proxy()
+                .http1_only()
+                .pool_max_idle_per_host(0)
+                .https_only(!allow_http)
+                .timeout(std::time::Duration::from_secs(30))
+                .build()?,
+        ))
+    }
+}
+
+impl HttpConnector for OneShotConnector {
+    fn connect(&self, _: &ClientOptions) -> Result<HttpClient> {
+        Ok(HttpClient::new(self.0.clone()))
+    }
+}
 
 #[derive(Debug)]
 struct State {
@@ -29,21 +54,52 @@ struct State {
 #[derive(Debug)]
 pub struct MutationJournal {
     state: Mutex<State>,
+    directory: File,
+    directory_path: PathBuf,
+    file_name: String,
+}
+
+fn trusted_directory(path: &Path) -> io::Result<File> {
+    use rustix::fs::{open, openat, Mode, OFlags};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut parts = path.components();
+    if parts.next() != Some(Component::RootDir) {
+        return Err(io::Error::other("journal directory path must be absolute"));
+    }
+    let mut current = File::from(open("/", flags, Mode::empty())?);
+    for part in parts {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::other("invalid journal directory path"));
+        };
+        let metadata = current.metadata()?;
+        let uid = rustix::process::geteuid().as_raw();
+        if (metadata.uid() != 0 && metadata.uid() != uid)
+            || (metadata.mode() & 0o022 != 0 && metadata.mode() & 0o1000 == 0)
+        {
+            return Err(io::Error::other("journal parent directory is not trusted"));
+        }
+        current = File::from(openat(&current, name, flags, Mode::empty())?);
+    }
+    let metadata = current.metadata()?;
+    if metadata.uid() != rustix::process::geteuid().as_raw() || metadata.mode() & 0o077 != 0 {
+        return Err(io::Error::other(
+            "journal directory must be private and owned by the writer",
+        ));
+    }
+    Ok(current)
 }
 
 impl MutationJournal {
     pub fn create(directory: &Path, run: uuid::Uuid) -> io::Result<Self> {
-        let metadata = std::fs::symlink_metadata(directory)?;
-        if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
-            return Err(io::Error::other("journal directory must be private"));
-        }
-        let directory_handle = File::open(directory)?;
+        use rustix::fs::{openat, Mode, OFlags};
+        let directory_handle = trusted_directory(directory)?;
         let name = format!("{run}-{}.jsonl", uuid::Uuid::new_v4());
-        let file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(directory.join(name))?;
+        let file = File::from(openat(
+            &directory_handle,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?);
         file.sync_all()?;
         directory_handle.sync_all()?;
         let journal = Self {
@@ -52,6 +108,9 @@ impl MutationJournal {
                 failed: false,
                 bytes_written: 0,
             }),
+            directory: directory_handle,
+            directory_path: directory.to_owned(),
+            file_name: name,
         };
         journal.record(&format!(
             "{{\"version\":1,\"event\":\"run\",\"run_id\":\"{run}\"}}\n"
@@ -66,6 +125,10 @@ impl MutationJournal {
             .map_err(|_| io::Error::other("journal lock poisoned"))?;
         if state.failed {
             return Err(io::Error::other("journal unavailable"));
+        }
+        if self.verify_binding(&state.file).is_err() {
+            state.failed = true;
+            return Err(io::Error::other("journal binding changed"));
         }
         let Some(next) = state
             .bytes_written
@@ -85,6 +148,33 @@ impl MutationJournal {
             state.bytes_written = next;
         }
         result
+    }
+
+    fn verify_binding(&self, file: &File) -> io::Result<()> {
+        use rustix::fs::{openat, Mode, OFlags};
+        let current = trusted_directory(&self.directory_path)?;
+        let anchored = self.directory.metadata()?;
+        let resolved = current.metadata()?;
+        if (anchored.dev(), anchored.ino()) != (resolved.dev(), resolved.ino()) {
+            return Err(io::Error::other("journal directory changed"));
+        }
+        let at_path = File::from(openat(
+            &self.directory,
+            self.file_name.as_str(),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?);
+        let actual = file.metadata()?;
+        let resolved = at_path.metadata()?;
+        if !actual.is_file()
+            || actual.nlink() != 1
+            || actual.uid() != rustix::process::geteuid().as_raw()
+            || actual.permissions().mode() & 0o077 != 0
+            || (actual.dev(), actual.ino()) != (resolved.dev(), resolved.ino())
+        {
+            return Err(io::Error::other("journal file changed"));
+        }
+        Ok(())
     }
 }
 
@@ -173,6 +263,8 @@ impl HttpService for JournalService {
 mod tests {
     use super::*;
     use std::{
+        io::Read,
+        net::{SocketAddr, TcpListener},
         os::unix::{fs::DirBuilderExt, process::ExitStatusExt},
         path::PathBuf,
         process::{Command, Stdio},
@@ -224,7 +316,9 @@ mod tests {
     }
 
     fn directory() -> PathBuf {
-        let path = std::env::temp_dir().join(format!("g02-journal-{}", uuid::Uuid::new_v4()));
+        let path = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("g02-journal-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -269,6 +363,102 @@ mod tests {
         }
     }
 
+    fn redirect_server() -> (SocketAddr, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let thread = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut count = 0;
+            while Instant::now() < deadline && count < 2 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(1)))
+                            .unwrap();
+                        let mut buf = [0; 4096];
+                        let len = stream.read(&mut buf).unwrap();
+                        let request = std::str::from_utf8(&buf[..len]).unwrap();
+                        count += 1;
+                        let response = if request.starts_with("PUT /start ") {
+                            format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/target\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        } else {
+                            assert!(request.starts_with("PUT /target "));
+                            "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                        };
+                        stream.write_all(response.as_bytes()).unwrap();
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    Err(error) => panic!("loopback accept failed: {error}"),
+                }
+            }
+            count
+        });
+        (addr, thread)
+    }
+
+    #[tokio::test]
+    async fn transport_does_not_follow_redirect_and_control_detects_follow() {
+        let dir = directory();
+        let journal = Arc::new(MutationJournal::create(&dir, uuid::Uuid::new_v4()).unwrap());
+        let connector = OneShotConnector::new(true).unwrap();
+        let guarded = JournalService {
+            inner: HttpClient::new(connector.0),
+            journal,
+        };
+        let (addr, server) = redirect_server();
+        let mut req = request("PUT");
+        *req.uri_mut() = format!("http://{addr}/start").parse().unwrap();
+        let response = guarded.call(req).await.unwrap();
+        assert_eq!(response.status().as_u16(), 307);
+        assert_eq!(server.join().unwrap(), 1);
+        let log = contents(&dir);
+        assert_eq!(log.matches("\"event\":\"dispatch\"").count(), 1);
+        assert!(log.contains("\"state\":\"ambiguous\""));
+        assert!(log.contains("\"status\":307"));
+        std::fs::remove_dir_all(dir).unwrap();
+
+        // A default redirect-following client must reach the second endpoint.
+        let (addr, server) = redirect_server();
+        let client = HttpClient::new(reqwest::Client::builder().no_proxy().build().unwrap());
+        let mut req = request("PUT");
+        *req.uri_mut() = format!("http://{addr}/start").parse().unwrap();
+        assert_eq!(client.execute(req).await.unwrap().status().as_u16(), 204);
+        assert_eq!(server.join().unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn moved_directory_and_replaced_file_block_dispatch() {
+        for replacement in ["directory", "symlink", "file"] {
+            let dir = directory();
+            let journal = Arc::new(MutationJournal::create(&dir, uuid::Uuid::new_v4()).unwrap());
+            let moved = dir.with_extension("moved");
+            if replacement != "directory" {
+                let path = dir.join(&journal.file_name);
+                std::fs::rename(&path, dir.join("moved-file")).unwrap();
+                if replacement == "symlink" {
+                    std::os::unix::fs::symlink(dir.join("moved-file"), path).unwrap();
+                } else {
+                    std::fs::write(path, "replacement").unwrap();
+                }
+            } else {
+                std::fs::rename(&dir, &moved).unwrap();
+                std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            }
+            let calls = Arc::new(AtomicUsize::new(0));
+            let guarded = service(journal, fake(calls.clone(), 201, false));
+            assert!(guarded.call(request("PUT")).await.is_err());
+            assert_eq!(calls.load(Ordering::Relaxed), 0);
+            std::fs::remove_dir_all(&dir).unwrap();
+            if replacement == "directory" {
+                std::fs::remove_dir_all(moved).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn journal_requires_private_directory_and_creates_private_file() {
         let dir = directory();
@@ -286,6 +476,24 @@ mod tests {
             std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
             0
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rejects_symlink_and_untrusted_ancestor() {
+        let dir = directory();
+        let link = dir.with_extension("link");
+        std::os::unix::fs::symlink(&dir, &link).unwrap();
+        assert!(MutationJournal::create(&link, uuid::Uuid::new_v4()).is_err());
+        std::fs::remove_file(&link).unwrap();
+        let child = dir.join("child");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&child)
+            .unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(MutationJournal::create(&child, uuid::Uuid::new_v4()).is_err());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 

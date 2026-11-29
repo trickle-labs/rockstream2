@@ -12,7 +12,18 @@ An account key grants account-wide data access; use only a dedicated test
 account and never commit or print credentials.
 
 The Azure backend additionally requires `ROCKSTREAM_G02_JOURNAL_DIR` to name an
-existing private directory (no group or other access). Before each mutating
+absolute, existing directory owned by the writer with no group or other access.
+All path components must be real directories, not symlinks; each ancestor must
+be owned by root or the writer and must not be group/other writable unless it
+has the sticky bit. Directory and file descriptors are opened without following
+symlinks, and the directory/file bindings are rechecked before each record.
+This is a **trusted-directory contract**: the writer and every process with the
+same OS identity or administrative access must not rename, replace, unlink, or
+otherwise alter the directory or journal while a run is active. Binding checks
+cannot defend against an adversary changing paths after a check. A separate
+watchdog must be able to access the same durable directory.
+
+Before each mutating
 HTTP dispatch, its connector appends and fsyncs a versioned JSONL intent in a
 new per-process journal file; if this fails, that dispatch is not sent. It
 fsyncs a corresponding outcome after the response; failure to record an outcome
@@ -27,6 +38,14 @@ multipart) are conservatively ambiguous. A terminal record describes only the
 observed response for one HTTP attempt, not a prefix-level cleanup verdict or
 proof that other attempts cannot complete later. Each process journal is capped
 at 8 MiB; exhaustion stops further writes and can leave an outcome unresolved.
+The Azure HTTP transport disables automatic redirects, reqwest's retry policy,
+connection pooling, and proxies; it uses HTTP/1, requires HTTPS, and has a
+30-second request timeout. The pinned underlying Hyper client can retry a request
+cancelled before it starts on a reused connection; HTTP/1 with no idle pool avoids
+that reuse path, but this has not been verified against every transport fault.
+SDK retries
+above that transport produce separate journaled attempts; a timeout does not
+prove the provider abandoned a request.
 
 This journal is evidence for a future independent watchdog, not a watchdog,
 cleanup tool, automatic retry reconciliation, complete mutation inventory, or
