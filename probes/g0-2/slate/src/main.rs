@@ -1,6 +1,9 @@
 use sha2::{Digest, Sha256};
 use slatedb::config::{CheckpointOptions, CheckpointScope};
-use slatedb::object_store::{aws::AmazonS3Builder, path::Path, ObjectStore, ObjectStoreExt};
+use slatedb::object_store::{
+    aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, path::Path, prefix::PrefixStore,
+    ObjectStore, ObjectStoreExt,
+};
 use slatedb::Db;
 use slatedb::WriteBatch;
 use std::{
@@ -13,6 +16,44 @@ struct Overlay {
     deltas: Vec<Vec<u8>>,
     byte_cap: usize,
     count_cap: usize,
+}
+
+fn azure_run_prefix(run_id: &str) -> Result<Path, Box<dyn Error>> {
+    let id = uuid::Uuid::parse_str(run_id)?;
+    if id.get_version_num() != 4 {
+        return Err("Azure run ID must be a version 4 UUID".into());
+    }
+    Ok(Path::from(format!("rockstream-g02-{id}")))
+}
+
+fn store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+    let backend = std::env::var("ROCKSTREAM_G02_BACKEND").unwrap_or_else(|_| "silo".into());
+    let (store, prefix): (Arc<dyn ObjectStore>, Path) = match backend.as_str() {
+        "silo" => (
+            Arc::new(
+                AmazonS3Builder::new()
+                    .with_bucket_name("g0-probe")
+                    .with_region("us-east-1")
+                    .with_endpoint("http://127.0.0.1:19020")
+                    .with_access_key_id("rockstream-local")
+                    .with_secret_access_key("rockstream-local-test-only")
+                    .with_allow_http(true)
+                    .build()?,
+            ),
+            Path::from("rockstream-g02-local"),
+        ),
+        "azure" => {
+            let prefix = azure_run_prefix(&std::env::var("ROCKSTREAM_G02_RUN_ID")?)?;
+            let store = MicrosoftAzureBuilder::new()
+                .with_account(std::env::var("AZURE_STORAGE_ACCOUNT")?)
+                .with_container_name(std::env::var("AZURE_STORAGE_CONTAINER")?)
+                .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
+                .build()?;
+            (Arc::new(store), prefix)
+        }
+        _ => return Err("unknown ROCKSTREAM_G02_BACKEND".into()),
+    };
+    Ok(Arc::new(PrefixStore::new(store, prefix)))
 }
 
 impl Overlay {
@@ -37,16 +78,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
-    let store: Arc<dyn ObjectStore> = Arc::new(
-        AmazonS3Builder::new()
-            .with_bucket_name("g0-probe")
-            .with_region("us-east-1")
-            .with_endpoint("http://127.0.0.1:19020")
-            .with_access_key_id("rockstream-local")
-            .with_secret_access_key("rockstream-local-test-only")
-            .with_allow_http(true)
-            .build()?,
-    );
+    let store = store_from_env()?;
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
     }
@@ -224,3 +256,67 @@ mod count;
 mod group;
 mod synthetic;
 mod w1g;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slatedb::object_store::memory::InMemory;
+
+    #[test]
+    fn azure_namespace_requires_a_v4_uuid() {
+        let id = "36a4a6ed-0ce8-478c-a831-655d9b187bdd";
+        assert_eq!(
+            azure_run_prefix(id).unwrap().as_ref(),
+            format!("rockstream-g02-{id}")
+        );
+        for invalid in ["", "../unrelated", "00000000-0000-0000-0000-000000000000"] {
+            assert!(azure_run_prefix(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn prefixes_confine_hard_coded_paths_and_deletes() {
+        let base = Arc::new(InMemory::new());
+        let store = PrefixStore::new(
+            base.clone(),
+            azure_run_prefix("36a4a6ed-0ce8-478c-a831-655d9b187bdd").unwrap(),
+        );
+        let unrelated = Path::from("group/root");
+        base.put(&unrelated, "untouched".into()).await.unwrap();
+        store.put(&unrelated, "run data".into()).await.unwrap();
+        assert_eq!(
+            base.get(&unrelated)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"untouched"
+        );
+        let qualified =
+            Path::from("rockstream-g02-36a4a6ed-0ce8-478c-a831-655d9b187bdd/group/root");
+        assert_eq!(
+            base.get(&qualified)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"run data"
+        );
+        store.delete(&unrelated).await.unwrap();
+        assert!(base.get(&qualified).await.is_err());
+        assert_eq!(
+            base.get(&unrelated)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"untouched"
+        );
+    }
+}

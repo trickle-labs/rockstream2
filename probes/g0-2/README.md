@@ -1,5 +1,22 @@
 # Local Silo conditional-write smoke probe
 
+The SlateDB probe can also use Azure Blob Storage. Select it with
+`ROCKSTREAM_G02_BACKEND=azure` and set `AZURE_STORAGE_ACCOUNT`,
+`AZURE_STORAGE_CONTAINER`, and `AZURE_STORAGE_ACCESS_KEY` in the process
+environment. Set `ROCKSTREAM_G02_RUN_ID` to a freshly generated UUID v4 and
+reuse that same ID for all processes belonging to one test run. The probe
+requires this ID and confines all object-store operations, including SlateDB
+operations, to `rockstream-g02-<uuid>/` within the container. The Silo backend
+remains the default and uses `rockstream-g02-local/` in its disposable bucket.
+An account key grants account-wide data access; use only a dedicated test
+account and never commit or print credentials.
+
+Azure support is an adapter for these exploratory probe modes, not a completed
+qualification harness. Before any cloud run, the requirements and resource
+policy in [ADR 0015](../../docs/adr/0015-azure-first-object-storage.md)
+still apply, including predeclared budgets and independent cleanup. This adapter
+does not provide a watchdog, cleanup, cost accounting, or resource verification.
+
 Run `python3 probes/g0-2/silo_smoke.py` with Python 3, Docker and a curl build
 supporting `--aws-sigv4`. Docker must be running and localhost port 19020 must
 be free. The script pulls the pinned Silo image if necessary, starts a disposable
