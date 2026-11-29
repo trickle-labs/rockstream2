@@ -23,7 +23,8 @@ Give the Automation managed identity the container read and delete actions
 only at the exact run container. The owner acquires and records the active
 infinite lease separately. Require a scoped live drill to establish that
 post-delete HEAD produces the typed `ContainerNotFound` under that identity.
-An authorization denial leaves the cutoff inconclusive.
+An authorization denial leaves the cutoff inconclusive. Preserve exclusive
+control of both cleanup identities and scopes during the trial.
 [Delete Container authorization](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container) ·
 [Get Container Properties authorization](https://learn.microsoft.com/en-us/rest/api/storageservices/get-container-properties)
 

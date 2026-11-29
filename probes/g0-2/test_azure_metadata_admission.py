@@ -14,7 +14,7 @@ from azure_cost_evidence import cost_query
 from azure_preflight import Inconclusive, timestamp
 from test_watchdog_schedule import ACCOUNT, LEASE, RUN, fixture, stamp
 from watchdog_schedule import register
-from worker_allotments import _encoded, create_plan
+from worker_allotments import _create, _encoded, create_plan
 
 CURRENT = "137a809d-9bf0-4b25-a231-f5218d77bdc3"
 WORKER = "28bee679-07a2-41aa-9b39-dcc56c7f2ca2"
@@ -67,6 +67,8 @@ class MetadataAdmissionTests(unittest.TestCase):
             "result": "schedules_observed", "run_id": CURRENT,
             "observed_at": stamp(self.now), "valid_until": stamp(self.now + dt.timedelta(minutes=4)),
         })
+        self.authorization = self.patch("azure_metadata_admission.observe_cleanup_authorization",
+                                        return_value={"group": {"run_id": CURRENT}})
         self.worker_plan = {
             "version": 2, "run_id": CURRENT, "max_attempts": 100, "max_body_bytes": 1024,
             "max_response_bytes": 69632, "workers": [
@@ -114,9 +116,10 @@ class MetadataAdmissionTests(unittest.TestCase):
         }
         return admission.prepare(self.registration, CURRENT, self.plan, **{**inputs, **kwargs})
 
-    def grant(self, prepared):
+    def grant(self, prepared, **kwargs):
         return admission.issue_grant(prepared, journal_directory=self.journal,
-                                     sas_file=str(self.sas_path), now=lambda: self.now)
+                                     sas_file=str(self.sas_path), binary_sha256="b" * 64,
+                                     now=lambda: self.now, **{"budget": self.budget, **kwargs})
 
     def test_exact_prior_and_live_scope_issue_identical_grant_once(self):
         prepared = self.prepare()
@@ -127,13 +130,23 @@ class MetadataAdmissionTests(unittest.TestCase):
         self.assertEqual(prepared.budget_sha256, hashlib.sha256(_encoded(self.budget)).hexdigest())
         self.assertEqual(json.loads(prepared.live_readback), {
             "storage": self.snapshots, "schedules": self.schedules.return_value,
+            "cleanup_authorization": self.authorization.return_value,
         })
         payload = self.grant(prepared)
+        with open(f"{self.allocations}/launch-{WORKER}.preflight.json", "rb") as preflight:
+            preflight_bytes = preflight.read()
+        record = json.loads(preflight_bytes)
+        self.assertEqual(record["binary_sha256"], "b" * 64)
+        self.assertEqual(record["registration_sha256"], prepared.registration_sha256)
+        self.assertEqual(record["budget"], self.budget)
+        self.assertEqual(record["readback"], json.loads(prepared.live_readback))
         self.assertEqual(json.loads(payload), {
             "version": 1, "run_id": CURRENT, "worker_id": WORKER,
             "plan_sha256": self.anchor["plan_sha256"], "allocation_directory": self.allocations,
             "directory_device": self.anchor["directory_device"], "directory_inode": self.anchor["directory_inode"],
-            "journal_directory": self.journal, "sas_file": str(self.sas_path),
+            "journal_directory": self.journal, "journal_device": os.stat(self.journal).st_dev,
+            "journal_inode": os.stat(self.journal).st_ino, "sas_file": str(self.sas_path),
+            "preflight_sha256": hashlib.sha256(preflight_bytes).hexdigest(),
             "sas_sha256": hashlib.sha256(self.raw_sas).hexdigest(),
             "expires_unix": int((self.now + dt.timedelta(seconds=60)).timestamp()),
         })
@@ -239,14 +252,40 @@ class MetadataAdmissionTests(unittest.TestCase):
 
     def test_grant_persistence_failure_keeps_worker_consumed(self):
         prepared = self.prepare()
-        with patch("azure_metadata_admission._create", side_effect=OSError("simulated sync fault")):
+        def fail_grant(directory, name, data):
+            if name.startswith("grant-"):
+                raise OSError("simulated sync fault")
+            _create(directory, name, data)
+        with patch("azure_metadata_admission._create", side_effect=fail_grant):
             with self.assertRaises(OSError):
                 self.grant(prepared)
         self.assertEqual(set(os.listdir(self.allocations)), {
             "worker-plan.json", f"launch-{WORKER}.intent", f"worker-{WORKER}.ticket",
+            f"launch-{WORKER}.preflight.json",
         })
         with self.assertRaisesRegex(Inconclusive, "already consumed"):
             self.grant(prepared)
+
+    def test_second_fresh_allocation_cannot_issue_same_run_again(self):
+        first = self.prepare()
+        separate = self.directory("second-allocations")
+        anchor = create_plan(separate, self.worker_plan)
+        second = self.prepare(allocation_directory=separate, anchor=anchor)
+        self.grant(first)
+        with self.assertRaisesRegex(Inconclusive, "run intent.*already consumed"):
+            self.grant(second)
+        self.assertEqual(os.listdir(separate), ["worker-plan.json"])
+
+    def test_refuses_changed_budget_or_current_cleanup_authorization_before_issuance(self):
+        self.authorization.side_effect = Inconclusive("cleanup role differs")
+        with self.assertRaisesRegex(Inconclusive, "cleanup role differs"):
+            self.prepare()
+        self.authorization.side_effect = None
+        prepared = self.prepare()
+        with self.assertRaisesRegex(Inconclusive, "frozen budget differs"):
+            modified = {**self.budget, "estimated_micro_usd": dict.fromkeys(COMPONENTS, 999)}
+            self.grant(prepared, budget=modified)
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
 
     def test_replaced_allocation_inode_never_publishes_grant(self):
         prepared = self.prepare()

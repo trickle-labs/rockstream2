@@ -8,6 +8,7 @@ import re
 from dataclasses import dataclass, field as dataclass_field
 
 from azure_budget import validate_serialized_budget
+from azure_cleanup_authorization import observe_cleanup_authorization
 from azure_containment_evidence import verified_witnesses, verify_finalizer_observation
 from azure_cost_evidence import cost_query, observe as observe_cost
 from azure_cutoff_witness import (
@@ -23,6 +24,7 @@ from worker_allotments import _create, _encoded, mark_launch_intent, read_plan, 
 
 PROFILE = ("region", "kind", "sku", "access_tier")
 GRANT_BYTES = 4096
+PREFLIGHT_BYTES = 2_004_096
 
 
 def digest(payload):
@@ -133,17 +135,20 @@ def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_
         registration_identity(directory, current)
         snapshots = capture_storage_registration(registration_directory, current, now)
         jobs = readback(current, plan, now)
+        authorization_started = now()
+        authorization = observe_cleanup_authorization(right, plan)
         check(right, snapshots, now())
         freshness = dt.timedelta(seconds=right["max_snapshot_age_seconds"])
         deadline = min(timestamp(field(jobs, "valid_until")), timestamp(current["deadline"]), lifetime,
+                       authorization_started + freshness,
                        *(timestamp(field(item, "captured_at")) + freshness for item in snapshots.values()))
         require(field(jobs, "result") == "schedules_observed" and field(jobs, "run_id") == run_id
                 and timestamp(field(jobs, "observed_at")) <= now()
                 and now() + dt.timedelta(seconds=timeout) < deadline, "current cleanup observation is stale")
     finally:
         os.close(directory)
-    live_readback = _encoded({"storage": snapshots, "schedules": jobs})
-    require(len(live_readback) <= 2 * MAX_INPUT_BYTES, "current preflight evidence exceeds size limit")
+    live_readback = _encoded({"storage": snapshots, "schedules": jobs, "cleanup_authorization": authorization})
+    require(len(live_readback) <= MAX_INPUT_BYTES, "current preflight evidence exceeds size limit")
     return PreparedAdmission(
         registration_directory=registration_directory, run_id=run_id, registration_sha256=digest(_encoded(current)),
         owner_plan_sha256=owner_plan_sha256, deadline=deadline, lifetime=lifetime, timeout=timeout, containment_sha256=containment, cost_sha256=cost,
@@ -154,18 +159,22 @@ def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_
     )
 
 
-def issue_grant(prepared, *, journal_directory, sas_file, now):
-    """Persist the exact one-use grant after the owner has confirmed the campaign prerequisites."""
-    def check_current():
-        current = read_registration(prepared.registration_directory, prepared.run_id)
-        require(digest(_encoded(current)) == prepared.registration_sha256, "current registration changed")
+def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now):
+    """Consume the run and worker and persist the exact preflight and grant."""
     require(isinstance(prepared, PreparedAdmission), "owner preparation unavailable")
+    require(isinstance(binary_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", binary_sha256)
+            and digest(_encoded(budget)) == prepared.budget_sha256, "binary or frozen budget differs")
     allocation_directory, worker_id = prepared.allocation_directory, prepared.worker_id
     anchor = {"plan_sha256": prepared.plan_sha256, "directory_device": prepared.directory_device,
               "directory_inode": prepared.directory_inode}
-    check_current()
-    duration = dt.timedelta(seconds=prepared.timeout)
-    expires = now() + duration
+
+    def check_current():
+        current = read_registration(prepared.registration_directory, prepared.run_id)
+        require(digest(_encoded(current)) == prepared.registration_sha256, "current registration changed")
+        return current
+
+    current = check_current()
+    expires = now() + dt.timedelta(seconds=prepared.timeout)
     require(expires < prepared.deadline, "current cleanup observation expired")
     expires_unix = int(expires.timestamp())
     sas = load_sas(sas_file, now(), dt.datetime.fromtimestamp(expires_unix, dt.timezone.utc), prepared.lifetime)
@@ -174,28 +183,52 @@ def issue_grant(prepared, *, journal_directory, sas_file, now):
             "worker directories must be separate")
     journal = pinned_directory(journal_directory)
     try:
+        journal_info = os.fstat(journal)
         with os.scandir(journal) as entries:
             require(next(entries, None) is None, "worker journal directory must be empty")
     finally:
         os.close(journal)
 
-    mark_launch_intent(allocation_directory, prepared.run_id, worker_id, anchor)
-    reserve_worker(allocation_directory, prepared.run_id, worker_id, anchor, single_v2_worker=True)
-    check_current()
-    require(now().timestamp() < expires_unix, "worker grant expired before publication")
-    directory = pinned_directory(allocation_directory)
+    record = _encoded({
+        "run_id": prepared.run_id, "worker_id": worker_id, "binary_sha256": binary_sha256,
+        "plan_sha256": prepared.plan_sha256, "owner_plan_sha256": prepared.owner_plan_sha256,
+        "registration_sha256": prepared.registration_sha256, "budget": budget, "budget_sha256": prepared.budget_sha256,
+        "estimated_total_micro_usd": prepared.estimated_total_micro_usd,
+        "containment_sha256": prepared.containment_sha256, "cost_sha256": prepared.cost_sha256,
+        "readback": json_payload(prepared.live_readback),
+    })
+    require(len(record) <= PREFLIGHT_BYTES, "launch evidence exceeds the record limit")
+
+    allocations = pinned_directory(allocation_directory)
     try:
-        info = os.fstat(directory)
-        require((info.st_dev, info.st_ino) == (anchor["directory_device"], anchor["directory_inode"]),
+        metadata = os.fstat(allocations)
+        require((metadata.st_dev, metadata.st_ino) == (anchor["directory_device"], anchor["directory_inode"]),
                 "worker directory differs from campaign anchor")
+        registration = pinned_directory(prepared.registration_directory)
+        try:
+            registration_identity(registration, current)
+            try:
+                _create(registration, f"{prepared.run_id}.serialized.intent", _encoded({
+                    "version": 1, "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
+                }))
+            except OSError:
+                raise Inconclusive("serialized run intent unavailable or already consumed") from None
+        finally:
+            os.close(registration)
+        mark_launch_intent(allocation_directory, prepared.run_id, worker_id, anchor)
+        reserve_worker(allocation_directory, prepared.run_id, worker_id, anchor, single_v2_worker=True)
+        check_current()
+        require(now().timestamp() < expires_unix, "worker grant expired before publication")
         payload = _encoded({
-            "version": 1, "run_id": prepared.run_id, "worker_id": worker_id, "plan_sha256": anchor["plan_sha256"],
-            "allocation_directory": allocation_directory, "directory_device": info.st_dev, "directory_inode": info.st_ino,
-            "journal_directory": journal_directory, "sas_file": sas_file, "sas_sha256": digest(sas),
-            "expires_unix": expires_unix,
+            "version": 1, "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
+            "allocation_directory": allocation_directory, "journal_directory": journal_directory,
+            "journal_device": journal_info.st_dev, "journal_inode": journal_info.st_ino, "sas_file": sas_file,
+            "sas_sha256": digest(sas), "preflight_sha256": digest(record), "expires_unix": expires_unix,
         })
         require(len(payload) <= GRANT_BYTES, "worker grant exceeds size limit")
-        _create(directory, f"grant-{worker_id}.json", payload)
+        _create(allocations, f"launch-{worker_id}.preflight.json", record)
+        require(now().timestamp() < expires_unix, "worker grant expired before publication")
+        _create(allocations, f"grant-{worker_id}.json", payload)
     finally:
-        os.close(directory)
+        os.close(allocations)
     return payload
