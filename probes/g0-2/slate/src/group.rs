@@ -20,7 +20,7 @@ fn decode(root: &[u8]) -> Result<(u8, u8, u8), Box<dyn Error>> {
     Ok((head, a, b))
 }
 
-fn outcome(root: &[u8], operation: &str) -> Result<Option<u8>, Box<dyn Error>> {
+pub(crate) fn outcome(root: &[u8], operation: &str) -> Result<Option<u8>, Box<dyn Error>> {
     let (_, a, b) = decode(root)?;
     Ok(match operation {
         "a" if a != 0 => Some(a),
@@ -29,7 +29,7 @@ fn outcome(root: &[u8], operation: &str) -> Result<Option<u8>, Box<dyn Error>> {
     })
 }
 
-async fn advance_b(store: &dyn ObjectStore, path: &Path) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn advance_b(store: &dyn ObjectStore, path: &Path) -> Result<(), Box<dyn Error>> {
     let observed = store.get(path).await?;
     let update = slatedb::object_store::UpdateVersion {
         e_tag: observed.meta.e_tag.clone(),

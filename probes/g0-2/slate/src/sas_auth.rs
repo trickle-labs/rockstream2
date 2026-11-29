@@ -475,6 +475,7 @@ mod tests {
             let store = crate::store_from_env(
                 metrics.clone(),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
                 Some(Arc::new(FakeConnector {
                     calls: calls.clone(),
                     uris: Arc::default(),

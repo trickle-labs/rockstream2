@@ -242,6 +242,22 @@ reaches Silo: a later update causes the same retry conflict, but the original
 outcome is absent and therefore unresolved. These are local HTTP transport faults
 for curl, not SDK retry tests or evidence of Azure behavior.
 
+The separate `azure-metadata-loss` diagnostic exercises the pinned Azure SDK
+with the delegated SAS stack and the existing worker caps. On a known root it
+suppresses one conditional PUT response above the transport after observing an
+HTTP 201. The control stops the same bounded operation before transport. Both
+return an unknown outcome to the SDK. The probe reads each root directly,
+advances a second operation, requires a stale retry to fail, and reconciles
+both durable outcomes without LIST. The transport counters distinguish the
+suppressed 201 from the withheld attempt, while the mutation journal retains
+both attempted operations as ambiguous. The injected fault is at the client
+transport boundary. The tests use independent fake Azure state and include a
+false 201 that must fail reconciliation. The non-test SAS gate still applies.
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml azure_metadata_response_loss
+```
+
 To also exercise a small SlateDB recovery slice, build the pinned standalone
 probe and pass its executable to the same runner:
 

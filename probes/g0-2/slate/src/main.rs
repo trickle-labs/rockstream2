@@ -64,6 +64,7 @@ fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectSto
 fn store_from_env(
     metrics: Arc<http_metrics::HttpMetrics>,
     copy_fatal: Arc<std::sync::atomic::AtomicBool>,
+    metadata_fault: Option<Arc<metadata_response_loss::MetadataFault>>,
     #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let connector = || http_metrics::CountingConnector {
@@ -129,6 +130,18 @@ fn store_from_env(
                 inner: transport,
                 metrics: metrics.clone(),
             });
+            let counted: Arc<dyn HttpConnector> = match metadata_fault {
+                Some(fault) if auth == "delegation-sas" => {
+                    Arc::new(metadata_response_loss::FaultConnector {
+                        inner: counted,
+                        fault,
+                    })
+                }
+                Some(_) => {
+                    return Err("metadata response loss requires Azure delegation SAS".into())
+                }
+                None => counted,
+            };
             let dispatch: Arc<dyn HttpConnector> = if auth == "delegation-sas" {
                 use mutation_journal::dispatch_cap::{CappedConnector, DispatchBudget};
                 let attempts =
@@ -284,12 +297,28 @@ async fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err("layout comparison is disabled on Azure until copy completion is safe".into());
     }
+    let metadata_fault = if mode == "azure-metadata-loss" {
+        if std::env::var("ROCKSTREAM_G02_BACKEND").as_deref() != Ok("azure")
+            || std::env::var("ROCKSTREAM_G02_AZURE_AUTH").as_deref() != Ok("delegation-sas")
+        {
+            return Err("metadata response loss requires Azure delegation SAS".into());
+        }
+        Some(Arc::new(metadata_response_loss::MetadataFault::new(
+            &std::env::var("ROCKSTREAM_G02_RUN_ID")?,
+        )?))
+    } else {
+        None
+    };
     let store = store_from_env(
         http_metrics.clone(),
         copy_fatal.clone(),
+        metadata_fault.clone(),
         #[cfg(test)]
         None,
     )?;
+    if let Some(fault) = metadata_fault {
+        return metadata_response_loss::run(store, &fault, &http_metrics).await;
+    }
     if mode.starts_with("pure-crash") {
         let isolated = isolate_store(store, Path::from(prefix.as_str()));
         return match mode.as_str() {
@@ -606,6 +635,7 @@ mod http_metrics;
 #[cfg(not(test))]
 #[path = "../tests/pure_history.rs"]
 mod layout_compare;
+mod metadata_response_loss;
 mod mutation_journal;
 mod overlay_probe;
 mod sas_auth;
@@ -720,6 +750,7 @@ mod tests {
             let store = store_from_env(
                 Arc::new(http_metrics::HttpMetrics::default()),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                None,
                 Some(Arc::new(FakeConnector(calls.clone()))),
             )
             .unwrap();
@@ -775,7 +806,8 @@ mod tests {
             assert!(store_from_env(
                 Arc::new(http_metrics::HttpMetrics::default()),
                 Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                None
+                None,
+                None,
             )
             .is_err());
             return;
