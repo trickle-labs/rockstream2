@@ -66,12 +66,10 @@ book_url="$AUTOMATION_URL/runbooks/$book"
 
 python3 probes/g0-2/azure_empty_group_watchdog.py --render \
   "$SUBSCRIPTION" "$RUN" "$REGION" "$CREATED" "$START" "$EXPIRES" \
-  > "$EVIDENCE_DIR/runbook.py"
-
+  > "$EVIDENCE_DIR/runbook.py" &&
 az rest --method put --subscription "$SUBSCRIPTION" --url "$book_url?$api" \
   --body "{\"location\":\"$AUTOMATION_REGION\",\"properties\":{\"runbookType\":\"Python\",\"runtimeEnvironment\":\"Python-3.10\",\"logVerbose\":false,\"logProgress\":false}}" \
-  --output json
-
+  --output json &&
 az rest --method put --subscription "$SUBSCRIPTION" --url "$book_url/draft/content?$api" \
   --headers Content-Type=text/plain --body "@$EVIDENCE_DIR/runbook.py"
 ```
@@ -98,14 +96,9 @@ PYTHON
 }
 
 az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url/draft/content?$api" \
-  --output-file "$EVIDENCE_DIR/draft.py"
-verify_source "$EVIDENCE_DIR/draft.py"
+  --output-file "$EVIDENCE_DIR/draft.py" &&
+verify_source "$EVIDENCE_DIR/draft.py" &&
 az rest --method post --subscription "$SUBSCRIPTION" --url "$book_url/publish?$api"
-az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url?$api" \
-  --query '{state:properties.state,runtime:properties.runtimeEnvironment}' --output json
-az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url/content?$api" \
-  --output-file "$EVIDENCE_DIR/published.py"
-verify_source "$EVIDENCE_DIR/published.py"
 ```
 
 Create one UTC schedule and link it with a fresh `LINK_UUID`. Retain the returned
@@ -114,9 +107,15 @@ no other trigger, and do not start the job manually.
 
 ```sh
 schedule=G02EmptyDrillCleanupOnce
+published=$(az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url?$api" \
+  --query "properties.state=='Published' && properties.runtimeEnvironment=='Python-3.10'" --output json) &&
+[ "$published" = true ] &&
+az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url/content?$api" \
+  --output-file "$EVIDENCE_DIR/published.py" &&
+verify_source "$EVIDENCE_DIR/published.py" &&
 az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/schedules/$schedule?$api" \
   --body "{\"name\":\"$schedule\",\"properties\":{\"frequency\":\"OneTime\",\"timeZone\":\"UTC\",\"startTime\":\"$START\"}}" \
-  --output json
+  --output json &&
 az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/jobSchedules/$LINK_UUID?$api" \
   --body "{\"properties\":{\"runbook\":{\"name\":\"$book\"},\"schedule\":{\"name\":\"$schedule\"}}}" \
   --output json
