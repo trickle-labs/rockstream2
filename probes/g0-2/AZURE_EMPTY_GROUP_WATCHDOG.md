@@ -81,18 +81,31 @@ The runtime-linked Python job uses `runbookType: Python`. Azure rejects
 
 Draft upload and publish are asynchronous. After draft upload, read back the
 draft and compare bytes before publishing. Wait for the published state, then
-read back the published source and compare again. Check comparison exit status.
+read back the published source and compare again. The live upload returned
+the source without its final newline. The comparison accepts that single
+representation difference and rejects every other change.
 
 ```sh
+verify_source() {
+  python3 - "$EVIDENCE_DIR/runbook.py" "$1" <<'PYTHON'
+import sys
+from pathlib import Path
+
+expected, actual = [Path(name).read_bytes() for name in sys.argv[1:]]
+if actual != expected and not (expected.endswith(b"\n") and actual == expected[:-1]):
+    raise SystemExit("Source differs by more than the final newline")
+PYTHON
+}
+
 az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url/draft/content?$api" \
   --output-file "$EVIDENCE_DIR/draft.py"
-cmp "$EVIDENCE_DIR/runbook.py" "$EVIDENCE_DIR/draft.py"
+verify_source "$EVIDENCE_DIR/draft.py"
 az rest --method post --subscription "$SUBSCRIPTION" --url "$book_url/publish?$api"
 az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url?$api" \
   --query '{state:properties.state,runtime:properties.runtimeEnvironment}' --output json
 az rest --method get --subscription "$SUBSCRIPTION" --url "$book_url/content?$api" \
   --output-file "$EVIDENCE_DIR/published.py"
-cmp "$EVIDENCE_DIR/runbook.py" "$EVIDENCE_DIR/published.py"
+verify_source "$EVIDENCE_DIR/published.py"
 ```
 
 Create one UTC schedule and link it with a fresh `LINK_UUID`. Retain the returned
