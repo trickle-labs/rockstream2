@@ -85,7 +85,7 @@ experiment, not a production scheduler, ambiguous-response fault injection,
 fairness, bounded retry, or throughput qualification.
 
 The synthetic experiment is predeclared as 32 sequential updates to one
-integer, with a new exclusive cut after each update. The delta prototype writes
+integer, incremented by one at each new exclusive cut. The delta prototype writes
 one immutable value object and one conditional root update per cut, keeping at
 most eight pending entries and registering a checkpoint at cuts 8, 16 and 24,
 leaving cuts 25–32 pending. The history prototype writes each value under its
@@ -108,7 +108,8 @@ Neither path validates receipts or full ownership fencing. The delta recovery
 clones the root-registered cut-24 checkpoint, checks its applied cut and value,
 and applies only cuts 25–32 before closing and reopening it. Deleting a
 pre-checkpoint delta does not prevent recovery, whereas deleting a required
-trailing delta makes it fail. These additional recovery and negative-control
+trailing delta makes it fail. A zero or doubled middle increment is also
+rejected by the per-cut expected count. These recovery and negative-control
 operations are included in the delta counts only. The paths have different
 validation reads, so their counts do not establish equivalent end-to-end
 behavior.

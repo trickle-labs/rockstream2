@@ -30,7 +30,7 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
             }
             let delta = Path::from(format!("{name}/delta/{cut}"));
             store
-                .put_opts(&delta, value.clone().into(), PutMode::Create.into())
+                .put_opts(&delta, "1".into(), PutMode::Create.into())
                 .await?;
             let mode = match root_version.take() {
                 Some(v) => PutMode::Update(v),
@@ -120,15 +120,16 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
         assert_eq!(root_cut, "32");
         assert!(!checkpoint.is_empty());
         registered_checkpoint = Some(checkpoint.to_owned());
-        let mut reconstructed = 0;
+        let mut reconstructed = 0_u32;
         for cut in 1_u32..=32 {
             let stored = store
                 .get(&Path::from(format!("{name}/delta/{cut}")))
                 .await?
                 .bytes()
                 .await?;
-            assert_eq!(stored.as_ref(), cut.to_string().as_bytes());
-            reconstructed = std::str::from_utf8(&stored)?.parse::<u32>()?;
+            let increment = std::str::from_utf8(&stored)?.parse::<u32>()?;
+            reconstructed = reconstructed.checked_add(increment).ok_or("sum overflow")?;
+            assert_eq!(reconstructed, cut);
         }
         assert_eq!(reconstructed, 32);
     } else {
@@ -148,17 +149,32 @@ async fn exercise(inner: Arc<dyn ObjectStore>, delta_layout: bool) -> Result<(),
             .as_deref()
             .ok_or("missing registered checkpoint")?;
         recover_checkpoint(store.clone(), name, checkpoint, "recovered-index").await?;
-        store
-            .delete(&Path::from(format!("{name}/delta/32")))
-            .await?;
-        let error = recover_checkpoint(store.clone(), name, checkpoint, "recovered-missing")
-            .await
-            .expect_err("missing trailing delta must fail");
-        match error.downcast_ref::<slatedb::object_store::Error>() {
-            Some(slatedb::object_store::Error::NotFound { path, .. })
-                if path.ends_with(&format!("{name}/delta/32")) => {}
-            _ => return Err(error),
+        for cut in [27_u32, 32] {
+            let path = Path::from(format!("{name}/delta/{cut}"));
+            store.delete(&path).await?;
+            let target = format!("recovered-missing-{cut}");
+            let error = recover_checkpoint(store.clone(), name, checkpoint, &target)
+                .await
+                .expect_err("missing trailing delta must fail");
+            match error.downcast_ref::<slatedb::object_store::Error>() {
+                Some(slatedb::object_store::Error::NotFound { path, .. })
+                    if path.ends_with(&format!("{name}/delta/{cut}")) => {}
+                _ => return Err(error),
+            }
+            store
+                .put_opts(&path, "1".into(), PutMode::Create.into())
+                .await?;
         }
+        let path = Path::from(format!("{name}/delta/27"));
+        for bad_increment in ["0", "2"] {
+            store.put(&path, bad_increment.into()).await?;
+            let target = format!("recovered-bad-{bad_increment}");
+            let error = recover_checkpoint(store.clone(), name, checkpoint, &target)
+                .await
+                .expect_err("omitted or doubled increment must fail");
+            assert_eq!(error.to_string(), "synthetic replay count mismatch");
+        }
+        store.put(&path, "1".into()).await?;
     }
     let puts = counts.puts.load(Ordering::Relaxed);
     let put_ok = counts.put_ok.load(Ordering::Relaxed);
@@ -200,15 +216,20 @@ async fn recover_checkpoint(
         recovered.get(b"value").await?.as_deref(),
         Some(b"24".as_slice())
     );
+    let mut total = applied;
     for cut in applied.checked_add(1).ok_or("cut overflow")?..=32 {
         let delta = store
             .get(&Path::from(format!("{name}/delta/{cut}")))
             .await?
             .bytes()
             .await?;
-        assert_eq!(delta.as_ref(), cut.to_string().as_bytes());
+        let increment = std::str::from_utf8(&delta)?.parse::<u32>()?;
+        total = total.checked_add(increment).ok_or("sum overflow")?;
+        if total != cut {
+            return Err("synthetic replay count mismatch".into());
+        }
         let mut batch = WriteBatch::new();
-        batch.put(b"value", delta.as_ref());
+        batch.put(b"value", total.to_string().as_bytes());
         batch.put(b"_meta/applied_cut", cut.to_string().as_bytes());
         recovered.write(batch).await?.await_durable().await?;
     }
