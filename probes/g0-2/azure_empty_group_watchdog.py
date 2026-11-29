@@ -80,12 +80,12 @@ def exchange(opener, method, url, headers):
             return error.code, None, error.headers.get("x-ms-request-id")
 
 
-def managed_identity(opener):
+def managed_identity(opener, resource=ARM + "/"):
     endpoint = urlsplit(os.environ.get("IDENTITY_ENDPOINT", ""))
     header = os.environ.get("IDENTITY_HEADER")
     need(endpoint.scheme in ("http", "https") and endpoint.hostname and endpoint.username is None
          and not endpoint.query and not endpoint.fragment and header, "identity_unavailable")
-    uri = urlunsplit(endpoint._replace(query=urlencode({"resource": ARM + "/"})))
+    uri = urlunsplit(endpoint._replace(query=urlencode({"resource": resource})))
     status, response, _ = exchange(opener, "GET", uri, {"X-IDENTITY-HEADER": header, "Metadata": "True"})
     token = response.get("access_token") if isinstance(response, dict) else None
     need(status == 200 and isinstance(token, str) and re.fullmatch(r"[A-Za-z0-9._~-]{1,16384}", token),

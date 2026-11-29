@@ -1,0 +1,63 @@
+# Azure Automation Blob cutoff runbook
+
+The empty-group drill establishes control-plane cleanup only. For a disposable
+storage run, arm the separately reviewed cleanup for the owning resource group
+before creating the billable account. The Blob cutoff runbook below deletes
+only the registered container. It leaves account and group cleanup to that
+separate job.
+
+## Qualify the runtime and permissions
+
+Use a dedicated Automation account with the `Python-3.10` cloud runtime. Its
+runbooks share its asset scope. Before storing the real lease, run a harmless
+probe in that exact account and runtime. Create an encrypted variable with a
+known dummy string and confirm `automationassets.get_automation_variable`
+returns that string. Emit only pass or fail, avoid Storage calls in the probe,
+and retain the returned runtime and status. Microsoft's variable guide shows
+the Python 3 asset API. Keep the live probe as an explicit prerequisite for the
+runtime-linked Python 3.10 runbook. If the import or encrypted read fails, leave
+the Blob job unarmed. [Automation variables](https://learn.microsoft.com/en-us/azure/automation/shared-resources/variables) ·
+[Python runbook types](https://learn.microsoft.com/en-us/azure/automation/automation-runbook-types)
+
+Give the Automation managed identity the container read and delete actions
+only at the exact run container. The owner acquires and records the active
+infinite lease separately. Require a scoped live drill to establish that
+post-delete HEAD produces the typed `ContainerNotFound` under that identity.
+An authorization denial leaves the cutoff inconclusive.
+[Delete Container authorization](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container) ·
+[Get Container Properties authorization](https://learn.microsoft.com/en-us/rest/api/storageservices/get-container-properties)
+
+## Render and arm
+
+Register the exact disposable account and container with the owner-side
+[watchdog registration](WATCHDOG_SCHEDULE.md), including the active lease and
+the Blob cutoff deadline. Store the same lease string in the encrypted
+Automation variable `rockstream-g02-lease-<RUN_ID>`. Use owner-side protected
+input and exclude the value from console output, job parameters, source and
+deployment receipts. REST variable creation accepts `properties.isEncrypted`
+and a JSON-serialized string in `properties.value`. Verify and record only the
+asset name and encryption flag. [Variable creation API](https://learn.microsoft.com/en-us/rest/api/automation/variable/create-or-update?view=rest-automation-2024-10-23)
+
+From the verified source tree, render a standalone script:
+
+```sh
+python3 probes/g0-2/azure_blob_cutoff_runbook.py PRIVATE_REGISTRATION_DIRECTORY RUN_ID EXPIRES_UTC > runbook.py
+```
+
+The source embeds the immutable registered scope, interval, asset name and a
+SHA-256 fingerprint to bind the retrieved lease to the registration. Preserve
+the receipt separately. The generated script includes the repository's
+existing cutoff worker and obtains a Storage-audience token at runtime via
+managed identity. It needs the platform's Automation asset module and the
+Python standard library. [Automation managed identity](https://learn.microsoft.com/en-us/azure/automation/enable-managed-identity-for-automation)
+
+Set `EXPIRES_UTC` inside the registered account lifetime and after the start
+by at least the worker's planned I/O and cutoff interval. Publish the reviewed
+source and verify its readback, then link a one-time schedule at the registered
+deadline. Leave time for the separate account and group cleanup. The runbook
+checks the start and remaining verification time before obtaining credentials
+and again before the first Storage request. It uses one lease-conditional
+DELETE, a 30-second cutoff wait on accepted DELETE, and one HEAD. Its typed
+post-delete evidence remains inconclusive if it arrives outside the window.
+Capture the UTC outcome, job and request IDs, and independent observations with
+the same unexpired writer capability before allowing qualification.
