@@ -38,6 +38,58 @@ tier and primary endpoint before any confirmatory run.
    the resource group and account stays with the scoped provisioning and final
    cleanup process. [Azure container deletion and lease preconditions](https://learn.microsoft.com/en-us/rest/api/storageservices/delete-container)
 
+## Before provisioning storage
+
+Verify the nonproduction subscription independently of its display name. In
+that subscription, create a fresh empty group for the scheduler drill. Record
+a successful creation receipt for an unused UUID-bound name. Azure's group
+create-or-update API distinguishes HTTP 201 creation from HTTP 200 update.
+Keep that receipt with the exact scope and UTC deadline somewhere the writer
+cannot modify or remove. [Azure group creation API](https://learn.microsoft.com/en-us/rest/api/resources/resource-groups/create-or-update)
+
+Inspect the exact group and its unfiltered ARM resource inventory with the
+frozen disposable configuration:
+
+```sh
+python3 probes/g0-2/azure_preflight.py --empty-group --capture CONFIG.json EMPTY_GROUP.json
+```
+
+The command requires the configured ID, region, run tags, and a complete empty
+inventory. It performs two GETs and saves the observations privately. An empty
+inventory with a continuation link is inconclusive. Ownership evidence still
+requires the creation receipt, an exclusive provisioning identity, and a
+guarantee that no writer can add resources or recreate that name. ARM group
+deletion applies to every child and the documented DELETE has no conditional
+generation parameter. [Azure inventory API](https://learn.microsoft.com/en-us/rest/api/resources/resources/list-by-resource-group) ·
+[Azure group deletion API](https://learn.microsoft.com/en-us/rest/api/resources/resource-groups/delete)
+
+Scope the independent scheduler identity to the empty drill group. Stop the
+writer and use the scheduler to delete the group at its registered deadline.
+From a separate read identity, require a typed `ResourceGroupNotFound` and
+confirm that a disposable sibling still exists. Save the receipts. Repeat
+arming for the campaign's own group before provisioning billable storage. The
+empty group drill verifies the scheduler and control-plane scope. The later
+lease-bound Blob drill verifies data-plane containment.
+
+## Cost Management receipt
+
+Query only the disposable run's resource group with the qualified billing-read
+identity. Capture a specified range of UTC usage dates in a private directory:
+
+```sh
+python3 probes/g0-2/azure_cost_evidence.py CONFIG.json FROM_UTC_DATE THROUGH_UTC_DATE COST_EVIDENCE.json
+```
+
+Dates use `YYYY-MM-DD`. The receipt preserves the scoped query, returned JSON,
+and classification. The command prints status only. No rows, missing access,
+or a continuation link leave evidence inconclusive. Confirm access through a
+previously authorized disposable drill with reported charges if the fresh
+group has no billing rows. After the campaign, allow for billing latency and
+collect the complete cost record at an authorized scope that remains visible
+after cleanup. The receipt represents one query result, and cannot establish
+that charges are final or account for charges outside the group.
+[Azure Cost Management Query API](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage?view=rest-cost-management-2025-03-01)
+
 ## Containment and evidence
 
 Use container deletion to fence late requests at the provider. Azure documents

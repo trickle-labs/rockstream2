@@ -1,0 +1,135 @@
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_azure_preflight import SUB, example
+
+
+RUN = "36a4a6ed-0ce8-478c-a831-655d9b187bdd"
+GROUP = f"rockstream-g02-{RUN}"
+SCOPE = f"/subscriptions/{SUB}/resourceGroups/{GROUP}"
+URL = f"https://management.azure.com{SCOPE}/providers/Microsoft.CostManagement/query?api-version=2025-03-01"
+START, END = "2026-11-28", "2026-11-29"
+COST = 0.763241
+
+
+def config():
+    value, _ = example()
+    account = "rockstreamg0236a4a6ed0ce"
+    value.update(run_id=RUN, resource_group=GROUP, container=GROUP, account=account,
+                 primary_blob_endpoint=f"https://{account}.blob.core.windows.net/",
+                 cleanup={"scope": "disposable-container", "delete_container": True})
+    return value
+
+
+def response():
+    return {
+        "id": f"{SCOPE}/providers/Microsoft.CostManagement/Query/9af9459d-441d-4055-9ed0-83d4c4a363fb",
+        "properties": {
+            "columns": [
+                {"name": "PreTaxCost", "type": "Number"},
+                {"name": "ResourceType", "type": "String"},
+                {"name": "UsageDate", "type": "Number"},
+                {"name": "Currency", "type": "String"},
+            ],
+            "rows": [[COST, "Microsoft.Storage/storageAccounts", 20261129, "NOK"]],
+            "nextLink": None,
+        },
+    }
+
+
+class AzureCostEvidenceTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        az = self.directory / "az"
+        az.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "Path(os.environ['G02_FAKE_AZ_CALL']).write_text(json.dumps(sys.argv[1:]))\n"
+            "print(os.environ['G02_FAKE_AZ_RESPONSE'])\n"
+            "if os.environ.get('G02_FAKE_AZ_ERROR'):\n"
+            "    print(os.environ['G02_FAKE_AZ_ERROR'], file=sys.stderr)\n"
+            "    sys.exit(4)\n"
+        )
+        az.chmod(0o700)
+        self.output = self.directory / "cost.json"
+        self.call = self.directory / "call.json"
+
+    def invoke(self, reply=None, *, frozen=None, start=START, end=END, error=""):
+        frozen_path = self.directory / "config.json"
+        frozen_path.write_text(json.dumps(config() if frozen is None else frozen))
+        script = Path(__file__).with_name("azure_cost_evidence.py")
+        env = dict(os.environ, PATH=f"{self.directory}:{os.environ.get('PATH', '')}",
+                   G02_FAKE_AZ_CALL=str(self.call), G02_FAKE_AZ_RESPONSE="" if reply is None else json.dumps(reply),
+                   G02_FAKE_AZ_ERROR=error)
+        result = subprocess.run([sys.executable, str(script), str(frozen_path), start, end, str(self.output)],
+                                capture_output=True, text=True, env=env, timeout=5)
+        self.assertEqual(result.stderr, "")
+        return result.returncode, json.loads(result.stdout)
+
+    def test_scoped_query_saves_private_evidence_and_only_reports_status(self):
+        reply = response()
+        code, status = self.invoke(reply)
+        self.assertEqual((code, status), (0, {"result": "cost_rows_observed"}))
+        argv = json.loads(self.call.read_text())
+        evidence = json.loads(self.output.read_text())
+        self.assertEqual(argv[:7], ["rest", "--method", "post", "--url", URL, "--subscription", SUB])
+        self.assertEqual(json.loads(argv[argv.index("--body") + 1]), evidence["request"])
+        self.assertEqual(evidence["request"]["type"], "Usage")
+        self.assertEqual(evidence["request"]["timePeriod"], {
+            "from": f"{START}T00:00:00Z", "to": f"{END}T23:59:59Z",
+        })
+        self.assertEqual(evidence["url"], URL)
+        self.assertEqual(evidence["response"], reply)
+        self.assertEqual(evidence["status"], status)
+        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o600)
+
+    def test_empty_partial_and_unrelated_responses_are_preserved_but_inconclusive(self):
+        for change in ("no_rows", "no_content", "pagination", "wrong_scope", "wrong_date", "unavailable"):
+            with self.subTest(change=change):
+                reply = response()
+                error = ""
+                if change == "no_rows":
+                    reply["properties"]["rows"] = []
+                if change == "no_content":
+                    reply = None
+                if change == "pagination":
+                    reply["properties"]["nextLink"] = "https://irrelevant.invalid/?sensitive=opaque"
+                if change == "wrong_scope":
+                    reply["id"] = reply["id"].replace(GROUP, "unrelated")
+                if change == "wrong_date":
+                    reply["properties"]["rows"][0][2] = 20261130
+                if change == "unavailable":
+                    error = "provider diagnostic must stay private"
+                code, status = self.invoke(reply, error=error)
+                self.assertEqual(code, 2)
+                self.assertEqual(status["result"], "inconclusive")
+                self.assertNotIn("irrelevant", repr(status))
+                self.assertNotIn("diagnostic", repr(status))
+                saved = json.loads(self.output.read_text())
+                self.assertEqual(saved["response"], None if error else reply)
+                self.assertEqual(saved["status"], status)
+                self.output.unlink()
+
+    def test_rejects_unowned_scope_invalid_dates_and_existing_output_before_cli(self):
+        owner, _ = example()
+        for kwargs in ({"frozen": owner}, {"frozen": dict(config(), resource_group=GROUP + "-sibling")},
+                       {"start": "2026-11-30"}, {"start": "20261128"}):
+            with self.subTest(kwargs=kwargs):
+                code, _ = self.invoke(response(), **kwargs)
+                self.assertEqual(code, 2)
+                self.assertFalse(self.output.exists())
+                self.assertFalse(self.call.exists())
+        self.output.write_text("existing")
+        code, _ = self.invoke(response())
+        self.assertEqual(code, 2)
+        self.assertEqual(self.output.read_text(), "existing")
+        self.assertFalse(self.call.exists())
