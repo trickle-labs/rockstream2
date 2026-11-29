@@ -62,6 +62,23 @@ post-delete evidence remains inconclusive if it arrives outside the window.
 Capture the UTC outcome, job and request IDs, and independent observations with
 the same unexpired writer capability before allowing qualification.
 
+## Verify the finalizer schedule before provisioning storage
+
+Once the finalizer is published and scheduled, use the frozen disposable config
+and the exact finalizer manifest described below. For this command, save the
+finalizer entry itself as `finalizer-plan.json`.
+
+```sh
+python3 probes/g0-2/azure_schedule_readback.py --finalizer-only \
+  frozen-config.json finalizer-plan.json finalizer-receipt.json
+```
+
+This checks that the trial group is empty, that Azure has the expected
+finalizer source and job link, and that the finalizer starts at least two
+minutes in the future. The receipt has status `finalizer_schedule_observed`.
+Use it before provisioning, alongside the separate ownership, role assignment,
+and budget evidence. Run the two-schedule check before starting the writer.
+
 ## Verify both live schedules before a writer launch
 
 After linking the Blob cutoff and ARM finalizer, run the owner-side check from

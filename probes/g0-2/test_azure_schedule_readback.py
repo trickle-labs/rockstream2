@@ -72,6 +72,17 @@ class AzureScheduleReadbackTests(unittest.TestCase):
                 }}]},
             })
 
+    def add_empty_group(self):
+        config = self.registration["config"]
+        ids = check.empty_group_ids(config)
+        self.azure[ids["group"]] = {
+            "id": ids["group"], "name": config["resource_group"], "type": "Microsoft.Resources/resourceGroups",
+            "location": config["region"], "tags": {"purpose": "rockstream-g02", "run": RUN},
+            "properties": {"provisioningState": "Succeeded"},
+        }
+        self.azure[ids["inventory"]] = {"value": [], "nextLink": None}
+        return ids
+
     def job(self, automation_run, principal, runbook, link, account):
         return {"automation_account_id": f"/subscriptions/{self.subscription}/resourceGroups/rockstream-g02-automation-"
                 f"{automation_run}/providers/Microsoft.Automation/automationAccounts/{account}",
@@ -86,6 +97,67 @@ class AzureScheduleReadbackTests(unittest.TestCase):
     def readback(self, now=None, plan=None):
         with patch.object(check, "fetch", side_effect=self.lookup):
             return check.readback(self.registration, plan or self.plan, now or (lambda: self.now))
+
+    def test_finalizer_only_cli_needs_no_registration_and_receipt_is_distinct(self):
+        ids = self.add_empty_group()
+        with tempfile.TemporaryDirectory(dir=self.directory) as workspace:
+            directory = Path(workspace)
+            config = directory / "config.json"
+            config.write_text(json.dumps(self.registration["config"]))
+            plan = directory / "finalizer.json"
+            plan.write_text(json.dumps(self.plan["finalizer"]))
+            output = directory / "finalizer-receipt.json"
+            argv = ["verify", "--finalizer-only", str(config), str(plan), str(output)]
+            with patch("sys.argv", argv), patch.object(check, "read_registration") as read_registration, \
+                    patch.object(check.dt, "datetime", wraps=dt.datetime) as clock, \
+                    patch.object(check, "fetch", side_effect=self.lookup), contextlib.redirect_stdout(io.StringIO()):
+                clock.now.return_value = self.now
+                self.assertEqual(check.main(), 0)
+            read_registration.assert_not_called()
+            self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o600)
+            result = json.loads(output.read_text())
+
+        self.assertEqual(result["result"], "finalizer_schedule_observed")
+        self.assertEqual(result["run_id"], RUN)
+        self.assertEqual(result["empty_group_id"], ids["group"])
+        self.assertTrue(result["finalizer_readback"]["link_id"].endswith(self.plan["finalizer"]["link_id"]))
+        self.assertEqual(result["valid_until"], stamp(self.now + dt.timedelta(minutes=2)))
+        self.assertTrue({"blob", "finalizer"}.isdisjoint(result))
+        self.assertNotIn(LEASE, json.dumps(result))
+
+    def test_finalizer_only_rejects_wrong_role_time_and_source(self):
+        self.add_empty_group()
+        config = self.registration["config"]
+        finalizer = self.plan["finalizer"]
+        for invalid in (
+            self.plan["blob"],
+            dict(finalizer, account_not_before=stamp(self.now + dt.timedelta(seconds=1))),
+            dict(finalizer, group_created=stamp(self.now)),
+            dict(finalizer, expires=stamp(self.now + dt.timedelta(hours=24))),
+            dict(finalizer, starts=stamp(self.now + dt.timedelta(minutes=2))),
+            dict(finalizer, source_sha256=self.plan["blob"]["source_sha256"]),
+        ):
+            with self.subTest(invalid=invalid), patch.object(check, "fetch") as fetch, self.assertRaises(Inconclusive):
+                check.finalizer_readback(config, invalid, lambda: self.now)
+            fetch.assert_not_called()
+
+        content = finalizer["automation_account_id"] + "/runbooks/" + finalizer["runbook"] + "/content"
+        with patch.dict(self.azure, {content: b"wrong source"}), patch.object(check, "fetch", side_effect=self.lookup):
+            with self.assertRaisesRegex(Inconclusive, "published runbook source mismatch"):
+                check.finalizer_readback(config, finalizer, lambda: self.now)
+
+    def test_finalizer_only_requires_fresh_empty_group_inventory(self):
+        ids = self.add_empty_group()
+        config = self.registration["config"]
+        finalizer = self.plan["finalizer"]
+        with patch.dict(self.azure, {ids["inventory"]: {"value": [{"id": "unrelated"}]}}), \
+                patch.object(check, "fetch", side_effect=self.lookup):
+            with self.assertRaisesRegex(Inconclusive, "inventory is incomplete or nonempty"):
+                check.finalizer_readback(config, finalizer, lambda: self.now)
+
+        with patch.object(check, "fetch", side_effect=self.lookup):
+            with self.assertRaisesRegex(Inconclusive, "expired before completion"):
+                check.finalizer_readback(config, finalizer, iter((self.now, self.now + dt.timedelta(minutes=2))).__next__)
 
     def test_exact_scope_and_live_observed_link_shape(self):
         result = self.readback()
