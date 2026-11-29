@@ -1,13 +1,15 @@
 import copy
 import datetime as dt
 import json
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from azure_preflight import Inconclusive, SETTINGS, check, load_json
+from azure_preflight import Inconclusive, SETTINGS, capture, check, load_json
 
 NOW = dt.datetime(2026, 11, 29, 12, tzinfo=dt.timezone.utc)
 STAMP = "2026-11-29T12:00:00Z"
@@ -167,6 +169,46 @@ class AzurePreflightTests(unittest.TestCase):
             snapshots.write_text(json.dumps(snapshots_data))
             result = subprocess.run([sys.executable, str(program), str(config), str(snapshots)], capture_output=True, text=True)
             self.assertEqual((result.returncode, json.loads(result.stdout)["result"]), (2, "inconclusive"))
+
+    def test_capture_uses_only_pinned_gets_and_preserves_raw_properties(self):
+        config, snapshots = example()
+        requested = []
+
+        def response(command, *, stdin, stdout, stderr, check, timeout):
+            item = list(snapshots.values())[len(requested)]["resource"]
+            self.assertEqual(command, [
+                "az", "rest", "--method", "get", "--url",
+                f"https://management.azure.com{item['id']}?api-version=2025-08-01",
+                "--subscription", SUB, "--only-show-errors", "--output", "json",
+            ])
+            self.assertEqual((stdin, stderr, check, timeout), (subprocess.DEVNULL, subprocess.DEVNULL, True, 15))
+            requested.append(item["id"])
+            stdout.write(json.dumps(item).encode())
+
+        with tempfile.TemporaryDirectory() as directory, patch("azure_preflight.subprocess.run", side_effect=response):
+            path = Path(directory) / "snapshots.json"
+            bundle = capture(config, path)
+            check(config, bundle, dt.datetime.now(dt.timezone.utc))
+            self.assertEqual(load_json(path), bundle)
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            self.assertEqual(len(requested), 3)
+            with self.assertRaisesRegex(Inconclusive, "already exists"):
+                capture(config, path)
+            self.assertEqual(len(requested), 3)
+
+    def test_capture_fails_closed_without_writing_on_cli_failure(self):
+        config, _ = example()
+        with tempfile.TemporaryDirectory() as directory, patch("azure_preflight.subprocess.run") as run:
+            path = Path(directory) / "snapshots.json"
+            for group in ("../other", ".."):
+                with self.assertRaisesRegex(Inconclusive, "invalid resource group"):
+                    capture(dict(config, resource_group=group), path)
+            run.assert_not_called()
+            run.side_effect = subprocess.CalledProcessError(1, [], stderr=b"private error detail")
+            with self.assertRaisesRegex(Inconclusive, "cannot capture account from Azure CLI") as failure:
+                capture(config, path)
+            self.assertNotIn("private", str(failure.exception))
+            self.assertFalse(path.exists())
 
 
 if __name__ == "__main__":
