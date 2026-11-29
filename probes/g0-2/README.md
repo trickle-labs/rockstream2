@@ -94,9 +94,29 @@ For fake HTTP 202 responses the adapter returns success for both `pending` and
 return success, while fake HTTP 500 is an error. Thus an accepted copy is not
 proof that server-side copying completed. The test-only guard rejects requests
 with `x-ms-copy-source` before the fake transport; ordinary PUT still passes.
-This guard is **not installed in the probe** and does not establish that any
+This test's HTTP-layer guard is **not installed in the probe** and does not establish that any
 previously accepted operation has stopped, cancel a copy, or make cleanup safe.
 The test does not contact Azure, prove provider behavior, or qualify G0.2.
+
+The Azure diagnostic store currently rejects copy and rename operations with
+`NotSupported` before sending a request. This intentionally blocks Azure runs of
+copy-dependent modes, including the synthetic instrumentation copy and some
+SlateDB checkpoint/WAL clone paths; Silo retains its normal copy behavior. The
+restriction avoids interpreting an Azure `202/pending` copy as completed or
+retrying an already-started copy. It does not cancel previously accepted copies,
+settle ordinary in-flight writes, provide the independent watchdog or make Azure
+runs safe. A local fake-transport regression exercises the actual SlateDB Admin
+retry path and the pre-dispatch rejection without contacting Azure:
+
+```sh
+cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml --test copy_retry
+```
+
+The regression shows that a hypothetical post-response `Unknown` error is not
+retried by the object-store HTTP layer but is retried by SlateDB's Admin layer.
+Its pre-dispatch `NotSupported` control is truthful because nothing was sent; it
+must not be used to relabel an already-accepted pending copy. This is a bounded
+local test, not provider conformance or cleanup evidence.
 
 The standalone Rust probe tests run in a separate CI job on every pull request
 and main push. To run the same suite locally:
@@ -109,8 +129,13 @@ This suite does not run the Silo smoke test or qualify Azure.
 
 `python3 probes/g0-2/azure_preflight.py CONFIG.json SNAPSHOTS.json` performs an
 **offline snapshot comparison only**. It reads no credentials and makes no
-network requests. Exit 0 means the supplied snapshots match the frozen config;
-exit 2 means **inconclusive**. It does not establish snapshot authenticity,
+network requests. Add `--capture` to collect the three snapshots through an
+already signed-in Azure CLI with read access to the named resources. Capture
+uses three ARM GETs pinned to `2025-08-01` and writes a new private snapshot file
+at `SNAPSHOTS.json`. Keep the file outside the checkout because raw resource
+properties can contain private metadata. A storage account key cannot authorize
+these ARM requests. Exit 0 means the snapshots match the frozen config. Exit 2
+means **inconclusive**. The checker does not establish snapshot authenticity,
 verify nonproduction status, check blob-level policies or existing data, check
 costs, test a cleanup watchdog, or authorize cloud writes. Those remain separate
 requirements. Do not put credentials in either input or in the repository.
@@ -373,10 +398,33 @@ instrumentation setup and both candidate runs together, not one layout. The
 body-length sum is not bytes actually sent; a failed request can send fewer or
 none. Status counts describe returned headers, not whether a response body was
 fully read. Concurrent work may still be in flight when counters are sampled.
-This does not count response-body bytes, headers, TLS/wire bytes, provider
+This aggregate does not count headers, TLS/wire bytes, provider
 billed transactions, retained bytes or network cost. It records no URLs,
 headers, bodies, credentials or object names. Independent transport and
 provider-meter evidence is still required for G0.2 cost comparisons.
+
+The same report emits `HTTP_CLASS` lines for known GET, HEAD, list, PUT,
+delete, copy, block and block-list request shapes, plus an `other` class for
+unknown or ambiguous shapes. Each includes attempt and response-status counts,
+pre-header transport errors, declared request-body bytes, response body bytes
+polled by the downstream HTTP consumer, response-body errors observed during
+polling, and response `Content-Length` bytes where a single valid value is
+present; missing or invalid lengths are counted separately. The HTTP consumer
+can be SDK retry/error handling rather than the final probe caller. A response
+can count as 2xx and later report a body error; dropped or partly read bodies do
+not contribute unread bytes or unobserved errors. Neither the consumed count
+nor `Content-Length` measures network traffic. A HEAD response can
+advertise the object size even though no response body is transferred.
+`Content-Length` is untrusted header metadata. Classification examines known request
+markers without recording their values; it is not an Azure billing-operation
+mapping, and the `other` class must not be silently ignored. Counters use checked
+arithmetic. Per-class snapshots support checked differences, but are not atomic
+across counters: compare only after the measured activity has stopped. For Azure
+the counter wraps the one-shot transport inside the journal, so a journal error
+before transport invocation is not an HTTP attempt. Silo uses its existing
+transport, which may perform internal redirect or retry work not visible to
+the connector counter. None of these counters measures billed transactions,
+actual wire bytes, retained data, cross-region transfer or compute cost.
 
 The synthetic experiment is predeclared as 32 sequential updates to one
 integer, incremented by one at each new exclusive cut. The delta prototype writes
