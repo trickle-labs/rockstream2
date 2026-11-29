@@ -56,6 +56,19 @@ fn etag(v: &str) -> bool {
             .iter()
             .all(|x| *x == 0x21 || (0x23..=0x7e).contains(x))
 }
+struct PendingPut<'a> {
+    fatal: &'a AtomicBool,
+    definitive: bool,
+}
+
+impl Drop for PendingPut<'_> {
+    fn drop(&mut self) {
+        if !self.definitive {
+            self.fatal.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 pub struct CopyConfig {
     pub account: String,
     pub container: String,
@@ -206,11 +219,17 @@ impl AzureSyncCopyStore {
         AzureAuthorizer::new(&credential, &self.account)
             .try_authorize(&mut put)
             .map_err(|_| self.failed())?;
+        // A dropped future can leave a dispatched PUT committed at the provider.
+        let mut pending = PendingPut {
+            fatal: &self.fatal,
+            definitive: false,
+        };
         let response = tokio::time::timeout(Duration::from_secs(30), self.client.execute(put))
             .await
             .map_err(|_| self.failed())?
             .map_err(|_| self.failed())?;
         if response.status().as_u16() == 201 {
+            pending.definitive = true;
             return Ok(());
         }
         // Do not misclassify a source precondition as a destination conflict.
@@ -222,6 +241,7 @@ impl AzureSyncCopyStore {
                 .get("x-ms-error-code")
                 .is_some_and(|v| v == "TargetConditionNotMet")
         {
+            pending.definitive = true;
             return Err(os::Error::AlreadyExists {
                 path: "[redacted]".into(),
                 source: Box::new(std::io::Error::other("copy destination condition failed")),
@@ -388,6 +408,10 @@ mod tests {
                 assert_eq!(r.body().content_length(), 0);
                 if self.variant == Some("yield-before-copy-result") {
                     tokio::task::yield_now().await;
+                }
+                if self.variant == Some("pending-first-put") && r.uri().path().ends_with("/dest-a")
+                {
+                    std::future::pending::<()>().await;
                 }
                 *response.status_mut() = self.status.try_into().unwrap();
                 if let Some(code) = self.code {
@@ -793,6 +817,33 @@ mod tests {
         );
         assert!(failed.is_err() && waiting.is_err());
         assert!(f.store.copy(&source, &Path::from("dest-c")).await.is_err());
+        assert!(f.fatal.load(Ordering::SeqCst));
+        assert_eq!(f.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelled_put_stops_other_destinations_without_wire_attempts() {
+        let f = fixture_variant(201, None, 3, 9, Some("pending-first-put"));
+        let store = f.store.clone();
+        let first = tokio::spawn(async move {
+            store
+                .copy(&Path::from("source"), &Path::from("dest-a"))
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while f.calls.load(Ordering::SeqCst) < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("first PUT must reach fake transport");
+        first.abort();
+        assert!(first.await.unwrap_err().is_cancelled());
+        assert!(f
+            .store
+            .copy(&Path::from("source"), &Path::from("dest-b"))
+            .await
+            .is_err());
         assert!(f.fatal.load(Ordering::SeqCst));
         assert_eq!(f.calls.load(Ordering::SeqCst), 2);
     }

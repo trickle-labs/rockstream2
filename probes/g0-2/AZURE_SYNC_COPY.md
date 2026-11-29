@@ -18,7 +18,8 @@ only at the final transport boundary. The source header is marked sensitive.
 A timeout, unexpected response or failed source condition signals an
 inconclusive run. Layout clone futures watch that signal and stop rather than
 waiting for SlateDB's unbounded generic retries. Copies are serialized, so a
-waiting copy makes no requests after a fatal result. An independent supervisor is
+waiting copy makes no requests after a fatal result, including cancellation of
+an in-flight PUT. An independent supervisor is
 still needed to enforce process exit and the container cleanup deadline. A
 failed rename leaves its source intact; successful rename uses the object-store
 trait's existing copy-then-delete semantics, which do not protect against a
