@@ -61,17 +61,17 @@ fn store_from_env(
                 uuid::Uuid::parse_str(&run_id)?,
             )?);
             let guarded = mutation_journal::JournalConnector {
-                inner: Arc::new(mutation_journal::OneShotConnector::new(false)?),
+                inner: Arc::new(http_metrics::CountingConnector {
+                    inner: Arc::new(mutation_journal::OneShotConnector::new(false)?),
+                    metrics: metrics.clone(),
+                }),
                 journal,
             };
             let store = MicrosoftAzureBuilder::new()
                 .with_account(std::env::var("AZURE_STORAGE_ACCOUNT")?)
                 .with_container_name(std::env::var("AZURE_STORAGE_CONTAINER")?)
                 .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
-                .with_http_connector(http_metrics::CountingConnector {
-                    inner: Arc::new(guarded),
-                    metrics: metrics.clone(),
-                })
+                .with_http_connector(guarded)
                 .build()?;
             (Arc::new(store), prefix)
         }
