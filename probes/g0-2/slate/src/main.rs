@@ -36,10 +36,10 @@ fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectSto
 
 fn store_from_env(
     metrics: Arc<http_metrics::HttpMetrics>,
-    transport: Arc<dyn HttpConnector>,
+    #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let connector = || http_metrics::CountingConnector {
-        inner: transport.clone(),
+        inner: Arc::new(ReqwestConnector::default()),
         metrics: metrics.clone(),
     };
     let backend = std::env::var("ROCKSTREAM_G02_BACKEND").unwrap_or_else(|_| "silo".into());
@@ -59,12 +59,28 @@ fn store_from_env(
             Path::from("rockstream-g02-local"),
         ),
         "azure" => {
-            let prefix = azure_run_prefix(&std::env::var("ROCKSTREAM_G02_RUN_ID")?)?;
+            let run_id = std::env::var("ROCKSTREAM_G02_RUN_ID")?;
+            let prefix = azure_run_prefix(&run_id)?;
+            let journal = Arc::new(mutation_journal::MutationJournal::create(
+                std::path::Path::new(&std::env::var("ROCKSTREAM_G02_JOURNAL_DIR")?),
+                uuid::Uuid::parse_str(&run_id)?,
+            )?);
+            let transport: Arc<dyn HttpConnector> =
+                Arc::new(mutation_journal::OneShotConnector::new(false)?);
+            #[cfg(test)]
+            let transport = azure_transport.unwrap_or(transport);
+            let guarded = mutation_journal::JournalConnector {
+                inner: transport,
+                journal,
+            };
             let store = MicrosoftAzureBuilder::new()
                 .with_account(std::env::var("AZURE_STORAGE_ACCOUNT")?)
                 .with_container_name(std::env::var("AZURE_STORAGE_CONTAINER")?)
                 .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
-                .with_http_connector(connector())
+                .with_http_connector(http_metrics::CountingConnector {
+                    inner: Arc::new(guarded),
+                    metrics: metrics.clone(),
+                })
                 .build()?;
             let guarded: Arc<dyn ObjectStore> =
                 Arc::new(azure_no_copy::AzureNoCopyStore::new(Arc::new(store)));
@@ -98,7 +114,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mode = args.get(1).ok_or("missing mode")?;
     let prefix = args.get(2).ok_or("missing prefix")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
-    let store = store_from_env(http_metrics.clone(), Arc::new(ReqwestConnector::default()))?;
+    let store = store_from_env(
+        http_metrics.clone(),
+        #[cfg(test)]
+        None,
+    )?;
     if mode == "w1g" {
         return w1g::run(store, prefix, "none").await;
     }
@@ -130,6 +150,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let result = synthetic::run(store).await;
         http_metrics.report(result.is_ok());
         return result;
+    }
+    if mode == "replay-crash" {
+        return synthetic::crash_replay(store, prefix).await;
+    }
+    if mode == "replay-resume" || mode == "replay-resume-bad" {
+        return synthetic::resume_replay(store, prefix, mode == "replay-resume-bad").await;
     }
     let root = Path::from(format!("{prefix}/root"));
     if mode == "publish" || mode == "publish-corrupt" {
@@ -285,6 +311,7 @@ mod count;
 mod exact_parent;
 mod group;
 mod http_metrics;
+mod mutation_journal;
 mod overlay_probe;
 mod synthetic;
 mod w1g;
@@ -336,7 +363,7 @@ mod tests {
             let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let store = store_from_env(
                 Arc::new(http_metrics::HttpMetrics::default()),
-                Arc::new(FakeConnector(calls.clone())),
+                Some(Arc::new(FakeConnector(calls.clone()))),
             )
             .unwrap();
             let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -348,7 +375,18 @@ mod tests {
             assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 0);
             return;
         }
+        use std::os::unix::fs::DirBuilderExt;
+        let journal_dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("g02-journal-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&journal_dir)
+            .unwrap();
         let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .env("ROCKSTREAM_G02_JOURNAL_DIR", &journal_dir)
             .args([
                 "--exact",
                 "tests::azure_constructor_rejects_copy_before_http_dispatch",
@@ -362,14 +400,42 @@ mod tests {
             .env("AZURE_STORAGE_ACCOUNT", "testaccount")
             .env("AZURE_STORAGE_CONTAINER", "test-container")
             .env("AZURE_STORAGE_ACCESS_KEY", "MDEyMzQ1Njc4OWFiY2RlZg==")
-            .output()
-            .unwrap();
+            .output();
+        std::fs::remove_dir_all(&journal_dir).unwrap();
+        let child = child.unwrap();
         assert!(
             child.status.success(),
             "child failed: {} {}",
             String::from_utf8_lossy(&child.stdout),
             String::from_utf8_lossy(&child.stderr)
         );
+    }
+
+    #[test]
+    fn azure_requires_journal_before_store_construction() {
+        const CHILD: &str = "ROCKSTREAM_G02_JOURNAL_REQUIRED_TEST_CHILD";
+        if std::env::var(CHILD).as_deref() == Ok("1") {
+            assert!(store_from_env(Arc::new(http_metrics::HttpMetrics::default()), None).is_err());
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::azure_requires_journal_before_store_construction",
+            ])
+            .env(CHILD, "1")
+            .env("ROCKSTREAM_G02_BACKEND", "azure")
+            .env(
+                "ROCKSTREAM_G02_RUN_ID",
+                "36a4a6ed-0ce8-478c-a831-655d9b187bdd",
+            )
+            .env("AZURE_STORAGE_ACCOUNT", "testaccount")
+            .env("AZURE_STORAGE_CONTAINER", "test-container")
+            .env("AZURE_STORAGE_ACCESS_KEY", "MDEyMzQ1Njc4OWFiY2RlZg==")
+            .env_remove("ROCKSTREAM_G02_JOURNAL_DIR")
+            .output()
+            .unwrap();
+        assert!(child.status.success());
     }
 
     #[test]
