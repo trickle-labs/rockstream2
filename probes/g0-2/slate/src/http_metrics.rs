@@ -49,6 +49,7 @@ struct ClassCounters {
     transport_errors: AtomicU64,
     response_advertised_bytes: AtomicU64,
     response_consumed_bytes: AtomicU64,
+    response_body_errors: AtomicU64,
     response_length_unknown: AtomicU64,
 }
 
@@ -63,6 +64,7 @@ pub struct ClassSnapshot {
     pub transport_errors: u64,
     pub response_advertised_bytes: u64,
     pub response_consumed_bytes: u64,
+    pub response_body_errors: u64,
     pub response_length_unknown: u64,
 }
 
@@ -83,6 +85,9 @@ impl ClassSnapshot {
             response_consumed_bytes: self
                 .response_consumed_bytes
                 .checked_sub(before.response_consumed_bytes)?,
+            response_body_errors: self
+                .response_body_errors
+                .checked_sub(before.response_body_errors)?,
             response_length_unknown: self
                 .response_length_unknown
                 .checked_sub(before.response_length_unknown)?,
@@ -102,6 +107,7 @@ impl ClassCounters {
             transport_errors: self.transport_errors.load(Ordering::Relaxed),
             response_advertised_bytes: self.response_advertised_bytes.load(Ordering::Relaxed),
             response_consumed_bytes: self.response_consumed_bytes.load(Ordering::Relaxed),
+            response_body_errors: self.response_body_errors.load(Ordering::Relaxed),
             response_length_unknown: self.response_length_unknown.load(Ordering::Relaxed),
         }
     }
@@ -209,10 +215,10 @@ impl HttpMetrics {
 }
 
 fn format_class(name: &str, metrics: ClassSnapshot) -> String {
-    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_length_unknown={}",
+    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_length_unknown={}",
         metrics.attempts, metrics.request_bytes, metrics.responses_2xx, metrics.responses_4xx,
         metrics.responses_5xx, metrics.responses_other, metrics.transport_errors,
-        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_length_unknown)
+        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_length_unknown)
 }
 
 #[derive(Debug)]
@@ -278,15 +284,21 @@ impl HttpService for CountingService {
         result.map(|response| {
             let (parts, body) = response.into_parts();
             let metrics = self.metrics.clone();
-            let body = body.map_frame(move |frame| {
-                if let Some(data) = frame.data_ref() {
-                    add(
-                        &metrics.classes[class_index].response_consumed_bytes,
-                        u64::try_from(data.len()).expect("HTTP response body length overflow"),
-                    );
-                }
-                frame
-            });
+            let error_metrics = metrics.clone();
+            let body = body
+                .map_frame(move |frame| {
+                    if let Some(data) = frame.data_ref() {
+                        add(
+                            &metrics.classes[class_index].response_consumed_bytes,
+                            u64::try_from(data.len()).expect("HTTP response body length overflow"),
+                        );
+                    }
+                    frame
+                })
+                .map_err(move |error| {
+                    add(&error_metrics.classes[class_index].response_body_errors, 1);
+                    error
+                });
             HttpResponse::from_parts(parts, HttpResponseBody::new(body))
         })
     }
@@ -359,6 +371,11 @@ mod tests {
             (1, 4, 1)
         );
         assert!(before.checked_difference(after).is_none());
+        let error = ClassSnapshot {
+            response_body_errors: 1,
+            ..Default::default()
+        };
+        assert!(ClassSnapshot::default().checked_difference(error).is_none());
     }
 
     #[test]
@@ -421,6 +438,89 @@ mod tests {
         );
         assert_eq!(metrics.class_snapshot()[0].response_consumed_bytes, 4);
         assert_eq!(metrics.class_snapshot()[0].response_advertised_bytes, 8);
+    }
+
+    #[derive(Debug)]
+    struct MultipleFrames {
+        fail_after_first: bool,
+    }
+
+    #[async_trait]
+    impl HttpService for MultipleFrames {
+        async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            use bytes::Bytes;
+            use http_body::Frame;
+            let mut frames = vec![Ok(Frame::data(Bytes::from_static(b"abc")))];
+            if self.fail_after_first {
+                frames.push(Err(HttpError::new(
+                    slatedb::object_store::client::HttpErrorKind::Timeout,
+                    std::io::Error::other("body read failed"),
+                )));
+            } else {
+                frames.push(Ok(Frame::data(Bytes::from_static(b"defg"))));
+            }
+            let body = http_body_util::StreamBody::new(futures_util::stream::iter(frames));
+            Ok(HttpResponse::new(HttpResponseBody::new(body)))
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_multiframe_read_and_drop_count_only_polled_bytes() {
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(MultipleFrames {
+                fail_after_first: false,
+            }),
+            metrics: metrics.clone(),
+        };
+        let response = service
+            .call(request("GET", "https://example.invalid/key"))
+            .await
+            .unwrap();
+        let mut body = response.into_body();
+        let first = body.frame().await.unwrap().unwrap();
+        assert_eq!(first.data_ref().unwrap().as_ref(), b"abc");
+        drop(body);
+        let snapshot = metrics.class_snapshot()[0];
+        assert_eq!(snapshot.response_consumed_bytes, 3);
+        assert_eq!(snapshot.response_body_errors, 0);
+    }
+
+    #[tokio::test]
+    async fn body_error_after_data_is_counted_and_propagated_unchanged() {
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(MultipleFrames {
+                fail_after_first: true,
+            }),
+            metrics: metrics.clone(),
+        };
+        let response = service
+            .call(request("GET", "https://example.invalid/key"))
+            .await
+            .unwrap();
+        let mut body = response.into_body();
+        assert_eq!(
+            body.frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .data_ref()
+                .unwrap()
+                .as_ref(),
+            b"abc"
+        );
+        let error = body.frame().await.unwrap().unwrap_err();
+        assert_eq!(
+            error.kind(),
+            slatedb::object_store::client::HttpErrorKind::Timeout
+        );
+        assert!(error.to_string().contains("body read failed"));
+        let snapshot = metrics.class_snapshot()[0];
+        assert_eq!(snapshot.response_consumed_bytes, 3);
+        assert_eq!(snapshot.response_body_errors, 1);
+        assert_eq!(snapshot.transport_errors, 0);
+        assert_eq!(snapshot.responses_2xx, 1);
     }
 
     #[tokio::test]
