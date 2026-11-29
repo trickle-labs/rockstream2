@@ -119,7 +119,7 @@ az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/sched
   --output json &&
 schedule_readback=$(az rest --method get --subscription "$SUBSCRIPTION" \
   --url "$AUTOMATION_URL/schedules/$schedule?$api" \
-  --query '{start:properties.startTime,enabled:properties.isEnabled}' --output json) &&
+  --query '{start:properties.startTime,enabled:properties.isEnabled,frequency:properties.frequency}' --output json) &&
 python3 - "$START" "$schedule_readback" <<'PYTHON' &&
 import datetime as dt
 import json
@@ -128,7 +128,7 @@ import sys
 start = dt.datetime.fromisoformat(sys.argv[1].replace("Z", "+00:00"))
 schedule = json.loads(sys.argv[2])
 actual = dt.datetime.fromisoformat(schedule["start"].replace("Z", "+00:00"))
-if schedule["enabled"] is not True or actual != start:
+if schedule["enabled"] is not True or schedule["frequency"] != "OneTime" or actual != start:
     raise SystemExit("Schedule readback differs; no job linked")
 PYTHON
 az rest --method put --subscription "$SUBSCRIPTION" --url "$AUTOMATION_URL/jobSchedules/$LINK_UUID?$api" \
