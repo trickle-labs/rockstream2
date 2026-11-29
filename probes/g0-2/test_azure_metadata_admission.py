@@ -212,6 +212,46 @@ class MetadataAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(Inconclusive, "already consumed"):
             self.grant(prepared)
 
+    def test_crash_grant_partitions_ticket_and_requires_verified_kill(self):
+        prepared = self.prepare()
+        crash = {"publish": {"attempts": 40, "body_bytes": 256},
+                 "recover": {"attempts": 40, "body_bytes": 256},
+                 "journal_directory": self.directory("recover-journal"),
+                 "evidence_directory": self.directory("recover-evidence")}
+        oversized = {**crash, "recover": {"attempts": 81, "body_bytes": 256}}
+        with self.assertRaisesRegex(Inconclusive, "exceed worker allotment"):
+            self.grant(prepared, crash=oversized)
+        packet = self.grant(prepared, crash=crash)
+        grant = json.loads(packet)
+        self.assertEqual((grant["version"], grant["role"]), (4, "publish"))
+        self.assertEqual(grant["crash"]["publish"], crash["publish"])
+        self.assertEqual(set(grant["crash"]), {"publish", "recover", "publish_journal", "recover_journal"})
+        preflight = json.loads(Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes())
+        self.assertEqual(preflight["version"], 4)
+        self.assertEqual(preflight["crash"], grant["crash"])
+        evidence = {"process": {"state": "signaled", "returncode": -9},
+                    "evidence": {"state": "complete", "stdout_bytes": 6},
+                    "journal": {"state": "unresolved", "files": 1, "attempts": 3, "unresolved": 3,
+                                "journal_sha256": "a" * 64}}
+        with self.assertRaisesRegex(Inconclusive, "kill evidence"):
+            admission.seal_crash_recovery(packet, evidence, b"READY\n", lambda: self.now)
+        evidence["process"]["state"] = "killed_at_ready"
+        recovery = admission.seal_crash_recovery(packet, evidence, b"READY\n", lambda: self.now)
+        child = json.loads(recovery)
+        proof = Path(self.allocations, f"crash-proof-{WORKER}.json").read_bytes()
+        self.assertEqual(json.loads(proof), {
+            "version": 1, "run_id": CURRENT, "worker_id": WORKER, "returncode": -9,
+            "ready_sha256": hashlib.sha256(b"READY\n").hexdigest(),
+            "writer_grant_sha256": hashlib.sha256(packet).hexdigest(), "journal_sha256": "a" * 64,
+        })
+        self.assertEqual(child["proof_sha256"], hashlib.sha256(proof).hexdigest())
+        self.assertEqual(child["journal_directory"], crash["journal_directory"])
+        self.assertEqual(child["role"], "recover")
+        self.assertEqual(child["expires_unix"], grant["expires_unix"])
+        self.assertEqual(Path(self.allocations, f"recovery-{WORKER}.json").read_bytes(), recovery)
+        with self.assertRaises(FileExistsError):
+            admission.seal_crash_recovery(packet, evidence, b"READY\n", lambda: self.now)
+
     def test_reject_prior_scope_cost_query_rows_and_age_before_live_reads(self):
         def invalid_cost():
             with self.assertRaises(Inconclusive):

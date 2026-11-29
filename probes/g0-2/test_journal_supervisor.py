@@ -3,6 +3,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -68,6 +69,29 @@ class SupervisorTests(unittest.TestCase):
                                    handoff=packet, verify_executable=lambda: None)
                 self.assertEqual(result["journal"]["reason"], "invalid_handoff")
                 spawn.assert_not_called()
+
+    def test_crash_requires_exact_readiness_and_its_own_signal(self):
+        for name, body, expected in (
+            ("ready", "os.write(1, b'RE'); os.write(1, b'ADY\\n'); time.sleep(10)", "killed_at_ready"),
+            ("tail", "os.write(1, b'READY\\nextra'); time.sleep(10)", "killed_after_evidence_failure"),
+            ("self", "os.kill(os.getpid(), 9)", "signaled"),
+        ):
+            with self.subTest(name=name):
+                root = Path(self.directory, name)
+                root.mkdir(mode=0o700)
+                journal, evidence = root / "journal", root / "evidence"
+                journal.mkdir(mode=0o700)
+                evidence.mkdir(mode=0o700)
+                child = root / "probe"
+                child.write_text(f"#!{sys.executable}\nimport os, time\n{body}\n")
+                child.chmod(0o700)
+                result = supervise(str(journal), self.run_id, [str(child), "azure-crash-publish-worker"], 2,
+                                   evidence_directory=str(evidence), evidence_limit=64,
+                                   handoff=b'{"version":4,"role":"publish","crash":{}}',
+                                   verify_executable=lambda: None, absolute_deadline=time.monotonic() + 2)
+                self.assertEqual(result["process"], {"state": expected, "returncode": -9})
+                if name == "ready":
+                    self.assertEqual((evidence / "stdout.bin").read_bytes(), b"READY\n")
 
     def test_nonempty_directory_and_missing_writer_are_distinct(self):
         sentinel = Path(self.directory) / "sentinel"
