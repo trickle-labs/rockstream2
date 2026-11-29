@@ -288,8 +288,8 @@ multipart upload starts because its payload is not instrumented. The counters
 are API-boundary observations, not HTTP request counts, bytes consumed or wire
 bytes: retries, pagination, bulk operations and streaming may differ. They
 include setup, checkpointing, and clean close; they do not include idle costs
-or cloud billing. Delta counts also include checkpoint recovery; no process
-crash is injected during this synthetic recovery. The synthetic schemas and
+or cloud billing. Delta counts also include checkpoint recovery; the separate
+process-crash test below is outside those counts. The synthetic schemas and
 checkpoint schedules are minimal and are not a provider qualification or
 layout vote.
 Neither path validates receipts or full ownership fencing. The delta recovery
@@ -301,6 +301,16 @@ rejected by the per-cut expected count. These recovery and negative-control
 operations are included in the delta counts only. The paths have different
 validation reads, so their counts do not establish equivalent end-to-end
 behavior.
+
+After the synthetic experiment, two additional processes each clone the
+registered cut-24 checkpoint and begin replaying non-idempotent `+1` deltas.
+The runner sends SIGKILL after the cut-27 value and applied-cut marker are
+durable and checks the process actually exited due to SIGKILL. A new process
+opens the same writable clone and resumes from cut 28, obtaining the independently
+expected count 32; another writable reopen increments that value by 5 and
+verifies 37 after reopening. A negative control restarts replay at cut 25 and
+must report the double-applied count 35. This tests one selected crash boundary,
+not every possible crash or concurrent owner transition.
 
 This smoke test is **not G0.2 qualification**: it does not exercise a real
 provider, ambiguous responses, a complete group-commit scheduler, a full comparison of both storage layouts,

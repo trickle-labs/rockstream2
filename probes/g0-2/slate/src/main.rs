@@ -136,6 +136,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
         http_metrics.report(result.is_ok());
         return result;
     }
+    if mode == "replay-crash" {
+        return synthetic::crash_replay(store, prefix).await;
+    }
+    if mode == "replay-resume" || mode == "replay-resume-bad" {
+        return synthetic::resume_replay(store, prefix, mode == "replay-resume-bad").await;
+    }
     let root = Path::from(format!("{prefix}/root"));
     if mode == "publish" || mode == "publish-corrupt" {
         store
