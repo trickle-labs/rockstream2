@@ -47,3 +47,16 @@ enabled in the owner's earlier account observations, so deleted data may be
 retained and incur charges. No cost was measured. This is one clean process
 restart, not a crash test or a proof of durability under failures, and does not
 establish full G0.2 qualification.
+
+The existing local regression also passed on the same candidate:
+
+```bash
+cargo build --offline --locked --manifest-path probes/g0-2/slate/Cargo.toml --bin g0-2-slate-probe
+python3 probes/g0-2/silo_smoke.py probes/g0-2/slate/target/debug/g0-2-slate-probe
+```
+
+Docker ran outside the sandbox with the pinned Silo image
+`pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329`.
+The command reported `result: pass`, `slatedb_recovery: pass` and
+`lost_response_transport: pass`; its disposable container was stopped. This
+local test is not Azure qualification.
