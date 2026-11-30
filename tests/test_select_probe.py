@@ -207,7 +207,7 @@ esac
         self.assertLess(workflow.index('      - name: Run fast checks\n'),
                         workflow.index('      - name: Select storage probe\n'))
         self.assertIn('        id: install\n        timeout-minutes: 5\n        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy\n', workflow)
-        self.assertIn(' # v4.2.2\n        timeout-minutes: 5\n        with:\n', workflow)
+        self.assertIn('      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1\n        timeout-minutes: 5\n        with:\n', workflow)
         self.assertIn('        id: fast_checks\n        timeout-minutes: 5\n        run: scripts/check-fast.sh\n', workflow)
         for name, step_id, command in (
             ('Test the standalone storage probe', 'probe', 'cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml'),
