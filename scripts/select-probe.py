@@ -15,7 +15,10 @@ DEPENDENCIES = {
     'scripts/check-silo.sh': '2bbfa82c9f7fb66147bd19bfe4670a282030b4c0',
     'scripts/check-probe-result.py': 'e5f7110355bd6d00766e6f0d584b73094233ec93',
     'scripts/check-fast.sh': '8f7a23c2e4f760898cbca06a9700f6b4a11771a2',
-    'tests': '2a55ffa729bfdaaa82fec256b675d45bbf9c098c',
+    'scripts/check-dependencies.py': '80ff5a9a6e0d63da81615b2b612bed875afa7090',
+    'scripts/check-cross-term.py': 'd9b864abe34af1719a1a1831ce1e84e72a9cf9be',
+    'scripts/check-postgres.py': '37715ac9d6aa87852864f1ace52ad3873de9133b',
+    'tests': 'a6ca694353f97864a4b145eb77bbaee375a89252',
     '.github/workflows/fast.yml': '97aac5498152a620516ef6d7f7e846b8c5be59ed',
 }
 

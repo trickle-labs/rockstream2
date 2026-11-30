@@ -56,7 +56,9 @@ class ProbeSelection(unittest.TestCase):
         self.assertEqual(self.selected(), 'skip')
 
     def test_shared_gate_contract_is_pinned(self):
-        self.assertTrue({'scripts/check-probe-result.py', 'scripts/check-fast.sh', 'tests'}
+        self.assertTrue({'scripts/check-probe-result.py', 'scripts/check-fast.sh',
+                         'scripts/check-dependencies.py', 'scripts/check-cross-term.py',
+                         'scripts/check-postgres.py', 'tests'}
                         <= self.reviewed_dependencies.keys())
 
     def test_test_tree_drift_disables_later_kernel_only_skip(self):
