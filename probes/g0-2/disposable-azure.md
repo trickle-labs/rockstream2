@@ -182,8 +182,8 @@ HEAD reporting false for versioned immutability, policy and legal hold. All othe
 retention checks remain strict. The private version-2 registration records the
 account capability as unknown and binds the observed request IDs; it does not
 claim the account capability is disabled. A separate campaign may use this
-registration only after a completed independent trial and historical cost
-evidence pass admission. Before issuing a worker grant, the owner must observe
+registration only after a completed independent trial with the same unknown
+account capability and historical cost evidence pass admission. Before issuing a worker grant, the owner must observe
 exactly the target container in a complete account inventory, refresh the
 effective container protection and verify the distinct cleanup identities and
 both schedules. A registration with an attempted cutoff witness cannot become a

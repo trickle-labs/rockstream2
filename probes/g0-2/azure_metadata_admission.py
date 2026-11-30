@@ -141,6 +141,7 @@ def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_
     trial = read_registration(trial_directory, trial_run_id)
     current = read_registration(registration_directory, run_id)
     if current["version"] == 2:
+        require(trial["version"] == 2, "effective-container campaign requires a matching trial")
         require(budget["cleanup"]["attempts"] >= 10,
                 "effective container checks require two additional request attempts")
     left, right = trial["config"], current["config"]
