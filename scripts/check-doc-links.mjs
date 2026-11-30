@@ -5,9 +5,12 @@ import { execFileSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
-const root = realpathSync(execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
-const tracked = new TextDecoder('utf-8', { fatal: true })
-  .decode(execFileSync('git', ['ls-files', '-z'], { cwd: root })).split('\0').filter(Boolean);
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const rootOutput = decoder.decode(execFileSync('git', ['rev-parse', '--show-toplevel']));
+if (!rootOutput.endsWith('\n')) throw new Error('invalid Git root output');
+const root = realpathSync(rootOutput.slice(0, -1));
+const tracked = decoder.decode(execFileSync('git', ['ls-files', '-z'], { cwd: root }))
+  .split('\0').filter(Boolean);
 const paths = new Set(tracked);
 paths.add('');
 for (const file of tracked) {
@@ -36,6 +39,10 @@ for (const file of files) {
     if (token.type !== 'link' && token.type !== 'image') return;
     const href = token.href;
     if (!href || href.startsWith('#') || href.startsWith('/') || /^[a-z][a-z\d+.-]*:/i.test(href)) return;
+    if (href.includes('&')) {
+      failures.push(`${file}: ${href} (ambiguous HTML entity)`);
+      return;
+    }
     const pathname = href.split(/[?#]/, 1)[0];
     if (!pathname) return;
     checked++;

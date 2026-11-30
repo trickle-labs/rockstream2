@@ -109,3 +109,38 @@ test('fails closed on non-UTF-8 tracked filenames', t => {
   const result = check(dir, { ...process.env, PATH: `${bin}:${process.env.PATH}` });
   assert.notEqual(result.status, 0);
 });
+
+test('checks the checkout whose root name has trailing whitespace', t => {
+  const parent = mkdtempSync(join(tmpdir(), 'rockstream-docs-roots-'));
+  t.after(() => rmSync(parent, { recursive: true, force: true }));
+  for (const [name, contents] of [['repo', '# Safe\n'], ['repo ', '[bad](missing.md)\n']]) {
+    const dir = join(parent, name);
+    mkdirSync(dir);
+    execFileSync('git', ['init', '-q', dir]);
+    writeFileSync(join(dir, 'readme.md'), contents);
+    execFileSync('git', ['-C', dir, 'add', 'readme.md']);
+  }
+  const result = check(join(parent, 'repo '));
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing\.md/);
+});
+
+test('preserves a leading BOM in a tracked filename', t => {
+  const dir = fixture(t, { '\uFEFFreadme.md': '[bad](missing.md)\n' });
+  writeFileSync(join(dir, 'readme.md'), '# Untracked decoy\n');
+  const result = check(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /missing\.md/);
+});
+
+test('rejects ambiguous HTML entities in relative link destinations', t => {
+  const dir = fixture(t, {
+    'readme.md': '[bad](file&#46;md) [named](foo&amp;bar.md)\n',
+    'file&': 'decoy',
+    'foo&amp;bar.md': '# Decoy\n',
+  });
+  const result = check(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /file&#46;md/);
+  assert.match(result.stderr, /foo&amp;bar\.md/);
+});

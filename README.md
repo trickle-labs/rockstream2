@@ -73,8 +73,8 @@ For local documentation link checks, install Node.js 20 or newer and run
 and image targets in tracked `.md` and `.markdown` files (case-insensitive)
 against tracked files and directories. It does not validate
 undefined references, fragments, root-relative links, external URLs, raw HTML
-links, Markdown semantics or contract consistency. It is not yet a CI selection
-gate.
+links, Markdown semantics or contract consistency. Relative destinations with
+`&` are rejected as ambiguous. It is not yet a CI selection gate.
 
 After that bootstrap, run `scripts/check-all.sh` for the complete local
 baseline, with disposable PostgreSQL, Docker and Silo prerequisites as
