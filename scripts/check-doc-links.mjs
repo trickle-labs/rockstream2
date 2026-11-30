@@ -13,7 +13,7 @@ paths.add('');
 for (const file of tracked) {
   for (let dir = dirname(file); dir !== '.'; dir = dirname(dir)) paths.add(dir);
 }
-const files = tracked.filter(file => file.endsWith('.md'));
+const files = tracked.filter(file => /\.(?:md|markdown)$/i.test(file));
 if (!files.length) throw new Error('no tracked Markdown files to check');
 let checked = 0;
 const failures = [];

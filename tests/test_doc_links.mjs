@@ -55,6 +55,17 @@ test('fails on a broken reference-style link', t => {
   assert.match(result.stderr, /Invalid relative target: readme\.md: missing\.md/);
 });
 
+test('checks uppercase and .markdown filenames', t => {
+  const dir = fixture(t, {
+    'UPPER.MD': '[bad](missing.md)\n',
+    'extra.markdown': '[also bad](missing-again.md)\n',
+  });
+  const result = check(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /UPPER\.MD: missing\.md/);
+  assert.match(result.stderr, /extra\.markdown: missing-again\.md/);
+});
+
 test('fails on malformed escapes, paths outside the checkout and escaping symlinks', t => {
   const dir = fixture(t, { 'readme.md': '[bad](%ZZ.md) [escape](../outside.md) [link](escape.md)\n' });
   symlinkSync('/etc/passwd', join(dir, 'escape.md'));
