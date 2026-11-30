@@ -53,7 +53,7 @@ DataFusion and Arrow are valuable parsing (`sqlparser`), binding, and compatible
 
 At P1.1 preserve logical type/extension identity and relevant versioned metadata independently of the physical Arrow type; two equal storage types need not mean the same SQL type. Unknown or unsupported logical types fail explicitly. Do not add UUID, JSON or other later-gate SQL support merely because DataFusion 56 preserves extension metadata. At P1.4 use the pinned compatible Arrow 60/DataFusion 56 adapter and selected expression kernels only where the exact result, NULL, cast, collation, overflow, masked-error and volatility contract is independently verified against the PostgreSQL 18.7 baseline or a declared independent expectation. Keep the pure IR/reference interpreter independent; prefer upstream implementations of compatible kernels to duplicating them.
 
-Each catalog object records a `SemanticVersion` and semantic fingerprint. Binding resolves names to stable `RelationId` and `FieldId` values; renaming a column does not change its identity. Expression nodes carry result type, nullability, collation, overflow mode, volatility, and error behavior. Kernel upgrades must preserve these properties or introduce a new semantic version and an explicit migration.
+Each durable catalog object (G2) records a `SemanticVersion` and semantic identity; use structural descriptors in G1, not a fingerprint service. A later digest is an accelerator, never a substitute for full descriptor equality. Binding resolves names to stable `RelationId` and `FieldId` values; renaming a column does not change its identity. Expression nodes preserve result type, nullability, collation, overflow mode, volatility, and error behavior, deriving these facts from validated types and operators rather than duplicating them in metadata where possible. Kernel upgrades must preserve these properties or introduce a new semantic version and an explicit migration.
 
 | Area | Required contract and implementation consequence |
 | --- | --- |
@@ -112,16 +112,18 @@ G5 begins recursion with a restricted, finite, positive set-valued fragment and 
 
 ## 4. Compiler pipeline and typed interfaces
 
+These are logical responsibilities of the eventual compiler, not mandatory separate IRs or frameworks. In G1, use one small typed relational IR and directly lower it to a first-order incremental operator graph with a single scalar epoch; an independently authored batch interpreter evaluates the same relational meaning without sharing incremental rewrites or optimized expression code. Use concrete types and checked constructors, with explicit pre/post-state access and complete-epoch validation. Introduce further representations only when an adopted capability has a concrete consumer.
+
 | Stage | Output and invariant |
 | --- | --- |
-| Parse and bind | Typed names and stable IDs against a pinned catalog revision; reject unsupported syntax, volatility, or semantic combinations early. |
-| Relational IR | Pure bag semantics, explicit NULL and aggregate contracts, stable expression hashes, source/dependency closure. Batch interpreter defines meaning. |
-| Incremental IR | Integration/differentiation, delay, weighted linear operators, bilinear joins, threshold/reduce, explicit clock inputs, and later fixed-point scopes. |
-| State planning | Logical arrangement requirements, ownership-independent identities, consumer cursors, retained-cut coverage, retention and recoverability classes, algorithm alternatives. |
-| Physical IR | Vectorized kernels, explicit logical cut and pre/post-state access, partitioning, exchanges, spill/recompute contracts, resource reservations, and complete-epoch output boundaries. |
-| Deployment plan | Executable tasks, graph generation, semantic and binary versions, durable state schemas, and recovery recipe. |
+| Parse and bind | Typed names and stable IDs against an explicit schema (pinned catalog revision once durable); reject unsupported syntax, volatility, or semantic combinations early. |
+| Relational IR | Pure bag semantics, explicit NULL and aggregate contracts, structural expression identity, source/dependency closure. Independent batch interpreter defines meaning. |
+| Incremental lowering | Integration/differentiation, weighted linear operators, bilinear joins and reduce; add delay/threshold, explicit clock inputs and fixed-point scopes only when their capabilities require them. |
+| State planning (as needed) | Logical arrangement requirements, ownership-independent identities, consumer cursors, retained-cut coverage, retention and recoverability classes, algorithm alternatives. |
+| Physical execution | Vectorized kernels, explicit logical cut and pre/post-state access, resource bounds and complete-epoch output boundaries; later physical IR, partitioning, exchanges and spill/recompute when needed. |
+| Deployment plan (as needed) | Executable tasks, graph generation, semantic and binary versions, durable state schemas, and recovery recipe. |
 
-Illustrative type shape, not a current Rust API:
+Illustrative later-gate type shape, not a current Rust API or a G1 field checklist:
 
 ```rust
 struct RelType {
@@ -143,11 +145,11 @@ enum StateRead { BeforeEpoch, AfterEpoch, PinnedCut(LogicalCut, VersionId) }
 
 The actual semantic algebra remains small. `Arrange` changes representation, not relation meaning; `Exchange` changes placement, not meaning; `Integrate` and `Delay` make state/time dependence explicit. `Reduce` is a semantic operator with a specified batch interpretation, not an escape hatch for arbitrary imperative code. Fixed-point constructs cannot bypass termination or resource contracts.
 
-Every rewrite is annotated with preconditions: determinism, exact arithmetic, uniqueness/functional dependencies, collation equivalence, nullability, and multiplicity behavior. Constraints used for correctness must be enforced or certified from a trusted source contract. Observed uniqueness statistics are insufficient. Rewrites preserve both results and relevant error semantics. Serialized IR records a version and validation digest; deserialization revalidates contracts rather than trusting persisted executable plans.
+Every admitted rewrite has explicit applicable preconditions: determinism, exact arithmetic, uniqueness/functional dependencies, collation equivalence, nullability, and multiplicity behavior. Constraints used for correctness must be enforced or certified from a trusted source contract. Observed uniqueness statistics are insufficient. Rewrites preserve both results and relevant error semantics. In G1, enforce these facts in types, checked constructors or ordinary lowering functions, with a proof sketch and independent positive and counterexample tests. No serialized IR, validation digest, generic rule registry or separate rewrite proof representation is required. When a later gate persists a plan or descriptor, version the actual format and revalidate contracts on load; never trust persisted executable plans or a digest alone.
 
 ### Executable strategy contracts
 
-Represent each admitted rewrite and physical strategy with a small versioned, machine-readable contract used by planning, diagnostics and verification. Start with the rules actually implemented in G1/P3.7/P3.8; this is neither a second rule engine nor a requirement to formalize every optimizer theorem before the first slice. The record must distinguish facts that authorize a transformation from statistics that only estimate its cost.
+When the selected planner/diagnostics consumer arrives (P3.7/P3.8), represent each admitted alternative strategy with a small versioned, machine-readable contract. This is neither a second rule engine nor a requirement to formalize every optimizer theorem. The record must distinguish facts that authorize a transformation from statistics that only estimate its cost. G1's direct first-order lowering uses the checked-code and independent-test contract above instead; its semantic obligations are the same.
 
 | Contract field | Required content |
 | --- | --- |
@@ -157,7 +159,7 @@ Represent each admitted rewrite and physical strategy with a small versioned, ma
 | Resource conditions | Bounded work/state assumptions, affected-key/fanout limits where required, reservations, and the qualified fallback or explicit rejection when a bound cannot be met. |
 | Evidence | Independent reference cases, satisfying and violating preconditions, minimized counterexamples, public-path/restart coverage and measured profiles; missing evidence remains visible. |
 
-An emitted plan records the selected contract versions and the facts satisfying them. Deserialization, replacement and relevant schema/constraint changes revalidate those facts before using the plan. Neither a digest, matching one sampled output nor equality at a single cut proves equivalence for future updates. Runtime same-cut verification complements the semantic argument and the historical/recovery checks. Statistics may rank semantically valid plans but cannot turn an unverified uniqueness assumption into a correctness condition.
+Once strategy selection records are adopted, an emitted plan records the selected contract versions and the facts satisfying them. Deserialization, replacement and relevant schema/constraint changes revalidate those facts before using the plan. Neither a digest, matching one sampled output nor equality at a single cut proves equivalence for future updates. Runtime same-cut verification complements the semantic argument and the historical/recovery checks. Statistics may rank semantically valid plans but cannot turn an unverified uniqueness assumption into a correctness condition.
 
 The compiler separates semantic IDs from physical IDs. A change in worker placement or hash partition count does not create a different mathematical relation. A change in collation, filter expression, timezone semantics, or security interpretation does. This makes shared state possible without coupling correctness to worker lifetimes.
 

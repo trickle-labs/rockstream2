@@ -160,7 +160,7 @@ If a worker fails before step 5, the prior version remains visible and the inter
 
 Relations are weighted bags; insertions and retractions carry signed integer weights. At each completed input cut, incremental execution must agree with the batch relation. SQL adds explicit constraints: NULL and duplicate semantics, exact decimal overflow, `Q(empty)` initialization, outer-join unmatched rows, deterministic Top-K ordering, and opt-in approximation for floating-point aggregates.
 
-The compiler stages are **SQL binding → canonical relational IR → incremental algebra → state-aware physical IR → distributed task graph**. Each stage retains schema, keys, semantic version, provenance, and resource obligations. [Semantics and compiler](docs/design/semantics-and-compiler.md) defines the transformations and edge cases.
+The eventual compiler responsibilities are **SQL binding → canonical relational IR → incremental algebra → state-aware physical planning → distributed task graph**. G1 needs only one small typed relational IR with direct first-order incremental lowering and an independent batch interpreter, not a separate representation for every stage. Preserve applicable schema, keys, semantic identity, provenance, and resource obligations as each responsibility is adopted. [Semantics and compiler](docs/design/semantics-and-compiler.md) defines the transformations and edge cases.
 
 First-order IVM is the semantic baseline. Eligible partial aggregation and factorization (F-IVM) are evaluated with explicit algebraic side conditions and qualified in G3b-F independently of sharing, online isolation or a global cost planner; broader higher-order derivatives and automated cost-model / adaptive selection advance independently in G5. Observed statistics rank valid plans but never establish semantic preconditions such as uniqueness. Optimizer decisions and resource bounds are visible in `EXPLAIN INCREMENTAL`.
 
@@ -223,11 +223,11 @@ Separate **stateless compute scale-to-zero** (stopping idle maintenance or servi
 
 | Proposed crate | Responsibility | Dependency restrictions |
 | --- | --- | --- |
-| `rock-core` | Domain IDs, weighted batches, schemas, time, checked codecs | No runtime, network, or backend dependencies |
-| `rock-algebra` | Typed semantic IR, rewrite contracts, independent bag reference | `rock-core` only |
+| `rock-core` | Domain IDs, weighted batches, schemas, scalar epochs, checked boundary conversions/codecs when used | No runtime, network, or backend dependencies |
+| `rock-algebra` | Typed semantic IR, checked lowering contracts, independent bag reference | `rock-core` only |
 | `rock-sql` | DataFusion parser/binder adapter and SQL semantic normalization | `rock-core`, `rock-algebra`; no storage ownership |
 | `rock-optimizer` | Physical IR, lifetime costs, sharing/factorization planner | Contracts and stats; no direct publication |
-| `rock-engine` | Vectorized operators, progress, scheduling, exchange | Abstract state/environment traits |
+| `rock-engine` | Vectorized operators, progress, scheduling, exchange | Explicit state and inputs; narrow abstractions when a consumer needs them |
 | `rock-state` | Immutable delta traces, SlateDB working indexes, manifests | `rock-core` and storage adapters; no SQL |
 | `rock-meta` | Metadata authority, pins, fencing, GC; batching and leases when adopted | `rock-core`; no query execution |
 | `rock-io` | PostgreSQL CDC, Kafka source/sink, direct-write normalization | Uses admission/publication contracts |

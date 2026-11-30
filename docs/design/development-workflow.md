@@ -96,10 +96,10 @@ Version durable formats from the first persistent prototype; identify disposable
 | Detailed design contracts and ADRs | Intended semantics, invariants, alternatives and approved decisions |
 | GitHub issues and PRs | Work scope, dependencies, acceptance and actual change/review history |
 | Executable tests/models and verification ledger | Reproducible observations and bounded evidence of behavior |
-| Machine-readable capability registry | Supported entry points, combinations, guarantees, status and evidence; generate user-facing capability docs and conformance cases where practical |
+| Capability table (G0/G1); machine-readable capability registry by G2 preview qualification | Supported entry points, combinations, guarantees, status and evidence; generate user-facing capability docs and conformance cases where practical after registry adoption |
 | Qualification bundles and release record | Exact commit/binary, environments, measured limits, provenance and approved public support envelope |
 
-Tests cannot silently redefine a contract, and documentation cannot promote an unverified feature. If sources disagree, stop affected promotion, reconcile them in one reviewed change, and retain the counterexample. A capability begins Planned, may be Implemented (internal/public path exists), Verified (applicable correctness/recovery checks), Qualified (required production-profile evidence), and Supported (explicit approved release commitment). Stages are scoped to specific versions, combinations and deployment profiles; regressions can revoke qualification. Start a minimal schema during G0/G1, not a catalog service. See [SQL and APIs](../reference/sql-and-apis.md).
+Tests cannot silently redefine a contract, and documentation cannot promote an unverified feature. If sources disagree, stop affected promotion, reconcile them in one reviewed change, and retain the counterexample. A capability begins Planned, may be Implemented (internal/public path exists), Verified (applicable correctness/recovery checks), Qualified (required production-profile evidence), and Supported (explicit approved release commitment). Stages are scoped to specific versions, combinations and deployment profiles; regressions can revoke qualification. Use the existing capability table and owning conformance tests during G0/G1; introduce the minimal registry by G2 preview qualification, not a catalog service. Do not duplicate the verification ledger. See [SQL and APIs](../reference/sql-and-apis.md).
 
 ## 9. Continuous performance engineering and diagnosability
 
