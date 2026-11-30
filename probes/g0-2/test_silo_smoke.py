@@ -269,11 +269,13 @@ class LayoutIdleTests(unittest.TestCase):
 
 class LayoutColdTests(unittest.TestCase):
     def test_phase_records_and_negative_controls(self):
-        def line(phase, applicable, elapsed):
+        def line(phase, applicable, elapsed, attempts=0):
             return (f"LAYOUT-COLD layout=pure cut=3 phase={phase} applicable={applicable} "
-                    f"elapsed_us={elapsed} http_attempts=0 status_4xx=0 status_5xx=0 transport_errors=0 "
+                    f"elapsed_us={elapsed} http_attempts={attempts} status_4xx=0 status_5xx=0 transport_errors=0 "
                     f"request_body_declared_bytes=0 response_body_consumed_bytes=0\n")
+        close = line("close", 1, 4, attempts=1)
         good = (line("open", 1, 5) + line("replay", 0, 0) + line("read", 1, 9)
+                + close
                 + "LAYOUT-COLD-RESOURCES layout=pure peak_rss_bytes=1000 "
                   "sampled_temp_peak_bytes=512 remaining_temp_bytes=0 samples=2\n").encode()
         validate_layout_cold(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "pure")
@@ -282,6 +284,9 @@ class LayoutColdTests(unittest.TestCase):
         validate_layout_cold(SimpleNamespace(returncode=0, stdout=with_bytes, stderr=b""), "pure")
         for output in (good.replace(b"cut=3", b"cut=2", 1),
                        good.replace(b"phase=replay", b"phase=read"),
+                       good.replace(close.encode(), b""),
+                       good.replace(b"phase=close applicable=1", b"phase=close applicable=0"),
+                       good.replace(b"phase=close", b"phase=read"),
                        good.replace(b"applicable=0", b"applicable=1"),
                        good.replace(b"elapsed_us=0", b"elapsed_us=1"),
                        good.replace(b"request_body_declared_bytes=0", b"request_body_declared_bytes=1", 2).replace(b"request_body_declared_bytes=1", b"request_body_declared_bytes=0", 1),
