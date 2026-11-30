@@ -48,9 +48,17 @@ test('fails on missing, renamed or deleted tracked targets', t => {
   for (const name of ['absent.md', 'old.md', 'gone.png']) assert.match(result.stderr, new RegExp(name));
 });
 
+test('fails on a broken reference-style link', t => {
+  const dir = fixture(t, { 'readme.md': '[reference][id]\n\n[id]: missing.md\n' });
+  const result = check(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /Invalid relative target: readme\.md: missing\.md/);
+});
+
 test('fails on malformed escapes, paths outside the checkout and escaping symlinks', t => {
   const dir = fixture(t, { 'readme.md': '[bad](%ZZ.md) [escape](../outside.md) [link](escape.md)\n' });
   symlinkSync('/etc/passwd', join(dir, 'escape.md'));
+  execFileSync('git', ['-C', dir, 'add', 'escape.md']);
   const result = check(dir);
   assert.equal(result.status, 1);
   for (const name of ['%ZZ.md', '../outside.md', 'escape.md']) assert.ok(result.stderr.includes(name));
