@@ -54,17 +54,15 @@ on the owner's machine. The [evidence directory](../../evidence/g0-2/README.md)
 retains the earlier local and pricing captures; none establishes cloud performance
 or a final bill.
 
+On 2026-11-30 the owner confirmed that both disposable trial resource groups
+and both Automation resource groups were deleted and absent. Verification and
+removal of the trial-created custom role definitions remain pending. Preserve
+the private receipts and leave unrelated Azure resources alone.
+
 The previous orchestration scripts and guides were removed from the current
-working tree after simplifying G0. The already published Azure Automation jobs
-are standalone and continue to run on their existing schedules. Until those
-trial resources and their custom roles are confirmed removed, their exact prior
-code remains available in Git at commit
-`1fc714ec8ca6e23b11d248d125ca57d4384e2ef4`. For example:
+working tree after simplifying G0. Their exact prior code remains available in
+Git at commit `1fc714ec8ca6e23b11d248d125ca57d4384e2ef4`. For example:
 
 ```sh
 git show 1fc714ec8ca6e23b11d248d125ca57d4384e2ef4:probes/g0-2/azure_finalizer_evidence.py
 ```
-
-Removing the scripts does not delete or verify any Azure resource. Verify the
-scheduled cleanups and remove only resources created for the trials; retain the
-private receipts and leave unrelated Azure resources alone.
