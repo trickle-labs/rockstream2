@@ -346,9 +346,58 @@ class MetadataAdmissionTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             admission.seal_cold_readers(packet, observed, stdout, lambda: self.now)
 
-    def test_layout_grant_binds_claim_directory_in_archive_and_consumes_same_run(self):
+    def layout_allotment(self, name, **override):
+        self.allocations = self.directory(name)
+        self.worker_plan = copy.deepcopy(self.worker_plan)
+        worker = self.worker_plan["workers"][0]
+        worker.update({"attempts": 88, "body_bytes": 1474, "response_bytes_per_attempt": 298, **override})
+        self.worker_plan.update(max_attempts=worker["attempts"] + 8, max_body_bytes=worker["body_bytes"] + 64,
+                                max_response_bytes=worker["attempts"] * worker["response_bytes_per_attempt"] + 1024)
+        self.anchor = create_plan(self.allocations, self.worker_plan)
+
+    def test_layout_allotment_refuses_before_live_reads_for_each_shortfall(self):
+        for name, value in (("attempts", 87), ("body_bytes", 1473), ("response_bytes_per_attempt", 297)):
+            self.layout_allotment(name, **{name: value})
+            with self.subTest(shortfall=name), self.assertRaisesRegex(Inconclusive, "guarded layout workload"):
+                self.prepare(workload="layout")
+            self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        self.snapshots_read.assert_not_called()
+        self.schedules.assert_not_called()
+        self.authorization.assert_not_called()
+
+    def test_layout_grant_rechecks_plan_before_sas_or_intent_after_default_preparation(self):
+        copy = {"directory": self.directory(CURRENT), "max_bytes": 4096}
+        for name, value in (("attempts", 87), ("body_bytes", 1473), ("response_bytes_per_attempt", 297)):
+            self.layout_allotment(name, **{name: value})
+            prepared = self.prepare()
+            with self.subTest(shortfall=name), patch("azure_metadata_admission.load_sas") as load_sas, \
+                 self.assertRaisesRegex(Inconclusive, "guarded layout workload"):
+                self.grant(prepared, copy=copy)
+            load_sas.assert_not_called()
+            self.assertFalse(Path(self.registration, f"{CURRENT}.serialized.intent").exists())
+            self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+
+    def test_layout_grant_refuses_unanchored_plan_before_sas_or_intent(self):
+        self.layout_allotment("minimum-layout-allotment")
+        prepared = self.prepare(workload="layout")
+        self.worker_plan["workers"][0]["body_bytes"] += 1
+        self.worker_plan["max_body_bytes"] += 1
+        Path(self.allocations, "worker-plan.json").write_bytes(_encoded(self.worker_plan))
+        copy = {"directory": self.directory(CURRENT), "max_bytes": 4096}
+        with patch("azure_metadata_admission.load_sas") as load_sas, \
+             self.assertRaisesRegex(Inconclusive, "plan changed"):
+            self.grant(prepared, copy=copy)
+        load_sas.assert_not_called()
+        self.assertFalse(Path(self.registration, f"{CURRENT}.serialized.intent").exists())
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+
+    def test_layout_grant_accepts_exact_allotment_and_binds_claim_directory(self):
+        self.layout_allotment("minimum-layout-allotment")
         path = self.directory(CURRENT)
-        prepared = self.prepare()
+        prepared = self.prepare(workload="layout")
+        self.snapshots_read.assert_called_once()
+        self.schedules.assert_called_once()
+        self.authorization.assert_called_once()
         payload = json.loads(self.grant(prepared, copy={"directory": path, "max_bytes": 4096}))
         archived = Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes()
         record = json.loads(archived)
@@ -364,7 +413,8 @@ class MetadataAdmissionTests(unittest.TestCase):
             self.grant(prepared)
 
     def test_copy_directory_or_limit_refusal_does_not_consume_run(self):
-        prepared = self.prepare()
+        self.layout_allotment("minimum-layout-allotment")
+        prepared = self.prepare(workload="layout")
         path = self.directory(CURRENT)
         Path(path, "sentinel").touch()
         for options in (
@@ -380,7 +430,8 @@ class MetadataAdmissionTests(unittest.TestCase):
         self.assertEqual(json.loads(self.grant(prepared))["version"], 2)
 
     def test_replaced_copy_directory_cannot_publish_grant(self):
-        prepared = self.prepare()
+        self.layout_allotment("minimum-layout-allotment")
+        prepared = self.prepare(workload="layout")
         path = Path(self.directory(CURRENT))
         reserve = admission.reserve_worker
 

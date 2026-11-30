@@ -658,6 +658,7 @@ def launch(spec, now):
         trial_plan=spec["trial_plan"], currency=spec["currency"], timeout=spec["timeout"],
         allocation_directory=spec["allocation_directory"], worker_id=spec["worker_id"],
         anchor=spec["anchor"], budget=spec["budget"], now=now,
+        **({"workload": "layout"} if layout else {}),
     )
     require(binary_identity(binary, expected) == original, "probe binary changed after admission")
     packet = issue_grant(prepared, journal_directory=spec["journal_directory"], sas_file=spec["sas_file"],

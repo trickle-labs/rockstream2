@@ -849,14 +849,16 @@ impl Worker {
         let mut limits = ticket.worker;
         let plan = read_private(&directory, "worker-plan.json", 32 * 1024)?;
         let frozen: Plan = decode(&plan)?;
-        // The synthetic pair needs 99 direct PUTs and 34 verification GETs.
-        let min_attempts = if matches!(
-            workload,
-            Workload::SyntheticWrite | Workload::SyntheticDelta | Workload::SyntheticHistory
-        ) {
-            133
-        } else {
-            75
+        let (min_attempts, min_body_bytes, min_response_bytes) = match workload {
+            // W1-G needs 61 direct calls and 1,067 PUT bytes. The two controls
+            // add 25 calls and 407 bytes, and the required copy adds a HEAD and
+            // bodyless PUT. The cut-4 hybrid root is a 298-byte GET response.
+            Workload::Layout => (88, 1_474, 298),
+            // The synthetic pair needs 99 direct PUTs and 34 verification GETs.
+            Workload::SyntheticWrite | Workload::SyntheticDelta | Workload::SyntheticHistory => {
+                (133, 186, 15)
+            }
+            _ => (75, 186, 15),
         };
         if format!("{:x}", Sha256::digest(&plan)) != grant.plan_sha256
             || frozen.version != 2
@@ -868,8 +870,8 @@ impl Worker {
             || limits.id != grant.worker_id
             // Minimum possible fixed-suite work. The owner's actual budget also allows retries.
             || limits.attempts < min_attempts
-            || limits.body_bytes < 186
-            || limits.response_bytes_per_attempt < 15
+            || limits.body_bytes < min_body_bytes
+            || limits.response_bytes_per_attempt < min_response_bytes
             || limits
                 .attempts
                 .checked_mul(limits.response_bytes_per_attempt)
@@ -1110,20 +1112,22 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn install_layout(&self) -> Value {
-            self.layout_fixture(1024, 45)
+            self.layout_fixture(1024, 10 * 1024 * 1024, 2 * 1024 * 1024, 45)
         }
 
         pub(crate) fn install_layout_with_attempts(&self, attempts: u64) -> Value {
-            self.layout_fixture(attempts, 75)
+            self.layout_fixture(attempts, 10 * 1024 * 1024, 2 * 1024 * 1024, 75)
         }
 
-        fn layout_fixture(&self, attempts: u64, handoff_seconds: i64) -> Value {
-            let mut grant = self.install_with_limits(
-                handoff_seconds + 15,
-                attempts,
-                10 * 1024 * 1024,
-                2 * 1024 * 1024,
-            );
+        fn layout_fixture(
+            &self,
+            attempts: u64,
+            body: u64,
+            response: u64,
+            handoff_seconds: i64,
+        ) -> Value {
+            let mut grant =
+                self.install_with_limits(handoff_seconds + 15, attempts, body, response);
             grant["expires_unix"] = json!(self.started.unix_timestamp() + handoff_seconds);
             let claims = self.directory.join(RUN);
             std::fs::DirBuilder::new()
@@ -1930,6 +1934,24 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let grant = fixture.install_with_limits(60, 75, 186, 15);
         assert!(fixture.consume(&grant).is_ok());
+    }
+
+    #[test]
+    fn layout_rejects_each_impossible_allotment_before_claim() {
+        for (attempts, body, response) in [(87, 1_474, 298), (88, 1_473, 298), (88, 1_474, 297)] {
+            let fixture = Fixture::new();
+            let grant = fixture.layout_fixture(attempts, body, response, 45);
+            assert!(fixture.consume_as(&grant, true).is_err());
+            fixture.unclaimed();
+        }
+
+        let fixture = Fixture::new();
+        let grant = fixture.layout_fixture(88, 1_474, 298, 45);
+        let worker = fixture.consume_as(&grant, true).unwrap();
+        assert_eq!(worker.limits.attempts, 88);
+        assert_eq!(worker.limits.body_bytes, 1_474);
+        assert_eq!(worker.limits.response_bytes_per_attempt, 298);
+        assert!(fixture.directory.join("claim-serialized").is_file());
     }
 
     #[test]

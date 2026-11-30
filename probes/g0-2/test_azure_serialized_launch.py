@@ -152,9 +152,10 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         self.binary.write_bytes(program)
         self.spec["binary_sha256"] = hashlib.sha256(program).hexdigest()
         packet = json.dumps({**json.loads(self.packet), "version": 3, "copy": self.spec["copy"]}).encode()
-        with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared) as prepare, \
              patch("azure_serialized_launch.issue_grant", return_value=packet) as issue:
             result = launch(self.spec, lambda: self.now)
+        self.assertEqual(prepare.call_args.kwargs["workload"], "layout")
         self.assertEqual(issue.call_args.kwargs["copy"], self.spec["copy"])
         self.assertEqual(result["measurement"], {
             "state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest(),
@@ -592,11 +593,12 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             ("cold-hybrid-copy-exhausted", {"hybrid_copied": 9}, ("write", "delta", "history")),
         ):
             spec, packet, readers, output = self.paired_fixture(case, cold=True, **options)
-            with self.subTest(case=case), patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+            with self.subTest(case=case), patch("azure_serialized_launch.prepare", return_value=self.prepared) as prepare, \
                  patch("azure_serialized_launch.issue_grant", return_value=packet) as issue, \
                  patch("azure_serialized_launch.seal_cold_readers", return_value=readers) as seal, \
                  patch("azure_serialized_launch.supervise", wraps=supervise) as runner:
                 result = launch(spec, lambda: self.now)
+            self.assertNotIn("workload", prepare.call_args.kwargs)
             self.assertEqual(issue.call_args.kwargs["cold_plan"], spec["cold_plan"])
             self.assertEqual(seal.call_args.args[:3], (packet, result["write"], output["write"]))
             self.assertEqual([call.args[2][1] for call in runner.call_args_list],
