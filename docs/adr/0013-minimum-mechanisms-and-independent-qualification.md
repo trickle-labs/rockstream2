@@ -89,7 +89,7 @@ Initial reads cover authoritative `latest-committed`, WriteToken/read-your-write
 - A useful single-node cloud product can reach production without paying for distribution, while advanced capabilities retain an explicit path to production. The initial profile is a starting point, not a permanent SQL, state-size or topology ceiling.
 - Sharing and factorization can demonstrate the product's differentiating economics earlier. Their measured benefit, resource envelope and composition remain mandatory.
 - The storage choice may still be the hybrid. Simplicity is assessed against complete correctness and workload obligations, not a line-count quota.
-- Splitting qualification creates more named scopes, so the existing capability registry must record exact combinations and evidence. It does not justify additional services or orchestration.
+- Splitting qualification creates more named scopes, so the versioned capability record must document exact combinations and evidence. Use the maintained table and qualification bundle when sufficient; add a separate registry only for a demonstrated consumer. This does not justify additional services or orchestration.
 - Requiring all advanced mechanisms before any production release is rejected because unrelated mechanisms add failure surface and delay learning. Removing the advanced goals is also rejected because independent schedules, shared/factorized IVM, elastic serving and cloud economics are central to the product.
 - Weakening recovery, resource or oracle evidence to accelerate release is rejected. Qualify a smaller complete support envelope instead.
 
