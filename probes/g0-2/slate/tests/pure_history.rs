@@ -205,6 +205,15 @@ pub(crate) async fn recover_pure_w1g(
     visible: u8,
     ignore_root: bool,
 ) -> Result<(), Box<dyn Error>> {
+    recover_pure_w1g_observed(store, visible, ignore_root, |_| {}).await
+}
+
+pub(crate) async fn recover_pure_w1g_observed(
+    store: Arc<dyn ObjectStore>,
+    visible: u8,
+    ignore_root: bool,
+    mut observe: impl FnMut(&'static str),
+) -> Result<(), Box<dyn Error>> {
     if !matches!(visible, 2 | 3) {
         return Err("invalid expected pure W1-G crash cut".into());
     }
@@ -243,10 +252,12 @@ pub(crate) async fn recover_pure_w1g(
         }
         version = publish_pure_history(store.as_ref(), &PURE_ATTEMPTS[..3], Some(version)).await?;
     }
+    observe("restore");
     // The cut-3 attempt is already durable in both cases. Recovery stages only cut 4.
     stage(&db, PURE_ATTEMPTS[3], &generated[&4]).await?;
     publish_pure_history(store.as_ref(), &PURE_ATTEMPTS, Some(version)).await?;
     db.close().await?;
+    observe("advance");
 
     let db = Db::open("pure-history/index", store.clone()).await?;
     for cut in 1_u8..=4 {
@@ -255,6 +266,7 @@ pub(crate) async fn recover_pure_w1g(
         }
     }
     db.close().await?;
+    observe("verify");
     println!("PURE-W1G-RECOVERED visible={visible} progressed=4 retained=4");
     Ok(())
 }

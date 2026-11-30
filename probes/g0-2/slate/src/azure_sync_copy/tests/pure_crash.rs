@@ -216,7 +216,8 @@ fn journal_digest(directory: &Path, run: &str, root: &str, expected_publications
 
 fn assert_recovery_records(output: &[u8], expected: &[u8]) {
     let records = recovery_records(output);
-    assert_eq!(records.len(), 2 + crate::http_metrics::CLASS_NAMES.len());
+    let width = 1 + crate::http_metrics::CLASS_NAMES.len();
+    assert_eq!(records.len(), 2 + 3 * width);
     assert_eq!(records[0], expected);
     let summary = std::str::from_utf8(records[1]).unwrap();
     let elapsed_us = summary
@@ -226,9 +227,27 @@ fn assert_recovery_records(output: &[u8], expected: &[u8]) {
         .parse::<u128>()
         .unwrap();
     assert!(elapsed_us > 0);
-    for (row, class) in records[2..].iter().zip(crate::http_metrics::CLASS_NAMES) {
-        assert!(row.starts_with(format!("RECOVERY HTTP_CLASS class={class} ").as_bytes()));
+    let mut total = 0;
+    for (phase, rows) in ["restore", "advance", "verify"]
+        .into_iter()
+        .zip(records[2..].chunks_exact(width))
+    {
+        let phase_elapsed = std::str::from_utf8(rows[0])
+            .unwrap()
+            .strip_prefix(&format!("RECOVERY-PHASE phase={phase} elapsed_us="))
+            .unwrap()
+            .trim_end()
+            .parse::<u128>()
+            .unwrap();
+        assert!(phase_elapsed > 0);
+        total += phase_elapsed;
+        for (row, class) in rows[1..].iter().zip(crate::http_metrics::CLASS_NAMES) {
+            assert!(
+                row.starts_with(format!("RECOVERY {phase} HTTP_CLASS class={class} ").as_bytes())
+            );
+        }
     }
+    assert_eq!(total, elapsed_us);
     for row in records {
         print!("{}", std::str::from_utf8(row).unwrap());
     }

@@ -199,7 +199,9 @@ def validate_synthetic_output(output, timeout):
 
 
 def validate_recovery_output(output, crash, journal, timeout):
-    lines = evidence_lines(output, len(HTTP_CLASSES) + 2)
+    phases = ("restore", "advance", "verify")
+    width = 1 + len(HTTP_CLASSES)
+    lines = evidence_lines(output, 2 + len(phases) * width, max_bytes=16384)
     hybrid = "point" in crash
     expected = "HYBRID" if hybrid else "PURE"
     require(lines[0] == f"{expected}-W1G-RECOVERED visible=3 progressed=4 retained=4\n",
@@ -207,20 +209,43 @@ def validate_recovery_output(output, crash, journal, timeout):
     summary = ordered_fields(lines[1], "W1G-RECOVERY-MEASUREMENT", ("elapsed_us", "copied_logical_bytes"))
     elapsed = unsigned_counter(summary["elapsed_us"])
     copied = unsigned_counter(summary["copied_logical_bytes"])
-    rows = http_class_rows(lines[2:], "RECOVERY")
+    breakdown = {}
+    all_rows = {}
+    for index, phase in enumerate(phases):
+        start = 2 + index * width
+        item = ordered_fields(lines[start], "RECOVERY-PHASE", ("phase", "elapsed_us"))
+        require(item["phase"] == phase, "invalid recovery phase")
+        phase_elapsed = unsigned_counter(item["elapsed_us"])
+        require(phase_elapsed > 0, "invalid recovery phase elapsed time")
+        rows = http_class_rows(lines[start + 1:start + width], "RECOVERY " + phase)
+        all_rows[phase] = rows
+        breakdown[phase] = {
+            "elapsed_us": phase_elapsed,
+            "http_attempts": sum(row["attempts"] for row in rows.values()),
+            "request_body_declared_bytes": sum(row["request_body_declared_bytes"] for row in rows.values()),
+            "response_body_consumed_bytes": sum(row["response_body_consumed_bytes"] for row in rows.values()),
+            "known_mutation_attempts": sum(rows[kind]["attempts"] for kind in MUTATION_CLASSES),
+            "copy_attempts": rows["copy"]["attempts"],
+            "copy_successes": rows["copy"]["status_2xx"],
+        }
+        require(all(value < 2**64 for value in breakdown[phase].values()), "recovery phase totals overflow")
     require(0 < elapsed <= timeout * 1_000_000
-            and rows["get"]["status_2xx"] > 0 and rows["put"]["status_2xx"] > 0,
-            "recovery lacks bounded elapsed time or successful reads and writes")
+            and sum(breakdown[phase]["elapsed_us"] for phase in phases) == elapsed
+            and all_rows["verify"]["get"]["status_2xx"] > 0
+            and all_rows["advance"]["put"]["status_2xx"] > 0,
+            "recovery lacks bounded phase time or successful reads and writes")
+    copy_attempts = sum(all_rows[phase]["copy"]["attempts"] for phase in phases)
+    copy_successes = sum(all_rows[phase]["copy"]["status_2xx"] for phase in phases)
     if hybrid:
-        require(copied <= crash["recover_copy"]["max_bytes"] and (not copied or rows["copy"]["status_2xx"] > 0),
+        require(copied <= crash["recover_copy"]["max_bytes"] and (not copied or copy_successes > 0),
                 "invalid hybrid recovery copy bytes")
     else:
-        require(copied == 0 and rows["copy"]["attempts"] == 0, "unexpected pure recovery copy")
+        require(copied == 0 and copy_attempts == 0, "unexpected pure recovery copy")
     limits = crash["recover"]
-    attempts = sum(row["attempts"] for row in rows.values())
-    request_bytes = sum(row["request_body_declared_bytes"] for row in rows.values())
-    response_bytes = sum(row["response_body_consumed_bytes"] for row in rows.values())
-    writes = sum(rows[kind]["attempts"] for kind in MUTATION_CLASSES)
+    attempts = sum(breakdown[phase]["http_attempts"] for phase in phases)
+    request_bytes = sum(breakdown[phase]["request_body_declared_bytes"] for phase in phases)
+    response_bytes = sum(breakdown[phase]["response_body_consumed_bytes"] for phase in phases)
+    writes = sum(breakdown[phase]["known_mutation_attempts"] for phase in phases)
     require(attempts <= limits["attempts"] and request_bytes <= limits["body_bytes"] and response_bytes < 2**64,
             "recovery HTTP evidence exceeds its bounds")
     require(journal.get("state") == "unresolved" and journal["files"] == 1
@@ -228,7 +253,7 @@ def validate_recovery_output(output, crash, journal, timeout):
             "recovery journal does not cover the observed mutations")
     return {"elapsed_us": elapsed, "copied_logical_bytes": copied, "http_attempts": attempts,
             "request_body_declared_bytes": request_bytes, "response_body_consumed_bytes": response_bytes,
-            "known_mutation_attempts": writes}
+            "known_mutation_attempts": writes, "phases": breakdown}
 
 
 def captured_stdout(result, path):

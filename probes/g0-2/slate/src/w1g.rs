@@ -420,7 +420,15 @@ pub async fn recover(
     namespace: &str,
     reuse_dirty: bool,
 ) -> Result<(), Box<dyn Error>> {
-    recover_at(store, namespace, CrashPoint::MidApply, reuse_dirty, false).await
+    recover_at(
+        store,
+        namespace,
+        CrashPoint::MidApply,
+        reuse_dirty,
+        false,
+        |_| {},
+    )
+    .await
 }
 
 pub(crate) async fn recover_hybrid(
@@ -428,7 +436,16 @@ pub(crate) async fn recover_hybrid(
     namespace: &str,
     crash: CrashPoint,
 ) -> Result<(), Box<dyn Error>> {
-    recover_at(store, namespace, crash, false, true).await
+    recover_hybrid_observed(store, namespace, crash, |_| {}).await
+}
+
+pub(crate) async fn recover_hybrid_observed(
+    store: Arc<dyn ObjectStore>,
+    namespace: &str,
+    crash: CrashPoint,
+    observe: impl FnMut(&'static str),
+) -> Result<(), Box<dyn Error>> {
+    recover_at(store, namespace, crash, false, true, observe).await
 }
 
 async fn recover_at(
@@ -437,6 +454,7 @@ async fn recover_at(
     crash: CrashPoint,
     reuse_dirty: bool,
     advance: bool,
+    mut observe: impl FnMut(&'static str),
 ) -> Result<(), Box<dyn Error>> {
     let path = Path::from(format!("{namespace}/root"));
     let root = store.get(&path).await?;
@@ -541,6 +559,7 @@ async fn recover_at(
 
     let recovered = Db::open(target.clone(), store.clone()).await?;
     verify_index(&recovered, 3, &golden[&3]).await?;
+    observe("restore");
     let cut_four = &generated[&4];
     let delta = delta_between(&cut_three, cut_four);
     if delta.len() > 128 {
@@ -558,6 +577,7 @@ async fn recover_at(
     publish_recovered_root(store.as_ref(), &path, 4, checkpoint, &digests, version).await?;
     apply_index(&recovered, 4, &cut_three, cut_four).await?;
     recovered.close().await?;
+    observe("advance");
 
     let reopened = Db::open(target, store.clone()).await?;
     verify_index(&reopened, 4, &golden[&4]).await?;
@@ -572,6 +592,7 @@ async fn recover_at(
         }
     }
     reopened.close().await?;
+    observe("verify");
     println!("HYBRID-W1G-RECOVERED visible={visible} progressed=4 retained=4");
     Ok(())
 }

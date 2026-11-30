@@ -188,11 +188,13 @@ the transaction fixture, then reopens and checks all four retained cuts.
 
 Both crash diagnostics record recovery elapsed time and per-class HTTP
 observations after the final writable reopen and retained-cut validation.
-The timer starts before the first recovery operation. It covers reopening,
-replay, advancement and verification, and excludes publisher work and process
-startup. The private report preserves attempts, response statuses and body
-counters, plus logical copied bytes where applicable. These are connector
-observations. Reconcile server-side work against billed meters separately.
+The timer starts before the first recovery operation. The private report
+records elapsed time, attempts, response statuses and body counters for
+restoring the published state, advancing to cut 4 and closing, and reopening
+to verify retained cuts and closing again. It also reports total copied
+logical bytes where applicable. Publisher work and process startup are
+outside the measured interval. Reconcile server-side work against billed
+meters separately.
 
 A refused, interrupted or expired run cannot issue another worker from the
 same registration. Preserve both journals, the two output directories and
