@@ -9,7 +9,7 @@ from dataclasses import dataclass, field as dataclass_field
 
 from azure_budget import validate_serialized_budget
 from azure_cleanup_authorization import observe_cleanup_authorization
-from azure_containment_evidence import verified_witnesses, verify_finalizer_observation
+from azure_containment_evidence import check_sibling_job, verified_witnesses, verify_finalizer_observation
 from azure_cost_evidence import cost_query, observe as observe_cost
 from azure_cutoff_witness import (
     MAX_PRIVATE_BYTES, capture_storage_registration, json_payload, load_sas, private_bytes,
@@ -93,6 +93,9 @@ def prior_evidence(directory, registration, plan, now, currency):
             "prior containment does not bind the canonical witnesses")
     finalizer = field(plan, "finalizer")
     scheduled = provider_minute(field(finalizer, "starts"))
+    if registration["version"] == 2:
+        before = json_payload(private_bytes(directory, f"{run_id}.cutoff-before.json", MAX_PRIVATE_BYTES))
+        check_sibling_job(field(receipt, "sibling_cleanup"), field(before, "sibling_cleanup_guard"), sibling, scheduled)
     expiry = timestamp(field(finalizer, "expires"))
     created = timestamp(field(finalizer, "group_created"))
     lifetime = created + dt.timedelta(hours=24)

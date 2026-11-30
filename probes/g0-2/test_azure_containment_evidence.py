@@ -19,6 +19,65 @@ OTHER = "9a65bc6e-a06d-4e02-94f3-dba59896e832"
 
 
 class ContainmentEvidenceTests(unittest.TestCase):
+    def test_sibling_job_requires_bound_source_success_and_timing(self):
+        scheduled = self.finalizer_start - dt.timedelta(minutes=3)
+        elapsed = scheduled - dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+        ticks = (elapsed.days * 86400 + elapsed.seconds) * 10_000_000
+        guard = {"sibling": {"link_id": "/jobschedules/" + OTHER, "starts": stamp(scheduled),
+                              "expires": stamp(scheduled + dt.timedelta(minutes=1)), "source_sha256": "a" * 64}}
+        result = {"job_name": f"SCH_{OTHER}_{REQUEST}_{ticks}", "job_id": REQUEST,
+                  "start": stamp(scheduled), "end": stamp(scheduled + dt.timedelta(seconds=45)),
+                  "source_sha256": "a" * 64, "result": "sibling_absence_observed",
+                  "head_id": REQUEST, "list_id": REQUEST, "delete_id": REQUEST, "verify_id": REQUEST}
+        control = scheduled - dt.timedelta(minutes=1)
+        containment.check_sibling_job(result, guard, control, self.finalizer_start)
+        for key, value in (("result", "inconclusive"), ("source_sha256", "b" * 64),
+                           ("verify_id", "invalid"), ("end", stamp(scheduled + dt.timedelta(seconds=29))),
+                           ("job_name", "wrong")):
+            with self.subTest(key=key), self.assertRaises(Inconclusive):
+                containment.check_sibling_job({**result, key: value}, guard, control, self.finalizer_start)
+
+    def test_sibling_job_checks_executed_source_without_lease(self):
+        scheduled = self.finalizer_start - dt.timedelta(minutes=3)
+        sibling = {**self.plan["blob"], "starts": stamp(scheduled),
+                   "expires": stamp(scheduled + dt.timedelta(minutes=1)),
+                   "source_sha256": hashlib.sha256(b"source\n").hexdigest()}
+        account = sibling["automation_account_id"]
+        guard = {"sibling": {"automation_account_id": account,
+                            "runbook_id": account + "/runbooks/" + sibling["runbook"],
+                            "schedule_id": account + "/schedules/" + sibling["schedule"],
+                            "link_id": account + "/jobSchedules/" + sibling["link_id"],
+                            **{key: sibling[key] for key in ("principal_id", "source_sha256", "starts", "expires")}}}
+        elapsed = scheduled - dt.datetime.min.replace(tzinfo=dt.timezone.utc)
+        ticks = (elapsed.days * 86400 + elapsed.seconds) * 10_000_000
+        name = f"SCH_{sibling['link_id']}_{REQUEST}_{ticks}"
+        evidence = {"job_name": name, "job_id": REQUEST, "start": stamp(scheduled),
+                    "end": stamp(scheduled + dt.timedelta(seconds=45))}
+        output = {"result": "sibling_absence_observed", **dict.fromkeys(("head_id", "list_id", "delete_id", "verify_id"), REQUEST)}
+        with patch("azure_containment_evidence.fetch", return_value=b"source"), \
+             patch("azure_containment_evidence.completed_job", return_value=(evidence, output)) as completed:
+            result = containment.observe_sibling_job(self.registration, self.plan, guard, sibling, name,
+                                                      scheduled - dt.timedelta(minutes=1), lambda: self.now)
+        self.assertEqual(result["result"], "sibling_absence_observed")
+        self.assertEqual(completed.call_args.args[5], b"source\n")
+        with patch("azure_containment_evidence.fetch", return_value=b"source\n"), \
+             patch("azure_containment_evidence.completed_job", return_value=(evidence, {**output, "result": "inconclusive"})):
+            with self.assertRaises(Inconclusive):
+                containment.observe_sibling_job(self.registration, self.plan, guard, sibling, name,
+                                                 scheduled - dt.timedelta(minutes=1), lambda: self.now)
+        wrong = {**guard, "sibling": {**guard["sibling"], "link_id": account + "/jobSchedules/" + OTHER}}
+        with patch("azure_containment_evidence.completed_job") as completed:
+            with self.assertRaises(Inconclusive):
+                containment.observe_sibling_job(self.registration, self.plan, wrong, sibling, name,
+                                                 scheduled - dt.timedelta(minutes=1), lambda: self.now)
+            completed.assert_not_called()
+        with patch("azure_containment_evidence.fetch", return_value=b"wrong source"), \
+             patch("azure_containment_evidence.completed_job") as completed:
+            with self.assertRaisesRegex(Inconclusive, "source differs"):
+                containment.observe_sibling_job(self.registration, self.plan, guard, sibling, name,
+                                                 scheduled - dt.timedelta(minutes=1), lambda: self.now)
+            completed.assert_not_called()
+
     def test_sibling_guard_binds_scope_timing_and_lease_probe(self):
         config = self.registration['config']
         plan = copy.deepcopy(self.plan)

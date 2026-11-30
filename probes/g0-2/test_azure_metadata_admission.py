@@ -124,7 +124,11 @@ class MetadataAdmissionTests(unittest.TestCase):
         self.prior.records["cutoff-before"]["trial_observation"] = {
             "status": 200, "request_id": RUN, "client_request_id": CURRENT,
             "container_immutability": False, "account_immutability": "unknown"}
-        self.prior.records["cutoff-before"]["sibling_cleanup_guard"] = {}
+        scheduled = timestamp(self.prior.registration["deadline"]) + dt.timedelta(minutes=4)
+        link = WORKER
+        self.prior.records["cutoff-before"]["sibling_cleanup_guard"] = {"sibling": {
+            "link_id": "/jobschedules/" + link, "starts": stamp(scheduled),
+            "expires": stamp(scheduled + dt.timedelta(minutes=1)), "source_sha256": "a" * 64}}
         sibling = self.prior.records["sibling-after"]
         sibling["binding"] = binding
         sibling["target_witness_sha256"] = {
@@ -133,6 +137,12 @@ class MetadataAdmissionTests(unittest.TestCase):
         for phase, record in self.prior.records.items():
             self.prior.write(phase, record)
         self.trial_report["binding"] = binding
+        ticks = int((scheduled - dt.datetime.min.replace(tzinfo=dt.timezone.utc)).total_seconds()) * 10_000_000
+        self.trial_report["sibling_cleanup"] = {
+            "job_name": f"SCH_{link}_{CURRENT}_{ticks}", "job_id": RUN,
+            "start": stamp(scheduled), "end": stamp(scheduled + dt.timedelta(seconds=45)),
+            "source_sha256": "a" * 64, "result": "sibling_absence_observed",
+            "head_id": RUN, "list_id": RUN, "delete_id": RUN, "verify_id": RUN}
         self.trial_report["witness_sha256"] = {
             phase: hashlib.sha256(_encoded(record)).hexdigest() for phase, record in self.prior.records.items()}
         self.prior.report_path.write_bytes(_encoded(self.trial_report))
