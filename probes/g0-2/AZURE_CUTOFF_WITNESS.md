@@ -54,6 +54,9 @@ distinct marker. Both must return typed `ContainerNotFound` for
 `cutoff_witness_observed`. A late readable marker or successful late create
 produces `cutoff_witness_failed`. A 403, ordinary missing-blob response,
 ambiguous request, expired window, or incomplete job evidence is inconclusive.
+For a 403, the witness records a recognized Azure authorization error code when
+available; unknown or duplicated error headers are omitted. It does not retain
+the response body or credential. [Azure 403 troubleshooting](https://learn.microsoft.com/en-us/troubleshoot/azure/azure-storage/blobs/authentication/storage-troubleshoot-403-errors)
 Keep exclusive control of the verified schedules and record the automatic
 trigger in the owner drill evidence. [Job metadata](https://learn.microsoft.com/en-us/rest/api/automation/job/get?view=rest-automation-2024-10-23) · [Job source](https://learn.microsoft.com/en-us/rest/api/automation/job/get-runbook-content?view=rest-automation-2024-10-23) · [Job output](https://learn.microsoft.com/en-us/rest/api/automation/job/get-output?view=rest-automation-2024-10-23)
 
