@@ -623,6 +623,24 @@ async fn replay_trailing(
     Ok(())
 }
 
+const GUARDED_REPLAY_TARGET: &str = "replay-interrupted";
+
+pub(crate) async fn guarded_replay_crash(
+    store: Arc<dyn ObjectStore>,
+) -> Result<(), Box<dyn Error>> {
+    write_and_verify(&store, "synthetic-delta", true, None).await?;
+    crash_replay(store, GUARDED_REPLAY_TARGET).await
+}
+
+pub(crate) async fn guarded_resume_replay(
+    store: Arc<dyn ObjectStore>,
+    observe: impl FnMut(&'static str),
+) -> Result<(), Box<dyn Error>> {
+    resume_replay_observed(store, GUARDED_REPLAY_TARGET, false, observe).await?;
+    println!("SYNTHETIC-REPLAY-RECOVERED resumed=27 completed=32 writable=37");
+    Ok(())
+}
+
 pub async fn crash_replay(store: Arc<dyn ObjectStore>, target: &str) -> Result<(), Box<dyn Error>> {
     let root = store
         .get(&Path::from("synthetic-delta/root"))
@@ -642,6 +660,17 @@ pub async fn resume_replay(
     target: &str,
     bad: bool,
 ) -> Result<(), Box<dyn Error>> {
+    resume_replay_observed(store, target, bad, |_| {}).await?;
+    println!("REPLAY-RECOVERED");
+    Ok(())
+}
+
+async fn resume_replay_observed(
+    store: Arc<dyn ObjectStore>,
+    target: &str,
+    bad: bool,
+    mut observe: impl FnMut(&'static str),
+) -> Result<(), Box<dyn Error>> {
     let path = format!("synthetic-delta/{target}");
     let reopened = Db::open(path.clone(), store.clone()).await?;
     assert_eq!(
@@ -652,6 +681,7 @@ pub async fn resume_replay(
         reopened.get(b"value").await?.as_deref(),
         Some(b"27".as_slice())
     );
+    observe("restore");
     replay_trailing(&store, "synthetic-delta", &reopened, bad, false).await?;
     reopened.close().await?;
     let writable = Db::open(path.clone(), store.clone()).await?;
@@ -665,6 +695,7 @@ pub async fn resume_replay(
         writable.get(b"_meta/applied_cut").await?.as_deref(),
         Some(b"32".as_slice())
     );
+    observe("advance");
     let mut batch = WriteBatch::new();
     batch.put(
         b"value",
@@ -677,8 +708,12 @@ pub async fn resume_replay(
         check.get(b"value").await?.as_deref(),
         Some(b"37".as_slice())
     );
+    assert_eq!(
+        check.get(b"_meta/applied_cut").await?.as_deref(),
+        Some(b"32".as_slice())
+    );
     check.close().await?;
-    println!("REPLAY-RECOVERED");
+    observe("verify");
     Ok(())
 }
 
@@ -758,6 +793,51 @@ pub async fn paired_write(
 mod tests {
     use super::*;
     use slatedb::object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn guarded_replay_resumes_non_idempotent_increments_after_cut_27() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for cut in 25..=32 {
+            store
+                .put(
+                    &Path::from(format!("synthetic-delta/delta/{cut}")),
+                    "1".into(),
+                )
+                .await
+                .unwrap();
+        }
+        for target in [GUARDED_REPLAY_TARGET, "replay-negative"] {
+            let db = Db::open(format!("synthetic-delta/{target}"), store.clone())
+                .await
+                .unwrap();
+            let mut batch = WriteBatch::new();
+            batch.put(b"_meta/applied_cut", "27");
+            batch.put(b"value", "27");
+            db.write(batch)
+                .await
+                .unwrap()
+                .await_durable()
+                .await
+                .unwrap();
+            db.close().await.unwrap();
+        }
+        let mut phases = Vec::new();
+        guarded_resume_replay(store.clone(), |phase| phases.push(phase))
+            .await
+            .unwrap();
+        assert_eq!(phases, ["restore", "advance", "verify"]);
+        let mut rejected_phases = Vec::new();
+        let error = resume_replay_observed(store, "replay-negative", true, |phase| {
+            rejected_phases.push(phase)
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(rejected_phases, ["restore"]);
+        assert_eq!(
+            error.to_string(),
+            "negative-control: replayed increments produced 35 instead of 32"
+        );
+    }
 
     #[tokio::test]
     async fn guarded_write_verifies_each_layout_without_destructive_controls() {

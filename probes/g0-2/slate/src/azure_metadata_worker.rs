@@ -108,12 +108,20 @@ struct CrashPlan {
     recover: PhaseQuota,
     publish_journal: JournalBinding,
     recover_journal: JournalBinding,
-    point: Option<HybridPoint>,
+    point: Option<CrashPoint>,
     recover_copy: Option<CopyGrant>,
+    publish_copy: Option<CopyGrant>,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
+enum CrashPoint {
+    AfterCas,
+    MidApply,
+    SyntheticReplay,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HybridPoint {
     AfterCas,
     MidApply,
@@ -123,6 +131,7 @@ pub(crate) enum HybridPoint {
 pub(crate) enum CrashCase {
     Pure,
     Hybrid(HybridPoint),
+    SyntheticReplay,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -290,7 +299,7 @@ impl Workload {
                 | (Self::SyntheticWrite, 6 | 7)
                 | (Self::SyntheticDelta | Self::SyntheticHistory, 7)
                 | (Self::ColdPrepare | Self::ColdPure | Self::ColdHybrid, 8)
-                | (Self::CrashPublish | Self::CrashRecover, 4 | 5)
+                | (Self::CrashPublish | Self::CrashRecover, 4 | 5 | 9)
         )
     }
 
@@ -425,6 +434,10 @@ fn phase_limits(
         || [&crash.publish, &crash.recover]
             .iter()
             .any(|quota| quota.attempts == 0 || quota.body_bytes == 0)
+        || (grant.version == 9
+            && (crash.publish.attempts < 104
+                || crash.publish.body_bytes < 1099
+                || crash.recover.attempts < 8))
         || crash
             .publish
             .attempts
@@ -438,7 +451,10 @@ fn phase_limits(
     {
         return Err(refused());
     }
-    if let Some(copy) = &crash.recover_copy {
+    for copy in [&crash.recover_copy, &crash.publish_copy]
+        .into_iter()
+        .flatten()
+    {
         verify_copy(
             copy,
             &grant.run_id,
@@ -506,6 +522,11 @@ fn phase_limits(
 fn validate_synthetic_fields(bytes: &[u8], version: u8, preflight: bool) -> io::Result<()> {
     let fields: serde_json::Value = decode(bytes)?;
     let fields = fields.as_object().ok_or_else(refused)?;
+    if let Some(crash) = fields.get("crash").and_then(serde_json::Value::as_object) {
+        if crash.contains_key("publish_copy") != (version == 9) {
+            return Err(refused());
+        }
+    }
     if version == 8 {
         if [
             "copy",
@@ -762,11 +783,33 @@ impl Worker {
         }
 
         let crash_case = match (&grant.crash, grant.version) {
-            (Some(plan), 4) if plan.point.is_none() && plan.recover_copy.is_none() => {
+            (Some(plan), 4)
+                if plan.point.is_none()
+                    && plan.recover_copy.is_none()
+                    && plan.publish_copy.is_none() =>
+            {
                 Some(CrashCase::Pure)
             }
-            (Some(plan), 5) if plan.recover_copy.is_some() => {
-                Some(CrashCase::Hybrid(plan.point.ok_or_else(refused)?))
+            (Some(plan), 5)
+                if plan.recover_copy.is_some()
+                    && plan.publish_copy.is_none()
+                    && matches!(
+                        plan.point,
+                        Some(CrashPoint::AfterCas | CrashPoint::MidApply)
+                    ) =>
+            {
+                Some(CrashCase::Hybrid(match plan.point {
+                    Some(CrashPoint::AfterCas) => HybridPoint::AfterCas,
+                    Some(CrashPoint::MidApply) => HybridPoint::MidApply,
+                    _ => return Err(refused()),
+                }))
+            }
+            (Some(plan), 9)
+                if plan.point == Some(CrashPoint::SyntheticReplay)
+                    && plan.publish_copy.is_some()
+                    && plan.recover_copy.is_none() =>
+            {
+                Some(CrashCase::SyntheticReplay)
             }
             (None, 2 | 3 | 6 | 7 | 8) => None,
             _ => return Err(refused()),
@@ -920,6 +963,8 @@ impl Worker {
             deadline,
             copy: if workload == Workload::CrashRecover {
                 grant.crash.and_then(|plan| plan.recover_copy)
+            } else if workload == Workload::CrashPublish && grant.version == 9 {
+                grant.crash.and_then(|plan| plan.publish_copy)
             } else if matches!(workload, Workload::ColdPrepare | Workload::ColdHybrid) {
                 grant.cold_copy.map(|copy| CopyGrant {
                     directory: copy.directory,
@@ -1240,6 +1285,28 @@ pub(crate) mod tests {
         pub(crate) fn install_crash_workload(&self) -> Value {
             let grant = self.install_with_limits(60, 2048, 20 * 1024 * 1024, 2 * 1024 * 1024);
             self.crash_fixture(1024, 1024, 10 * 1024 * 1024, grant)
+        }
+
+        pub(crate) fn install_synthetic_crash_workload(&self) -> Value {
+            let mut grant = self.install_crash_workload();
+            let claims = self.directory.join(RUN);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&claims)
+                .unwrap();
+            let info = claims.metadata().unwrap();
+            grant["version"] = json!(9);
+            grant["crash"]["point"] = json!("synthetic-replay");
+            grant["crash"]["publish_copy"] = json!({"directory": claims, "device": info.dev(),
+                "inode": info.ino(), "max_bytes": 10 * 1024 * 1024});
+            let name = format!("launch-{WORKER}.preflight.json");
+            let mut record: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&name)).unwrap())
+                    .unwrap();
+            record["version"] = json!(9);
+            record["crash"] = grant["crash"].clone();
+            grant["preflight_sha256"] = json!(digest(&self.json(&name, &record)));
+            grant
         }
 
         pub(crate) fn install_hybrid_crash_workload(&self, point: &str) -> Value {
@@ -1681,6 +1748,107 @@ pub(crate) mod tests {
             .consume_crash(&recover, Workload::CrashRecover)
             .is_err());
         assert!(!fixture.directory.join("claim-crash-recovery").exists());
+    }
+
+    #[test]
+    fn synthetic_replay_copy_is_publisher_only_and_proof_bound() {
+        let fixture = Fixture::new();
+        let grant = fixture.install_synthetic_crash_workload();
+        let writer = fixture
+            .consume_crash(&grant, Workload::CrashPublish)
+            .unwrap();
+        assert!(writer.crash_case == Some(CrashCase::SyntheticReplay));
+        assert_eq!(writer.copy.unwrap().max_bytes, 10 * 1024 * 1024);
+        assert!(fixture
+            .consume_crash(&grant, Workload::CrashPublish)
+            .is_err());
+        let recovery = fixture.seal_fake_crash(&grant, -9);
+        let mut changed = recovery.clone();
+        changed["crash"]["publish_copy"]["max_bytes"] = json!(7);
+        assert!(fixture
+            .consume_crash(&changed, Workload::CrashRecover)
+            .is_err());
+        let worker = fixture
+            .consume_crash(&recovery, Workload::CrashRecover)
+            .unwrap();
+        assert!(worker.copy.is_none());
+        assert!(worker.crash_case == Some(CrashCase::SyntheticReplay));
+        assert!(fixture
+            .consume_crash(&recovery, Workload::CrashRecover)
+            .is_err());
+    }
+
+    #[test]
+    fn synthetic_replay_rejects_foreign_or_changed_copy_capabilities() {
+        let fixture = Fixture::new();
+        let original = fixture.install_synthetic_crash_workload();
+        let name = format!("launch-{WORKER}.preflight.json");
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(fixture.directory.join(&name)).unwrap()).unwrap();
+        for defect in [
+            "missing",
+            "zero",
+            "too-large",
+            "inode",
+            "wrong-point",
+            "hybrid-copy",
+            "old-version",
+            "publish-attempts",
+            "publish-body",
+            "recover-attempts",
+        ] {
+            let mut grant = original.clone();
+            match defect {
+                "missing" => {
+                    grant["crash"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("publish_copy");
+                }
+                "zero" => grant["crash"]["publish_copy"]["max_bytes"] = json!(0),
+                "too-large" => {
+                    grant["crash"]["publish_copy"]["max_bytes"] = json!(256 * 1024 * 1024 + 1)
+                }
+                "inode" => grant["crash"]["publish_copy"]["inode"] = json!(0),
+                "wrong-point" => grant["crash"]["point"] = json!("after-cas"),
+                "hybrid-copy" => {
+                    grant["crash"]["recover_copy"] = grant["crash"]["publish_copy"].clone()
+                }
+                "old-version" => grant["version"] = json!(5),
+                "publish-attempts" => grant["crash"]["publish"]["attempts"] = json!(103),
+                "publish-body" => grant["crash"]["publish"]["body_bytes"] = json!(1098),
+                "recover-attempts" => grant["crash"]["recover"]["attempts"] = json!(7),
+                _ => unreachable!(),
+            }
+            record["version"] = grant["version"].clone();
+            record["crash"] = grant["crash"].clone();
+            grant["preflight_sha256"] = json!(digest(&fixture.json(&name, &record)));
+            assert!(
+                fixture
+                    .consume_crash(&grant, Workload::CrashPublish)
+                    .is_err(),
+                "accepted {defect}"
+            );
+            fixture.unclaimed();
+        }
+    }
+
+    #[test]
+    fn synthetic_replay_accepts_exact_minimum_phase_limits() {
+        let fixture = Fixture::new();
+        let mut grant = fixture.install_synthetic_crash_workload();
+        grant["crash"]["publish"]["attempts"] = json!(104);
+        grant["crash"]["publish"]["body_bytes"] = json!(1099);
+        grant["crash"]["recover"]["attempts"] = json!(8);
+        grant["crash"]["recover"]["body_bytes"] = json!(1);
+        let name = format!("launch-{WORKER}.preflight.json");
+        let mut record: Value =
+            serde_json::from_slice(&std::fs::read(fixture.directory.join(&name)).unwrap()).unwrap();
+        record["crash"] = grant["crash"].clone();
+        grant["preflight_sha256"] = json!(digest(&fixture.json(&name, &record)));
+        fixture
+            .consume_crash(&grant, Workload::CrashPublish)
+            .unwrap();
     }
 
     #[test]

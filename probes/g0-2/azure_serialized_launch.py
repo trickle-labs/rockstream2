@@ -15,7 +15,9 @@ from types import SimpleNamespace
 from azure_cutoff_witness import private_bytes
 from azure_empty_group_watchdog import Refused
 from azure_metadata_admission import (
-    COLD_IDLE_SECONDS, COLD_PREPARE_MIN_BYTES, cold_plan_options, crash_options, issue_grant, layout_copy_options, pin_cold_copy, pin_empty_journal, prepare,
+    COLD_IDLE_SECONDS, COLD_PREPARE_MIN_BYTES, SYNTHETIC_CRASH_POINT, SYNTHETIC_CRASH_REPLAY_GETS,
+    cold_plan_options, crash_copy_key, crash_options,
+    crash_version, issue_grant, layout_copy_options, pin_cold_copy, pin_empty_journal, pin_layout_copy, prepare,
     seal_cold_readers, seal_crash_recovery, seal_synthetic_readers, synthetic_plan_options,
 )
 from azure_preflight import Inconclusive, read_json, require
@@ -284,10 +286,15 @@ def validate_recovery_output(output, crash, journal, timeout):
     phases = ("restore", "advance", "verify")
     width = 1 + len(HTTP_CLASSES)
     lines = evidence_lines(output, 2 + len(phases) * width, max_bytes=16384)
-    hybrid = "point" in crash
-    expected = "HYBRID" if hybrid else "PURE"
-    require(lines[0] == f"{expected}-W1G-RECOVERED visible=3 progressed=4 retained=4\n",
-            "invalid W1-G recovery marker")
+    synthetic = crash.get("point") == SYNTHETIC_CRASH_POINT
+    hybrid = "recover_copy" in crash
+    if synthetic:
+        require(not hybrid, "synthetic replay recovery cannot copy")
+        marker = "SYNTHETIC-REPLAY-RECOVERED resumed=27 completed=32 writable=37\n"
+    else:
+        layout = "HYBRID" if hybrid else "PURE"
+        marker = f"{layout}-W1G-RECOVERED visible=3 progressed=4 retained=4\n"
+    require(lines[0] == marker, "invalid crash recovery marker")
     summary = ordered_fields(lines[1], "W1G-RECOVERY-MEASUREMENT", ("elapsed_us", "copied_logical_bytes"))
     elapsed = unsigned_counter(summary["elapsed_us"])
     copied = unsigned_counter(summary["copied_logical_bytes"])
@@ -320,13 +327,17 @@ def validate_recovery_output(output, crash, journal, timeout):
             and all(all_rows[phase]["get"]["status_2xx"] > 0 for phase in ("restore", "verify"))
             and all_rows["advance"]["put"]["status_2xx"] > 0,
             "recovery lacks bounded phase time or successful reads and writes")
+    if synthetic:
+        require(all_rows["advance"]["get"]["status_2xx"] >= SYNTHETIC_CRASH_REPLAY_GETS,
+                "synthetic replay lacks all trailing delta reads")
     copy_attempts = sum(all_rows[phase]["copy"]["attempts"] for phase in phases)
     copy_successes = sum(all_rows[phase]["copy"]["status_2xx"] for phase in phases)
     if hybrid:
         require(copied <= crash["recover_copy"]["max_bytes"] and (not copied or copy_successes > 0),
                 "invalid hybrid recovery copy bytes")
     else:
-        require(copied == 0 and copy_attempts == 0, "unexpected pure recovery copy")
+        require(copied == 0 and copy_attempts == 0,
+                "unexpected synthetic recovery copy" if synthetic else "unexpected pure recovery copy")
     limits = crash["recover"]
     attempts = sum(breakdown[phase]["http_attempts"] for phase in phases)
     request_bytes = sum(breakdown[phase]["request_body_declared_bytes"] for phase in phases)
@@ -334,12 +345,16 @@ def validate_recovery_output(output, crash, journal, timeout):
     writes = sum(breakdown[phase]["known_mutation_attempts"] for phase in phases)
     require(attempts <= limits["attempts"] and request_bytes <= limits["body_bytes"] and response_bytes < 2**64,
             "recovery HTTP evidence exceeds its bounds")
+    journal_cap = attempts if synthetic else limits["attempts"]
     require(journal.get("state") == "unresolved" and journal["files"] == 1
-            and 0 < writes <= journal["attempts"] == journal["unresolved"] <= limits["attempts"],
+            and 0 < writes <= journal["attempts"] == journal["unresolved"] <= journal_cap,
             "recovery journal does not cover the observed mutations")
-    return {"elapsed_us": elapsed, "copied_logical_bytes": copied, "http_attempts": attempts,
-            "request_body_declared_bytes": request_bytes, "response_body_consumed_bytes": response_bytes,
-            "known_mutation_attempts": writes, "phases": breakdown}
+    result = {"elapsed_us": elapsed, "copied_logical_bytes": copied, "http_attempts": attempts,
+              "request_body_declared_bytes": request_bytes, "response_body_consumed_bytes": response_bytes,
+              "known_mutation_attempts": writes, "phases": breakdown}
+    if synthetic:
+        result.update(resumed_cut=27, completed_cut=32, writable_value=37)
+    return result
 
 
 def captured_stdout(result, path, expected=None):
@@ -357,35 +372,65 @@ def captured_stdout(result, path, expected=None):
     return output
 
 
-def launch_crash(spec, packet, now, verify_executable, expires_unix):
+def launch_crash(spec, packet, now, verify_executable, expires_unix, bindings=None):
     crash = spec["crash"]
     deadline = time.monotonic() + (expires_unix - now().timestamp())
 
-    def run(role, payload, journal, evidence):
+    def remaining_time():
         remaining = min(deadline - time.monotonic(), expires_unix - now().timestamp())
         require(0 < remaining <= spec["timeout"], "crash phase handoff expired")
-        return supervise(journal, spec["run_id"], [spec["binary"], CRASH_COMMANDS[role]], remaining,
-                         evidence_directory=evidence, evidence_limit=EVIDENCE_BYTES_PER_STREAM, handoff=payload,
-                         verify_executable=verify_executable, absolute_deadline=deadline)
+        return remaining
 
-    result = {"publish": run("publish", packet, spec["journal_directory"], spec["evidence_directory"]),
-              "measurement": {"state": "inconclusive"}}
+    def check_bound(role):
+        if bindings is not None:
+            verify_phase_directory(bindings[role + "_journal"])
+            verify_phase_directory(bindings[role + "_evidence"])
+            if role == "publish":
+                verify_phase_directory(bindings["publish_copy"])
+
+    def run(role, payload, journal, evidence):
+        def verify_phase():
+            verify_executable()
+            check_bound(role)
+            remaining_time()
+
+        check_bound(role)
+        return supervise(journal, spec["run_id"], [spec["binary"], CRASH_COMMANDS[role]], remaining_time(),
+                         evidence_directory=evidence, evidence_limit=EVIDENCE_BYTES_PER_STREAM, handoff=payload,
+                         verify_executable=verify_phase, absolute_deadline=deadline)
+
+    result = {"measurement": {"state": "inconclusive"}}
     try:
-        published = result["publish"]
+        published = run("publish", packet, spec["journal_directory"], spec["evidence_directory"])
+        result["publish"] = published
         if published["process"]["state"] != "killed_at_ready":
             return result
-        ready = captured_stdout(published, spec["evidence_directory"])
-        require(time.monotonic() < deadline, "crash deadline expired before recovery")
+        check_bound("publish")
+        ready = captured_stdout(published, spec["evidence_directory"], bindings and bindings["publish_evidence"])
+        remaining_time()
         recovery = seal_crash_recovery(packet, published, ready, now)
+        recovery_grant = json.loads(recovery)
+        if bindings is not None:
+            proof = recovery_grant.get("proof_sha256")
+            journal = bindings["recover_journal"]
+            require(isinstance(proof, str) and re.fullmatch(r"[0-9a-f]{64}", proof)
+                    and recovery_grant == {**json.loads(packet), "role": "recover", "proof_sha256": proof,
+                                           **{f"journal_{name}": value for name, value in journal.items()}},
+                    "synthetic crash recovery handoff differs from verified publisher")
+        recovery_time = remaining_time()
         recovered = run("recover", recovery, crash["journal_directory"], crash["evidence_directory"])
         result["recover"] = recovered
         if recovered["process"]["state"] != "exited":
             return result
-        output = captured_stdout(recovered, crash["evidence_directory"])
-        totals = validate_recovery_output(output, json.loads(recovery)["crash"], recovered["journal"], spec["timeout"])
+        check_bound("recover")
+        output = captured_stdout(recovered, crash["evidence_directory"], bindings and bindings["recover_evidence"])
+        if bindings is not None:
+            remaining_time()
+        totals = validate_recovery_output(output, recovery_grant["crash"], recovered["journal"],
+                                          recovery_time if bindings is not None else spec["timeout"])
         result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest(),
                                  "recovery": totals}
-    except (Inconclusive, OSError, ValueError):
+    except (Inconclusive, Refused, OSError, ValueError):
         return result
     return result
 
@@ -555,16 +600,30 @@ def launch(spec, now):
         require(os.path.realpath(copy_directory) not in {
             os.path.realpath(spec[name]) for name in ("trial_directory", "evidence_directory")
         }, "worker copy claims directory must be separate")
+    crash_bindings = None
     if "crash" in spec:
         crash = spec["crash"]
         crash_options(crash, spec["run_id"])
         directories = [spec[name] for name in ("trial_directory", "registration_directory", "allocation_directory",
                                                 "journal_directory", "evidence_directory")]
         directories += [crash["journal_directory"], crash["evidence_directory"]]
-        if "point" in crash:
-            copy_path = os.path.realpath(crash["recover_copy"]["directory"])
-            require(copy_path not in {os.path.realpath(os.path.dirname(spec[name])) for name in ("sas_file", "binary")},
-                    "recovery copy claims directory must be separate from private inputs")
+        version = crash_version(crash)
+        copy_key = crash_copy_key(version)
+        if copy_key is not None:
+            copy_path = os.path.realpath(crash[copy_key]["directory"])
+            inputs = [os.path.dirname(spec[name]) for name in ("sas_file", "binary")]
+            require(copy_path not in set(map(os.path.realpath, inputs)),
+                    "crash copy claims directory must be separate from private inputs")
+            if version == 9:
+                crash_bindings = {"publish_copy": pin_layout_copy(crash[copy_key], spec["run_id"], (*directories, *inputs))}
+                for role, settings in (("publish", spec), ("recover", crash)):
+                    for name in ("journal", "evidence"):
+                        path = settings[f"{name}_directory"]
+                        require(isinstance(path, str) and os.path.isabs(path) and os.path.normpath(path) == path,
+                                "invalid synthetic crash phase directory")
+                        crash_bindings[f"{role}_{name}"] = pin_empty_journal(path)
+                require(len({(value["device"], value["inode"]) for value in crash_bindings.values()}) == len(crash_bindings),
+                        "synthetic crash phase directories must be separate")
             directories.append(copy_path)
         require(len(set(map(os.path.realpath, directories))) == len(directories),
                 "crash phase directories must be separate")
@@ -589,11 +648,18 @@ def launch(spec, now):
         require(grant.get("version") == 6 and grant.get("synthetic") == spec["synthetic"]
                 and "copy" not in grant and "crash" not in grant, "synthetic grant differs from selection")
     if "crash" in spec:
-        require(grant["version"] == (5 if "point" in crash else 4)
-                and grant["crash"].get("point") == crash.get("point"), "crash grant differs from selected point")
-        if "point" in crash:
-            require(all(grant["crash"]["recover_copy"][name] == crash["recover_copy"][name]
-                        for name in ("directory", "max_bytes")), "crash grant differs from selected copy bound")
+        require(grant["version"] == version and grant["crash"].get("point") == crash.get("point"),
+                "crash grant differs from selected point")
+        if copy_key is not None:
+            require(all(grant["crash"][copy_key][name] == crash[copy_key][name] for name in ("directory", "max_bytes")),
+                    "crash grant differs from selected copy bound")
+        if crash_bindings is not None:
+            expected_crash = {name: crash[name] for name in ("point", "publish", "recover")}
+            expected_crash.update({name: crash_bindings[name] for name in ("publish_journal", "recover_journal", "publish_copy")})
+            require(grant.get("role") == "publish" and grant["crash"] == expected_crash
+                    and all(grant.get(f"journal_{name}") == value for name, value in crash_bindings["publish_journal"].items())
+                    and not {"copy", "synthetic", "proof_sha256"}.intersection(grant),
+                    "synthetic crash grant differs from selected bindings")
 
     def verify_executable():
         require(binary_identity(binary, expected) == original, "probe binary changed before launch")
@@ -603,7 +669,7 @@ def launch(spec, now):
     if staged is not None:
         return launch_staged(spec, packet, now, verify_executable, frozen, evidence, remaining, staged, cold_copy)
     if "crash" in spec:
-        return launch_crash(spec, packet, now, verify_executable, expires_unix)
+        return launch_crash(spec, packet, now, verify_executable, expires_unix, crash_bindings)
     if synthetic:
         command = "azure-synthetic-write-worker"
     elif layout:

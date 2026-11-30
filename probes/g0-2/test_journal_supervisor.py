@@ -114,6 +114,27 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertFalse(handoff_matches(json.dumps(invalid).encode(), command))
 
+    def test_synthetic_crash_handoff_requires_publisher_copy_and_exact_version(self):
+        publish, recover = "azure-crash-publish-worker", "azure-crash-recover-worker"
+        copy = {"directory": f"/private/{self.run_id}", "device": 1, "inode": 2, "max_bytes": 16}
+        crash = {"publish": {}, "recover": {}, "publish_journal": {}, "recover_journal": {},
+                 "point": "synthetic-replay", "publish_copy": copy}
+        grant = {"version": 9, "role": "publish", "run_id": self.run_id, "crash": crash}
+        self.assertTrue(handoff_matches(json.dumps(grant).encode(), publish))
+        self.assertTrue(handoff_matches(json.dumps({**grant, "role": "recover", "proof_sha256": "a" * 64}).encode(), recover))
+        for invalid, command in (
+            ({**grant, "version": 4}, publish),
+            ({**grant, "version": 5}, publish),
+            ({**grant, "role": "recover"}, recover),
+            ({**grant, "crash": {**crash, "recover_copy": copy}}, publish),
+            ({**grant, "crash": {**crash, "publish_copy": None}}, publish),
+            ({**grant, "crash": {**crash, "point": "mid-apply"}}, publish),
+            ({**grant, "crash": {**crash, "publish_copy": {**copy, "max_bytes": True}}}, publish),
+            (grant, "azure-serialized-worker"),
+        ):
+            with self.subTest(version=invalid["version"], command=command):
+                self.assertFalse(handoff_matches(json.dumps(invalid).encode(), command))
+
     def test_synthetic_handoff_is_fixed_and_excludes_other_workloads(self):
         command = "azure-synthetic-write-worker"
         grant = {"version": 6, "synthetic": "paired-write"}

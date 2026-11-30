@@ -560,10 +560,11 @@ class AzureSerializedLaunchTests(unittest.TestCase):
                                  hashlib.sha256(output["history"]).hexdigest())
 
     @staticmethod
-    def recovery_output(hybrid=False, wrong_marker=False):
+    def recovery_output(hybrid=False, wrong_marker=False, synthetic=False):
         layout = "HYBRID" if hybrid and not wrong_marker else "PURE"
-        rows = [f"{layout}-W1G-RECOVERED visible=3 progressed=4 retained=4",
-                f"W1G-RECOVERY-MEASUREMENT elapsed_us=17 copied_logical_bytes={9 if hybrid else 0}"]
+        marker = "SYNTHETIC-REPLAY-RECOVERED resumed=27 completed=32 writable=37" if synthetic and not wrong_marker else (
+            f"{layout}-W1G-RECOVERED visible=3 progressed=4 retained=4")
+        rows = [marker, f"W1G-RECOVERY-MEASUREMENT elapsed_us=17 copied_logical_bytes={9 if hybrid else 0}"]
         phases = {}
         for phase, duration in (("restore", 4), ("advance", 6), ("verify", 7)):
             rows.append(f"RECOVERY-PHASE phase={phase} elapsed_us={duration}")
@@ -571,6 +572,8 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
                 attempts = int((kind == "get" and phase in ("restore", "verify")) or (kind == "put" and phase == "advance")
                                or (kind == "copy" and hybrid and phase == "restore"))
+                if synthetic and phase == "advance" and kind == "get":
+                    attempts = 5
                 sent = 4 if kind == "put" and phase == "advance" else 0
                 received = 3 if kind == "get" and phase == "verify" else 0
                 phase_attempts += attempts
@@ -590,6 +593,9 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         totals = {"elapsed_us": 17, "copied_logical_bytes": 9 if hybrid else 0, "http_attempts": 4 if hybrid else 3,
                   "request_body_declared_bytes": 4, "response_body_consumed_bytes": 3,
                   "known_mutation_attempts": 2 if hybrid else 1, "phases": phases}
+        if synthetic:
+            totals["http_attempts"] = 8
+            totals.update(resumed_cut=27, completed_cut=32, writable_value=37)
         return ("\n".join(rows) + "\n").encode(), totals
 
     def test_recovery_output_checks_order_bounds_success_and_journal_coverage(self):
@@ -643,32 +649,37 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         recover_evidence = self.root / "recover-evidence"
         recover_journal.mkdir(mode=0o700)
         recover_evidence.mkdir(mode=0o700)
+        synthetic = point == "synthetic-replay"
         limits = {"attempts": 10, "body_bytes": 64}
-        self.spec["crash"] = {"publish": limits, "recover": limits,
+        publish_limits = {"attempts": 104, "body_bytes": 1099} if synthetic else limits
+        self.spec["crash"] = {"publish": publish_limits, "recover": limits,
                               "journal_directory": str(recover_journal), "evidence_directory": str(recover_evidence)}
         bound_recover_journal = {"directory": str(recover_journal), "device": recover_journal.stat().st_dev,
                                  "inode": recover_journal.stat().st_ino}
         publish_journal = Path(self.spec["journal_directory"])
-        frozen = {"publish": limits, "recover": limits, "recover_journal": bound_recover_journal,
+        frozen = {"publish": publish_limits, "recover": limits, "recover_journal": bound_recover_journal,
                   "publish_journal": {"directory": str(publish_journal), "device": publish_journal.stat().st_dev,
                                       "inode": publish_journal.stat().st_ino}}
+        copy_key = "publish_copy" if synthetic else "recover_copy"
         if point is not None:
             copy = self.root / self.run
             copy.mkdir(mode=0o700)
             options = {"directory": str(copy), "max_bytes": 4096}
-            self.spec["crash"].update(point=point, recover_copy=options)
+            self.spec["crash"].update(point=point, **{copy_key: options})
             frozen.update(point="mid-apply" if expected_error else point,
-                          recover_copy={**options, "device": copy.stat().st_dev, "inode": copy.stat().st_ino})
+                          **{copy_key: {**options, "device": copy.stat().st_dev, "inode": copy.stat().st_ino}})
         packet = json.dumps({**json.loads(self.packet), **self.spec["anchor"],
-                             "version": 4 if point is None else 5, "role": "publish",
+                             "version": 9 if synthetic else 4 if point is None else 5, "role": "publish",
                              "run_id": self.run, "worker_id": self.worker,
                              "allocation_directory": self.spec["allocation_directory"],
                              "journal_directory": self.spec["journal_directory"],
-                             "sas_file": self.spec["sas_file"], "crash": frozen}).encode()
+                             "sas_file": self.spec["sas_file"], "crash": frozen,
+                             "journal_device": publish_journal.stat().st_dev,
+                             "journal_inode": publish_journal.stat().st_ino}).encode()
         initial = Path(self.spec["allocation_directory"], f"grant-{self.worker}.json")
         initial.write_bytes(packet)
         initial.chmod(0o600)
-        recovery_stdout, totals = self.recovery_output(point is not None, wrong_marker)
+        recovery_stdout, totals = self.recovery_output(point is not None and not synthetic, wrong_marker, synthetic)
         self.binary.write_text(
             f"#!{sys.executable}\n"
             "import hashlib, json, os, pathlib, sys, time, uuid\n"
@@ -681,7 +692,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             "path = root / (run + '-' + str(uuid.uuid4()) + '.jsonl')\n"
             "with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as journal:\n"
             "    journal.write(json.dumps({'version':1,'event':'run','run_id':run})+'\\n')\n"
-            f"    for _ in range({totals['known_mutation_attempts']} if role == 'recover' else 1):\n"
+            f"    for _ in range({totals['known_mutation_attempts']} if role == 'recover' else {67 if synthetic else 1}):\n"
             "        entry = str(uuid.uuid4())\n"
             "        journal.write(json.dumps({'version':1,'event':'dispatch','id':entry,'method':'PUT',"
             "'path_sha256':'a'*64,'body_bytes':1})+'\\n')\n"
@@ -690,6 +701,8 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             "    journal.flush()\n"
             "    os.fsync(journal.fileno())\n"
             "if role == 'publish':\n"
+            "    if 'publish_copy' in grant['crash']:\n"
+            "        (pathlib.Path(grant['crash']['publish_copy']['directory']) / 'used-copy').touch()\n"
             "    os.write(1, b'READY\\n')\n"
             "    time.sleep(10)\n"
             "else:\n"
@@ -730,6 +743,31 @@ class AzureSerializedLaunchTests(unittest.TestCase):
 
     def test_hybrid_recovery_cannot_accept_pure_marker(self):
         self.exercise_crash_launch("mid-apply", wrong_marker=True)
+
+    def test_synthetic_replay_kills_publisher_and_verifies_recovery_marker(self):
+        self.exercise_crash_launch("synthetic-replay")
+        claims = Path(self.spec["crash"]["publish_copy"]["directory"])
+        self.assertTrue((claims / "used-copy").is_file())
+
+    def test_synthetic_replay_refuses_older_marker(self):
+        self.exercise_crash_launch("synthetic-replay", wrong_marker=True)
+
+    def test_synthetic_replay_recovery_rejects_bad_cut_value_copy_and_overreported_journal(self):
+        output, totals = self.recovery_output(synthetic=True)
+        limits = {"recover": {"attempts": 10, "body_bytes": 8}, "point": "synthetic-replay"}
+        journal = {"state": "unresolved", "files": 1, "attempts": 1, "unresolved": 1}
+        self.assertEqual(validate_recovery_output(output, limits, journal, 1), totals)
+        for before, after in ((b"resumed=27", b"resumed=26"), (b"completed=32", b"completed=33"),
+                              (b"writable=37", b"writable=38"), (b"copied_logical_bytes=0", b"copied_logical_bytes=1"),
+                              (b"class=copy attempts=0 request_body_declared_bytes=0 status_2xx=0",
+                               b"class=copy attempts=1 request_body_declared_bytes=0 status_2xx=1")):
+            with self.subTest(field=before), self.assertRaises(Inconclusive):
+                validate_recovery_output(output.replace(before, after, 1), limits, journal, 1)
+        with self.assertRaisesRegex(Inconclusive, "journal does not cover"):
+            validate_recovery_output(output, limits, {**journal, "attempts": 9, "unresolved": 9}, 1)
+        with self.assertRaisesRegex(Inconclusive, "trailing delta reads"):
+            validate_recovery_output(output.replace(b"attempts=5", b"attempts=4", 1).replace(
+                b"status_2xx=5", b"status_2xx=4", 1), limits, journal, 1)
 
     def test_hybrid_copy_alias_rejected_before_live_preparation(self):
         claims = self.root / self.run

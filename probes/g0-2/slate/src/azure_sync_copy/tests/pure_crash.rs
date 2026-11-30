@@ -8,8 +8,12 @@ use crate::{
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use slatedb::{
+    object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt},
+    Db,
+};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::process::ExitStatusExt,
@@ -58,6 +62,7 @@ fn fake_crash_worker_child() {
     let namespace = case.map(|case| match case {
         CrashCase::Pure => "pure-w1g-post-crash",
         CrashCase::Hybrid(_) => "hybrid-w1g-crash",
+        CrashCase::SyntheticReplay => "synthetic-replay-crash",
     });
     let state = std::path::PathBuf::from(std::env::var_os(STATE).unwrap());
     let blobs = if matches!(
@@ -207,6 +212,15 @@ fn digest(bytes: &[u8]) -> String {
 }
 
 fn journal_digest(directory: &Path, run: &str, root: &str, expected_publications: usize) -> String {
+    verified_journal(directory, run, root, expected_publications).0
+}
+
+fn verified_journal(
+    directory: &Path,
+    run: &str,
+    root: &str,
+    expected_publications: usize,
+) -> (String, usize) {
     let mut entries = fs::read_dir(directory).unwrap();
     let journal = entries.next().unwrap().unwrap();
     assert!(entries.next().is_none());
@@ -247,14 +261,24 @@ fn journal_digest(directory: &Path, run: &str, root: &str, expected_publications
         confirmed += 1;
     }
     assert_eq!(confirmed, expected_publications);
-    if expected_publications == 1 {
-        let attempts = records
-            .iter()
-            .filter(|row| row["event"] == "dispatch")
-            .count();
-        println!("FAKE-RECOVERY-JOURNAL attempts={attempts}");
+    let mut dispatches = BTreeSet::new();
+    let mut outcomes = BTreeSet::new();
+    for record in &records[1..] {
+        let id = record["id"].as_str().unwrap();
+        match record["event"].as_str().unwrap() {
+            "dispatch" => assert!(dispatches.insert(id)),
+            "outcome" => {
+                assert_eq!(record["state"], "ambiguous");
+                assert!(outcomes.insert(id));
+            }
+            event => panic!("unexpected journal event {event}"),
+        }
     }
-    digest(&bytes)
+    assert_eq!(dispatches, outcomes);
+    if expected_publications == 1 {
+        println!("FAKE-RECOVERY-JOURNAL attempts={}", dispatches.len());
+    }
+    (digest(&bytes), dispatches.len())
 }
 
 fn assert_recovery_records(output: &[u8], expected: &[u8]) {
@@ -423,6 +447,143 @@ fn admitted_hybrid_w1g_crashes_reopen_after_real_sigkill() {
     for point in [HybridPoint::AfterCas, HybridPoint::MidApply] {
         exercise_hybrid(point);
     }
+}
+
+#[test]
+fn admitted_synthetic_replay_resumes_after_real_sigkill() {
+    const NAMESPACE: &str = "synthetic-replay-crash/synthetic-delta";
+    const ROOT: &str = "synthetic-replay-crash/synthetic-delta/root";
+    const RECOVERED: &[u8] = b"SYNTHETIC-REPLAY-RECOVERED resumed=27 completed=32 writable=37\n";
+
+    let fixture = Fixture::new();
+    let grant = fixture.install_synthetic_crash_workload();
+    let run = grant["run_id"].as_str().unwrap();
+    let state = fixture.directory().join("synthetic-replay-fake-blobs.json");
+    let original = fixture.place_crash(&grant, Workload::CrashPublish);
+    let exit = kill_at_ready(spawn("publish", &original, &state));
+    let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
+    let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35);
+    assert!(writer_attempts >= 67);
+
+    let before: BTreeMap<String, Blob> =
+        serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    let namespace = format!("rockstream-g02-{run}/{NAMESPACE}");
+    let root_key = format!("rockstream-g02-{run}/{ROOT}");
+    let root = &before[&root_key];
+    assert_eq!(root.version, 35);
+    let checkpoint = std::str::from_utf8(&root.body)
+        .unwrap()
+        .strip_prefix("32:")
+        .unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(checkpoint).unwrap().to_string(),
+        checkpoint
+    );
+    assert_synthetic_snapshot(&before, &namespace, b"27", b"27");
+
+    let recovery = fixture.seal_observed_crash(&grant, exit, &writer_sha256);
+    let packet = fixture.place_crash(&recovery, Workload::CrashRecover);
+    let output = spawn("recover", &packet, &state)
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "synthetic recovery failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_recovery_records(&output.stdout, RECOVERED);
+    let recovery_journal = Path::new(recovery["journal_directory"].as_str().unwrap());
+    assert_ne!(writer_journal, recovery_journal);
+    assert_eq!(
+        verified_journal(writer_journal, run, ROOT, 35),
+        (writer_sha256, writer_attempts)
+    );
+    let (_, recovery_attempts) = verified_journal(recovery_journal, run, ROOT, 0);
+    let records = recovery_records(&output.stdout);
+    let mut reported_mutations = 0;
+    let mut successful_gets = 0;
+    for line in records[2..]
+        .iter()
+        .map(|line| std::str::from_utf8(line).unwrap())
+    {
+        let mut fields = line.split_ascii_whitespace().skip(3);
+        let Some(class) = fields.next().and_then(|field| field.strip_prefix("class=")) else {
+            continue;
+        };
+        let attempts = fields
+            .next()
+            .unwrap()
+            .strip_prefix("attempts=")
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        match class {
+            "put" | "delete" | "block" | "blocklist" => reported_mutations += attempts,
+            "copy" => assert_eq!(attempts, 0),
+            "get" => {
+                successful_gets += fields
+                    .nth(1)
+                    .unwrap()
+                    .strip_prefix("status_2xx=")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+            }
+            _ => {}
+        }
+    }
+    assert!(successful_gets >= 5);
+    assert_eq!(recovery_attempts, reported_mutations);
+    assert!(recovery_attempts >= 6);
+
+    let after: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    assert_eq!(after[&root_key].version, root.version);
+    assert_eq!(after[&root_key].body, root.body);
+    for cut in 1..=32 {
+        let key = format!("{namespace}/delta/{cut}");
+        assert_eq!(before[&key].body, b"1");
+        assert_eq!(before[&key].version, 1);
+        assert_eq!(after[&key].body, b"1");
+        assert_eq!(after[&key].version, 1);
+    }
+    assert_synthetic_snapshot(&after, &namespace, b"32", b"37");
+    println!("FAKE-SYNTHETIC-CRASH publisher={exit} recovery=0 writer_dispatches={writer_attempts} recovery_dispatches={recovery_attempts}");
+}
+
+fn assert_synthetic_snapshot(
+    blobs: &BTreeMap<String, Blob>,
+    namespace: &str,
+    applied_cut: &[u8],
+    value: &[u8],
+) {
+    // Load the persisted fake provider snapshot into a separate store. Opening the
+    // clone to inspect its WAL cannot change the evidence handed to recovery.
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let store = Arc::new(InMemory::new());
+        for (key, blob) in blobs {
+            store
+                .put(&ObjectPath::from(key.as_str()), blob.body.clone().into())
+                .await
+                .unwrap();
+        }
+        for (directory, expected_cut, expected_value) in [
+            ("index", b"24".as_slice(), b"24".as_slice()),
+            ("replay-interrupted", applied_cut, value),
+        ] {
+            let db = Db::open(format!("{namespace}/{directory}"), store.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                db.get("_meta/applied_cut").await.unwrap().as_deref(),
+                Some(expected_cut)
+            );
+            assert_eq!(
+                db.get("value").await.unwrap().as_deref(),
+                Some(expected_value)
+            );
+            db.close().await.unwrap();
+        }
+    });
 }
 
 fn run_staged_child(

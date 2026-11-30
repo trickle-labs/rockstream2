@@ -276,3 +276,18 @@ integration of these W1-G cases observed zero synchronous copy attempts. The
 separate nonempty copy fixture exercises copy completion and pending responses.
 The synthetic increments, recovery and resource measurements, and billed
 provider comparison require their own live runs.
+
+## Launch the Azure synthetic replay crash diagnostic
+
+Use the two-phase `crash` specification with `point` set to
+`synthetic-replay` and `publish_copy` set to the private UUID-named claims
+directory and `max_bytes` allowance. Keep that directory distinct from the
+journals and evidence directories. Freeze and budget copy work for the
+publisher. Recovery has no copy allowance.
+
+The publisher writes 32 increments and begins replay from its registered
+cut-24 checkpoint. After it durably applies cut 27, the supervisor kills
+and reaps the process. Recovery verifies the durable value and applied cut,
+continues from cut 28 through 32, then writes five more and reopens to
+verify 37. A repeated increment changes the expected result and fails the
+test. Use a distinct registered disposable run and leave cleanup armed.

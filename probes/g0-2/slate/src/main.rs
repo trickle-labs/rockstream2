@@ -533,6 +533,14 @@ async fn run_crash_worker(
             )
             .await
         }
+        (CrashCase::SyntheticReplay, Workload::CrashPublish) => {
+            let store = isolate_store(store, Path::from("synthetic-replay-crash"));
+            abort_on_sync_copy_fault(synthetic::guarded_replay_crash(store), copy_fatal, true).await
+        }
+        (CrashCase::SyntheticReplay, Workload::CrashRecover) => {
+            let store = isolate_store(store, Path::from("synthetic-replay-crash"));
+            synthetic::guarded_resume_replay(store, &mut observe).await
+        }
         _ => Err("invalid W1-G worker phase".into()),
     }?;
     if workload == Workload::CrashRecover {
