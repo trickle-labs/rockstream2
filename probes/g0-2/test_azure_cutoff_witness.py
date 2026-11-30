@@ -289,6 +289,27 @@ class CutoffWitnessTests(unittest.TestCase):
             self.invoke("after")
         self.assertEqual(self.transport.request.call_count, 1)
 
+    def test_failed_write_records_only_allowlisted_azure_error_code(self):
+        self.transport.getresponse.side_effect = [response(403, "AuthorizationPermissionMismatch")]
+        result = self.invoke("before")
+        self.assertEqual(result["result"], "inconclusive")
+        self.assertEqual(result["write"]["error_code"], "AuthorizationPermissionMismatch")
+        receipt = (self.directory / f"{RUN}.cutoff-before.json").read_text()
+        self.assertNotIn(self.sas, receipt)
+
+    def test_untrusted_or_duplicate_error_headers_are_not_recorded(self):
+        for headers in ([('x-ms-error-code', self.sas)],
+                        [('x-ms-error-code', 'AuthorizationFailure'),
+                         ('X-Ms-Error-Code', 'AuthenticationFailed')]):
+            reply = response(403)
+            reply.getheaders.return_value += headers
+            self.transport.getresponse.side_effect = [reply]
+            observed, _, _ = witness.blob_request(self.registration['config'], self.sas.encode(), 'PUT', 'diagnostic')
+            self.assertNotIn('error_code', observed)
+        self.transport.getresponse.side_effect = [response(200, 'AuthorizationFailure')]
+        observed, _, _ = witness.blob_request(self.registration['config'], self.sas.encode(), 'HEAD', 'diagnostic')
+        self.assertNotIn('error_code', observed)
+
 
 if __name__ == "__main__":
     unittest.main()

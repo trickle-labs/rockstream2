@@ -33,6 +33,11 @@ REQUEST_TIME = dt.timedelta(seconds=REQUEST_TIMEOUT_SECONDS)
 PHASE_TIME = 2 * REQUEST_TIME
 TOKEN_FIELDS = {"sp", "st", "se", "spr", "sv", "sr", "sig", "skoid", "sktid", "skt", "ske", "sks", "skv"}
 MAX_PRIVATE_BYTES = 65536
+AUTHORIZATION_ERRORS = frozenset({
+    "AuthenticationFailed", "AuthorizationFailure", "AuthorizationPermissionMismatch",
+    "AuthorizationServiceMismatch", "KeyBasedAuthenticationNotPermitted",
+    "QueryParameterSasMandatory", "UnauthorizedBlobOverwrite",
+})
 
 
 def uuid_text(value):
@@ -123,8 +128,11 @@ def blob_request(config, sas, method, key, etag=None):
             return values[0] if len(values) == 1 else None
 
         status = response.status
+        error_code = one_header("x-ms-error-code")
         observation.update(status=status, request_id=uuid_text(one_header("x-ms-request-id")),
-                           container_not_found=status == 404 and one_header("x-ms-error-code") == "ContainerNotFound")
+                           container_not_found=status == 404 and error_code == "ContainerNotFound")
+        if status == 403 and error_code in AUTHORIZATION_ERRORS:
+            observation["error_code"] = error_code
         observed_etag = one_header("etag") or ""
         strong_etag = observed_etag if re.fullmatch(r'"[!#-~]{1,510}"', observed_etag) else None
         return observation, strong_etag, one_header("content-length")
