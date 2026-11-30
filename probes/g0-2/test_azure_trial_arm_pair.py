@@ -24,6 +24,7 @@ class FakeArm:
         self.links = []
         self.failure = None
         self.publish_completes = True
+        self.bad_draft = False
         self.states = {}
 
     def call(self, method, path, *, body=None, with_location=False, **kwargs):
@@ -32,6 +33,8 @@ class FakeArm:
         if method == 'GET' and base.endswith(('/runbooks', '/schedules', '/jobSchedules')):
             return 200, json.dumps({'value': self.links if base.endswith('/jobSchedules') else []}).encode()
         if method == 'GET' and ('/draft/content' in base or base.endswith('/content')):
+            if self.bad_draft and '/draft/content' in base:
+                return 200, b'wrong source'
             return 200, self.sources[base.split('/draft/')[0].removesuffix('/content')]
         if method == 'GET' and '/runbooks/' in base:
             return 200, json.dumps({'properties': {'state':self.states.get(base, 'New')}}).encode()
@@ -162,6 +165,15 @@ class PairTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.invoke()
         self.assertEqual(len([m for m, _ in self.arm.calls if m != 'GET']), 3)
+
+    def test_wrong_draft_never_publishes_or_retries(self):
+        self.arm.bad_draft = True
+        with self.assertRaises(Inconclusive):
+            self.invoke()
+        self.assertEqual([m for m, _ in self.arm.calls if m != 'GET'], ['PUT', 'PUT'])
+        with self.assertRaises(FileExistsError):
+            self.invoke()
+        self.assertEqual(len([m for m, _ in self.arm.calls if m != 'GET']), 2)
 
 
 if __name__ == '__main__':
