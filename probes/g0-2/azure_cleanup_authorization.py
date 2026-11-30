@@ -37,7 +37,7 @@ def scoped_resource_id(value, prefix):
             and uuid_text(value[len(prefix):]), "invalid cleanup RBAC resource ID")
 
 
-def check_assignment(subscription, group, scope, principal_id, actions):
+def check_assignment(subscription, group, scope, principal_id, actions, data_actions=frozenset()):
     require(uuid_text(principal_id) == principal_id and isinstance(principal_id, str),
             "invalid cleanup principal ID")
     rows = cli_json(["az", "role", "assignment", "list", "--subscription", subscription,
@@ -70,10 +70,18 @@ def check_assignment(subscription, group, scope, principal_id, actions):
     require(isinstance(actual, list) and all(isinstance(action, str) for action in actual)
             and len(actual) == len(actions) and {action.casefold() for action in actual} == {
                 action.casefold() for action in actions}
-            and all(field(permission, key) == [] for key in ("notActions", "dataActions", "notDataActions")),
+            and all(field(permission, key) == [] for key in ("notActions", "notDataActions"))
+            and isinstance(field(permission, "dataActions"), list)
+            and len(field(permission, "dataActions")) == len(data_actions)
+            and all(isinstance(value, str) for value in field(permission, "dataActions"))
+            and {value.casefold() for value in field(permission, "dataActions")} == {
+                value.casefold() for value in data_actions},
             "cleanup role permissions differ from the exact actions")
-    return {"scope": scope, "principal_id": principal_id, "assignment_id": assignment_id,
-            "role_definition_id": role_id, "actions": sorted(actions)}
+    result = {"scope": scope, "principal_id": principal_id, "assignment_id": assignment_id,
+              "role_definition_id": role_id, "actions": sorted(actions)}
+    if data_actions:
+        result["data_actions"] = sorted(data_actions)
+    return result
 
 
 def observe_cleanup_authorization(config, plan):

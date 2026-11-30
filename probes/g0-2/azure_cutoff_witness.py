@@ -222,7 +222,8 @@ def capture_storage_registration(registration_dir, registration, now):
     return snapshots
 
 
-def before(directory, registration_dir, registration, plan, sas, binding, now):
+def before(directory, registration_dir, registration, plan, sas, binding, now,
+           sibling_plan=None, lease_probe_plan=None, sibling_lease=None):
     config = registration["config"]
     run_id = config["run_id"]
     snapshots = capture_storage_registration(registration_dir, registration, now)
@@ -231,9 +232,15 @@ def before(directory, registration_dir, registration, plan, sas, binding, now):
                    else check(config, snapshots, now()))
     if registration["version"] == 2:
         require(observation is not None, "trial observation unavailable")
+        require(isinstance(sibling_plan, dict) and isinstance(lease_probe_plan, dict)
+                and isinstance(sibling_lease, str), "sibling cleanup guard unavailable")
+        from azure_sibling_cleanup_readback import observe as observe_sibling_cleanup
+        sibling_guard = observe_sibling_cleanup(registration, plan, sibling_plan, sibling_lease, lease_probe_plan, now)
     snapshot_age = dt.timedelta(seconds=config["max_snapshot_age_seconds"])
     snapshot_expiry = min(timestamp(field(item, "captured_at")) + snapshot_age for item in snapshots.values())
     deadline = min(timestamp(receipt["valid_until"]), timestamp(registration["deadline"]), snapshot_expiry)
+    if registration["version"] == 2:
+        deadline = min(deadline, timestamp(sibling_guard["valid_until"]))
     require(receipt["result"] == "schedules_observed" and receipt["run_id"] == run_id
             and timestamp(receipt["observed_at"]) <= now() and now() + PHASE_TIME < deadline,
             "cleanup schedule observation is stale")
@@ -243,6 +250,7 @@ def before(directory, registration_dir, registration, plan, sas, binding, now):
     report = {"result": "inconclusive", "write": write, "schedules": receipt}
     if registration["version"] == 2:
         report["trial_observation"] = observation
+        report["sibling_cleanup_guard"] = sibling_guard
     if write["status"] == 201 and write["request_id"] and etag is not None and now() + REQUEST_TIME < deadline:
         read, same_etag, length = blob_request(config, sas, "HEAD", BEFORE_KEY, etag)
         report["read"] = read
@@ -281,7 +289,8 @@ def after(directory, registration, plan, sas, binding, job_name, now):
     return report
 
 
-def witness(phase, registration_dir, run_id, plan, sas_path, job_name, now):
+def witness(phase, registration_dir, run_id, plan, sas_path, job_name, now,
+            sibling_plan=None, lease_probe_plan=None, sibling_lease=None):
     registration = read_registration(registration_dir, run_id)
     config = registration["config"]
     validate_config(config)
@@ -301,7 +310,8 @@ def witness(phase, registration_dir, run_id, plan, sas_path, job_name, now):
         require((info.st_dev, info.st_ino) == (registration["directory_device"], registration["directory_inode"]),
                 "registration directory changed")
         if phase == "before":
-            report = before(directory, registration_dir, registration, plan, sas, binding, now)
+            report = before(directory, registration_dir, registration, plan, sas, binding, now,
+                            sibling_plan, lease_probe_plan, sibling_lease)
         else:
             report = after(directory, registration, plan, sas, binding, job_name, now)
         report.update(run_id=run_id, observed_at=stamp(now()), primary_endpoint=config["primary_blob_endpoint"])
@@ -319,10 +329,15 @@ def main():
     parser.add_argument("owner_plan")
     parser.add_argument("sas_file", help="path of the private disposable writer SAS file")
     parser.add_argument("job_name", nargs="?", help="exact scheduled Blob cutoff job resource name")
+    parser.add_argument("--sibling-plan", help="private independent sibling cleanup plan")
+    parser.add_argument("--lease-probe-plan", help="private completed lease-verification job plan")
     args = parser.parse_args()
     try:
         result = witness(args.phase, args.registration_directory, args.run_id, load_json(args.owner_plan),
-                         args.sas_file, args.job_name, lambda: dt.datetime.now(dt.timezone.utc))
+                         args.sas_file, args.job_name, lambda: dt.datetime.now(dt.timezone.utc),
+                         load_json(args.sibling_plan) if args.sibling_plan else None,
+                         load_json(args.lease_probe_plan) if args.lease_probe_plan else None,
+                         os.environ.get("ROCKSTREAM_G02_SIBLING_LEASE_ID"))
     except (Inconclusive, Refused, OSError, ValueError, OverflowError):
         result = {"result": "inconclusive"}
     print(json.dumps(result, sort_keys=True))

@@ -26,6 +26,35 @@ def response(status, error=None, etag=None, length=None, request_id=REQUEST):
 
 
 class CutoffWitnessTests(unittest.TestCase):
+    def test_v2_witness_records_fresh_sibling_guard_before_write(self):
+        registration = {**self.registration, 'version':2}
+        self.snapshots['account']['resource']['properties'].pop('immutableStorageWithVersioning')
+        effective = {'status':200, 'request_id':REQUEST, 'client_request_id':JOB,
+                     'container_immutability':False, 'account_immutability':'unknown'}
+        guard = {'result':'sibling_schedule_observed', 'run_id':RUN,
+                 'valid_until':stamp(self.now+dt.timedelta(minutes=2))}
+        with patch('azure_cutoff_witness.read_registration', return_value=registration), \
+             patch('azure_preflight.trial_container_observation', return_value=effective), \
+             patch('azure_sibling_cleanup_readback.observe', return_value=guard) as observe:
+            result = witness.witness('before', str(self.directory), RUN, self.plan, str(self.sas_path),
+                                     None, lambda:self.now, {}, {}, LEASE)
+        self.assertEqual(result['result'], 'before_witness_observed')
+        self.assertEqual(result['sibling_cleanup_guard'], guard)
+        self.assertEqual(observe.call_count, 1)
+        self.assertNotIn(LEASE, json.dumps(result))
+
+    def test_trial_missing_sibling_guard_refuses_before_write(self):
+        registration = {**self.registration, "version": 2}
+        receipt = {"result": "schedules_observed", "run_id": RUN,
+                   "valid_until": stamp(self.now + dt.timedelta(minutes=3)), "observed_at": stamp(self.now)}
+        with patch("azure_cutoff_witness.capture_storage_registration", return_value=self.snapshots), \
+             patch("azure_cutoff_witness.readback", return_value=receipt), \
+             patch("azure_cutoff_witness.check", return_value={"account_immutability":"unknown"}), \
+             patch("azure_cutoff_witness.blob_request") as dispatch:
+            with self.assertRaisesRegex(Inconclusive, "sibling cleanup guard"):
+                witness.before(None, str(self.directory), registration, self.plan, b"sas", {}, lambda: self.now)
+            dispatch.assert_not_called()
+
     def test_trial_missing_fresh_observation_refuses_before_any_write(self):
         registration = {**self.registration, "version": 2}
         receipt = {"result": "schedules_observed", "run_id": RUN,

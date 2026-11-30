@@ -124,6 +124,7 @@ class MetadataAdmissionTests(unittest.TestCase):
         self.prior.records["cutoff-before"]["trial_observation"] = {
             "status": 200, "request_id": RUN, "client_request_id": CURRENT,
             "container_immutability": False, "account_immutability": "unknown"}
+        self.prior.records["cutoff-before"]["sibling_cleanup_guard"] = {}
         sibling = self.prior.records["sibling-after"]
         sibling["binding"] = binding
         sibling["target_witness_sha256"] = {
@@ -137,7 +138,8 @@ class MetadataAdmissionTests(unittest.TestCase):
         self.prior.report_path.write_bytes(_encoded(self.trial_report))
         target = admission.validate_config(self.config)["container"]
         with patch("azure_metadata_admission.read_registration", side_effect=registration), \
-             patch("azure_metadata_admission.fetch", return_value={"value": [listed_target(target)]}):
+             patch("azure_metadata_admission.fetch", return_value={"value": [listed_target(target)]}), \
+             patch("azure_containment_evidence.check_sibling_cleanup_guard"):
             prepared = self.prepare()
         self.assertEqual(prepared.containment_sha256, hashlib.sha256(_encoded(self.trial_report)).hexdigest())
 
