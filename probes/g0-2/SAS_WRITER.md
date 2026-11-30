@@ -108,6 +108,14 @@ assumption of the allocation and journal. A failed or interrupted launch
 consumes the reservation. Leave the scheduled cleanup armed even if the
 worker exits successfully.
 
+Each admitted child starts in its own empty temporary working directory, which
+is also its `TMPDIR`. The owner report records peak process RSS on Linux and
+macOS, CPU time and supported process I/O counters. Scratch scans record
+filesystem-reported allocated blocks per inode during execution and after
+exit. Scans may miss short-lived files and exclude journals, captured
+output, files outside the scratch directory, and provider storage. A scan
+that exceeds its bounds yields an inconclusive scratch observation.
+
 The launcher checks the full ordered measurement, the connector counters
 and the journal count, which includes the deliberately withheld write. Raw
 bounded stdout and stderr stay in the private evidence directory. Live

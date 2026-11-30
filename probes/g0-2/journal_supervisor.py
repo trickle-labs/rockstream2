@@ -17,12 +17,14 @@ from contextlib import ExitStack
 from azure_cutoff_witness import private_bytes
 from azure_preflight import unique_object
 from journal_status import MAX_FILE_BYTES, Inconclusive, inspect, journal_names, uuid4
+from worker_resources import ScratchUsage, wait_with_resources
 
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_HANDOFF_BYTES = 4096
 HANDOFF_COMMANDS = {2: "azure-serialized-worker", 3: "azure-layout-worker", 6: "azure-synthetic-write-worker"}
 CRASH_COMMANDS = {"publish": "azure-crash-publish-worker", "recover": "azure-crash-recover-worker"}
 READY = b"READY\n"
+SCRATCH_SAMPLE_INTERVAL = 0.02
 
 
 def handoff_matches(packet, command):
@@ -84,7 +86,7 @@ def prepare_evidence(directory, journal_identity, stack):
     return fd, identity, files
 
 
-def drain_evidence(child, files, limit, deadline, kill_when_ready=False):
+def drain_evidence(child, files, limit, deadline, kill_when_ready=False, sample=None):
     counts = dict.fromkeys(files, 0)
     stdout = bytearray()
     killed = False
@@ -95,6 +97,11 @@ def drain_evidence(child, files, limit, deadline, kill_when_ready=False):
             remaining_time = deadline - time.monotonic()
             if remaining_time <= 0:
                 return "timeout"
+            if sample is not None:
+                sample()
+                remaining_time = min(deadline - time.monotonic(), SCRATCH_SAMPLE_INTERVAL)
+                if remaining_time <= 0:
+                    return "timeout"
             for key, _ in selected.select(remaining_time):
                 stream = key.data
                 room = limit - counts[stream]
@@ -203,23 +210,43 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
                     worker_limits["response_bytes_per_attempt"])
         try:
             source = subprocess.DEVNULL
+            scratch = None
+            cwd = None
             if handoff is not None:
                 source = stack.enter_context(tempfile.TemporaryFile(mode="w+b"))
                 source.write(handoff)
                 source.seek(0)
-                env = {"PATH": os.defpath}
+                cwd = os.path.realpath(stack.enter_context(tempfile.TemporaryDirectory(prefix="rockstream-g02-worker-")))
+                scratch = ScratchUsage(cwd)
+                env = {"PATH": os.defpath, "TMPDIR": cwd}
             sink = subprocess.PIPE if capture else subprocess.DEVNULL
             if verify_executable is not None:
                 verify_executable()
             if crash and time.monotonic() >= absolute_deadline:
                 raise Inconclusive("crash deadline expired")
-            child = subprocess.Popen(argv, stdin=source, stdout=sink, stderr=sink, env=env)
+            child = subprocess.Popen(argv, stdin=source, stdout=sink, stderr=sink, env=env, cwd=cwd)
         except (Inconclusive, OSError, ValueError):
             if capture:
                 result["evidence"] = {"state": "inconclusive", "reason": "writer_not_launched"}
             result["process"] = {"state": "launch_failed"}
             result["journal"] = {"state": "inconclusive", "reason": "writer_not_launched"}
             return result
+        next_sample = 0.0
+
+        def sample_scratch():
+            nonlocal next_sample
+            if time.monotonic() >= next_sample:
+                scratch.sample()
+                next_sample = time.monotonic() + SCRATCH_SAMPLE_INTERVAL
+
+        def wait_until(deadline):
+            if scratch is None:
+                return child.wait(timeout=max(0, deadline - time.monotonic()))
+            code, process_usage = wait_with_resources(child, deadline, sample=sample_scratch)
+            scratch.sample()
+            result["resources"] = {"process": process_usage, "scratch": scratch.report()}
+            return code
+
         stop_reason = None
         try:
             if capture:
@@ -228,9 +255,10 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
                 deadline = time.monotonic() + timeout
                 if crash:
                     deadline = min(absolute_deadline, deadline)
-                stop_reason = drain_evidence(child, outputs, evidence_limit, deadline, kill_when_ready)
+                stop_reason = drain_evidence(child, outputs, evidence_limit, deadline, kill_when_ready,
+                                             sample_scratch if scratch is not None else None)
                 if stop_reason in (None, "ready_killed"):
-                    code = child.wait(timeout=max(0, deadline - time.monotonic()))
+                    code = wait_until(deadline)
             else:
                 code = child.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -251,7 +279,7 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
                 result["journal"] = {"state": "not_inspected"}
                 return result
             try:
-                code = child.wait(timeout=5)
+                code = wait_until(time.monotonic() + 5)
             except (subprocess.TimeoutExpired, OSError):
                 result["process"] = {"state": "unreaped"}
                 result["journal"] = {"state": "not_inspected"}
