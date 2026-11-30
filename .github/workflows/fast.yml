@@ -43,3 +43,5 @@ jobs:
         run: rustup toolchain install 1.100.0 --profile minimal
       - name: Test the standalone storage probe
         run: cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml
+      - name: Run the local Silo smoke test
+        run: scripts/check-silo.sh
