@@ -20,11 +20,12 @@ class CheckAll(unittest.TestCase):
                 path = root / 'scripts' / name
                 path.write_text(stub)
                 path.chmod(0o755)
-            for name in ('cargo', 'npm'):
+            for name in ('cargo', 'python3'):
                 binary = root / 'bin' / name
                 binary.write_text(stub)
                 binary.chmod(0o755)
-            steps = ['npm run test:docs', 'npm run check:docs', 'check-fast.sh',
+            steps = ['python3 -B -m unittest discover -s tests -p docs_links_test.py',
+                     'python3 -B scripts/check_doc_links.py', 'check-fast.sh',
                      'cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml',
                      'check-silo.sh']
             for failure, expected in [('', steps)] + [(step, steps[:index + 1])

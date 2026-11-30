@@ -67,14 +67,21 @@ The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1
 
 ### G0.1 fast checks
 
-For local documentation link checks, install Node.js 20 or newer and run
-`npm ci --ignore-scripts` once, then `npm run test:docs` and
-`npm run check:docs`. The checker validates relative inline, resolved reference
-and image targets in tracked `.md` and `.markdown` files (case-insensitive)
-against tracked files and directories. It does not validate
-undefined references, fragments, root-relative links, external URLs, raw HTML
-links, Markdown semantics or contract consistency. Relative destinations with
-`&` are rejected as ambiguous. It is not yet a CI selection gate.
+For local documentation checks, install the official [Lychee 0.24.2
+release](https://github.com/lycheeverse/lychee/releases/tag/lychee-v0.24.2)
+and put its `lychee` executable on `PATH`. Use the arm64 or x86-64 macOS
+archive, or the arm64 or x86-64 Linux musl archive; the checker verifies the
+executable against the pinned release hashes. Then run
+`python3 -B -m unittest discover -s tests -p 'docs_links_test.py'` and
+`python3 -B scripts/check_doc_links.py`.
+
+The checker validates tracked local targets and supported Markdown/HTML anchor
+fragments offline. It isolates Lychee from repository configuration and fails
+on warnings, untracked or escaping paths, unsupported/text fragment formats,
+and ambiguous percent or glob paths. It limits each text file to 4 MiB, total text
+to 32 MiB, each subprocess output to 16 MiB and each subprocess to 30 seconds.
+External URLs, undefined references and semantic/contract consistency are not
+checked. It is not yet a CI selection gate.
 
 After that bootstrap, run `scripts/check-all.sh` for the complete local
 baseline, with disposable PostgreSQL, Docker and Silo prerequisites as
