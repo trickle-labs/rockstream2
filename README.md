@@ -124,7 +124,8 @@ currently local only.
 
 For a PR whose integration diff only modifies the existing W1-G kernel source,
 CI may skip the standalone storage probe when its reviewed dependency identities
-are unchanged. Unknown changes and dependency drift run it. A reviewer can add
+are unchanged. Unknown changes, dependency drift, invalid label data, a missing
+override label or an unavailable label lookup run it. A reviewer can add
 the `full-probe` label to request the probe. Verify the resulting Actions run
 was created after the label was added, tested the current integration revision,
 reported `Storage probe: run`, and passed both the probe tests and Silo smoke;

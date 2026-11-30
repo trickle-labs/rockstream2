@@ -134,18 +134,43 @@ class ProbeSelection(unittest.TestCase):
         self.commit()
         self.assertEqual(self.selected(), 'run')
 
-    def selection_step(self, event='pull_request', force='false', base=None):
+    def selection_step(self, event='pull_request', force='false', base=None,
+                       event_data='valid', label_lookup='present'):
         import os
         import re
         import textwrap
+        import json
         workflow = (ROOT / '.github/workflows/fast.yml').read_text()
         match = re.search(r'      - name: Select storage probe\n.*?        run: \|\n(.*?)(?=      - name:)', workflow, re.S)
         self.assertIsNotNone(match)
         script = textwrap.dedent(match.group(1))
         output = self.repo / 'output'
         output.write_text('')
+        event_path = self.repo / 'event.json'
+        labels = {'valid': [], 'full-label': [{'name': 'full-probe'}],
+                  'bad-label': [None], 'wrong-type': 'not-a-list'}
+        payload = {'pull_request': {'labels': labels[event_data]}} if event_data in labels else {'pull_request': {}}
+        event_path.write_text('{' if event_data == 'invalid-json' else json.dumps(payload))
+        bin_dir = self.repo / 'bin'
+        bin_dir.mkdir(exist_ok=True)
+        curl = bin_dir / 'curl'
+        curl.write_text('''#!/bin/sh
+case "$FAKE_LABEL_LOOKUP" in
+  present) printf '%s\\n' '{"name":"full-probe"}' ;;
+  missing) exit 22 ;;
+  timeout) exit 28 ;;
+  failure-with-json) printf '%s\\n' '{"name":"full-probe"}'; exit 22 ;;
+  malformed) printf '%s\\n' '{"name":null}' ;;
+  invalid-json) printf '%s\\n' '{' ;;
+  wrong-name) printf '%s\\n' '{"name":"other"}' ;;
+esac
+''')
+        curl.chmod(0o755)
         env = dict(os.environ, EVENT_NAME=event, FORCE_FULL=force, BASE_SHA=base or self.base,
-                   RUNNER_TEMP=str(self.repo), GITHUB_OUTPUT=str(output))
+                   RUNNER_TEMP=str(self.repo), GITHUB_OUTPUT=str(output),
+                   GITHUB_EVENT_PATH=str(event_path), GITHUB_API_URL='https://example.invalid',
+                   GITHUB_REPOSITORY='example/repository', FAKE_LABEL_LOOKUP=label_lookup,
+                   PATH=str(bin_dir) + os.pathsep + os.environ['PATH'])
         subprocess.run(['sh', '-e', '-c', script], cwd=self.repo, env=env,
                        capture_output=True, check=True)
         return output.read_text().strip()
@@ -163,6 +188,17 @@ class ProbeSelection(unittest.TestCase):
         self.assertEqual(self.selection_step(force='unexpected'), 'probe=run')
         self.assertEqual(self.selection_step(event='push'), 'probe=run')
         self.assertEqual(self.selection_step(base='missing-ref'), 'probe=run')
+        self.assertEqual(self.selection_step(event_data='missing'), 'probe=run')
+        self.assertEqual(self.selection_step(event_data='invalid-json'), 'probe=run')
+        self.assertEqual(self.selection_step(event_data='bad-label'), 'probe=run')
+        self.assertEqual(self.selection_step(event_data='wrong-type'), 'probe=run')
+        self.assertEqual(self.selection_step(event_data='full-label'), 'probe=run')
+        self.assertEqual(self.selection_step(label_lookup='missing'), 'probe=run')
+        self.assertEqual(self.selection_step(label_lookup='timeout'), 'probe=run')
+        self.assertEqual(self.selection_step(label_lookup='failure-with-json'), 'probe=run')
+        self.assertEqual(self.selection_step(label_lookup='malformed'), 'probe=run')
+        self.assertEqual(self.selection_step(label_lookup='invalid-json'), 'probe=run')
+        self.assertEqual(self.selection_step(label_lookup='wrong-name'), 'probe=run')
 
     def test_required_steps_and_final_check_are_wired(self):
         import re

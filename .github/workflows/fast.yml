@@ -57,7 +57,13 @@ jobs:
           selection=run
           if [ "$EVENT_NAME" = pull_request ] && [ "$FORCE_FULL" = false ] &&
              git show "$BASE_SHA:scripts/select-probe.py" > "$RUNNER_TEMP/select-probe.py" 2>/dev/null; then
-            selection=$(python3 "$RUNNER_TEMP/select-probe.py" "$BASE_SHA" HEAD) || selection=run
+            candidate=$(python3 "$RUNNER_TEMP/select-probe.py" "$BASE_SHA" HEAD) || candidate=run
+            if [ "$candidate" = skip ] &&
+               python3 -c 'import json,sys; p=json.load(open(sys.argv[1], encoding="utf-8")); x=p.get("pull_request", {}).get("labels"); sys.exit(not (isinstance(x,list) and all(isinstance(v,dict) and isinstance(v.get("name"),str) and v["name"] for v in x) and all(v["name"].casefold() != "full-probe" for v in x)))' "$GITHUB_EVENT_PATH" &&
+               label_json=$(curl --fail --silent --show-error --max-time 5 --max-filesize 65536 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/labels/full-probe") &&
+               printf '%s' "$label_json" | python3 -c 'import json,sys; x=json.load(sys.stdin); sys.exit(not (isinstance(x,dict) and x.get("name") == "full-probe"))'; then
+              selection=skip
+            fi
           fi
           case "$selection" in run|skip) ;; *) echo 'Invalid probe selection' >&2; exit 1 ;; esac
           echo "probe=$selection" >> "$GITHUB_OUTPUT"

@@ -18,8 +18,8 @@ DEPENDENCIES = {
     'scripts/check-dependencies.py': '80ff5a9a6e0d63da81615b2b612bed875afa7090',
     'scripts/check-cross-term.py': 'd9b864abe34af1719a1a1831ce1e84e72a9cf9be',
     'scripts/check-postgres.py': '37715ac9d6aa87852864f1ace52ad3873de9133b',
-    'tests': '5bae0ddce36dece1447cb6f89d963c470fbf771a',
-    '.github/workflows/fast.yml': '97aac5498152a620516ef6d7f7e846b8c5be59ed',
+    'tests': 'c2f7c3a87f10bc935d3ec3b9cfd096e1108d8923',
+    '.github/workflows/fast.yml': 'ca47df36360f7ba6f78163d34271839498759362',
 }
 
 
