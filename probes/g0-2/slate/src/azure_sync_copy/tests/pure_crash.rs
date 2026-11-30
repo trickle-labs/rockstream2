@@ -85,7 +85,7 @@ fn fake_crash_worker_child() {
         .unwrap();
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
-            run_crash_worker(store, phase, case, fatal),
+            run_crash_worker(store, phase, case, fatal, &metrics),
         )
         .await
         .expect("test crash worker deadline elapsed")
@@ -203,7 +203,34 @@ fn journal_digest(directory: &Path, run: &str, root: &str, expected_publications
         confirmed += 1;
     }
     assert_eq!(confirmed, expected_publications);
+    if expected_publications == 1 {
+        let attempts = records
+            .iter()
+            .filter(|row| row["event"] == "dispatch")
+            .count();
+        println!("FAKE-RECOVERY-JOURNAL attempts={attempts}");
+    }
     digest(&bytes)
+}
+
+fn assert_recovery_records(output: &[u8], expected: &[u8]) {
+    let records = recovery_records(output);
+    assert_eq!(records.len(), 2 + crate::http_metrics::CLASS_NAMES.len());
+    assert_eq!(records[0], expected);
+    let summary = std::str::from_utf8(records[1]).unwrap();
+    let elapsed_us = summary
+        .strip_prefix("W1G-RECOVERY-MEASUREMENT elapsed_us=")
+        .and_then(|row| row.strip_suffix(" copied_logical_bytes=0\n"))
+        .unwrap()
+        .parse::<u128>()
+        .unwrap();
+    assert!(elapsed_us > 0);
+    for (row, class) in records[2..].iter().zip(crate::http_metrics::CLASS_NAMES) {
+        assert!(row.starts_with(format!("RECOVERY HTTP_CLASS class={class} ").as_bytes()));
+    }
+    for row in records {
+        print!("{}", std::str::from_utf8(row).unwrap());
+    }
 }
 
 fn recovery_records(output: &[u8]) -> Vec<&[u8]> {
@@ -243,7 +270,7 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
         "recovery failed: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert_eq!(recovery_records(&output.stdout), [PURE_RECOVERED]);
+    assert_recovery_records(&output.stdout, PURE_RECOVERED);
     let recovered_journal = Path::new(journal["directory"].as_str().unwrap());
     journal_digest(recovered_journal, run, PURE_ROOT, 1);
     assert_eq!(
@@ -323,7 +350,7 @@ fn exercise_hybrid(point: HybridPoint) {
     );
     let recovery_journal = Path::new(recovery["journal_directory"].as_str().unwrap());
     assert_ne!(writer_journal, recovery_journal);
-    assert_eq!(recovery_records(&output.stdout), [HYBRID_RECOVERED]);
+    assert_recovery_records(&output.stdout, HYBRID_RECOVERED);
     journal_digest(recovery_journal, run, HYBRID_ROOT, 1);
     assert_eq!(hybrid_root(&state, run, 4), checkpoint);
 }

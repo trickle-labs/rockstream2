@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from azure_preflight import Inconclusive
-from azure_serialized_launch import launch, launch_crash, validate_layout_output, validate_metadata_output
+from azure_serialized_launch import launch, launch_crash, validate_layout_output, validate_metadata_output, validate_recovery_output
 import test_silo_smoke
 
 
@@ -153,6 +153,54 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             with self.subTest(changed=changed[-120:]), self.assertRaises((Inconclusive, ValueError)):
                 validate_layout_output(changed, 17)
 
+    @staticmethod
+    def recovery_output(hybrid=False, wrong_marker=False):
+        layout = "HYBRID" if hybrid and not wrong_marker else "PURE"
+        rows = [f"{layout}-W1G-RECOVERED visible=3 progressed=4 retained=4",
+                f"W1G-RECOVERY-MEASUREMENT elapsed_us=17 copied_logical_bytes={9 if hybrid else 0}"]
+        for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+            attempts = int(kind in ("get", "put") or (kind == "copy" and hybrid))
+            sent = 4 if kind == "put" else 0
+            received = 3 if kind == "get" else 0
+            rows.append(f"RECOVERY HTTP_CLASS class={kind} attempts={attempts} request_body_declared_bytes={sent} "
+                        f"status_2xx={attempts} status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 "
+                        f"response_content_length_advertised_bytes={received} response_body_consumed_bytes={received} "
+                        "response_body_errors=0 response_length_unknown=0")
+        totals = {"elapsed_us": 17, "copied_logical_bytes": 9 if hybrid else 0, "http_attempts": 3 if hybrid else 2,
+                  "request_body_declared_bytes": 4, "response_body_consumed_bytes": 3,
+                  "known_mutation_attempts": 2 if hybrid else 1}
+        return ("\n".join(rows) + "\n").encode(), totals
+
+    def test_recovery_output_checks_order_bounds_success_and_journal_coverage(self):
+        output, totals = self.recovery_output(hybrid=True)
+        limits = {"recover": {"attempts": 3, "body_bytes": 4}, "point": "mid-apply", "recover_copy": {"max_bytes": 9}}
+        journal = {"state": "unresolved", "files": 1, "attempts": 2, "unresolved": 2}
+        self.assertEqual(validate_recovery_output(output, limits, journal, 1), totals)
+        for changed in (
+            output.removesuffix(output.splitlines(keepends=True)[-1]),
+            output.replace(b"copied_logical_bytes=", b"unknown="),
+            output.replace(b"elapsed_us=17", b"elapsed_us=0"),
+            output.replace(b"elapsed_us=17", b"elapsed_us=1000001"),
+            output.replace(b"elapsed_us=17", b"elapsed_us=18446744073709551616"),
+            output.replace(b"copied_logical_bytes=9", b"copied_logical_bytes=10"),
+            output.replace(b"class=head", b"class=list"),
+            output.replace(b"get attempts=1", b"get attempts=2"),
+            output.replace(b"put attempts=1 request_body_declared_bytes=4 status_2xx=1",
+                           b"put attempts=0 request_body_declared_bytes=4 status_2xx=0"),
+            output.replace(b"request_body_declared_bytes=4", b"request_body_declared_bytes=5"),
+        ):
+            with self.subTest(changed=changed[40:120]), self.assertRaises((Inconclusive, ValueError)):
+                validate_recovery_output(changed, limits, journal, 1)
+        for changed in ({**journal, "files": 2}, {**journal, "attempts": 1, "unresolved": 1}):
+            with self.assertRaisesRegex(Inconclusive, "journal does not cover"):
+                validate_recovery_output(output, limits, changed, 1)
+        with self.assertRaisesRegex(Inconclusive, "exceeds its bounds"):
+            validate_recovery_output(output, {**limits, "recover": {"attempts": 2, "body_bytes": 4}}, journal, 1)
+        pure, _ = self.recovery_output()
+        with self.assertRaisesRegex(Inconclusive, "unexpected pure recovery copy"):
+            validate_recovery_output(pure.replace(b"copied_logical_bytes=0", b"copied_logical_bytes=1"),
+                                     {"recover": limits["recover"]}, journal, 1)
+
     def exercise_crash_launch(self, point=None, expected_error=None, wrong_marker=False):
         recover_journal = self.root / "recover-journal"
         recover_evidence = self.root / "recover-evidence"
@@ -183,8 +231,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         initial = Path(self.spec["allocation_directory"], f"grant-{self.worker}.json")
         initial.write_bytes(packet)
         initial.chmod(0o600)
-        name = b"PURE" if point is None or wrong_marker else b"HYBRID"
-        recovery_stdout = name + b"-W1G-RECOVERED visible=3 progressed=4 retained=4\n"
+        recovery_stdout, totals = self.recovery_output(point is not None, wrong_marker)
         self.binary.write_text(
             f"#!{sys.executable}\n"
             "import hashlib, json, os, pathlib, sys, time, uuid\n"
@@ -195,11 +242,14 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             "root = pathlib.Path(grant['journal_directory'])\n"
             "run = grant['run_id']\n"
             "path = root / (run + '-' + str(uuid.uuid4()) + '.jsonl')\n"
-            "entry = str(uuid.uuid4())\n"
             "with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as journal:\n"
-            "    for record in [{'version':1,'event':'run','run_id':run}, {'version':1,'event':'dispatch',"
-            "'id':entry,'method':'PUT','path_sha256':'a'*64,'body_bytes':1}, {'version':1,'event':'outcome',"
-            "'id':entry,'state':'ambiguous','status':201}]: journal.write(json.dumps(record)+'\\n')\n"
+            "    journal.write(json.dumps({'version':1,'event':'run','run_id':run})+'\\n')\n"
+            f"    for _ in range({totals['known_mutation_attempts']} if role == 'recover' else 1):\n"
+            "        entry = str(uuid.uuid4())\n"
+            "        journal.write(json.dumps({'version':1,'event':'dispatch','id':entry,'method':'PUT',"
+            "'path_sha256':'a'*64,'body_bytes':1})+'\\n')\n"
+            "        journal.write(json.dumps({'version':1,'event':'outcome','id':entry,'state':'ambiguous',"
+            "'status':201})+'\\n')\n"
             "    journal.flush()\n"
             "    os.fsync(journal.fileno())\n"
             "if role == 'publish':\n"
@@ -226,7 +276,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             self.assertEqual(result["measurement"], {"state": "inconclusive"})
             return
         self.assertEqual(result["measurement"], {"state": "observed",
-                         "stdout_sha256": hashlib.sha256(recovery_stdout).hexdigest()})
+                         "stdout_sha256": hashlib.sha256(recovery_stdout).hexdigest(), "recovery": totals})
         self.assertEqual((recover_evidence / "stdout.bin").read_bytes(), recovery_stdout)
 
     def test_crash_launch_kills_real_publisher_then_seals_and_launches_recovery(self):

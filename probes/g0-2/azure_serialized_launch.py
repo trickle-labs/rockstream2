@@ -23,6 +23,8 @@ from watchdog_schedule import pinned_directory
 MAX_INPUT = 65536
 MAX_BINARY = 256 * 1024 * 1024
 EVIDENCE_BYTES_PER_STREAM = 128 * 1024
+HTTP_CLASSES = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
+MUTATION_CLASSES = ("put", "delete", "copy", "block", "blocklist")
 FIELDS = {
     "registration_directory", "run_id", "plan", "trial_directory", "trial_run_id", "trial_plan",
     "currency", "timeout", "allocation_directory", "worker_id", "anchor", "budget", "journal_directory",
@@ -97,23 +99,32 @@ def validate_metadata_output(output):
     return put_attempts + 1
 
 
-def validate_layout_output(output, max_bytes):
-    require(len(output) <= 8192 and output.isascii(), "layout output exceeds the bounded ASCII record")
+def evidence_lines(output, count):
+    require(len(output) <= 8192 and output.isascii(), "HTTP evidence exceeds the bounded ASCII record")
     lines = output.decode("ascii").splitlines(keepends=True)
-    classes = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
-    require(len(lines) == len(classes) + 1 and all(line == " ".join(line.split()) + "\n" for line in lines),
-            "incomplete or noncanonical layout comparison")
+    require(len(lines) == count and all(line == " ".join(line.split()) + "\n" for line in lines),
+            "incomplete or noncanonical HTTP evidence")
+    return lines
+
+
+def http_class_rows(lines, label):
     keys = ("class", "attempts", "request_body_declared_bytes", "status_2xx", "status_4xx",
             "status_5xx", "status_other", "transport_errors", "response_content_length_advertised_bytes",
             "response_body_consumed_bytes", "response_body_errors", "response_length_unknown")
     measurements = {}
-    for kind, line in zip(classes, lines):
-        require(line.startswith("LAYOUT "), "unexpected layout record")
-        fields = ordered_fields(line.removeprefix("LAYOUT "), "HTTP_CLASS", keys)
-        require(fields["class"] == kind, "invalid layout HTTP class order")
+    for kind, line in zip(HTTP_CLASSES, lines):
+        require(line.startswith(label + " "), "unexpected HTTP class record")
+        fields = ordered_fields(line.removeprefix(label + " "), "HTTP_CLASS", keys)
+        require(fields["class"] == kind, "invalid HTTP class order")
         row = {key: unsigned_counter(fields[key]) for key in keys[1:]}
-        require(sum(row[key] for key in keys[3:8]) == row["attempts"], "layout HTTP outcomes differ")
+        require(sum(row[key] for key in keys[3:8]) == row["attempts"], "HTTP outcomes differ from attempts")
         measurements[kind] = row
+    return measurements
+
+
+def validate_layout_output(output, max_bytes):
+    lines = evidence_lines(output, len(HTTP_CLASSES) + 1)
+    measurements = http_class_rows(lines[:-1], "LAYOUT")
     puts = measurements["put"]
     # Four pure roots, one hybrid setup root, four hybrid updates and four deltas.
     require(measurements["get"]["status_2xx"] > 0 and measurements["head"]["status_2xx"] > 0
@@ -125,7 +136,40 @@ def validate_layout_output(output, max_bytes):
     copy = measurements["copy"]
     require(0 < copies == copy["status_2xx"] <= copy["attempts"]
             and 0 < logical_bytes <= max_bytes, "invalid layout copy totals")
-    return sum(measurements[kind]["attempts"] for kind in ("put", "delete", "copy", "block", "blocklist"))
+    return sum(measurements[kind]["attempts"] for kind in MUTATION_CLASSES)
+
+
+def validate_recovery_output(output, crash, journal, timeout):
+    lines = evidence_lines(output, len(HTTP_CLASSES) + 2)
+    hybrid = "point" in crash
+    expected = "HYBRID" if hybrid else "PURE"
+    require(lines[0] == f"{expected}-W1G-RECOVERED visible=3 progressed=4 retained=4\n",
+            "invalid W1-G recovery marker")
+    summary = ordered_fields(lines[1], "W1G-RECOVERY-MEASUREMENT", ("elapsed_us", "copied_logical_bytes"))
+    elapsed = unsigned_counter(summary["elapsed_us"])
+    copied = unsigned_counter(summary["copied_logical_bytes"])
+    rows = http_class_rows(lines[2:], "RECOVERY")
+    require(0 < elapsed <= timeout * 1_000_000
+            and rows["get"]["status_2xx"] > 0 and rows["put"]["status_2xx"] > 0,
+            "recovery lacks bounded elapsed time or successful reads and writes")
+    if hybrid:
+        require(copied <= crash["recover_copy"]["max_bytes"] and (not copied or rows["copy"]["status_2xx"] > 0),
+                "invalid hybrid recovery copy bytes")
+    else:
+        require(copied == 0 and rows["copy"]["attempts"] == 0, "unexpected pure recovery copy")
+    limits = crash["recover"]
+    attempts = sum(row["attempts"] for row in rows.values())
+    request_bytes = sum(row["request_body_declared_bytes"] for row in rows.values())
+    response_bytes = sum(row["response_body_consumed_bytes"] for row in rows.values())
+    writes = sum(rows[kind]["attempts"] for kind in MUTATION_CLASSES)
+    require(attempts <= limits["attempts"] and request_bytes <= limits["body_bytes"] and response_bytes < 2**64,
+            "recovery HTTP evidence exceeds its bounds")
+    require(journal.get("state") == "unresolved" and journal["files"] == 1
+            and 0 < writes <= journal["attempts"] == journal["unresolved"] <= limits["attempts"],
+            "recovery journal does not cover the observed mutations")
+    return {"elapsed_us": elapsed, "copied_logical_bytes": copied, "http_attempts": attempts,
+            "request_body_declared_bytes": request_bytes, "response_body_consumed_bytes": response_bytes,
+            "known_mutation_attempts": writes}
 
 
 def captured_stdout(result, path):
@@ -164,13 +208,9 @@ def launch_crash(spec, packet, now, verify_executable, expires_unix):
         if recovered["process"]["state"] != "exited":
             return result
         output = captured_stdout(recovered, crash["evidence_directory"])
-        journal = recovered["journal"]
-        expected = (b"HYBRID-W1G-RECOVERED" if "point" in crash else b"PURE-W1G-RECOVERED")
-        require(output == expected + b" visible=3 progressed=4 retained=4\n"
-                and journal.get("state") == "unresolved" and journal["files"] == 1
-                and 0 < journal["attempts"] == journal["unresolved"] <= crash["recover"]["attempts"],
-                "W1-G recovery evidence did not verify")
-        result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()}
+        totals = validate_recovery_output(output, json.loads(recovery)["crash"], recovered["journal"], spec["timeout"])
+        result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest(),
+                                 "recovery": totals}
     except (Inconclusive, OSError, ValueError):
         return result
     return result

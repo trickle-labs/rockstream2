@@ -369,8 +369,10 @@ async fn run_crash_worker(
     workload: azure_metadata_worker::Workload,
     case: azure_metadata_worker::CrashCase,
     copy_fatal: Arc<std::sync::atomic::AtomicBool>,
+    metrics: &http_metrics::HttpMetrics,
 ) -> Result<(), Box<dyn Error>> {
     use azure_metadata_worker::{CrashCase, HybridPoint, Workload};
+    let started = std::time::Instant::now();
     match (case, workload) {
         (CrashCase::Pure, Workload::CrashPublish) => {
             let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
@@ -400,7 +402,28 @@ async fn run_crash_worker(
             .await
         }
         _ => Err("invalid W1-G worker phase".into()),
+    }?;
+    if workload == Workload::CrashRecover {
+        let elapsed_us = started.elapsed().as_micros();
+        let copied = metrics.copied_logical_bytes();
+        let mut output = io::stdout().lock();
+        writeln!(
+            output,
+            "W1G-RECOVERY-MEASUREMENT elapsed_us={elapsed_us} copied_logical_bytes={copied}"
+        )?;
+        for (name, snapshot) in http_metrics::CLASS_NAMES
+            .into_iter()
+            .zip(metrics.class_snapshot())
+        {
+            writeln!(
+                output,
+                "RECOVERY {}",
+                http_metrics::format_class(name, snapshot)
+            )?;
+        }
+        output.flush()?;
     }
+    Ok(())
 }
 
 #[tokio::main]
@@ -461,6 +484,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         workload,
                         crash_case.ok_or("crash case missing from grant")?,
                         copy_fatal,
+                        &http_metrics,
                     )
                     .await
                 }
