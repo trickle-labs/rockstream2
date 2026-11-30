@@ -23,6 +23,11 @@ MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_HANDOFF_BYTES = 4096
 HANDOFF_COMMANDS = {2: "azure-serialized-worker", 3: "azure-layout-worker", 6: "azure-synthetic-write-worker"}
 CRASH_COMMANDS = {"publish": "azure-crash-publish-worker", "recover": "azure-crash-recover-worker"}
+SYNTHETIC_COMMANDS = {
+    "write": HANDOFF_COMMANDS[6],
+    "delta": "azure-synthetic-delta-reader",
+    "history": "azure-synthetic-history-reader",
+}
 READY = b"READY\n"
 SCRATCH_SAMPLE_INTERVAL = 0.02
 
@@ -35,6 +40,14 @@ def handoff_matches(packet, command):
     if not isinstance(grant, dict) or type(grant.get("version")) is not int:
         return False
     version = grant["version"]
+    if version == 7:
+        role = grant.get("synthetic_role")
+        return (isinstance(role, str) and SYNTHETIC_COMMANDS.get(role) == command
+                and isinstance(grant.get("synthetic_plan"), dict)
+                and ("proof_sha256" in grant) == (role in ("delta", "history"))
+                and not {"synthetic", "crash", "role", "copy"}.intersection(grant))
+    if {"synthetic_role", "synthetic_plan"}.intersection(grant):
+        return False
     if ("synthetic" in grant and (version != 6 or grant["synthetic"] != "paired-write")
             or version == 6 and "synthetic" not in grant):
         return False
@@ -173,7 +186,8 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
         result["journal"] = {"state": "inconclusive", "reason": "invalid_input"}
         return result
     if (handoff is None and (verify_executable is not None
-                             or len(argv) > 1 and argv[1] in (*HANDOFF_COMMANDS.values(), *CRASH_COMMANDS.values()))) or (handoff is not None and (
+                             or len(argv) > 1 and argv[1] in (*HANDOFF_COMMANDS.values(), *CRASH_COMMANDS.values(),
+                                                             *SYNTHETIC_COMMANDS.values()))) or (handoff is not None and (
                                 not isinstance(handoff, bytes) or not callable(verify_executable)
                                 or not 0 < len(handoff) <= MAX_HANDOFF_BYTES
                                 or not capture or worker_limits is not None
@@ -183,7 +197,9 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
         return result
     crash = handoff is not None and argv[1] in CRASH_COMMANDS.values()
     kill_when_ready = crash and argv[1] == CRASH_COMMANDS["publish"]
-    if crash and (type(absolute_deadline) not in (float, int) or not math.isfinite(absolute_deadline)
+    synthetic_pair = handoff is not None and json.loads(handoff)["version"] == 7
+    staged = crash or synthetic_pair
+    if staged and (type(absolute_deadline) not in (float, int) or not math.isfinite(absolute_deadline)
                   or absolute_deadline <= time.monotonic()):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_deadline"}
         return result
@@ -222,8 +238,8 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
             sink = subprocess.PIPE if capture else subprocess.DEVNULL
             if verify_executable is not None:
                 verify_executable()
-            if crash and time.monotonic() >= absolute_deadline:
-                raise Inconclusive("crash deadline expired")
+            if staged and time.monotonic() >= absolute_deadline:
+                raise Inconclusive("staged deadline expired")
             child = subprocess.Popen(argv, stdin=source, stdout=sink, stderr=sink, env=env, cwd=cwd)
         except (Inconclusive, OSError, ValueError):
             if capture:
@@ -253,7 +269,7 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
                 stack.callback(child.stdout.close)
                 stack.callback(child.stderr.close)
                 deadline = time.monotonic() + timeout
-                if crash:
+                if staged:
                     deadline = min(absolute_deadline, deadline)
                 stop_reason = drain_evidence(child, outputs, evidence_limit, deadline, kill_when_ready,
                                              sample_scratch if scratch is not None else None)
@@ -304,7 +320,8 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
             if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != pinned:
                 raise Inconclusive("directory binding changed")
             counts = inspect(fd, run_id)
-            if state == "killed_at_ready" and counts["files"] == 1:
+            synthetic_write = synthetic_pair and argv[1] == SYNTHETIC_COMMANDS["write"]
+            if (state == "killed_at_ready" or synthetic_write and state == "exited") and counts["files"] == 1:
                 [name] = journal_names(fd, run_id)
                 counts["journal_sha256"] = hashlib.sha256(private_bytes(fd, name, MAX_FILE_BYTES)).hexdigest()
             result["journal"] = {"state": "unresolved" if counts["unresolved"] else "no_unresolved_observed",

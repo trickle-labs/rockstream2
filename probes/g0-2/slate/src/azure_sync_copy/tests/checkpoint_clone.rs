@@ -65,7 +65,7 @@ struct Connector {
     last_modified: String,
     crash_state: Option<PathBuf>,
     crash_namespace: Option<&'static str>,
-    synthetic: bool,
+    synthetic_layout: Option<&'static str>,
 }
 fn persist_blobs(path: &Path, blobs: &BTreeMap<String, Blob>) -> std::io::Result<()> {
     let directory = path.parent().unwrap();
@@ -117,10 +117,10 @@ impl HttpService for Connector {
             let key = key
                 .strip_prefix(&run_prefix)
                 .expect("run-scoped object key");
-            if self.synthetic {
-                assert!(
-                    key.starts_with("synthetic-delta/") || key.starts_with("synthetic-history/")
-                );
+            if let Some(layout) = self.synthetic_layout {
+                let matches_delta = layout != "history" && key.starts_with("synthetic-delta/");
+                let matches_history = layout != "delta" && key.starts_with("synthetic-history/");
+                assert!(matches_delta || matches_history);
                 return false;
             }
             if let Some(namespace) = self.crash_namespace {
@@ -322,7 +322,7 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         last_modified: http_date(),
         crash_state: None,
         crash_namespace: None,
-        synthetic: false,
+        synthetic_layout: None,
     };
     let run_prefix = format!("{}/", worker.container);
     let run_id = worker.run_id.clone();
@@ -515,7 +515,7 @@ async fn guarded_synthetic_writer_uses_only_the_fixed_namespaces_and_journal(
         last_modified: http_date(),
         crash_state: None,
         crash_namespace: None,
-        synthetic: true,
+        synthetic_layout: Some("write"),
     };
     let prefix = worker.container.clone();
     let journal = worker.journal_directory.clone();

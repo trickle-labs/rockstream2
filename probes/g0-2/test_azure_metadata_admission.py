@@ -199,6 +199,85 @@ class MetadataAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(Inconclusive, "already consumed"):
             self.grant(prepared)
 
+    def test_synthetic_reader_plan_and_sealed_grants(self):
+        self.allocations = self.directory("reader-allocations")
+        self.worker_plan = copy.deepcopy(self.worker_plan)
+        self.worker_plan["workers"][0].update(attempts=254, body_bytes=1354)
+        self.worker_plan["max_attempts"] = 262
+        self.worker_plan["max_body_bytes"] = 1418
+        self.worker_plan["max_response_bytes"] = 255 * 1024
+        self.anchor = create_plan(self.allocations, self.worker_plan)
+        prepared = self.prepare()
+        phase_plan = {"write": {"attempts": 133, "body_bytes": 1154},
+                      "delta": {"attempts": 116, "body_bytes": 100, "journal_directory": self.directory("delta-journal"),
+                                "evidence_directory": self.directory("delta-evidence")},
+                      "history": {"attempts": 5, "body_bytes": 100, "journal_directory": self.directory("history-journal"),
+                                  "evidence_directory": self.directory("history-evidence")}}
+        for invalid in (
+            {**phase_plan, "write": {"attempts": 132, "body_bytes": 1154}},
+            {**phase_plan, "write": {"attempts": 134, "body_bytes": 1154}},
+            {**phase_plan, "write": {"attempts": 133, "body_bytes": 1153}},
+            {**phase_plan, "delta": {**phase_plan["delta"], "attempts": 115}},
+            {**phase_plan, "history": {**phase_plan["history"], "attempts": 4}},
+            {**phase_plan, "delta": {**phase_plan["delta"], "body_bytes": 101}},
+            {**phase_plan, "history": {**phase_plan["history"], "journal_directory": phase_plan["delta"]["journal_directory"]}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Inconclusive):
+                self.grant(prepared, synthetic_plan=invalid)
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        packet = self.grant(prepared, synthetic_plan=phase_plan)
+        grant = json.loads(packet)
+        archive = Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes()
+        self.assertEqual(grant["version"], 7)
+        self.assertEqual(grant["synthetic_role"], "write")
+        self.assertNotIn("synthetic", grant)
+        self.assertEqual(grant["synthetic_plan"], json.loads(archive)["synthetic_plan"])
+        self.assertEqual(grant["preflight_sha256"], hashlib.sha256(archive).hexdigest())
+        journal = Path(self.journal, f"{CURRENT}-{WORKER}.jsonl")
+        raw = (_encoded({"version": 1, "event": "run", "run_id": CURRENT})
+               + _encoded({"version": 1, "event": "dispatch", "id": WORKER, "method": "PUT",
+                           "path_sha256": "a" * 64, "body_bytes": 5})
+               + _encoded({"version": 1, "event": "outcome", "id": WORKER, "state": "ambiguous", "status": 201}))
+        journal.write_bytes(raw)
+        journal.chmod(0o600)
+        stdout = b"validated writer receipt\n"
+        observed = {"process": {"state": "exited", "returncode": 0},
+                    "evidence": {"state": "complete", "stdout_bytes": len(stdout)},
+                    "journal": {"state": "unresolved", "files": 1, "attempts": 1, "unresolved": 1,
+                                "journal_sha256": hashlib.sha256(raw).hexdigest()}}
+        for invalid in (
+            {**observed, "process": {"state": "signaled", "returncode": -9}},
+            {**observed, "process": {"state": "exited", "returncode": 1}},
+            {**observed, "evidence": {"state": "complete", "stdout_bytes": 1}},
+            {**observed, "journal": {**observed["journal"], "journal_sha256": "b" * 64}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Inconclusive):
+                admission.seal_synthetic_readers(packet, invalid, stdout, lambda: self.now)
+        changed = Path(phase_plan["delta"]["journal_directory"], "unexpected")
+        changed.touch()
+        with self.assertRaises(Inconclusive):
+            admission.seal_synthetic_readers(packet, observed, stdout, lambda: self.now)
+        changed.unlink()
+        with self.assertRaisesRegex(Inconclusive, "expired"):
+            admission.seal_synthetic_readers(packet, observed, stdout, lambda: self.now + dt.timedelta(minutes=2))
+        self.assertFalse(Path(self.allocations, f"synthetic-proof-{WORKER}.json").exists())
+        readers = admission.seal_synthetic_readers(packet, observed, stdout, lambda: self.now)
+        proof = Path(self.allocations, f"synthetic-proof-{WORKER}.json").read_bytes()
+        self.assertEqual(json.loads(proof), {"version": 1, "run_id": CURRENT, "worker_id": WORKER, "returncode": 0,
+                                            "stdout_sha256": hashlib.sha256(stdout).hexdigest(),
+                                            "writer_grant_sha256": hashlib.sha256(packet).hexdigest(),
+                                            "journal_sha256": hashlib.sha256(raw).hexdigest()})
+        for role in ("delta", "history"):
+            child = json.loads(readers[role])
+            self.assertEqual(child["synthetic_role"], role)
+            self.assertEqual(child["synthetic_plan"], grant["synthetic_plan"])
+            self.assertEqual(child["proof_sha256"], hashlib.sha256(proof).hexdigest())
+            self.assertEqual(child["expires_unix"], grant["expires_unix"])
+            self.assertEqual(child["journal_directory"], phase_plan[role]["journal_directory"])
+            self.assertEqual(Path(self.allocations, f"synthetic-{role}-{WORKER}.json").read_bytes(), readers[role])
+        with self.assertRaises(FileExistsError):
+            admission.seal_synthetic_readers(packet, observed, stdout, lambda: self.now)
+
     def test_layout_grant_binds_claim_directory_in_archive_and_consumes_same_run(self):
         path = self.directory(CURRENT)
         prepared = self.prepare()
