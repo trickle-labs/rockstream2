@@ -723,8 +723,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let before = counts();
         let start = std::time::Instant::now();
         layout_compare::validate_idle_cut(&db, &store, kind).await?;
-        phases.push(("read", 1, start.elapsed().as_micros(), before, counts()));
+        let elapsed = start.elapsed().as_micros();
+        let after_read = counts();
+        phases.push(("read", 1, elapsed, before, after_read));
+        let start = std::time::Instant::now();
         db.close().await?;
+        let elapsed = start.elapsed().as_micros();
+        phases.push(("close", 1, elapsed, after_read, counts()));
         for (phase, applicable, elapsed, before, after) in phases {
             let mut delta = [0; 4];
             for i in 0..4 {

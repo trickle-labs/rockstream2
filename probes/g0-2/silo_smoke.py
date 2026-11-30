@@ -259,10 +259,11 @@ def validate_layout_idle(result, kind):
 def validate_layout_cold(result, kind):
     try:
         lines = result.stdout.decode("ascii").splitlines()
-        if result.returncode != 0 or len(lines) != 4:
-            raise ValueError("expected three successful phase records and process resources")
+        phases = ("open", "replay", "read", "close")
+        if result.returncode != 0 or len(lines) != len(phases) + 1:
+            raise ValueError("expected four successful phase records and process resources")
         names = ("layout", "cut", "phase", "applicable", "elapsed_us", "http_attempts", "status_4xx", "status_5xx", "transport_errors", "request_body_declared_bytes", "response_body_consumed_bytes")
-        for line, phase in zip(lines, ("open", "replay", "read")):
+        for line, phase in zip(lines, phases):
             parts = line.split()
             if len(parts) != 12 or parts[0] != "LAYOUT-COLD":
                 raise ValueError("invalid phase record")

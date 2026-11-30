@@ -383,8 +383,8 @@ Both verify the exact frozen cut-3 rows. The hybrid open clones the registered
 cut-0 checkpoint; its replay reads and validates the first three committed
 deltas, then writes the final rows and applied-cut marker together in one durable
 batch. The pure open uses its already materialized versioned index and has no replay phase.
-Each reports elapsed time and HTTP counter differences for open, replay, and
-read/validation separately. These include connector-declared request body bytes
+Each reports elapsed time and HTTP counter differences for open, replay,
+read/validation, and close separately. These include connector-declared request body bytes
 and response body bytes consumed by the SDK, summed across HTTP classes; they
 are neither transmitted wire bytes nor billed usage. Pure replay is explicitly
 non-applicable with zero counters. Asynchronous calls can cross phase boundaries,
