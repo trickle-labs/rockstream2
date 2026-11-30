@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import re
 import shlex
 import shutil
 from pathlib import Path
@@ -56,6 +57,33 @@ class DocLinks(unittest.TestCase):
                                 env=env, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(marker.exists(), 'unverified binary was executed')
+
+    def test_documented_bootstrap_stops_on_setup_or_checksum_failure(self):
+        readme = Path(__file__).resolve().parent.parent / 'README.md'
+        match = re.search(r'```sh\n(lychee_archive=.*?)\n```', readme.read_text(), re.S)
+        self.assertIsNotNone(match)
+        curl_marker, tar_marker = self.root / 'curl-called', self.root / 'tar-called'
+        curl = self.root / 'curl'
+        curl.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(curl_marker))}\n'
+                        'while [ "$#" -gt 0 ]; do if [ "$1" = -o ]; then shift; target=$1; fi; shift; done\n'
+                        'printf invalid > "$target"\n')
+        tar = self.root / 'tar'
+        tar.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(tar_marker))}\n')
+        for path in (curl, tar): path.chmod(0o755)
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'], TMPDIR=str(self.root))
+        result = subprocess.run(['sh', '-c', match.group(1)], env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('checksum mismatch', result.stderr)
+        self.assertTrue(curl_marker.exists())
+        self.assertFalse(tar_marker.exists())
+        curl_marker.unlink()
+        mktemp = self.root / 'mktemp'
+        mktemp.write_text('#!/bin/sh\nexit 7\n')
+        mktemp.chmod(0o755)
+        result = subprocess.run(['sh', '-c', match.group(1)], env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(curl_marker.exists())
+        self.assertFalse(tar_marker.exists())
 
     def test_links_fragments_and_fenced_examples(self):
         self.write('readme.md', '[good](with%20space.md#title) [ref][r] ![img](image.png)\n\n[r]: with%20space.md\n\n```\n[ignore](missing.md)\n```\n')

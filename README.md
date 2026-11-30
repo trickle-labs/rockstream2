@@ -84,9 +84,9 @@ For example, on macOS arm64 (replace the archive and hash for another platform):
 ```sh
 lychee_archive=lychee-aarch64-apple-darwin.tar.gz
 lychee_sha=c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977
-lychee_dir="$(mktemp -d)"
+lychee_dir="$(mktemp -d)" &&
 curl --fail --location -o "$lychee_dir/$lychee_archive" "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/$lychee_archive" &&
-python3 -c 'import hashlib,sys; p,e=sys.argv[1:]; sys.exit(hashlib.sha256(open(p,"rb").read()).hexdigest()!=e)' "$lychee_dir/$lychee_archive" "$lychee_sha" &&
+python3 -c 'import hashlib,sys; p,e=sys.argv[1:]; actual=hashlib.sha256(open(p,"rb").read()).hexdigest(); sys.exit("Lychee archive checksum mismatch" if actual!=e else 0)' "$lychee_dir/$lychee_archive" "$lychee_sha" &&
 tar -xzf "$lychee_dir/$lychee_archive" -C "$lychee_dir" &&
 export PATH="$lychee_dir/${lychee_archive%.tar.gz}:$PATH"
 ```
