@@ -294,7 +294,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             rows.append(f"RECOVERY-PHASE phase={phase} elapsed_us={duration}")
             phase_attempts = phase_request = phase_response = phase_writes = 0
             for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
-                attempts = int((kind == "get" and phase == "verify") or (kind == "put" and phase == "advance")
+                attempts = int((kind == "get" and phase in ("restore", "verify")) or (kind == "put" and phase == "advance")
                                or (kind == "copy" and hybrid and phase == "restore"))
                 sent = 4 if kind == "put" and phase == "advance" else 0
                 received = 3 if kind == "get" and phase == "verify" else 0
@@ -312,14 +312,14 @@ class AzureSerializedLaunchTests(unittest.TestCase):
                              "response_body_consumed_bytes": phase_response, "known_mutation_attempts": phase_writes,
                              "copy_attempts": int(hybrid and phase == "restore"),
                              "copy_successes": int(hybrid and phase == "restore")}
-        totals = {"elapsed_us": 17, "copied_logical_bytes": 9 if hybrid else 0, "http_attempts": 3 if hybrid else 2,
+        totals = {"elapsed_us": 17, "copied_logical_bytes": 9 if hybrid else 0, "http_attempts": 4 if hybrid else 3,
                   "request_body_declared_bytes": 4, "response_body_consumed_bytes": 3,
                   "known_mutation_attempts": 2 if hybrid else 1, "phases": phases}
         return ("\n".join(rows) + "\n").encode(), totals
 
     def test_recovery_output_checks_order_bounds_success_and_journal_coverage(self):
         output, totals = self.recovery_output(hybrid=True)
-        limits = {"recover": {"attempts": 3, "body_bytes": 4}, "point": "mid-apply", "recover_copy": {"max_bytes": 9}}
+        limits = {"recover": {"attempts": 4, "body_bytes": 4}, "point": "mid-apply", "recover_copy": {"max_bytes": 9}}
         journal = {"state": "unresolved", "files": 1, "attempts": 2, "unresolved": 2}
         self.assertEqual(validate_recovery_output(output, limits, journal, 1), totals)
         for changed in (
@@ -345,11 +345,23 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             with self.assertRaisesRegex(Inconclusive, "journal does not cover"):
                 validate_recovery_output(output, limits, changed, 1)
         with self.assertRaisesRegex(Inconclusive, "exceeds its bounds"):
-            validate_recovery_output(output, {**limits, "recover": {"attempts": 2, "body_bytes": 4}}, journal, 1)
+            validate_recovery_output(output, {**limits, "recover": {"attempts": 3, "body_bytes": 4}}, journal, 1)
         pure, _ = self.recovery_output()
         with self.assertRaisesRegex(Inconclusive, "unexpected pure recovery copy"):
             validate_recovery_output(pure.replace(b"copied_logical_bytes=0", b"copied_logical_bytes=1"),
                                      {"recover": limits["recover"]}, journal, 1)
+
+    def test_recovery_counts_background_outcomes_in_later_phases(self):
+        output, _ = self.recovery_output()
+        output = output.replace(b"RECOVERY restore HTTP_CLASS class=head attempts=0",
+                                b"RECOVERY restore HTTP_CLASS class=head attempts=1", 1)
+        prefix = b"RECOVERY advance HTTP_CLASS class=head attempts=0 request_body_declared_bytes=0 status_2xx="
+        output = output.replace(prefix + b"0", prefix + b"1", 1)
+        limits = {"recover": {"attempts": 4, "body_bytes": 4}}
+        journal = {"state": "unresolved", "files": 1, "attempts": 1, "unresolved": 1}
+        self.assertEqual(validate_recovery_output(output, limits, journal, 1)["http_attempts"], 4)
+        with self.assertRaisesRegex(Inconclusive, "outcomes differ"):
+            validate_recovery_output(output.replace(prefix + b"1", prefix + b"2", 1), limits, journal, 1)
 
     def exercise_crash_launch(self, point=None, expected_error=None, wrong_marker=False):
         recover_journal = self.root / "recover-journal"

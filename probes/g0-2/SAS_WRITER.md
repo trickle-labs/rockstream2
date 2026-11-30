@@ -193,8 +193,9 @@ records elapsed time, attempts, response statuses and body counters for
 restoring the published state, advancing to cut 4 and closing, and reopening
 to verify retained cuts and closing again. It also reports total copied
 logical bytes where applicable. Publisher work and process startup are
-outside the measured interval. Reconcile server-side work against billed
-meters separately.
+outside the measured interval. A request can start in one phase and return
+its status in the next. Attempts and outcomes reconcile across recovery.
+Reconcile server-side work against billed meters separately.
 
 A refused, interrupted or expired run cannot issue another worker from the
 same registration. Preserve both journals, the two output directories and
