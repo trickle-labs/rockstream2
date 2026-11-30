@@ -14,11 +14,11 @@ DEPENDENCIES = {
     'crates/w1g-kernel/Cargo.toml': 'fd9b5569fbfaa99952ed04bc6d7f48ff6b6399ae',
     'scripts/check-silo.sh': '2bbfa82c9f7fb66147bd19bfe4670a282030b4c0',
     'scripts/check-probe-result.py': 'e5f7110355bd6d00766e6f0d584b73094233ec93',
-    'scripts/check-fast.sh': '8f7a23c2e4f760898cbca06a9700f6b4a11771a2',
+    'scripts/check-fast.sh': '43e8e67f313d3ce996633b60c09eea1c83c082f9',
     'scripts/check-dependencies.py': '80ff5a9a6e0d63da81615b2b612bed875afa7090',
     'scripts/check-cross-term.py': 'd9b864abe34af1719a1a1831ce1e84e72a9cf9be',
     'scripts/check-postgres.py': '37715ac9d6aa87852864f1ace52ad3873de9133b',
-    'tests': 'c2f7c3a87f10bc935d3ec3b9cfd096e1108d8923',
+    'tests': '1f59e12c331ca06060a62759f37fa46b6d002dc1',
     '.github/workflows/fast.yml': 'ca47df36360f7ba6f78163d34271839498759362',
 }
 

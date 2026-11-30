@@ -67,7 +67,28 @@ Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 001
 
 The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
 
-### G0.1 fast checks
+### Developer feedback commands
+
+After installing the pinned Rust toolchain and fetching locked dependencies
+(`cargo fetch --locked`), use the smallest applicable command while iterating.
+Focused results do not replace applicable integration evidence.
+
+| Command | Scope / prerequisites |
+| --- | --- |
+| `cargo test -p w1g-kernel --locked --offline TEST_NAME` | Focused native-kernel test; no database, Docker or cloud credentials |
+| `scripts/check-fast.sh semantic` | Offline locked workspace tests, independent in-process oracle and cross-term control; no service |
+| `scripts/check-fast.sh workspace` | Formatting, Clippy, workspace tests, root Python checks, dependency graph and cross-term controls; no live PostgreSQL or storage service |
+| `scripts/check-fast.sh postgres` | PostgreSQL W1-G comparison; disposable PostgreSQL and `psql` |
+| `scripts/check-fast.sh probe-python` | Existing G0.2 Python test suite |
+| `scripts/check-fast.sh` (or `all`) | Full fast baseline, including PostgreSQL and G0.2 Python checks |
+| `cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml` and `scripts/check-silo.sh` | Standalone storage probe and local Silo smoke; Silo requires Docker |
+
+The dispatcher reports POSIX `time -p` timings, fails on the first unsuccessful
+step, and rejects unknown modes. These timings are observations, not deadlines.
+See the [G1 preparation baseline](evidence/g0-1/g1-test-pyramid-baseline-2026-11-30.md)
+and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/95).
+
+### Full fast baseline
 
 The hosted `fast` aggregate runs the full fast baseline first, then the
 standalone probe except for the reviewed narrow case described below. This
