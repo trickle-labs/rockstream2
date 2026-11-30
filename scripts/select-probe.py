@@ -13,7 +13,7 @@ DEPENDENCIES = {
     'rust-toolchain.toml': 'b17b266180e6e18c3ddf16b5707519b2aa35c5af',
     'crates/w1g-kernel/Cargo.toml': 'fd9b5569fbfaa99952ed04bc6d7f48ff6b6399ae',
     'scripts/check-silo.sh': '2bbfa82c9f7fb66147bd19bfe4670a282030b4c0',
-    '.github/workflows/fast.yml': '32ed163d464b5ca267afa66d5a45ad1fa9597767',
+    '.github/workflows/fast.yml': '97aac5498152a620516ef6d7f7e846b8c5be59ed',
 }
 
 

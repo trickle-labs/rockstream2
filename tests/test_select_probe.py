@@ -156,7 +156,7 @@ class ProbeSelection(unittest.TestCase):
                 self.assertIn(expected, workflow)
         gate = workflow.split('      - name: Verify probe evidence\n', 1)[1]
         self.assertIn('        if: always()\n', gate)
-        for name in ('selection', 'install', 'fast_checks', 'probe', 'silo'):
+        for name in ('selection', 'install', 'pg_version', 'fast_checks', 'probe', 'silo'):
             self.assertIn(f'${{{{ steps.{name}.outcome }}}}', gate)
         self.assertIn('SELECTION: ${{ steps.selection.outputs.probe }}', gate)
         self.assertIn('run: python3 scripts/check-probe-result.py', gate)

@@ -10,7 +10,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / 'scripts/check-probe-result.py
 class ProbeResult(unittest.TestCase):
     def check_result(self, selection, outcome='success', results=('success',) * 2):
         env = dict(os.environ, SELECTION=selection, SELECTION_OUTCOME=outcome,
-                   INSTALL_OUTCOME='success', FAST_OUTCOME='success',
+                   INSTALL_OUTCOME='success', PG_VERSION_OUTCOME='success', FAST_OUTCOME='success',
                    PROBE_OUTCOME=results[0], SILO_OUTCOME=results[1])
         return subprocess.run(['python3', str(SCRIPT)], env=env, capture_output=True).returncode
 
@@ -32,11 +32,11 @@ class ProbeResult(unittest.TestCase):
 
     def test_aggregate_rejects_missing_fast_evidence(self):
         for selection, expected in (('run', 'success'), ('skip', 'skipped')):
-            for field in ('INSTALL_OUTCOME', 'FAST_OUTCOME'):
+            for field in ('INSTALL_OUTCOME', 'PG_VERSION_OUTCOME', 'FAST_OUTCOME'):
                 for bad in ('', 'failure', 'cancelled', 'skipped'):
                     with self.subTest(selection=selection, field=field, outcome=bad):
                         env = dict(os.environ, SELECTION=selection, SELECTION_OUTCOME='success',
-                                   INSTALL_OUTCOME='success', FAST_OUTCOME='success',
+                                   INSTALL_OUTCOME='success', PG_VERSION_OUTCOME='success', FAST_OUTCOME='success',
                                    PROBE_OUTCOME=expected, SILO_OUTCOME=expected)
                         env[field] = bad
                         result = subprocess.run(['python3', str(SCRIPT)], env=env, capture_output=True)

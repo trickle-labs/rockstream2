@@ -74,6 +74,11 @@ standalone probe except for the reviewed narrow case described below. This
 replaces the former separate `fast` and `g0-2-probe` job statuses;
 qualification requirements are unchanged.
 
+CI pins the official PostgreSQL 18.7 multi-platform image index to
+`sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`
+and checks the server reports `server_version_num = 180007` before the fast
+gate. Its database is disposable; this is not a persistent data migration.
+
 For local documentation checks, install the official [Lychee 0.24.2
 release](https://github.com/lycheeverse/lychee/releases/tag/lychee-v0.24.2)
 and put its `lychee` executable on `PATH`. Verify the archive before extracting

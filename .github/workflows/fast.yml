@@ -12,7 +12,7 @@ jobs:
     timeout-minutes: 25
     services:
       postgres:
-        image: postgres:18.7
+        image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -37,6 +37,12 @@ jobs:
         id: install
         timeout-minutes: 5
         run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+      - name: Verify PostgreSQL server version
+        id: pg_version
+        timeout-minutes: 1
+        run: |
+          psql -X -A -t -d postgres -c 'SHOW server_version'
+          test "$(psql -X -A -t -d postgres -c 'SHOW server_version_num')" = 180007
       - name: Run fast checks
         id: fast_checks
         timeout-minutes: 5
@@ -72,6 +78,7 @@ jobs:
           SELECTION: ${{ steps.selection.outputs.probe }}
           SELECTION_OUTCOME: ${{ steps.selection.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          PG_VERSION_OUTCOME: ${{ steps.pg_version.outcome }}
           FAST_OUTCOME: ${{ steps.fast_checks.outcome }}
           PROBE_OUTCOME: ${{ steps.probe.outcome }}
           SILO_OUTCOME: ${{ steps.silo.outcome }}
