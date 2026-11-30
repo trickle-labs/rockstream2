@@ -3,7 +3,7 @@
 The separate Rust advisories workflow installs `cargo-audit` 0.22.2 with its
 locked dependencies and checks both Cargo lockfiles on pull requests, main and
 weekly. It updates the RustSec database when it runs. Vulnerability findings,
-scanner failures and database failures fail the job. Unsound and unmaintained
+A nonzero scanner exit or a RustSec database failure fails the job. Unsound and unmaintained
 advisories also fail. No advisory IDs are ignored. Yanked-version checks are best effort: cargo-audit can return success
 when registry access fails, so a green job does not establish that yanked checks
 completed. Review scanner warnings and changes on each update; this is not a license audit, a
