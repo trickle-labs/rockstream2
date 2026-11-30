@@ -24,6 +24,15 @@ RECEIPTS = {
 }
 
 
+def check_trial_observation(observation):
+    require(isinstance(observation, dict) and set(observation) == {
+        "status", "request_id", "client_request_id", "container_immutability", "account_immutability"}
+        and type(observation["status"]) is int and observation["status"] == 200
+        and observation["container_immutability"] is False and observation["account_immutability"] == "unknown"
+        and uuid_text(observation["request_id"]) and uuid_text(observation["client_request_id"]),
+        "trial effective-container observation is missing or invalid")
+
+
 def verified_witnesses(directory, registration, plan):
     """Read the generated witnesses at their canonical, owner-private names."""
     config = registration["config"]
@@ -44,6 +53,8 @@ def verified_witnesses(directory, registration, plan):
         hashes[phase] = hashlib.sha256(raw).hexdigest()
         results[phase] = result
     before = results["cutoff-before"]
+    if registration["version"] == 2:
+        check_trial_observation(field(before, "trial_observation"))
     after = results["cutoff-after"]
     sibling = results["sibling-after"]
     require(field(sibling, "target_witness_sha256") ==

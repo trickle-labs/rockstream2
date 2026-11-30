@@ -18,7 +18,7 @@ from azure_cutoff_witness import (
 from azure_preflight import (
     MAX_INPUT_BYTES, Inconclusive, check, field, require, timestamp, unique_object, validate_config,
 )
-from azure_schedule_readback import provider_minute, readback
+from azure_schedule_readback import fetch, provider_minute, readback
 from journal_status import MAX_FILE_BYTES, inspect as inspect_journal, journal_names
 from watchdog_schedule import pinned_directory, read_registration
 from worker_allotments import _create, _encoded, mark_launch_intent, read_plan, reserve_worker
@@ -140,7 +140,9 @@ def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_
     owner_plan_sha256 = digest(_encoded(plan))
     trial = read_registration(trial_directory, trial_run_id)
     current = read_registration(registration_directory, run_id)
-    require(current["version"] == 1, "trial-only registration cannot admit campaign workers")
+    if current["version"] == 2:
+        require(budget["cleanup"]["attempts"] >= 10,
+                "effective container checks require two additional request attempts")
     left, right = trial["config"], current["config"]
     require(trial_run_id != run_id and left["account"] != right["account"]
             and left["subscription_id"].lower() == right["subscription_id"].lower()
@@ -155,21 +157,57 @@ def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_
     directory = pinned_directory(registration_directory)
     try:
         registration_identity(directory, current)
+        if current["version"] == 2:
+            require(not any(os.path.lexists(os.path.join(registration_directory, f"{run_id}.cutoff-{phase}.intent"))
+                            for phase in ("before", "after")), "consumed trial cannot admit campaign workers")
         snapshots = capture_storage_registration(registration_directory, current, now)
         jobs = readback(current, plan, now)
         authorization_started = now()
         authorization = observe_cleanup_authorization(right, plan)
-        check(right, snapshots, now())
+        effective = None
+        inventory = None
+        if current["version"] == 2:
+            account = validate_config(right)["account"]
+            inventory_started = now()
+            listed = fetch(right["subscription_id"], account + "/blobServices/default/containers",
+                           "2025-08-01&%24include=deleted")
+            entries = field(listed, "value")
+            target = validate_config(right)["container"]
+            require(isinstance(entries, list) and len(entries) == 1 and listed.get("nextLink") is None
+                    and isinstance(field(entries[0], "id"), str)
+                    and field(entries[0], "id").casefold() == target.casefold()
+                    and field(entries[0], "name") == right["container"]
+                    and isinstance(field(entries[0], "type"), str)
+                    and field(entries[0], "type").casefold() ==
+                    "microsoft.storage/storageaccounts/blobservices/containers"
+                    and isinstance(field(entries[0], "properties"), dict)
+                    and field(entries[0], "properties").get("deleted", False) is False,
+                    "campaign account must contain only the target container")
+            inventory = {"target": target, "observed_at": inventory_started.isoformat().replace("+00:00", "Z")}
+            effective_started = now()
+            effective = check(right, snapshots, effective_started, trial_only=True)
+            if effective is None:
+                effective = {"source": "arm", "account_immutability": False, "container_immutability": False}
+            else:
+                effective = {"source": "data-plane-head", **effective}
+            effective = {**effective, "observed_at": effective_started.isoformat().replace("+00:00", "Z")}
+        else:
+            check(right, snapshots, now())
         freshness = dt.timedelta(seconds=right["max_snapshot_age_seconds"])
         deadline = min(timestamp(field(jobs, "valid_until")), timestamp(current["deadline"]), lifetime,
                        authorization_started + freshness,
                        *(timestamp(field(item, "captured_at")) + freshness for item in snapshots.values()))
+        if inventory is not None:
+            deadline = min(deadline, inventory_started + freshness, effective_started + freshness)
         require(field(jobs, "result") == "schedules_observed" and field(jobs, "run_id") == run_id
                 and timestamp(field(jobs, "observed_at")) <= now()
                 and now() + dt.timedelta(seconds=timeout) < deadline, "current cleanup observation is stale")
     finally:
         os.close(directory)
-    live_readback = _encoded({"storage": snapshots, "schedules": jobs, "cleanup_authorization": authorization})
+    evidence = {"storage": snapshots, "schedules": jobs, "cleanup_authorization": authorization}
+    if inventory is not None:
+        evidence.update(container_inventory=inventory, effective_container=effective)
+    live_readback = _encoded(evidence)
     require(len(live_readback) <= MAX_INPUT_BYTES, "current preflight evidence exceeds size limit")
     return PreparedAdmission(
         registration_directory=registration_directory, run_id=run_id, registration_sha256=digest(_encoded(current)),

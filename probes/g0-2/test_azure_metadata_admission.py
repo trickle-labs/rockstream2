@@ -21,14 +21,82 @@ CURRENT = "137a809d-9bf0-4b25-a231-f5218d77bdc3"
 WORKER = "28bee679-07a2-41aa-9b39-dcc56c7f2ca2"
 
 
+def listed_target(target):
+    return {"id": target, "name": target.rsplit("/", 1)[-1],
+            "type": "Microsoft.Storage/storageAccounts/blobServices/containers", "properties": {}}
+
+
 class MetadataAdmissionTests(unittest.TestCase):
-    def test_trial_only_current_registration_cannot_admit_worker(self):
+    def test_unknown_campaign_requires_exact_container_inventory(self):
+        self.budget["cleanup"]["attempts"] = 10
+        actual = admission.read_registration
+        def registration(directory, run_id):
+            record = actual(directory, run_id)
+            return {**record, "version": 2} if run_id == CURRENT else record
+        with patch("azure_metadata_admission.read_registration", side_effect=registration), \
+             patch("azure_metadata_admission.fetch", return_value={"value": [], "nextLink": None}):
+            with self.assertRaisesRegex(Inconclusive, "only the target"):
+                self.prepare()
+
+    def test_unknown_campaign_binds_effective_container_observation(self):
+        self.budget["cleanup"]["attempts"] = 10
+        actual = admission.read_registration
+        def registration(directory, run_id):
+            record = actual(directory, run_id)
+            return {**record, "version": 2} if run_id == CURRENT else record
+        self.snapshots["account"]["resource"]["properties"].pop("immutableStorageWithVersioning")
+        target = admission.validate_config(self.config)["container"]
+        observation = {"status": 200, "request_id": WORKER, "client_request_id": CURRENT,
+                       "container_immutability": False, "account_immutability": "unknown"}
+        with patch("azure_metadata_admission.read_registration", side_effect=registration), \
+             patch("azure_metadata_admission.fetch", return_value={"value": [listed_target(target)]}), \
+             patch("azure_preflight.trial_container_observation", return_value=observation):
+            prepared = self.prepare()
+        evidence = json.loads(prepared.live_readback)
+        self.assertEqual(evidence["effective_container"], {"source": "data-plane-head", **observation,
+                                                           "observed_at": stamp(self.now)})
+        self.assertEqual(evidence["container_inventory"]["target"], target)
+
+    def test_unknown_campaign_rejects_siblings_pagination_and_consumed_trial(self):
+        self.budget["cleanup"]["attempts"] = 10
+        actual = admission.read_registration
+        def registration(directory, run_id):
+            record = actual(directory, run_id)
+            return {**record, "version": 2} if run_id == CURRENT else record
+        target = admission.validate_config(self.config)["container"]
+        with patch("azure_metadata_admission.read_registration", side_effect=registration):
+            for listing in ({"value": [listed_target(target), listed_target(target + "-other")]},
+                            {"value": [listed_target(target)], "nextLink": "continuation"},
+                            {"value": [{**listed_target(target), "properties": {"deleted": True}}]},
+                            {"value": [{**listed_target(target), "type": "wrong"}]}):
+                with self.subTest(listing=listing), patch("azure_metadata_admission.fetch", return_value=listing):
+                    with self.assertRaises(Inconclusive):
+                        self.prepare()
+            Path(self.registration, f"{CURRENT}.cutoff-before.intent").touch()
+            with self.assertRaisesRegex(Inconclusive, "consumed trial"):
+                self.prepare()
+
+    def test_unknown_campaign_rejects_inconclusive_target_observation(self):
+        self.budget["cleanup"]["attempts"] = 10
+        actual = admission.read_registration
+        def registration(directory, run_id):
+            record = actual(directory, run_id)
+            return {**record, "version": 2} if run_id == CURRENT else record
+        self.snapshots["account"]["resource"]["properties"].pop("immutableStorageWithVersioning")
+        target = admission.validate_config(self.config)["container"]
+        with patch("azure_metadata_admission.read_registration", side_effect=registration), \
+             patch("azure_metadata_admission.fetch", return_value={"value": [listed_target(target)]}), \
+             patch("azure_preflight.trial_container_observation", side_effect=Inconclusive("HEAD failed")):
+            with self.assertRaisesRegex(Inconclusive, "HEAD failed"):
+                self.prepare()
+
+    def test_unknown_campaign_reserves_extra_head_requests(self):
         actual = admission.read_registration
         def registration(directory, run_id):
             record = actual(directory, run_id)
             return {**record, "version": 2} if run_id == CURRENT else record
         with patch("azure_metadata_admission.read_registration", side_effect=registration):
-            with self.assertRaisesRegex(Inconclusive, "trial-only"):
+            with self.assertRaisesRegex(Inconclusive, "two additional"):
                 self.prepare()
 
     def setUp(self):

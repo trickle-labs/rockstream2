@@ -181,9 +181,17 @@ registration and the pre-cutoff witness independently require a successful live
 HEAD reporting false for versioned immutability, policy and legal hold. All other
 retention checks remain strict. The private version-2 registration records the
 account capability as unknown and binds the observed request IDs; it does not
-claim the account capability is disabled. This exception cannot admit a campaign
-worker. It does not replace fresh-resource ownership evidence, the separate
-watchdogs, trial containment, or cost verification.
+claim the account capability is disabled. A separate campaign may use this
+registration only after a completed independent trial and historical cost
+evidence pass admission. Before issuing a worker grant, the owner must observe
+exactly the target container in a complete account inventory, refresh the
+effective container protection and verify the distinct cleanup identities and
+both schedules. A registration with an attempted cutoff witness cannot become a
+campaign. The owner must keep the account exclusive so no other container or
+retention protection can be added. The scheduled Blob cleanup must remove the
+target before account finalization. Include these extra reads in the budget.
+This does not prove the omitted account capability or replace verified trial
+containment, account deletion, or cost evidence.
 
 ## Owner retained-object inventory diagnostic
 
