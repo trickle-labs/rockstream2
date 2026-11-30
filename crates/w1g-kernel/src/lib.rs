@@ -34,6 +34,8 @@ fn output_schema() -> &'static SchemaRef {
     })
 }
 
+// Temporary hosted CI selection control; do not merge.
+
 fn reserve<T>(buffer: &mut Vec<T>, rows: usize) -> Result<(), &'static str> {
     buffer
         .try_reserve_exact(rows)
