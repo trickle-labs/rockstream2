@@ -2,7 +2,7 @@
 // Check relative Markdown link targets; fragments, HTML and external URLs are not validated.
 import { marked } from 'marked';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -29,7 +29,9 @@ for (const file of files) {
   let tokens;
   try {
     const source = realpathSync(resolve(root, file));
-    if (outside(source) || !paths.has(relative(root, source))) throw new Error('invalid Markdown source');
+    if (outside(source) || !paths.has(relative(root, source)) || !statSync(source).isFile()) {
+      throw new Error('invalid Markdown source');
+    }
     tokens = marked.lexer(readFileSync(source, 'utf8'));
   } catch {
     failures.push(`${file}: cannot read or parse Markdown`);
