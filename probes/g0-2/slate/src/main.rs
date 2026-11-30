@@ -380,6 +380,15 @@ async fn run_crash_worker(
 ) -> Result<(), Box<dyn Error>> {
     use azure_metadata_worker::{CrashCase, HybridPoint, Workload};
     let started = std::time::Instant::now();
+    let initial = metrics.class_snapshot();
+    let mut phases = Vec::with_capacity(3);
+    let mut observe = |phase| {
+        phases.push((
+            phase,
+            started.elapsed().as_micros(),
+            metrics.class_snapshot(),
+        ));
+    };
     match (case, workload) {
         (CrashCase::Pure, Workload::CrashPublish) => {
             let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
@@ -387,7 +396,7 @@ async fn run_crash_worker(
         }
         (CrashCase::Pure, Workload::CrashRecover) => {
             let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
-            layout_compare::recover_pure_w1g(store, 3, false).await
+            layout_compare::recover_pure_w1g_observed(store, 3, false, &mut observe).await
         }
         (CrashCase::Hybrid(point), Workload::CrashPublish) => {
             let stage = match point {
@@ -402,7 +411,7 @@ async fn run_crash_worker(
                 HybridPoint::MidApply => w1g::CrashPoint::MidApply,
             };
             abort_on_sync_copy_fault(
-                w1g::recover_hybrid(store, "hybrid-w1g-crash", crash),
+                w1g::recover_hybrid_observed(store, "hybrid-w1g-crash", crash, &mut observe),
                 copy_fatal,
                 true,
             )
@@ -411,22 +420,44 @@ async fn run_crash_worker(
         _ => Err("invalid W1-G worker phase".into()),
     }?;
     if workload == Workload::CrashRecover {
-        let elapsed_us = started.elapsed().as_micros();
+        if !phases
+            .iter()
+            .map(|(name, _, _)| *name)
+            .eq(["restore", "advance", "verify"])
+        {
+            return Err("missing or unordered W1-G recovery phases".into());
+        }
+        let elapsed_us = phases.last().ok_or("missing final recovery phase")?.1;
         let copied = metrics.copied_logical_bytes();
         let mut output = io::stdout().lock();
         writeln!(
             output,
             "W1G-RECOVERY-MEASUREMENT elapsed_us={elapsed_us} copied_logical_bytes={copied}"
         )?;
-        for (name, snapshot) in http_metrics::CLASS_NAMES
-            .into_iter()
-            .zip(metrics.class_snapshot())
-        {
+        let mut previous = (0, initial);
+        for (phase, elapsed, snapshot) in phases {
+            let elapsed_us = elapsed
+                .checked_sub(previous.0)
+                .ok_or("recovery clock regressed")?;
             writeln!(
                 output,
-                "RECOVERY {}",
-                http_metrics::format_class(name, snapshot)
+                "RECOVERY-PHASE phase={phase} elapsed_us={elapsed_us}"
             )?;
+            for ((name, after), before) in http_metrics::CLASS_NAMES
+                .into_iter()
+                .zip(snapshot)
+                .zip(previous.1)
+            {
+                let difference = after
+                    .checked_difference(before)
+                    .ok_or("recovery HTTP counter regressed")?;
+                writeln!(
+                    output,
+                    "RECOVERY {phase} {}",
+                    http_metrics::format_class(name, difference)
+                )?;
+            }
+            previous = (elapsed, snapshot);
         }
         output.flush()?;
     }
