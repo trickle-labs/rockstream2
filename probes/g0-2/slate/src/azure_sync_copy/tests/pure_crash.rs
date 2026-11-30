@@ -1,9 +1,9 @@
 //! Two real worker processes share a persisted test-only Blob service.
 use super::{http_date, Backend, Blob, Connector, Fixture};
 use crate::{
-    azure_metadata_worker::{Worker, Workload},
+    azure_metadata_worker::{CrashCase, HybridPoint, Worker, Workload},
     http_metrics::HttpMetrics,
-    run_pure_crash_worker, store_from_env,
+    run_crash_worker, store_from_env,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -24,7 +24,17 @@ const STATE: &str = "ROCKSTREAM_G02_FAKE_CRASH_STATE";
 const CHILD: &str = "azure_sync_copy::tests::checkpoint_clone::pure_crash::fake_crash_worker_child";
 const MAX_STDOUT: u64 = 8192;
 const READY: &[u8] = b"READY\n";
-const RECOVERED: &[u8] = b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
+const PURE_ROOT: &str = "pure-w1g-post-crash/pure-history/root";
+const HYBRID_ROOT: &str = "hybrid-w1g-crash/root";
+const PURE_RECOVERED: &[u8] = b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
+const HYBRID_RECOVERED: &[u8] = b"HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
+
+fn point_name(point: HybridPoint) -> &'static str {
+    match point {
+        HybridPoint::AfterCas => "after-cas",
+        HybridPoint::MidApply => "mid-apply",
+    }
+}
 
 #[test]
 fn fake_crash_worker_child() {
@@ -37,6 +47,11 @@ fn fake_crash_worker_child() {
         _ => panic!("unknown test worker phase"),
     };
     let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, phase).unwrap();
+    let case = worker.crash_case.unwrap();
+    let namespace = match case {
+        CrashCase::Pure => "pure-w1g-post-crash",
+        CrashCase::Hybrid(_) => "hybrid-w1g-crash",
+    };
     let state = std::path::PathBuf::from(std::env::var_os(STATE).unwrap());
     let blobs = if phase == Workload::CrashRecover {
         serde_json::from_slice(&fs::read(&state).unwrap()).unwrap()
@@ -44,21 +59,25 @@ fn fake_crash_worker_child() {
         assert!(!state.exists());
         BTreeMap::new()
     };
+    let provider = Arc::new(Mutex::new(Backend {
+        blobs,
+        ..Backend::default()
+    }));
     let fake = Connector {
-        provider: Arc::new(Mutex::new(Backend {
-            blobs,
-            ..Backend::default()
-        })),
+        provider: provider.clone(),
         account: worker.account.clone(),
         container: worker.container.clone(),
         last_modified: http_date(),
         crash_state: Some(state),
+        crash_namespace: Some(namespace),
     };
     let deadline = worker.deadline;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let fatal = Arc::new(AtomicBool::new(false));
+        let metrics = Arc::new(HttpMetrics::default());
         let store = store_from_env(
-            Arc::new(HttpMetrics::default()),
-            Arc::new(AtomicBool::new(false)),
+            metrics.clone(),
+            fatal.clone(),
             None,
             Some(worker),
             Some(Arc::new(fake)),
@@ -66,11 +85,19 @@ fn fake_crash_worker_child() {
         .unwrap();
         tokio::time::timeout_at(
             tokio::time::Instant::from_std(deadline),
-            run_pure_crash_worker(store, phase),
+            run_crash_worker(store, phase, case, fatal),
         )
         .await
         .expect("test crash worker deadline elapsed")
         .unwrap();
+        if matches!(case, CrashCase::Hybrid(_)) {
+            let classes = metrics.class_snapshot();
+            assert!(classes[0].attempts > 0 && classes[3].attempts > 0);
+            // The cut-2 All checkpoint for this fixture has no WAL blobs to copy.
+            assert!(provider.lock().unwrap().copies.is_empty());
+            assert_eq!(classes[5].attempts, 0);
+            assert_eq!(metrics.copied_logical_bytes(), 0);
+        }
     });
 }
 
@@ -135,7 +162,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn journal_digest(directory: &Path, run: &str, expected_publications: usize) -> String {
+fn journal_digest(directory: &Path, run: &str, root: &str, expected_publications: usize) -> String {
     let mut entries = fs::read_dir(directory).unwrap();
     let journal = entries.next().unwrap().unwrap();
     assert!(entries.next().is_none());
@@ -149,15 +176,20 @@ fn journal_digest(directory: &Path, run: &str, expected_publications: usize) -> 
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     assert_eq!(records[0], json!({"version":1,"event":"run","run_id":run}));
-    let root_hash = digest(
-        format!("/rockstream-g02-{run}/rockstream-g02-{run}/pure-w1g-post-crash/pure-history/root")
-            .as_bytes(),
+    let root_hash = digest(format!("/rockstream-g02-{run}/rockstream-g02-{run}/{root}").as_bytes());
+    assert_eq!(
+        records
+            .iter()
+            .filter(|row| row["event"] == "outcome" && row["status"] == 202)
+            .count(),
+        0,
     );
     let mut confirmed = 0;
     for attempt in records
         .iter()
         .filter(|row| row["event"] == "dispatch" && row["path_sha256"] == root_hash)
     {
+        assert_eq!(attempt["method"], "PUT");
         let count = records
             .iter()
             .filter(|row| {
@@ -174,6 +206,19 @@ fn journal_digest(directory: &Path, run: &str, expected_publications: usize) -> 
     digest(&bytes)
 }
 
+fn recovery_records(output: &[u8]) -> Vec<&[u8]> {
+    assert!(output.len() as u64 <= MAX_STDOUT);
+    let test_success = format!("test {CHILD} ... ok\n");
+    output
+        .split_inclusive(|byte| *byte == b'\n')
+        .filter(|line| {
+            !matches!(*line, b"\n" | b"running 1 test\n")
+                && *line != test_success.as_bytes()
+                && !line.starts_with(b"test result: ok. 1 passed;")
+        })
+        .collect()
+}
+
 #[test]
 fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
     let fixture = Fixture::new();
@@ -183,8 +228,8 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
     let original = fixture.place_crash(&grant, Workload::CrashPublish);
     let exit = kill_at_ready(spawn("publish", &original, &state));
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
-    let writer_sha256 = journal_digest(writer_journal, run, 3);
-    let root = format!("rockstream-g02-{run}/pure-w1g-post-crash/pure-history/root");
+    let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3);
+    let root = format!("rockstream-g02-{run}/{PURE_ROOT}");
     let blobs: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     assert_eq!(blobs[&root].body, b"3:attempt-1,attempt-2,attempt-3");
     let recovery = fixture.seal_observed_crash(&grant, exit, &writer_sha256);
@@ -198,25 +243,94 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
         "recovery failed: {}",
         String::from_utf8_lossy(&output.stdout)
     );
-    assert!(output.stdout.len() as u64 <= MAX_STDOUT);
-    let test_success = format!("test {CHILD} ... ok\n");
-    let records: Vec<_> = output
-        .stdout
-        .split_inclusive(|byte| *byte == b'\n')
-        .filter(|line| {
-            !matches!(*line, b"\n" | b"running 1 test\n")
-                && *line != test_success.as_bytes()
-                && !line.starts_with(b"test result: ok. 1 passed;")
-        })
-        .collect();
-    assert_eq!(records, [RECOVERED]);
+    assert_eq!(recovery_records(&output.stdout), [PURE_RECOVERED]);
     let recovered_journal = Path::new(journal["directory"].as_str().unwrap());
-    journal_digest(recovered_journal, run, 1);
-    assert_eq!(journal_digest(writer_journal, run, 3), writer_sha256);
+    journal_digest(recovered_journal, run, PURE_ROOT, 1);
+    assert_eq!(
+        journal_digest(writer_journal, run, PURE_ROOT, 3),
+        writer_sha256
+    );
     let blobs: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
     assert_eq!(
         blobs[&root].body,
         b"4:attempt-1,attempt-2,attempt-3,attempt-4"
     );
     println!("FAKE-CRASH-PROOF publisher={exit} recovery=0 visible=3 progressed=4 retained=4");
+}
+
+fn hybrid_root(state: &Path, run: &str, cut: usize) -> String {
+    let expected_deltas: [&[u8]; 4] = [
+        b"North=2,3000\nSouth=1,700\n",
+        b"North=-\nSouth=3,3900\n",
+        b"North=1,600\nSouth=1,2500\n",
+        b"North=-\nSouth=-\n",
+    ];
+    let blobs: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    let namespace = format!("rockstream-g02-{run}/hybrid-w1g-crash");
+    let blob = &blobs[&format!("rockstream-g02-{run}/{HYBRID_ROOT}")];
+    assert_eq!(blob.version, cut + 1);
+    let root = std::str::from_utf8(&blob.body).unwrap();
+    let checkpoint = root.split(':').nth(1).unwrap();
+    assert_eq!(
+        uuid::Uuid::parse_str(checkpoint).unwrap().to_string(),
+        checkpoint
+    );
+    let mut digests = Vec::new();
+    for (position, expected) in expected_deltas[..cut].iter().enumerate() {
+        let delta = &blobs[&format!("{namespace}/deltas/{}", position + 1)];
+        assert_eq!(delta.version, 1);
+        assert_eq!(delta.body, *expected);
+        digests.push(digest(expected));
+    }
+    assert_eq!(root, format!("{cut}:{checkpoint}:{}", digests.join(",")));
+    assert_eq!(
+        blobs
+            .keys()
+            .any(|key| key.starts_with(&format!("{namespace}/takeover-index/"))),
+        cut == 4,
+    );
+    if cut == 3 {
+        assert!(!blobs.contains_key(&format!("{namespace}/deltas/4")));
+    }
+    checkpoint.to_owned()
+}
+
+fn exercise_hybrid(point: HybridPoint) {
+    let fixture = Fixture::new();
+    let grant = fixture.install_hybrid_crash_workload(point_name(point));
+    let run = grant["run_id"].as_str().unwrap();
+    let state = fixture.directory().join("hybrid-fake-blobs.json");
+    let publish = fixture.place_crash(&grant, Workload::CrashPublish);
+    let exit = kill_at_ready(spawn("publish", &publish, &state));
+    let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
+    let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4);
+    let checkpoint = hybrid_root(&state, run, 3);
+
+    let recovery = fixture.seal_observed_crash(&grant, exit, &writer_sha256);
+    let packet = fixture.place_crash(&recovery, Workload::CrashRecover);
+    let output = spawn("recover", &packet, &state)
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "hybrid {} recovery failed: {}",
+        point_name(point),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert_eq!(
+        journal_digest(writer_journal, run, HYBRID_ROOT, 4),
+        writer_sha256
+    );
+    let recovery_journal = Path::new(recovery["journal_directory"].as_str().unwrap());
+    assert_ne!(writer_journal, recovery_journal);
+    assert_eq!(recovery_records(&output.stdout), [HYBRID_RECOVERED]);
+    journal_digest(recovery_journal, run, HYBRID_ROOT, 1);
+    assert_eq!(hybrid_root(&state, run, 4), checkpoint);
+}
+
+#[test]
+fn admitted_hybrid_w1g_crashes_reopen_after_real_sigkill() {
+    for point in [HybridPoint::AfterCas, HybridPoint::MidApply] {
+        exercise_hybrid(point);
+    }
 }

@@ -364,16 +364,42 @@ async fn run_azure_layout(
     Ok(report)
 }
 
-async fn run_pure_crash_worker(
+async fn run_crash_worker(
     store: Arc<dyn ObjectStore>,
     workload: azure_metadata_worker::Workload,
+    case: azure_metadata_worker::CrashCase,
+    copy_fatal: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), Box<dyn Error>> {
-    use azure_metadata_worker::Workload;
-    let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
-    match workload {
-        Workload::CrashPublish => layout_compare::crash_pure_w1g(store, true).await,
-        Workload::CrashRecover => layout_compare::recover_pure_w1g(store, 3, false).await,
-        _ => Err("invalid pure W1-G worker phase".into()),
+    use azure_metadata_worker::{CrashCase, HybridPoint, Workload};
+    match (case, workload) {
+        (CrashCase::Pure, Workload::CrashPublish) => {
+            let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
+            layout_compare::crash_pure_w1g(store, true).await
+        }
+        (CrashCase::Pure, Workload::CrashRecover) => {
+            let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
+            layout_compare::recover_pure_w1g(store, 3, false).await
+        }
+        (CrashCase::Hybrid(point), Workload::CrashPublish) => {
+            let stage = match point {
+                HybridPoint::AfterCas => "root",
+                HybridPoint::MidApply => "mid",
+            };
+            w1g::run(store, "hybrid-w1g-crash", stage).await
+        }
+        (CrashCase::Hybrid(point), Workload::CrashRecover) => {
+            let crash = match point {
+                HybridPoint::AfterCas => w1g::CrashPoint::AfterCas,
+                HybridPoint::MidApply => w1g::CrashPoint::MidApply,
+            };
+            abort_on_sync_copy_fault(
+                w1g::recover_hybrid(store, "hybrid-w1g-crash", crash),
+                copy_fatal,
+                true,
+            )
+            .await
+        }
+        _ => Err("invalid W1-G worker phase".into()),
     }
 }
 
@@ -397,6 +423,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, workload)?;
         let deadline = tokio::time::Instant::from_std(worker.deadline);
+        let crash_case = worker.crash_case;
         let fault = if workload == Workload::Metadata {
             Some(Arc::new(metadata_response_loss::MetadataFault::new(
                 &worker.run_id,
@@ -429,7 +456,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     Ok(())
                 }
                 Workload::CrashPublish | Workload::CrashRecover => {
-                    run_pure_crash_worker(store, workload).await
+                    run_crash_worker(
+                        store,
+                        workload,
+                        crash_case.ok_or("crash case missing from grant")?,
+                        copy_fatal,
+                    )
+                    .await
                 }
             }
         };

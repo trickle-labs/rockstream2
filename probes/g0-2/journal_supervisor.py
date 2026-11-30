@@ -33,10 +33,21 @@ def handoff_matches(packet, command):
     if not isinstance(grant, dict) or type(grant.get("version")) is not int:
         return False
     version = grant["version"]
-    if version == 4:
-        role = grant.get("role")
-        return (isinstance(role, str) and CRASH_COMMANDS.get(role) == command and "crash" in grant
-                and "copy" not in grant and ("proof_sha256" in grant) == (role == "recover"))
+    if version in (4, 5):
+        role, crash = grant.get("role"), grant.get("crash")
+        if (not isinstance(role, str) or CRASH_COMMANDS.get(role) != command or not isinstance(crash, dict)
+                or "copy" in grant or ("proof_sha256" in grant) != (role == "recover")):
+            return False
+        if version == 4:
+            return not {"point", "recover_copy"}.intersection(crash)
+        copy = crash.get("recover_copy")
+        return (set(crash) == {"publish", "recover", "publish_journal", "recover_journal", "point", "recover_copy"}
+                and crash["point"] in ("after-cas", "mid-apply") and isinstance(copy, dict)
+                and set(copy) == {"directory", "device", "inode", "max_bytes"}
+                and isinstance(copy["directory"], str) and os.path.isabs(copy["directory"])
+                and os.path.basename(copy["directory"]) == grant.get("run_id")
+                and all(type(copy[name]) is int and 0 <= copy[name] < 2**64 for name in ("device", "inode"))
+                and type(copy["max_bytes"]) is int and 0 < copy["max_bytes"] <= 256 * 1024 * 1024)
     return (HANDOFF_COMMANDS.get(version) == command and ("copy" in grant) == (version == 3)
             and "crash" not in grant and "role" not in grant)
 
