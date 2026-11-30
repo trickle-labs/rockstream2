@@ -27,6 +27,7 @@ PROFILE = ("region", "kind", "sku", "access_tier")
 GRANT_BYTES = 4096
 PREFLIGHT_BYTES = 2_004_096
 MAX_LAYOUT_COPY_BYTES = 256 * 1024 * 1024
+MIN_LAYOUT_ALLOTMENT = {"attempts": 88, "body_bytes": 1474, "response_bytes_per_attempt": 298}
 HYBRID_CRASH_POINTS = ("after-cas", "mid-apply")
 SYNTHETIC_CRASH_POINT = "synthetic-replay"
 SYNTHETIC_CRASH_DIRECT_PUTS = 67
@@ -115,14 +116,25 @@ def registration_identity(directory, registration):
             "registration directory changed")
 
 
+def require_layout_allotment(plan, worker_id):
+    require(plan["version"] == 2 and len(plan["workers"]) == 1 and plan["workers"][0]["id"] == worker_id,
+            "guarded layout requires one frozen version-2 worker")
+    worker = plan["workers"][0]
+    require(all(worker[name] >= minimum for name, minimum in MIN_LAYOUT_ALLOTMENT.items()),
+            "worker allotment cannot complete the guarded layout workload")
+
+
 def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_id, trial_plan,
-            currency, timeout, allocation_directory, worker_id, anchor, budget, now):
+            currency, timeout, allocation_directory, worker_id, anchor, budget, now, workload=None):
     """Verify scoped prior evidence and fresh live reads for the current owned target."""
+    require(workload in (None, "layout"), "invalid preparation workload")
     require(type(timeout) is int and 0 < timeout <= 120, "invalid serialized worker time limit")
     require(len({os.path.realpath(path) for path in (trial_directory, registration_directory, allocation_directory)}) == 3,
             "trial, registration and allocation directories must be separate")
     worker_plan = read_plan(allocation_directory, run_id, worker_id, anchor)
     budget_check = validate_serialized_budget(worker_plan, budget)
+    if workload == "layout":
+        require_layout_allotment(worker_plan, worker_id)
     budget_sha256 = digest(_encoded(budget))
     require(worker_plan["workers"][0]["id"] == worker_id, "worker differs from frozen budget")
     owner_plan_sha256 = digest(_encoded(plan))
@@ -294,6 +306,11 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     anchor = {"plan_sha256": prepared.plan_sha256, "directory_device": prepared.directory_device,
               "directory_inode": prepared.directory_inode}
 
+    require(sum(option is not None for option in (copy, crash, synthetic, synthetic_plan, cold_plan)) <= 1,
+            "worker modes must be separate")
+    if copy is not None:
+        require_layout_allotment(read_plan(allocation_directory, prepared.run_id, worker_id, anchor), worker_id)
+
     def check_current():
         current = read_registration(prepared.registration_directory, prepared.run_id)
         require(digest(_encoded(current)) == prepared.registration_sha256, "current registration changed")
@@ -304,8 +321,6 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     require(expires < prepared.deadline, "current cleanup observation expired")
     expires_unix = int(expires.timestamp())
     sas = load_sas(sas_file, now(), dt.datetime.fromtimestamp(expires_unix, dt.timezone.utc), prepared.lifetime)
-    require(sum(option is not None for option in (copy, crash, synthetic, synthetic_plan, cold_plan)) <= 1,
-            "worker modes must be separate")
     require(synthetic is None or synthetic == "paired-write", "invalid synthetic workload")
     with_directories = (prepared.registration_directory, allocation_directory, journal_directory)
     if synthetic is not None:

@@ -140,6 +140,10 @@ The layout worker writes a nonempty checkpoint, advances the source, and
 verifies that the reopened clone sees the older value and marker. It also
 runs both W1-G layouts against the frozen rows and checks all four retained
 cuts. The two stages use separate namespaces inside the authorized run prefix.
+The combined layout and control workload requires at least 88 attempts,
+1,474 declared request-body bytes, and a 298-byte response cap per attempt.
+These are direct-operation floors. Allow additional capacity for SlateDB
+traffic, provider responses and retries.
 It verifies that a positive number of logical bytes were copied and retains
 connector counts for pure history, hybrid, and the checkpoint copy control in
 the bounded private evidence. Requests without an exact blob or listing scope
