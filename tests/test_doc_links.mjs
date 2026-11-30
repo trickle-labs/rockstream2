@@ -153,3 +153,12 @@ test('rejects a tracked Markdown source replaced by a FIFO', t => {
   assert.equal(result.status, 1);
   assert.match(result.stderr, /fifo\.md: cannot read or parse Markdown/);
 });
+
+test('fails closed on invalid UTF-8 Markdown content', t => {
+  const dir = fixture(t, { 'readme.md': '# temporary\n', 'file-\uFFFD.md': '# Decoy\n' });
+  const invalid = Buffer.concat([Buffer.from('[bad](file-'), Buffer.from([0xff]), Buffer.from('.md)\n')]);
+  writeFileSync(join(dir, 'readme.md'), invalid);
+  const result = check(dir);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /readme\.md: cannot read or parse Markdown/);
+});

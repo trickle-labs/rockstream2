@@ -32,7 +32,7 @@ for (const file of files) {
     if (outside(source) || !paths.has(relative(root, source)) || !statSync(source).isFile()) {
       throw new Error('invalid Markdown source');
     }
-    tokens = marked.lexer(readFileSync(source, 'utf8'));
+    tokens = marked.lexer(decoder.decode(readFileSync(source)));
   } catch {
     failures.push(`${file}: cannot read or parse Markdown`);
     continue;
