@@ -14,6 +14,7 @@ spec.loader.exec_module(selector)
 class ProbeSelection(unittest.TestCase):
     def setUp(self):
         original_dependencies = selector.DEPENDENCIES
+        self.reviewed_dependencies = original_dependencies.copy()
         self.addCleanup(setattr, selector, 'DEPENDENCIES', original_dependencies)
         selector.DEPENDENCIES = {}
         self.tmp = tempfile.TemporaryDirectory()
@@ -53,6 +54,22 @@ class ProbeSelection(unittest.TestCase):
         self.write(self.kernel, 'after')
         self.commit()
         self.assertEqual(self.selected(), 'skip')
+
+    def test_shared_gate_contract_is_pinned(self):
+        self.assertTrue({'scripts/check-probe-result.py', 'scripts/check-fast.sh', 'tests'}
+                        <= self.reviewed_dependencies.keys())
+
+    def test_test_tree_drift_disables_later_kernel_only_skip(self):
+        self.write('tests/check_gate.py', 'reviewed')
+        self.commit()
+        self.base = self.git('rev-parse', 'HEAD').strip()
+        selector.DEPENDENCIES = {'tests': self.git('rev-parse', 'HEAD:tests').strip()}
+        self.write('tests/check_gate.py', 'changed after review')
+        self.commit()
+        self.base = self.git('rev-parse', 'HEAD').strip()
+        self.write(self.kernel, 'after')
+        self.commit()
+        self.assertEqual(self.selected(), 'run')
 
     def test_dependency_drift_disables_later_kernel_only_skip(self):
         self.write('probe-dependency', 'reviewed')
