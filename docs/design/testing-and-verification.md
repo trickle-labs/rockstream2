@@ -12,7 +12,7 @@ Test every behavior at the lowest layer that can expose the failure faithfully. 
 
 | Layer | Scope | Representative Rockstream cases |
 | --- | --- | --- |
-| Foundation: unit and property-based tests (largest) | Pure, in-process, no external I/O; many generated inputs | Z-set arithmetic, weights, canonical codecs, time/epoch bounds, SQL NULL and bag semantics, optimizer rules and exact numeric errors |
+| Foundation: unit and property-based tests (largest) | Pure, in-process, no external I/O; many generated inputs | Z-set arithmetic, weights, canonical equality and codecs for implemented boundaries, time/epoch bounds, SQL NULL and bag semantics, optimizer rules and exact numeric errors |
 | Component and deterministic simulation (extensive) | Production logic driven through contract interfaces; controlled storage, clock, scheduler and network | Incremental versus independent batch results at each cut, publication and GC races, exact-parent retry, ownership, independent consumer progress, compaction and crash/restart schedules |
 | Integration (focused) | Actual dependencies and public interfaces; minimal real instances | SlateDB durable checkpoints/restart, local filesystem sync, pgwire and client libraries, PostgreSQL CDC, Kafka, actual supported object-store behavior |
 | End-to-end (small, representative portfolio) | Entire binary and user-visible deployment or lifecycle | Transaction to maintained view to pinned read; full loss of cloud caches and activation; multi-process failover, upgrade, backup/restore and migration |

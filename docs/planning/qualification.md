@@ -14,7 +14,7 @@ Use the [testing and verification architecture](../design/testing-and-verificati
 
 | Layer | Method | Independent authority / principal failure detected |
 | --- | --- | --- |
-| Row, weight and numeric kernel | Property tests and selected machine proofs | Canonical equality, overflow, cancellation, multiplicity and codec laws |
+| Row, weight and numeric kernel | Property tests and selected machine proofs | Canonical equality, overflow, cancellation, multiplicity and codec/conversion laws for implemented boundaries |
 | Incremental algebra | Pure batch vs incremental interpreter, rewrite counterexamples | Incorrect differentiation, initialization, NULL, empty-input and delete behavior |
 | SQL frontend | PostgreSQL comparison for the declared compatible subset; explicit reference rules elsewhere | Parser/binder/cast/return-type and semantic normalization mismatch |
 | Physical kernels | Same generated change stream through reference and optimized plans | Factorization preconditions, ordering, spill, skew and specialized fast-path defects |
