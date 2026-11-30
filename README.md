@@ -69,7 +69,70 @@ The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1
 
 ### G0.1 fast checks
 
-With Rust 1.100.0, Python 3, PostgreSQL 17 and `psql` installed, start a
+The hosted `fast` aggregate runs the full fast baseline first, then the
+standalone probe except for the reviewed narrow case described below. This
+replaces the former separate `fast` and `g0-2-probe` job statuses;
+qualification requirements are unchanged.
+
+CI pins the official PostgreSQL 18.7 multi-platform image index to
+`sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`
+and checks the server reports `server_version_num = 180007` before the fast
+gate. Its database is disposable; this is not a persistent data migration.
+
+For local documentation checks, install the official [Lychee 0.24.2
+release](https://github.com/lycheeverse/lychee/releases/tag/lychee-v0.24.2)
+and put its `lychee` executable on `PATH`. Verify the archive before extracting
+it; the checker also verifies the executable against the pinned release hashes.
+
+| Official archive | SHA-256 |
+| --- | --- |
+| `lychee-aarch64-apple-darwin.tar.gz` | `c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977` |
+| `lychee-x86_64-apple-darwin.tar.gz` | `887503a9cff667d322b8d0892b40bf49976eb9507af8483220a3706cdad55978` |
+| `lychee-aarch64-unknown-linux-musl.tar.gz` | `5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535` |
+| `lychee-x86_64-unknown-linux-musl.tar.gz` | `73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5` |
+
+For example, on macOS arm64 (replace the archive and hash for another platform):
+
+```sh
+lychee_archive=lychee-aarch64-apple-darwin.tar.gz
+lychee_sha=c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977
+lychee_dir="$(mktemp -d)" &&
+curl --fail --location -o "$lychee_dir/$lychee_archive" "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/$lychee_archive" &&
+python3 -c 'import hashlib,sys; p,e=sys.argv[1:]; actual=hashlib.sha256(open(p,"rb").read()).hexdigest(); sys.exit("Lychee archive checksum mismatch" if actual!=e else 0)' "$lychee_dir/$lychee_archive" "$lychee_sha" &&
+tar -xzf "$lychee_dir/$lychee_archive" -C "$lychee_dir" &&
+export PATH="$lychee_dir/${lychee_archive%.tar.gz}:$PATH"
+```
+
+Then run
+`python3 -B -m unittest discover -s tests -p 'docs_links_test.py'` and
+`python3 -B scripts/check_doc_links.py`.
+
+The checker validates tracked local targets and supported Markdown/HTML anchor
+fragments offline. It isolates Lychee from repository configuration and fails
+on warnings, untracked or escaping paths, unsupported/text fragment formats,
+and ambiguous percent or glob paths. It limits each text file to 4 MiB, total text
+to 32 MiB, each subprocess output to 16 MiB and each subprocess to 30 seconds.
+External URLs, undefined references and semantic/contract consistency are not
+checked. It is not yet a CI selection gate.
+
+After that bootstrap, run `scripts/check-all.sh` for the complete local
+baseline, with disposable PostgreSQL, Docker and Silo prerequisites as
+described below and in [the probe guide](probes/g0-2/README.md). It runs the
+documentation checks and the hosted aggregate's checks: the full fast baseline,
+the standalone probe tests and the Silo smoke. The documentation checks are
+currently local only.
+
+For a PR whose integration diff only modifies the existing W1-G kernel source,
+CI may skip the standalone storage probe when its reviewed dependency identities
+are unchanged. Unknown changes, dependency drift, invalid label data, a missing
+override label or an unavailable label lookup run it. A reviewer can add
+the `full-probe` label to request the probe. Verify the resulting Actions run
+was created after the label was added, tested the current integration revision,
+reported `Storage probe: run`, and passed both the probe tests and Silo smoke;
+a green status from an earlier or concurrent run is insufficient. Repeat the
+review if the head, base or label changes. Main always runs the probe.
+
+With Rust 1.100.0, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
 `PGPASSWORD` variables for a disposable test database. Run
 `scripts/check-fast.sh`. The check creates only temporary tables in database
