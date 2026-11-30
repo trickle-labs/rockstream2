@@ -67,6 +67,22 @@ The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1
 
 ### G0.1 fast checks
 
+For the complete local equivalent of both existing CI jobs, run
+`scripts/check-all.sh` with disposable PostgreSQL, Docker and Silo prerequisites
+as described below and in [the probe guide](probes/g0-2/README.md).
+It runs the full fast baseline, the standalone probe tests and the Silo smoke.
+
+CI keeps the storage-probe job for every change. It skips the probe steps only
+when the entire PR diff modifies the existing `crates/w1g-kernel/src/lib.rs`
+and nothing else; every other change and every main push runs them. A reviewer
+can apply the `full-probe` PR label to force them; label changes start a new
+run. For an escalation, verify that the specific post-label run for the current
+integration revision selected `run` and passed both probe steps; a green check
+from another run is not that evidence. Each label change starts both jobs and
+can add queue pressure. The job checks that the selected steps actually
+succeeded or were explicitly inapplicable. The mapping must be reviewed as
+dependencies change.
+
 With Rust 1.100.0, Python 3, PostgreSQL 17 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
 `PGPASSWORD` variables for a disposable test database. Run

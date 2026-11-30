@@ -1,0 +1,132 @@
+"""Exercise the probe selector against actual Git diffs and conservative controls."""
+import importlib.util
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location('select_probe', ROOT / 'scripts/select-probe.py')
+selector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(selector)
+
+
+class ProbeSelection(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name)
+        self.git('init', '-q')
+        self.git('config', 'user.email', 'test@example.invalid')
+        self.git('config', 'user.name', 'Test')
+        self.kernel = 'crates/w1g-kernel/src/lib.rs'
+        self.write(self.kernel, 'before')
+        self.git('add', '.')
+        self.git('commit', '-qm', 'base')
+        self.base = self.git('rev-parse', 'HEAD').strip()
+
+    def git(self, *args):
+        return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True)
+
+    def write(self, name, text):
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+
+    def selected(self):
+        original = Path.cwd()
+        try:
+            import os
+            os.chdir(self.repo)
+            return selector.select(self.base, 'HEAD')
+        finally:
+            os.chdir(original)
+
+    def commit(self):
+        self.git('add', '-A')
+        self.git('commit', '-qm', 'candidate')
+
+    def test_only_existing_kernel_source_can_skip(self):
+        self.write(self.kernel, 'after')
+        self.commit()
+        self.assertEqual(self.selected(), 'skip')
+
+    def test_shared_unknown_and_policy_paths_run_even_with_kernel_change(self):
+        for name in ('crates/w1g-oracle/src/lib.rs', 'fixtures/w1g/expected.csv',
+                     'probes/g0-2/slate/src/main.rs', 'Cargo.lock',
+                     'scripts/select-probe.py', '.github/workflows/fast.yml',
+                     'docs/design/semantics-and-compiler.md', 'unknown'):
+            with self.subTest(path=name):
+                self.write(self.kernel, 'after')
+                self.write(name, 'changed')
+                self.commit()
+                self.assertEqual(self.selected(), 'run')
+                self.git('reset', '--hard', '-q', self.base)
+                self.git('clean', '-fdq')
+
+    def test_added_deleted_renamed_empty_and_missing_base_run(self):
+        self.assertEqual(self.selected(), 'run')
+        self.assertEqual(selector.select('missing-ref', 'HEAD'), 'run')
+        self.git('mv', self.kernel, 'crates/w1g-kernel/src/renamed.rs')
+        self.commit()
+        self.assertEqual(self.selected(), 'run')
+        self.git('reset', '--hard', '-q', self.base)
+        (self.repo / self.kernel).unlink()
+        self.commit()
+        self.assertEqual(self.selected(), 'run')
+        self.git('reset', '--hard', '-q', self.base)
+        self.write('crates/w1g-kernel/src/new.rs', 'new')
+        self.commit()
+        self.assertEqual(self.selected(), 'run')
+
+    def selection_step(self, event='pull_request', force='false', base=None):
+        import os
+        import re
+        import textwrap
+        workflow = (ROOT / '.github/workflows/fast.yml').read_text()
+        match = re.search(r'      - name: Select storage probe\n.*?        run: \|\n(.*?)(?=      - name:)', workflow, re.S)
+        self.assertIsNotNone(match)
+        script = textwrap.dedent(match.group(1))
+        output = self.repo / 'output'
+        output.write_text('')
+        env = dict(os.environ, EVENT_NAME=event, FORCE_FULL=force, BASE_SHA=base or self.base,
+                   RUNNER_TEMP=str(self.repo), GITHUB_OUTPUT=str(output))
+        subprocess.run(['sh', '-e', '-c', script], cwd=self.repo, env=env,
+                       capture_output=True, check=True)
+        return output.read_text().strip()
+
+    def test_review_override_and_main_are_full(self):
+        self.write('scripts/select-probe.py', (ROOT / 'scripts/select-probe.py').read_text())
+        self.commit()
+        self.base = self.git('rev-parse', 'HEAD').strip()
+        self.write(self.kernel, 'after')
+        self.commit()
+        self.assertEqual(self.selection_step(), 'probe=skip')
+        self.assertEqual(self.selection_step(force='true'), 'probe=run')
+        self.assertEqual(self.selection_step(force='unexpected'), 'probe=run')
+        self.assertEqual(self.selection_step(event='push'), 'probe=run')
+        self.assertEqual(self.selection_step(base='missing-ref'), 'probe=run')
+
+    def test_required_steps_and_final_check_are_wired(self):
+        import re
+        workflow = (ROOT / '.github/workflows/fast.yml').read_text()
+        for name, step_id, command in (
+            ('Install pinned Rust toolchain', 'install', 'rustup toolchain install 1.100.0 --profile minimal'),
+            ('Test the standalone storage probe', 'probe', 'cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml'),
+            ('Run the local Silo smoke test', 'silo', 'scripts/check-silo.sh'),
+        ):
+            with self.subTest(step=name):
+                expected = (f'      - name: {name}\n        id: {step_id}\n'
+                            f"        if: steps.selection.outputs.probe == 'run'\n        run: {command}\n")
+                self.assertIn(expected, workflow)
+        gate = workflow.split('      - name: Verify probe evidence\n', 1)[1]
+        self.assertIn('        if: always()\n', gate)
+        for name in ('selection', 'install', 'probe', 'silo'):
+            self.assertIn(f'${{{{ steps.{name}.outcome }}}}', gate)
+        self.assertIn('SELECTION: ${{ steps.selection.outputs.probe }}', gate)
+        self.assertIn('run: python3 scripts/check-probe-result.py', gate)
+        self.assertRegex(workflow, r'pull_request:\n\s+types: \[.*labeled.*unlabeled.*\]')
+
+
+if __name__ == '__main__':
+    unittest.main()
