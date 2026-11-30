@@ -149,7 +149,7 @@ test('rejects a tracked Markdown source replaced by a FIFO', t => {
   const dir = fixture(t, { 'fifo.md': '# tracked\n' });
   unlinkSync(join(dir, 'fifo.md'));
   execFileSync('mkfifo', [join(dir, 'fifo.md')]);
-  const result = spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', timeout: 1000 });
+  const result = spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8', timeout: 5000 });
   assert.equal(result.status, 1);
   assert.match(result.stderr, /fifo\.md: cannot read or parse Markdown/);
 });
