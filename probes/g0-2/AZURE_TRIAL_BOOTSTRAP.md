@@ -33,3 +33,7 @@ private directory, inspect its planned IDs and Azure state, and do not rerun
 blindly. Custom role definitions persist separately and require cleanup after
 the group is deleted. The finalizer readback is short-lived and must be
 refreshed immediately before any storage account is provisioned.
+
+An inconclusive result includes a fixed stage name without Azure response data
+or credentials. The stage identifies the operation being attempted, not whether
+it succeeded; inspect that exact resource before resuming.

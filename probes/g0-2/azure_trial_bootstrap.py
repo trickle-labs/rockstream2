@@ -124,7 +124,8 @@ def finish_operation(arm, status, location, operation_path, sleep=time.sleep):
 
 
 def bootstrap(subscription, automation, principal, automation_created, parent, arm, prior_estimate_micro_usd, *, now=None,
-              verify_role=check_assignment, verify_finalizer=finalizer_readback):
+              verify_role=check_assignment, verify_finalizer=finalizer_readback, mark_stage=lambda _: None):
+    mark_stage("validation")
     now = now or (lambda: dt.datetime.now(dt.timezone.utc))
     try:
         require(str(uuid.UUID(subscription)) == subscription and str(uuid.UUID(principal)) == principal,
@@ -151,6 +152,7 @@ def bootstrap(subscription, automation, principal, automation_created, parent, a
     candidate = {"automation_account_id": automation, "principal_id": principal, "runbook": book,
                  "schedule": schedule, "link_id": link_id}
     auto_group, auto_run, auto = job_scope(candidate, subscription)
+    mark_stage("local_receipts")
     directory = os.path.realpath(tempfile.mkdtemp(prefix="rockstream-g02-", dir=parent))
     receipt(directory, "identity.json", {"run_id": run, "group": scope, "account": account,
             "role_definition_id": role_id, "role_assignment_id": assignment_id, "link_id": link_id,
@@ -168,12 +170,14 @@ def bootstrap(subscription, automation, principal, automation_created, parent, a
     print(json.dumps({"result": "started", "private_receipts": directory, "run_id": run}), flush=True)
 
     api_group = "?api-version=2021-04-01"
+    mark_stage("automation_group")
     ag = request_json(arm, "GET", auto_group + api_group)
     require(field(ag, "id").casefold() == auto_group.casefold()
             and field(ag, "tags", "purpose") == "rockstream-g02-automation"
             and field(ag, "tags", "run") == auto_run and field(ag, "properties", "provisioningState") == "Succeeded"
             and ag.get("managedBy") is None,
             "Automation group ownership differs")
+    mark_stage("automation_account")
     aa = request_json(arm, "GET", auto + "?api-version=" + API)
     require(field(aa, "id").casefold() == auto.casefold() and field(aa, "identity", "type") == "SystemAssigned"
             and field(aa, "identity", "principalId").lower() == principal
@@ -182,16 +186,19 @@ def bootstrap(subscription, automation, principal, automation_created, parent, a
     require(known_created <= observed_creation <= begun, "Automation creation bound differs")
     receipt(directory, "automation-creation.json", {"observed_at": utc(observed_creation),
             "conservative_group_bound": automation_created})
+    mark_stage("automation_inventory")
     for kind, name in (("runbooks", book), ("schedules", schedule)):
         listing = request_json(arm, "GET", auto + "/" + kind + "?api-version=" + API)
         require(isinstance(field(listing, "value"), list) and listing.get("nextLink") is None
                 and not any(field(item, "name").casefold() == name.casefold() for item in listing["value"]),
                 "Automation name is already in use or listing incomplete")
 
+    mark_stage("group_check")
     status, missing = arm.call("GET", scope + api_group)
     require(status == 404 and json.loads(missing).get("error", {}).get("code") == "ResourceGroupNotFound",
             "fresh group name is not available")
     created = utc(now())
+    mark_stage("group_create")
     result = request_json(arm, "PUT", scope + api_group, body={"location": "norwayeast",
                           "tags": {"purpose": "rockstream-g02", "run": run}}, expected=(201,), create=True)
     require(field(result, "id").casefold() == scope.casefold() and field(result, "location") == "norwayeast"
@@ -204,17 +211,21 @@ def bootstrap(subscription, automation, principal, automation_created, parent, a
     role = {"properties": {"roleName": "Rockstream G02 finalizer " + run, "type": "CustomRole",
                             "description": "Clean the exact disposable trial group", "assignableScopes": [scope],
                             "permissions": [permissions]}}
+    mark_stage("role_create")
     request_json(arm, "PUT", role_path + "?api-version=2022-04-01", body=role, expected=(201,), create=True)
     receipt(directory, "role-creation.json", {"id": role_path, "status": 201})
     assignment = scope + "/providers/Microsoft.Authorization/roleAssignments/" + assignment_id
+    mark_stage("role_assignment")
     request_json(arm, "PUT", assignment + "?api-version=2022-04-01", expected=(201,), create=True,
                  body={"properties": {"roleDefinitionId": role_path, "principalId": principal,
                                       "principalType": "ServicePrincipal"}})
     receipt(directory, "role-assignment.json", {"id": assignment, "status": 201})
+    mark_stage("role_readback")
     verified = verify_role(subscription, scope, scope, principal, ARM_ACTIONS)
     require(field(verified, "role_definition_id").casefold() == role_path.casefold()
             and field(verified, "assignment_id").casefold() == assignment.casefold(), "cleanup role readback differs")
 
+    mark_stage("finalizer_render")
     with contextlib.redirect_stdout(io.StringIO()) as captured:
         watchdog.render((subscription, run, "norwayeast", created, utc(start), utc(expiry), account_not_before), finalizer=True)
     source = captured.getvalue().encode()
@@ -229,9 +240,11 @@ def bootstrap(subscription, automation, principal, automation_created, parent, a
     receipt(directory, "config.json", config)
     receipt(directory, "finalizer-plan.json", plan)
     rb = auto + "/runbooks/" + book
+    mark_stage("runbook_create")
     request_json(arm, "PUT", rb + "?api-version=" + API, expected=(201,), create=True,
                  body={"location": "norwayeast", "properties": {"runbookType": "Python",
                  "runtimeEnvironment": "Python-3.10", "logVerbose": False, "logProgress": False}})
+    mark_stage("draft_upload")
     status, _, location = arm.call("PUT", rb + "/draft/content?api-version=" + API,
                                    body=source, content_type="text/plain", with_location=True)
     finish_operation(arm, status, location, rb + "/draft/content")
@@ -239,16 +252,22 @@ def bootstrap(subscription, automation, principal, automation_created, parent, a
         status, observed = arm.call("GET", path)
         require(status == 200 and (observed == source or observed == source[:-1]), "finalizer source differs")
         return observed
+    mark_stage("draft_readback")
     read_source(rb + "/draft/content?api-version=" + API)
+    mark_stage("runbook_publish")
     status, _, location = arm.call("POST", rb + "/publish?api-version=" + API, with_location=True)
     finish_operation(arm, status, location, rb + "/publish")
+    mark_stage("published_readback")
     read_source(rb + "/content?api-version=" + API)
+    mark_stage("schedule_create")
     request_json(arm, "PUT", auto + "/schedules/" + schedule + "?api-version=" + API,
                  body={"name": schedule, "properties": {"frequency": "OneTime", "timeZone": "UTC",
                                                          "startTime": utc(start)}}, expected=(201,), create=True)
+    mark_stage("job_link_create")
     request_json(arm, "PUT", auto + "/jobSchedules/" + link_id + "?api-version=" + API,
                  body={"properties": {"runbook": {"name": book}, "schedule": {"name": schedule}}},
                  expected=(201,), create=True)
+    mark_stage("finalizer_readback")
     checked = verify_finalizer(config, plan, now)
     receipt(directory, "finalizer-readback.json", checked)
     return {"result": "finalizer_schedule_observed", "private_receipts": directory, "run_id": run,
@@ -264,12 +283,14 @@ def main():
     parser.add_argument("private_parent", help="absolute existing owner-private directory")
     parser.add_argument("prior_estimate_micro_usd", type=int, help="estimated earlier campaign cost in micro-USD")
     args = parser.parse_args()
+    stage = ["authentication"]
     try:
         result = bootstrap(args.subscription, args.automation_account_id, args.principal_id,
                            args.automation_created_at, args.private_parent, Arm(auth_token(args.subscription)),
-                           args.prior_estimate_micro_usd)
+                           args.prior_estimate_micro_usd, mark_stage=lambda value: stage.__setitem__(0, value))
     except Exception:
-        print(json.dumps({"result": "inconclusive", "reason": "bootstrap stopped; preserve private receipts"}))
+        print(json.dumps({"result": "inconclusive", "stage": stage[0],
+                          "reason": "bootstrap stopped; preserve private receipts"}))
         return 2
     print(json.dumps(result, sort_keys=True))
     return 0

@@ -6,7 +6,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import azure_trial_bootstrap as boot
 from azure_preflight import Inconclusive
@@ -137,6 +137,33 @@ class BootstrapTests(unittest.TestCase):
         with self.assertRaises(Inconclusive):
             boot.finish_operation(arm, 202, location.replace(SUB, '00000000-0000-0000-0000-000000000000'), path, sleep=lambda _:None)
         arm.call.assert_not_called()
+
+    def test_failed_runbook_creation_reports_fixed_stage_without_exception_details(self):
+        original = self.arm.call
+        def fail_runbook(method, path, **kwargs):
+            if method == 'PUT' and '/runbooks/' in path:
+                return 403, b'secret-must-not-be-reported'
+            return original(method, path, **kwargs)
+        self.arm.call = fail_runbook
+        stages = []
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(Inconclusive):
+            boot.bootstrap(SUB, AUTO, PRINCIPAL, CREATED, self.parent, self.arm, 2_000_000,
+                           now=lambda: NOW, verify_role=self.role, verify_finalizer=self.finalizer,
+                           mark_stage=stages.append)
+        self.assertEqual(stages[-1], 'runbook_create')
+
+    def test_cli_emits_stage_without_exception_message(self):
+        def fail(*args, mark_stage, **kwargs):
+            mark_stage('draft_upload')
+            raise RuntimeError('secret-must-not-be-reported')
+        argv = ['bootstrap', SUB, AUTO, PRINCIPAL, CREATED, self.parent, '2000000']
+        output = io.StringIO()
+        with patch('sys.argv', argv), patch.object(boot, 'auth_token', return_value='token'), \
+             patch.object(boot, 'bootstrap', side_effect=fail), contextlib.redirect_stdout(output):
+            self.assertEqual(boot.main(), 2)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['stage'], 'draft_upload')
+        self.assertNotIn('secret-must-not-be-reported', output.getvalue())
 
 
 
