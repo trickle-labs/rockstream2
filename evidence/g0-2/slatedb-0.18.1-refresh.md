@@ -37,9 +37,12 @@ copy and do not redispatch. These are local simulated responses, not live Azure
 behavior. The unresolved raw adapter behavior blocks relying on a copy-dependent
 G2 path until addressed and independently verified.
 
-The documented bounded Azure smoke for 0.18.1 was not executed: this session
-has none of the runner's account, container or credential environment inputs.
-No infrastructure was provisioned. The gap is tracked in #139 and requires the
-independent deferral review required by #148; neither provider qualification nor
-cleanup of a new run is claimed. Soft delete, retained versions and cost remain
-unmeasured. Local Silo and simulated tests do not fill that gap.
+The documented bounded Azure smoke for 0.18.1 was not executed. This session
+has none of the runner's account, container or credential environment inputs,
+and the owner directed: “Just use Silo for this.” The earlier dedicated account
+was recorded as retained, so absent session inputs do not establish that all
+resources or credentials are unavailable. Independent review of the owner-led
+deferral is recorded in #148; no infrastructure was provisioned. The gap is
+tracked in #139; neither provider qualification nor cleanup of a new run is
+claimed. Soft delete, retained versions and cost remain unmeasured. Local Silo
+and simulated tests do not fill that gap.
