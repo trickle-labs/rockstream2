@@ -44,7 +44,7 @@ async fn w1g_native_snapshots_retain_published_cuts() -> Result<(), Box<dyn Erro
             }
         }
         db.write(batch).await?.await_durable().await?;
-        cuts.push((epoch + 1, db.snapshot().await?));
+        cuts.push((epoch + 1, db.snapshot()?));
     }
     assert_eq!(cuts.len(), 4);
     let expected = include_str!("../../../../fixtures/w1g/expected.csv");
