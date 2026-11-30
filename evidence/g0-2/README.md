@@ -15,3 +15,7 @@ provider, establish cloud costs or latency, or select the G0.2 storage layout.
 The [North Europe retail price capture](azure-northeurope-retail-inputs-2026-11-29.md)
 records public rates for forecasting the GZRS campaign. It does not include
 usage, invoice data, or a G0.2 verdict.
+
+The [Norway East retail price capture](azure-norwayeast-retail-inputs-2026-11-30.md)
+records public Hot ZRS rates and the source response for the planned disposable
+trial forecast. Posted account usage is still pending.
