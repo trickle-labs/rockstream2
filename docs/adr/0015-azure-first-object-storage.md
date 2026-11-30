@@ -95,9 +95,11 @@ The account-level versioned-immutability capability is unknown. The owner
 understands that a setup-machine failure could leave an empty container without
 its independent cleanup job, and the group finalizer might then fail to delete
 the account. Resources could remain beyond 24 hours and require manual recovery
-and incur additional charges. The 24-hour cleanup target, USD 25 estimated
-campaign budget, scoped access, ownership checks, deletion verification, and
-G0.2 qualification gates remain unchanged. This consent does not authorize an
+and incur additional charges. Cleanup within 24 hours remains the goal for
+this run, but the exception does not establish it will be met. The 24-hour
+maximum remains in force for all other runs. The USD 25 estimated campaign
+budget, scoped access, ownership checks, deletion verification, and G0.2
+qualification gates remain unchanged. This consent does not authorize an
 unprotected setup interval for any other run or existing resource.
 
 Never put credentials in the repository, issue, PR or logs. The local
