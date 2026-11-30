@@ -27,7 +27,11 @@ EXCEPTIONS = {
 def validate(report, lockfile, today):
     database = report['database']
     revision = database['last-commit']
-    if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision) or not database['last-updated']:
+    if (not isinstance(database['advisory-count'], int) or database['advisory-count'] < 1
+            or not isinstance(report['lockfile']['dependency-count'], int)
+            or report['lockfile']['dependency-count'] < 1
+            or not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision)
+            or not database['last-updated']):
         raise ValueError('missing advisory database revision or update time')
     print(f"{lockfile}: RustSec database {revision}, updated {database['last-updated']}", flush=True)
     settings = report['settings']

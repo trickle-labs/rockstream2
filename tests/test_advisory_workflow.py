@@ -18,7 +18,9 @@ spec.loader.exec_module(audit)
 
 
 def report():
-    return {'database': {'last-commit': 'a' * 40, 'last-updated': '2026-11-30T00:00:00Z'},
+    return {'database': {'advisory-count': 1, 'last-commit': 'a' * 40,
+                         'last-updated': '2026-11-30T00:00:00Z'},
+            'lockfile': {'dependency-count': 1},
             'settings': {'ignore': [], 'target_arch': [], 'target_os': [], 'severity': None,
                          'informational_warnings': ['unmaintained', 'unsound', 'notice']},
             'vulnerabilities': {'found': False, 'count': 0, 'list': []}, 'warnings': {}}
@@ -53,7 +55,7 @@ class AdvisoryWorkflow(unittest.TestCase):
 
     def test_vulnerability_filters_and_unknown_warning_fail(self):
         current = datetime.date(2026, 11, 30)
-        for mutate in ('vulnerability', 'ignore', 'target', 'unknown', 'database'):
+        for mutate in ('vulnerability', 'ignore', 'target', 'unknown', 'database', 'empty-database', 'empty-lockfile'):
             with self.subTest(mutate=mutate):
                 data = report()
                 if mutate == 'vulnerability':
@@ -64,6 +66,10 @@ class AdvisoryWorkflow(unittest.TestCase):
                     data['settings']['target_os'] = ['linux']
                 elif mutate == 'database':
                     data['database']['last-commit'] = None
+                elif mutate == 'empty-database':
+                    data['database']['advisory-count'] = 0
+                elif mutate == 'empty-lockfile':
+                    data['lockfile']['dependency-count'] = 0
                 else:
                     data['warnings'] = {'unsound': [warning()]}
                 with self.assertRaises(ValueError):
