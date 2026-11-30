@@ -19,7 +19,8 @@ from worker_allotments import _create, _encoded
 API = '2025-08-01'
 
 
-def observe(directory, subscription, arm, *, now=None, verify_role=check_assignment, verify_finalizer=verify_job):
+def observe(directory, subscription, arm, *, now=None, verify_role=check_assignment, verify_finalizer=verify_job,
+            persist=True):
     now = now or (lambda: dt.datetime.now(dt.timezone.utc))
     fd = pinned_directory(directory)
     try:
@@ -92,7 +93,8 @@ def observe(directory, subscription, arm, *, now=None, verify_role=check_assignm
         require(begun <= observed < valid_until, 'account observation expired')
         record = {'id': ids['account'], 'state': 'Succeeded', 'created_at': item['properties']['creationTime'],
                   'observed_at': observed.isoformat().replace('+00:00', 'Z')}
-        _create(fd, 'account-observed.json', _encoded(record))
+        if persist:
+            _create(fd, 'account-observed.json', _encoded(record))
         return {'result': 'empty_account_observed', 'run_id': config['run_id'], 'account_id': ids['account'],
                 'finalizer_valid_until': valid_until.isoformat().replace('+00:00', 'Z')}
     finally:
