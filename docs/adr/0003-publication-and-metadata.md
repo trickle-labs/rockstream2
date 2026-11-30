@@ -49,7 +49,7 @@ Embedded OpenRaft is compiled into the single Rockstream binary (not an external
 
 ## Gate
 
-- **G0.2:** Measure conditional-write behavior/latency, the serialized metadata baseline and sequential freshness round trips on one real provider; compare bounded group commit only if required by the predeclared envelope. An unneeded batch scheduler is not a G0.2/G2 prerequisite.
+- **G0.2:** Run the bounded Silo and Azure SlateDB integration in [ADR 0015](0015-azure-first-object-storage.md). Measure provider conditional writes, serialized metadata and any justified batching during G2 qualification.
 - **G0.3:** Model publication, ownership fencing, idempotent operation outcomes and abstract GC pin/retire reachability in **Quint** with deliberate negative controls.
 - **G4.0:** Probe separate-process readers, lease/grace GC under live readers, suspend-aware clock behavior, distributed contention and evidence for optional OpenRaft/fast WAL. Real deletion and lease-model extensions are gated here.
 - **G2:** Qualify in-process pins, authoritative latest/RYW reads, exact recovery and durable pins; qualify bounded-staleness refresh separately if selected for the workload. Do not require reader leases. G6-S production qualifies this single-node profile without G4; G6-D qualifies the selected distributed mechanisms.

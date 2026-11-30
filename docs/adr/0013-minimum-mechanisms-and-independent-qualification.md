@@ -56,12 +56,12 @@ G4 depends on the capabilities its selected distributed workload actually uses. 
 
 ### 4. Select one storage layout using a neutral rubric
 
-The immutable-delta + SlateDB working-index + bounded-overlay design remains a candidate, with its detailed recovery and checkpoint obligations. Pure SlateDB history is a competing candidate. G0.2 uses the same normalized workload, exact results, retained cuts, failure model, provider and resource/SLO/cost limits for both.
+The immutable-delta + SlateDB working-index + bounded-overlay design remains a candidate, with its detailed recovery and checkpoint obligations. Pure SlateDB history is a competing candidate. G2 evaluates the chosen layout against the applicable workload, correctness, recovery and resource limits; the bounded G0.2 integration does not select a layout.
 
 1. Reject providers or candidates that fail conditional-write/read-after-write conformance, durable retry outcomes, exact-parent and zero-double-apply recovery, protected history or hard resource bounds.
 2. Freeze numeric freshness, recovery, amplification, memory and total-cost limits before confirmatory runs. Count metadata, indexes, checkpoints, replay, validation and requests consistently; disclose omissions and non-equivalent experiments.
 3. Among passing candidates, choose the simplest complete implementation after assessing measured runtime cost and lifetime code, protocol, dependency, verification, recovery and operating cost. A simpler candidate need not win every microbenchmark; the hybrid has no default entitlement to win. Record tradeoffs and selection evidence.
-4. Lock **one** production layout before G2 and update its owning spec and ADR. If none passes, record fail/inconclusive and narrow or re-decide the profile before proceeding. Do not maintain two production paths as insurance.
+4. In G2, lock **one** production layout and update its owning spec and ADR before the affected durable-preview claim. If none passes, record fail/inconclusive and narrow or re-decide the profile before proceeding. Do not maintain two production paths as insurance.
 
 The current detailed hybrid specification is the candidate contract, not evidence that it won. This ADR selects no replacement, changes no durable format and does not use preliminary non-equivalent local probe counters as a layout decision. A compact metadata representation may be used where it meets measured limits, but cannot omit durable outcomes, atomic predicates, pins or recovery roots. Metadata partitioning and multi-domain physical grouping still require measured need.
 
@@ -95,6 +95,6 @@ Initial reads cover authoritative `latest-committed`, WriteToken/read-your-write
 
 ## Execution and evidence
 
-The [implementation plan](../planning/implementation-plan.md) remains the only roadmap authority. Finish the existing G0 work under the revised scopes, record the independent G0.4 verdict and resource blocker, perform the comparable real-provider G0.2 experiment, and proceed into G1/G2 only when their actual prerequisites pass. Do not open another speculative architecture phase.
+The [implementation plan](../planning/implementation-plan.md) remains the only roadmap authority. Finish the existing G0 work under the revised scopes, record the independent G0.4 verdict and resource blocker, perform the bounded real-provider G0.2 integration and defer layout qualification to G2, and proceed into G1/G2 only when their actual prerequisites pass. Do not open another speculative architecture phase.
 
 Review this documentation change by checking profile dependencies, capability boundaries, unchanged invariants and relative links. Model, engine, provider, performance and release evidence remain separate; this record changes their required scope and ordering, not their observed results.

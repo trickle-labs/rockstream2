@@ -10,7 +10,7 @@ Building a reliable, economical cloud-native IVM database requires **proving the
 
 ## Decisions
 
-The mechanism contracts in this record remain in force when selected, with adoption restaged by ADRs 0012 and 0013; [ADR 0014](0014-incremental-delivery-and-earned-complexity.md) further makes early group commit conditional on measured need, with serialized CAS as the baseline. The hybrid storage layout remains a candidate until the neutral G0.2 selection; native feasibility is separate from mandatory physical runtime evidence before G2 preview qualification. Reader leases and grace-window GC arrive with out-of-process readers at G4; arbitrary-cut logical MVCC arrives at G3b-I. G0 is split so its foundation track unlocks G1 while its durability-physics track runs in parallel and unlocks G2. Invariants are unchanged.
+The mechanism contracts in this record remain in force when selected, with adoption restaged by ADRs 0012 and 0013; [ADR 0014](0014-incremental-delivery-and-earned-complexity.md) further makes early group commit conditional on measured need, with serialized CAS as the baseline. The hybrid storage layout remains a candidate until the G2 layout selection; native feasibility is separate from mandatory physical runtime evidence before G2 preview qualification. Reader leases and grace-window GC arrive with out-of-process readers at G4; arbitrary-cut logical MVCC arrives at G3b-I. G0 is split so its foundation track unlocks G1 while its durability-physics track runs in parallel and unlocks G2. Invariants are unchanged.
 
 | Area | Earlier trap | Practical decision |
 | --- | --- | --- |
@@ -28,7 +28,7 @@ The mechanism contracts in this record remain in force when selected, with adopt
 
 - G0 comprises two timeboxed tracks: foundation unlocks G1, and durability physics unlocks G2 in parallel with G1.
 - Every architectural invariant (`INV-01`–`INV-10`) remains intact; none of these simplifications weakens exact SQL semantics, atomic publication, ownership fencing, or GC safety.
-- Unproven claims remain unmeasured until the relevant G0/G4.0 and later gates produce real artifacts. If G0.2 finds conditional writes unavailable or SlateDB index maintenance misses its profile budget, reject the provider/profile or change the layout before full-engine investment; consider OpenRaft only through the evidence gate.
+- Unproven claims remain unmeasured until the relevant G0/G4.0 and later gates produce real artifacts. If G2 qualification finds conditional writes unavailable or SlateDB index maintenance misses its profile budget, reject the provider/profile or change the layout before full-engine investment; consider OpenRaft only through the evidence gate.
 
 ## G0.3 bounded observation (draft)
 
