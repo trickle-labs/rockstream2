@@ -202,6 +202,8 @@ recovery, idle, and billing measurements require their own live evidence.
 Use `cold_plan` in place of `synthetic_plan` for a separate registered
 run. Its `write`, `delta`, and `history` entries have the same quota
 and private directory fields as the fresh-process historical lookup plan.
+The `delta` entry runs the pure-history reader, and the `history` entry
+runs the hybrid reader.
 Add `copy` with a UUID-named private claims `directory`, `max_bytes`,
 `write_bytes`, and `history_bytes`. The two positive stage allowances
 must sum to no more than `max_bytes`. Freeze all request, body, response,

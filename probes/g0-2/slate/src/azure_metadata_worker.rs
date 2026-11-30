@@ -586,7 +586,7 @@ fn synthetic_limits(
         || (cold && (plan.write.attempts < 18
             || plan.write.body_bytes < 980
             || plan.delta.attempts < 1
-            || plan.history.attempts < 5))
+            || plan.history.attempts < 7))
         || quotas
             .iter()
             .any(|quota| quota.attempts == 0 || quota.body_bytes == 0)
@@ -1590,7 +1590,7 @@ pub(crate) mod tests {
                 "low-prepare-attempts" => grant["cold_plan"]["write"]["attempts"] = json!(17),
                 "low-prepare-bytes" => grant["cold_plan"]["write"]["body_bytes"] = json!(979),
                 "low-pure-attempts" => grant["cold_plan"]["delta"]["attempts"] = json!(0),
-                "low-hybrid-attempts" => grant["cold_plan"]["history"]["attempts"] = json!(4),
+                "low-hybrid-attempts" => grant["cold_plan"]["history"]["attempts"] = json!(6),
                 _ => unreachable!(),
             }
             archive["cold_copy"] = grant.get("cold_copy").cloned().unwrap_or(Value::Null);
