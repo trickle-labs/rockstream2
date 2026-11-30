@@ -160,6 +160,45 @@ class MetadataAdmissionTests(unittest.TestCase):
             self.grant(prepared)
         self.assertEqual(os.listdir(self.journal), [])
 
+    def test_synthetic_grant_is_frozen_and_mutually_exclusive(self):
+        prepared = self.prepare()
+        for options in ({"synthetic": "other"}, {"synthetic": True},
+                        {"synthetic": "paired-write", "copy": {}},
+                        {"synthetic": "paired-write", "crash": {}}):
+            with self.subTest(options=options), self.assertRaises(Inconclusive):
+                self.grant(prepared, **options)
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        with self.assertRaisesRegex(Inconclusive, "cannot fit worker attempt allotment"):
+            self.grant(prepared, synthetic="paired-write")
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        self.allocations = self.directory("synthetic-too-small")
+        self.worker_plan = copy.deepcopy(self.worker_plan)
+        self.worker_plan["workers"][0]["attempts"] = 132
+        self.worker_plan["max_attempts"] = 140
+        self.worker_plan["max_response_bytes"] = 132 * 1024 + 1024
+        self.anchor = create_plan(self.allocations, self.worker_plan)
+        prepared = self.prepare()
+        with self.assertRaisesRegex(Inconclusive, "cannot fit worker attempt allotment"):
+            self.grant(prepared, synthetic="paired-write")
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        self.allocations = self.directory("synthetic-allocations")
+        self.worker_plan["workers"][0]["attempts"] = 133
+        self.worker_plan["max_attempts"] = 141
+        self.worker_plan["max_response_bytes"] = 133 * 1024 + 1024
+        self.anchor = create_plan(self.allocations, self.worker_plan)
+        prepared = self.prepare()
+        packet = self.grant(prepared, synthetic="paired-write")
+        grant = json.loads(packet)
+        archive = Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes()
+        record = json.loads(archive)
+        self.assertEqual((grant["version"], grant["synthetic"]), (6, "paired-write"))
+        self.assertEqual((record["version"], record["synthetic"]), (6, "paired-write"))
+        self.assertEqual(grant["preflight_sha256"], hashlib.sha256(archive).hexdigest())
+        self.assertNotIn("copy", grant)
+        self.assertNotIn("crash", grant)
+        with self.assertRaisesRegex(Inconclusive, "already consumed"):
+            self.grant(prepared)
+
     def test_layout_grant_binds_claim_directory_in_archive_and_consumes_same_run(self):
         path = self.directory(CURRENT)
         prepared = self.prepare()

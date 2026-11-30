@@ -144,6 +144,28 @@ These observations cover the fixed W1-G comparison and copy conformance.
 Cross-process crash recovery, phase-specific latency and resource use, the
 synthetic workload, and real billing need their own live evidence.
 
+## Launch the Azure paired synthetic write diagnostic
+
+Add `"synthetic": "paired-write"` to the owner launcher specification for a
+separately registered disposable run. The launcher binds that value into
+the version-6 grant and preflight and selects the fixed synthetic worker.
+Freeze one request, byte, response, time and cost allowance for the whole
+paired run, including both reopen checks. The admission floor of 133
+requests covers the minimum fixture operations. Use a larger allowance for
+SlateDB storage operations and provider overhead. The grant has no copy
+capability.
+
+The worker runs the delta layout first and pure history second in one process,
+with independent object namespaces. Each applies the same 32 increments.
+The delta layout registers checkpoints at cuts 8, 16 and 24. Each layout
+closes its writer, reopens, verifies every retained cut, and closes again.
+The report splits elapsed time and connector counters at the first close.
+Leave the scheduled cleanup armed after exit.
+
+These measurements cover writing and verification in a shared process and
+fixed order. Fresh-process historical read, crash, idle, and billing
+measurements each require their own live evidence.
+
 ## Launch the Azure pure W1-G post-publication crash diagnostic
 
 Use the same owner launcher and admission inputs with the additional field

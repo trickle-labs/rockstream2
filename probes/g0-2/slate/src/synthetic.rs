@@ -7,26 +7,28 @@ use slatedb::object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, Up
 use slatedb::{Db, WriteBatch};
 use std::{
     error::Error,
+    fmt::Write as _,
     io::{self, Write},
     sync::{atomic::Ordering, Arc},
     time::Instant,
 };
 
-async fn exercise(
-    inner: Arc<dyn ObjectStore>,
+type HttpSnapshot = [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()];
+
+struct WriteObservation {
+    write_elapsed_us: u128,
+    verify_elapsed_us: u128,
+    before: HttpSnapshot,
+    after_write: HttpSnapshot,
+    after_verify: HttpSnapshot,
+}
+
+async fn write_and_verify(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
     delta_layout: bool,
     metrics: Option<&HttpMetrics>,
-) -> Result<(), Box<dyn Error>> {
-    let counts = Arc::new(Counts::default());
-    let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
-        inner,
-        counts: counts.clone(),
-    });
-    let name = if delta_layout {
-        "synthetic-delta"
-    } else {
-        "synthetic-history"
-    };
+) -> Result<(Option<String>, Option<WriteObservation>), Box<dyn Error>> {
     let before = metrics.map(HttpMetrics::class_snapshot);
     let start = Instant::now();
     let db = Db::open(format!("{name}/index"), store.clone()).await?;
@@ -88,7 +90,7 @@ async fn exercise(
                 overlay.clear();
             }
         } else {
-            root_version = Some(write_history_cut(&db, &store, name, cut, root_version).await?);
+            root_version = Some(write_history_cut(&db, store, name, cut, root_version).await?);
         }
         published = cut;
     }
@@ -106,12 +108,13 @@ async fn exercise(
         }
     }
     db.close().await?;
-    let elapsed = start.elapsed().as_micros();
-    let after = metrics.map(HttpMetrics::class_snapshot);
+    let write_elapsed_us = start.elapsed().as_micros();
+    let after_write = metrics.map(HttpMetrics::class_snapshot);
     assert_eq!(published, 32);
     let expected_checkpoints: &[u32] = if delta_layout { &[8, 16, 24] } else { &[] };
     assert_eq!(checkpoint_cuts, expected_checkpoints);
     assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
+    let verify_start = Instant::now();
     let reopened = Db::open(format!("{name}/index"), store.clone()).await?;
     assert_eq!(reopened.get(key).await?.as_deref(), Some(checkpoint_value));
     let root = store
@@ -148,6 +151,34 @@ async fn exercise(
         }
     }
     reopened.close().await?;
+    let observation = metrics.map(|metrics| WriteObservation {
+        write_elapsed_us,
+        verify_elapsed_us: verify_start.elapsed().as_micros(),
+        before: before.expect("measurement start was sampled"),
+        after_write: after_write.expect("writer close was sampled"),
+        after_verify: metrics.class_snapshot(),
+    });
+    Ok((registered_checkpoint, observation))
+}
+
+async fn exercise(
+    inner: Arc<dyn ObjectStore>,
+    delta_layout: bool,
+    metrics: Option<&HttpMetrics>,
+) -> Result<(), Box<dyn Error>> {
+    let counts = Arc::new(Counts::default());
+    let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+        inner,
+        counts: counts.clone(),
+    });
+    let (kind, checkpoints) = if delta_layout {
+        ("delta", "8,16,24")
+    } else {
+        ("history", "none")
+    };
+    let name = &format!("synthetic-{kind}");
+    let (registered_checkpoint, observation) =
+        write_and_verify(&store, name, delta_layout, metrics).await?;
     // Freeze both layouts at the same lifecycle boundary, before delta-only
     // recovery and negative controls. Background work may cross this boundary.
     let baseline = [
@@ -216,16 +247,34 @@ async fn exercise(
     );
     println!("SYNTHETIC-BASELINE layout={name} updates=32 object_put_calls={} object_put_success={} attempted_put_bytes={} successful_put_bytes={} object_get_calls={} object_get_success={} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts={}", baseline[0], baseline[1], baseline[2], baseline[3], baseline[4], baseline[5], baseline[6], baseline[7], baseline[8], baseline[9], baseline[10]);
     println!("SYNTHETIC layout={name} updates=32 object_put_calls={puts} object_put_success={put_ok} attempted_put_bytes={} successful_put_bytes={} object_get_calls={gets} object_get_success={get_ok} advertised_get_bytes={} list_calls={} delete_stream_calls={} copy_calls={} multipart_starts=0", counts.put_bytes.load(Ordering::Relaxed), counts.put_ok_bytes.load(Ordering::Relaxed), counts.get_range_bytes.load(Ordering::Relaxed), counts.lists.load(Ordering::Relaxed), counts.deletes.load(Ordering::Relaxed), counts.copies.load(Ordering::Relaxed));
-    if let (Some(before), Some(after)) = (before, after) {
-        let (kind, checkpoints) = if delta_layout {
-            ("delta", "8,16,24")
-        } else {
-            ("history", "none")
-        };
-        println!("PAIRED-WRITE layout={kind} published={published} retained=32 checkpoints={checkpoints} elapsed_us={elapsed}");
-        report_paired_http(kind, "write", before, after)?;
+    if let Some(observation) = observation {
+        println!("PAIRED-WRITE layout={kind} published=32 retained=32 checkpoints={checkpoints} elapsed_us={}", observation.write_elapsed_us);
+        report_paired_http(kind, "write", observation.before, observation.after_write)?;
     }
     Ok(())
+}
+
+pub(crate) async fn guarded_paired_write(
+    inner: Arc<dyn ObjectStore>,
+    metrics: &HttpMetrics,
+) -> Result<String, Box<dyn Error>> {
+    let mut report = String::new();
+    for (kind, checkpoints, delta) in [("delta", "8,16,24", true), ("history", "none", false)] {
+        let name = format!("synthetic-{kind}");
+        let (_, observation) = write_and_verify(&inner, &name, delta, Some(metrics)).await?;
+        let observation = observation.ok_or("missing synthetic HTTP observations")?;
+        writeln!(report, "SYNTHETIC-WRITE layout={kind} published=32 retained=32 checkpoints={checkpoints} write_elapsed_us={} verify_elapsed_us={}", observation.write_elapsed_us, observation.verify_elapsed_us)?;
+        for (phase, before, after) in [
+            ("write", observation.before, observation.after_write),
+            ("verify", observation.after_write, observation.after_verify),
+        ] {
+            report_http_delta(before, after, |row| {
+                writeln!(report, "SYNTHETIC {kind} {phase} {row}")?;
+                Ok(())
+            })?;
+        }
+    }
+    Ok(report)
 }
 
 /// Four independent historical reads at the same published cut and retention
@@ -267,18 +316,28 @@ pub async fn paired_read(
 fn report_paired_http(
     kind: &str,
     phase: &str,
-    before: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
-    after: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+    before: HttpSnapshot,
+    after: HttpSnapshot,
+) -> Result<(), Box<dyn Error>> {
+    report_http_delta(before, after, |row| {
+        let fields = row
+            .strip_prefix("HTTP_CLASS ")
+            .ok_or("invalid class record")?;
+        println!("PAIRED-HTTP layout={kind} phase={phase} {fields}");
+        Ok(())
+    })
+}
+
+fn report_http_delta(
+    before: HttpSnapshot,
+    after: HttpSnapshot,
+    mut report: impl FnMut(&str) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     for (index, class) in http_metrics::CLASS_NAMES.into_iter().enumerate() {
         let difference = after[index]
             .checked_difference(before[index])
             .ok_or("paired HTTP counter regressed")?;
-        let details = http_metrics::format_class(class, difference);
-        let fields = details
-            .strip_prefix("HTTP_CLASS ")
-            .ok_or("invalid class record")?;
-        println!("PAIRED-HTTP layout={kind} phase={phase} {fields}");
+        report(&http_metrics::format_class(class, difference))?;
     }
     Ok(())
 }
@@ -699,6 +758,37 @@ pub async fn paired_write(
 mod tests {
     use super::*;
     use slatedb::object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn guarded_write_verifies_each_layout_without_destructive_controls() {
+        let counts = Arc::new(Counts::default());
+        let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
+            inner: Arc::new(InMemory::new()),
+            counts: counts.clone(),
+        });
+        let metrics = HttpMetrics::default();
+        let report = guarded_paired_write(store.clone(), &metrics).await.unwrap();
+        let mut lines = report.lines();
+        for (kind, checkpoints) in [("delta", "8,16,24"), ("history", "none")] {
+            assert!(lines.next().unwrap().starts_with(&format!(
+                "SYNTHETIC-WRITE layout={kind} published=32 retained=32 checkpoints={checkpoints} write_elapsed_us="
+            )));
+            for phase in ["write", "verify"] {
+                for class in http_metrics::CLASS_NAMES {
+                    assert!(lines.next().unwrap().starts_with(&format!(
+                        "SYNTHETIC {kind} {phase} HTTP_CLASS class={class} "
+                    )));
+                }
+            }
+            verify_paired_retention(&store, &format!("synthetic-{kind}"), kind == "delta")
+                .await
+                .unwrap();
+        }
+        assert_eq!(lines.next(), None);
+        assert_eq!(counts.copies.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.deletes.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.multiparts.load(Ordering::Relaxed), 0);
+    }
 
     #[tokio::test]
     async fn paired_schedule_requires_all_retained_history_and_exact_results() {

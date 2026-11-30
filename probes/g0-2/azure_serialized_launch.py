@@ -160,6 +160,44 @@ def validate_layout_output(output, max_bytes):
     return writes
 
 
+def validate_synthetic_output(output, timeout):
+    lines = evidence_lines(output, 2 * (1 + 2 * len(HTTP_CLASSES)), max_bytes=16384)
+    durations = []
+    writes = 0
+    all_attempts = 0
+    all_request_bytes = 0
+    all_response_bytes = 0
+    width = 1 + 2 * len(HTTP_CLASSES)
+    # Delta verification directly fetches the root and 32 retained deltas.
+    for index, (kind, checkpoints, minimum_puts, minimum_verify_gets) in enumerate((
+            ("delta", "8,16,24", 67, 33), ("history", "none", 32, 1))):
+        start = index * width
+        summary = ordered_fields(lines[start], "SYNTHETIC-WRITE", (
+            "layout", "published", "retained", "checkpoints", "write_elapsed_us", "verify_elapsed_us"))
+        require((summary["layout"], summary["published"], summary["retained"], summary["checkpoints"])
+                == (kind, "32", "32", checkpoints), "invalid synthetic workload summary")
+        elapsed = [unsigned_counter(summary[name]) for name in ("write_elapsed_us", "verify_elapsed_us")]
+        require(all(0 < value <= timeout * 1_000_000 for value in elapsed), "invalid synthetic timing")
+        durations.extend(elapsed)
+        write_start = start + 1
+        verify_start = write_start + len(HTTP_CLASSES)
+        write = http_class_rows(lines[write_start:verify_start], "SYNTHETIC " + kind + " write")
+        verify = http_class_rows(lines[verify_start:verify_start + len(HTTP_CLASSES)],
+                                 "SYNTHETIC " + kind + " verify")
+        require(write["put"]["status_2xx"] >= minimum_puts
+                and verify["get"]["status_2xx"] >= minimum_verify_gets,
+                "synthetic layout lacks expected writes or verification reads")
+        for phase in (write, verify):
+            writes += sum(phase[name]["attempts"] for name in MUTATION_CLASSES)
+            all_attempts += sum(row["attempts"] for row in phase.values())
+            all_request_bytes += sum(row["request_body_declared_bytes"] for row in phase.values())
+            all_response_bytes += sum(row["response_body_consumed_bytes"] for row in phase.values())
+    require(sum(durations) <= timeout * 1_000_000
+            and all(value < 2**64 for value in (writes, all_attempts, all_request_bytes, all_response_bytes)),
+            "synthetic totals exceed bounds")
+    return writes
+
+
 def validate_recovery_output(output, crash, journal, timeout):
     lines = evidence_lines(output, len(HTTP_CLASSES) + 2)
     hybrid = "point" in crash
@@ -238,9 +276,11 @@ def launch_crash(spec, packet, now, verify_executable, expires_unix):
 
 
 def launch(spec, now):
-    require(isinstance(spec, dict) and set(spec) in (FIELDS, FIELDS | {"copy"}, FIELDS | {"crash"}),
+    require(isinstance(spec, dict) and set(spec) in (FIELDS, FIELDS | {"copy"}, FIELDS | {"crash"}, FIELDS | {"synthetic"}),
             "invalid Azure launch specification")
     layout = "copy" in spec
+    synthetic = "synthetic" in spec
+    require(not synthetic or spec["synthetic"] == "paired-write", "invalid synthetic workload")
     if layout:
         copy_directory, copy_cap = layout_copy_options(spec["copy"], spec["run_id"])
         require(os.path.realpath(copy_directory) not in {
@@ -272,9 +312,12 @@ def launch(spec, now):
     require(binary_identity(binary, expected) == original, "probe binary changed after admission")
     packet = issue_grant(prepared, journal_directory=spec["journal_directory"], sas_file=spec["sas_file"],
                          binary_sha256=expected, budget=spec["budget"], now=now,
-                         **{name: spec[name] for name in ("copy", "crash") if name in spec})
+                         **{name: spec[name] for name in ("copy", "crash", "synthetic") if name in spec})
     grant = json.loads(packet)
     expires_unix = grant["expires_unix"]
+    if synthetic:
+        require(grant.get("version") == 6 and grant.get("synthetic") == spec["synthetic"]
+                and "copy" not in grant and "crash" not in grant, "synthetic grant differs from selection")
     if "crash" in spec:
         require(grant["version"] == (5 if "point" in crash else 4)
                 and grant["crash"].get("point") == crash.get("point"), "crash grant differs from selected point")
@@ -289,7 +332,12 @@ def launch(spec, now):
     require(0 < remaining <= spec["timeout"], "worker handoff expired before launch")
     if "crash" in spec:
         return launch_crash(spec, packet, now, verify_executable, expires_unix)
-    command = "azure-layout-worker" if layout else "azure-serialized-worker"
+    if synthetic:
+        command = "azure-synthetic-write-worker"
+    elif layout:
+        command = "azure-layout-worker"
+    else:
+        command = "azure-serialized-worker"
     result = supervise(
         spec["journal_directory"], spec["run_id"], [binary, command], remaining,
         evidence_directory=spec["evidence_directory"], evidence_limit=EVIDENCE_BYTES_PER_STREAM, handoff=packet,
@@ -302,8 +350,12 @@ def launch(spec, now):
             journal = result["journal"]
             require(journal.get("state") == "unresolved" and journal["files"] == 1
                     and journal["attempts"] == journal["unresolved"], "worker journal is incomplete")
-            observed = (journal["attempts"] >= validate_layout_output(output, copy_cap) if layout
-                        else journal["attempts"] == validate_metadata_output(output))
+            if layout:
+                observed = journal["attempts"] >= validate_layout_output(output, copy_cap)
+            elif synthetic:
+                observed = journal["attempts"] >= validate_synthetic_output(output, spec["timeout"])
+            else:
+                observed = journal["attempts"] == validate_metadata_output(output)
             require(observed, "worker journal does not match the observed mutations")
         except (AssertionError, Inconclusive, OSError, ValueError):
             return result

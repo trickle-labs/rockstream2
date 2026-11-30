@@ -20,7 +20,7 @@ from journal_status import MAX_FILE_BYTES, Inconclusive, inspect, journal_names,
 
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_HANDOFF_BYTES = 4096
-HANDOFF_COMMANDS = {2: "azure-serialized-worker", 3: "azure-layout-worker"}
+HANDOFF_COMMANDS = {2: "azure-serialized-worker", 3: "azure-layout-worker", 6: "azure-synthetic-write-worker"}
 CRASH_COMMANDS = {"publish": "azure-crash-publish-worker", "recover": "azure-crash-recover-worker"}
 READY = b"READY\n"
 
@@ -33,6 +33,9 @@ def handoff_matches(packet, command):
     if not isinstance(grant, dict) or type(grant.get("version")) is not int:
         return False
     version = grant["version"]
+    if ("synthetic" in grant and (version != 6 or grant["synthetic"] != "paired-write")
+            or version == 6 and "synthetic" not in grant):
+        return False
     if version in (4, 5):
         role, crash = grant.get("role"), grant.get("crash")
         if (not isinstance(role, str) or CRASH_COMMANDS.get(role) != command or not isinstance(crash, dict)
@@ -49,7 +52,7 @@ def handoff_matches(packet, command):
                 and all(type(copy[name]) is int and 0 <= copy[name] < 2**64 for name in ("device", "inode"))
                 and type(copy["max_bytes"]) is int and 0 < copy["max_bytes"] <= 256 * 1024 * 1024)
     return (HANDOFF_COMMANDS.get(version) == command and ("copy" in grant) == (version == 3)
-            and "crash" not in grant and "role" not in grant)
+            and not {"crash", "role", "proof_sha256"}.intersection(grant))
 
 
 def empty_pinned(directory):

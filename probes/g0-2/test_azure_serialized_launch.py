@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from azure_preflight import Inconclusive
-from azure_serialized_launch import launch, launch_crash, validate_layout_output, validate_metadata_output, validate_recovery_output
+from azure_serialized_launch import launch, launch_crash, validate_layout_output, validate_metadata_output, validate_recovery_output, validate_synthetic_output
 import test_silo_smoke
 
 
@@ -199,6 +199,90 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             rows[index] = rows[index].replace(b"request_body_declared_bytes=0", b"request_body_declared_bytes=18446744073709551615")
         with self.assertRaisesRegex(Inconclusive, "aggregate counter overflow"):
             validate_layout_output(b"".join(rows), 17)
+
+    def synthetic_output(self):
+        records = []
+        for kind, checkpoints, puts, gets in (("delta", "8,16,24", 67, 33), ("history", "none", 32, 1)):
+            records.append(f"SYNTHETIC-WRITE layout={kind} published=32 retained=32 checkpoints={checkpoints} write_elapsed_us=20 verify_elapsed_us=10\n")
+            for phase in ("write", "verify"):
+                for cls in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+                    count = puts if cls == "put" and phase == "write" else gets * int(cls == "get" and phase == "verify")
+                    records.append(f"SYNTHETIC {kind} {phase} HTTP_CLASS class={cls} attempts={count} request_body_declared_bytes=0 "
+                                   f"status_2xx={count} status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 "
+                                   "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
+                                   "response_body_errors=0 response_length_unknown=0\n")
+        return "".join(records).encode()
+
+    def test_synthetic_output_requires_both_complete_bounded_layouts(self):
+        output = self.synthetic_output()
+        self.assertEqual(validate_synthetic_output(output, 20), 99)
+        for bad in (
+            output[:-1], output + b"extra\n", b"x" * 16385,
+            output.replace(b"layout=delta", b"layout=history", 1),
+            output.replace(b"checkpoints=8,16,24", b"checkpoints=none", 1),
+            output.replace(b"published=32", b"published=31", 1),
+            output.replace(b"write_elapsed_us=20", b"write_elapsed_us=0", 1),
+            output.replace(b"write_elapsed_us=20", b"write_elapsed_us=20000001", 1),
+            output.replace(b"SYNTHETIC delta verify HTTP_CLASS class=get attempts=33",
+                           b"SYNTHETIC delta verify HTTP_CLASS class=get attempts=32", 1).replace(b"status_2xx=33", b"status_2xx=32", 1),
+            output.replace(b"class=put attempts=67", b"class=put attempts=66", 1).replace(b"status_2xx=67", b"status_2xx=66", 1),
+            output.replace(b"SYNTHETIC history write HTTP_CLASS class=get", b"SYNTHETIC history verify HTTP_CLASS class=get", 1),
+            output.replace(b"class=get", b"class=head", 1),
+        ):
+            with self.subTest(case=bad[:160]), self.assertRaises((Inconclusive, ValueError)):
+                validate_synthetic_output(bad, 20)
+
+    def test_synthetic_grant_uses_fixed_worker_and_journal_floor(self):
+        self.spec["synthetic"] = "paired-write"
+        output = self.synthetic_output()
+        program = self.binary.read_bytes().replace(b"azure-serialized-worker", b"azure-synthetic-write-worker")
+        program = program.replace(repr(self.output).encode(), repr(output).encode()).replace(b"range(43)", b"range(99)")
+        self.binary.write_bytes(program)
+        self.spec["binary_sha256"] = hashlib.sha256(program).hexdigest()
+        packet = json.dumps({**json.loads(self.packet), "version": 6, "synthetic": "paired-write"}).encode()
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+             patch("azure_serialized_launch.issue_grant", return_value=packet) as issue:
+            result = launch(self.spec, lambda: self.now)
+        self.assertEqual(issue.call_args.kwargs["synthetic"], "paired-write")
+        self.assertEqual(result["measurement"]["state"], "observed")
+        self.assertEqual(result["journal"]["attempts"], 99)
+
+    def test_synthetic_journal_shortfall_is_inconclusive(self):
+        self.spec["synthetic"] = "paired-write"
+        output = self.synthetic_output()
+        program = self.binary.read_bytes().replace(b"azure-serialized-worker", b"azure-synthetic-write-worker")
+        program = program.replace(repr(self.output).encode(), repr(output).encode()).replace(b"range(43)", b"range(98)")
+        self.binary.write_bytes(program)
+        self.spec["binary_sha256"] = hashlib.sha256(program).hexdigest()
+        packet = json.dumps({**json.loads(self.packet), "version": 6, "synthetic": "paired-write"}).encode()
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+             patch("azure_serialized_launch.issue_grant", return_value=packet):
+            result = launch(self.spec, lambda: self.now)
+        self.assertEqual(result["measurement"], {"state": "inconclusive"})
+        self.assertEqual(result["journal"]["attempts"], 98)
+
+    def test_mismatched_synthetic_handoff_never_starts_worker(self):
+        self.spec["synthetic"] = "paired-write"
+        for packet in (
+            {"version": 2, "synthetic": "paired-write"},
+            {"version": 6, "synthetic": "wrong"},
+            {"version": 6, "synthetic": "paired-write", "copy": {}},
+            {"version": 6, "synthetic": "paired-write", "crash": {}},
+        ):
+            packet["expires_unix"] = int(self.now.timestamp()) + 20
+            with self.subTest(packet=packet), patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+                 patch("azure_serialized_launch.issue_grant", return_value=json.dumps(packet).encode()), \
+                 patch("azure_serialized_launch.supervise") as supervise:
+                with self.assertRaises(Inconclusive):
+                    launch(self.spec, lambda: self.now)
+                supervise.assert_not_called()
+
+    def test_invalid_synthetic_spec_rejected_before_preparation(self):
+        for options in ({"synthetic": "unknown"}, {"synthetic": True}, {"synthetic": "paired-write", "copy": {}}):
+            with self.subTest(options=options), patch("azure_serialized_launch.prepare") as prepare:
+                with self.assertRaises(Inconclusive):
+                    launch({**self.spec, **options}, lambda: self.now)
+                prepare.assert_not_called()
 
     @staticmethod
     def recovery_output(hybrid=False, wrong_marker=False):

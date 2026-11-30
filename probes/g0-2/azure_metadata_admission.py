@@ -216,7 +216,7 @@ def pin_empty_journal(path):
         os.close(directory)
 
 
-def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now, copy=None, crash=None):
+def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now, copy=None, crash=None, synthetic=None):
     """Consume the run and worker and persist the exact preflight and grant."""
     require(isinstance(prepared, PreparedAdmission), "owner preparation unavailable")
     require(isinstance(binary_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", binary_sha256)
@@ -235,8 +235,14 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     require(expires < prepared.deadline, "current cleanup observation expired")
     expires_unix = int(expires.timestamp())
     sas = load_sas(sas_file, now(), dt.datetime.fromtimestamp(expires_unix, dt.timezone.utc), prepared.lifetime)
-    require(copy is None or crash is None, "copy and crash workers must be separate")
+    require(sum(option is not None for option in (copy, crash, synthetic)) <= 1,
+            "worker modes must be separate")
+    require(synthetic is None or synthetic == "paired-write", "invalid synthetic workload")
     with_directories = (prepared.registration_directory, allocation_directory, journal_directory)
+    if synthetic is not None:
+        plan = read_plan(allocation_directory, prepared.run_id, worker_id, anchor)
+        # At least 99 direct PUTs and 34 direct verification GETs are mandatory.
+        require(plan["workers"][0]["attempts"] >= 133, "synthetic workload cannot fit worker attempt allotment")
     if crash is not None:
         crash_options(crash, prepared.run_id)
         with_directories += (crash["journal_directory"], crash["evidence_directory"])
@@ -247,7 +253,7 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     require(len(set(map(os.path.realpath, with_directories))) == len(with_directories),
             "worker directories must be separate")
     publish_journal = pin_empty_journal(journal_directory)
-    binding = {}
+    binding = {"version": 6, "synthetic": synthetic} if synthetic is not None else {}
     if copy is not None:
         binding = {"version": 3, "copy": pin_layout_copy(copy, prepared.run_id, with_directories)}
     if crash is not None:

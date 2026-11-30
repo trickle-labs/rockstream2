@@ -33,6 +33,7 @@ struct Grant {
     expires_unix: i64,
     copy: Option<CopyGrant>,
     crash: Option<CrashPlan>,
+    synthetic: Option<SyntheticWorkload>,
     role: Option<CrashRole>,
     proof_sha256: Option<String>,
 }
@@ -41,8 +42,15 @@ struct Grant {
 pub(crate) enum Workload {
     Metadata,
     Layout,
+    SyntheticWrite,
     CrashPublish,
     CrashRecover,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum SyntheticWorkload {
+    PairedWrite,
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -148,6 +156,7 @@ struct Preflight {
     version: Option<u8>,
     copy: Option<CopyGrant>,
     crash: Option<CrashPlan>,
+    synthetic: Option<SyntheticWorkload>,
 }
 
 #[derive(Deserialize)]
@@ -223,6 +232,7 @@ impl Workload {
             (self, version),
             (Self::Metadata, 2)
                 | (Self::Layout, 3)
+                | (Self::SyntheticWrite, 6)
                 | (Self::CrashPublish | Self::CrashRecover, 4 | 5)
         )
     }
@@ -231,7 +241,7 @@ impl Workload {
         match self {
             Self::CrashPublish => Some(CrashRole::Publish),
             Self::CrashRecover => Some(CrashRole::Recover),
-            Self::Metadata | Self::Layout => None,
+            Self::Metadata | Self::Layout | Self::SyntheticWrite => None,
         }
     }
 }
@@ -412,6 +422,8 @@ impl Worker {
         let started = now();
         if !workload.accepts_version(grant.version)
             || grant.copy.is_some() != (workload == Workload::Layout)
+            || grant.synthetic
+                != (workload == Workload::SyntheticWrite).then_some(SyntheticWorkload::PairedWrite)
             || grant.role != workload.role()
             || grant.crash.is_some() != workload.role().is_some()
             || grant.proof_sha256.is_some() != (workload == Workload::CrashRecover)
@@ -431,7 +443,7 @@ impl Worker {
             (Some(plan), 5) if plan.recover_copy.is_some() => {
                 Some(CrashCase::Hybrid(plan.point.ok_or_else(refused)?))
             }
-            (None, 2 | 3) => None,
+            (None, 2 | 3 | 6) => None,
             _ => return Err(refused()),
         };
 
@@ -476,6 +488,12 @@ impl Worker {
         let mut limits = ticket.worker;
         let plan = read_private(&directory, "worker-plan.json", 32 * 1024)?;
         let frozen: Plan = decode(&plan)?;
+        // The synthetic pair needs 99 direct PUTs and 34 verification GETs.
+        let min_attempts = if workload == Workload::SyntheticWrite {
+            133
+        } else {
+            75
+        };
         if format!("{:x}", Sha256::digest(&plan)) != grant.plan_sha256
             || frozen.version != 2
             || frozen.run_id != grant.run_id
@@ -485,7 +503,7 @@ impl Worker {
             || ticket.plan_sha256 != grant.plan_sha256
             || limits.id != grant.worker_id
             // Minimum possible fixed-suite work. The owner's actual budget also allows retries.
-            || limits.attempts < 75
+            || limits.attempts < min_attempts
             || limits.body_bytes < 186
             || limits.response_bytes_per_attempt < 15
             || limits
@@ -512,6 +530,7 @@ impl Worker {
             || preflight.version != (workload != Workload::Metadata).then_some(grant.version)
             || preflight.copy != grant.copy
             || preflight.crash != grant.crash
+            || preflight.synthetic != grant.synthetic
             || !(1..25_000_000).contains(&preflight.estimated_total_micro_usd)
         {
             return Err(refused());
@@ -723,6 +742,30 @@ pub(crate) mod tests {
             grant["copy"] = copy;
             grant["preflight_sha256"] = json!(format!("{:x}", Sha256::digest(archive)));
             grant
+        }
+
+        pub(crate) fn install_synthetic(&self) -> Value {
+            self.install_synthetic_with_attempts(2048)
+        }
+
+        fn install_synthetic_with_attempts(&self, attempts: u64) -> Value {
+            let mut grant = self.install_with_limits(60, attempts, 20 * 1024 * 1024, 128 * 1024);
+            let record_name = format!("launch-{WORKER}.preflight.json");
+            let mut record: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&record_name)).unwrap())
+                    .unwrap();
+            record["version"] = json!(6);
+            record["synthetic"] = json!("paired-write");
+            let archive = self.json(&record_name, &record);
+            grant["version"] = json!(6);
+            grant["synthetic"] = json!("paired-write");
+            grant["preflight_sha256"] = json!(format!("{:x}", Sha256::digest(archive)));
+            grant
+        }
+
+        pub(crate) fn consume_synthetic(&self, packet: &Value) -> io::Result<Worker> {
+            let bytes = self.json(&format!("grant-{WORKER}.json"), packet);
+            Worker::consume(bytes.as_slice(), || self.started, Workload::SyntheticWrite)
         }
 
         fn install_crash(&self, recover_attempts: u64) -> Value {
@@ -1010,6 +1053,32 @@ pub(crate) mod tests {
             .unwrap();
         assert!(fixture.consume_as(&grant, true).is_err());
         fixture.unclaimed();
+    }
+
+    #[test]
+    fn synthetic_requires_exact_workload_and_preflight_and_is_one_use() {
+        let fixture = Fixture::new();
+        let metadata = fixture.install(60);
+        assert!(fixture.consume_synthetic(&metadata).is_err());
+        let too_small = fixture.install_synthetic_with_attempts(132);
+        assert!(fixture.consume_synthetic(&too_small).is_err());
+        fixture.unclaimed();
+        let grant = fixture.install_synthetic();
+        assert!(fixture.consume(&grant).is_err());
+        for (key, value) in [
+            ("synthetic", json!("paired-read")),
+            ("crash", json!({})),
+            ("copy", json!({})),
+            ("preflight_sha256", metadata["preflight_sha256"].clone()),
+        ] {
+            let mut altered = grant.clone();
+            altered[key] = value;
+            assert!(fixture.consume_synthetic(&altered).is_err());
+            fixture.unclaimed();
+        }
+        let worker = fixture.consume_synthetic(&grant).unwrap();
+        assert!(worker.copy.is_none() && worker.crash_case.is_none());
+        assert!(fixture.consume_synthetic(&grant).is_err());
     }
 
     #[test]

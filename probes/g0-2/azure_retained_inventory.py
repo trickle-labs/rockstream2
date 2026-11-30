@@ -33,6 +33,8 @@ LAYOUT_PREFIXES = (
     ("pure-history", "layout-comparison/pure-history/"),
     ("hybrid", "layout-comparison/hybrid/"),
     ("copy-control", "copy-control/"),
+    ("synthetic-delta", "synthetic-delta/"),
+    ("synthetic-history", "synthetic-history/"),
 )
 LAYOUT_SCOPES = tuple(scope for scope, _ in LAYOUT_PREFIXES) + ("unattributed",)
 

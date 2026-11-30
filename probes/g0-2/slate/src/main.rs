@@ -443,6 +443,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let workload = match mode.as_str() {
         "azure-serialized-worker" => Some(Workload::Metadata),
         "azure-layout-worker" => Some(Workload::Layout),
+        "azure-synthetic-write-worker" => Some(Workload::SyntheticWrite),
         "azure-crash-publish-worker" => Some(Workload::CrashPublish),
         "azure-crash-recover-worker" => Some(Workload::CrashRecover),
         _ => None,
@@ -489,6 +490,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         true,
                     )
                     .await?;
+                    io::stdout().lock().write_all(report.as_bytes())?;
+                    Ok(())
+                }
+                Workload::SyntheticWrite => {
+                    let report = synthetic::guarded_paired_write(store, &http_metrics).await?;
                     io::stdout().lock().write_all(report.as_bytes())?;
                     Ok(())
                 }

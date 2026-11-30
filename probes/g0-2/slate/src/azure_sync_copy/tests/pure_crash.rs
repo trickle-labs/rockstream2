@@ -70,6 +70,7 @@ fn fake_crash_worker_child() {
         last_modified: http_date(),
         crash_state: Some(state),
         crash_namespace: Some(namespace),
+        synthetic: false,
     };
     let deadline = worker.deadline;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
