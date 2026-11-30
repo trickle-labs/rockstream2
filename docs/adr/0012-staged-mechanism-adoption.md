@@ -31,10 +31,10 @@ G1 starts when the Foundation track passes under an independently reviewed scope
 | --- | --- | --- | --- |
 | Reader leases, `Δ_gc_grace` protocol, post-read deadline check, reader groups | Readers run in the owning process and hold in-process pins; tokens, repeatable reads and subscriptions hold durable metadata pins; physical deletion requires a committed tombstone **and** a configured minimum object age | **G4** (first out-of-process readers) | `G4.0` reader-pool probe and Quint extension |
 | Logical MVCC at arbitrary cuts `[S_hot, Cp]`, nonlinear intermediate retention | Retained published versions (latest, pinned, and a bounded recent count or age). Promised cuts are published interval boundaries; netting inside an interval is allowed because only boundaries are promised | **G3b-I** | W14 and independent-consumer acceptance; not required by G3b-S/F/P |
-| Compositional group commit | One logical operation per root CAS with durable individual outcomes and bounded scheduling | **G2+ only if needed**; bounded G0.2 experiment when the baseline misses its envelope | Measured throughput, freshness or request-cost need; full batch conflict/retry/fairness qualification |
+| Compositional group commit | One logical operation per root CAS with durable individual outcomes and bounded scheduling | **G2+ only if needed**; bounded G2 experiment when the baseline misses its envelope | Measured throughput, freshness or request-cost need; full batch conflict/retry/fairness qualification |
 | Preferred-committer hint, multi-writer root contention, scoped metadata partitioning | One owning process per installation; serialized root transitions, optionally qualified batching, with per-operation outcome records | **G4** | G4 contention measurements |
 | Single-depth pipelining | One active interval per publication group | **G3b-P** (evidence-triggered) | Measured serialized-I/O freshness cap |
-| Multi-domain SlateDB grouping | One SlateDB instance per publication group (plus ingestion PK index if keyed) | When measured idle cost demands | G0.2 and G3b idle-cost measurements |
+| Multi-domain SlateDB grouping | One SlateDB instance per publication group (plus ingestion PK index if keyed) | When measured idle cost demands | G2 and G3b idle-cost measurements |
 | Embedded OpenRaft and fast cross-AZ WAL | Object-Native profile only | **G4+** (optional) | Partner requirement plus `G4.0` latency evidence |
 | Distributed drain and wake | Single-process stop and restart | **G4** | G4 activation races |
 | Monetary cost advisor, adaptive plans | Rule-based placement and `EXPLAIN INCREMENTAL` | **G5** | Measured production telemetry |
@@ -43,10 +43,10 @@ Two things are called a lease and must stay distinct. A **staleness bound** (per
 
 ### 3. Reduced G0.2 and G0.3, and a new G4.0
 
-- **G0.2** measures what G2 needs, on one real provider (Azure first under [ADR 0015](0015-azure-first-object-storage.md)): (a) conditional-write conformance and latency (create-if-absent, `If-Match` success and failure, lost-response behavior, read-after-write, current-version discovery without listing), sequential freshness round trips, and serialized metadata under same-domain concurrency; compare bounded group commit only if that baseline misses the frozen workload envelope; (b) the immutable-delta + per-group SlateDB-index + bounded-overlay layout against pure SlateDB history on `W1-G` plus a synthetic update stream: write and request amplification, post-CAS and mid-apply `SIGKILL` writable reopen with zero double-apply, metadata checkpoint registration and hard overlay-cap backpressure, cold recovery, idle cost per SlateDB instance, and one in-process historical point lookup at a retained published boundary. Record the provider's storage tier and apply the [predeclared G0.2 rubric](../planning/qualification.md#g0-feasibility-decisions). An AWS S3 Express One Zone tier may be probed as a candidate, but it is never assumed to support required conditional writes until verified. Any single-zone tier is a separately named durability profile, never a silent default.
+- **G0.2** runs pinned SlateDB locally on Silo and a bounded Azure read/write/process-restart integration, as specified by [ADR 0015](0015-azure-first-object-storage.md). Provider conformance, complete recovery and layout qualification remain G2 work.
 - **G0.3** is one concise Quint model of publication atomicity with expected-parent CAS and receipt coverage, ownership-generation fencing, idempotent operation outcomes (including a lost CAS response after a later root advance), and GC reachability (pin-versus-retire race, no resurrection, abstract minimum age). Each property has a negative control that must fail.
 - **G4.0** (new, runs after G2 and before serving pools) measures separate-process readers at `Cp`, real grace-window deletion under live readers, warm versus strict-latest read latency, and decides whether Embedded OpenRaft or a fast WAL tier is justified. It extends the Quint model with reader leases, VM pauses and clock discontinuities. The lease clock must count suspended time (for example `CLOCK_BOOTTIME`, or a platform equivalent); a detected discontinuity is lease loss.
-- Direct-DML primary-key index recovery moves from G0.2 to P2.1 acceptance. It reuses the checkpoint-plus-log-replay pattern that G0.2(b) validates.
+- Direct-DML primary-key index recovery is accepted in P2.1, with the selected layout's recovery requirements.
 
 ### 4. Release ladder
 
@@ -72,7 +72,7 @@ SlateDB, DataFusion, pgwire and consensus crates change quickly. Keep each behin
 
 - **Keep every mechanism in G0.** Rejected: it preserves the G1 stall and front-loads protocols whose first consumer is gates away.
 - **Drop leases, arbitrary-cut MVCC or OpenRaft from the design.** Rejected: serving pools, independent consumers and low-latency strict reads remain product goals. They keep their specifications and move to the gate that proves them.
-- **Build two storage layouts through G2 and decide later.** Rejected: one measured layout lock in G0.2 is cheaper than two production paths.
+- **Maintain two production layouts indefinitely.** Rejected: G2 selects and qualifies one path before the relevant durable-preview claim.
 
 ## Consequences
 

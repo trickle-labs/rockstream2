@@ -4,6 +4,8 @@
 **Status:** retrospective and recommendations for review; not a new architectural decision or qualification sign-off.  
 **Reviewed baseline:** [Rockstream main at f550c8f00949](https://github.com/trickle-labs/rockstream/commit/f550c8f0094903d8989447ec09dfc3859d168938); [Rockstream 2 main at ba8915213df1](https://github.com/trickle-labs/rockstream2/commit/ba8915213df114572921fb046caa3e135f21dd10).
 
+This retrospective preserves its original recommendations. The current G0.2 scope is the bounded integration in [ADR 0015](../adr/0015-azure-first-object-storage.md), not the earlier comparison proposed below.
+
 ## Executive summary
 
 Rockstream demonstrated that a small project can build a remarkably broad streaming database using a Rust workspace, domain-specific invariants, property and oracle tests, simulation, formal methods, reproducible evidence and rapid iteration. Its most valuable inheritance is not the entire implementation: it is the accumulated knowledge of how incremental computation, persistent state, distributed authority, and public SQL/connector contracts fail.
