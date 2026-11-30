@@ -90,11 +90,13 @@ class WorkerResourceTests(unittest.TestCase):
     def test_scratch_counts_nested_allocated_bytes_without_following_symlinks(self):
         with tempfile.TemporaryDirectory() as base:
             root = Path(base).resolve() / "scratch"
-            root.mkdir()
+            root.mkdir(mode=0o700)
             nested = root / "nested"
             nested.mkdir()
             payload = nested / "payload"
             payload.write_bytes(b"a" * 8192)
+            same_file = root / "same-payload"
+            os.link(payload, same_file)
             outside = Path(base).resolve() / "outside"
             outside.write_bytes(b"x" * 65536)
             link = root / "outside-link"
@@ -107,6 +109,7 @@ class WorkerResourceTests(unittest.TestCase):
             self.assertEqual(observed, {"state": "observed", "sample_count": 1,
                                         "sampled_peak_bytes": expected, "remaining_bytes": expected})
             payload.unlink()
+            same_file.unlink()
             usage.sample()
             final = usage.report()
             self.assertEqual(final["sample_count"], 2)
@@ -116,7 +119,7 @@ class WorkerResourceTests(unittest.TestCase):
     def test_scratch_cap_and_io_errors_are_inconclusive(self):
         with tempfile.TemporaryDirectory() as base:
             root = Path(base).resolve() / "scratch"
-            root.mkdir()
+            root.mkdir(mode=0o700)
             for index in range(3):
                 (root / str(index)).touch()
             usage = ScratchUsage(str(root))
@@ -131,14 +134,14 @@ class WorkerResourceTests(unittest.TestCase):
             self.assertEqual(usage.report(), {"state": "inconclusive"})
             usage = ScratchUsage(str(root))
             root.rename(root.with_name("old"))
-            root.mkdir()
+            root.mkdir(mode=0o700)
             usage.sample()
             self.assertEqual(usage.report(), {"state": "inconclusive"})
 
     def test_scratch_never_follows_root_or_ancestor_symlink(self):
         with tempfile.TemporaryDirectory() as base:
             root = Path(base).resolve() / "scratch"
-            root.mkdir()
+            root.mkdir(mode=0o700)
             alias = Path(base).resolve() / "alias"
             alias.symlink_to(root, target_is_directory=True)
             self.assertEqual(ScratchUsage(str(alias)).report(), {"state": "inconclusive"})

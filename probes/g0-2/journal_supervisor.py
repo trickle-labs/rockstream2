@@ -99,7 +99,9 @@ def drain_evidence(child, files, limit, deadline, kill_when_ready=False, sample=
                 return "timeout"
             if sample is not None:
                 sample()
-                remaining_time = max(0, min(deadline - time.monotonic(), SCRATCH_SAMPLE_INTERVAL))
+                remaining_time = min(deadline - time.monotonic(), SCRATCH_SAMPLE_INTERVAL)
+                if remaining_time <= 0:
+                    return "timeout"
             for key, _ in selected.select(remaining_time):
                 stream = key.data
                 room = limit - counts[stream]

@@ -7,9 +7,9 @@ import time
 import unittest
 import uuid
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from journal_supervisor import handoff_matches, supervise
+from journal_supervisor import drain_evidence, handoff_matches, supervise
 
 
 class SupervisorTests(unittest.TestCase):
@@ -64,6 +64,16 @@ class SupervisorTests(unittest.TestCase):
                 result = supervise(self.directory, self.run_id, args, 1, handoff=packet, **captures)
                 self.assertEqual(result["journal"]["reason"], "invalid_handoff")
                 spawn.assert_not_called()
+
+    def test_scratch_sampling_cannot_extend_the_capture_deadline(self):
+        with patch("journal_supervisor.selectors.DefaultSelector") as factory, \
+                patch("journal_supervisor.time.monotonic", side_effect=[10, 12]):
+            selector = factory.return_value.__enter__.return_value
+            selector.get_map.return_value = True
+            sample = Mock()
+            self.assertEqual(drain_evidence(sys, {"stdout": 1}, 16, 11, sample=sample), "timeout")
+            sample.assert_called_once()
+            selector.select.assert_not_called()
 
     def test_layout_handoff_requires_matching_exact_command(self):
         layout = [sys.executable, "azure-layout-worker"]

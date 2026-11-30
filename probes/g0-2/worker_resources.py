@@ -7,6 +7,9 @@ import subprocess
 import sys
 import time
 
+from azure_preflight import Inconclusive
+from watchdog_schedule import pinned_directory
+
 
 MAX_U64 = 2**64 - 1
 
@@ -70,44 +73,27 @@ class ScratchUsage:
         self.peak = 0
         self.latest = 0
         try:
-            if (not isinstance(directory, str) or not os.path.isabs(directory)
-                    or os.path.normpath(directory) != directory):
-                raise ValueError("scratch directory must be absolute and normalized")
-            fd = self._open_root()
+            fd = pinned_directory(directory)
             try:
                 info = os.fstat(fd)
                 self.identity = (info.st_dev, info.st_ino)
             finally:
                 os.close(fd)
-        except (OSError, ValueError):
+        except (Inconclusive, OSError, ValueError):
             self.valid = False
-
-    def _open_root(self):
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-        current = os.open("/", flags)
-        try:
-            for component in self.directory.split("/")[1:]:
-                if not component or component in (".", ".."):
-                    raise ValueError("invalid scratch directory")
-                nxt = os.open(component, flags, dir_fd=current)
-                os.close(current)
-                current = nxt
-            return current
-        except BaseException:
-            os.close(current)
-            raise
 
     def sample(self):
         if not self.valid:
             return
         pending = []
         try:
-            root = self._open_root()
+            root = pinned_directory(self.directory)
             pending.append(root)
             info = os.fstat(root)
             if (info.st_dev, info.st_ino) != self.identity:
                 raise OSError("scratch directory changed")
             count = total = 0
+            seen = set()
             while pending:
                 directory = pending.pop()
                 try:
@@ -118,6 +104,10 @@ class ScratchUsage:
                                 raise OSError("scratch entry cap exceeded")
                             try:
                                 info = entry.stat(follow_symlinks=False)
+                                identity = (info.st_dev, info.st_ino)
+                                if identity in seen:
+                                    continue
+                                seen.add(identity)
                                 blocks = info.st_blocks
                                 if type(blocks) is not int or blocks < 0 or blocks > (MAX_U64 - total) // 512:
                                     raise OSError("invalid scratch allocation")
@@ -137,7 +127,7 @@ class ScratchUsage:
                                 continue
                 finally:
                     os.close(directory)
-            final_fd = self._open_root()
+            final_fd = pinned_directory(self.directory)
             try:
                 final = os.fstat(final_fd)
                 if (final.st_dev, final.st_ino) != self.identity:
@@ -147,7 +137,7 @@ class ScratchUsage:
             self.samples += 1
             self.latest = total
             self.peak = max(self.peak, total)
-        except (OSError, ValueError):
+        except (Inconclusive, OSError, ValueError):
             self.valid = False
         finally:
             for directory in pending:
