@@ -672,7 +672,25 @@ pub(crate) mod tests {
         }
 
         fn install_crash(&self, recover_attempts: u64) -> Value {
-            let mut grant = self.install(60);
+            self.crash_fixture(35, recover_attempts, 512, self.install(60))
+        }
+
+        pub(crate) fn install_crash_workload(&self) -> Value {
+            let grant = self.install_with_limits(60, 2048, 20 * 1024 * 1024, 2 * 1024 * 1024);
+            self.crash_fixture(1024, 1024, 10 * 1024 * 1024, grant)
+        }
+
+        pub(crate) fn directory(&self) -> &std::path::Path {
+            &self.directory
+        }
+
+        fn crash_fixture(
+            &self,
+            publish_attempts: u64,
+            recover_attempts: u64,
+            body_bytes: u64,
+            mut grant: Value,
+        ) -> Value {
             let recover_journal = self.directory.join("recovery-journal");
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -680,8 +698,8 @@ pub(crate) mod tests {
                 .unwrap();
             let info = recover_journal.metadata().unwrap();
             let crash = json!({
-                "publish": {"attempts": 35, "body_bytes": 512},
-                "recover": {"attempts": recover_attempts, "body_bytes": 512},
+                "publish": {"attempts": publish_attempts, "body_bytes": body_bytes},
+                "recover": {"attempts": recover_attempts, "body_bytes": body_bytes},
                 "publish_journal": {
                     "directory": grant["journal_directory"], "device": grant["journal_device"], "inode": grant["journal_inode"],
                 },
@@ -701,15 +719,24 @@ pub(crate) mod tests {
         }
 
         fn seal_fake_crash(&self, grant: &Value, code: i32) -> Value {
+            self.write(JOURNAL, b"independently captured journal\n");
+            self.seal_observed_crash(grant, code, &digest(b"independently captured journal\n"))
+        }
+
+        pub(crate) fn seal_observed_crash(
+            &self,
+            grant: &Value,
+            code: i32,
+            journal_sha256: &str,
+        ) -> Value {
             let original =
                 std::fs::read(self.directory.join(format!("grant-{WORKER}.json"))).unwrap();
-            self.write(JOURNAL, b"independently captured journal\n");
             let proof = self.json(
                 &format!("crash-proof-{WORKER}.json"),
                 &json!({
                     "version":1, "run_id": RUN, "worker_id": WORKER, "returncode": code,
                     "ready_sha256": digest(b"READY\n"), "writer_grant_sha256": digest(&original),
-                    "journal_sha256": digest(b"independently captured journal\n"),
+                    "journal_sha256": journal_sha256,
                 }),
             );
             let mut recover = grant.clone();
@@ -722,13 +749,17 @@ pub(crate) mod tests {
             recover
         }
 
-        fn consume_crash(&self, grant: &Value, phase: Workload) -> io::Result<Worker> {
+        pub(crate) fn place_crash(&self, grant: &Value, phase: Workload) -> Vec<u8> {
             let name = if phase == Workload::CrashRecover {
                 "recovery"
             } else {
                 "grant"
             };
-            let bytes = self.json(&format!("{name}-{WORKER}.json"), grant);
+            self.json(&format!("{name}-{WORKER}.json"), grant)
+        }
+
+        fn consume_crash(&self, grant: &Value, phase: Workload) -> io::Result<Worker> {
+            let bytes = self.place_crash(grant, phase);
             Worker::consume(bytes.as_slice(), || self.started, phase)
         }
 

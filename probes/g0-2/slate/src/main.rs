@@ -364,6 +364,19 @@ async fn run_azure_layout(
     Ok(report)
 }
 
+async fn run_pure_crash_worker(
+    store: Arc<dyn ObjectStore>,
+    workload: azure_metadata_worker::Workload,
+) -> Result<(), Box<dyn Error>> {
+    use azure_metadata_worker::Workload;
+    let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
+    match workload {
+        Workload::CrashPublish => layout_compare::crash_pure_w1g(store, true).await,
+        Workload::CrashRecover => layout_compare::recover_pure_w1g(store, 3, false).await,
+        _ => Err("invalid pure W1-G worker phase".into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
@@ -415,19 +428,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     io::stdout().lock().write_all(report.as_bytes())?;
                     Ok(())
                 }
-                #[cfg(not(test))]
-                Workload::CrashPublish => {
-                    let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
-                    layout_compare::crash_pure_w1g(store, true).await
-                }
-                #[cfg(not(test))]
-                Workload::CrashRecover => {
-                    let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
-                    layout_compare::recover_pure_w1g(store, 3, false).await
-                }
-                #[cfg(test)]
                 Workload::CrashPublish | Workload::CrashRecover => {
-                    Err("Azure crash command is unavailable in the unit-test binary".into())
+                    run_pure_crash_worker(store, workload).await
                 }
             }
         };

@@ -14,13 +14,19 @@ use slatedb::object_store::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     error::Error,
-    fs,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
+
+#[path = "pure_crash.rs"]
+mod pure_crash;
 
 // Model newly created objects so SlateDB does not run its aged-blob removal path.
 fn http_date() -> String {
@@ -31,7 +37,7 @@ fn http_date() -> String {
     time::OffsetDateTime::now_utc().format(&format).unwrap()
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct Blob {
     version: usize,
     body: Vec<u8>,
@@ -57,7 +63,23 @@ struct Connector {
     account: String,
     container: String,
     last_modified: String,
+    crash_state: Option<PathBuf>,
 }
+fn persist_blobs(path: &Path, blobs: &BTreeMap<String, Blob>) -> std::io::Result<()> {
+    let directory = path.parent().unwrap();
+    let pending = directory.join(format!("blobs-{}.next", uuid::Uuid::new_v4()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&pending)?;
+    serde_json::to_writer(&mut file, blobs)?;
+    file.flush()?;
+    file.sync_all()?;
+    fs::rename(pending, path)?;
+    File::open(directory)?.sync_all()
+}
+
 impl std::fmt::Debug for Connector {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("CheckpointCloneFake")
@@ -93,6 +115,10 @@ impl HttpService for Connector {
             let key = key
                 .strip_prefix(&run_prefix)
                 .expect("run-scoped object key");
+            if self.crash_state.is_some() {
+                assert!(key.starts_with("pure-w1g-post-crash/pure-history/"));
+                return false;
+            }
             assert!(key.starts_with("copy-control/") || key.starts_with("layout-comparison/"));
             key.starts_with("layout-comparison/")
         };
@@ -227,6 +253,10 @@ impl HttpService for Connector {
                 };
                 metadata = Some((blob.etag(), 0));
                 provider.blobs.insert(key.into(), blob);
+                if let Some(path) = &self.crash_state {
+                    persist_blobs(path, &provider.blobs)
+                        .expect("fake Blob mutation must be durable before acknowledgement");
+                }
                 201
             }
             other => panic!("unexpected checkpoint request method {other}"),
@@ -263,6 +293,7 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         account: worker.account.clone(),
         container: worker.container.clone(),
         last_modified: http_date(),
+        crash_state: None,
     };
     let run_prefix = format!("{}/", worker.container);
     let run_id = worker.run_id.clone();
