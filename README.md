@@ -157,7 +157,7 @@ reported `Storage probe: run`, and passed both the probe tests and Silo smoke;
 a green status from an earlier or concurrent run is insufficient. Repeat the
 review if the head, base or label changes. Main always runs the probe.
 
-With Rust 1.100.0, Python 3, PostgreSQL 18.7 and `psql` installed, start a
+With Rust 1.100.1, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
 `PGPASSWORD` variables for a disposable test database. Run
 `scripts/check-fast.sh`. The check creates only temporary tables in database
