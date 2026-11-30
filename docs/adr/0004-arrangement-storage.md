@@ -28,6 +28,8 @@ The comparison must include equivalent publication/retry/recovery work, not uneq
 - **Premature multi-domain SlateDB physical grouping:** Deferred until measured idle per-instance WAL/manifest overhead justifies fenced physical grouping.
 - **Trade-off:** The hybrid maintains a bounded in-memory overlay and writes both immutable delta segments and SlateDB updates. Account for memory, cold recovery and dual-write costs in G2 qualification.
 
+**G2 evaluation note (2026-11-30):** after the [pre-G1 dependency refresh](../planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse), evaluate SlateDB 0.18.1's two-phase checkpoints and epoch-checked/fenced reopen, conservative point-lookup concurrency and bounded cache/cancellation options against the existing candidate contracts. See the [storage recovery specification](../design/consistency-and-storage.md#52-exact-parent-recovery-checkpoint-registration-and-writable-reopen) and [#139](https://github.com/trickle-labs/rockstream2/issues/139). Do not change the layout decision until G2 evidence supports it; preserve durable protection before reference/trim, exact-parent recovery and Rockstream's authoritative generation/CAS. No experimental compaction or mirroring is selected by this note.
+
 ## Gate
 
 **G0.2** checks a bounded pinned-SlateDB read/write/restart path on Silo and Azure. G2 selects and qualifies the storage design. Direct-DML PK-index recovery is in P2.1; arbitrary-cut and live-reader deletion evidence belongs to G3b-I and G4.0 respectively.

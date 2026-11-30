@@ -16,6 +16,8 @@ Existing streaming databases typically force a painful trade-off between operati
 
 **Repository status: architecture, implementation plan and early G0 experiments; no production engine or qualified deployment profile.** The Rust workspace, independent W1-G oracle, native-kernel spike and bounded Quint model have scoped evidence records. Public API/deployment capabilities and performance targets remain proposals; those experiments do not establish a gate pass or production result. Baseline audit was prepared against Rockstream commit [`d3f973a`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478) (`0.72.0`).
 
+**Immediate execution order:** finish the [pre-G1 dependency baseline refresh (#148)](https://github.com/trickle-labs/rockstream2/issues/148), then start G1 under the [implementation plan](docs/planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) and applicable integration policy. PostgreSQL 18.7 is the owner-selected baseline. These are target pins, not evidence that the upgrade or G1 is complete.
+
 ## Start here
 
 | Read | Purpose |
