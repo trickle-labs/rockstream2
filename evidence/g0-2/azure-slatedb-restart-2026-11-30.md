@@ -60,3 +60,10 @@ Docker ran outside the sandbox with the pinned Silo image
 The command reported `result: pass`, `slatedb_recovery: pass` and
 `lost_response_transport: pass`; its disposable container was stopped. This
 local test is not Azure qualification.
+
+After adding a post-delete prefix re-list at candidate `b1fce6a`, the same
+build and run commands above were repeated on the dedicated Azure account.
+The second prefix was `rockstream-g02-smoke-a6f61c38-b3dc-47e8-9b9d-099e903d3b7e`;
+the separate `write`, `read`, and `cleanup` processes each reported `passed`.
+The cleanup process itself also checked that no current blobs remained under
+that prefix. Retained versions and soft-deleted data were not inspected.
