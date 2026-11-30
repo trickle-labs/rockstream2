@@ -3,12 +3,15 @@
 
 import argparse
 import datetime as dt
+import email.utils
+import http.client
 import io
 import json
 import os
 import re
 import select
 import subprocess
+import ssl
 import sys
 import time
 import uuid
@@ -243,7 +246,42 @@ def check_empty_group(config, bundles, now):
             "resource group inventory is incomplete or nonempty")
 
 
-def check(config, bundles, now):
+def trial_container_observation(config):
+    """Read effective container protection without exposing the owner token."""
+    token = read_cli_bytes(["az", "account", "get-access-token", "--resource", "https://storage.azure.com/",
+                            "--subscription", config["subscription_id"], "--query", "accessToken",
+                            "--output", "tsv", "--only-show-errors"]).strip()
+    require(1 <= len(token) <= 16384 and re.fullmatch(rb"[A-Za-z0-9._~-]+", token), "invalid owner token")
+    client_id = str(uuid.uuid4())
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.load_default_certs()
+    connection = http.client.HTTPSConnection(f"{config['account']}.blob.core.windows.net", port=443,
+                                              timeout=15, context=context)
+    try:
+        connection.request("HEAD", f"/{config['container']}?restype=container", headers={
+            "Authorization": "Bearer " + token.decode("ascii"), "x-ms-version": "2023-11-03",
+            "x-ms-date": email.utils.formatdate(usegmt=True), "x-ms-client-request-id": client_id,
+        })
+        response = connection.getresponse()
+        headers = response.getheaders()
+        def one(name):
+            values = [value for key, value in headers if key.casefold() == name]
+            return values[0] if len(values) == 1 else None
+        request_id = one("x-ms-request-id")
+        require(response.status == 200 and isinstance(request_id, str)
+                and re.fullmatch(r"[0-9a-fA-F-]{36}", request_id)
+                and all(one(name) == "false" for name in (
+                    "x-ms-immutable-storage-with-versioning-enabled", "x-ms-has-immutability-policy",
+                    "x-ms-has-legal-hold")), "trial container protection is unknown")
+        return {"status": 200, "request_id": request_id, "client_request_id": client_id,
+                "container_immutability": False, "account_immutability": "unknown"}
+    except (http.client.HTTPException, OSError):
+        raise Inconclusive("trial container HEAD unavailable") from None
+    finally:
+        connection.close()
+
+
+def check(config, bundles, now, *, trial_only=False):
     ids = validate_config(config)
     resources = {name: snapshot(field(bundles, name), name, now, config["max_snapshot_age_seconds"]) for name in ids}
     for name, resource in resources.items():
@@ -263,9 +301,18 @@ def check(config, bundles, now):
                 "disposable account must explicitly disable Shared Key access")
         require(field(actual_account, "properties", "allowBlobPublicAccess") is False,
                 "disposable account must explicitly disable blob public access")
+    if trial_only:
+        require(config["cleanup"]["scope"] == "disposable-container", "trial requires disposable scope")
+    needs_trial_observation = False
     for setting, (source, *path) in SETTINGS.items():
+        if trial_only and setting in ("account_object_immutability", "container_object_immutability"):
+            value = field(resources[source], "properties").get("immutableStorageWithVersioning")
+            if value is None or value == {} or value == {"enabled": None}:
+                needs_trial_observation = True
+                continue
         actual = field(resources[source], "properties", *path)
         require(type(actual) is bool and actual == config["settings"][setting], setting + " mismatch or unknown")
+    return trial_container_observation(config) if needs_trial_observation else None
 
 
 def main():

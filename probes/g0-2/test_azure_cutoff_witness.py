@@ -26,6 +26,19 @@ def response(status, error=None, etag=None, length=None, request_id=REQUEST):
 
 
 class CutoffWitnessTests(unittest.TestCase):
+    def test_trial_missing_fresh_observation_refuses_before_any_write(self):
+        registration = {**self.registration, "version": 2}
+        receipt = {"result": "schedules_observed", "run_id": RUN,
+                   "valid_until": stamp(self.now + dt.timedelta(minutes=3)), "observed_at": stamp(self.now)}
+        with patch("azure_cutoff_witness.capture_storage_registration", return_value=self.snapshots), \
+             patch("azure_cutoff_witness.readback", return_value=receipt), \
+             patch("azure_cutoff_witness.check", return_value=None), \
+             patch("azure_cutoff_witness._create"), \
+             patch("azure_cutoff_witness.blob_request", return_value=({"status": 201}, None, None)) as dispatch:
+            with self.assertRaises(Inconclusive):
+                witness.before(None, str(self.directory), registration, self.plan, b"sas", {}, lambda: self.now)
+            dispatch.assert_not_called()
+
     def setUp(self):
         self.schedule = schedule.AzureScheduleReadbackTests()
         self.schedule.setUp()

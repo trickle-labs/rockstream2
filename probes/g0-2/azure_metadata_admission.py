@@ -140,6 +140,7 @@ def prepare(registration_directory, run_id, plan, *, trial_directory, trial_run_
     owner_plan_sha256 = digest(_encoded(plan))
     trial = read_registration(trial_directory, trial_run_id)
     current = read_registration(registration_directory, run_id)
+    require(current["version"] == 1, "trial-only registration cannot admit campaign workers")
     left, right = trial["config"], current["config"]
     require(trial_run_id != run_id and left["account"] != right["account"]
             and left["subscription_id"].lower() == right["subscription_id"].lower()

@@ -1,5 +1,6 @@
 import copy
 import datetime as dt
+import http.client
 import json
 import stat
 import subprocess
@@ -7,11 +8,11 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from azure_preflight import (
     Inconclusive, MAX_INPUT_BYTES, SETTINGS, capture, capture_empty_group, check,
-    check_empty_group, load_json, provider_timestamp, read_cli_json,
+    check_empty_group, load_json, provider_timestamp, read_cli_json, trial_container_observation,
 )
 
 NOW = dt.datetime(2026, 11, 29, 12, tzinfo=dt.timezone.utc)
@@ -62,6 +63,37 @@ def empty_group_fixture():
 
 
 class AzurePreflightTests(unittest.TestCase):
+    def test_trial_head_requires_exact_explicit_false_headers(self):
+        config, _, _ = empty_group_fixture()
+        headers = [("x-ms-request-id", "cde28b20-88ee-4006-8fe7-e6a9eb19817a"),
+                   ("x-ms-immutable-storage-with-versioning-enabled", "false"),
+                   ("x-ms-has-immutability-policy", "false"), ("x-ms-has-legal-hold", "false")]
+        response = Mock(status=200)
+        connection = Mock()
+        connection.getresponse.return_value = response
+        with patch("azure_preflight.read_cli_bytes", return_value=b"private-token"), \
+             patch("azure_preflight.http.client.HTTPSConnection", return_value=connection):
+            response.getheaders.return_value = headers
+            observed = trial_container_observation(config)
+            self.assertEqual(observed["account_immutability"], "unknown")
+            self.assertNotIn("private-token", json.dumps(observed))
+            self.assertEqual(connection.request.call_args.args[1], f"/{config['container']}?restype=container")
+            for changed in (headers[:-1], headers + [headers[1]],
+                            [(k, "true" if k == headers[1][0] else v) for k, v in headers]):
+                response.getheaders.return_value = changed
+                with self.assertRaises(Inconclusive):
+                    trial_container_observation(config)
+
+    def test_trial_head_redacts_transport_errors(self):
+        config, _, _ = empty_group_fixture()
+        connection = Mock()
+        connection.request.side_effect = http.client.HTTPException("secret-token")
+        with patch("azure_preflight.read_cli_bytes", return_value=b"secret-token"), \
+             patch("azure_preflight.http.client.HTTPSConnection", return_value=connection):
+            with self.assertRaises(Inconclusive) as error:
+                trial_container_observation(config)
+        self.assertEqual(str(error.exception), "trial container HEAD unavailable")
+
     def assert_inconclusive(self, config, snapshots):
         with self.assertRaises(Inconclusive):
             check(config, snapshots, NOW)

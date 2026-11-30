@@ -105,6 +105,35 @@ class ScheduleTests(unittest.TestCase):
         with self.assertRaises(Inconclusive):
             read_registration(self.directory, RUN)
 
+    def test_unknown_immutability_requires_explicit_trial_and_live_observation(self):
+        del self.snapshots["account"]["resource"]["properties"]["immutableStorageWithVersioning"]
+        self.snapshots["container"]["resource"]["properties"]["immutableStorageWithVersioning"] = None
+        deadline = stamp(self.now + dt.timedelta(seconds=30))
+        with patch("watchdog_schedule.capture", return_value=self.snapshots):
+            with self.assertRaises(Inconclusive):
+                register(self.directory, self.config, LEASE, deadline, now=self.now)
+            with patch("azure_preflight.trial_container_observation", return_value={
+                    "status": 200, "request_id": str(uuid.uuid4()), "client_request_id": str(uuid.uuid4()),
+                    "container_immutability": False, "account_immutability": "unknown"}):
+                register(self.directory, self.config, LEASE, deadline, now=self.now, trial_only=True)
+        record = read_registration(self.directory, RUN)
+        self.assertEqual(record["version"], 2)
+        self.assertEqual(record["trial_observation"]["account_immutability"], "unknown")
+
+    def test_trial_does_not_accept_enabled_versioning_or_immutability(self):
+        for source, path in (("service", ("isVersioningEnabled",)),
+                             ("account", ("immutableStorageWithVersioning", "enabled")),
+                             ("container", ("immutableStorageWithVersioning", "enabled"))):
+            snapshots = copy.deepcopy(self.snapshots)
+            target = snapshots[source]["resource"]["properties"]
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = True
+            with self.subTest(source=source), patch("watchdog_schedule.capture", return_value=snapshots):
+                with self.assertRaises(Inconclusive):
+                    register(self.directory, self.config, LEASE, stamp(self.now + dt.timedelta(seconds=30)),
+                             now=self.now, trial_only=True)
+
     def test_credential_acquired_only_at_deadline_and_never_returned(self):
         self.arm(seconds=0.01)
         called = []
