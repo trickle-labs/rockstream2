@@ -24,6 +24,7 @@ class ProbeSelection(unittest.TestCase):
         self.git('config', 'user.email', 'test@example.invalid')
         self.git('config', 'user.name', 'Test')
         self.kernel = 'crates/w1g-kernel/src/lib.rs'
+        self.write('crates/w1g-kernel/Cargo.toml', '[package]')
         self.write(self.kernel, 'before')
         self.git('add', '.')
         self.git('commit', '-qm', 'base')
@@ -67,6 +68,14 @@ class ProbeSelection(unittest.TestCase):
         self.base = self.git('rev-parse', 'HEAD').strip()
         selector.DEPENDENCIES = {'tests': self.git('rev-parse', 'HEAD:tests').strip()}
         self.write('tests/check_gate.py', 'changed after review')
+        self.commit()
+        self.base = self.git('rev-parse', 'HEAD').strip()
+        self.write(self.kernel, 'after')
+        self.commit()
+        self.assertEqual(self.selected(), 'run')
+
+    def test_new_kernel_build_script_disables_later_kernel_only_skip(self):
+        self.write('crates/w1g-kernel/build.rs', 'fn main() {}')
         self.commit()
         self.base = self.git('rev-parse', 'HEAD').strip()
         self.write(self.kernel, 'after')

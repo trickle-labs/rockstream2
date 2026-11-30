@@ -18,7 +18,7 @@ DEPENDENCIES = {
     'scripts/check-dependencies.py': '80ff5a9a6e0d63da81615b2b612bed875afa7090',
     'scripts/check-cross-term.py': 'd9b864abe34af1719a1a1831ce1e84e72a9cf9be',
     'scripts/check-postgres.py': '37715ac9d6aa87852864f1ace52ad3873de9133b',
-    'tests': 'a6ca694353f97864a4b145eb77bbaee375a89252',
+    'tests': '5bae0ddce36dece1447cb6f89d963c470fbf771a',
     '.github/workflows/fast.yml': '97aac5498152a620516ef6d7f7e846b8c5be59ed',
 }
 
@@ -28,6 +28,24 @@ def select(base, head):
         # Cargo discovers repository-level configuration even outside the probe tree.
         if subprocess.check_output(['git', 'ls-tree', '-z', base, '--', '.cargo'],
                                    stderr=subprocess.DEVNULL):
+            return 'run'
+        kernel = subprocess.check_output(
+            ['git', 'ls-tree', '-r', '-z', base, '--', 'crates/w1g-kernel'],
+            stderr=subprocess.DEVNULL,
+        ).split(b'\0')
+        entries = {}
+        for entry in kernel:
+            if not entry:
+                continue
+            metadata, separator, path = entry.partition(b'\t')
+            fields = metadata.split()
+            if not separator or len(fields) != 3 or path in entries:
+                return 'run'
+            entries[path] = fields[:2]
+        if entries != {
+            b'crates/w1g-kernel/Cargo.toml': [b'100644', b'blob'],
+            b'crates/w1g-kernel/src/lib.rs': [b'100644', b'blob'],
+        }:
             return 'run'
         for path, expected in DEPENDENCIES.items():
             actual = subprocess.check_output(['git', 'rev-parse', f'{base}:{path}'],
