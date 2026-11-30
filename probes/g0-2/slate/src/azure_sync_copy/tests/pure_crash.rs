@@ -170,7 +170,7 @@ fn spawn(role: &str, packet: &[u8], state: &Path) -> Child {
     child
 }
 
-fn kill_at_ready(mut child: Child, ready_timeout: Duration) -> i32 {
+fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i32 {
     let (tx, rx) = mpsc::channel();
     let pipe = child.stdout.take().unwrap();
     let reader = thread::spawn(move || -> io::Result<()> {
@@ -185,18 +185,24 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration) -> i32 {
     let deadline = Instant::now() + ready_timeout;
     let ready = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(line) if line == READY => break true,
+            Ok(line) if line == READY => break Ok(()),
             Ok(line) if line == b"\n" || line == b"running 1 test\n" => continue,
-            _ => break false,
+            Ok(line) => {
+                break Err(format!(
+                    "unexpected stdout {:?}",
+                    String::from_utf8_lossy(&line)
+                ))
+            }
+            Err(error) => break Err(format!("stdout receive: {error}")),
         }
     };
-    let still_running = child.try_wait().unwrap().is_none();
+    let status_before_kill = child.try_wait().unwrap();
     let kill = child.kill();
     let exited = child.wait().unwrap();
     reader.join().unwrap().unwrap();
     assert!(
-        ready && still_running && kill.is_ok(),
-        "publisher did not reach the armed stage within {ready_timeout:?}"
+        ready.is_ok() && status_before_kill.is_none() && kill.is_ok(),
+        "publisher {context}: readiness={ready:?}, status_before_kill={status_before_kill:?}, kill={kill:?}, final_status={exited:?}, deadline={ready_timeout:?}"
     );
     assert!(
         rx.try_recv().is_err(),
@@ -205,6 +211,26 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration) -> i32 {
     let signal = exited.signal().unwrap();
     assert_eq!(signal, 9, "publisher must be reaped after SIGKILL");
     -signal
+}
+
+#[test]
+fn readiness_failure_reports_unexpected_child_output() {
+    let child = Command::new("sh")
+        .args(["-c", "printf 'UNEXPECTED\\n'"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let panic = std::panic::catch_unwind(|| kill_at_ready(child, Duration::from_secs(2), "test"))
+        .expect_err("unexpected output must fail readiness");
+    let message = panic
+        .downcast_ref::<String>()
+        .expect("readiness diagnostic");
+    assert!(
+        message.contains("publisher test")
+            && message.contains("unexpected stdout")
+            && message.contains("UNEXPECTED"),
+        "{message}"
+    );
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -340,7 +366,11 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
     let run = grant["run_id"].as_str().unwrap();
     let state = fixture.directory().join("fake-blobs.json");
     let original = fixture.place_crash(&grant, Workload::CrashPublish);
-    let exit = kill_at_ready(spawn("publish", &original, &state), Duration::from_secs(15));
+    let exit = kill_at_ready(
+        spawn("publish", &original, &state),
+        Duration::from_secs(15),
+        "pure",
+    );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3);
     let root = format!("rockstream-g02-{run}/{PURE_ROOT}");
@@ -415,7 +445,11 @@ fn exercise_hybrid(point: HybridPoint) {
     let run = grant["run_id"].as_str().unwrap();
     let state = fixture.directory().join("hybrid-fake-blobs.json");
     let publish = fixture.place_crash(&grant, Workload::CrashPublish);
-    let exit = kill_at_ready(spawn("publish", &publish, &state), Duration::from_secs(15));
+    let exit = kill_at_ready(
+        spawn("publish", &publish, &state),
+        Duration::from_secs(15),
+        point_name(point),
+    );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4);
     let checkpoint = hybrid_root(&state, run, 3);
@@ -462,7 +496,11 @@ fn admitted_synthetic_replay_resumes_after_real_sigkill() {
     let original = fixture.place_crash(&grant, Workload::CrashPublish);
     // This publisher builds all 32 increments and fsyncs each fake
     // mutation. Allow for parallel disk contention within the 60-second grant.
-    let exit = kill_at_ready(spawn("publish", &original, &state), Duration::from_secs(40));
+    let exit = kill_at_ready(
+        spawn("publish", &original, &state),
+        Duration::from_secs(40),
+        "synthetic",
+    );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35);
     assert!(writer_attempts >= 67);
