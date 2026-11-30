@@ -278,6 +278,74 @@ class MetadataAdmissionTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             admission.seal_synthetic_readers(packet, observed, stdout, lambda: self.now)
 
+    def test_cold_grant_and_proof_pin_shared_partitioned_copy_claims(self):
+        self.allocations = self.directory("cold-allocations")
+        self.worker_plan = copy.deepcopy(self.worker_plan)
+        self.worker_plan["workers"][0]["body_bytes"] = 1024
+        self.worker_plan["max_body_bytes"] = 1088
+        self.anchor = create_plan(self.allocations, self.worker_plan)
+        prepared = self.prepare()
+        claims = self.directory(CURRENT)
+        phase_plan = {"write": {"attempts": 68, "body_bytes": 980},
+                      "delta": {"attempts": 4, "body_bytes": 1, "journal_directory": self.directory("cold-pure"),
+                                "evidence_directory": self.directory("cold-pure-output")},
+                      "history": {"attempts": 8, "body_bytes": 1, "journal_directory": self.directory("cold-hybrid"),
+                                  "evidence_directory": self.directory("cold-hybrid-output")},
+                      "copy": {"directory": claims, "max_bytes": 12, "write_bytes": 7, "history_bytes": 5}}
+        for invalid in (
+            {**phase_plan, "copy": {**phase_plan["copy"], "write_bytes": 8}},
+            {**phase_plan, "copy": {**phase_plan["copy"], "history_bytes": 0}},
+            {**phase_plan, "copy": {**phase_plan["copy"], "max_bytes": 256 * 1024 * 1024 + 1}},
+            {**phase_plan, "history": {**phase_plan["history"], "evidence_directory": claims}},
+            {**phase_plan, "write": {"attempts": 69, "body_bytes": 980}},
+            {**phase_plan, "write": {"attempts": 68, "body_bytes": 979}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Inconclusive):
+                self.grant(prepared, cold_plan=invalid)
+        with self.assertRaises(Inconclusive):
+            self.grant(prepared, cold_plan=phase_plan, synthetic="paired-write")
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        packet = self.grant(prepared, cold_plan=phase_plan)
+        grant = json.loads(packet)
+        archive = Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes()
+        bound = phase_plan["copy"] | {"device": os.stat(claims).st_dev, "inode": os.stat(claims).st_ino}
+        self.assertEqual((grant["version"], grant["cold_role"], grant["cold_copy"]), (8, "write", bound))
+        self.assertEqual(grant["cold_copy"], json.loads(archive)["cold_copy"])
+        self.assertEqual(grant["cold_plan"], json.loads(archive)["cold_plan"])
+        self.assertEqual(grant["preflight_sha256"], hashlib.sha256(archive).hexdigest())
+        journal = Path(self.journal, f"{CURRENT}-{WORKER}.jsonl")
+        raw = (_encoded({"version": 1, "event": "run", "run_id": CURRENT})
+               + _encoded({"version": 1, "event": "dispatch", "id": WORKER, "method": "PUT",
+                           "path_sha256": "a" * 64, "body_bytes": 5})
+               + _encoded({"version": 1, "event": "outcome", "id": WORKER, "state": "ambiguous", "status": 201}))
+        journal.write_bytes(raw)
+        journal.chmod(0o600)
+        stdout = b"validated prepare receipt\n"
+        observed = {"process": {"state": "exited", "returncode": 0},
+                    "evidence": {"state": "complete", "stdout_bytes": len(stdout)},
+                    "journal": {"state": "unresolved", "files": 1, "attempts": 1, "unresolved": 1,
+                                "journal_sha256": hashlib.sha256(raw).hexdigest()}}
+        previous = Path(claims + "-previous")
+        Path(claims).rename(previous)
+        Path(claims).mkdir(mode=0o700)
+        with self.assertRaisesRegex(Inconclusive, "claims directory changed"):
+            admission.seal_cold_readers(packet, observed, stdout, lambda: self.now)
+        Path(claims).rmdir()
+        previous.rename(claims)
+        Path(claims, "claimed-object").touch()
+        readers = admission.seal_cold_readers(packet, observed, stdout, lambda: self.now)
+        proof = Path(self.allocations, f"cold-proof-{WORKER}.json").read_bytes()
+        self.assertEqual(json.loads(proof)["writer_grant_sha256"], hashlib.sha256(packet).hexdigest())
+        for role, payload in readers.items():
+            child = json.loads(payload)
+            self.assertEqual(child["cold_role"], role)
+            self.assertEqual(child["cold_copy"], bound)
+            self.assertEqual(child["expires_unix"], grant["expires_unix"])
+            self.assertEqual(child["proof_sha256"], hashlib.sha256(proof).hexdigest())
+            self.assertEqual(Path(self.allocations, f"cold-{role}-{WORKER}.json").read_bytes(), payload)
+        with self.assertRaises(FileExistsError):
+            admission.seal_cold_readers(packet, observed, stdout, lambda: self.now)
+
     def test_layout_grant_binds_claim_directory_in_archive_and_consumes_same_run(self):
         path = self.directory(CURRENT)
         prepared = self.prepare()

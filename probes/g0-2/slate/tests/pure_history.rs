@@ -421,6 +421,46 @@ pub(crate) async fn prepare_idle(store: Arc<dyn ObjectStore>) -> Result<(), Box<
     .await
 }
 
+async fn cold_hybrid_root(
+    store: &Arc<dyn ObjectStore>,
+) -> Result<(uuid::Uuid, String), Box<dyn Error>> {
+    let body = store.get(&Path::from("hybrid/root")).await?.bytes().await?;
+    let fields: Vec<_> = std::str::from_utf8(&body)?.split(':').collect();
+    if fields.len() != 3 || fields[0] != "4" {
+        return Err("invalid cold hybrid root".into());
+    }
+    let checkpoint = uuid::Uuid::parse_str(fields[1])?;
+    let digests: Vec<_> = fields[2].split(',').collect();
+    if digests.len() != 4 {
+        return Err("invalid cold hybrid root".into());
+    }
+    Ok((checkpoint, digests[3].to_owned()))
+}
+
+pub(crate) async fn validate_cold_cut(
+    db: &Db,
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+) -> Result<u8, Box<dyn Error>> {
+    validate_idle_cut(db, store, kind).await?;
+    if kind == "hybrid" {
+        let (_, expected) = cold_hybrid_root(store).await?;
+        let deferred = store
+            .get(&Path::from("hybrid/delta/4"))
+            .await?
+            .bytes()
+            .await?;
+        if format!("{:x}", Sha256::digest(&deferred)) != expected {
+            return Err("deferred cut-4 hybrid delta digest mismatch".into());
+        }
+        return Ok(1);
+    }
+    if read_attempt(db, PURE_ATTEMPTS[3]).await? != fixture()?[&4] {
+        return Err("materialized pure cut-4 rows differ from frozen results".into());
+    }
+    Ok(0)
+}
+
 pub(crate) async fn cold_open(
     store: &Arc<dyn ObjectStore>,
     kind: &str,
@@ -428,12 +468,7 @@ pub(crate) async fn cold_open(
     match kind {
         "pure" => Ok(Db::open("pure-history/index", store.clone()).await?),
         "hybrid" => {
-            let body = store.get(&Path::from("hybrid/root")).await?.bytes().await?;
-            let fields: Vec<_> = std::str::from_utf8(&body)?.split(':').collect();
-            if fields.len() != 3 || fields[0] != "4" || fields[2].split(',').count() != 4 {
-                return Err("invalid cold hybrid root".into());
-            }
-            let checkpoint = uuid::Uuid::parse_str(fields[1])?;
+            let (checkpoint, _) = cold_hybrid_root(store).await?;
             let admin =
                 slatedb::admin::AdminBuilder::new("hybrid/cold-recovered", store.clone()).build();
             admin
@@ -844,13 +879,46 @@ async fn cold_reopen_checks_frozen_rows_and_rejects_missing_delta() -> Result<()
     for kind in ["pure", "hybrid"] {
         let db = cold_open(&store, kind).await?;
         cold_replay(&db, &store, kind).await?;
-        validate_idle_cut(&db, &store, kind).await?;
+        assert_eq!(
+            validate_cold_cut(&db, &store, kind).await?,
+            u8::from(kind == "hybrid")
+        );
         if kind == "hybrid" {
             db.put("East", "999,999").await?.await_durable().await?;
-            assert!(validate_idle_cut(&db, &store, kind).await.is_err());
+            assert!(validate_cold_cut(&db, &store, kind).await.is_err());
+        } else {
+            db.delete("attempt/attempt-4/North")
+                .await?
+                .await_durable()
+                .await?;
+            validate_idle_cut(&db, &store, kind).await?;
+            assert!(validate_cold_cut(&db, &store, kind).await.is_err());
         }
         db.close().await?;
     }
+    let deferred: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
+    prepare_idle(deferred.clone()).await?;
+    let delta_four = Path::from("hybrid/delta/4");
+    let original = deferred.get(&delta_four).await?.bytes().await?;
+    deferred.delete(&delta_four).await?;
+    let db = cold_open(&deferred, "hybrid").await?;
+    cold_replay(&db, &deferred, "hybrid").await?;
+    validate_idle_cut(&db, &deferred, "hybrid").await?;
+    assert!(validate_cold_cut(&db, &deferred, "hybrid").await.is_err());
+    deferred.put(&delta_four, "South=invalid".into()).await?;
+    assert!(validate_cold_cut(&db, &deferred, "hybrid")
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("cut-4 hybrid delta digest mismatch"));
+    deferred.put(&delta_four, original.into()).await?;
+    assert_eq!(validate_cold_cut(&db, &deferred, "hybrid").await?, 1);
+    assert_eq!(
+        db.get("_meta/applied_cut").await?.as_deref(),
+        Some(b"3".as_slice())
+    );
+    db.close().await?;
+
     let missing: Arc<dyn ObjectStore> = Arc::new(slatedb::object_store::memory::InMemory::new());
     prepare_idle(missing.clone()).await?;
     missing.delete(&Path::from("hybrid/delta/2")).await?;

@@ -10,7 +10,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from journal_supervisor import SYNTHETIC_COMMANDS, drain_evidence, handoff_matches, supervise
+from journal_supervisor import COLD_COMMANDS, SYNTHETIC_COMMANDS, drain_evidence, handoff_matches, supervise
 
 
 class SupervisorTests(unittest.TestCase):
@@ -139,6 +139,33 @@ class SupervisorTests(unittest.TestCase):
                                    handoff=packet, verify_executable=lambda: None)
                 self.assertEqual(result["journal"]["reason"], "invalid_handoff")
                 spawn.assert_not_called()
+
+    def test_cold_handoff_requires_fixed_roles_shared_copy_binding_and_deadline(self):
+        copy = {"directory": str(Path(self.directory, self.run_id)), "device": 1, "inode": 2,
+                "write_bytes": 25, "history_bytes": 10, "max_bytes": 35}
+        writer = {"version": 8, "run_id": self.run_id, "cold_role": "write", "cold_plan": {}, "cold_copy": copy}
+        self.assertTrue(handoff_matches(json.dumps(writer).encode(), COLD_COMMANDS["write"]))
+        for role in ("delta", "history"):
+            packet = {**writer, "cold_role": role, "proof_sha256": "a" * 64}
+            self.assertTrue(handoff_matches(json.dumps(packet).encode(), COLD_COMMANDS[role]))
+            self.assertFalse(handoff_matches(json.dumps(packet).encode(), COLD_COMMANDS["write"]))
+            packet.pop("proof_sha256")
+            self.assertFalse(handoff_matches(json.dumps(packet).encode(), COLD_COMMANDS[role]))
+        for invalid in (
+            {**writer, "synthetic_plan": {}},
+            {**writer, "copy": copy},
+            {**writer, "proof_sha256": "a" * 64},
+            {**writer, "cold_copy": {**copy, "history_bytes": 11}},
+            {**writer, "cold_copy": {**copy, "directory": str(Path(self.directory, "wrong"))}},
+            {**writer, "cold_copy": {**copy, "history_bytes": True}},
+        ):
+            self.assertFalse(handoff_matches(json.dumps(invalid).encode(), COLD_COMMANDS["write"]))
+        with patch("subprocess.Popen") as spawn:
+            result = supervise(self.directory, self.run_id, [sys.executable, COLD_COMMANDS["write"]], 1,
+                               evidence_directory=self.directory, evidence_limit=1024,
+                               handoff=json.dumps(writer).encode(), verify_executable=lambda: None)
+            self.assertEqual(result["journal"]["reason"], "invalid_deadline")
+            spawn.assert_not_called()
 
     def test_crash_requires_exact_readiness_and_its_own_signal(self):
         for name, body, expected in (

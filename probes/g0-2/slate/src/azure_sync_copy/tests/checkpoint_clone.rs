@@ -66,6 +66,7 @@ struct Connector {
     crash_state: Option<PathBuf>,
     crash_namespace: Option<&'static str>,
     synthetic_layout: Option<&'static str>,
+    cold_layout: Option<&'static str>,
 }
 fn persist_blobs(path: &Path, blobs: &BTreeMap<String, Blob>) -> std::io::Result<()> {
     let directory = path.parent().unwrap();
@@ -122,6 +123,18 @@ impl HttpService for Connector {
                 let matches_history = layout != "delta" && key.starts_with("synthetic-history/");
                 assert!(matches_delta || matches_history);
                 return false;
+            }
+            if let Some(layout) = self.cold_layout {
+                let branch = match layout {
+                    "pure" => "layout-comparison/pure-history/",
+                    "hybrid" => "layout-comparison/hybrid/",
+                    _ => panic!("unknown cold layout"),
+                };
+                assert!(
+                    key.starts_with(branch),
+                    "cold reader escaped its candidate namespace"
+                );
+                return true;
             }
             if let Some(namespace) = self.crash_namespace {
                 let child = key
@@ -251,6 +264,10 @@ impl HttpService for Connector {
                             "layout-comparison/hybrid/index/wal/",
                             "layout-comparison/hybrid/recovered/wal/",
                         ),
+                        (
+                            "layout-comparison/hybrid/index/wal/",
+                            "layout-comparison/hybrid/cold-recovered/wal/",
+                        ),
                     ];
                     assert!(allowed.iter().any(|(from, to)| {
                         source
@@ -323,6 +340,7 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         crash_state: None,
         crash_namespace: None,
         synthetic_layout: None,
+        cold_layout: None,
     };
     let run_prefix = format!("{}/", worker.container);
     let run_id = worker.run_id.clone();
@@ -516,6 +534,7 @@ async fn guarded_synthetic_writer_uses_only_the_fixed_namespaces_and_journal(
         crash_state: None,
         crash_namespace: None,
         synthetic_layout: Some("write"),
+        cold_layout: None,
     };
     let prefix = worker.container.clone();
     let journal = worker.journal_directory.clone();
