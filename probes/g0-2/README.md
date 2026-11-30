@@ -55,9 +55,11 @@ retains the earlier local and pricing captures; none establishes cloud performan
 or a final bill.
 
 On 2026-11-30 the owner confirmed that both disposable trial resource groups
-and both Automation resource groups were deleted and absent. Verification and
-removal of the trial-created custom role definitions remain pending. Preserve
-the private receipts and leave unrelated Azure resources alone.
+and both Automation resource groups were deleted and absent, and that the
+four trial-created custom role definitions were absent. The
+[cleanup record](../../evidence/g0-2/azure-trial-cleanup-2026-11-30.md)
+lists the checked resources. Preserve private receipts and leave unrelated
+Azure resources alone.
 
 The previous orchestration scripts and guides were removed from the current
 working tree after simplifying G0. Their exact prior code remains available in
