@@ -189,7 +189,10 @@ for the exact registered primary account, container, and `rockstream-g02-RUN_ID/
 prefix. It requests snapshots, versions, deleted and uncommitted blobs. Its
 private receipt binds the registration and records per-page response digests,
 request identifiers and redacted per-object identities and observed logical
-lengths; it does not retain names, opaque continuation markers, credentials or
+lengths. The receipt gives separate object counts and logical lengths for pure
+history, hybrid, the copy control, and unattributed objects. The breakdown
+includes uncommitted blob counts whose byte sizes remain unknown. The receipt
+excludes names, opaque continuation markers, credentials and
 raw provider XML. It caps the complete traversal at 16 pages of at most 100
 items, 1 MB of response data and 45 seconds after the bounded token read, and
 refuses incomplete pages, unexpected scope, malformed states or duplicate

@@ -7,6 +7,7 @@ use slatedb::object_store::{
         ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse,
         HttpResponseBody, HttpService,
     },
+    signer::Url,
     Result,
 };
 use std::sync::{
@@ -25,6 +26,56 @@ pub struct HttpMetrics {
     transport_errors: AtomicU64,
     copied_logical_bytes: AtomicU64,
     classes: [ClassCounters; CLASS_NAMES.len()],
+    layout: Option<LayoutCounters>,
+}
+
+pub const LAYOUT_SCOPES: [&str; 4] = ["pure-history", "hybrid", "copy-control", "unattributed"];
+
+#[derive(Debug)]
+struct LayoutCounters {
+    container: String,
+    classes: [[ClassCounters; CLASS_NAMES.len()]; LAYOUT_SCOPES.len()],
+    copied_bytes: [AtomicU64; LAYOUT_SCOPES.len()],
+}
+
+impl LayoutCounters {
+    fn strip_container<'a>(&self, value: &'a str) -> &'a str {
+        value
+            .strip_prefix(&self.container)
+            .and_then(|suffix| suffix.strip_prefix('/'))
+            .unwrap_or_default()
+    }
+
+    fn key_scope(&self, key: &str) -> usize {
+        let key = self.strip_container(key);
+        if key.starts_with("layout-comparison/pure-history/") {
+            0
+        } else if key.starts_with("layout-comparison/hybrid/") {
+            1
+        } else if key.starts_with("copy-control/") {
+            2
+        } else {
+            3
+        }
+    }
+
+    fn scope(&self, request: &HttpRequest, class: usize) -> usize {
+        let path = request.uri().path().strip_prefix('/').unwrap_or_default();
+        if path != self.container {
+            return self.key_scope(self.strip_container(path));
+        }
+        if CLASS_NAMES[class] == "list" {
+            if let Ok(url) = Url::parse(&request.uri().to_string()) {
+                let mut pairs = url.query_pairs().filter(|(key, _)| key == "prefix");
+                if let Some((_, prefix)) = pairs.next() {
+                    if pairs.next().is_none() {
+                        return self.key_scope(&prefix);
+                    }
+                }
+            }
+        }
+        3
+    }
 }
 
 pub const CLASS_NAMES: [&str; 9] = [
@@ -198,10 +249,49 @@ fn add(counter: &AtomicU64, value: u64) {
 }
 
 impl HttpMetrics {
-    pub(crate) fn record_copy_bytes(&self, bytes: u64) {
+    pub(crate) fn for_azure_layout(container: String) -> Self {
+        Self {
+            layout: Some(LayoutCounters {
+                container,
+                classes: Default::default(),
+                copied_bytes: Default::default(),
+            }),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn layout_class_snapshot(
+        &self,
+    ) -> Option<[[ClassSnapshot; CLASS_NAMES.len()]; LAYOUT_SCOPES.len()]> {
+        let layout = self.layout.as_ref()?;
+        Some(std::array::from_fn(|scope| {
+            std::array::from_fn(|class| layout.classes[scope][class].snapshot())
+        }))
+    }
+
+    fn counters(&self, class: usize, scope: Option<usize>) -> impl Iterator<Item = &ClassCounters> {
+        std::iter::once(&self.classes[class]).chain(
+            self.layout
+                .as_ref()
+                .zip(scope)
+                .map(|(layout, scope)| &layout.classes[scope][class]),
+        )
+    }
+
+    pub(crate) fn record_copy_bytes(&self, destination: &str, bytes: u64) {
         // This is the total from a single copy adapter with a bounded allowance.
         self.copied_logical_bytes
             .fetch_add(bytes, Ordering::Relaxed);
+        if let Some(layout) = &self.layout {
+            add(&layout.copied_bytes[layout.key_scope(destination)], bytes);
+        }
+    }
+
+    pub(crate) fn layout_copy_bytes(&self) -> Option<[u64; LAYOUT_SCOPES.len()]> {
+        let layout = self.layout.as_ref()?;
+        Some(std::array::from_fn(|scope| {
+            layout.copied_bytes[scope].load(Ordering::Relaxed)
+        }))
     }
 
     pub(crate) fn copied_logical_bytes(&self) -> u64 {
@@ -266,11 +356,18 @@ struct CountingService {
 impl HttpService for CountingService {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
         let class_index = class(&request);
-        let class = &self.metrics.classes[class_index];
+        let scope = self
+            .metrics
+            .layout
+            .as_ref()
+            .map(|layout| layout.scope(&request, class_index));
+        let counters = || self.metrics.counters(class_index, scope);
         let body_bytes = u64::try_from(request.body().content_length())
             .expect("HTTP request body length overflow");
-        add(&class.attempts, 1);
-        add(&class.request_bytes, body_bytes);
+        for class in counters() {
+            add(&class.attempts, 1);
+            add(&class.request_bytes, body_bytes);
+        }
         add(&self.metrics.attempts, 1);
         add(&self.metrics.request_body_declared_bytes, body_bytes);
         let result = self.inner.execute(request).await;
@@ -278,26 +375,37 @@ impl HttpService for CountingService {
             Ok(response) => {
                 let status = response.status();
                 let counter = if status.is_success() {
-                    add(&class.responses_2xx, 1);
                     &self.metrics.status_2xx
                 } else if status.is_client_error() {
-                    add(&class.responses_4xx, 1);
                     &self.metrics.status_4xx
                 } else if status.is_server_error() {
-                    add(&class.responses_5xx, 1);
                     &self.metrics.status_5xx
                 } else {
-                    add(&class.responses_other, 1);
                     &self.metrics.status_other
                 };
                 add(counter, 1);
-                match response_length(response) {
-                    Some(bytes) => add(&class.response_advertised_bytes, bytes),
-                    None => add(&class.response_length_unknown, 1),
+                let length = response_length(response);
+                for class in counters() {
+                    let outcomes = if status.is_success() {
+                        &class.responses_2xx
+                    } else if status.is_client_error() {
+                        &class.responses_4xx
+                    } else if status.is_server_error() {
+                        &class.responses_5xx
+                    } else {
+                        &class.responses_other
+                    };
+                    add(outcomes, 1);
+                    match length {
+                        Some(bytes) => add(&class.response_advertised_bytes, bytes),
+                        None => add(&class.response_length_unknown, 1),
+                    }
                 }
             }
             Err(_) => {
-                add(&class.transport_errors, 1);
+                for class in counters() {
+                    add(&class.transport_errors, 1);
+                }
                 add(&self.metrics.transport_errors, 1);
             }
         }
@@ -308,15 +416,18 @@ impl HttpService for CountingService {
             let body = body
                 .map_frame(move |frame| {
                     if let Some(data) = frame.data_ref() {
-                        add(
-                            &metrics.classes[class_index].response_consumed_bytes,
-                            u64::try_from(data.len()).expect("HTTP response body length overflow"),
-                        );
+                        let bytes =
+                            u64::try_from(data.len()).expect("HTTP response body length overflow");
+                        for class in metrics.counters(class_index, scope) {
+                            add(&class.response_consumed_bytes, bytes);
+                        }
                     }
                     frame
                 })
                 .map_err(move |error| {
-                    add(&error_metrics.classes[class_index].response_body_errors, 1);
+                    for class in error_metrics.counters(class_index, scope) {
+                        add(&class.response_body_errors, 1);
+                    }
                     error
                 });
             HttpResponse::from_parts(parts, HttpResponseBody::new(body))
@@ -338,6 +449,27 @@ mod tests {
         *request.method_mut() = method.parse().unwrap();
         *request.uri_mut() = uri.parse().unwrap();
         request
+    }
+
+    #[test]
+    fn layout_attribution_follows_exact_blob_paths_and_unambiguous_listing_prefixes() {
+        let metrics = HttpMetrics::for_azure_layout("run".into());
+        let layout = metrics.layout.unwrap();
+        for (path, expected) in [
+            ("run/run/layout-comparison/pure-history/root", "pure-history"),
+            ("run/run/layout-comparison/hybrid/index/manifest", "hybrid"),
+            ("run/run/copy-control/source/wal", "copy-control"),
+            ("run/run/layout-comparison/hybrid-lookalike/root", "unattributed"),
+            ("run/run-lookalike/layout-comparison/hybrid/root", "unattributed"),
+            ("other/run/layout-comparison/hybrid/root", "unattributed"),
+            ("run?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid%2Findex%2F", "hybrid"),
+            ("run?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid", "unattributed"),
+            ("run?restype=container&comp=list&prefix=run%2Fcopy-control%2F&prefix=run", "unattributed"),
+            ("run?restype=container&comp=list", "unattributed"),
+        ] {
+            let req = request("GET", &format!("https://example.invalid/{path}"));
+            assert_eq!(LAYOUT_SCOPES[layout.scope(&req, class(&req))], expected);
+        }
     }
 
     #[test]

@@ -536,8 +536,10 @@ The [owner Azure launcher](SAS_WRITER.md) admits one fixed diagnostic per run,
 using protected inputs, current provider readback, and prior containment and
 cost evidence. The metadata suite covers create-if-absent, serialized CAS,
 sequential freshness and response loss. The layout diagnostic checks a nonempty
-checkpoint clone and retained W1-G cuts in both layouts. Cloud results require
-a live run through the owner launcher.
+checkpoint clone and retained W1-G cuts in both layouts. Its private receipt
+records connector attempts and body counters separately for pure history,
+hybrid, the copy control, and unattributed requests. Cloud results require a
+live run through the owner launcher.
 
 The primitive does not allocate cleanup automatically; the frozen plan must
 include disjoint writer and cleanup allowances. Independent scheduled cleanup,

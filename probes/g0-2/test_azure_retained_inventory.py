@@ -75,6 +75,65 @@ class InventoryTests(unittest.TestCase):
         self.assertNotIn("one", saved)
         self.assertEqual(json.loads(saved), report)
 
+    def test_exact_layout_scopes_reconcile_all_retained_states_across_pages(self):
+        pure = self.prefix + "layout-comparison/pure-history/"
+        hybrid = self.prefix + "layout-comparison/hybrid/"
+        control = self.prefix + "copy-control/"
+        retained_version = "<VersionId>old</VersionId><IsCurrentVersion>false</IsCurrentVersion>"
+        first = (blob(pure + "private-pure-object", 4)
+                 + blob(hybrid + "private-hybrid-object", 5, retained_version)
+                 + blob(control + "private-control-object", 6, "<Snapshot>s1</Snapshot>")
+                 + blob(self.prefix + "layout-comparison/pure-history-other/lookalike", 7))
+        second = (blob(pure + "private-pure-object", 8, retained_version)
+                  + blob(hybrid + "private-hybrid-object", 9, "<Deleted>true</Deleted>")
+                  + blob(hybrid + "private-uncommitted-object", 10, committed=False)
+                  + blob(pure, 11)
+                  + blob(self.prefix + "pure-w1g-post-crash/pure-history/crash-object", 12))
+        answers = [page(self.config, self.prefix, first, "next"),
+                   page(self.config, self.prefix, second, "", "next")]
+
+        def fake_fetch(*args):
+            raw = answers.pop(0)
+            return raw, {"request_id": RUN, "client_request_id": RUN,
+                         "response_sha256": "a" * 64, "response_bytes": len(raw)}
+
+        with patch("azure_retained_inventory.read_cli_bytes", return_value=b"fake.owner.token"), \
+             patch("azure_retained_inventory.fetch_page", side_effect=fake_fetch):
+            report = inventory.run(str(self.fixture.directory), RUN, True, lambda: self.fixture.now)
+        self.assertTrue(report["complete_listing"])
+        self.assertEqual(report["reason"], "uncommitted_block_bytes_unknown")
+        self.assertEqual([entry["layout_scope"] for entry in report["entries"]],
+                         ["pure-history", "hybrid", "copy-control", "unattributed", "pure-history",
+                          "hybrid", "hybrid", "unattributed", "unattributed"])
+        groups = report["layout_totals"]
+        self.assertEqual(groups["pure-history"]["totals"]["current"], {"count": 1, "logical_bytes": 4})
+        self.assertEqual(groups["pure-history"]["totals"]["version"], {"count": 1, "logical_bytes": 8})
+        self.assertEqual(groups["hybrid"]["totals"]["version"], {"count": 1, "logical_bytes": 5})
+        self.assertEqual(groups["hybrid"]["totals"]["deleted"], {"count": 1, "logical_bytes": 9})
+        self.assertEqual(groups["hybrid"]["uncommitted_blob_count"], 1)
+        self.assertEqual(groups["copy-control"]["totals"]["snapshot"], {"count": 1, "logical_bytes": 6})
+        self.assertEqual(groups["unattributed"]["totals"]["current"], {"count": 3, "logical_bytes": 30})
+        self.assertEqual(sum(group["uncommitted_blob_count"] for group in groups.values()),
+                         report["uncommitted_blob_count"])
+        for state, metrics in report["totals"].items():
+            for metric, total in metrics.items():
+                self.assertEqual(sum(group["totals"][state][metric] for group in groups.values()), total)
+        saved = (self.fixture.directory / f"{RUN}.retained-inventory.json").read_text()
+        for name in ("private-pure-object", "private-hybrid-object", "lookalike", "crash-object", self.prefix):
+            self.assertNotIn(name, saved)
+
+    def test_layout_partition_cannot_hide_campaign_total_overflow(self):
+        records = (blob(self.prefix + "layout-comparison/pure-history/a", inventory.MAX_U64)
+                   + blob(self.prefix + "layout-comparison/hybrid/b", 1))
+        raw = page(self.config, self.prefix, records)
+        with patch("azure_retained_inventory.read_cli_bytes", return_value=b"fake.owner.token"), \
+             patch("azure_retained_inventory.fetch_page", return_value=(raw, {
+                 "request_id": RUN, "client_request_id": RUN,
+                 "response_sha256": "a" * 64, "response_bytes": len(raw)})):
+            with self.assertRaisesRegex(Inconclusive, "total overflow"):
+                inventory.run(str(self.fixture.directory), RUN, True, lambda: self.fixture.now)
+        self.assertFalse((self.fixture.directory / f"{RUN}.retained-inventory.json").exists())
+
     def test_repeated_marker_is_inconclusive_and_scope_checked(self):
         answers = [page(self.config, self.prefix, "", "same"), page(self.config, self.prefix, "", "same", "same")]
         def fake_fetch(*args):

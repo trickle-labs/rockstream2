@@ -28,6 +28,13 @@ MAX_PAGES = 16
 MAX_BYTES = 1_000_000
 MAX_SECONDS = 45
 MAX_U64 = (1 << 64) - 1
+RETAINED_STATES = ("current", "version", "snapshot", "deleted")
+LAYOUT_PREFIXES = (
+    ("pure-history", "layout-comparison/pure-history/"),
+    ("hybrid", "layout-comparison/hybrid/"),
+    ("copy-control", "copy-control/"),
+)
+LAYOUT_SCOPES = tuple(scope for scope, _ in LAYOUT_PREFIXES) + ("unattributed",)
 
 
 def one(parent, name, required=True):
@@ -42,6 +49,17 @@ def text_of(parent, name, required=True):
         return None
     require(not elem.attrib and len(elem) == 0, "malformed list response")
     return elem.text or ""
+
+
+def layout_scope(relative_name):
+    for scope, namespace in LAYOUT_PREFIXES:
+        if relative_name.startswith(namespace) and len(relative_name) > len(namespace):
+            return scope
+    return "unattributed"
+
+
+def empty_totals():
+    return {state: {"count": 0, "logical_bytes": 0} for state in RETAINED_STATES}
 
 
 def parse_page(raw, config, prefix, expected_marker, seen):
@@ -87,7 +105,8 @@ def parse_page(raw, config, prefix, expected_marker, seen):
             size = int(length)
             state = ("deleted" if deleted == "true" else "snapshot" if snapshot is not None else
                      "version" if version is not None and current != "true" else "current")
-        entries.append({"identity_sha256": identity, "state": state, "logical_bytes": size})
+        entries.append({"identity_sha256": identity, "layout_scope": layout_scope(name[len(prefix):]),
+                        "state": state, "logical_bytes": size})
     marker = text_of(root, "NextMarker")
     require(len(marker.encode("utf-8")) <= 4096, "continuation too large")
     return entries, marker
@@ -175,22 +194,27 @@ def run(directory_path, run_id, writers_stopped, now, monotonic=time.monotonic):
                 marker = next_marker
         except (Inconclusive, OSError, http.client.HTTPException, ValueError):
             complete = False
-        totals = {key: {"count": 0, "logical_bytes": 0} for key in ("current", "version", "snapshot", "deleted")}
+        totals = empty_totals()
+        layout_totals = {scope: {"totals": empty_totals(), "uncommitted_blob_count": 0} for scope in LAYOUT_SCOPES}
         unknown = 0
         for entry in entries:
-            if entry["logical_bytes"] is None:
+            layout = layout_totals[entry["layout_scope"]]
+            size = entry["logical_bytes"]
+            if size is None:
                 unknown += 1
+                layout["uncommitted_blob_count"] += 1
             else:
-                total = totals[entry["state"]]
-                total["count"] += 1
-                total["logical_bytes"] += entry["logical_bytes"]
-                require(total["logical_bytes"] <= MAX_U64, "inventory total overflow")
+                state = entry["state"]
+                for total in (totals[state], layout["totals"][state]):
+                    total["count"] += 1
+                    total["logical_bytes"] += size
+                    require(total["logical_bytes"] <= MAX_U64, "inventory total overflow")
         report = {"result": "inconclusive", "reason": "uncommitted_block_bytes_unknown" if complete else "incomplete_inventory",
                   "run_id": run_id, "primary_endpoint": config["primary_blob_endpoint"],
                   "prefix_sha256": hashlib.sha256(prefix.encode()).hexdigest(),
                   "registration_sha256": hashlib.sha256(_encoded(registration)).hexdigest(),
                   "writers_stopped_asserted": True, "complete_listing": complete, "pages": pages,
-                  "entries": entries, "totals": totals, "uncommitted_blob_count": unknown,
+                  "entries": entries, "totals": totals, "layout_totals": layout_totals, "uncommitted_blob_count": unknown,
                   "uncommitted_block_bytes": None, "observed_at": stamp(now())}
         _create(directory, f"{run_id}.retained-inventory.json", _encoded(report))
         return report

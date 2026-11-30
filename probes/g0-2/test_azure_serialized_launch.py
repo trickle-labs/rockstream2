@@ -108,14 +108,19 @@ class AzureSerializedLaunchTests(unittest.TestCase):
 
     def layout_output(self):
         records = []
-        for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
-            count = 13 if kind == "put" else int(kind in ("get", "head", "copy"))
-            rejected = int(kind == "put")
-            records.append((f"LAYOUT HTTP_CLASS class={kind} attempts={count + rejected} request_body_declared_bytes=0 "
-                            f"status_2xx={count} status_4xx={rejected} status_5xx=0 status_other=0 transport_errors=0 "
-                            "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
-                            "response_body_errors=0 response_length_unknown=0\n").encode())
-        return b"".join(records) + b"AZURE-LAYOUT-COMPARED copies=1 logical_bytes=17\n"
+        for scope in ("pure-history", "hybrid", "copy-control", "unattributed"):
+            for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+                count = (4 if scope == "pure-history" and kind == "put" else
+                         9 if scope == "hybrid" and kind == "put" else
+                         int((scope in ("pure-history", "hybrid") and kind == "get") or
+                             (scope == "copy-control" and kind in ("head", "copy"))))
+                rejected = int(scope == "pure-history" and kind == "put")
+                records.append((f"LAYOUT {scope} HTTP_CLASS class={kind} attempts={count + rejected} request_body_declared_bytes=0 "
+                                f"status_2xx={count} status_4xx={rejected} status_5xx=0 status_other=0 transport_errors=0 "
+                                "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
+                                "response_body_errors=0 response_length_unknown=0\n").encode())
+        return (b"".join(records) + b"AZURE-LAYOUT-COMPARED copies=1 logical_bytes=17 "
+                b"pure_history_bytes=0 hybrid_bytes=0 copy_control_bytes=17 unattributed_bytes=0\n")
 
     def test_layout_uses_exact_private_v3_handoff_and_checks_success(self):
         claims = self.root / self.run
@@ -134,24 +139,66 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         self.assertEqual(result["measurement"], {
             "state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()})
 
+    def test_layout_rejects_journal_shorter_than_summed_mutations(self):
+        claims = self.root / self.run
+        claims.mkdir(mode=0o700)
+        self.spec["copy"] = {"directory": str(claims), "max_bytes": 17}
+        output = self.layout_output()
+        program = self.binary.read_bytes().replace(b"azure-serialized-worker", b"azure-layout-worker")
+        program = program.replace(repr(self.output).encode(), repr(output).encode()).replace(b"range(43)", b"range(14)")
+        self.binary.write_bytes(program)
+        self.spec["binary_sha256"] = hashlib.sha256(program).hexdigest()
+        packet = json.dumps({**json.loads(self.packet), "version": 3, "copy": self.spec["copy"]}).encode()
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+             patch("azure_serialized_launch.issue_grant", return_value=packet):
+            result = launch(self.spec, lambda: self.now)
+        self.assertEqual(result["process"]["state"], "exited")
+        self.assertEqual(result["journal"]["attempts"], 14)
+        self.assertEqual(result["measurement"], {"state": "inconclusive"})
+
     def test_layout_output_requires_complete_ordered_rows_and_positive_bounded_copy(self):
         output = self.layout_output()
         self.assertEqual(validate_layout_output(output, 17), 15)
+        rows = output.splitlines(keepends=True)
+        for scope, kind in (("pure-history", "get"), ("pure-history", "put"),
+                            ("hybrid", "get"), ("hybrid", "put"), ("copy-control", "copy")):
+            index = next(i for i, row in enumerate(rows) if row.startswith(f"LAYOUT {scope} HTTP_CLASS class={kind} ".encode()))
+            changed = list(rows)
+            # Remove successes, preserving the status/attempt equation.
+            count = int(changed[index].split(b"status_2xx=")[1].split()[0])
+            changed[index] = changed[index].replace(f"status_2xx={count}".encode(), b"status_2xx=0")
+            rejected = int(scope == "pure-history" and kind == "put")
+            changed[index] = changed[index].replace(f"attempts={count + rejected}".encode(), f"attempts={rejected}".encode())
+            with self.subTest(scope=scope, kind=kind), self.assertRaises((Inconclusive, ValueError)):
+                validate_layout_output(b"".join(changed), 17)
         for changed in (
+            output.replace(b"LAYOUT pure-history HTTP_CLASS class=get", b"LAYOUT hybrid HTTP_CLASS class=get", 1),
             output.replace(b"class=get", b"class=head", 1),
             output.replace(b"copies=1", b"copies=0"),
             output.replace(b"copies=1", b"copies=2"),
-            output.replace(b"class=put attempts=14", b"class=put attempts=15"),
-            output.replace(b"class=put attempts=14", b"class=put attempts=13").replace(b"status_2xx=13", b"status_2xx=12"),
-            output.replace(b"status_2xx=1", b"status_2xx=0"),
+            output.replace(b"class=put attempts=5", b"class=put attempts=6", 1),
+            output.replace(b"LAYOUT pure-history HTTP_CLASS class=put attempts=5 request_body_declared_bytes=0 status_2xx=4 status_4xx=1",
+                           b"LAYOUT pure-history HTTP_CLASS class=put attempts=5 request_body_declared_bytes=0 status_2xx=5 status_4xx=0"),
             output.replace(b"logical_bytes=17", b"logical_bytes=18"),
             output.replace(b"logical_bytes=17", b"logical_bytes=0"),
             output.replace(b"logical_bytes=17", b"logical_bytes=18446744073709551616"),
+            output.replace(b"copy_control_bytes=17", b"copy_control_bytes=16"),
+            output.replace(b"copy_control_bytes=17", b"copy_control_bytes=16").replace(b"hybrid_bytes=0", b"hybrid_bytes=1"),
             output.replace(b"copies=1 ", b"copies=1  "),
             output[:-1],
+            b"x" * 16385,
         ):
             with self.subTest(changed=changed[-120:]), self.assertRaises((Inconclusive, ValueError)):
                 validate_layout_output(changed, 17)
+
+    def test_layout_rejects_aggregate_counter_overflow(self):
+        output = self.layout_output()
+        rows = output.splitlines(keepends=True)
+        for scope in ("copy-control", "unattributed"):
+            index = next(i for i, row in enumerate(rows) if row.startswith(f"LAYOUT {scope} HTTP_CLASS class=list ".encode()))
+            rows[index] = rows[index].replace(b"request_body_declared_bytes=0", b"request_body_declared_bytes=18446744073709551615")
+        with self.assertRaisesRegex(Inconclusive, "aggregate counter overflow"):
+            validate_layout_output(b"".join(rows), 17)
 
     @staticmethod
     def recovery_output(hybrid=False, wrong_marker=False):

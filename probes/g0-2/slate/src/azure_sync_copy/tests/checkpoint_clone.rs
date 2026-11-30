@@ -304,10 +304,10 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         ..Backend::default()
     }));
     let fatal = Arc::new(AtomicBool::new(false));
-    let metrics = Arc::new(HttpMetrics::default());
     let fixture = Fixture::new();
     let grant = fixture.install_layout();
     let worker = fixture.consume_as(&grant, true)?;
+    let metrics = Arc::new(HttpMetrics::for_azure_layout(worker.container.clone()));
     let backend = Connector {
         provider: provider.clone(),
         account: worker.account.clone(),
@@ -428,18 +428,60 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         assert!(bytes > 0);
         assert_eq!(metrics.copied_logical_bytes(), bytes);
         let mut lines = receipt.lines();
-        for class in crate::http_metrics::CLASS_NAMES {
-            assert!(lines
-                .next()
-                .unwrap()
-                .starts_with(&format!("LAYOUT HTTP_CLASS class={class} ")));
+        let scopes = metrics.layout_class_snapshot().unwrap();
+        for scope in &scopes[..2] {
+            assert!(scope[0].responses_2xx > 0);
+            assert!(scope[2].responses_2xx > 0);
+            assert!(scope[3].responses_2xx > 0);
+        }
+        let mut expected_scoped_bytes = [0; 4];
+        for (scope, namespace) in [(1, "layout-comparison/hybrid/"), (2, "copy-control/")] {
+            let prefix = format!("{run_prefix}{namespace}");
+            let destinations = provider
+                .copies
+                .iter()
+                .map(|(_, dest)| dest)
+                .filter(|dest| dest.starts_with(&prefix))
+                .collect::<Vec<_>>();
+            assert!(!destinations.is_empty());
+            assert_eq!(scopes[scope][5].responses_2xx, destinations.len() as u64);
+            expected_scoped_bytes[scope] = destinations
+                .iter()
+                .map(|dest| provider.blobs[*dest].body.len() as u64)
+                .sum();
+        }
+        assert_eq!(metrics.layout_copy_bytes(), Some(expected_scoped_bytes));
+        assert!(scopes[3].iter().all(|row| row.attempts == 0));
+        for (class, total) in class_counts.iter().enumerate() {
+            assert_eq!(
+                scopes
+                    .iter()
+                    .map(|scope| scope[class].attempts)
+                    .sum::<u64>(),
+                total.attempts
+            );
+            assert_eq!(
+                scopes
+                    .iter()
+                    .map(|scope| scope[class].response_consumed_bytes)
+                    .sum::<u64>(),
+                total.response_consumed_bytes
+            );
+        }
+        for scope in crate::http_metrics::LAYOUT_SCOPES {
+            for class in crate::http_metrics::CLASS_NAMES {
+                assert!(lines
+                    .next()
+                    .unwrap()
+                    .starts_with(&format!("LAYOUT {scope} HTTP_CLASS class={class} ")));
+            }
         }
         assert_eq!(
             lines.next(),
             Some(
                 format!(
-                    "AZURE-LAYOUT-COMPARED copies={} logical_bytes={bytes}",
-                    provider.copies.len()
+                    "AZURE-LAYOUT-COMPARED copies={} logical_bytes={bytes} pure_history_bytes=0 hybrid_bytes={} copy_control_bytes={} unattributed_bytes=0",
+                    provider.copies.len(), expected_scoped_bytes[1], expected_scoped_bytes[2]
                 )
                 .as_str()
             )
