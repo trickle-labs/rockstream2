@@ -1,0 +1,37 @@
+# Dependency maintenance
+
+The separate Rust advisories workflow installs `cargo-audit` 0.22.2 with its
+locked dependencies and checks both Cargo lockfiles on pull requests, main and
+weekly. It updates the RustSec database when it runs. A scanner or database
+failure, a vulnerability, an unsound finding, an unrecognized informational
+warning, or an expired disposition fails the job. The checker runs with a fresh temporary Cargo home and working directory,
+fetches the official RustSec database, records its revision, validates the
+scanner's unfiltered JSON and scans both lockfiles even if one fails. It does
+not perform yanked-version checks or a license or complete supply-chain audit.
+Dependabot proposes updates for both Cargo roots and Actions; proposals do not
+authorize automerge. A successful check is not release qualification.
+
+The following *unmaintained* advisories have no patched versions in RustSec
+commit `8cfccd2c20916f01964332b40623bc7cb8e1f211` (2026-11-30). They are not
+vulnerability findings. The narrowly scoped temporary dispositions below apply
+only to the exact advisory, package version, lockfile and unmaintained
+classification listed. No advisory is ignored by cargo-audit; a newly reported
+vulnerability or reclassified advisory fails. The repository maintainer,
+**grove**, owns review and removal of each disposition by **2026-12-31**;
+the checker fails if an applicable disposition is used after that date. This
+short review window avoids silently carrying an unmaintained dependency into G1
+or G2 qualification. Reassess sooner if new security evidence appears.
+
+| Advisory | Dependency | Lockfile | Interim reason and follow-up |
+| --- | --- | --- | --- |
+| RUSTSEC-2026-0543 | chrono 0.4.45 | Both | Required transitively by Arrow and by object_store/SlateDB; assess compatible upstream replacements before changing either graph. |
+| RUSTSEC-2025-0141 | bincode 1.3.3 | Storage | Foyer depends on it; assess upstream replacement and any serialized-format effects before changing it. |
+| RUSTSEC-2026-0542 | humantime 2.4.0 | Storage | object_store depends on it; assess an upstream replacement and compatibility. |
+| RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Foyer uses this procedural macro; assess its upstream replacement rather than patching it blindly. |
+| RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Storage | SlateDB depends on it through figment/serde_yaml; assess replacement and configuration semantics. |
+
+The [independent review](https://github.com/trickle-labs/rockstream2/issues/148#issuecomment-7294051654)
+records their scope and remaining limits. The dispositions do not assert that alternatives are incompatible or that an unmaintained crate is
+safe. Security advisories and the registry evolve; retain the database revision
+and exact lockfiles when reporting a scan. G2 provider, format and resource
+qualification remain separate obligations.
