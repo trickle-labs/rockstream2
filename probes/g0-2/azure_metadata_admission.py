@@ -28,6 +28,10 @@ GRANT_BYTES = 4096
 PREFLIGHT_BYTES = 2_004_096
 MAX_LAYOUT_COPY_BYTES = 256 * 1024 * 1024
 HYBRID_CRASH_POINTS = ("after-cas", "mid-apply")
+SYNTHETIC_CRASH_POINT = "synthetic-replay"
+SYNTHETIC_CRASH_DIRECT_PUTS = 67
+SYNTHETIC_CRASH_REPLAY_GETS = 5
+SYNTHETIC_CRASH_RECOVERY_MIN_ATTEMPTS = 13
 COLD_IDLE_SECONDS = 2
 COLD_PREPARE_MIN_BYTES = 980
 
@@ -190,18 +194,36 @@ def pin_layout_copy(copy, run_id, other_directories):
         os.close(directory)
 
 
+def crash_version(crash):
+    point = crash.get("point")
+    return 9 if point == SYNTHETIC_CRASH_POINT else 5 if "point" in crash else 4
+
+
+def crash_copy_key(version):
+    return {5: "recover_copy", 9: "publish_copy"}.get(version)
+
+
 def crash_options(crash, run_id):
+    require(isinstance(crash, dict), "invalid crash launch allotment")
     keys = {"publish", "recover", "journal_directory", "evidence_directory"}
-    require(isinstance(crash, dict) and set(crash) in (keys, keys | {"point", "recover_copy"}),
-            "invalid crash launch allotment")
-    if "point" in crash:
-        require(crash["point"] in HYBRID_CRASH_POINTS, "invalid hybrid crash point")
-        layout_copy_options(crash["recover_copy"], run_id)
+    version = crash_version(crash)
+    copy_key = crash_copy_key(version)
+    expected = keys | {"point", copy_key} if copy_key is not None else keys
+    require(set(crash) == expected, "invalid crash launch allotment")
+    if copy_key is not None:
+        require(version == 9 or crash["point"] in HYBRID_CRASH_POINTS, "invalid crash point")
+        layout_copy_options(crash[copy_key], run_id)
     for role in ("publish", "recover"):
         limits = crash[role]
         require(isinstance(limits, dict) and set(limits) == {"attempts", "body_bytes"}
                 and all(type(value) is int and 0 < value < 2**64 for value in limits.values()),
                 "invalid crash phase limits")
+    if version == 9:
+        # Publish has 67 direct PUTs and 37 GETs. Recovery has 7 GETs and 6 serial durable WAL writes.
+        require(crash["publish"]["attempts"] >= SYNTHETIC_CRASH_DIRECT_PUTS + 37
+                and crash["publish"]["body_bytes"] >= 1099
+                and crash["recover"]["attempts"] >= SYNTHETIC_CRASH_RECOVERY_MIN_ATTEMPTS,
+                "synthetic crash allotments cannot fit direct requests")
     for name in ("journal_directory", "evidence_directory"):
         path = crash[name]
         require(isinstance(path, str) and os.path.isabs(path) and os.path.normpath(path) == path,
@@ -330,16 +352,18 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     if copy is not None:
         binding = {"version": 3, "copy": pin_layout_copy(copy, prepared.run_id, with_directories)}
     if crash is not None:
+        version = crash_version(crash)
+        crash_copy = crash_copy_key(version)
         frozen_crash = {
             "publish": crash["publish"], "recover": crash["recover"],
             "publish_journal": publish_journal,
             "recover_journal": pin_empty_journal(crash["journal_directory"]),
         }
-        if "point" in crash:
+        if crash_copy is not None:
             copy_exclusions = (*with_directories, os.path.dirname(sas_file))
-            frozen_crash.update(point=crash["point"], recover_copy=pin_layout_copy(
-                crash["recover_copy"], prepared.run_id, copy_exclusions))
-        binding = {"version": 5 if "point" in crash else 4, "crash": frozen_crash}
+            frozen_crash["point"] = crash["point"]
+            frozen_crash[crash_copy] = pin_layout_copy(crash[crash_copy], prepared.run_id, copy_exclusions)
+        binding = {"version": version, "crash": frozen_crash}
     record = _encoded({
         **binding,
         "run_id": prepared.run_id, "worker_id": worker_id, "binary_sha256": binary_sha256,
@@ -385,9 +409,9 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
             require(pin_empty_journal(journal_directory) == publish_journal
                     and pin_empty_journal(crash["journal_directory"]) == binding["crash"]["recover_journal"],
                     "worker crash journal directory changed")
-            if "point" in crash:
-                require(pin_layout_copy(crash["recover_copy"], prepared.run_id, copy_exclusions)
-                        == frozen_crash["recover_copy"], "recovery copy claims directory changed")
+            if crash_copy is not None:
+                require(pin_layout_copy(crash[crash_copy], prepared.run_id, copy_exclusions)
+                        == frozen_crash[crash_copy], "crash copy claims directory changed")
         require(now().timestamp() < expires_unix, "worker grant expired before publication")
         payload = _encoded({
             "version": 2, **binding, **({"role": "publish"} if crash is not None else {}),
@@ -412,7 +436,7 @@ def seal_crash_recovery(packet, observed, ready, now):
     grant = json_payload(packet)
     worker_id = grant["worker_id"]
     journal = observed["journal"]
-    require(grant["version"] in (4, 5) and grant["role"] == "publish"
+    require(grant["version"] in (4, 5, 9) and grant["role"] == "publish"
             and observed["process"] == {"state": "killed_at_ready", "returncode": -9}
             and observed.get("evidence", {}).get("state") == "complete"
             and ready == b"READY\n" and observed["evidence"]["stdout_bytes"] == len(ready)
@@ -437,6 +461,34 @@ def seal_crash_recovery(packet, observed, ready, now):
                         grant["allocation_directory"], grant["journal_directory"],
                         next_journal["directory"], os.path.dirname(grant["sas_file"]),
                     )) == frozen_copy, "recovery copy claims directory changed")
+        if grant["version"] == 9:
+            crash = grant["crash"]
+            require(crash.get("point") == SYNTHETIC_CRASH_POINT and "recover_copy" not in crash,
+                    "invalid synthetic replay crash handoff")
+            require(journal["attempts"] >= SYNTHETIC_CRASH_DIRECT_PUTS,
+                    "publisher journal lacks direct synthetic writes")
+            copy = crash["publish_copy"]
+            claims = pinned_directory(copy["directory"])
+            try:
+                info = os.fstat(claims)
+                require((info.st_dev, info.st_ino) == (copy["device"], copy["inode"]),
+                        "publisher copy claims directory changed")
+            finally:
+                os.close(claims)
+            publish = crash["publish_journal"]
+            writer = pinned_directory(publish["directory"])
+            try:
+                info = os.fstat(writer)
+                require((info.st_dev, info.st_ino) == (publish["device"], publish["inode"]),
+                        "publisher journal directory changed")
+                counts = inspect_journal(writer, grant["run_id"])
+                require(all(counts[name] == journal[name] for name in ("files", "attempts", "unresolved")),
+                        "publisher journal changed")
+                [name] = journal_names(writer, grant["run_id"])
+                require(digest(private_bytes(writer, name, MAX_FILE_BYTES)) == journal["journal_sha256"],
+                        "publisher journal changed")
+            finally:
+                os.close(writer)
         proof = _encoded({"version": 1, "run_id": grant["run_id"], "worker_id": worker_id, "returncode": -9,
                           "ready_sha256": digest(ready), "writer_grant_sha256": digest(packet),
                           "journal_sha256": journal["journal_sha256"]})

@@ -489,6 +489,79 @@ class MetadataAdmissionTests(unittest.TestCase):
         with self.assertRaisesRegex(Inconclusive, "already consumed"):
             self.grant(prepared)
 
+    def test_synthetic_crash_copies_only_at_publish_and_seals_against_actual_journal(self):
+        self.allocations = self.directory("synthetic-crash-allocations")
+        self.worker_plan = copy.deepcopy(self.worker_plan)
+        self.worker_plan["workers"][0].update(attempts=124, body_bytes=1211)
+        self.worker_plan.update(max_attempts=132, max_body_bytes=1275, max_response_bytes=125 * 1024)
+        self.anchor = create_plan(self.allocations, self.worker_plan)
+        prepared = self.prepare()
+        claims = Path(self.directory(CURRENT))
+        options = {"directory": str(claims), "max_bytes": 4096}
+        crash = {"publish": {"attempts": 104, "body_bytes": 1099}, "recover": {"attempts": 13, "body_bytes": 112},
+                 "journal_directory": self.directory("recover-journal"),
+                 "evidence_directory": self.directory("recover-evidence"),
+                 "point": "synthetic-replay", "publish_copy": options}
+        for invalid in (
+            {**crash, "recover_copy": options},
+            {**{key: value for key, value in crash.items() if key != "publish_copy"}, "recover_copy": options},
+            {**crash, "point": "mid-apply"},
+            {**crash, "publish_copy": {**options, "max_bytes": 0}},
+            {**crash, "journal_directory": str(claims)},
+            {**crash, "recover": {"attempts": 21, "body_bytes": 112}},
+            {**crash, "recover": {"attempts": 12, "body_bytes": 112}},
+            {**crash, "publish": {"attempts": 103, "body_bytes": 1099}},
+            {**crash, "publish": {"attempts": 104, "body_bytes": 1098}},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Inconclusive):
+                self.grant(prepared, crash=invalid)
+        self.assertEqual(os.listdir(self.allocations), ["worker-plan.json"])
+        packet = self.grant(prepared, crash=crash)
+        grant = json.loads(packet)
+        copy_bound = {**options, "device": claims.stat().st_dev, "inode": claims.stat().st_ino}
+        self.assertEqual((grant["version"], grant["role"], grant["crash"]["publish_copy"]), (9, "publish", copy_bound))
+        archive = json.loads(Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes())
+        self.assertEqual(archive["crash"], grant["crash"])
+        self.assertNotIn("recover_copy", grant["crash"])
+        (claims / "already-used").touch()
+        journal = Path(self.journal, f"{CURRENT}-{WORKER}.jsonl")
+        header = _encoded({"version": 1, "event": "run", "run_id": CURRENT})
+        records = []
+        for index in range(67):
+            entry = f"28bee679-07a2-41aa-9b39-{index:012x}"
+            records += [
+                _encoded({"version": 1, "event": "dispatch", "id": entry, "method": "PUT",
+                          "path_sha256": "a" * 64, "body_bytes": 5}),
+                _encoded({"version": 1, "event": "outcome", "id": entry, "state": "ambiguous", "status": 201}),
+            ]
+        raw = header + b"".join(records)
+        journal.write_bytes(raw.replace(b'"body_bytes":5', b'"body_bytes":6', 1))
+        journal.chmod(0o600)
+        observed = {"process": {"state": "killed_at_ready", "returncode": -9},
+                    "evidence": {"state": "complete", "stdout_bytes": 6},
+                    "journal": {"state": "unresolved", "files": 1, "attempts": 67, "unresolved": 67,
+                                "journal_sha256": hashlib.sha256(raw).hexdigest()}}
+        with self.assertRaisesRegex(Inconclusive, "publisher journal changed"):
+            admission.seal_crash_recovery(packet, observed, b"READY\n", lambda: self.now)
+        proof_path = Path(self.allocations, f"crash-proof-{WORKER}.json")
+        self.assertFalse(proof_path.exists())
+        journal.write_bytes(raw)
+        archived_claims = claims.with_name("renamed-claims")
+        claims.rename(archived_claims)
+        claims.mkdir(mode=0o700)
+        with self.assertRaisesRegex(Inconclusive, "publisher copy claims directory changed"):
+            admission.seal_crash_recovery(packet, observed, b"READY\n", lambda: self.now)
+        self.assertFalse(proof_path.exists())
+        claims.rmdir()
+        archived_claims.rename(claims)
+        recovered = json.loads(admission.seal_crash_recovery(packet, observed, b"READY\n", lambda: self.now))
+        self.assertEqual((recovered["version"], recovered["role"], recovered["expires_unix"]),
+                         (9, "recover", grant["expires_unix"]))
+        self.assertEqual(recovered["crash"], grant["crash"])
+        self.assertEqual(recovered["proof_sha256"], hashlib.sha256(proof_path.read_bytes()).hexdigest())
+        with self.assertRaises(FileExistsError):
+            admission.seal_crash_recovery(packet, observed, b"READY\n", lambda: self.now)
+
     def test_reject_prior_scope_cost_query_rows_and_age_before_live_reads(self):
         def invalid_cost():
             with self.assertRaises(Inconclusive):

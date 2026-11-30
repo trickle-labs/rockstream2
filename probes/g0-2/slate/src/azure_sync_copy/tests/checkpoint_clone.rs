@@ -142,6 +142,10 @@ impl HttpService for Connector {
                     .unwrap()
                     .strip_prefix('/')
                     .unwrap();
+                if namespace == "synthetic-replay-crash" {
+                    assert!(child.starts_with("synthetic-delta/"));
+                    return false;
+                }
                 if namespace == "pure-w1g-post-crash" {
                     assert!(child.starts_with("pure-history/"));
                 } else {
@@ -267,6 +271,10 @@ impl HttpService for Connector {
                         (
                             "layout-comparison/hybrid/index/wal/",
                             "layout-comparison/hybrid/cold-recovered/wal/",
+                        ),
+                        (
+                            "synthetic-replay-crash/synthetic-delta/index/wal/",
+                            "synthetic-replay-crash/synthetic-delta/replay-interrupted/wal/",
                         ),
                     ];
                     assert!(allowed.iter().any(|(from, to)| {
