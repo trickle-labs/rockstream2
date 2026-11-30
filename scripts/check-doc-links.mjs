@@ -6,8 +6,8 @@ import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 
 const root = realpathSync(execFileSync('git', ['rev-parse', '--show-toplevel'], { encoding: 'utf8' }).trim());
-const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' })
-  .split('\0').filter(Boolean);
+const tracked = new TextDecoder('utf-8', { fatal: true })
+  .decode(execFileSync('git', ['ls-files', '-z'], { cwd: root })).split('\0').filter(Boolean);
 const paths = new Set(tracked);
 paths.add('');
 for (const file of tracked) {

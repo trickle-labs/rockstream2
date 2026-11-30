@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -19,8 +19,8 @@ function fixture(t, files) {
   execFileSync('git', ['-C', dir, 'add', '.']);
   return dir;
 }
-function check(dir) {
-  return spawnSync(process.execPath, [script], { cwd: dir, encoding: 'utf8' });
+function check(dir, env = process.env) {
+  return spawnSync(process.execPath, [script], { cwd: dir, env, encoding: 'utf8' });
 }
 
 test('checks inline, reference and image paths while ignoring fenced examples', t => {
@@ -97,4 +97,15 @@ test('fails when there are no tracked Markdown files', t => {
   const result = check(dir);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /no tracked Markdown files/);
+});
+
+test('fails closed on non-UTF-8 tracked filenames', t => {
+  const dir = fixture(t, { 'readme.md': '# Safe\n', '\uFFFD.md': '# Also safe\n' });
+  const bin = join(dir, 'bin');
+  mkdirSync(bin);
+  const git = join(bin, 'git');
+  writeFileSync(git, '#!/bin/sh\nif [ "$1" = rev-parse ]; then pwd; else printf "readme.md\\0\\377.md\\0\\357\\277\\275.md\\0"; fi\n');
+  chmodSync(git, 0o755);
+  const result = check(dir, { ...process.env, PATH: `${bin}:${process.env.PATH}` });
+  assert.notEqual(result.status, 0);
 });
