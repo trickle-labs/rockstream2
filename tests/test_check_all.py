@@ -15,18 +15,20 @@ class CheckAll(unittest.TestCase):
             (root / 'scripts').mkdir()
             (root / 'bin').mkdir()
             (root / 'scripts/check-all.sh').write_text((ROOT / 'scripts/check-all.sh').read_text())
-            stub = '#!/bin/sh\necho "${0##*/}" >> "$LOG"\n[ "${0##*/}" != "$FAIL" ]\n'
+            stub = '#!/bin/sh\ncommand="${0##*/}"\n[ "$#" -eq 0 ] || command="$command $*"\necho "$command" >> "$LOG"\n[ "$command" != "$FAIL" ]\n'
             for name in ('check-fast.sh', 'check-silo.sh'):
                 path = root / 'scripts' / name
                 path.write_text(stub)
                 path.chmod(0o755)
-            cargo = root / 'bin/cargo'
-            cargo.write_text(stub)
-            cargo.chmod(0o755)
-            for failure, expected in (('', ['check-fast.sh', 'cargo', 'check-silo.sh']),
-                                      ('check-fast.sh', ['check-fast.sh']),
-                                      ('cargo', ['check-fast.sh', 'cargo']),
-                                      ('check-silo.sh', ['check-fast.sh', 'cargo', 'check-silo.sh'])):
+            for name in ('cargo', 'npm'):
+                binary = root / 'bin' / name
+                binary.write_text(stub)
+                binary.chmod(0o755)
+            steps = ['npm run test:docs', 'npm run check:docs', 'check-fast.sh',
+                     'cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml',
+                     'check-silo.sh']
+            for failure, expected in [('', steps)] + [(step, steps[:index + 1])
+                                                      for index, step in enumerate(steps)]:
                 with self.subTest(failure=failure):
                     log = root / 'log'
                     log.write_text('')

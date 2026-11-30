@@ -76,10 +76,12 @@ undefined references, fragments, root-relative links, external URLs, raw HTML
 links, Markdown semantics or contract consistency. It is not yet a CI selection
 gate.
 
-For the complete local equivalent of both existing CI jobs, run
-`scripts/check-all.sh` with disposable PostgreSQL, Docker and Silo prerequisites
-as described below and in [the probe guide](probes/g0-2/README.md).
-It runs the full fast baseline, the standalone probe tests and the Silo smoke.
+After that bootstrap, run `scripts/check-all.sh` for the complete local
+baseline, with disposable PostgreSQL, Docker and Silo prerequisites as
+described below and in [the probe guide](probes/g0-2/README.md). It runs the
+documentation checks and both existing CI jobs' checks: the full fast baseline,
+the standalone probe tests and the Silo smoke. The documentation checks are
+currently local only.
 
 With Rust 1.100.0, Python 3, PostgreSQL 17 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
