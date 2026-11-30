@@ -4,6 +4,7 @@ import datetime as dt
 import hashlib
 import io
 import json
+import os
 import unittest
 from unittest.mock import patch
 
@@ -18,6 +19,23 @@ OTHER = "9a65bc6e-a06d-4e02-94f3-dba59896e832"
 
 
 class ContainmentEvidenceTests(unittest.TestCase):
+    def test_trial_observation_requires_effective_false_and_provider_ids(self):
+        observed = {"status": 200, "request_id": REQUEST, "client_request_id": OTHER,
+                    "container_immutability": False, "account_immutability": "unknown"}
+        containment.check_trial_observation(observed)
+        for key, bad in (("status", 403), ("request_id", None), ("client_request_id", "bad"),
+                         ("container_immutability", True), ("account_immutability", False)):
+            with self.subTest(key=key), self.assertRaises(Inconclusive):
+                containment.check_trial_observation({**observed, key: bad})
+
+    def test_version_two_trial_without_head_evidence_is_not_accepted(self):
+        descriptor = os.open(self.directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with self.assertRaises(Inconclusive):
+                containment.verified_witnesses(descriptor, {**self.registration, "version": 2}, self.plan)
+        finally:
+            os.close(descriptor)
+
     def setUp(self):
         fixture = schedule.AzureScheduleReadbackTests()
         fixture.setUp()
