@@ -4,8 +4,10 @@ import datetime
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -16,7 +18,8 @@ spec.loader.exec_module(audit)
 
 
 def report():
-    return {'settings': {'ignore': [], 'target_arch': [], 'target_os': [], 'severity': None,
+    return {'database': {'last-commit': 'a' * 40, 'last-updated': '2026-11-30T00:00:00Z'},
+            'settings': {'ignore': [], 'target_arch': [], 'target_os': [], 'severity': None,
                          'informational_warnings': ['unmaintained', 'unsound', 'notice']},
             'vulnerabilities': {'found': False, 'count': 0, 'list': []}, 'warnings': {}}
 
@@ -50,7 +53,7 @@ class AdvisoryWorkflow(unittest.TestCase):
 
     def test_vulnerability_filters_and_unknown_warning_fail(self):
         current = datetime.date(2026, 11, 30)
-        for mutate in ('vulnerability', 'ignore', 'target', 'unknown'):
+        for mutate in ('vulnerability', 'ignore', 'target', 'unknown', 'database'):
             with self.subTest(mutate=mutate):
                 data = report()
                 if mutate == 'vulnerability':
@@ -59,22 +62,52 @@ class AdvisoryWorkflow(unittest.TestCase):
                     data['settings']['ignore'] = ['RUSTSEC-2026-0543']
                 elif mutate == 'target':
                     data['settings']['target_os'] = ['linux']
+                elif mutate == 'database':
+                    data['database']['last-commit'] = None
                 else:
                     data['warnings'] = {'unsound': [warning()]}
                 with self.assertRaises(ValueError):
                     audit.validate(data, 'Cargo.lock', current)
+
+    def test_project_and_user_audit_configs_cannot_substitute_database(self):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory) / 'project'
+            project.mkdir()
+            (project / '.cargo').mkdir()
+            (project / '.cargo/audit.toml').write_text('[database]\nfetch = false\nstale = true\n')
+            user_cargo = Path(directory) / 'user-cargo'
+            user_cargo.mkdir()
+            (user_cargo / 'audit.toml').write_text('[database]\nfetch = false\nstale = true\n')
+            scanner = Path(directory) / 'cargo-audit'
+            scanner.write_text('#!/bin/sh\n'
+                               'test ! -e .cargo/audit.toml || exit 8\n'
+                               'test ! -e "$CARGO_HOME/audit.toml" || exit 9\n'
+                               "printf '%s' '" + json.dumps(report()) + "'\n")
+            scanner.chmod(0o755)
+            original = Path.cwd()
+            try:
+                os.chdir(project)
+                with patch.dict(os.environ, {'CARGO_HOME': str(user_cargo)}), \
+                        contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(audit.main(str(scanner)), 0)
+            finally:
+                os.chdir(original)
 
     def test_both_scans_run_after_first_failure(self):
         failed = SimpleNamespace(returncode=1, stdout='failure', stderr='')
         passed = SimpleNamespace(returncode=0, stdout=json.dumps(report()), stderr='')
         with patch.object(audit.subprocess, 'run', side_effect=[failed, passed]) as run, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            self.assertEqual(audit.main(), 1)
+            self.assertEqual(audit.main('/verified/cargo-audit'), 1)
         self.assertEqual(run.call_count, 2)
         commands = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(commands[0][-1], 'Cargo.lock')
-        self.assertEqual(commands[1][-1], 'probes/g0-2/slate/Cargo.lock')
-        self.assertTrue(all('--no-yanked' in command and '--json' in command for command in commands))
+        self.assertEqual(commands[0][-1], str(ROOT / 'Cargo.lock'))
+        self.assertEqual(commands[1][-1], str(ROOT / 'probes/g0-2/slate/Cargo.lock'))
+        self.assertTrue(all('--no-yanked' in command and '--json' in command and
+                            'https://github.com/RustSec/advisory-db' in command for command in commands))
+        for call in run.call_args_list:
+            self.assertEqual(call.kwargs['cwd'], call.kwargs['env']['CARGO_HOME'])
+            self.assertNotEqual(Path(call.kwargs['cwd']), ROOT)
         self.assertIn('run: python3 scripts/audit-dependencies.py',
                       (ROOT / '.github/workflows/advisories.yml').read_text())
 

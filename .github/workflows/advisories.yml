@@ -19,6 +19,6 @@ jobs:
       - name: Install pinned Rust and advisory scanner
         run: |
           rustup toolchain install 1.100.1 --profile minimal
-          cargo +1.100.1 install cargo-audit --version 0.22.2 --locked
+          cargo +1.100.1 install cargo-audit --version 0.22.2 --locked --root "$RUNNER_TEMP/audit-tool"
       - name: Audit both lockfiles
-        run: python3 scripts/audit-dependencies.py
+        run: python3 scripts/audit-dependencies.py "$RUNNER_TEMP/audit-tool/bin/cargo-audit"

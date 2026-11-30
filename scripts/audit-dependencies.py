@@ -2,8 +2,12 @@
 """Audit both lockfiles; accept only the reviewed unmaintained findings."""
 import datetime
 import json
+import os
+import re
+from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 # Owner: repository maintainer (grove). Review before 2026-12-31; see the
 # individual reasons and scope in docs/development/dependency-maintenance.md.
@@ -21,6 +25,11 @@ EXCEPTIONS = {
 
 
 def validate(report, lockfile, today):
+    database = report['database']
+    revision = database['last-commit']
+    if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{40}', revision) or not database['last-updated']:
+        raise ValueError('missing advisory database revision or update time')
+    print(f"{lockfile}: RustSec database {revision}, updated {database['last-updated']}", flush=True)
     settings = report['settings']
     if (settings['ignore'] or settings['target_arch'] or settings['target_os']
             or settings['severity'] is not None
@@ -41,30 +50,40 @@ def validate(report, lockfile, today):
                 raise ValueError(f'unreviewed advisory: {kind} {identity}')
             if today > EXPIRY:
                 raise ValueError('unmaintained advisory dispositions expired')
-            print(f'{lockfile}: reviewed unmaintained {identity}, expires {EXPIRY}', flush=True)
+            print(f'{lockfile}: scoped unmaintained disposition {identity}, expires {EXPIRY}', flush=True)
 
 
-def main():
+def main(scanner):
     failed = False
-    for lockfile in EXCEPTIONS:
-        print(f'Auditing {lockfile}', flush=True)
-        try:
-            result = subprocess.run(
-                ['cargo', '+1.100.1', 'audit', '--json', '--no-yanked', '--file', lockfile],
-                capture_output=True, text=True, check=False,
-            )
-            if result.stderr:
-                print(result.stderr, file=sys.stderr, end='')
-            if result.returncode:
-                print(result.stdout, file=sys.stderr, end='')
-                raise ValueError(f'cargo audit exited {result.returncode}')
-            validate(json.loads(result.stdout), lockfile, datetime.datetime.now(datetime.timezone.utc).date())
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-            print(f'{lockfile}: audit failed: {error}', file=sys.stderr)
-            failed = True
+    root = Path.cwd()
+    # cargo-audit loads configuration from cwd or CARGO_HOME; use neither
+    # project nor user configuration and start with an empty database directory.
+    with tempfile.TemporaryDirectory(prefix='rockstream-audit-') as directory:
+        env = dict(os.environ, CARGO_HOME=directory)
+        for lockfile in EXCEPTIONS:
+            print(f'Auditing {lockfile}', flush=True)
+            try:
+                result = subprocess.run(
+                    [scanner, 'audit', '--json', '--no-yanked',
+                     '--url', 'https://github.com/RustSec/advisory-db',
+                     '--db', str(Path(directory) / 'advisory-db'),
+                     '--file', str(root / lockfile)],
+                    cwd=directory, env=env, capture_output=True, text=True, check=False,
+                )
+                if result.stderr:
+                    print(result.stderr, file=sys.stderr, end='')
+                if result.returncode:
+                    print(result.stdout, file=sys.stderr, end='')
+                    raise ValueError(f'cargo audit exited {result.returncode}')
+                validate(json.loads(result.stdout), lockfile, datetime.datetime.now(datetime.timezone.utc).date())
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                print(f'{lockfile}: audit failed: {error}', file=sys.stderr)
+                failed = True
     print('Yanked-version checks are not included in this advisory scan.')
     return int(failed)
 
 
 if __name__ == '__main__':
-    sys.exit(main())
+    if len(sys.argv) != 2:
+        sys.exit("usage: audit-dependencies.py /path/to/cargo-audit")
+    sys.exit(main(sys.argv[1]))

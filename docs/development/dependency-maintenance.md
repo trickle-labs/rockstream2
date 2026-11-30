@@ -4,7 +4,8 @@ The separate Rust advisories workflow installs `cargo-audit` 0.22.2 with its
 locked dependencies and checks both Cargo lockfiles on pull requests, main and
 weekly. It updates the RustSec database when it runs. A scanner or database
 failure, a vulnerability, an unsound finding, an unrecognized informational
-warning, or an expired disposition fails the job. The checker validates the
+warning, or an expired disposition fails the job. The checker runs with a fresh temporary Cargo home and working directory,
+fetches the official RustSec database, records its revision, validates the
 scanner's unfiltered JSON and scans both lockfiles even if one fails. It does
 not perform yanked-version checks or a license or complete supply-chain audit.
 Dependabot proposes updates for both Cargo roots and Actions; proposals do not
