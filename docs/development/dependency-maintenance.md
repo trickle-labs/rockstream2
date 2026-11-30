@@ -30,8 +30,8 @@ or G2 qualification. Reassess sooner if new security evidence appears.
 | RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Foyer uses this procedural macro; assess its upstream replacement rather than patching it blindly. |
 | RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Storage | SlateDB depends on it through figment/serde_yaml; assess replacement and configuration semantics. |
 
-These dispositions are pending independent review before integration. They do
-not assert that alternatives are incompatible or that an unmaintained crate is
+The [independent review](https://github.com/trickle-labs/rockstream2/issues/148#issuecomment-7294051654)
+records their scope and remaining limits. The dispositions do not assert that alternatives are incompatible or that an unmaintained crate is
 safe. Security advisories and the registry evolve; retain the database revision
 and exact lockfiles when reporting a scan. G2 provider, format and resource
 qualification remain separate obligations.
