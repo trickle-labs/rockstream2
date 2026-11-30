@@ -139,11 +139,15 @@ or different 404 is inconclusive. The worker does not schedule itself or
 verify fresh ownership at invocation. Use the registered configuration so
 snapshot expiry cannot prevent the scheduled cleanup of its exact target.
 
-Before creating any billable resources or writing campaign data, verify the
-independent watchdog against ADR 0015. The local drill must cover target
+Before creating billable resources or writing campaign data, verify the
+independent watchdog against ADR 0015. The only setup exception is the
+owner-approved empty-container interval for run
+`bd5012ff-0690-41e8-87f9-1f531e50437b` in that ADR; it permits no blob writes
+and does not apply to other runs. The local drill must cover target
 binding, the cleanup deadline and writer death. The live provider drill is
-subject to the same pre-creation gate. Preserve a successful scoped operation
-before deletion, the DELETE outcome and provider request ID if available, and
+subject to the same pre-creation gate outside that interval. Preserve a
+successful scoped operation before deletion, the DELETE outcome and provider
+request ID if available, and
 authorized operations after the cutoff. Keep the same scoped writer credential
 valid through those cutoff observations. Check the exact container's absence
 and the continued existence of a sibling control. Record ambiguous outcomes

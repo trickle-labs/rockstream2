@@ -79,6 +79,27 @@ after the run or on failure, verify deletion, and record retained versions,
 retained-byte charges, cleanup and final cost evidence. If access, cost
 visibility or dependable cleanup is unavailable, record the blocker and
 continue independent work; do not create resources speculatively.
+
+For the owner-approved trial run `bd5012ff-0690-41e8-87f9-1f531e50437b` only,
+in subscription `f8630753-f67d-4346-85ea-086f6f825ba4`, the owner permits a
+short setup interval in its fresh test account and group:
+after the independent group finalizer is verified, create at most the run's
+empty target container and empty control container and acquire their leases
+while the separate container cleanup jobs are being armed and verified. No blob
+writes, snapshots, versions, user data, or probe workload are permitted during
+this interval. All independent cleanup jobs and their required readbacks must
+pass before the first blob write. If setup stops or cleanup cannot be armed,
+preserve the partial evidence and treat the trial as inconclusive.
+
+The account-level versioned-immutability capability is unknown. The owner
+understands that a setup-machine failure could leave an empty container without
+its independent cleanup job, and the group finalizer might then fail to delete
+the account. Resources could remain beyond 24 hours and require manual recovery
+and incur additional charges. The 24-hour cleanup target, USD 25 estimated
+campaign budget, scoped access, ownership checks, deletion verification, and
+G0.2 qualification gates remain unchanged. This consent does not authorize an
+unprotected setup interval for any other run or existing resource.
+
 Never put credentials in the repository, issue, PR or logs. The local
 [Silo probe](https://github.com/trickle-labs/rockstream2/pull/18) remains a
 diagnostic; real Azure evidence and the existing rubric still govern G0.2.
