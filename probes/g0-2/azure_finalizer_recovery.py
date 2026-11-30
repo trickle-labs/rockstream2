@@ -10,7 +10,7 @@ import sys
 import time
 
 from azure_cleanup_authorization import ARM_ACTIONS, check_assignment
-from azure_cutoff_witness import json_payload, private_bytes
+from azure_cutoff_witness import json_payload, private_bytes, uuid_text
 from azure_preflight import Inconclusive, check_empty_group, empty_group_ids, read_json, require, timestamp
 from azure_schedule_readback import fetch, finalizer_readback, job_scope, render_finalizer
 from azure_trial_bootstrap import API, Arm, auth_token, request_json
@@ -97,7 +97,15 @@ def recover(directory, arm, subscription, *, now=None, read=fetch, verify_role=c
                     'schedule already exists')
             for item in links['value']:
                 props = item['properties']
-                require(item['name'].casefold() != plan['link_id'].casefold()
+                prefix = auto + '/jobSchedules/'
+                identifier = item.get('id')
+                require(isinstance(identifier, str) and identifier.casefold().startswith(prefix.casefold())
+                        and uuid_text(identifier[len(prefix):]) is not None, 'job link scope differs')
+                link_id = identifier[len(prefix):]
+                require(props.get('jobScheduleId') is None or
+                        (isinstance(props['jobScheduleId'], str) and props['jobScheduleId'].casefold() == link_id.casefold()),
+                        'job link identity differs')
+                require(link_id.casefold() != plan['link_id'].casefold()
                         and props['runbook']['name'].casefold() != plan['runbook'].casefold()
                         and props['schedule']['name'].casefold() != plan['schedule'].casefold(), 'job link exists')
         mark_stage('existing_schedule_check')
