@@ -19,6 +19,7 @@ from azure_preflight import (
     MAX_INPUT_BYTES, Inconclusive, check, field, require, timestamp, unique_object, validate_config,
 )
 from azure_schedule_readback import provider_minute, readback
+from journal_status import MAX_FILE_BYTES, inspect as inspect_journal, journal_names
 from watchdog_schedule import pinned_directory, read_registration
 from worker_allotments import _create, _encoded, mark_launch_intent, read_plan, reserve_worker
 
@@ -205,6 +206,27 @@ def crash_options(crash, run_id):
                 "invalid private crash directory")
 
 
+def synthetic_plan_options(plan):
+    require(isinstance(plan, dict) and set(plan) == {"write", "delta", "history"},
+            "invalid synthetic phase plan")
+    # Count only direct fixture operations, before SlateDB's own requests.
+    for role, min_attempts in (("write", 133), ("delta", 116), ("history", 5)):
+        fields = {"attempts", "body_bytes"}
+        if role != "write":
+            fields |= {"journal_directory", "evidence_directory"}
+        phase = plan[role]
+        require(isinstance(phase, dict) and set(phase) == fields
+                and all(type(phase[name]) is int and 0 < phase[name] < 2**64
+                        for name in ("attempts", "body_bytes")), "invalid synthetic phase limits")
+        require(phase["attempts"] >= min_attempts, "synthetic phase cannot fit minimum attempts")
+        if role != "write":
+            for name in ("journal_directory", "evidence_directory"):
+                path = phase[name]
+                require(isinstance(path, str) and os.path.isabs(path) and os.path.normpath(path) == path,
+                        "invalid synthetic phase directory")
+    require(plan["write"]["body_bytes"] >= 1154, "synthetic writer cannot fit direct publication bodies")
+
+
 def pin_empty_journal(path):
     directory = pinned_directory(path)
     try:
@@ -216,7 +238,7 @@ def pin_empty_journal(path):
         os.close(directory)
 
 
-def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now, copy=None, crash=None, synthetic=None):
+def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now, copy=None, crash=None, synthetic=None, synthetic_plan=None):
     """Consume the run and worker and persist the exact preflight and grant."""
     require(isinstance(prepared, PreparedAdmission), "owner preparation unavailable")
     require(isinstance(binary_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", binary_sha256)
@@ -235,7 +257,7 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     require(expires < prepared.deadline, "current cleanup observation expired")
     expires_unix = int(expires.timestamp())
     sas = load_sas(sas_file, now(), dt.datetime.fromtimestamp(expires_unix, dt.timezone.utc), prepared.lifetime)
-    require(sum(option is not None for option in (copy, crash, synthetic)) <= 1,
+    require(sum(option is not None for option in (copy, crash, synthetic, synthetic_plan)) <= 1,
             "worker modes must be separate")
     require(synthetic is None or synthetic == "paired-write", "invalid synthetic workload")
     with_directories = (prepared.registration_directory, allocation_directory, journal_directory)
@@ -243,6 +265,14 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
         plan = read_plan(allocation_directory, prepared.run_id, worker_id, anchor)
         # At least 99 direct PUTs and 34 direct verification GETs are mandatory.
         require(plan["workers"][0]["attempts"] >= 133, "synthetic workload cannot fit worker attempt allotment")
+    if synthetic_plan is not None:
+        synthetic_plan_options(synthetic_plan)
+        plan = read_plan(allocation_directory, prepared.run_id, worker_id, anchor)
+        limits = plan["workers"][0]
+        require(all(sum(synthetic_plan[role][name] for role in ("write", "delta", "history")) <= limits[name]
+                    for name in ("attempts", "body_bytes")), "synthetic phases exceed worker allotment")
+        with_directories += tuple(synthetic_plan[role][name] for role in ("delta", "history")
+                                  for name in ("journal_directory", "evidence_directory"))
     if crash is not None:
         crash_options(crash, prepared.run_id)
         with_directories += (crash["journal_directory"], crash["evidence_directory"])
@@ -254,6 +284,15 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
             "worker directories must be separate")
     publish_journal = pin_empty_journal(journal_directory)
     binding = {"version": 6, "synthetic": synthetic} if synthetic is not None else {}
+    evidence_bindings = {}
+    if synthetic_plan is not None:
+        frozen_synthetic = {role: {name: synthetic_plan[role][name] for name in ("attempts", "body_bytes")}
+                            for role in ("write", "delta", "history")}
+        frozen_synthetic["write_journal"] = publish_journal
+        for role in ("delta", "history"):
+            frozen_synthetic[role + "_journal"] = pin_empty_journal(synthetic_plan[role]["journal_directory"])
+            evidence_bindings[role] = pin_empty_journal(synthetic_plan[role]["evidence_directory"])
+        binding = {"version": 7, "synthetic_plan": frozen_synthetic}
     if copy is not None:
         binding = {"version": 3, "copy": pin_layout_copy(copy, prepared.run_id, with_directories)}
     if crash is not None:
@@ -300,6 +339,11 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
         if copy is not None:
             require(pin_layout_copy(copy, prepared.run_id, with_directories) == binding["copy"],
                     "worker copy claims directory changed")
+        if synthetic_plan is not None:
+            require(pin_empty_journal(journal_directory) == publish_journal
+                    and all(pin_empty_journal(synthetic_plan[role]["journal_directory"]) == frozen_synthetic[role + "_journal"]
+                            and pin_empty_journal(synthetic_plan[role]["evidence_directory"]) == evidence_bindings[role]
+                            for role in ("delta", "history")), "synthetic phase directory changed")
         if crash is not None:
             require(pin_empty_journal(journal_directory) == publish_journal
                     and pin_empty_journal(crash["journal_directory"]) == binding["crash"]["recover_journal"],
@@ -310,6 +354,7 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
         require(now().timestamp() < expires_unix, "worker grant expired before publication")
         payload = _encoded({
             "version": 2, **binding, **({"role": "publish"} if crash is not None else {}),
+            **({"synthetic_role": "write"} if synthetic_plan is not None else {}),
             "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
             "allocation_directory": allocation_directory, "journal_directory": journal_directory,
             "journal_device": publish_journal["device"], "journal_inode": publish_journal["inode"],
@@ -367,5 +412,70 @@ def seal_crash_recovery(packet, observed, ready, now):
         require(now().timestamp() < grant["expires_unix"], "recovery handoff expired")
         _create(directory, f"recovery-{worker_id}.json", recovery)
         return recovery
+    finally:
+        os.close(directory)
+
+
+def seal_synthetic_readers(packet, observed, stdout, now):
+    """Seal two one-use reader grants after a verified clean writer result.
+
+    The caller must first validate the writer transcript and its frozen quota.
+    """
+    grant = json_payload(packet)
+    require(isinstance(grant, dict) and grant.get("version") == 7 and grant.get("synthetic_role") == "write"
+            and "role" not in grant and "copy" not in grant and "crash" not in grant and "synthetic" not in grant
+            and "proof_sha256" not in grant and isinstance(stdout, bytes) and 0 < len(stdout) <= 16384,
+            "invalid synthetic writer handoff")
+    plan = field(grant, "synthetic_plan")
+    journal = field(observed, "journal")
+    evidence = field(observed, "evidence")
+    require(field(observed, "process") == {"state": "exited", "returncode": 0}
+            and field(evidence, "state") == "complete" and field(evidence, "stdout_bytes") == len(stdout)
+            and field(journal, "state") == "unresolved" and field(journal, "files") == 1
+            and type(field(journal, "attempts")) is int
+            and 0 < journal["attempts"] == field(journal, "unresolved") <= field(plan, "write", "attempts")
+            and isinstance(journal.get("journal_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", journal["journal_sha256"]),
+            "synthetic writer evidence did not verify")
+    directory = pinned_directory(field(grant, "allocation_directory"))
+    try:
+        meta = os.fstat(directory)
+        require((meta.st_dev, meta.st_ino) == (field(grant, "directory_device"), field(grant, "directory_inode"))
+                and private_bytes(directory, f"grant-{grant['worker_id']}.json", GRANT_BYTES) == packet,
+                "synthetic writer handoff changed")
+        writer_binding = field(plan, "write_journal")
+        writer = pinned_directory(field(writer_binding, "directory"))
+        try:
+            info = os.fstat(writer)
+            require((info.st_dev, info.st_ino) == (field(writer_binding, "device"), field(writer_binding, "inode")),
+                    "synthetic writer journal changed")
+            counts = inspect_journal(writer, grant["run_id"])
+            require(all(counts[name] == journal[name] for name in ("files", "attempts", "unresolved")),
+                    "synthetic writer journal changed")
+            [name] = journal_names(writer, grant["run_id"])
+            require(digest(private_bytes(writer, name, MAX_FILE_BYTES)) == journal["journal_sha256"],
+                    "synthetic writer journal changed")
+        finally:
+            os.close(writer)
+        for role in ("delta", "history"):
+            expected = field(plan, role + "_journal")
+            require(pin_empty_journal(field(expected, "directory")) == expected,
+                    "synthetic reader journal changed")
+        proof = _encoded({"version": 1, "run_id": grant["run_id"], "worker_id": grant["worker_id"],
+                          "returncode": 0, "stdout_sha256": digest(stdout), "writer_grant_sha256": digest(packet),
+                          "journal_sha256": journal["journal_sha256"]})
+        readers = {}
+        for role in ("delta", "history"):
+            binding = plan[role + "_journal"]
+            readers[role] = _encoded({**grant, "synthetic_role": role, "proof_sha256": digest(proof),
+                                      "journal_directory": binding["directory"],
+                                      "journal_device": binding["device"], "journal_inode": binding["inode"]})
+            require(len(readers[role]) <= GRANT_BYTES, "synthetic reader handoff exceeds size limit")
+        require(now().timestamp() < grant["expires_unix"], "synthetic reader handoff expired")
+        _create(directory, f"synthetic-proof-{grant['worker_id']}.json", proof)
+        for role in ("delta", "history"):
+            require(now().timestamp() < grant["expires_unix"], "synthetic reader handoff expired")
+            _create(directory, f"synthetic-{role}-{grant['worker_id']}.json", readers[role])
+        return readers
     finally:
         os.close(directory)

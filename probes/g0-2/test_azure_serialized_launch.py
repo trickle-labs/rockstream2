@@ -10,8 +10,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import uuid
 
+from azure_metadata_admission import pin_empty_journal
 from azure_preflight import Inconclusive
-from azure_serialized_launch import launch, launch_crash, validate_layout_output, validate_metadata_output, validate_recovery_output, validate_synthetic_output
+from azure_serialized_launch import (
+    launch, launch_crash, validate_layout_output, validate_metadata_output, validate_reader_output,
+    validate_recovery_output, validate_synthetic_output,
+)
+from journal_supervisor import SYNTHETIC_COMMANDS, supervise
 import test_silo_smoke
 
 
@@ -283,6 +288,178 @@ class AzureSerializedLaunchTests(unittest.TestCase):
                 with self.assertRaises(Inconclusive):
                     launch({**self.spec, **options}, lambda: self.now)
                 prepare.assert_not_called()
+
+    @staticmethod
+    def reader_output(role, *, writes=0, body=0):
+        retained, measured = {"delta": (32, 84), "history": (1, 4)}[role]
+        records = [f"PAIRED-READ layout={role} root=32 retained=32 queries=4 elapsed_us=5 "
+                   f"object_get_calls={measured} object_get_success={measured} advertised_get_bytes={measured} "
+                   f"object_put_calls={writes} list_calls=0 delete_stream_calls=0 copy_calls=0 multipart_starts=0"]
+        for phase, gets in (("preflight", retained), ("read", measured)):
+            for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+                # Keep response bytes distinct from request bytes for quota checks.
+                expected_writes = writes if kind == "put" and phase == "read" else 0
+                count = gets if kind == "get" else expected_writes
+                records.append(f"PAIRED-HTTP layout={role} phase={phase} class={kind} attempts={count} "
+                               f"request_body_declared_bytes={body if expected_writes else 0} status_2xx={count} "
+                               "status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 "
+                               f"response_content_length_advertised_bytes={count} response_body_consumed_bytes={count} "
+                               "response_body_errors=0 response_length_unknown=0")
+        return ("\n".join(records) + "\n").encode()
+
+    def test_reader_requires_measured_get_floor_and_exact_cut_and_phase(self):
+        for role, floor in (("delta", 84), ("history", 4)):
+            output = self.reader_output(role)
+            measurement = validate_reader_output(output, role, 1)
+            self.assertEqual(measurement["object_get_success"], floor)
+            self.assertEqual(measurement["http_phases"]["preflight"]["get"]["status_2xx"],
+                             {"delta": 32, "history": 1}[role])
+            self.assertEqual(measurement["http_phases"]["read"]["get"]["status_2xx"], floor)
+            lower_gets = output.replace(f"attempts={floor} ".encode(), b"attempts=0 ", 1).replace(
+                f"status_2xx={floor} ".encode(), b"status_2xx=0 ", 1)
+            for malformed in (
+                lower_gets, output.replace(b"root=32", b"root=31"),
+                output.replace(b"queries=4", b"queries=3"),
+                output.replace(b"phase=preflight", b"phase=read", 1),
+                output.replace(b" class=get", b" class=head", 1),
+                output.replace(b"elapsed_us=5", b"elapsed_us=1000001"),
+                output.replace(b"transport_errors=0", b"transport_errors=1", 1),
+                output[:-1],
+            ):
+                with self.subTest(role=role, sample=malformed[:160]), self.assertRaises((Inconclusive, ValueError)):
+                    validate_reader_output(malformed, role, 1)
+
+    def paired_fixture(self, case, *, writer_requests=1154, delta_body=0, delta_journal=1, delta_limit=117):
+        directory = self.root / case
+        directory.mkdir(mode=0o700)
+        output = {
+            "write": self.synthetic_output().replace(b"request_body_declared_bytes=0",
+                                                    f"request_body_declared_bytes={writer_requests}".encode(), 1),
+            "delta": self.reader_output("delta", writes=1, body=delta_body),
+            "history": self.reader_output("history"),
+        }
+        spec = {**self.spec, "synthetic_plan": {}}
+        frozen = {}
+        for role, attempts, byte_limit in (("write", 133, 1154), ("delta", delta_limit, 5), ("history", 5, 1)):
+            journal, evidence = (directory / f"{role}-{kind}" for kind in ("journal", "evidence"))
+            for path in (journal, evidence):
+                path.mkdir(mode=0o700)
+            quota = {"attempts": attempts, "body_bytes": byte_limit}
+            paths = {"journal_directory": str(journal), "evidence_directory": str(evidence)}
+            spec["synthetic_plan"][role] = quota if role == "write" else {**quota, **paths}
+            if role == "write":
+                spec.update(paths)
+            frozen[role], frozen[role + "_journal"] = quota, pin_empty_journal(str(journal))
+
+        binary = directory / "probe"
+        binary.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, pathlib, sys, uuid\n"
+            "packet = json.load(sys.stdin)\n"
+            "role = packet['synthetic_role']\n"
+            f"assert sys.argv[1:] == [{SYNTHETIC_COMMANDS!r}[role]]\n"
+            f"assert packet['synthetic_plan'] == {frozen!r}\n"
+            f"assert packet['expires_unix'] == {int(self.now.timestamp()) + 20}\n"
+            "root = pathlib.Path(packet['journal_directory'])\n"
+            "run = packet['run_id']\n"
+            "path = root / (run + '-' + str(uuid.uuid4()) + '.jsonl')\n"
+            "fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)\n"
+            "with os.fdopen(fd, 'w') as stream:\n"
+            "    stream.write(json.dumps({'version': 1, 'event': 'run', 'run_id': run}) + '\\n')\n"
+            f"    for _ in range({{'write': 99, 'delta': {delta_journal}, 'history': 0}}[role]):\n"
+            "        entry = str(uuid.uuid4())\n"
+            "        stream.write(json.dumps({'version': 1, 'event': 'dispatch', 'id': entry, 'method': 'PUT', "
+            "'path_sha256': 'a' * 64, 'body_bytes': 1}) + '\\n')\n"
+            "        stream.write(json.dumps({'version': 1, 'event': 'outcome', 'id': entry, "
+            "'state': 'ambiguous', 'status': 201}) + '\\n')\n"
+            f"sys.stdout.buffer.write({output!r}[role])\n"
+        )
+        binary.chmod(0o700)
+        spec.update(binary=str(binary), binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
+        grant = {**json.loads(self.packet), "version": 7, "run_id": self.run,
+                 "synthetic_role": "write", "synthetic_plan": frozen,
+                 **{f"journal_{key}": value for key, value in frozen["write_journal"].items()}}
+        readers = {
+            role: json.dumps({**grant, "synthetic_role": role, "proof_sha256": "f" * 64,
+                              **{f"journal_{key}": value for key, value in frozen[role + "_journal"].items()}}).encode()
+            for role in ("delta", "history")}
+        return spec, json.dumps(grant).encode(), readers, output
+
+    def test_synthetic_pair_runs_three_real_children_with_one_deadline_and_private_evidence(self):
+        spec, packet, readers, output = self.paired_fixture("success", writer_requests=1154, delta_body=5)
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+             patch("azure_serialized_launch.issue_grant", return_value=packet) as issue, \
+             patch("azure_serialized_launch.seal_synthetic_readers", return_value=readers) as seal, \
+             patch("azure_serialized_launch.supervise", wraps=supervise) as runner:
+            result = launch(spec, lambda: self.now)
+        self.assertEqual(issue.call_args.kwargs["synthetic_plan"], spec["synthetic_plan"])
+        self.assertEqual(seal.call_args.args[:3], (packet, result["write"], output["write"]))
+        writer_journal, = Path(spec["journal_directory"]).glob("*.jsonl")
+        self.assertEqual(result["write"]["journal"]["journal_sha256"], hashlib.sha256(writer_journal.read_bytes()).hexdigest())
+        self.assertEqual(result["measurement"]["state"], "observed")
+        calls = runner.call_args_list
+        self.assertEqual([call.args[2][1] for call in calls], list(SYNTHETIC_COMMANDS.values()))
+        self.assertEqual([call.kwargs["handoff"] for call in calls], [packet, *readers.values()])
+        self.assertEqual(len({call.kwargs["absolute_deadline"] for call in calls}), 1)
+        self.assertGreater(calls[0].args[3], calls[1].args[3])
+        self.assertGreater(calls[1].args[3], calls[2].args[3])
+        for role, (attempts, writes, body), call in zip(SYNTHETIC_COMMANDS, ((133, 99, 1154), (117, 1, 5), (5, 0, 0)), calls):
+            with self.subTest(role=role):
+                phase = result["measurement"]["phases"][role]
+                self.assertEqual((phase["http_attempts"], phase["known_mutation_attempts"],
+                                  phase["request_body_declared_bytes"]), (attempts, writes, body))
+                self.assertEqual(phase["stdout_sha256"], hashlib.sha256(output[role]).hexdigest())
+                self.assertEqual(result[role]["journal"]["attempts"], writes)
+                private_output = Path(call.kwargs["evidence_directory"]) / "stdout.bin"
+                self.assertEqual(private_output.read_bytes(), output[role])
+                self.assertEqual(private_output.stat().st_mode & 0o777, 0o600)
+
+    def test_synthetic_pair_stops_at_failing_quota_or_journal(self):
+        for case, options, launches in (
+            ("writer-quota", {"writer_requests": 1155}, 1),
+            ("reader-byte-quota", {"delta_body": 6}, 2),
+            ("reader-attempt-quota", {"delta_limit": 116}, 2),
+            ("reader-journal", {"delta_journal": 0}, 2),
+            ("reader-journal-too-many", {"delta_journal": 118}, 2),
+        ):
+            spec, packet, readers, _ = self.paired_fixture(case, **options)
+            with self.subTest(case=case), patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+                 patch("azure_serialized_launch.issue_grant", return_value=packet), \
+                 patch("azure_serialized_launch.seal_synthetic_readers", return_value=readers) as seal, \
+                 patch("azure_serialized_launch.supervise", wraps=supervise) as runner:
+                result = launch(spec, lambda: self.now)
+            self.assertEqual(result["measurement"], {"state": "inconclusive"})
+            self.assertEqual(runner.call_count, launches)
+            self.assertEqual(seal.call_count, launches - 1)
+
+    def test_synthetic_pair_refuses_changed_or_expired_handoff_before_readers(self):
+        for case in ("different_proof", "expired"):
+            spec, packet, readers, _ = self.paired_fixture(case)
+            clock = self.now
+
+            def seal(*_):
+                nonlocal clock
+                if case == "different_proof":
+                    readers["history"] = readers["history"].replace(b"f" * 64, b"e" * 64)
+                else:
+                    clock += dt.timedelta(seconds=20)
+                return readers
+
+            with self.subTest(case=case), patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+                 patch("azure_serialized_launch.issue_grant", return_value=packet), \
+                 patch("azure_serialized_launch.seal_synthetic_readers", side_effect=seal), \
+                 patch("azure_serialized_launch.supervise", wraps=supervise) as runner:
+                result = launch(spec, lambda: clock)
+            self.assertEqual(result["measurement"], {"state": "inconclusive"})
+            self.assertEqual(runner.call_count, 1)
+
+    def test_synthetic_pair_rejects_reused_directories_and_exclusive_modes_before_preparation(self):
+        spec, _, _, _ = self.paired_fixture("aliases")
+        spec["synthetic_plan"]["delta"]["evidence_directory"] = spec["journal_directory"]
+        for invalid in (spec, {**spec, "synthetic": "paired-write"}):
+            with patch("azure_serialized_launch.prepare") as prepare, self.assertRaises(Inconclusive):
+                launch(invalid, lambda: self.now)
+            prepare.assert_not_called()
 
     @staticmethod
     def recovery_output(hybrid=False, wrong_marker=False):

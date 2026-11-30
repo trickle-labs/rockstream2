@@ -171,8 +171,31 @@ The report splits elapsed time and connector counters at the first close.
 Leave the scheduled cleanup armed after exit.
 
 These measurements cover writing and verification in a shared process and
-fixed order. Fresh-process historical read, crash, idle, and billing
-measurements each require their own live evidence.
+fixed order.
+
+## Launch the Azure fresh-process historical lookup comparison
+
+Use `synthetic_plan` in place of `synthetic` for a separately registered run.
+The plan has three entries named `write`, `delta`, and `history`, each with
+positive `attempts` and `body_bytes` caps. Both reader entries also specify
+absolute private `journal_directory` and `evidence_directory` paths. Give
+each stage its own directories. The summed quotas must fit the single frozen
+worker allotment. All stages share its response cap and original deadline.
+The admission floors are 133 writer attempts and 1,154 writer body bytes,
+116 delta reader attempts, and 5 history reader attempts. Allow additional
+headroom for SlateDB and provider traffic.
+
+The writer applies the fixed increments and verifies all 32 cuts. After its
+clean exit and evidence validation, the launcher seals its journal and report
+digests. It then starts a separate process for each layout under a one-use
+grant. Each reader verifies retained data, then measures lookups at cuts
+8, 16, 24, and 32. The report separates preflight requests from measured
+lookup requests. Preflight may warm the reader's connection and data before
+the measured interval. Writable SlateDB open and close operations remain
+in the counters and journal. Keep cleanup armed throughout the run.
+
+The fresh-process results cover historical lookups after preflight. Cold
+recovery, idle, and billing measurements require their own live evidence.
 
 ## Launch the Azure pure W1-G post-publication crash diagnostic
 

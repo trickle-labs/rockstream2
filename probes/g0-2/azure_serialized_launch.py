@@ -14,9 +14,12 @@ from types import SimpleNamespace
 
 from azure_cutoff_witness import private_bytes
 from azure_empty_group_watchdog import Refused
-from azure_metadata_admission import crash_options, issue_grant, layout_copy_options, prepare, seal_crash_recovery
+from azure_metadata_admission import (
+    crash_options, issue_grant, layout_copy_options, pin_empty_journal, prepare,
+    seal_crash_recovery, seal_synthetic_readers, synthetic_plan_options,
+)
 from azure_preflight import Inconclusive, read_json, require
-from journal_supervisor import CRASH_COMMANDS, supervise
+from journal_supervisor import CRASH_COMMANDS, SYNTHETIC_COMMANDS, supervise
 from silo_smoke import ordered_fields, unsigned_counter, validate_freshness_output, validate_serialized
 from watchdog_schedule import pinned_directory
 
@@ -111,14 +114,17 @@ def http_outcomes(row):
     return sum(row[key] for key in ("status_2xx", "status_4xx", "status_5xx", "status_other", "transport_errors"))
 
 
-def http_class_rows(lines, label, *, complete=True):
+def http_class_rows(lines, label, *, complete=True, paired=False):
     keys = ("class", "attempts", "request_body_declared_bytes", "status_2xx", "status_4xx",
             "status_5xx", "status_other", "transport_errors", "response_content_length_advertised_bytes",
             "response_body_consumed_bytes", "response_body_errors", "response_length_unknown")
     measurements = {}
     for kind, line in zip(HTTP_CLASSES, lines):
         require(line.startswith(label + " "), "unexpected HTTP class record")
-        fields = ordered_fields(line.removeprefix(label + " "), "HTTP_CLASS", keys)
+        record = line.removeprefix(label + " ")
+        if paired:
+            record = "HTTP_CLASS " + record
+        fields = ordered_fields(record, "HTTP_CLASS", keys)
         require(fields["class"] == kind, "invalid HTTP class order")
         row = {key: unsigned_counter(fields[key]) for key in keys[1:]}
         if complete:
@@ -165,13 +171,21 @@ def validate_layout_output(output, max_bytes):
     return writes
 
 
-def validate_synthetic_output(output, timeout):
+def synthetic_totals(phases, elapsed, timeout):
+    totals = {"elapsed_us": elapsed, "known_mutation_attempts": sum(
+        phase[kind]["attempts"] for phase in phases for kind in MUTATION_CLASSES)}
+    for name in ("attempts", "request_body_declared_bytes", "response_body_consumed_bytes"):
+        output_name = "http_attempts" if name == "attempts" else name
+        totals[output_name] = sum(row[name] for phase in phases for row in phase.values())
+    require(0 < elapsed <= timeout * 1_000_000 and all(value < 2**64 for value in totals.values()),
+            "synthetic totals exceed bounds")
+    return totals
+
+
+def synthetic_write_measurement(output, timeout):
     lines = evidence_lines(output, 2 * (1 + 2 * len(HTTP_CLASSES)), max_bytes=16384)
     durations = []
-    writes = 0
-    all_attempts = 0
-    all_request_bytes = 0
-    all_response_bytes = 0
+    phases = []
     width = 1 + 2 * len(HTTP_CLASSES)
     # Delta verification directly fetches the root and 32 retained deltas.
     for index, (kind, checkpoints, minimum_puts, minimum_verify_gets) in enumerate((
@@ -192,15 +206,31 @@ def validate_synthetic_output(output, timeout):
         require(write["put"]["status_2xx"] >= minimum_puts
                 and verify["get"]["status_2xx"] >= minimum_verify_gets,
                 "synthetic layout lacks expected writes or verification reads")
-        for phase in (write, verify):
-            writes += sum(phase[name]["attempts"] for name in MUTATION_CLASSES)
-            all_attempts += sum(row["attempts"] for row in phase.values())
-            all_request_bytes += sum(row["request_body_declared_bytes"] for row in phase.values())
-            all_response_bytes += sum(row["response_body_consumed_bytes"] for row in phase.values())
-    require(sum(durations) <= timeout * 1_000_000
-            and all(value < 2**64 for value in (writes, all_attempts, all_request_bytes, all_response_bytes)),
-            "synthetic totals exceed bounds")
-    return writes
+        phases.extend((write, verify))
+    return synthetic_totals(phases, sum(durations), timeout)
+
+
+def validate_synthetic_output(output, timeout):
+    return synthetic_write_measurement(output, timeout)["known_mutation_attempts"]
+
+
+def validate_reader_output(output, role, timeout):
+    width = len(HTTP_CLASSES)
+    lines = evidence_lines(output, 1 + 2 * width, max_bytes=16384)
+    cuts = ("layout", "root", "retained", "queries")
+    counts = ("elapsed_us", "object_get_calls", "object_get_success", "advertised_get_bytes", "object_put_calls",
+              "list_calls", "delete_stream_calls", "copy_calls", "multipart_starts")
+    summary = ordered_fields(lines[0], "PAIRED-READ", (*cuts, *counts))
+    require(tuple(summary[key] for key in cuts) == (role, "32", "32", "4"), "invalid synthetic reader summary")
+    measurements = {key: unsigned_counter(summary[key]) for key in counts}
+    preflight = http_class_rows(lines[1:1 + width], f"PAIRED-HTTP layout={role} phase=preflight", paired=True)
+    read = http_class_rows(lines[1 + width:], f"PAIRED-HTTP layout={role} phase=read", paired=True)
+    before, measured = {"delta": (32, 84), "history": (1, 4)}[role]
+    require(preflight["get"]["status_2xx"] >= before and read["get"]["status_2xx"] >= measured
+            and measurements["object_get_calls"] >= measurements["object_get_success"] >= measured,
+            "synthetic reader lacks expected reads")
+    return {**measurements, **synthetic_totals((preflight, read), measurements["elapsed_us"], timeout),
+            "http_phases": {"preflight": preflight, "read": read}}
 
 
 def validate_recovery_output(output, crash, journal, timeout):
@@ -265,10 +295,14 @@ def validate_recovery_output(output, crash, journal, timeout):
             "known_mutation_attempts": writes, "phases": breakdown}
 
 
-def captured_stdout(result, path):
+def captured_stdout(result, path, expected=None):
     require(result.get("evidence", {}).get("state") == "complete", "worker evidence is incomplete")
     directory = pinned_directory(path)
     try:
+        if expected is not None:
+            info = os.fstat(directory)
+            require((info.st_dev, info.st_ino) == (expected["device"], expected["inode"]),
+                    "worker evidence directory changed")
         output = private_bytes(directory, "stdout.bin", EVIDENCE_BYTES_PER_STREAM)
     finally:
         os.close(directory)
@@ -309,11 +343,132 @@ def launch_crash(spec, packet, now, verify_executable, expires_unix):
     return result
 
 
+def synthetic_bindings(spec):
+    plan = spec["synthetic_plan"]
+    synthetic_plan_options(plan)
+    frozen = {role: {key: plan[role][key] for key in ("attempts", "body_bytes")}
+              for role in SYNTHETIC_COMMANDS}
+    evidence = {}
+    paths = [spec[key] for key in ("registration_directory", "trial_directory", "allocation_directory")]
+    inputs = {os.path.dirname(spec[key]) for key in ("binary", "sas_file")}
+    identities = set()
+    for role in SYNTHETIC_COMMANDS:
+        settings = spec if role == "write" else plan[role]
+        journal_and_evidence = [settings[key] for key in ("journal_directory", "evidence_directory")]
+        require(all(isinstance(path, str) and os.path.isabs(path) and os.path.normpath(path) == path
+                    and path not in inputs for path in journal_and_evidence), "invalid synthetic phase directory")
+        journal, output = map(pin_empty_journal, journal_and_evidence)
+        paths.extend(journal_and_evidence)
+        identities.update((binding["device"], binding["inode"]) for binding in (journal, output))
+        frozen[role + "_journal"], evidence[role] = journal, output
+    require(len(identities) == 2 * len(SYNTHETIC_COMMANDS), "synthetic phase directories must be separate")
+    require(len(set(map(os.path.realpath, paths))) == len(paths), "synthetic phase directories must be separate")
+    return frozen, evidence
+
+
+def verify_phase_directory(binding):
+    directory = pinned_directory(binding["directory"])
+    try:
+        info = os.fstat(directory)
+        require((info.st_dev, info.st_ino) == (binding["device"], binding["inode"]),
+                "synthetic phase directory changed")
+    finally:
+        os.close(directory)
+
+
+def launch_synthetic(spec, packet, now, verify_executable, frozen, evidence, remaining):
+    writer = json.loads(packet)
+    expires = writer["expires_unix"]
+    deadline = time.monotonic() + remaining
+
+    def phase_time():
+        seconds = min(deadline - time.monotonic(), expires - now().timestamp())
+        require(0 < seconds <= spec["timeout"], "synthetic phase handoff expired")
+        return seconds
+
+    def journal_fields(binding):
+        return {f"journal_{key}": binding[key] for key in ("directory", "device", "inode")}
+
+    binding = frozen["write_journal"]
+    require(writer.get("version") == 7 and writer.get("synthetic_role") == "write"
+            and writer.get("synthetic_plan") == frozen
+            and not {"role", "copy", "crash", "synthetic", "proof_sha256"}.intersection(writer)
+            and all(writer.get(key) == value for key, value in journal_fields(binding).items()),
+            "synthetic writer handoff differs from selection")
+    result = {"measurement": {"state": "inconclusive"}}
+    measurements = {}
+
+    def run(role, payload):
+        binding = frozen[role + "_journal"]
+        stdout_binding = evidence[role]
+        journal, stdout = binding["directory"], stdout_binding["directory"]
+
+        def check_directories():
+            verify_phase_directory(binding)
+            verify_phase_directory(stdout_binding)
+
+        def verify_phase():
+            verify_executable()
+            check_directories()
+            phase_time()
+
+        phase_timeout = phase_time()
+        check_directories()
+        observed = supervise(journal, spec["run_id"], [spec["binary"], SYNTHETIC_COMMANDS[role]], phase_timeout,
+                             evidence_directory=stdout, evidence_limit=EVIDENCE_BYTES_PER_STREAM, handoff=payload,
+                             verify_executable=verify_phase, absolute_deadline=deadline)
+        result[role] = observed
+        require(observed["process"] == {"state": "exited", "returncode": 0},
+                "synthetic worker did not exit cleanly")
+        output = captured_stdout(observed, stdout, stdout_binding)
+        check_directories()
+        phase_time()
+        totals = (synthetic_write_measurement(output, phase_timeout) if role == "write"
+                  else validate_reader_output(output, role, phase_timeout))
+        quota = frozen[role]
+        require(totals["http_attempts"] <= quota["attempts"]
+                and totals["request_body_declared_bytes"] <= quota["body_bytes"],
+                "synthetic HTTP evidence exceeds phase quota")
+        attempts = observed["journal"].get("attempts")
+        state = "unresolved" if attempts else "no_unresolved_observed"
+        require(observed["journal"].get("state") == state and observed["journal"].get("files") == 1
+                and type(attempts) is int and attempts == observed["journal"].get("unresolved")
+                and totals["known_mutation_attempts"] <= attempts <= totals["http_attempts"],
+                "synthetic journal does not cover the observed mutations")
+        measurements[role] = {**totals, "stdout_sha256": hashlib.sha256(output).hexdigest()}
+        return observed, output
+
+    try:
+        observed, output = run("write", packet)
+        phase_time()
+        readers = seal_synthetic_readers(packet, observed, output, now)
+        require(set(readers) == {"delta", "history"}, "incomplete synthetic reader handoffs")
+        grants = {role: json.loads(payload) for role, payload in readers.items()}
+        proof = grants["delta"].get("proof_sha256")
+        require(isinstance(proof, str) and re.fullmatch(r"[0-9a-f]{64}", proof),
+                "invalid synthetic reader proof")
+        for role, grant in grants.items():
+            require(grant == {**writer, "synthetic_role": role, "proof_sha256": proof,
+                              **journal_fields(frozen[role + "_journal"])},
+                    "synthetic reader handoff differs from selection")
+        for role in ("delta", "history"):
+            run(role, readers[role])
+        phase_time()
+    except (Inconclusive, Refused, OSError, ValueError, TypeError, KeyError):
+        return result
+    result["measurement"] = {"state": "observed", "phases": measurements}
+    return result
+
+
 def launch(spec, now):
-    require(isinstance(spec, dict) and set(spec) in (FIELDS, FIELDS | {"copy"}, FIELDS | {"crash"}, FIELDS | {"synthetic"}),
+    require(isinstance(spec, dict) and (set(spec) == FIELDS or
+            any(set(spec) == FIELDS | {mode} for mode in ("copy", "crash", "synthetic", "synthetic_plan"))),
             "invalid Azure launch specification")
     layout = "copy" in spec
     synthetic = "synthetic" in spec
+    paired = "synthetic_plan" in spec
+    if paired:
+        frozen, evidence = synthetic_bindings(spec)
     require(not synthetic or spec["synthetic"] == "paired-write", "invalid synthetic workload")
     if layout:
         copy_directory, copy_cap = layout_copy_options(spec["copy"], spec["run_id"])
@@ -346,9 +501,10 @@ def launch(spec, now):
     require(binary_identity(binary, expected) == original, "probe binary changed after admission")
     packet = issue_grant(prepared, journal_directory=spec["journal_directory"], sas_file=spec["sas_file"],
                          binary_sha256=expected, budget=spec["budget"], now=now,
-                         **{name: spec[name] for name in ("copy", "crash", "synthetic") if name in spec})
+                         **{name: spec[name] for name in ("copy", "crash", "synthetic", "synthetic_plan") if name in spec})
     grant = json.loads(packet)
     expires_unix = grant["expires_unix"]
+    require((grant.get("version") == 7) == paired, "synthetic grant differs from selection")
     if synthetic:
         require(grant.get("version") == 6 and grant.get("synthetic") == spec["synthetic"]
                 and "copy" not in grant and "crash" not in grant, "synthetic grant differs from selection")
@@ -364,6 +520,8 @@ def launch(spec, now):
         require(now().timestamp() < expires_unix, "worker handoff expired before launch")
     remaining = expires_unix - now().timestamp()
     require(0 < remaining <= spec["timeout"], "worker handoff expired before launch")
+    if paired:
+        return launch_synthetic(spec, packet, now, verify_executable, frozen, evidence, remaining)
     if "crash" in spec:
         return launch_crash(spec, packet, now, verify_executable, expires_unix)
     if synthetic:

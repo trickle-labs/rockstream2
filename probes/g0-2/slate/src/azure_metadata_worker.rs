@@ -5,7 +5,7 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::PathBuf,
 };
@@ -34,6 +34,8 @@ struct Grant {
     copy: Option<CopyGrant>,
     crash: Option<CrashPlan>,
     synthetic: Option<SyntheticWorkload>,
+    synthetic_plan: Option<SyntheticPlan>,
+    synthetic_role: Option<SyntheticRole>,
     role: Option<CrashRole>,
     proof_sha256: Option<String>,
 }
@@ -43,6 +45,8 @@ pub(crate) enum Workload {
     Metadata,
     Layout,
     SyntheticWrite,
+    SyntheticDelta,
+    SyntheticHistory,
     CrashPublish,
     CrashRecover,
 }
@@ -55,6 +59,37 @@ enum SyntheticWorkload {
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+enum SyntheticRole {
+    Write,
+    Delta,
+    History,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct SyntheticPlan {
+    write: PhaseQuota,
+    delta: PhaseQuota,
+    history: PhaseQuota,
+    write_journal: JournalBinding,
+    delta_journal: JournalBinding,
+    history_journal: JournalBinding,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyntheticProof {
+    version: u8,
+    run_id: String,
+    worker_id: String,
+    returncode: i32,
+    stdout_sha256: String,
+    writer_grant_sha256: String,
+    journal_sha256: String,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 enum CrashRole {
     Publish,
     Recover,
@@ -63,8 +98,8 @@ enum CrashRole {
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct CrashPlan {
-    publish: CrashQuota,
-    recover: CrashQuota,
+    publish: PhaseQuota,
+    recover: PhaseQuota,
     publish_journal: JournalBinding,
     recover_journal: JournalBinding,
     point: Option<HybridPoint>,
@@ -86,7 +121,7 @@ pub(crate) enum CrashCase {
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
-struct CrashQuota {
+struct PhaseQuota {
     attempts: u64,
     body_bytes: u64,
 }
@@ -157,6 +192,7 @@ struct Preflight {
     copy: Option<CopyGrant>,
     crash: Option<CrashPlan>,
     synthetic: Option<SyntheticWorkload>,
+    synthetic_plan: Option<SyntheticPlan>,
 }
 
 #[derive(Deserialize)]
@@ -232,7 +268,8 @@ impl Workload {
             (self, version),
             (Self::Metadata, 2)
                 | (Self::Layout, 3)
-                | (Self::SyntheticWrite, 6)
+                | (Self::SyntheticWrite, 6 | 7)
+                | (Self::SyntheticDelta | Self::SyntheticHistory, 7)
                 | (Self::CrashPublish | Self::CrashRecover, 4 | 5)
         )
     }
@@ -241,7 +278,38 @@ impl Workload {
         match self {
             Self::CrashPublish => Some(CrashRole::Publish),
             Self::CrashRecover => Some(CrashRole::Recover),
-            Self::Metadata | Self::Layout | Self::SyntheticWrite => None,
+            Self::Metadata
+            | Self::Layout
+            | Self::SyntheticWrite
+            | Self::SyntheticDelta
+            | Self::SyntheticHistory => None,
+        }
+    }
+
+    fn synthetic_role(self, version: u8) -> Option<SyntheticRole> {
+        match (self, version) {
+            (Self::SyntheticWrite, 7) => Some(SyntheticRole::Write),
+            (Self::SyntheticDelta, 7) => Some(SyntheticRole::Delta),
+            (Self::SyntheticHistory, 7) => Some(SyntheticRole::History),
+            _ => None,
+        }
+    }
+
+    fn grant_stem(self) -> &'static str {
+        match self {
+            Self::CrashRecover => "recovery",
+            Self::SyntheticDelta => "synthetic-delta",
+            Self::SyntheticHistory => "synthetic-history",
+            _ => "grant",
+        }
+    }
+
+    fn claim_name(self) -> &'static str {
+        match self {
+            Self::CrashRecover => "claim-crash-recovery",
+            Self::SyntheticDelta => "claim-synthetic-delta",
+            Self::SyntheticHistory => "claim-synthetic-history",
+            _ => "claim-serialized",
         }
     }
 }
@@ -399,6 +467,132 @@ fn phase_limits(
     Ok(())
 }
 
+fn validate_synthetic_fields(bytes: &[u8], version: u8, preflight: bool) -> io::Result<()> {
+    let fields: serde_json::Value = decode(bytes)?;
+    let fields = fields.as_object().ok_or_else(refused)?;
+    if version == 7 {
+        if ["copy", "crash", "role", "synthetic"]
+            .iter()
+            .any(|name| fields.contains_key(*name))
+            || !fields.contains_key("synthetic_plan")
+            || (fields.contains_key("synthetic_role") == preflight)
+            || fields.contains_key("proof_sha256")
+                != matches!(
+                    fields
+                        .get("synthetic_role")
+                        .and_then(serde_json::Value::as_str),
+                    Some("delta" | "history")
+                )
+        {
+            return Err(refused());
+        }
+    } else if fields.contains_key("synthetic_plan") || fields.contains_key("synthetic_role") {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+fn synthetic_limits(
+    directory: &File,
+    grant: &Grant,
+    plan: &SyntheticPlan,
+    role: SyntheticRole,
+    limits: &mut Limits,
+) -> io::Result<()> {
+    let write = plan.write_journal.open()?;
+    let delta = plan.delta_journal.open()?;
+    let history = plan.history_journal.open()?;
+    let identities = [
+        plan.write_journal.identity(),
+        plan.delta_journal.identity(),
+        plan.history_journal.identity(),
+    ];
+    let quotas = [&plan.write, &plan.delta, &plan.history];
+    if identities
+        .iter()
+        .enumerate()
+        .any(|(index, value)| identities[..index].contains(value))
+        || identities.contains(&(grant.directory_device, grant.directory_inode))
+        // The fixed values bound direct fixture requests and publication bodies.
+        || plan.write.attempts < 133
+        || plan.write.body_bytes < 1154
+        || plan.delta.attempts < 116
+        || plan.history.attempts < 5
+        || quotas
+            .iter()
+            .any(|quota| quota.attempts == 0 || quota.body_bytes == 0)
+        || quotas
+            .iter()
+            .try_fold(0_u64, |sum, quota| sum.checked_add(quota.attempts))
+            .is_none_or(|sum| sum > limits.attempts)
+        || quotas
+            .iter()
+            .try_fold(0_u64, |sum, quota| sum.checked_add(quota.body_bytes))
+            .is_none_or(|sum| sum > limits.body_bytes)
+    {
+        return Err(refused());
+    }
+    let (quota, journal, held) = match role {
+        SyntheticRole::Write => (&plan.write, &plan.write_journal, &write),
+        SyntheticRole::Delta => (&plan.delta, &plan.delta_journal, &delta),
+        SyntheticRole::History => (&plan.history, &plan.history_journal, &history),
+    };
+    if journal.directory != grant.journal_directory
+        || journal.identity() != (grant.journal_device, grant.journal_inode)
+    {
+        return Err(refused());
+    }
+    for entry in rustix::fs::Dir::read_from(held)? {
+        if !matches!(entry?.file_name().to_bytes(), b"." | b"..") {
+            return Err(refused());
+        }
+    }
+    if role != SyntheticRole::Write {
+        let proof_bytes = read_private(
+            directory,
+            &format!("synthetic-proof-{}.json", grant.worker_id),
+            MAX_CONTROL_BYTES,
+        )?;
+        let proof: SyntheticProof = decode(&proof_bytes)?;
+        let original = read_private(
+            directory,
+            &format!("grant-{}.json", grant.worker_id),
+            MAX_CONTROL_BYTES,
+        )?;
+        let mut writer: Grant = decode(&original)?;
+        validate_synthetic_fields(&original, writer.version, false)?;
+        if grant.proof_sha256.as_ref() != Some(&digest(&proof_bytes))
+            || proof.version != 1
+            || proof.run_id != grant.run_id
+            || proof.worker_id != grant.worker_id
+            || proof.returncode != 0
+            || !sha256(&proof.stdout_sha256)
+            || proof.writer_grant_sha256 != digest(&original)
+            || proof.journal_sha256 != writer_journal(&write, &grant.run_id)?
+            || read_private(directory, "claim-serialized", 16)? != b"synthetic-write\n"
+            || writer.synthetic_role != Some(SyntheticRole::Write)
+            || writer.proof_sha256.is_some()
+            || writer.journal_directory != plan.write_journal.directory
+            || (writer.journal_device, writer.journal_inode) != plan.write_journal.identity()
+        {
+            return Err(refused());
+        }
+        writer.synthetic_role = Some(role);
+        writer.proof_sha256.clone_from(&grant.proof_sha256);
+        writer
+            .journal_directory
+            .clone_from(&grant.journal_directory);
+        writer.journal_device = grant.journal_device;
+        writer.journal_inode = grant.journal_inode;
+        if writer != *grant {
+            return Err(refused());
+        }
+    }
+    limits.attempts = quota.attempts;
+    limits.body_bytes = quota.body_bytes;
+    Ok(())
+}
+
 impl Worker {
     pub(crate) fn consume(
         reader: impl Read,
@@ -415,6 +609,8 @@ impl Worker {
     ) -> io::Result<Self> {
         let bytes = bounded(reader, MAX_CONTROL_BYTES)?;
         let grant: Grant = decode(&bytes)?;
+        validate_synthetic_fields(&bytes, grant.version, false)?;
+        let synthetic_role = workload.synthetic_role(grant.version);
         let run = run_uuid(&grant.run_id)?;
         let id = run_uuid(&grant.worker_id)?;
         let expires =
@@ -423,10 +619,17 @@ impl Worker {
         if !workload.accepts_version(grant.version)
             || grant.copy.is_some() != (workload == Workload::Layout)
             || grant.synthetic
-                != (workload == Workload::SyntheticWrite).then_some(SyntheticWorkload::PairedWrite)
+                != (grant.version == 6 && workload == Workload::SyntheticWrite)
+                    .then_some(SyntheticWorkload::PairedWrite)
+            || grant.synthetic_role != synthetic_role
+            || grant.synthetic_plan.is_some() != synthetic_role.is_some()
             || grant.role != workload.role()
             || grant.crash.is_some() != workload.role().is_some()
-            || grant.proof_sha256.is_some() != (workload == Workload::CrashRecover)
+            || grant.proof_sha256.is_some()
+                != matches!(
+                    workload,
+                    Workload::CrashRecover | Workload::SyntheticDelta | Workload::SyntheticHistory
+                )
             || !sha256(&grant.plan_sha256)
             || !sha256(&grant.sas_sha256)
             || !sha256(&grant.preflight_sha256)
@@ -443,7 +646,7 @@ impl Worker {
             (Some(plan), 5) if plan.recover_copy.is_some() => {
                 Some(CrashCase::Hybrid(plan.point.ok_or_else(refused)?))
             }
-            (None, 2 | 3 | 6) => None,
+            (None, 2 | 3 | 6 | 7) => None,
             _ => return Err(refused()),
         };
 
@@ -452,14 +655,7 @@ impl Worker {
         if (metadata.dev(), metadata.ino()) != (grant.directory_device, grant.directory_inode)
             || read_private(
                 &directory,
-                &format!(
-                    "{}-{id}.json",
-                    if workload == Workload::CrashRecover {
-                        "recovery"
-                    } else {
-                        "grant"
-                    }
-                ),
+                &format!("{}-{id}.json", workload.grant_stem()),
                 MAX_CONTROL_BYTES,
             )? != bytes
         {
@@ -489,7 +685,10 @@ impl Worker {
         let plan = read_private(&directory, "worker-plan.json", 32 * 1024)?;
         let frozen: Plan = decode(&plan)?;
         // The synthetic pair needs 99 direct PUTs and 34 verification GETs.
-        let min_attempts = if workload == Workload::SyntheticWrite {
+        let min_attempts = if matches!(
+            workload,
+            Workload::SyntheticWrite | Workload::SyntheticDelta | Workload::SyntheticHistory
+        ) {
             133
         } else {
             75
@@ -523,6 +722,7 @@ impl Worker {
         if format!("{:x}", Sha256::digest(&preflight_bytes)) != grant.preflight_sha256 {
             return Err(refused());
         }
+        validate_synthetic_fields(&preflight_bytes, grant.version, true)?;
         let preflight: Preflight = decode(&preflight_bytes)?;
         if preflight.run_id != grant.run_id
             || preflight.worker_id != grant.worker_id
@@ -531,6 +731,7 @@ impl Worker {
             || preflight.copy != grant.copy
             || preflight.crash != grant.crash
             || preflight.synthetic != grant.synthetic
+            || preflight.synthetic_plan != grant.synthetic_plan
             || !(1..25_000_000).contains(&preflight.estimated_total_micro_usd)
         {
             return Err(refused());
@@ -554,6 +755,9 @@ impl Worker {
         if let (Some(crash), Some(role)) = (&grant.crash, grant.role) {
             phase_limits(&directory, &grant, crash, role, &mut limits)?;
         }
+        if let (Some(plan), Some(role)) = (&grant.synthetic_plan, synthetic_role) {
+            synthetic_limits(&directory, &grant, plan, role, &mut limits)?;
+        }
         let token = SasToken::from_file(&grant.sas_file, now())?;
         let remaining: std::time::Duration = (expires - now()).try_into().map_err(|_| refused())?;
         if !token.matches_handoff(&grant.sas_sha256, expires) || remaining.is_zero() {
@@ -562,17 +766,14 @@ impl Worker {
         let deadline = std::time::Instant::now() + remaining;
         let mut claim = File::from(openat(
             &directory,
-            if workload == Workload::CrashRecover {
-                "claim-crash-recovery"
-            } else {
-                "claim-serialized"
-            },
+            workload.claim_name(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
         if workload == Workload::CrashPublish {
-            use std::io::Write;
             claim.write_all(b"publish\n")?;
+        } else if synthetic_role == Some(SyntheticRole::Write) {
+            claim.write_all(b"synthetic-write\n")?;
         }
         claim.sync_all()?;
         directory.sync_all()?;
@@ -768,6 +969,67 @@ pub(crate) mod tests {
             Worker::consume(bytes.as_slice(), || self.started, Workload::SyntheticWrite)
         }
 
+        pub(crate) fn install_synthetic_pair(&self) -> Value {
+            let mut grant = self.install_with_limits(90, 6144, 60 * 1024 * 1024, 2 * 1024 * 1024);
+            let create_journal = |name| {
+                let path = self.directory.join(name);
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&path)
+                    .unwrap();
+                let info = path.metadata().unwrap();
+                json!({"directory": path, "device": info.dev(), "inode": info.ino()})
+            };
+            let quota = json!({"attempts": 2048, "body_bytes": 20 * 1024 * 1024});
+            let synthetic = json!({
+                "write": quota, "delta": quota, "history": quota,
+                "write_journal": {"directory": grant["journal_directory"], "device": grant["journal_device"],
+                                  "inode": grant["journal_inode"]},
+                "delta_journal": create_journal("delta-journal"),
+                "history_journal": create_journal("history-journal"),
+            });
+            let name = format!("launch-{WORKER}.preflight.json");
+            let mut record: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&name)).unwrap())
+                    .unwrap();
+            record["version"] = json!(7);
+            record["synthetic_plan"] = synthetic.clone();
+            grant["version"] = json!(7);
+            grant["expires_unix"] = json!(self.started.unix_timestamp() + 60);
+            grant["synthetic_plan"] = synthetic;
+            grant["synthetic_role"] = json!("write");
+            grant["preflight_sha256"] = json!(digest(&self.json(&name, &record)));
+            grant
+        }
+
+        pub(crate) fn place_synthetic_pair(&self, grant: &Value, workload: Workload) -> Vec<u8> {
+            self.json(&format!("{}-{WORKER}.json", workload.grant_stem()), grant)
+        }
+
+        pub(crate) fn seal_synthetic_pair(
+            &self,
+            grant: &Value,
+            writer_digest: &str,
+            stdout_digest: &str,
+        ) -> [Value; 2] {
+            let original =
+                std::fs::read(self.directory.join(format!("grant-{WORKER}.json"))).unwrap();
+            let proof = self.json(&format!("synthetic-proof-{WORKER}.json"), &json!({
+                "version": 1, "run_id": RUN, "worker_id": WORKER, "returncode": 0,
+                "stdout_sha256": stdout_digest, "writer_grant_sha256": digest(&original), "journal_sha256": writer_digest,
+            }));
+            ["delta", "history"].map(|role| {
+                let mut reader = grant.clone();
+                reader["synthetic_role"] = json!(role);
+                reader["proof_sha256"] = json!(digest(&proof));
+                let journal = &grant["synthetic_plan"][format!("{role}_journal")];
+                reader["journal_directory"] = journal["directory"].clone();
+                reader["journal_device"] = journal["device"].clone();
+                reader["journal_inode"] = journal["inode"].clone();
+                reader
+            })
+        }
+
         fn install_crash(&self, recover_attempts: u64) -> Value {
             self.crash_fixture(35, recover_attempts, 512, self.install(60))
         }
@@ -898,6 +1160,134 @@ pub(crate) mod tests {
         "journal/3ff7f2ae-8664-414f-b960-cb70c8e470da-",
         "e2ce7768-d4b0-461b-b0f0-8b0db97c6f9c.jsonl"
     );
+
+    fn consume_pair(fixture: &Fixture, grant: &Value, workload: Workload) -> io::Result<Worker> {
+        let bytes = fixture.place_synthetic_pair(grant, workload);
+        Worker::consume(bytes.as_slice(), || fixture.started, workload)
+    }
+
+    #[test]
+    fn synthetic_pair_grants_are_role_bound_one_use_and_copy_free() {
+        let fixture = Fixture::new();
+        let grant = fixture.install_synthetic_pair();
+        assert!(consume_pair(&fixture, &grant, Workload::SyntheticDelta).is_err());
+        let writer = consume_pair(&fixture, &grant, Workload::SyntheticWrite).unwrap();
+        assert_eq!(writer.limits.attempts, 2048);
+        assert_eq!(writer.limits.body_bytes, 20 * 1024 * 1024);
+        assert!(writer.copy.is_none());
+        assert!(consume_pair(&fixture, &grant, Workload::SyntheticWrite).is_err());
+        assert_eq!(
+            std::fs::read(fixture.directory.join("claim-serialized")).unwrap(),
+            b"synthetic-write\n"
+        );
+        let writer_bytes = b"verified test journal\n";
+        fixture.write(JOURNAL, writer_bytes);
+        let [delta, history] = fixture.seal_synthetic_pair(
+            &grant,
+            &digest(writer_bytes),
+            &digest(b"test writer stdout"),
+        );
+        for (role, other, packet, name) in [
+            (
+                Workload::SyntheticDelta,
+                Workload::SyntheticHistory,
+                &delta,
+                "delta",
+            ),
+            (
+                Workload::SyntheticHistory,
+                Workload::SyntheticDelta,
+                &history,
+                "history",
+            ),
+        ] {
+            assert!(consume_pair(&fixture, packet, other).is_err());
+            let reader = consume_pair(&fixture, packet, role).unwrap();
+            assert_eq!(reader.limits.attempts, 2048);
+            assert_eq!(
+                reader.limits.response_bytes_per_attempt,
+                writer.limits.response_bytes_per_attempt
+            );
+            assert_eq!(reader.expires, writer.expires);
+            assert_eq!(
+                reader.journal_directory,
+                fixture.directory.join(format!("{name}-journal"))
+            );
+            assert!(reader.copy.is_none());
+            assert!(consume_pair(&fixture, packet, role).is_err());
+        }
+    }
+
+    #[test]
+    fn synthetic_reader_refuses_changed_proof_journal_or_original_packet_before_claim() {
+        let fixture = Fixture::new();
+        let grant = fixture.install_synthetic_pair();
+        consume_pair(&fixture, &grant, Workload::SyntheticWrite).unwrap();
+        let writer_bytes = b"journal as observed";
+        fixture.write(JOURNAL, writer_bytes);
+        let [delta, _] = fixture.seal_synthetic_pair(&grant, &digest(writer_bytes), "malformed");
+        assert!(consume_pair(&fixture, &delta, Workload::SyntheticDelta).is_err());
+        let [delta, _] =
+            fixture.seal_synthetic_pair(&grant, &digest(writer_bytes), &digest(b"captured stdout"));
+        fixture.write(JOURNAL, b"replaced journal");
+        assert!(consume_pair(&fixture, &delta, Workload::SyntheticDelta).is_err());
+        fixture.write(JOURNAL, writer_bytes);
+        let mut changed = grant.clone();
+        changed["expires_unix"] = json!(fixture.started.unix_timestamp() + 61);
+        fixture.place_synthetic_pair(&changed, Workload::SyntheticWrite);
+        assert!(consume_pair(&fixture, &delta, Workload::SyntheticDelta).is_err());
+        fixture.place_synthetic_pair(&grant, Workload::SyntheticWrite);
+        let mut swapped = delta.clone();
+        for field in ["directory", "device", "inode"] {
+            swapped[format!("journal_{field}")] =
+                grant["synthetic_plan"]["history_journal"][field].clone();
+        }
+        assert!(consume_pair(&fixture, &swapped, Workload::SyntheticDelta).is_err());
+        assert!(!fixture.directory.join("claim-synthetic-delta").exists());
+        assert!(consume_pair(&fixture, &delta, Workload::SyntheticDelta).is_ok());
+    }
+
+    #[test]
+    fn synthetic_pair_refuses_oversized_quota_alias_and_explicit_foreign_capability() {
+        let fixture = Fixture::new();
+        let original = fixture.install_synthetic_pair();
+        let name = format!("launch-{WORKER}.preflight.json");
+        let mut archive: Value =
+            serde_json::from_slice(&std::fs::read(fixture.directory.join(&name)).unwrap()).unwrap();
+        for defect in [
+            "low-write",
+            "low-write-bytes",
+            "low-delta",
+            "low-history",
+            "too-many",
+            "sum-overflow",
+            "zero-body",
+            "alias",
+            "foreign-capability",
+        ] {
+            let mut grant = original.clone();
+            let plan = &mut grant["synthetic_plan"];
+            match defect {
+                "low-write" => plan["write"]["attempts"] = json!(132),
+                "low-write-bytes" => plan["write"]["body_bytes"] = json!(1153),
+                "low-delta" => plan["delta"]["attempts"] = json!(115),
+                "low-history" => plan["history"]["attempts"] = json!(4),
+                "too-many" => plan["delta"]["attempts"] = json!(2049),
+                "sum-overflow" => plan["delta"]["attempts"] = json!(u64::MAX),
+                "zero-body" => plan["history"]["body_bytes"] = json!(0),
+                "alias" => plan["delta_journal"] = plan["history_journal"].clone(),
+                "foreign-capability" => grant["copy"] = Value::Null,
+                _ => unreachable!(),
+            }
+            archive["synthetic_plan"] = grant["synthetic_plan"].clone();
+            grant["preflight_sha256"] = json!(digest(&fixture.json(&name, &archive)));
+            assert!(
+                consume_pair(&fixture, &grant, Workload::SyntheticWrite).is_err(),
+                "accepted {defect}"
+            );
+            fixture.unclaimed();
+        }
+    }
 
     #[test]
     fn crash_grant_includes_only_the_frozen_quota_for_each_one_use_phase() {

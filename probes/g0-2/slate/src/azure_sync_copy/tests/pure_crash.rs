@@ -1,9 +1,9 @@
-//! Two real worker processes share a persisted test-only Blob service.
+//! Real worker processes share a persisted test-only Blob service.
 use super::{http_date, Backend, Blob, Connector, Fixture};
 use crate::{
     azure_metadata_worker::{CrashCase, HybridPoint, Worker, Workload},
     http_metrics::HttpMetrics,
-    run_crash_worker, store_from_env,
+    run_crash_worker, run_synthetic_worker, store_from_env,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -22,7 +22,7 @@ use std::{
 const PHASE: &str = "ROCKSTREAM_G02_FAKE_CRASH_PHASE";
 const STATE: &str = "ROCKSTREAM_G02_FAKE_CRASH_STATE";
 const CHILD: &str = "azure_sync_copy::tests::checkpoint_clone::pure_crash::fake_crash_worker_child";
-const MAX_STDOUT: u64 = 8192;
+const MAX_STDOUT: u64 = 16384;
 const READY: &[u8] = b"READY\n";
 const PURE_ROOT: &str = "pure-w1g-post-crash/pure-history/root";
 const HYBRID_ROOT: &str = "hybrid-w1g-crash/root";
@@ -44,16 +44,22 @@ fn fake_crash_worker_child() {
     let phase = match role.as_str() {
         "publish" => Workload::CrashPublish,
         "recover" => Workload::CrashRecover,
+        "synthetic-write" => Workload::SyntheticWrite,
+        "synthetic-delta" => Workload::SyntheticDelta,
+        "synthetic-history" => Workload::SyntheticHistory,
         _ => panic!("unknown test worker phase"),
     };
     let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, phase).unwrap();
-    let case = worker.crash_case.unwrap();
-    let namespace = match case {
+    let case = worker.crash_case;
+    let namespace = case.map(|case| match case {
         CrashCase::Pure => "pure-w1g-post-crash",
         CrashCase::Hybrid(_) => "hybrid-w1g-crash",
-    };
+    });
     let state = std::path::PathBuf::from(std::env::var_os(STATE).unwrap());
-    let blobs = if phase == Workload::CrashRecover {
+    let blobs = if matches!(
+        phase,
+        Workload::CrashRecover | Workload::SyntheticDelta | Workload::SyntheticHistory
+    ) {
         serde_json::from_slice(&fs::read(&state).unwrap()).unwrap()
     } else {
         assert!(!state.exists());
@@ -69,8 +75,13 @@ fn fake_crash_worker_child() {
         container: worker.container.clone(),
         last_modified: http_date(),
         crash_state: Some(state),
-        crash_namespace: Some(namespace),
-        synthetic: false,
+        crash_namespace: namespace,
+        synthetic_layout: match phase {
+            Workload::SyntheticWrite => Some("write"),
+            Workload::SyntheticDelta => Some("delta"),
+            Workload::SyntheticHistory => Some("history"),
+            _ => None,
+        },
     };
     let deadline = worker.deadline;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
@@ -84,14 +95,17 @@ fn fake_crash_worker_child() {
             Some(Arc::new(fake)),
         )
         .unwrap();
-        tokio::time::timeout_at(
-            tokio::time::Instant::from_std(deadline),
-            run_crash_worker(store, phase, case, fatal, &metrics),
-        )
+        tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+            if let Some(case) = case {
+                run_crash_worker(store, phase, case, fatal, &metrics).await
+            } else {
+                run_synthetic_worker(store, phase, &metrics).await
+            }
+        })
         .await
         .expect("test crash worker deadline elapsed")
         .unwrap();
-        if matches!(case, CrashCase::Hybrid(_)) {
+        if matches!(case, Some(CrashCase::Hybrid(_))) {
             let classes = metrics.class_snapshot();
             assert!(classes[0].attempts > 0 && classes[3].attempts > 0);
             // The cut-2 All checkpoint for this fixture has no WAL blobs to copy.
@@ -379,5 +393,57 @@ fn exercise_hybrid(point: HybridPoint) {
 fn admitted_hybrid_w1g_crashes_reopen_after_real_sigkill() {
     for point in [HybridPoint::AfterCas, HybridPoint::MidApply] {
         exercise_hybrid(point);
+    }
+}
+
+#[test]
+fn admitted_synthetic_pair_uses_two_fresh_reader_processes() {
+    let fixture = Fixture::new();
+    let grant = fixture.install_synthetic_pair();
+    let state = fixture.directory().join("synthetic-fake-blobs.json");
+    let run_phase = |role: &str, grant: &Value, workload| {
+        let packet = fixture.place_synthetic_pair(grant, workload);
+        let output = spawn(role, &packet, &state).wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{role} failed: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stdout = recovery_records(&output.stdout).concat();
+        let path = Path::new(grant["journal_directory"].as_str().unwrap());
+        let journals = fs::read_dir(path)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(journals.len(), 1);
+        let journal = fs::read(journals[0].path()).unwrap();
+        let attempts = journal
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+            .filter(|row| row["event"] == "dispatch")
+            .count();
+        print!("{}", std::str::from_utf8(&stdout).unwrap());
+        println!("FAKE-SYNTHETIC-PAIR role={role} journal_attempts={attempts}");
+        (stdout, digest(&journal))
+    };
+
+    let (stdout, writer_journal) = run_phase("synthetic-write", &grant, Workload::SyntheticWrite);
+    assert_eq!(stdout.split(|byte| *byte == b'\n').count(), 39);
+    let [delta, history] = fixture.seal_synthetic_pair(&grant, &writer_journal, &digest(&stdout));
+    for (role, layout, reader, workload) in [
+        ("synthetic-delta", "delta", delta, Workload::SyntheticDelta),
+        (
+            "synthetic-history",
+            "history",
+            history,
+            Workload::SyntheticHistory,
+        ),
+    ] {
+        let (stdout, _) = run_phase(role, &reader, workload);
+        assert_eq!(stdout.split(|byte| *byte == b'\n').count(), 20);
+        assert!(stdout.starts_with(
+            format!("PAIRED-READ layout={layout} root=32 retained=32 queries=4 ").as_bytes()
+        ));
     }
 }

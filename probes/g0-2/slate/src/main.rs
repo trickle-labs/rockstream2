@@ -464,6 +464,24 @@ async fn run_crash_worker(
     Ok(())
 }
 
+async fn run_synthetic_worker(
+    store: Arc<dyn ObjectStore>,
+    workload: azure_metadata_worker::Workload,
+    metrics: &http_metrics::HttpMetrics,
+) -> Result<(), Box<dyn Error>> {
+    use azure_metadata_worker::Workload;
+    match workload {
+        Workload::SyntheticWrite => {
+            let report = synthetic::guarded_paired_write(store, metrics).await?;
+            io::stdout().lock().write_all(report.as_bytes())?;
+            Ok(())
+        }
+        Workload::SyntheticDelta => synthetic::paired_read(store, "delta", metrics).await,
+        Workload::SyntheticHistory => synthetic::paired_read(store, "history", metrics).await,
+        _ => Err("invalid synthetic worker phase".into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
@@ -475,6 +493,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "azure-serialized-worker" => Some(Workload::Metadata),
         "azure-layout-worker" => Some(Workload::Layout),
         "azure-synthetic-write-worker" => Some(Workload::SyntheticWrite),
+        "azure-synthetic-delta-reader" => Some(Workload::SyntheticDelta),
+        "azure-synthetic-history-reader" => Some(Workload::SyntheticHistory),
         "azure-crash-publish-worker" => Some(Workload::CrashPublish),
         "azure-crash-recover-worker" => Some(Workload::CrashRecover),
         _ => None,
@@ -524,10 +544,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     io::stdout().lock().write_all(report.as_bytes())?;
                     Ok(())
                 }
-                Workload::SyntheticWrite => {
-                    let report = synthetic::guarded_paired_write(store, &http_metrics).await?;
-                    io::stdout().lock().write_all(report.as_bytes())?;
-                    Ok(())
+                Workload::SyntheticWrite
+                | Workload::SyntheticDelta
+                | Workload::SyntheticHistory => {
+                    run_synthetic_worker(store, workload, &http_metrics).await
                 }
                 Workload::CrashPublish | Workload::CrashRecover => {
                     run_crash_worker(

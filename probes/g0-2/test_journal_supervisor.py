@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 import stat
@@ -9,7 +10,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from journal_supervisor import drain_evidence, handoff_matches, supervise
+from journal_supervisor import SYNTHETIC_COMMANDS, drain_evidence, handoff_matches, supervise
 
 
 class SupervisorTests(unittest.TestCase):
@@ -163,6 +164,44 @@ class SupervisorTests(unittest.TestCase):
                     self.assertEqual((evidence / "stdout.bin").read_bytes(), b"READY\n")
                     if sys.platform in ("darwin", "linux"):
                         self.assertGreater(result["resources"]["process"]["peak_rss_bytes"], 0)
+
+    def test_synthetic_pair_requires_exact_role_and_shared_absolute_deadline(self):
+        plan = {"version": 7, "synthetic_plan": {}, "synthetic_role": "delta",
+                "proof_sha256": "a" * 64}
+        packet = json.dumps(plan).encode()
+        argv = [sys.executable, SYNTHETIC_COMMANDS["delta"]]
+        self.assertTrue(handoff_matches(packet, argv[1]))
+        self.assertFalse(handoff_matches(packet, SYNTHETIC_COMMANDS["history"]))
+        for altered in ({**plan, "synthetic_role": "write"}, {**plan, "crash": {}},
+                        {key: value for key, value in plan.items() if key != "proof_sha256"}):
+            self.assertFalse(handoff_matches(json.dumps(altered).encode(), argv[1]))
+        with patch("journal_supervisor.subprocess.Popen") as spawn:
+            result = supervise(self.directory, self.run_id, argv, 1, handoff=packet,
+                               evidence_directory=self.directory, evidence_limit=1024,
+                               verify_executable=lambda: None)
+            self.assertEqual(result["journal"]["reason"], "invalid_deadline")
+            spawn.assert_not_called()
+
+    def test_clean_synthetic_writer_returns_stopped_journal_hash(self):
+        root = Path(self.directory)
+        journal, evidence = root / "journal", root / "evidence"
+        for path in (journal, evidence):
+            path.mkdir(mode=0o700)
+        probe = root / "probe"
+        journal_bytes = (json.dumps({"version": 1, "event": "run", "run_id": self.run_id}) + "\n").encode()
+        name = journal / f"{self.run_id}-{uuid.uuid4()}.jsonl"
+        probe.write_text(f"#!{sys.executable}\n"
+                         "import os\n"
+                         f"fd = os.open({str(name)!r}, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
+                         f"os.write(fd, {journal_bytes!r})\n"
+                         "os.close(fd)\n")
+        probe.chmod(0o700)
+        packet = b'{"version":7,"synthetic_plan":{},"synthetic_role":"write"}'
+        result = supervise(str(journal), self.run_id, [str(probe), SYNTHETIC_COMMANDS["write"]], 2,
+                           evidence_directory=str(evidence), evidence_limit=1024, handoff=packet,
+                           verify_executable=lambda: None, absolute_deadline=time.monotonic() + 2)
+        self.assertEqual(result["process"], {"state": "exited", "returncode": 0})
+        self.assertEqual(result["journal"].get("journal_sha256"), hashlib.sha256(journal_bytes).hexdigest())
 
     def test_nonempty_directory_and_missing_writer_are_distinct(self):
         sentinel = Path(self.directory) / "sentinel"
