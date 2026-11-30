@@ -437,7 +437,7 @@ fn phase_limits(
         || (grant.version == 9
             && (crash.publish.attempts < 104
                 || crash.publish.body_bytes < 1099
-                || crash.recover.attempts < 8))
+                || crash.recover.attempts < 13))
         || crash
             .publish
             .attempts
@@ -1817,7 +1817,7 @@ pub(crate) mod tests {
                 "old-version" => grant["version"] = json!(5),
                 "publish-attempts" => grant["crash"]["publish"]["attempts"] = json!(103),
                 "publish-body" => grant["crash"]["publish"]["body_bytes"] = json!(1098),
-                "recover-attempts" => grant["crash"]["recover"]["attempts"] = json!(7),
+                "recover-attempts" => grant["crash"]["recover"]["attempts"] = json!(12),
                 _ => unreachable!(),
             }
             record["version"] = grant["version"].clone();
@@ -1839,7 +1839,7 @@ pub(crate) mod tests {
         let mut grant = fixture.install_synthetic_crash_workload();
         grant["crash"]["publish"]["attempts"] = json!(104);
         grant["crash"]["publish"]["body_bytes"] = json!(1099);
-        grant["crash"]["recover"]["attempts"] = json!(8);
+        grant["crash"]["recover"]["attempts"] = json!(13);
         grant["crash"]["recover"]["body_bytes"] = json!(1);
         let name = format!("launch-{WORKER}.preflight.json");
         let mut record: Value =

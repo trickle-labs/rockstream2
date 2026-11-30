@@ -572,8 +572,10 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
                 attempts = int((kind == "get" and phase in ("restore", "verify")) or (kind == "put" and phase == "advance")
                                or (kind == "copy" and hybrid and phase == "restore"))
-                if synthetic and phase == "advance" and kind == "get":
+                if synthetic and phase == "advance" and kind in ("get", "put"):
                     attempts = 5
+                if synthetic and phase == "verify" and kind == "put":
+                    attempts = 1
                 sent = 4 if kind == "put" and phase == "advance" else 0
                 received = 3 if kind == "get" and phase == "verify" else 0
                 phase_attempts += attempts
@@ -594,7 +596,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
                   "request_body_declared_bytes": 4, "response_body_consumed_bytes": 3,
                   "known_mutation_attempts": 2 if hybrid else 1, "phases": phases}
         if synthetic:
-            totals["http_attempts"] = 8
+            totals.update(http_attempts=13, known_mutation_attempts=6)
             totals.update(resumed_cut=27, completed_cut=32, writable_value=37)
         return ("\n".join(rows) + "\n").encode(), totals
 
@@ -650,7 +652,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         recover_journal.mkdir(mode=0o700)
         recover_evidence.mkdir(mode=0o700)
         synthetic = point == "synthetic-replay"
-        limits = {"attempts": 10, "body_bytes": 64}
+        limits = {"attempts": 13 if synthetic else 10, "body_bytes": 64}
         publish_limits = {"attempts": 104, "body_bytes": 1099} if synthetic else limits
         self.spec["crash"] = {"publish": publish_limits, "recover": limits,
                               "journal_directory": str(recover_journal), "evidence_directory": str(recover_evidence)}
@@ -754,8 +756,8 @@ class AzureSerializedLaunchTests(unittest.TestCase):
 
     def test_synthetic_replay_recovery_rejects_bad_cut_value_copy_and_overreported_journal(self):
         output, totals = self.recovery_output(synthetic=True)
-        limits = {"recover": {"attempts": 10, "body_bytes": 8}, "point": "synthetic-replay"}
-        journal = {"state": "unresolved", "files": 1, "attempts": 1, "unresolved": 1}
+        limits = {"recover": {"attempts": 13, "body_bytes": 8}, "point": "synthetic-replay"}
+        journal = {"state": "unresolved", "files": 1, "attempts": 6, "unresolved": 6}
         self.assertEqual(validate_recovery_output(output, limits, journal, 1), totals)
         for before, after in ((b"resumed=27", b"resumed=26"), (b"completed=32", b"completed=33"),
                               (b"writable=37", b"writable=38"), (b"copied_logical_bytes=0", b"copied_logical_bytes=1"),
@@ -764,10 +766,19 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             with self.subTest(field=before), self.assertRaises(Inconclusive):
                 validate_recovery_output(output.replace(before, after, 1), limits, journal, 1)
         with self.assertRaisesRegex(Inconclusive, "journal does not cover"):
-            validate_recovery_output(output, limits, {**journal, "attempts": 9, "unresolved": 9}, 1)
+            validate_recovery_output(output, limits, {**journal, "attempts": 14, "unresolved": 14}, 1)
         with self.assertRaisesRegex(Inconclusive, "trailing delta reads"):
             validate_recovery_output(output.replace(b"attempts=5", b"attempts=4", 1).replace(
                 b"status_2xx=5", b"status_2xx=4", 1), limits, journal, 1)
+        for phase, required in (("advance", 5), ("verify", 1)):
+            prefix = f"RECOVERY {phase} HTTP_CLASS class=put attempts=".encode()
+            lines = output.splitlines(keepends=True)
+            index = next(index for index, line in enumerate(lines) if line.startswith(prefix))
+            lines[index] = lines[index].replace(prefix + str(required).encode(),
+                                                prefix + str(required - 1).encode()).replace(
+                f"status_2xx={required} ".encode(), f"status_2xx={required - 1} ".encode())
+            with self.subTest(phase=phase), self.assertRaisesRegex(Inconclusive, "writable verification PUTs"):
+                validate_recovery_output(b"".join(lines), limits, journal, 1)
 
     def test_hybrid_copy_alias_rejected_before_live_preparation(self):
         claims = self.root / self.run

@@ -330,6 +330,10 @@ def validate_recovery_output(output, crash, journal, timeout):
     if synthetic:
         require(all_rows["advance"]["get"]["status_2xx"] >= SYNTHETIC_CRASH_REPLAY_GETS,
                 "synthetic replay lacks all trailing delta reads")
+        # Each replay write waits for its WAL PUT before starting the next write.
+        require(all_rows["advance"]["put"]["status_2xx"] >= SYNTHETIC_CRASH_REPLAY_GETS
+                and all_rows["verify"]["put"]["status_2xx"] > 0,
+                "synthetic replay lacks durable advance or writable verification PUTs")
     copy_attempts = sum(all_rows[phase]["copy"]["attempts"] for phase in phases)
     copy_successes = sum(all_rows[phase]["copy"]["status_2xx"] for phase in phases)
     if hybrid:

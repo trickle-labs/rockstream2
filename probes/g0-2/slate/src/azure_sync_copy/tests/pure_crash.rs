@@ -170,7 +170,7 @@ fn spawn(role: &str, packet: &[u8], state: &Path) -> Child {
     child
 }
 
-fn kill_at_ready(mut child: Child) -> i32 {
+fn kill_at_ready(mut child: Child, ready_timeout: Duration) -> i32 {
     let (tx, rx) = mpsc::channel();
     let pipe = child.stdout.take().unwrap();
     let reader = thread::spawn(move || -> io::Result<()> {
@@ -182,7 +182,7 @@ fn kill_at_ready(mut child: Child) -> i32 {
             }
         }
     });
-    let deadline = Instant::now() + Duration::from_secs(15);
+    let deadline = Instant::now() + ready_timeout;
     let ready = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(line) if line == READY => break true,
@@ -196,7 +196,7 @@ fn kill_at_ready(mut child: Child) -> i32 {
     reader.join().unwrap().unwrap();
     assert!(
         ready && still_running && kill.is_ok(),
-        "publisher did not reach the armed stage"
+        "publisher did not reach the armed stage within {ready_timeout:?}"
     );
     assert!(
         rx.try_recv().is_err(),
@@ -340,7 +340,7 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
     let run = grant["run_id"].as_str().unwrap();
     let state = fixture.directory().join("fake-blobs.json");
     let original = fixture.place_crash(&grant, Workload::CrashPublish);
-    let exit = kill_at_ready(spawn("publish", &original, &state));
+    let exit = kill_at_ready(spawn("publish", &original, &state), Duration::from_secs(15));
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3);
     let root = format!("rockstream-g02-{run}/{PURE_ROOT}");
@@ -415,7 +415,7 @@ fn exercise_hybrid(point: HybridPoint) {
     let run = grant["run_id"].as_str().unwrap();
     let state = fixture.directory().join("hybrid-fake-blobs.json");
     let publish = fixture.place_crash(&grant, Workload::CrashPublish);
-    let exit = kill_at_ready(spawn("publish", &publish, &state));
+    let exit = kill_at_ready(spawn("publish", &publish, &state), Duration::from_secs(15));
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4);
     let checkpoint = hybrid_root(&state, run, 3);
@@ -460,7 +460,9 @@ fn admitted_synthetic_replay_resumes_after_real_sigkill() {
     let run = grant["run_id"].as_str().unwrap();
     let state = fixture.directory().join("synthetic-replay-fake-blobs.json");
     let original = fixture.place_crash(&grant, Workload::CrashPublish);
-    let exit = kill_at_ready(spawn("publish", &original, &state));
+    // This publisher builds all 32 increments and fsyncs each fake
+    // mutation. Allow for parallel disk contention within the 60-second grant.
+    let exit = kill_at_ready(spawn("publish", &original, &state), Duration::from_secs(40));
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35);
     assert!(writer_attempts >= 67);

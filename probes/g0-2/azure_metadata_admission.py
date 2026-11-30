@@ -31,6 +31,7 @@ HYBRID_CRASH_POINTS = ("after-cas", "mid-apply")
 SYNTHETIC_CRASH_POINT = "synthetic-replay"
 SYNTHETIC_CRASH_DIRECT_PUTS = 67
 SYNTHETIC_CRASH_REPLAY_GETS = 5
+SYNTHETIC_CRASH_RECOVERY_MIN_ATTEMPTS = 13
 COLD_IDLE_SECONDS = 2
 COLD_PREPARE_MIN_BYTES = 980
 
@@ -218,10 +219,10 @@ def crash_options(crash, run_id):
                 and all(type(value) is int and 0 < value < 2**64 for value in limits.values()),
                 "invalid crash phase limits")
     if version == 9:
-        # 67 direct PUTs, 33 verification GETs, 1 root GET and 3 replay GETs through cut 27.
+        # Publish has 67 direct PUTs and 37 GETs. Recovery has 7 GETs and 6 serial durable WAL writes.
         require(crash["publish"]["attempts"] >= SYNTHETIC_CRASH_DIRECT_PUTS + 37
                 and crash["publish"]["body_bytes"] >= 1099
-                and crash["recover"]["attempts"] >= SYNTHETIC_CRASH_REPLAY_GETS + 3,
+                and crash["recover"]["attempts"] >= SYNTHETIC_CRASH_RECOVERY_MIN_ATTEMPTS,
                 "synthetic crash allotments cannot fit direct requests")
     for name in ("journal_directory", "evidence_directory"):
         path = crash[name]

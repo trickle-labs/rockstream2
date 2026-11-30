@@ -498,7 +498,7 @@ class MetadataAdmissionTests(unittest.TestCase):
         prepared = self.prepare()
         claims = Path(self.directory(CURRENT))
         options = {"directory": str(claims), "max_bytes": 4096}
-        crash = {"publish": {"attempts": 104, "body_bytes": 1099}, "recover": {"attempts": 20, "body_bytes": 112},
+        crash = {"publish": {"attempts": 104, "body_bytes": 1099}, "recover": {"attempts": 13, "body_bytes": 112},
                  "journal_directory": self.directory("recover-journal"),
                  "evidence_directory": self.directory("recover-evidence"),
                  "point": "synthetic-replay", "publish_copy": options}
@@ -509,7 +509,7 @@ class MetadataAdmissionTests(unittest.TestCase):
             {**crash, "publish_copy": {**options, "max_bytes": 0}},
             {**crash, "journal_directory": str(claims)},
             {**crash, "recover": {"attempts": 21, "body_bytes": 112}},
-            {**crash, "recover": {"attempts": 7, "body_bytes": 112}},
+            {**crash, "recover": {"attempts": 12, "body_bytes": 112}},
             {**crash, "publish": {"attempts": 103, "body_bytes": 1099}},
             {**crash, "publish": {"attempts": 104, "body_bytes": 1098}},
         ):
