@@ -9,13 +9,14 @@ import os
 import re
 import stat
 import sys
+import time
 from types import SimpleNamespace
 
 from azure_cutoff_witness import private_bytes
 from azure_empty_group_watchdog import Refused
-from azure_metadata_admission import issue_grant, layout_copy_options, prepare
+from azure_metadata_admission import crash_options, issue_grant, layout_copy_options, prepare, seal_crash_recovery
 from azure_preflight import Inconclusive, read_json, require
-from journal_supervisor import supervise
+from journal_supervisor import CRASH_COMMANDS, supervise
 from silo_smoke import ordered_fields, unsigned_counter, validate_freshness_output, validate_serialized
 from watchdog_schedule import pinned_directory
 
@@ -127,8 +128,55 @@ def validate_layout_output(output, max_bytes):
     return sum(measurements[kind]["attempts"] for kind in ("put", "delete", "copy", "block", "blocklist"))
 
 
+def captured_stdout(result, path):
+    require(result.get("evidence", {}).get("state") == "complete", "worker evidence is incomplete")
+    directory = pinned_directory(path)
+    try:
+        output = private_bytes(directory, "stdout.bin", EVIDENCE_BYTES_PER_STREAM)
+    finally:
+        os.close(directory)
+    require(len(output) == result["evidence"]["stdout_bytes"], "worker evidence length changed")
+    return output
+
+
+def launch_crash(spec, packet, now, verify_executable, expires_unix):
+    crash = spec["crash"]
+    deadline = time.monotonic() + (expires_unix - now().timestamp())
+
+    def run(role, payload, journal, evidence):
+        remaining = min(deadline - time.monotonic(), expires_unix - now().timestamp())
+        require(0 < remaining <= spec["timeout"], "crash phase handoff expired")
+        return supervise(journal, spec["run_id"], [spec["binary"], CRASH_COMMANDS[role]], remaining,
+                         evidence_directory=evidence, evidence_limit=EVIDENCE_BYTES_PER_STREAM, handoff=payload,
+                         verify_executable=verify_executable, absolute_deadline=deadline)
+
+    result = {"publish": run("publish", packet, spec["journal_directory"], spec["evidence_directory"]),
+              "measurement": {"state": "inconclusive"}}
+    try:
+        published = result["publish"]
+        if published["process"]["state"] != "killed_at_ready":
+            return result
+        ready = captured_stdout(published, spec["evidence_directory"])
+        require(time.monotonic() < deadline, "crash deadline expired before recovery")
+        recovery = seal_crash_recovery(packet, published, ready, now)
+        recovered = run("recover", recovery, crash["journal_directory"], crash["evidence_directory"])
+        result["recover"] = recovered
+        if recovered["process"]["state"] != "exited":
+            return result
+        output = captured_stdout(recovered, crash["evidence_directory"])
+        journal = recovered["journal"]
+        require(output == b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n"
+                and journal.get("state") == "unresolved" and journal["files"] == 1
+                and 0 < journal["attempts"] == journal["unresolved"] <= crash["recover"]["attempts"],
+                "pure W1-G recovery evidence did not verify")
+        result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()}
+    except (Inconclusive, OSError, ValueError):
+        return result
+    return result
+
+
 def launch(spec, now):
-    require(isinstance(spec, dict) and set(spec) in (FIELDS, FIELDS | {"copy"}),
+    require(isinstance(spec, dict) and set(spec) in (FIELDS, FIELDS | {"copy"}, FIELDS | {"crash"}),
             "invalid Azure launch specification")
     layout = "copy" in spec
     if layout:
@@ -136,6 +184,14 @@ def launch(spec, now):
         require(os.path.realpath(copy_directory) not in {
             os.path.realpath(spec[name]) for name in ("trial_directory", "evidence_directory")
         }, "worker copy claims directory must be separate")
+    if "crash" in spec:
+        crash = spec["crash"]
+        crash_options(crash)
+        directories = [spec[name] for name in ("trial_directory", "registration_directory", "allocation_directory",
+                                                "journal_directory", "evidence_directory")]
+        directories += [crash["journal_directory"], crash["evidence_directory"]]
+        require(len(set(map(os.path.realpath, directories))) == len(directories),
+                "crash phase directories must be separate")
     binary = spec["binary"]
     expected = spec["binary_sha256"]
     original = binary_identity(binary, expected)
@@ -149,7 +205,7 @@ def launch(spec, now):
     require(binary_identity(binary, expected) == original, "probe binary changed after admission")
     packet = issue_grant(prepared, journal_directory=spec["journal_directory"], sas_file=spec["sas_file"],
                          binary_sha256=expected, budget=spec["budget"], now=now,
-                         **({"copy": spec["copy"]} if layout else {}))
+                         **{name: spec[name] for name in ("copy", "crash") if name in spec})
     expires_unix = json.loads(packet)["expires_unix"]
 
     def verify_executable():
@@ -157,6 +213,8 @@ def launch(spec, now):
         require(now().timestamp() < expires_unix, "worker handoff expired before launch")
     remaining = expires_unix - now().timestamp()
     require(0 < remaining <= spec["timeout"], "worker handoff expired before launch")
+    if "crash" in spec:
+        return launch_crash(spec, packet, now, verify_executable, expires_unix)
     command = "azure-layout-worker" if layout else "azure-serialized-worker"
     result = supervise(
         spec["journal_directory"], spec["run_id"], [binary, command], remaining,
@@ -166,12 +224,7 @@ def launch(spec, now):
     result["measurement"] = {"state": "inconclusive"}
     if result["process"]["state"] == "exited" and result.get("evidence", {}).get("state") == "complete":
         try:
-            directory = pinned_directory(spec["evidence_directory"])
-            try:
-                output = private_bytes(directory, "stdout.bin", EVIDENCE_BYTES_PER_STREAM)
-            finally:
-                os.close(directory)
-            require(len(output) == result["evidence"]["stdout_bytes"], "worker evidence length changed")
+            output = captured_stdout(result, spec["evidence_directory"])
             journal = result["journal"]
             require(journal.get("state") == "unresolved" and journal["files"] == 1
                     and journal["attempts"] == journal["unresolved"], "worker journal is incomplete")

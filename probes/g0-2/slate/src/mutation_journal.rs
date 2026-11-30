@@ -20,7 +20,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-const JOURNAL_BYTES_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const JOURNAL_BYTES_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct OneShotConnector(reqwest::Client);

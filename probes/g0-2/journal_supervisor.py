@@ -1,6 +1,7 @@
 """Observe one writer and its journal. Provider cleanup runs independently."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -13,12 +14,15 @@ import tempfile
 import time
 from contextlib import ExitStack
 
+from azure_cutoff_witness import private_bytes
 from azure_preflight import unique_object
-from journal_status import Inconclusive, inspect, uuid4
+from journal_status import MAX_FILE_BYTES, Inconclusive, inspect, journal_names, uuid4
 
 MAX_EVIDENCE_BYTES = 8 * 1024 * 1024
 MAX_HANDOFF_BYTES = 4096
 HANDOFF_COMMANDS = {2: "azure-serialized-worker", 3: "azure-layout-worker"}
+CRASH_COMMANDS = {"publish": "azure-crash-publish-worker", "recover": "azure-crash-recover-worker"}
+READY = b"READY\n"
 
 
 def handoff_matches(packet, command):
@@ -29,7 +33,12 @@ def handoff_matches(packet, command):
     if not isinstance(grant, dict) or type(grant.get("version")) is not int:
         return False
     version = grant["version"]
-    return HANDOFF_COMMANDS.get(version) == command and ("copy" in grant) == (version == 3)
+    if version == 4:
+        role = grant.get("role")
+        return (isinstance(role, str) and CRASH_COMMANDS.get(role) == command and "crash" in grant
+                and "copy" not in grant and ("proof_sha256" in grant) == (role == "recover"))
+    return (HANDOFF_COMMANDS.get(version) == command and ("copy" in grant) == (version == 3)
+            and "crash" not in grant and "role" not in grant)
 
 
 def empty_pinned(directory):
@@ -61,8 +70,10 @@ def prepare_evidence(directory, journal_identity, stack):
     return fd, identity, files
 
 
-def drain_evidence(child, files, limit, deadline):
+def drain_evidence(child, files, limit, deadline, kill_when_ready=False):
     counts = dict.fromkeys(files, 0)
+    stdout = bytearray()
+    killed = False
     with selectors.DefaultSelector() as selected:
         for stream in files:
             selected.register(getattr(child, stream), selectors.EVENT_READ, stream)
@@ -83,7 +94,16 @@ def drain_evidence(child, files, limit, deadline):
                 counts[stream] += len(saved)
                 if len(chunk) > room:
                     return "byte_limit_exceeded"
-    return None
+                if kill_when_ready and stream == "stdout":
+                    stdout.extend(chunk)
+                    if not READY.startswith(stdout):
+                        return "invalid_ready"
+                    if stdout == READY:
+                        if child.poll() is not None:
+                            return "invalid_ready"
+                        os.kill(child.pid, signal.SIGKILL)
+                        killed = True
+    return "ready_killed" if killed else None
 
 
 def evidence_bytes(directory, fd, identity, files, limit):
@@ -106,7 +126,8 @@ def evidence_bytes(directory, fd, identity, files, limit):
 
 
 def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
-              evidence_directory=None, evidence_limit=None, handoff=None, verify_executable=None):
+              evidence_directory=None, evidence_limit=None, handoff=None, verify_executable=None,
+              absolute_deadline=None):
     result = {
         "process": {"state": "not_started"},
         "journal": {"state": "not_inspected"},
@@ -131,13 +152,19 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
         result["journal"] = {"state": "inconclusive", "reason": "invalid_input"}
         return result
     if (handoff is None and (verify_executable is not None
-                             or len(argv) > 1 and argv[1] in HANDOFF_COMMANDS.values())) or (handoff is not None and (
+                             or len(argv) > 1 and argv[1] in (*HANDOFF_COMMANDS.values(), *CRASH_COMMANDS.values()))) or (handoff is not None and (
                                 not isinstance(handoff, bytes) or not callable(verify_executable)
                                 or not 0 < len(handoff) <= MAX_HANDOFF_BYTES
                                 or not capture or worker_limits is not None
                                 or len(argv) != 2 or not os.path.isabs(argv[0])
                                 or not handoff_matches(handoff, argv[1]))):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_handoff"}
+        return result
+    crash = handoff is not None and argv[1] in CRASH_COMMANDS.values()
+    kill_when_ready = crash and argv[1] == CRASH_COMMANDS["publish"]
+    if crash and (type(absolute_deadline) not in (float, int) or not math.isfinite(absolute_deadline)
+                  or absolute_deadline <= time.monotonic()):
+        result["journal"] = {"state": "inconclusive", "reason": "invalid_deadline"}
         return result
     try:
         fd, pinned = empty_pinned(directory)
@@ -170,6 +197,8 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
             sink = subprocess.PIPE if capture else subprocess.DEVNULL
             if verify_executable is not None:
                 verify_executable()
+            if crash and time.monotonic() >= absolute_deadline:
+                raise Inconclusive("crash deadline expired")
             child = subprocess.Popen(argv, stdin=source, stdout=sink, stderr=sink, env=env)
         except (Inconclusive, OSError, ValueError):
             if capture:
@@ -183,8 +212,10 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
                 stack.callback(child.stdout.close)
                 stack.callback(child.stderr.close)
                 deadline = time.monotonic() + timeout
-                stop_reason = drain_evidence(child, outputs, evidence_limit, deadline)
-                if stop_reason is None:
+                if crash:
+                    deadline = min(absolute_deadline, deadline)
+                stop_reason = drain_evidence(child, outputs, evidence_limit, deadline, kill_when_ready)
+                if stop_reason in (None, "ready_killed"):
                     code = child.wait(timeout=max(0, deadline - time.monotonic()))
             else:
                 code = child.wait(timeout=timeout)
@@ -194,7 +225,7 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
             if not capture:
                 raise
             stop_reason = "capture_failed"
-        if stop_reason is not None:
+        if stop_reason not in (None, "ready_killed"):
             if capture:
                 result["evidence"] = {"state": "inconclusive", "reason": stop_reason}
             try:
@@ -215,6 +246,8 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
                 state = "killed_after_timeout" if stop_reason == "timeout" else "killed_after_evidence_failure"
             else:
                 state = "failed"
+        elif stop_reason == "ready_killed" and code == -signal.SIGKILL:
+            state = "killed_at_ready"
         else:
             state = "exited" if code == 0 else "signaled" if code < 0 else "failed"
         if capture:
@@ -229,6 +262,9 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
             if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != pinned:
                 raise Inconclusive("directory binding changed")
             counts = inspect(fd, run_id)
+            if state == "killed_at_ready" and counts["files"] == 1:
+                [name] = journal_names(fd, run_id)
+                counts["journal_sha256"] = hashlib.sha256(private_bytes(fd, name, MAX_FILE_BYTES)).hexdigest()
             result["journal"] = {"state": "unresolved" if counts["unresolved"] else "no_unresolved_observed",
                                  **counts}
         except (OSError, Inconclusive):

@@ -14,7 +14,7 @@ use time::{Duration, OffsetDateTime};
 const MAX_CONTROL_BYTES: usize = 4096;
 const MAX_PREFLIGHT_BYTES: usize = 2_000_000 + MAX_CONTROL_BYTES;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct Grant {
     version: u8,
@@ -32,6 +32,60 @@ struct Grant {
     preflight_sha256: String,
     expires_unix: i64,
     copy: Option<CopyGrant>,
+    crash: Option<CrashPlan>,
+    role: Option<CrashRole>,
+    proof_sha256: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Workload {
+    Metadata,
+    Layout,
+    CrashPublish,
+    CrashRecover,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum CrashRole {
+    Publish,
+    Recover,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CrashPlan {
+    publish: CrashQuota,
+    recover: CrashQuota,
+    publish_journal: JournalBinding,
+    recover_journal: JournalBinding,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct CrashQuota {
+    attempts: u64,
+    body_bytes: u64,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct JournalBinding {
+    directory: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CrashProof {
+    version: u8,
+    run_id: String,
+    worker_id: String,
+    returncode: i32,
+    ready_sha256: String,
+    writer_grant_sha256: String,
+    journal_sha256: String,
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -78,6 +132,7 @@ struct Preflight {
     estimated_total_micro_usd: u64,
     version: Option<u8>,
     copy: Option<CopyGrant>,
+    crash: Option<CrashPlan>,
 }
 
 #[derive(Deserialize)]
@@ -146,19 +201,166 @@ fn sha256(value: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+impl Workload {
+    fn grant_version(self) -> u8 {
+        match self {
+            Self::Metadata => 2,
+            Self::Layout => 3,
+            Self::CrashPublish | Self::CrashRecover => 4,
+        }
+    }
+
+    fn role(self) -> Option<CrashRole> {
+        match self {
+            Self::CrashPublish => Some(CrashRole::Publish),
+            Self::CrashRecover => Some(CrashRole::Recover),
+            Self::Metadata | Self::Layout => None,
+        }
+    }
+}
+
+impl JournalBinding {
+    fn identity(&self) -> (u64, u64) {
+        (self.device, self.inode)
+    }
+
+    fn open(&self) -> io::Result<File> {
+        let directory = trusted_directory(&self.directory)?;
+        let info = directory.metadata()?;
+        if self.identity() != (info.dev(), info.ino()) {
+            return Err(refused());
+        }
+        Ok(directory)
+    }
+}
+
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn writer_journal(directory: &File, run: &str) -> io::Result<String> {
+    let prefix = format!("{run}-");
+    let mut file = None;
+    for entry in rustix::fs::Dir::read_from(directory)? {
+        let entry = entry?;
+        let name = entry.file_name().to_str().map_err(|_| refused())?;
+        if matches!(name, "." | "..") {
+            continue;
+        }
+        let nonce = name
+            .strip_prefix(&prefix)
+            .and_then(|name| name.strip_suffix(".jsonl"))
+            .ok_or_else(refused)?;
+        run_uuid(nonce)?;
+        if file.replace(name.to_owned()).is_some() {
+            return Err(refused());
+        }
+    }
+    let bytes = read_private(
+        directory,
+        &file.ok_or_else(refused)?,
+        crate::mutation_journal::JOURNAL_BYTES_LIMIT,
+    )?;
+    Ok(digest(&bytes))
+}
+
+fn phase_limits(
+    directory: &File,
+    grant: &Grant,
+    crash: &CrashPlan,
+    role: CrashRole,
+    limits: &mut Limits,
+) -> io::Result<()> {
+    let writer = crash.publish_journal.open()?;
+    let _recovery = crash.recover_journal.open()?;
+    let publish_identity = crash.publish_journal.identity();
+    let recover_identity = crash.recover_journal.identity();
+    if publish_identity == recover_identity
+        || [publish_identity, recover_identity]
+            .contains(&(grant.directory_device, grant.directory_inode))
+        || [&crash.publish, &crash.recover]
+            .iter()
+            .any(|quota| quota.attempts == 0 || quota.body_bytes == 0)
+        || crash
+            .publish
+            .attempts
+            .checked_add(crash.recover.attempts)
+            .is_none_or(|sum| sum > limits.attempts)
+        || crash
+            .publish
+            .body_bytes
+            .checked_add(crash.recover.body_bytes)
+            .is_none_or(|sum| sum > limits.body_bytes)
+    {
+        return Err(refused());
+    }
+    let (quota, journal) = match role {
+        CrashRole::Publish => (&crash.publish, &crash.publish_journal),
+        CrashRole::Recover => (&crash.recover, &crash.recover_journal),
+    };
+    if journal.directory != grant.journal_directory
+        || journal.identity() != (grant.journal_device, grant.journal_inode)
+    {
+        return Err(refused());
+    }
+    if role == CrashRole::Recover {
+        let proof_bytes = read_private(
+            directory,
+            &format!("crash-proof-{}.json", grant.worker_id),
+            MAX_CONTROL_BYTES,
+        )?;
+        let proof: CrashProof = decode(&proof_bytes)?;
+        let original = read_private(
+            directory,
+            &format!("grant-{}.json", grant.worker_id),
+            MAX_CONTROL_BYTES,
+        )?;
+        let mut publish: Grant = decode(&original)?;
+        if grant.proof_sha256.as_ref() != Some(&digest(&proof_bytes))
+            || proof.version != 1
+            || proof.run_id != grant.run_id
+            || proof.worker_id != grant.worker_id
+            || proof.returncode != -9
+            || proof.ready_sha256 != digest(b"READY\n")
+            || proof.writer_grant_sha256 != digest(&original)
+            || proof.journal_sha256 != writer_journal(&writer, &grant.run_id)?
+            || read_private(directory, "claim-serialized", 16)? != b"publish\n"
+            || publish.role != Some(CrashRole::Publish)
+            || publish.proof_sha256.is_some()
+            || publish.journal_directory != crash.publish_journal.directory
+            || (publish.journal_device, publish.journal_inode) != publish_identity
+        {
+            return Err(refused());
+        }
+        publish.role = Some(CrashRole::Recover);
+        publish.proof_sha256.clone_from(&grant.proof_sha256);
+        publish
+            .journal_directory
+            .clone_from(&grant.journal_directory);
+        publish.journal_device = grant.journal_device;
+        publish.journal_inode = grant.journal_inode;
+        if publish != *grant {
+            return Err(refused());
+        }
+    }
+    limits.attempts = quota.attempts;
+    limits.body_bytes = quota.body_bytes;
+    Ok(())
+}
+
 impl Worker {
     pub(crate) fn consume(
         reader: impl Read,
         now: impl Fn() -> OffsetDateTime,
-        layout: bool,
+        workload: Workload,
     ) -> io::Result<Self> {
-        Self::consume_inner(reader, now, layout).map_err(|_| refused())
+        Self::consume_inner(reader, now, workload).map_err(|_| refused())
     }
 
     fn consume_inner(
         reader: impl Read,
         now: impl Fn() -> OffsetDateTime,
-        layout: bool,
+        workload: Workload,
     ) -> io::Result<Self> {
         let bytes = bounded(reader, MAX_CONTROL_BYTES)?;
         let grant: Grant = decode(&bytes)?;
@@ -167,10 +369,12 @@ impl Worker {
         let expires =
             OffsetDateTime::from_unix_timestamp(grant.expires_unix).map_err(|_| refused())?;
         let started = now();
-        if !matches!(
-            (layout, grant.version, &grant.copy),
-            (false, 2, None) | (true, 3, Some(_))
-        ) || !sha256(&grant.plan_sha256)
+        if grant.version != workload.grant_version()
+            || grant.copy.is_some() != (workload == Workload::Layout)
+            || grant.role != workload.role()
+            || grant.crash.is_some() != workload.role().is_some()
+            || grant.proof_sha256.is_some() != (workload == Workload::CrashRecover)
+            || !sha256(&grant.plan_sha256)
             || !sha256(&grant.sas_sha256)
             || !sha256(&grant.preflight_sha256)
             || expires <= started
@@ -182,7 +386,18 @@ impl Worker {
         let directory = trusted_directory(&grant.allocation_directory)?;
         let metadata = directory.metadata()?;
         if (metadata.dev(), metadata.ino()) != (grant.directory_device, grant.directory_inode)
-            || read_private(&directory, &format!("grant-{id}.json"), MAX_CONTROL_BYTES)? != bytes
+            || read_private(
+                &directory,
+                &format!(
+                    "{}-{id}.json",
+                    if workload == Workload::CrashRecover {
+                        "recovery"
+                    } else {
+                        "grant"
+                    }
+                ),
+                MAX_CONTROL_BYTES,
+            )? != bytes
         {
             return Err(refused());
         }
@@ -206,7 +421,7 @@ impl Worker {
             &format!("worker-{id}.ticket"),
             MAX_CONTROL_BYTES,
         )?)?;
-        let limits = ticket.worker;
+        let mut limits = ticket.worker;
         let plan = read_private(&directory, "worker-plan.json", 32 * 1024)?;
         let frozen: Plan = decode(&plan)?;
         if format!("{:x}", Sha256::digest(&plan)) != grant.plan_sha256
@@ -242,8 +457,9 @@ impl Worker {
         if preflight.run_id != grant.run_id
             || preflight.worker_id != grant.worker_id
             || preflight.plan_sha256 != grant.plan_sha256
-            || preflight.version != layout.then_some(3)
+            || preflight.version != (workload != Workload::Metadata).then_some(grant.version)
             || preflight.copy != grant.copy
+            || preflight.crash != grant.crash
             || !(1..25_000_000).contains(&preflight.estimated_total_micro_usd)
         {
             return Err(refused());
@@ -267,18 +483,29 @@ impl Worker {
                 return Err(refused());
             }
         }
+        if let (Some(crash), Some(role)) = (&grant.crash, grant.role) {
+            phase_limits(&directory, &grant, crash, role, &mut limits)?;
+        }
         let token = SasToken::from_file(&grant.sas_file, now())?;
         let remaining: std::time::Duration = (expires - now()).try_into().map_err(|_| refused())?;
         if !token.matches_handoff(&grant.sas_sha256, expires) || remaining.is_zero() {
             return Err(refused());
         }
         let deadline = std::time::Instant::now() + remaining;
-        let claim = File::from(openat(
+        let mut claim = File::from(openat(
             &directory,
-            "claim-serialized",
+            if workload == Workload::CrashRecover {
+                "claim-crash-recovery"
+            } else {
+                "claim-serialized"
+            },
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::RUSR | Mode::WUSR,
         )?);
+        if workload == Workload::CrashPublish {
+            use std::io::Write;
+            claim.write_all(b"publish\n")?;
+        }
         claim.sync_all()?;
         directory.sync_all()?;
         Ok(Self {
@@ -409,7 +636,15 @@ pub(crate) mod tests {
 
         pub(crate) fn consume_as(&self, packet: &Value, layout: bool) -> io::Result<Worker> {
             let bytes = self.json(&format!("grant-{WORKER}.json"), packet);
-            Worker::consume(bytes.as_slice(), || self.started, layout)
+            Worker::consume(
+                bytes.as_slice(),
+                || self.started,
+                if layout {
+                    Workload::Layout
+                } else {
+                    Workload::Metadata
+                },
+            )
         }
 
         pub(crate) fn install_layout(&self) -> Value {
@@ -436,6 +671,98 @@ pub(crate) mod tests {
             grant
         }
 
+        fn install_crash(&self, recover_attempts: u64) -> Value {
+            self.crash_fixture(35, recover_attempts, 512, self.install(60))
+        }
+
+        pub(crate) fn install_crash_workload(&self) -> Value {
+            let grant = self.install_with_limits(60, 2048, 20 * 1024 * 1024, 2 * 1024 * 1024);
+            self.crash_fixture(1024, 1024, 10 * 1024 * 1024, grant)
+        }
+
+        pub(crate) fn directory(&self) -> &std::path::Path {
+            &self.directory
+        }
+
+        fn crash_fixture(
+            &self,
+            publish_attempts: u64,
+            recover_attempts: u64,
+            body_bytes: u64,
+            mut grant: Value,
+        ) -> Value {
+            let recover_journal = self.directory.join("recovery-journal");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&recover_journal)
+                .unwrap();
+            let info = recover_journal.metadata().unwrap();
+            let crash = json!({
+                "publish": {"attempts": publish_attempts, "body_bytes": body_bytes},
+                "recover": {"attempts": recover_attempts, "body_bytes": body_bytes},
+                "publish_journal": {
+                    "directory": grant["journal_directory"], "device": grant["journal_device"], "inode": grant["journal_inode"],
+                },
+                "recover_journal": {"directory": recover_journal, "device": info.dev(), "inode": info.ino()},
+            });
+            let name = format!("launch-{WORKER}.preflight.json");
+            let mut record: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&name)).unwrap())
+                    .unwrap();
+            record["version"] = json!(4);
+            record["crash"] = crash.clone();
+            grant["version"] = json!(4);
+            grant["crash"] = crash;
+            grant["role"] = json!("publish");
+            grant["preflight_sha256"] = json!(digest(&self.json(&name, &record)));
+            grant
+        }
+
+        fn seal_fake_crash(&self, grant: &Value, code: i32) -> Value {
+            self.write(JOURNAL, b"independently captured journal\n");
+            self.seal_observed_crash(grant, code, &digest(b"independently captured journal\n"))
+        }
+
+        pub(crate) fn seal_observed_crash(
+            &self,
+            grant: &Value,
+            code: i32,
+            journal_sha256: &str,
+        ) -> Value {
+            let original =
+                std::fs::read(self.directory.join(format!("grant-{WORKER}.json"))).unwrap();
+            let proof = self.json(
+                &format!("crash-proof-{WORKER}.json"),
+                &json!({
+                    "version":1, "run_id": RUN, "worker_id": WORKER, "returncode": code,
+                    "ready_sha256": digest(b"READY\n"), "writer_grant_sha256": digest(&original),
+                    "journal_sha256": journal_sha256,
+                }),
+            );
+            let mut recover = grant.clone();
+            recover["role"] = json!("recover");
+            recover["proof_sha256"] = json!(digest(&proof));
+            let journal = &grant["crash"]["recover_journal"];
+            recover["journal_directory"] = journal["directory"].clone();
+            recover["journal_device"] = journal["device"].clone();
+            recover["journal_inode"] = journal["inode"].clone();
+            recover
+        }
+
+        pub(crate) fn place_crash(&self, grant: &Value, phase: Workload) -> Vec<u8> {
+            let name = if phase == Workload::CrashRecover {
+                "recovery"
+            } else {
+                "grant"
+            };
+            self.json(&format!("{name}-{WORKER}.json"), grant)
+        }
+
+        fn consume_crash(&self, grant: &Value, phase: Workload) -> io::Result<Worker> {
+            let bytes = self.place_crash(grant, phase);
+            Worker::consume(bytes.as_slice(), || self.started, phase)
+        }
+
         fn unclaimed(&self) {
             assert!(!self.directory.join("claim-serialized").exists());
         }
@@ -445,6 +772,68 @@ pub(crate) mod tests {
         fn drop(&mut self) {
             std::fs::remove_dir_all(&self.directory).unwrap();
         }
+    }
+
+    const JOURNAL: &str = concat!(
+        "journal/3ff7f2ae-8664-414f-b960-cb70c8e470da-",
+        "e2ce7768-d4b0-461b-b0f0-8b0db97c6f9c.jsonl"
+    );
+
+    #[test]
+    fn crash_grant_includes_only_the_frozen_quota_for_each_one_use_phase() {
+        let fixture = Fixture::new();
+        let grant = fixture.install_crash(45);
+        let worker = fixture
+            .consume_crash(&grant, Workload::CrashPublish)
+            .unwrap();
+        assert_eq!(worker.limits.attempts, 35);
+        assert_eq!(worker.limits.body_bytes, 512);
+        assert!(fixture
+            .consume_crash(&grant, Workload::CrashPublish)
+            .is_err());
+        let recover = fixture.seal_fake_crash(&grant, -9);
+        let worker = fixture
+            .consume_crash(&recover, Workload::CrashRecover)
+            .unwrap();
+        assert_eq!(worker.limits.attempts, 45);
+        assert_eq!(worker.limits.body_bytes, 512);
+        assert!(fixture
+            .consume_crash(&recover, Workload::CrashRecover)
+            .is_err());
+    }
+
+    #[test]
+    fn crash_grant_rejects_overallocation_or_recovery_without_exact_predecessor() {
+        let fixture = Fixture::new();
+        let oversized = fixture.install_crash(46);
+        assert!(fixture
+            .consume_crash(&oversized, Workload::CrashPublish)
+            .is_err());
+        fixture.unclaimed();
+
+        let fixture = Fixture::new();
+        let grant = fixture.install_crash(45);
+        assert!(fixture
+            .consume_crash(&grant, Workload::CrashRecover)
+            .is_err());
+        fixture
+            .consume_crash(&grant, Workload::CrashPublish)
+            .unwrap();
+        let wrong_signal = fixture.seal_fake_crash(&grant, 0);
+        assert!(fixture
+            .consume_crash(&wrong_signal, Workload::CrashRecover)
+            .is_err());
+        let recover = fixture.seal_fake_crash(&grant, -9);
+        let mut later = recover.clone();
+        later["expires_unix"] = json!(fixture.started.unix_timestamp() + 50);
+        assert!(fixture
+            .consume_crash(&later, Workload::CrashRecover)
+            .is_err());
+        fixture.write(JOURNAL, b"changed after sealing");
+        assert!(fixture
+            .consume_crash(&recover, Workload::CrashRecover)
+            .is_err());
+        assert!(!fixture.directory.join("claim-crash-recovery").exists());
     }
 
     #[test]
@@ -605,11 +994,16 @@ pub(crate) mod tests {
         }
 
         let bytes = fixture.json(&format!("grant-{WORKER}.json"), &good);
-        assert!(Worker::consume(&bytes[..bytes.len() - 1], || fixture.started, false).is_err());
+        assert!(Worker::consume(
+            &bytes[..bytes.len() - 1],
+            || fixture.started,
+            Workload::Metadata
+        )
+        .is_err());
         assert!(Worker::consume(
             &b" ".repeat(MAX_CONTROL_BYTES + 1)[..],
             || fixture.started,
-            false
+            Workload::Metadata
         )
         .is_err());
 

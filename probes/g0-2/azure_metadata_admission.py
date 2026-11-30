@@ -1,4 +1,4 @@
-"""Owner-side evidence verification and a one-use grant for one serialized worker."""
+"""Verify owner evidence and reserve one admitted Azure probe run."""
 
 import datetime as dt
 import hashlib
@@ -186,7 +186,33 @@ def pin_layout_copy(copy, run_id, other_directories):
         os.close(directory)
 
 
-def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now, copy=None):
+def crash_options(crash):
+    require(isinstance(crash, dict)
+            and set(crash) == {"publish", "recover", "journal_directory", "evidence_directory"},
+            "invalid crash launch allotment")
+    for role in ("publish", "recover"):
+        limits = crash[role]
+        require(isinstance(limits, dict) and set(limits) == {"attempts", "body_bytes"}
+                and all(type(value) is int and 0 < value < 2**64 for value in limits.values()),
+                "invalid crash phase limits")
+    for name in ("journal_directory", "evidence_directory"):
+        path = crash[name]
+        require(isinstance(path, str) and os.path.isabs(path) and os.path.normpath(path) == path,
+                "invalid private crash directory")
+
+
+def pin_empty_journal(path):
+    directory = pinned_directory(path)
+    try:
+        with os.scandir(directory) as entries:
+            require(next(entries, None) is None, "worker journal directory must be empty")
+        info = os.fstat(directory)
+        return {"directory": path, "device": info.st_dev, "inode": info.st_ino}
+    finally:
+        os.close(directory)
+
+
+def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget, now, copy=None, crash=None):
     """Consume the run and worker and persist the exact preflight and grant."""
     require(isinstance(prepared, PreparedAdmission), "owner preparation unavailable")
     require(isinstance(binary_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", binary_sha256)
@@ -205,21 +231,29 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     require(expires < prepared.deadline, "current cleanup observation expired")
     expires_unix = int(expires.timestamp())
     sas = load_sas(sas_file, now(), dt.datetime.fromtimestamp(expires_unix, dt.timezone.utc), prepared.lifetime)
+    require(copy is None or crash is None, "copy and crash workers must be separate")
     with_directories = (prepared.registration_directory, allocation_directory, journal_directory)
+    if crash is not None:
+        crash_options(crash)
+        with_directories += (crash["journal_directory"], crash["evidence_directory"])
+        plan = read_plan(allocation_directory, prepared.run_id, worker_id, anchor)
+        limits = plan["workers"][0]
+        require(all(crash["publish"][name] + crash["recover"][name] <= limits[name]
+                    for name in ("attempts", "body_bytes")), "crash phases exceed worker allotment")
     require(len(set(map(os.path.realpath, with_directories))) == len(with_directories),
             "worker directories must be separate")
-    journal = pinned_directory(journal_directory)
-    try:
-        journal_info = os.fstat(journal)
-        with os.scandir(journal) as entries:
-            require(next(entries, None) is None, "worker journal directory must be empty")
-    finally:
-        os.close(journal)
-
-    bound_copy = pin_layout_copy(copy, prepared.run_id, with_directories) if copy is not None else None
-    layout = {"version": 3, "copy": bound_copy} if bound_copy is not None else {}
+    publish_journal = pin_empty_journal(journal_directory)
+    binding = {}
+    if copy is not None:
+        binding = {"version": 3, "copy": pin_layout_copy(copy, prepared.run_id, with_directories)}
+    if crash is not None:
+        binding = {"version": 4, "crash": {
+            "publish": crash["publish"], "recover": crash["recover"],
+            "publish_journal": publish_journal,
+            "recover_journal": pin_empty_journal(crash["journal_directory"]),
+        }}
     record = _encoded({
-        **layout,
+        **binding,
         "run_id": prepared.run_id, "worker_id": worker_id, "binary_sha256": binary_sha256,
         "plan_sha256": prepared.plan_sha256, "owner_plan_sha256": prepared.owner_plan_sha256,
         "registration_sha256": prepared.registration_sha256, "budget": budget, "budget_sha256": prepared.budget_sha256,
@@ -248,14 +282,20 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
         mark_launch_intent(allocation_directory, prepared.run_id, worker_id, anchor)
         reserve_worker(allocation_directory, prepared.run_id, worker_id, anchor, single_v2_worker=True)
         check_current()
-        if bound_copy is not None:
-            require(pin_layout_copy(copy, prepared.run_id, with_directories) == bound_copy,
+        if copy is not None:
+            require(pin_layout_copy(copy, prepared.run_id, with_directories) == binding["copy"],
                     "worker copy claims directory changed")
+        if crash is not None:
+            require(pin_empty_journal(journal_directory) == publish_journal
+                    and pin_empty_journal(crash["journal_directory"]) == binding["crash"]["recover_journal"],
+                    "worker crash journal directory changed")
         require(now().timestamp() < expires_unix, "worker grant expired before publication")
         payload = _encoded({
-            "version": 2, **layout, "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
+            "version": 2, **binding, **({"role": "publish"} if crash is not None else {}),
+            "run_id": prepared.run_id, "worker_id": worker_id, **anchor,
             "allocation_directory": allocation_directory, "journal_directory": journal_directory,
-            "journal_device": journal_info.st_dev, "journal_inode": journal_info.st_ino, "sas_file": sas_file,
+            "journal_device": publish_journal["device"], "journal_inode": publish_journal["inode"],
+            "sas_file": sas_file,
             "sas_sha256": digest(sas), "preflight_sha256": digest(record), "expires_unix": expires_unix,
         })
         require(len(payload) <= GRANT_BYTES, "worker grant exceeds size limit")
@@ -265,3 +305,41 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     finally:
         os.close(allocations)
     return payload
+
+
+def seal_crash_recovery(packet, observed, ready, now):
+    """Persist the successor handoff only for this supervisor's verified kill."""
+    grant = json_payload(packet)
+    worker_id = grant["worker_id"]
+    journal = observed["journal"]
+    require(grant["version"] == 4 and grant["role"] == "publish"
+            and observed["process"] == {"state": "killed_at_ready", "returncode": -9}
+            and observed.get("evidence", {}).get("state") == "complete"
+            and ready == b"READY\n" and observed["evidence"]["stdout_bytes"] == len(ready)
+            and journal.get("state") == "unresolved" and journal["files"] == 1
+            and 0 < journal["attempts"] == journal["unresolved"] <= grant["crash"]["publish"]["attempts"]
+            and re.fullmatch(r"[0-9a-f]{64}", journal.get("journal_sha256", "")),
+            "publisher kill evidence did not verify")
+    directory = pinned_directory(grant["allocation_directory"])
+    try:
+        meta = os.fstat(directory)
+        require((meta.st_dev, meta.st_ino) == (grant["directory_device"], grant["directory_inode"])
+                and private_bytes(directory, f"grant-{worker_id}.json", GRANT_BYTES) == packet,
+                "publisher handoff changed")
+        next_journal = grant["crash"]["recover_journal"]
+        require(pin_empty_journal(next_journal["directory"]) == next_journal,
+                "recovery journal directory changed")
+        proof = _encoded({"version": 1, "run_id": grant["run_id"], "worker_id": worker_id, "returncode": -9,
+                          "ready_sha256": digest(ready), "writer_grant_sha256": digest(packet),
+                          "journal_sha256": journal["journal_sha256"]})
+        recovery = _encoded({**grant, "role": "recover", "proof_sha256": digest(proof),
+                             "journal_directory": next_journal["directory"],
+                             "journal_device": next_journal["device"], "journal_inode": next_journal["inode"]})
+        require(len(recovery) <= GRANT_BYTES and now().timestamp() < grant["expires_unix"],
+                "recovery handoff expired or exceeds size limit")
+        _create(directory, f"crash-proof-{worker_id}.json", proof)
+        require(now().timestamp() < grant["expires_unix"], "recovery handoff expired")
+        _create(directory, f"recovery-{worker_id}.json", recovery)
+        return recovery
+    finally:
+        os.close(directory)

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import uuid
 
 from azure_preflight import Inconclusive
-from azure_serialized_launch import launch, validate_layout_output, validate_metadata_output
+from azure_serialized_launch import launch, launch_crash, validate_layout_output, validate_metadata_output
 import test_silo_smoke
 
 
@@ -152,6 +152,77 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         ):
             with self.subTest(changed=changed[-120:]), self.assertRaises((Inconclusive, ValueError)):
                 validate_layout_output(changed, 17)
+
+    def test_crash_launch_kills_real_publisher_then_seals_and_launches_recovery(self):
+        recover_journal = self.root / "recover-journal"
+        recover_evidence = self.root / "recover-evidence"
+        recover_journal.mkdir(mode=0o700)
+        recover_evidence.mkdir(mode=0o700)
+        limits = {"attempts": 10, "body_bytes": 64}
+        self.spec["crash"] = {"publish": limits, "recover": limits,
+                              "journal_directory": str(recover_journal), "evidence_directory": str(recover_evidence)}
+        bound_recover_journal = {"directory": str(recover_journal), "device": recover_journal.stat().st_dev,
+                                 "inode": recover_journal.stat().st_ino}
+        packet = json.dumps({**json.loads(self.packet), **self.spec["anchor"], "version": 4, "role": "publish",
+                             "run_id": self.run, "worker_id": self.worker,
+                             "allocation_directory": self.spec["allocation_directory"],
+                             "journal_directory": self.spec["journal_directory"],
+                             "crash": {"publish": limits, "recover": limits, "recover_journal": bound_recover_journal}},
+                            ).encode()
+        initial = Path(self.spec["allocation_directory"], f"grant-{self.worker}.json")
+        initial.write_bytes(packet)
+        initial.chmod(0o600)
+        recovery_stdout = b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n"
+        self.binary.write_text(
+            f"#!{sys.executable}\n"
+            "import hashlib, json, os, pathlib, sys, time, uuid\n"
+            "grant = json.load(sys.stdin)\n"
+            "role = grant['role']\n"
+            "assert sys.argv[1:] == ['azure-crash-' + role + '-worker']\n"
+            f"assert grant['expires_unix'] == {int(self.now.timestamp()) + 20}\n"
+            "root = pathlib.Path(grant['journal_directory'])\n"
+            "run = grant['run_id']\n"
+            "path = root / (run + '-' + str(uuid.uuid4()) + '.jsonl')\n"
+            "entry = str(uuid.uuid4())\n"
+            "with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'w') as journal:\n"
+            "    for record in [{'version':1,'event':'run','run_id':run}, {'version':1,'event':'dispatch',"
+            "'id':entry,'method':'PUT','path_sha256':'a'*64,'body_bytes':1}, {'version':1,'event':'outcome',"
+            "'id':entry,'state':'ambiguous','status':201}]: journal.write(json.dumps(record)+'\\n')\n"
+            "    journal.flush()\n"
+            "    os.fsync(journal.fileno())\n"
+            "if role == 'publish':\n"
+            "    os.write(1, b'READY\\n')\n"
+            "    time.sleep(10)\n"
+            "else:\n"
+            "    p = pathlib.Path(grant['allocation_directory']) / ('crash-proof-'+grant['worker_id']+'.json')\n"
+            "    assert hashlib.sha256(p.read_bytes()).hexdigest() == grant['proof_sha256']\n"
+            f"    os.write(1, {recovery_stdout!r})\n"
+        )
+        self.spec["binary_sha256"] = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+             patch("azure_serialized_launch.issue_grant", return_value=packet):
+            result = launch(self.spec, lambda: self.now)
+        self.assertEqual(result["publish"]["process"], {"state": "killed_at_ready", "returncode": -9})
+        self.assertEqual(result["recover"]["process"], {"state": "exited", "returncode": 0})
+        self.assertEqual(result["measurement"], {"state": "observed",
+                         "stdout_sha256": hashlib.sha256(recovery_stdout).hexdigest()})
+        self.assertEqual((recover_evidence / "stdout.bin").read_bytes(), recovery_stdout)
+
+    def test_crash_never_seals_after_incidental_kill_or_expired_budget(self):
+        failed = {"process": {"state": "signaled", "returncode": -9}}
+        ready = {"process": {"state": "killed_at_ready", "returncode": -9}}
+        self.spec["crash"] = {"journal_directory": "unused", "evidence_directory": "unused"}
+        expiry = int(self.now.timestamp()) + 20
+        for writer, clock in ((failed, (0, 0)), (ready, (0, 0, 21))):
+            with self.subTest(writer=writer), \
+                 patch("azure_serialized_launch.time.monotonic", side_effect=clock), \
+                 patch("azure_serialized_launch.supervise", return_value=writer) as spawn, \
+                 patch("azure_serialized_launch.captured_stdout", return_value=b"READY\n"), \
+                 patch("azure_serialized_launch.seal_crash_recovery") as seal:
+                result = launch_crash(self.spec, b"publisher", lambda: self.now, lambda: None, expiry)
+            self.assertEqual(result, {"publish": writer, "measurement": {"state": "inconclusive"}})
+            spawn.assert_called_once()
+            seal.assert_not_called()
 
     def test_wrong_or_incomplete_suite_fail_closed(self):
         for changed in (

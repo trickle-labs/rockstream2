@@ -364,32 +364,45 @@ async fn run_azure_layout(
     Ok(report)
 }
 
+async fn run_pure_crash_worker(
+    store: Arc<dyn ObjectStore>,
+    workload: azure_metadata_worker::Workload,
+) -> Result<(), Box<dyn Error>> {
+    use azure_metadata_worker::Workload;
+    let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
+    match workload {
+        Workload::CrashPublish => layout_compare::crash_pure_w1g(store, true).await,
+        Workload::CrashRecover => layout_compare::recover_pure_w1g(store, 3, false).await,
+        _ => Err("invalid pure W1-G worker phase".into()),
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).ok_or("missing mode")?;
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
     let copy_fatal = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if matches!(
-        mode.as_str(),
-        "azure-serialized-worker" | "azure-layout-worker"
-    ) {
+    use azure_metadata_worker::{Worker, Workload};
+    let workload = match mode.as_str() {
+        "azure-serialized-worker" => Some(Workload::Metadata),
+        "azure-layout-worker" => Some(Workload::Layout),
+        "azure-crash-publish-worker" => Some(Workload::CrashPublish),
+        "azure-crash-recover-worker" => Some(Workload::CrashRecover),
+        _ => None,
+    };
+    if let Some(workload) = workload {
         if args.len() != 2 {
             return Err("invalid Azure worker invocation".into());
         }
-        let layout = mode == "azure-layout-worker";
-        let worker = azure_metadata_worker::Worker::consume(
-            io::stdin().lock(),
-            time::OffsetDateTime::now_utc,
-            layout,
-        )?;
+        let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, workload)?;
         let deadline = tokio::time::Instant::from_std(worker.deadline);
-        let fault = if layout {
-            None
-        } else {
+        let fault = if workload == Workload::Metadata {
             Some(Arc::new(metadata_response_loss::MetadataFault::new(
                 &worker.run_id,
             )?))
+        } else {
+            None
         };
         let store = store_from_env(
             http_metrics.clone(),
@@ -400,14 +413,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
             None,
         )?;
         let run = async {
-            if let Some(fault) = fault {
-                return azure_metadata_suite::run(store, &fault, &http_metrics).await;
-            }
-            let report =
-                abort_on_sync_copy_fault(run_azure_layout(store, &http_metrics), copy_fatal, true)
+            match workload {
+                Workload::Metadata => {
+                    let fault = fault.ok_or("metadata fault configuration is missing")?;
+                    azure_metadata_suite::run(store, &fault, &http_metrics).await
+                }
+                Workload::Layout => {
+                    let report = abort_on_sync_copy_fault(
+                        run_azure_layout(store, &http_metrics),
+                        copy_fatal,
+                        true,
+                    )
                     .await?;
-            io::stdout().lock().write_all(report.as_bytes())?;
-            Ok(())
+                    io::stdout().lock().write_all(report.as_bytes())?;
+                    Ok(())
+                }
+                Workload::CrashPublish | Workload::CrashRecover => {
+                    run_pure_crash_worker(store, workload).await
+                }
+            }
         };
         return tokio::time::timeout_at(deadline, run)
             .await

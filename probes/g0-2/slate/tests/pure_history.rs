@@ -7,7 +7,6 @@ use slatedb::{
 };
 use std::{collections::BTreeMap, error::Error, sync::Arc};
 
-#[cfg(not(test))]
 use std::io::{self, Write};
 
 #[cfg(test)]
@@ -176,7 +175,7 @@ async fn publish_pure_history(
         .into())
 }
 
-#[cfg(not(test))]
+#[allow(dead_code)] // Used by the probe binary sharing this fixture.
 pub(crate) async fn crash_pure_w1g(
     store: Arc<dyn ObjectStore>,
     after_publication: bool,
@@ -200,7 +199,7 @@ pub(crate) async fn crash_pure_w1g(
     Ok(())
 }
 
-#[cfg(not(test))]
+#[allow(dead_code)] // Used by the probe binary sharing this fixture.
 pub(crate) async fn recover_pure_w1g(
     store: Arc<dyn ObjectStore>,
     visible: u8,

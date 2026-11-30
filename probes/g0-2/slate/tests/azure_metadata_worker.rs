@@ -5,7 +5,12 @@ use std::{
 
 #[test]
 fn standalone_worker_refuses_unbound_stdin_even_with_azure_environment() {
-    for mode in ["azure-serialized-worker", "azure-layout-worker"] {
+    for mode in [
+        "azure-serialized-worker",
+        "azure-layout-worker",
+        "azure-crash-publish-worker",
+        "azure-crash-recover-worker",
+    ] {
         let mut child = Command::new(env!("CARGO_BIN_EXE_g0-2-slate-probe"))
             .arg(mode)
             .env("ROCKSTREAM_G02_BACKEND", "azure")

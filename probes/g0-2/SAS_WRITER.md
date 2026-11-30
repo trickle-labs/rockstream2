@@ -139,3 +139,29 @@ the whole worker stops. Leave cleanup armed after exit as for metadata.
 These observations cover the fixed W1-G comparison and copy conformance.
 Cross-process crash recovery, phase-specific latency and resource use, the
 synthetic workload, and real billing need their own live evidence.
+
+## Launch the Azure pure W1-G post-publication crash diagnostic
+
+Use the same owner launcher and admission inputs with the additional field
+`crash` in place of `copy`. Give it separate positive integer `attempts`
+and `body_bytes` allowances for `publish` and `recover`. Each pair must fit
+within the corresponding allowance of the single frozen worker. Both phases
+use its response-byte cap per attempt. Set `journal_directory` and
+`evidence_directory` inside `crash` to the recovery paths. The top-level
+paths remain the publisher paths. All four directories must be distinct,
+private and empty.
+
+The initial grant reserves the whole disposable run and binds both quotas
+and journal directory identities. The publisher stages cut 3 and conditionally
+publishes its root, then emits a readiness record and waits. The supervisor
+kills and reaps that exact child and seals the recovery grant only if it
+verified the readiness record, exit signal and private publisher journal.
+The recovery worker verifies that proof before using its separate quota and
+the original expiry. It opens the same namespace, advances to cut 4 using
+the transaction fixture, then reopens and checks all four retained cuts.
+
+A refused, interrupted or expired run cannot issue another worker from the
+same registration. Preserve both journals, the two output directories and
+the private grant archive. The observed local process exit does not establish
+that every provider request settled. Leave the independent cleanup jobs armed.
+Other crash boundaries and the hybrid layout need separate live evidence.
