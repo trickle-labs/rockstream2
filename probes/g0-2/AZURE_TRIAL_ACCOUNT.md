@@ -20,3 +20,15 @@ semantics. If it stops, preserve the receipts and inspect the exact account;
 do not rerun the stage blindly. Actual cleanup, cost and the full Azure trial
 remain unverified. The separate Blob and sibling cleanup setup must be armed
 before writing trial data.
+
+If the creation request was accepted but its readback stopped, use the
+read-only recovery below instead of making another creation request. It checks
+the saved one-use attempt and 202 receipts, refreshes the exact cleanup role and
+finalizer, and verifies the owned account and complete empty container inventory
+before writing `account-observed.json` once. An unverified or already recorded
+result stays inconclusive. The receipt is not writer authorization; exclusive
+control, cleanup readiness and the remaining trial checks still apply.
+
+```sh
+python3 probes/g0-2/azure_trial_account_observe.py PRIVATE_BOOTSTRAP_RECEIPTS SUBSCRIPTION_ID
+```
