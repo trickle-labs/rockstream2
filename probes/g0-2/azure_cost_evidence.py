@@ -26,7 +26,9 @@ def utc_date(value):
     return day
 
 
-def observe(scope, response, first, last, *, resource_group=None, account=None, expected_currency=None):
+def observe(scope, response, first, last, *, resource_group=None, account=None, expected_currency=None,
+            billed_meters=False):
+    require(not billed_meters or account is not None, "billed meters require an exact account")
     response_id = field(response, "id")
     prefix = f"{scope}/providers/Microsoft.CostManagement/query/".lower()
     require(isinstance(response_id, str) and response_id.lower().startswith(prefix)
@@ -41,12 +43,15 @@ def observe(scope, response, first, last, *, resource_group=None, account=None, 
         "PreTaxCost": "Number", "ResourceGroup": "String", "ResourceId": "String",
         "UsageDate": "Number", "Currency": "String",
     }
+    if billed_meters:
+        expected_columns["MeterId"] = expected_columns.pop("ResourceGroup")
     columns = field(properties, "columns")
     require(isinstance(columns, list) and len(columns) == len(expected_columns), "unexpected cost columns")
     names = [field(column, "name") for column in columns]
     require(all(isinstance(name, str) for name in names) and set(names) == set(expected_columns)
             and all(field(column, "type") == expected_columns[name] for name, column in zip(names, columns)),
             "unexpected cost columns")
+    observed_meters = set()
     for row in rows:
         require(isinstance(row, list) and len(row) == len(names), "malformed cost row")
         data = dict(zip(names, row))
@@ -56,11 +61,21 @@ def observe(scope, response, first, last, *, resource_group=None, account=None, 
                 and isinstance(currency, str) and re.fullmatch(r"[A-Z]{3}", currency)
                 and type(usage) is int and len(str(usage)) == 8, "malformed cost row")
         if account is not None:
-            require(isinstance(data["ResourceGroup"], str)
-                    and data["ResourceGroup"].casefold() == resource_group.casefold()
-                    and isinstance(data["ResourceId"], str)
+            require(isinstance(data["ResourceId"], str)
                     and data["ResourceId"].casefold() == account.casefold()
                     and currency == expected_currency, "unexpected cost row identity or currency")
+            if billed_meters:
+                meter = data["MeterId"]
+                require(isinstance(meter, str)
+                        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", meter.lower()),
+                        "unexpected billed meter identity")
+                key = (usage, meter.lower())
+                require(key not in observed_meters, "duplicate billed meter for usage date")
+                observed_meters.add(key)
+            else:
+                require(isinstance(data["ResourceGroup"], str)
+                        and data["ResourceGroup"].casefold() == resource_group.casefold(),
+                        "unexpected cost row identity or currency")
         try:
             day = dt.datetime.strptime(str(usage), "%Y%m%d").date()
         except ValueError:
@@ -68,7 +83,8 @@ def observe(scope, response, first, last, *, resource_group=None, account=None, 
         require(first <= day <= last, "cost row is outside the requested dates")
 
 
-def cost_query(config, first, last, *, owner_subscription_history=False):
+def cost_query(config, first, last, *, owner_subscription_history=False, billed_meters=False):
+    require(not billed_meters or owner_subscription_history, "billed meters require exact account history")
     ids = validate_config(config)
     require(config["cleanup"]["scope"] == "disposable-container", "disposable cost scope required")
     require(first <= last, "cost date range is reversed")
@@ -93,14 +109,13 @@ def cost_query(config, first, last, *, owner_subscription_history=False):
             {"dimensions": {"name": "ResourceGroup", "operator": "In", "values": [config["resource_group"]]}},
             {"dimensions": {"name": "ResourceId", "operator": "In", "values": [ids["account"]]}},
         ]}
-        request["dataset"]["grouping"] = [
-            {"type": "Dimension", "name": "ResourceGroup"},
-            {"type": "Dimension", "name": "ResourceId"},
-        ]
+        groups = ("ResourceId", "MeterId") if billed_meters else ("ResourceGroup", "ResourceId")
+        request["dataset"]["grouping"] = [{"type": "Dimension", "name": name} for name in groups]
     return ids, scope, url, request
 
 
-def capture(config, from_date, through_date, output, *, owner_subscription_history=False, expected_currency=None):
+def capture(config, from_date, through_date, output, *, owner_subscription_history=False, expected_currency=None,
+            billed_meters=False):
     first, last = utc_date(from_date), utc_date(through_date)
     require(not os.path.lexists(output), "cost evidence output already exists")
     if owner_subscription_history:
@@ -108,9 +123,10 @@ def capture(config, from_date, through_date, output, *, owner_subscription_histo
                 "historical query requires an expected currency")
     else:
         require(expected_currency is None, "currency requires historical query")
-    ids, scope, url, request = cost_query(config, first, last, owner_subscription_history=owner_subscription_history)
+    ids, scope, url, request = cost_query(config, first, last, owner_subscription_history=owner_subscription_history,
+                                          billed_meters=billed_meters)
     started_at = dt.datetime.now(dt.timezone.utc).isoformat().replace("+00:00", "Z")
-    result = {"result": "cost_rows_observed"}
+    result = {"result": "cost_meter_rows_observed" if billed_meters else "cost_rows_observed"}
     response = None
     try:
         response = read_cli_json([
@@ -125,7 +141,7 @@ def capture(config, from_date, through_date, output, *, owner_subscription_histo
             observe(scope, response, first, last,
                     resource_group=config["resource_group"] if owner_subscription_history else None,
                     account=ids["account"] if owner_subscription_history else None,
-                    expected_currency=expected_currency)
+                    expected_currency=expected_currency, billed_meters=billed_meters)
         except Inconclusive as error:
             result = {"result": "inconclusive", "reason": str(error)}
             # Do not retain unexpected subscription data in the historical receipt.
@@ -151,15 +167,17 @@ def main():
     parser.add_argument("--owner-authorized-subscription-history", action="store_true",
                         help="owner-authorized filtered subscription query for a deleted run group")
     parser.add_argument("--expected-currency", help="required ISO currency code for subscription history")
+    parser.add_argument("--billed-meters", action="store_true",
+                        help="group filtered account history by meter for qualification evidence")
     args = parser.parse_args()
     try:
         result = capture(load_json(args.config), args.from_date, args.through_date, args.output,
                          owner_subscription_history=args.owner_authorized_subscription_history,
-                         expected_currency=args.expected_currency)
+                         expected_currency=args.expected_currency, billed_meters=args.billed_meters)
     except Inconclusive as error:
         result = {"result": "inconclusive", "reason": str(error)}
     print(json.dumps(result))
-    return 0 if result["result"] == "cost_rows_observed" else 2
+    return 0 if result["result"] != "inconclusive" else 2
 
 
 if __name__ == "__main__":

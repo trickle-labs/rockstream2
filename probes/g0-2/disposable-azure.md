@@ -109,6 +109,16 @@ proof that billing is final, and does not change campaign acceptance.
 
 [Azure Cost Management Query API](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage?view=rest-cost-management-2025-03-01)
 
+For the comparison, collect a second receipt with the same account filters,
+expected currency and date range. Add `--billed-meters` and use a separate
+output file. This mode groups by `ResourceId` and `MeterId`. Each row must
+name the exact account and have a unique meter and UTC usage date. If Azure
+rejects the dimension or returns an incomplete page, the receipt is
+inconclusive. Use the admitted historical receipt without this option for
+worker admission. The meter receipt preserves daily pre-tax cost grouped by
+meter for reconciliation with the forecast and request observations.
+[Azure Cost Management Query API](https://learn.microsoft.com/en-us/rest/api/cost-management/query/usage?view=rest-cost-management-2025-03-01)
+
 ## Containment and evidence
 
 Use container deletion to fence late requests at the provider. Azure documents
