@@ -26,10 +26,17 @@ class SupervisorTests(unittest.TestCase):
             path.mkdir(mode=0o700)
         child = parent / "probe"
         child.write_text(f"#!{sys.executable}\n"
-                         "import os, sys\n"
+                         "import os, sys, time\n"
                          "assert sys.argv[1:] == ['azure-serialized-worker']\n"
                          "assert 'ROCKSTREAM_G02_BACKEND' not in os.environ\n"
                          "assert 'AZURE_STORAGE_ACCESS_KEY' not in os.environ\n"
+                         "assert os.getcwd() == os.environ['TMPDIR']\n"
+                         "with open('scratch.bin', 'wb') as scratch:\n"
+                         "    scratch.write(os.urandom(16384))\n"
+                         "    scratch.flush()\n"
+                         "    os.fsync(scratch.fileno())\n"
+                         "time.sleep(0.16)\n"
+                         "os.remove('scratch.bin')\n"
                          "sys.stdout.buffer.write(sys.stdin.buffer.read())\n")
         child.chmod(0o700)
         packet = b'{"version":2,"private_test_data":"input"}\n'
@@ -39,6 +46,13 @@ class SupervisorTests(unittest.TestCase):
                                verify_executable=lambda: None)
         self.assertEqual(result["process"], {"state": "exited", "returncode": 0})
         self.assertEqual((evidence / "stdout.bin").read_bytes(), packet)
+        scratch_usage = result["resources"]["scratch"]
+        self.assertEqual(scratch_usage["state"], "observed")
+        self.assertGreaterEqual(scratch_usage["sampled_peak_bytes"], 16384)
+        self.assertEqual(scratch_usage["remaining_bytes"], 0)
+        self.assertGreater(scratch_usage["sample_count"], 1)
+        if sys.platform in ("darwin", "linux"):
+            self.assertGreater(result["resources"]["process"]["peak_rss_bytes"], 0)
 
     def test_bad_handoff_cannot_spawn(self):
         invocation = [sys.executable, "azure-serialized-worker"]
@@ -137,6 +151,8 @@ class SupervisorTests(unittest.TestCase):
                 self.assertEqual(result["process"], {"state": expected, "returncode": -9})
                 if name == "ready":
                     self.assertEqual((evidence / "stdout.bin").read_bytes(), b"READY\n")
+                    if sys.platform in ("darwin", "linux"):
+                        self.assertGreater(result["resources"]["process"]["peak_rss_bytes"], 0)
 
     def test_nonempty_directory_and_missing_writer_are_distinct(self):
         sentinel = Path(self.directory) / "sentinel"
