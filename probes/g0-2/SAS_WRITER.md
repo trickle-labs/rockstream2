@@ -160,6 +160,14 @@ The recovery worker verifies that proof before using its separate quota and
 the original expiry. It opens the same namespace, advances to cut 4 using
 the transaction fixture, then reopens and checks all four retained cuts.
 
+Both crash diagnostics record recovery elapsed time and per-class HTTP
+observations after the final writable reopen and retained-cut validation.
+The timer starts before the first recovery operation. It covers reopening,
+replay, advancement and verification, and excludes publisher work and process
+startup. The private report preserves attempts, response statuses and body
+counters, plus logical copied bytes where applicable. These are connector
+observations. Reconcile server-side work against billed meters separately.
+
 A refused, interrupted or expired run cannot issue another worker from the
 same registration. Preserve both journals, the two output directories and
 the private grant archive. The observed local process exit does not establish
