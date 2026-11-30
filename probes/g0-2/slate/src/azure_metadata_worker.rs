@@ -59,6 +59,21 @@ struct CrashPlan {
     recover: CrashQuota,
     publish_journal: JournalBinding,
     recover_journal: JournalBinding,
+    point: Option<HybridPoint>,
+    recover_copy: Option<CopyGrant>,
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum HybridPoint {
+    AfterCas,
+    MidApply,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrashCase {
+    Pure,
+    Hybrid(HybridPoint),
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -152,6 +167,7 @@ pub(crate) struct Worker {
     pub(crate) expires: OffsetDateTime,
     pub(crate) deadline: std::time::Instant,
     pub(crate) copy: Option<CopyGrant>,
+    pub(crate) crash_case: Option<CrashCase>,
 }
 
 fn refused() -> io::Error {
@@ -202,12 +218,13 @@ fn sha256(value: &str) -> bool {
 }
 
 impl Workload {
-    fn grant_version(self) -> u8 {
-        match self {
-            Self::Metadata => 2,
-            Self::Layout => 3,
-            Self::CrashPublish | Self::CrashRecover => 4,
-        }
+    fn accepts_version(self, version: u8) -> bool {
+        matches!(
+            (self, version),
+            (Self::Metadata, 2)
+                | (Self::Layout, 3)
+                | (Self::CrashPublish | Self::CrashRecover, 4 | 5)
+        )
     }
 
     fn role(self) -> Option<CrashRole> {
@@ -264,6 +281,19 @@ fn writer_journal(directory: &File, run: &str) -> io::Result<String> {
     Ok(digest(&bytes))
 }
 
+fn verify_copy(copy: &CopyGrant, run: &str, excluded: &[(u64, u64)]) -> io::Result<()> {
+    let claims = trusted_directory(&copy.directory)?.metadata()?;
+    let binding = (copy.device, copy.inode);
+    if copy.directory.file_name().and_then(|part| part.to_str()) != Some(run)
+        || binding != (claims.dev(), claims.ino())
+        || excluded.contains(&binding)
+        || !(1..=crate::azure_sync_copy::MAX_SOURCE).contains(&copy.max_bytes)
+    {
+        return Err(refused());
+    }
+    Ok(())
+}
+
 fn phase_limits(
     directory: &File,
     grant: &Grant,
@@ -293,6 +323,17 @@ fn phase_limits(
             .is_none_or(|sum| sum > limits.body_bytes)
     {
         return Err(refused());
+    }
+    if let Some(copy) = &crash.recover_copy {
+        verify_copy(
+            copy,
+            &grant.run_id,
+            &[
+                publish_identity,
+                recover_identity,
+                (grant.directory_device, grant.directory_inode),
+            ],
+        )?;
     }
     let (quota, journal) = match role {
         CrashRole::Publish => (&crash.publish, &crash.publish_journal),
@@ -369,7 +410,7 @@ impl Worker {
         let expires =
             OffsetDateTime::from_unix_timestamp(grant.expires_unix).map_err(|_| refused())?;
         let started = now();
-        if grant.version != workload.grant_version()
+        if !workload.accepts_version(grant.version)
             || grant.copy.is_some() != (workload == Workload::Layout)
             || grant.role != workload.role()
             || grant.crash.is_some() != workload.role().is_some()
@@ -382,6 +423,17 @@ impl Worker {
         {
             return Err(refused());
         }
+
+        let crash_case = match (&grant.crash, grant.version) {
+            (Some(plan), 4) if plan.point.is_none() && plan.recover_copy.is_none() => {
+                Some(CrashCase::Pure)
+            }
+            (Some(plan), 5) if plan.recover_copy.is_some() => {
+                Some(CrashCase::Hybrid(plan.point.ok_or_else(refused)?))
+            }
+            (None, 2 | 3) => None,
+            _ => return Err(refused()),
+        };
 
         let directory = trusted_directory(&grant.allocation_directory)?;
         let metadata = directory.metadata()?;
@@ -471,17 +523,14 @@ impl Worker {
             return Err(refused());
         }
         if let Some(copy) = &grant.copy {
-            let claims = trusted_directory(&copy.directory)?.metadata()?;
-            let binding = (copy.device, copy.inode);
-            if copy.directory.file_name().and_then(|part| part.to_str())
-                != Some(grant.run_id.as_str())
-                || binding != (claims.dev(), claims.ino())
-                || binding == (metadata.dev(), metadata.ino())
-                || binding == (journal.dev(), journal.ino())
-                || !(1..=crate::azure_sync_copy::MAX_SOURCE).contains(&copy.max_bytes)
-            {
-                return Err(refused());
-            }
+            verify_copy(
+                copy,
+                &grant.run_id,
+                &[
+                    (metadata.dev(), metadata.ino()),
+                    (journal.dev(), journal.ino()),
+                ],
+            )?;
         }
         if let (Some(crash), Some(role)) = (&grant.crash, grant.role) {
             phase_limits(&directory, &grant, crash, role, &mut limits)?;
@@ -517,7 +566,12 @@ impl Worker {
             journal_directory: grant.journal_directory,
             expires,
             deadline,
-            copy: grant.copy,
+            copy: if workload == Workload::CrashRecover {
+                grant.crash.and_then(|plan| plan.recover_copy)
+            } else {
+                grant.copy
+            },
+            crash_case,
         })
     }
 }
@@ -680,6 +734,29 @@ pub(crate) mod tests {
             self.crash_fixture(1024, 1024, 10 * 1024 * 1024, grant)
         }
 
+        pub(crate) fn install_hybrid_crash_workload(&self, point: &str) -> Value {
+            let mut grant = self.install_crash_workload();
+            let claims = self.directory.join(RUN);
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&claims)
+                .unwrap();
+            let info = claims.metadata().unwrap();
+            grant["version"] = json!(5);
+            grant["crash"]["point"] = json!(point);
+            grant["crash"]["recover_copy"] = json!({
+                "directory": claims, "device": info.dev(), "inode": info.ino(), "max_bytes": 256 * 1024 * 1024,
+            });
+            let name = format!("launch-{WORKER}.preflight.json");
+            let mut record: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&name)).unwrap())
+                    .unwrap();
+            record["version"] = json!(5);
+            record["crash"] = grant["crash"].clone();
+            grant["preflight_sha256"] = json!(digest(&self.json(&name, &record)));
+            grant
+        }
+
         pub(crate) fn directory(&self) -> &std::path::Path {
             &self.directory
         }
@@ -834,6 +911,46 @@ pub(crate) mod tests {
             .consume_crash(&recover, Workload::CrashRecover)
             .is_err());
         assert!(!fixture.directory.join("claim-crash-recovery").exists());
+    }
+
+    #[test]
+    fn hybrid_copy_is_granted_to_recovery_only_and_bound_to_the_case_and_inode() {
+        let fixture = Fixture::new();
+        let grant = fixture.install_hybrid_crash_workload("mid-apply");
+        let mut changed = grant.clone();
+        changed["crash"]["point"] = json!("after-cas");
+        assert!(fixture
+            .consume_crash(&changed, Workload::CrashPublish)
+            .is_err());
+        let mut downgraded = grant.clone();
+        downgraded["version"] = json!(4);
+        assert!(fixture
+            .consume_crash(&downgraded, Workload::CrashPublish)
+            .is_err());
+        let writer = fixture
+            .consume_crash(&grant, Workload::CrashPublish)
+            .unwrap();
+        assert!(writer.crash_case == Some(CrashCase::Hybrid(HybridPoint::MidApply)));
+        assert!(writer.copy.is_none());
+        let recovery = fixture.seal_fake_crash(&grant, -9);
+        let claims = fixture.directory.join(RUN);
+        let renamed = fixture.directory.join("original");
+        std::fs::rename(&claims, &renamed).unwrap();
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&claims)
+            .unwrap();
+        assert!(fixture
+            .consume_crash(&recovery, Workload::CrashRecover)
+            .is_err());
+        assert!(!fixture.directory.join("claim-crash-recovery").exists());
+        std::fs::remove_dir(&claims).unwrap();
+        std::fs::rename(renamed, claims).unwrap();
+        let worker = fixture
+            .consume_crash(&recovery, Workload::CrashRecover)
+            .unwrap();
+        assert!(worker.crash_case == writer.crash_case);
+        assert_eq!(worker.copy.unwrap().max_bytes, 256 * 1024 * 1024);
     }
 
     #[test]

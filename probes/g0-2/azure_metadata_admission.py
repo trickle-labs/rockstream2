@@ -26,6 +26,7 @@ PROFILE = ("region", "kind", "sku", "access_tier")
 GRANT_BYTES = 4096
 PREFLIGHT_BYTES = 2_004_096
 MAX_LAYOUT_COPY_BYTES = 256 * 1024 * 1024
+HYBRID_CRASH_POINTS = ("after-cas", "mid-apply")
 
 
 def digest(payload):
@@ -186,10 +187,13 @@ def pin_layout_copy(copy, run_id, other_directories):
         os.close(directory)
 
 
-def crash_options(crash):
-    require(isinstance(crash, dict)
-            and set(crash) == {"publish", "recover", "journal_directory", "evidence_directory"},
+def crash_options(crash, run_id):
+    keys = {"publish", "recover", "journal_directory", "evidence_directory"}
+    require(isinstance(crash, dict) and set(crash) in (keys, keys | {"point", "recover_copy"}),
             "invalid crash launch allotment")
+    if "point" in crash:
+        require(crash["point"] in HYBRID_CRASH_POINTS, "invalid hybrid crash point")
+        layout_copy_options(crash["recover_copy"], run_id)
     for role in ("publish", "recover"):
         limits = crash[role]
         require(isinstance(limits, dict) and set(limits) == {"attempts", "body_bytes"}
@@ -234,7 +238,7 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     require(copy is None or crash is None, "copy and crash workers must be separate")
     with_directories = (prepared.registration_directory, allocation_directory, journal_directory)
     if crash is not None:
-        crash_options(crash)
+        crash_options(crash, prepared.run_id)
         with_directories += (crash["journal_directory"], crash["evidence_directory"])
         plan = read_plan(allocation_directory, prepared.run_id, worker_id, anchor)
         limits = plan["workers"][0]
@@ -247,11 +251,16 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
     if copy is not None:
         binding = {"version": 3, "copy": pin_layout_copy(copy, prepared.run_id, with_directories)}
     if crash is not None:
-        binding = {"version": 4, "crash": {
+        frozen_crash = {
             "publish": crash["publish"], "recover": crash["recover"],
             "publish_journal": publish_journal,
             "recover_journal": pin_empty_journal(crash["journal_directory"]),
-        }}
+        }
+        if "point" in crash:
+            copy_exclusions = (*with_directories, os.path.dirname(sas_file))
+            frozen_crash.update(point=crash["point"], recover_copy=pin_layout_copy(
+                crash["recover_copy"], prepared.run_id, copy_exclusions))
+        binding = {"version": 5 if "point" in crash else 4, "crash": frozen_crash}
     record = _encoded({
         **binding,
         "run_id": prepared.run_id, "worker_id": worker_id, "binary_sha256": binary_sha256,
@@ -289,6 +298,9 @@ def issue_grant(prepared, *, journal_directory, sas_file, binary_sha256, budget,
             require(pin_empty_journal(journal_directory) == publish_journal
                     and pin_empty_journal(crash["journal_directory"]) == binding["crash"]["recover_journal"],
                     "worker crash journal directory changed")
+            if "point" in crash:
+                require(pin_layout_copy(crash["recover_copy"], prepared.run_id, copy_exclusions)
+                        == frozen_crash["recover_copy"], "recovery copy claims directory changed")
         require(now().timestamp() < expires_unix, "worker grant expired before publication")
         payload = _encoded({
             "version": 2, **binding, **({"role": "publish"} if crash is not None else {}),
@@ -312,7 +324,7 @@ def seal_crash_recovery(packet, observed, ready, now):
     grant = json_payload(packet)
     worker_id = grant["worker_id"]
     journal = observed["journal"]
-    require(grant["version"] == 4 and grant["role"] == "publish"
+    require(grant["version"] in (4, 5) and grant["role"] == "publish"
             and observed["process"] == {"state": "killed_at_ready", "returncode": -9}
             and observed.get("evidence", {}).get("state") == "complete"
             and ready == b"READY\n" and observed["evidence"]["stdout_bytes"] == len(ready)
@@ -329,6 +341,14 @@ def seal_crash_recovery(packet, observed, ready, now):
         next_journal = grant["crash"]["recover_journal"]
         require(pin_empty_journal(next_journal["directory"]) == next_journal,
                 "recovery journal directory changed")
+        if grant["version"] == 5:
+            frozen_copy = grant["crash"]["recover_copy"]
+            settings = {name: frozen_copy[name] for name in ("directory", "max_bytes")}
+            require(grant["crash"]["point"] in HYBRID_CRASH_POINTS
+                    and pin_layout_copy(settings, grant["run_id"], (
+                        grant["allocation_directory"], grant["journal_directory"],
+                        next_journal["directory"], os.path.dirname(grant["sas_file"]),
+                    )) == frozen_copy, "recovery copy claims directory changed")
         proof = _encoded({"version": 1, "run_id": grant["run_id"], "worker_id": worker_id, "returncode": -9,
                           "ready_sha256": digest(ready), "writer_grant_sha256": digest(packet),
                           "journal_sha256": journal["journal_sha256"]})

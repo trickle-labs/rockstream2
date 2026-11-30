@@ -165,3 +165,25 @@ same registration. Preserve both journals, the two output directories and
 the private grant archive. The observed local process exit does not establish
 that every provider request settled. Leave the independent cleanup jobs armed.
 Other crash boundaries and the hybrid layout need separate live evidence.
+
+## Launch the Azure hybrid W1-G crash diagnostic
+
+Use the same two-phase `crash` specification with two additional fields.
+Set `point` to `after-cas` or `mid-apply`. Set `recover_copy` to an object
+with `directory` and `max_bytes`, using the private UUID-named directory
+and logical byte limit described for the layout diagnostic. Keep the claims
+directory separate from both journals and output directories and budget for
+the provider's copy work.
+
+The version-5 grant binds the crash point and directory identity before the
+publisher starts. Only the recovery worker receives synchronous-copy access.
+The publisher stops after the cut-3 CAS for `after-cas`, or after writing
+a durable partial index apply for `mid-apply`. Recovery checks the corresponding
+marker, reopens from the registered cut-2 checkpoint, advances to cut 4 and
+verifies all four retained cuts. An ambiguous copy stops recovery.
+
+Use a distinct registered disposable run for each crash point. The fake Blob
+integration of these W1-G cases observed zero synchronous copy attempts. The
+separate nonempty copy fixture exercises copy completion and pending responses.
+The synthetic increments, recovery and resource measurements, and billed
+provider comparison require their own live runs.

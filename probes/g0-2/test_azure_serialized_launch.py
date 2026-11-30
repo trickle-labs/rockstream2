@@ -153,7 +153,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             with self.subTest(changed=changed[-120:]), self.assertRaises((Inconclusive, ValueError)):
                 validate_layout_output(changed, 17)
 
-    def test_crash_launch_kills_real_publisher_then_seals_and_launches_recovery(self):
+    def exercise_crash_launch(self, point=None, expected_error=None, wrong_marker=False):
         recover_journal = self.root / "recover-journal"
         recover_evidence = self.root / "recover-evidence"
         recover_journal.mkdir(mode=0o700)
@@ -163,16 +163,28 @@ class AzureSerializedLaunchTests(unittest.TestCase):
                               "journal_directory": str(recover_journal), "evidence_directory": str(recover_evidence)}
         bound_recover_journal = {"directory": str(recover_journal), "device": recover_journal.stat().st_dev,
                                  "inode": recover_journal.stat().st_ino}
-        packet = json.dumps({**json.loads(self.packet), **self.spec["anchor"], "version": 4, "role": "publish",
+        publish_journal = Path(self.spec["journal_directory"])
+        frozen = {"publish": limits, "recover": limits, "recover_journal": bound_recover_journal,
+                  "publish_journal": {"directory": str(publish_journal), "device": publish_journal.stat().st_dev,
+                                      "inode": publish_journal.stat().st_ino}}
+        if point is not None:
+            copy = self.root / self.run
+            copy.mkdir(mode=0o700)
+            options = {"directory": str(copy), "max_bytes": 4096}
+            self.spec["crash"].update(point=point, recover_copy=options)
+            frozen.update(point="mid-apply" if expected_error else point,
+                          recover_copy={**options, "device": copy.stat().st_dev, "inode": copy.stat().st_ino})
+        packet = json.dumps({**json.loads(self.packet), **self.spec["anchor"],
+                             "version": 4 if point is None else 5, "role": "publish",
                              "run_id": self.run, "worker_id": self.worker,
                              "allocation_directory": self.spec["allocation_directory"],
                              "journal_directory": self.spec["journal_directory"],
-                             "crash": {"publish": limits, "recover": limits, "recover_journal": bound_recover_journal}},
-                            ).encode()
+                             "sas_file": self.spec["sas_file"], "crash": frozen}).encode()
         initial = Path(self.spec["allocation_directory"], f"grant-{self.worker}.json")
         initial.write_bytes(packet)
         initial.chmod(0o600)
-        recovery_stdout = b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n"
+        name = b"PURE" if point is None or wrong_marker else b"HYBRID"
+        recovery_stdout = name + b"-W1G-RECOVERED visible=3 progressed=4 retained=4\n"
         self.binary.write_text(
             f"#!{sys.executable}\n"
             "import hashlib, json, os, pathlib, sys, time, uuid\n"
@@ -201,12 +213,51 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         self.spec["binary_sha256"] = hashlib.sha256(self.binary.read_bytes()).hexdigest()
         with patch("azure_serialized_launch.prepare", return_value=self.prepared), \
              patch("azure_serialized_launch.issue_grant", return_value=packet):
+            if expected_error:
+                with self.assertRaisesRegex(Inconclusive, expected_error), \
+                     patch("azure_serialized_launch.supervise") as supervise:
+                    launch(self.spec, lambda: self.now)
+                supervise.assert_not_called()
+                return
             result = launch(self.spec, lambda: self.now)
         self.assertEqual(result["publish"]["process"], {"state": "killed_at_ready", "returncode": -9})
         self.assertEqual(result["recover"]["process"], {"state": "exited", "returncode": 0})
+        if wrong_marker:
+            self.assertEqual(result["measurement"], {"state": "inconclusive"})
+            return
         self.assertEqual(result["measurement"], {"state": "observed",
                          "stdout_sha256": hashlib.sha256(recovery_stdout).hexdigest()})
         self.assertEqual((recover_evidence / "stdout.bin").read_bytes(), recovery_stdout)
+
+    def test_crash_launch_kills_real_publisher_then_seals_and_launches_recovery(self):
+        self.exercise_crash_launch()
+
+    def test_hybrid_after_cas_uses_hybrid_recovery_marker(self):
+        self.exercise_crash_launch("after-cas")
+
+    def test_hybrid_mid_apply_uses_hybrid_recovery_marker(self):
+        self.exercise_crash_launch("mid-apply")
+
+    def test_hybrid_mixed_point_never_spawns(self):
+        self.exercise_crash_launch("after-cas", expected_error="differs from selected point")
+
+    def test_hybrid_recovery_cannot_accept_pure_marker(self):
+        self.exercise_crash_launch("mid-apply", wrong_marker=True)
+
+    def test_hybrid_copy_alias_rejected_before_live_preparation(self):
+        claims = self.root / self.run
+        claims.mkdir(mode=0o700)
+        recovery = self.root / "recovery"
+        recovery.mkdir(mode=0o700)
+        limits = {"attempts": 10, "body_bytes": 64}
+        self.spec["crash"] = {"publish": limits, "recover": limits, "journal_directory": str(recovery),
+                              "evidence_directory": self.spec["evidence_directory"], "point": "mid-apply",
+                              "recover_copy": {"directory": str(claims), "max_bytes": 4096}}
+        self.spec["evidence_directory"] = str(claims)
+        with patch("azure_serialized_launch.prepare") as prepare, \
+             self.assertRaisesRegex(Inconclusive, "directories must be separate"):
+            launch(self.spec, lambda: self.now)
+        prepare.assert_not_called()
 
     def test_crash_never_seals_after_incidental_kill_or_expired_budget(self):
         failed = {"process": {"state": "signaled", "returncode": -9}}

@@ -9,7 +9,7 @@ import uuid
 from pathlib import Path
 from unittest.mock import patch
 
-from journal_supervisor import supervise
+from journal_supervisor import handoff_matches, supervise
 
 
 class SupervisorTests(unittest.TestCase):
@@ -69,6 +69,25 @@ class SupervisorTests(unittest.TestCase):
                                    handoff=packet, verify_executable=lambda: None)
                 self.assertEqual(result["journal"]["reason"], "invalid_handoff")
                 spawn.assert_not_called()
+
+    def test_exact_hybrid_capability_and_role_gate(self):
+        command = "azure-crash-publish-worker"
+        capability = {"directory": f"/private/{self.run_id}", "device": 1, "inode": 2, "max_bytes": 16}
+        crash = {"publish": {}, "recover": {}, "publish_journal": {}, "recover_journal": {},
+                 "point": "after-cas", "recover_copy": capability}
+        grant = {"version": 5, "role": "publish", "run_id": self.run_id, "crash": crash}
+        self.assertTrue(handoff_matches(json.dumps(grant).encode(), command))
+        for invalid in (
+            {**grant, "version": 4},
+            {**grant, "role": "recover"},
+            {**grant, "copy": capability},
+            {**grant, "proof_sha256": "a" * 64},
+            {**grant, "crash": {**crash, "point": "wrong"}},
+            {**grant, "crash": {**crash, "recover_copy": {**capability, "max_bytes": 0}}},
+            {**grant, "crash": {**crash, "recover_copy": {**capability, "directory": "/private/other"}}},
+        ):
+            with self.subTest(invalid=invalid):
+                self.assertFalse(handoff_matches(json.dumps(invalid).encode(), command))
 
     def test_crash_requires_exact_readiness_and_its_own_signal(self):
         for name, body, expected in (

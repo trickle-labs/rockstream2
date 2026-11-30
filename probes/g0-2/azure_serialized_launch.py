@@ -165,10 +165,11 @@ def launch_crash(spec, packet, now, verify_executable, expires_unix):
             return result
         output = captured_stdout(recovered, crash["evidence_directory"])
         journal = recovered["journal"]
-        require(output == b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n"
+        expected = (b"HYBRID-W1G-RECOVERED" if "point" in crash else b"PURE-W1G-RECOVERED")
+        require(output == expected + b" visible=3 progressed=4 retained=4\n"
                 and journal.get("state") == "unresolved" and journal["files"] == 1
                 and 0 < journal["attempts"] == journal["unresolved"] <= crash["recover"]["attempts"],
-                "pure W1-G recovery evidence did not verify")
+                "W1-G recovery evidence did not verify")
         result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()}
     except (Inconclusive, OSError, ValueError):
         return result
@@ -186,10 +187,15 @@ def launch(spec, now):
         }, "worker copy claims directory must be separate")
     if "crash" in spec:
         crash = spec["crash"]
-        crash_options(crash)
+        crash_options(crash, spec["run_id"])
         directories = [spec[name] for name in ("trial_directory", "registration_directory", "allocation_directory",
                                                 "journal_directory", "evidence_directory")]
         directories += [crash["journal_directory"], crash["evidence_directory"]]
+        if "point" in crash:
+            copy_path = os.path.realpath(crash["recover_copy"]["directory"])
+            require(copy_path not in {os.path.realpath(os.path.dirname(spec[name])) for name in ("sas_file", "binary")},
+                    "recovery copy claims directory must be separate from private inputs")
+            directories.append(copy_path)
         require(len(set(map(os.path.realpath, directories))) == len(directories),
                 "crash phase directories must be separate")
     binary = spec["binary"]
@@ -206,7 +212,14 @@ def launch(spec, now):
     packet = issue_grant(prepared, journal_directory=spec["journal_directory"], sas_file=spec["sas_file"],
                          binary_sha256=expected, budget=spec["budget"], now=now,
                          **{name: spec[name] for name in ("copy", "crash") if name in spec})
-    expires_unix = json.loads(packet)["expires_unix"]
+    grant = json.loads(packet)
+    expires_unix = grant["expires_unix"]
+    if "crash" in spec:
+        require(grant["version"] == (5 if "point" in crash else 4)
+                and grant["crash"].get("point") == crash.get("point"), "crash grant differs from selected point")
+        if "point" in crash:
+            require(all(grant["crash"]["recover_copy"][name] == crash["recover_copy"][name]
+                        for name in ("directory", "max_bytes")), "crash grant differs from selected copy bound")
 
     def verify_executable():
         require(binary_identity(binary, expected) == original, "probe binary changed before launch")

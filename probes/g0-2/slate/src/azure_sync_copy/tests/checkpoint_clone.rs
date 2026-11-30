@@ -64,6 +64,7 @@ struct Connector {
     container: String,
     last_modified: String,
     crash_state: Option<PathBuf>,
+    crash_namespace: Option<&'static str>,
 }
 fn persist_blobs(path: &Path, blobs: &BTreeMap<String, Blob>) -> std::io::Result<()> {
     let directory = path.parent().unwrap();
@@ -115,8 +116,27 @@ impl HttpService for Connector {
             let key = key
                 .strip_prefix(&run_prefix)
                 .expect("run-scoped object key");
-            if self.crash_state.is_some() {
-                assert!(key.starts_with("pure-w1g-post-crash/pure-history/"));
+            if let Some(namespace) = self.crash_namespace {
+                let child = key
+                    .strip_prefix(namespace)
+                    .unwrap()
+                    .strip_prefix('/')
+                    .unwrap();
+                if namespace == "pure-w1g-post-crash" {
+                    assert!(child.starts_with("pure-history/"));
+                } else {
+                    assert!(
+                        child == "root"
+                            || [
+                                "deltas/",
+                                "delta-index/",
+                                "pure-history/",
+                                "takeover-index/"
+                            ]
+                            .iter()
+                            .any(|prefix| child.starts_with(prefix))
+                    );
+                }
                 return false;
             }
             assert!(key.starts_with("copy-control/") || key.starts_with("layout-comparison/"));
@@ -294,6 +314,7 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         container: worker.container.clone(),
         last_modified: http_date(),
         crash_state: None,
+        crash_namespace: None,
     };
     let run_prefix = format!("{}/", worker.container);
     let run_id = worker.run_id.clone();

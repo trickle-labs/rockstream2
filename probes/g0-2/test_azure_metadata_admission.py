@@ -252,6 +252,57 @@ class MetadataAdmissionTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             admission.seal_crash_recovery(packet, evidence, b"READY\n", lambda: self.now)
 
+    def test_hybrid_copy_capability_is_frozen_and_rechecked_before_proof(self):
+        prepared = self.prepare()
+        claims = Path(self.directory(CURRENT))
+        options = {"directory": str(claims), "max_bytes": admission.MAX_LAYOUT_COPY_BYTES}
+        crash = {"publish": {"attempts": 40, "body_bytes": 256}, "recover": {"attempts": 40, "body_bytes": 256},
+                 "journal_directory": self.directory("recover-journal"),
+                 "evidence_directory": self.directory("recover-evidence"),
+                 "point": "mid-apply", "recover_copy": options}
+        for invalid in (
+            {key: value for key, value in crash.items() if key != "recover_copy"},
+            {key: value for key, value in crash.items() if key != "point"},
+            {**crash, "point": "pre-cas"},
+            {**crash, "recover_copy": {**options, "max_bytes": 0}},
+            {**crash, "recover_copy": {**options, "max_bytes": admission.MAX_LAYOUT_COPY_BYTES + 1}},
+            {**crash, "recover_copy": {**options, "max_bytes": True}},
+            {**crash, "recover_copy": {**options, "device": claims.stat().st_dev}},
+            {**crash, "journal_directory": str(claims)},
+            {**crash, "evidence_directory": str(claims)},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(Inconclusive):
+                self.grant(prepared, crash=invalid)
+        packet = self.grant(prepared, crash=crash)
+        grant = json.loads(packet)
+        self.assertEqual(grant["version"], 5)
+        self.assertNotIn("copy", grant)
+        self.assertEqual(grant["crash"]["point"], "mid-apply")
+        self.assertEqual(grant["crash"]["recover_copy"], {
+            **options, "device": claims.stat().st_dev, "inode": claims.stat().st_ino,
+        })
+        archive = json.loads(Path(self.allocations, f"launch-{WORKER}.preflight.json").read_bytes())
+        self.assertEqual(archive["version"], 5)
+        self.assertEqual(archive["crash"], grant["crash"])
+        evidence = {"process": {"state": "killed_at_ready", "returncode": -9},
+                    "evidence": {"state": "complete", "stdout_bytes": 6},
+                    "journal": {"state": "unresolved", "files": 1, "attempts": 3, "unresolved": 3,
+                                "journal_sha256": "a" * 64}}
+        original = claims.with_name("original-claims")
+        claims.rename(original)
+        claims.mkdir(mode=0o700)
+        with self.assertRaisesRegex(Inconclusive, "claims directory changed"):
+            admission.seal_crash_recovery(packet, evidence, b"READY\n", lambda: self.now)
+        self.assertFalse(Path(self.allocations, f"crash-proof-{WORKER}.json").exists())
+        claims.rmdir()
+        original.rename(claims)
+        recovery = json.loads(admission.seal_crash_recovery(packet, evidence, b"READY\n", lambda: self.now))
+        self.assertEqual(recovery["version"], 5)
+        self.assertEqual(recovery["role"], "recover")
+        self.assertEqual(recovery["crash"], grant["crash"])
+        with self.assertRaisesRegex(Inconclusive, "already consumed"):
+            self.grant(prepared)
+
     def test_reject_prior_scope_cost_query_rows_and_age_before_live_reads(self):
         def invalid_cost():
             with self.assertRaises(Inconclusive):
