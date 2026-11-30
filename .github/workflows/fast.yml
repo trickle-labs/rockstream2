@@ -4,6 +4,12 @@ on:
     types: [opened, reopened, synchronize, edited, labeled, unlabeled]
   push:
     branches: [main]
+# Cancel superseded first-attempt PR runs; preserve main and explicit reruns.
+# Keep reviewer-requested full-probe runs separate from ordinary PR runs.
+# Arrival order is not commit order: current required evidence must still pass.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}-full-{1}', github.event.pull_request.number, contains(github.event.pull_request.labels.*.name, 'full-probe')) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 permissions:
   contents: read
 jobs:
