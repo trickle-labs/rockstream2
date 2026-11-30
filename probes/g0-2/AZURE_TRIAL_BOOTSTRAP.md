@@ -37,3 +37,13 @@ refreshed immediately before any storage account is provisioned.
 An inconclusive result includes a fixed stage name without Azure response data
 or credentials. The stage identifies the operation being attempted, not whether
 it succeeded; inspect that exact resource before resuming.
+
+If inspection shows the exact planned runbook is still `New`, its draft matches
+`finalizer.py`, and the planned schedule and link are absent, resume once with
+`python3 probes/g0-2/azure_finalizer_recovery.py PRIVATE_RECEIPTS SUBSCRIPTION_ID`.
+The command rechecks scope, role, empty group, source, and timing, then writes a
+one-use recovery intent before publishing. It preserves partial state on failure;
+do not repeat it blindly. Automation schedule creation is create-or-update and
+Azure does not document that `If-None-Match` provides atomic create-only
+semantics; exclusive owner control of the frozen runbook and unique schedule
+names remains required between inventory checks and creation.
