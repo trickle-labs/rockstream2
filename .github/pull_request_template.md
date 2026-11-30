@@ -5,7 +5,7 @@ If order or ownership is the point, show a small diff sketch or state transition
 
 **Issue and scope:** <!-- Refs #<issue> for a partial step; Closes #<issue> only when all acceptance criteria are met. Name the gate/work ID if applicable. -->
 
-**Contract:** <!-- Link the owning spec or ADR and name affected invariants. For a safety change, say where the invariant is enforced and what happens on failure. -->
+**Contract:** <!-- Link the owning spec or ADR and name affected invariants. For a safety change, identify the owning boundary, enforcement mechanism, controlled failure action and independent positive/negative evidence (link the existing ledger/tests). For changed resource or work bounds, identify units, limits, accounting, exhaustion/reclamation and applicable work evidence. Explain any departure from a RockStyle SHOULD here or in the linked issue. -->
 
 ## Acceptance evidence
 
@@ -24,5 +24,5 @@ Call out affected APIs, durable formats, dependencies, security boundaries, reso
 
 **Rollback:** <!-- Is reverting the diff enough? If not, explain the migration, recovery or rollout constraint. -->
 
-**Review and follow-up:** <!-- Name any required independent review or maintainer decision. Link affected ADR, capability or invariant ledger updates
+**Review and follow-up:** <!-- Name any required independent review or maintainer decision. For affected RockStyle constraints, reviewers inspect actual enforcement and evidence, including skipped or weakened checks, not compliance declarations. Link affected ADR, capability or invariant ledger updates
 and any unfinished work. Merge is not release qualification. -->
