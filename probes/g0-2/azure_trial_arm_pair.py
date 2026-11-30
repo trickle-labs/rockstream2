@@ -18,7 +18,7 @@ from azure_finalizer_recovery import matches_source
 from azure_preflight import Inconclusive, field, provider_timestamp, read_json, require, timestamp, validate_config
 from azure_schedule_readback import (API, FINALIZER_FIELDS, JOB_FIELDS, fetch, job_scope, provider_minute,
                                     readback, render_finalizer, verify_id, verify_job)
-from azure_trial_bootstrap import Arm, auth_token, finish_operation, request_json
+from azure_trial_bootstrap import Arm, auth_token, request_json
 from watchdog_schedule import pinned_directory, read_registration, valid_lease
 from worker_allotments import _create, _encoded
 
@@ -130,12 +130,25 @@ def arm_pair(directory, run_id, sibling_lease, arm, *, now=None, sleep=time.slee
                 'properties': {'runbookType': 'Python', 'runtimeEnvironment': 'Python-3.10',
                                'logVerbose': False, 'logProgress': False}}, create=True)
             require(status == 201, 'runbook create inconclusive')
-            status, _, location = mutate('draft', 'PUT', rb + '/draft/content', body=source, content_type='text/plain')
-            finish_operation(arm, status, location, rb + '/draft/content', sleep=sleep)
-            status, observed = arm.call('GET', rb + '/draft/content?api-version=' + API)
+            status, _, _ = mutate('draft', 'PUT', rb + '/draft/content', body=source, content_type='text/plain')
+            require(status in (200, 202, 204), 'draft upload inconclusive')
+            for _ in range(10):
+                status, observed = arm.call('GET', rb + '/draft/content?api-version=' + API)
+                if status != 404:
+                    break
+                sleep(3)
             require(status == 200 and matches_source(observed, source), 'draft source differs')
-            status, _, location = mutate('publish', 'POST', rb + '/publish')
-            finish_operation(arm, status, location, rb + '/publish', sleep=sleep)
+            status, _, _ = mutate('publish', 'POST', rb + '/publish')
+            require(status in (200, 202, 204), 'publication inconclusive')
+            for _ in range(10):
+                published_book = request_json(arm, 'GET', rb + '?api-version=' + API)
+                state = field(published_book, 'properties', 'state')
+                if state == 'Published':
+                    break
+                require(state in ('New', 'Edit'), 'unexpected runbook state')
+                sleep(3)
+            else:
+                raise Inconclusive('publication not yet observed')
             status, observed = arm.call('GET', rb + '/content?api-version=' + API)
             require(status == 200 and matches_source(observed, source), 'published source differs')
             schedule = account + '/schedules/' + job['schedule']

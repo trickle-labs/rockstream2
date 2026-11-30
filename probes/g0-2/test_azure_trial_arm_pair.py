@@ -23,6 +23,8 @@ class FakeArm:
         self.calls, self.sources = [], {}
         self.links = []
         self.failure = None
+        self.publish_completes = True
+        self.states = {}
 
     def call(self, method, path, *, body=None, with_location=False, **kwargs):
         self.calls.append((method, path))
@@ -31,9 +33,15 @@ class FakeArm:
             return 200, json.dumps({'value': self.links if base.endswith('/jobSchedules') else []}).encode()
         if method == 'GET' and ('/draft/content' in base or base.endswith('/content')):
             return 200, self.sources[base.split('/draft/')[0].removesuffix('/content')]
+        if method == 'GET' and '/runbooks/' in base:
+            return 200, json.dumps({'properties': {'state':self.states.get(base, 'New')}}).encode()
         if method == 'PUT' and '/draft/content' in base:
             self.sources[base.split('/draft/')[0]] = body
+        if method == 'POST' and base.endswith('/publish') and self.publish_completes:
+            self.states[base.removesuffix('/publish')] = 'Published'
         status = 500 if self.failure and self.failure in base else (201 if method == 'PUT' and '/draft/content' not in base else 200)
+        if status == 200 and (base.endswith('/draft/content') or base.endswith('/publish')):
+            status = 202
         return (status, b'', None) if with_location else (status, b'')
 
 
@@ -145,6 +153,15 @@ class PairTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.invoke()
         self.assertEqual(len([m for m, _ in self.arm.calls if m != 'GET']), writes)
+
+    def test_unfinished_publication_never_schedules_or_retries(self):
+        self.arm.publish_completes = False
+        with self.assertRaises(Inconclusive):
+            self.invoke()
+        self.assertEqual([m for m, _ in self.arm.calls if m != 'GET'], ['PUT', 'PUT', 'POST'])
+        with self.assertRaises(FileExistsError):
+            self.invoke()
+        self.assertEqual(len([m for m, _ in self.arm.calls if m != 'GET']), 3)
 
 
 if __name__ == '__main__':
