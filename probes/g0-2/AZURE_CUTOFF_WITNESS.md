@@ -93,6 +93,13 @@ python3 probes/g0-2/azure_containment_evidence.py \
   PRIVATE_REGISTRATION_DIRECTORY RUN_ID owner-plan.json SCHEDULED_FINALIZER_JOB_NAME
 ```
 
+For a version-2 trial, also pass `--sibling-plan SIBLING_PLAN.json` and
+`--sibling-job-name SCHEDULED_SIBLING_JOB_NAME`. The join verifies that the exact
+scheduled sibling job executed its frozen source, observed the control's
+absence, and ran after the sibling witness and before the group finalizer. It
+records the job and provider request IDs without recording the lease. A missing,
+failed, late or different job leaves the trial inconclusive.
+
 The join uses the generated target and sibling receipts in the pinned private
 registration directory. It matches the target receipt bytes to the sibling
 record, verifies their run, frozen plan, primary endpoint and ordered Blob

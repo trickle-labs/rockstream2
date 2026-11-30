@@ -8,11 +8,12 @@ import os
 import re
 import sys
 
-from azure_cutoff_witness import MAX_PRIVATE_BYTES, json_payload, private_bytes, uuid_text, validate_scheduled_job_name
+from azure_cutoff_witness import (MAX_PRIVATE_BYTES, completed_job, json_payload, private_bytes, uuid_text,
+                                  validate_scheduled_job_name)
 from azure_empty_group_watchdog import Refused
 from azure_finalizer_evidence import ABSENCE_CODES, observe
 from azure_preflight import Inconclusive, field, load_json, require, timestamp, validate_config
-from azure_schedule_readback import provider_minute, stamp
+from azure_schedule_readback import fetch, job_scope, provider_minute, stamp
 from disposable_watchdog import CUTOFF_SECONDS
 from watchdog_schedule import pinned_directory, read_registration, valid_lease
 from worker_allotments import _create, _encoded
@@ -156,7 +157,57 @@ def verify_finalizer_observation(arm, ids, run_id, finalizer_job_name, scheduled
     return observed
 
 
-def compose(registration_directory, run_id, plan, finalizer_job_name, now):
+def check_sibling_job(result, guard, control_observed, finalizer_start):
+    job = field(guard, "sibling")
+    scheduled, expires = (timestamp(field(job, key)) for key in ("starts", "expires"))
+    link_id = field(job, "link_id")
+    require(isinstance(link_id, str), "invalid sibling cleanup link")
+    link = link_id.rsplit("/", 1)[-1]
+    validate_scheduled_job_name(field(result, "job_name"), link, scheduled)
+    start, end = (timestamp(field(result, key)) for key in ("start", "end"))
+    require(uuid_text(field(result, "job_id"))
+            and field(result, "source_sha256") == field(job, "source_sha256")
+            and control_observed < start and scheduled <= start
+            and start + dt.timedelta(seconds=CUTOFF_SECONDS) < end < min(expires, finalizer_start)
+            and field(result, "result") == "sibling_absence_observed"
+            and all(uuid_text(field(result, key)) for key in ("head_id", "list_id", "delete_id", "verify_id")),
+            "scheduled sibling cleanup was not observed")
+
+
+def observe_sibling_job(registration, plan, guard, sibling, job_name, control_observed, now):
+    require(isinstance(sibling, dict), "sibling cleanup plan unavailable")
+    config = registration["config"]
+    _, _, account = job_scope(sibling, config["subscription_id"])
+    checked = field(guard, "sibling")
+    require(all(isinstance(field(checked, key), str) for key in
+                ("automation_account_id", "runbook_id", "schedule_id", "link_id")), "invalid sibling cleanup job IDs")
+    require(field(checked, "automation_account_id").casefold() == account.casefold()
+            and field(checked, "runbook_id").casefold() == (account + "/runbooks/" + field(sibling, "runbook")).casefold()
+            and field(checked, "schedule_id").casefold() == (account + "/schedules/" + field(sibling, "schedule")).casefold()
+            and field(checked, "link_id").casefold() == (account + "/jobSchedules/" + field(sibling, "link_id")).casefold()
+            and all(field(checked, key) == field(sibling, key) for key in ("principal_id", "source_sha256", "starts", "expires")),
+            "sibling cleanup plan differs from the armed job")
+    scheduled = timestamp(sibling["starts"])
+    validate_scheduled_job_name(job_name, sibling["link_id"], scheduled)
+    source = fetch(config["subscription_id"], account + "/jobs/" + job_name + "/runbookContent", raw=True)
+    if source.lstrip().startswith(b'"') and not source.lstrip().startswith(b'"""'):
+        source = json_payload(source)
+        require(isinstance(source, str), "invalid executed sibling source")
+        source = source.encode()
+    if hashlib.sha256(source).hexdigest() != sibling["source_sha256"]:
+        source += b"\n"
+    require(hashlib.sha256(source).hexdigest() == sibling["source_sha256"], "executed sibling source differs")
+    evidence, output = completed_job(config["subscription_id"], sibling, job_name, timestamp(sibling["starts"]),
+                                     timestamp(sibling["expires"]), source, now(), minimum_seconds=CUTOFF_SECONDS)
+    require(isinstance(output, dict) and set(output) == {"result", "head_id", "list_id", "delete_id", "verify_id"},
+            "invalid sibling cleanup output")
+    result = {**evidence, **output, "source_sha256": sibling["source_sha256"]}
+    check_sibling_job(result, guard, control_observed, timestamp(plan["finalizer"]["starts"]))
+    return result
+
+
+def compose(registration_directory, run_id, plan, finalizer_job_name, now,
+            sibling_plan=None, sibling_job_name=None):
     registration = read_registration(registration_directory, run_id)
     config = registration["config"]
     ids = validate_config(config)
@@ -169,6 +220,14 @@ def compose(registration_directory, run_id, plan, finalizer_job_name, now):
                 "registration directory changed")
         require(not os.path.lexists(os.path.join(registration_directory, report_name)), "containment already recorded")
         binding, hashes, sibling_observed = verified_witnesses(directory, registration, plan)
+        sibling_result = None
+        if registration["version"] == 2:
+            before = json_payload(private_bytes(directory, f"{run_id}.cutoff-before.json", MAX_PRIVATE_BYTES))
+            sibling_result = observe_sibling_job(registration, plan, field(before, "sibling_cleanup_guard"),
+                                                  sibling_plan, sibling_job_name, sibling_observed, now)
+        else:
+            require(sibling_plan is None and sibling_job_name is None,
+                    "unexpected sibling cleanup plan")
         finalizer = plan["finalizer"]
         scheduled = provider_minute(field(finalizer, "starts"))
         validate_scheduled_job_name(finalizer_job_name, field(finalizer, "link_id"), scheduled)
@@ -194,6 +253,8 @@ def compose(registration_directory, run_id, plan, finalizer_job_name, now):
             "run_id": run_id, "primary_endpoint": config["primary_blob_endpoint"], "binding": binding,
             "witness_sha256": hashes, "finalizer": arm, "observed_at": stamp(observed), "composed_at": stamp(composed),
         }
+        if sibling_result is not None:
+            report["sibling_cleanup"] = sibling_result
         payload = _encoded(report)
         require(len(payload) <= MAX_PRIVATE_BYTES, "containment receipt exceeds size limit")
         _create(directory, report_name, payload)
@@ -208,10 +269,14 @@ def main():
     parser.add_argument("run_id")
     parser.add_argument("owner_plan", help="the full owner plan used for the trial")
     parser.add_argument("finalizer_job_name", help="exact completed scheduled finalizer job resource name")
+    parser.add_argument("--sibling-plan", help="private frozen sibling cleanup plan")
+    parser.add_argument("--sibling-job-name", help="exact completed scheduled sibling job resource name")
     args = parser.parse_args()
     try:
         report = compose(args.registration_directory, args.run_id, load_json(args.owner_plan),
-                         args.finalizer_job_name, lambda: dt.datetime.now(dt.timezone.utc))
+                         args.finalizer_job_name, lambda: dt.datetime.now(dt.timezone.utc),
+                         load_json(args.sibling_plan) if args.sibling_plan else None,
+                         args.sibling_job_name)
         result = {"result": report["result"]}
     except (Inconclusive, Refused) as error:
         result = {"result": "inconclusive", "reason": str(error)}
