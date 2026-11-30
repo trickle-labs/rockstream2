@@ -67,6 +67,14 @@ The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1
 
 ### G0.1 fast checks
 
+For local documentation link checks, install Node.js 20 or newer and run
+`npm ci --ignore-scripts` once, then `npm run test:docs` and
+`npm run check:docs`. The checker validates relative inline, resolved reference
+and image targets against tracked files and directories. It does not validate
+undefined references, fragments, root-relative links, external URLs, raw HTML
+links, Markdown semantics or contract consistency. It is not yet a CI selection
+gate.
+
 For the complete local equivalent of both existing CI jobs, run
 `scripts/check-all.sh` with disposable PostgreSQL, Docker and Silo prerequisites
 as described below and in [the probe guide](probes/g0-2/README.md).

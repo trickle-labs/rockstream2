@@ -1,0 +1,11 @@
+{
+  "name": "rockstream-dev-checks",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "check:docs": "node scripts/check-doc-links.mjs",
+    "test:docs": "node --test tests/test_doc_links.mjs"
+  },
+  "devDependencies": { "marked": "18.1.1" }
+}
