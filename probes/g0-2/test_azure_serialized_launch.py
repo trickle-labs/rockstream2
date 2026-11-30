@@ -202,11 +202,11 @@ class AzureSerializedLaunchTests(unittest.TestCase):
 
     def synthetic_output(self):
         records = []
-        for kind, checkpoints, puts in (("delta", "8,16,24", 67), ("history", "none", 32)):
+        for kind, checkpoints, puts, gets in (("delta", "8,16,24", 67, 33), ("history", "none", 32, 1)):
             records.append(f"SYNTHETIC-WRITE layout={kind} published=32 retained=32 checkpoints={checkpoints} write_elapsed_us=20 verify_elapsed_us=10\n")
             for phase in ("write", "verify"):
                 for cls in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
-                    count = puts if cls == "put" and phase == "write" else int(cls == "get" and phase == "verify")
+                    count = puts if cls == "put" and phase == "write" else gets * int(cls == "get" and phase == "verify")
                     records.append(f"SYNTHETIC {kind} {phase} HTTP_CLASS class={cls} attempts={count} request_body_declared_bytes=0 "
                                    f"status_2xx={count} status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 "
                                    "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
@@ -223,7 +223,8 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             output.replace(b"published=32", b"published=31", 1),
             output.replace(b"write_elapsed_us=20", b"write_elapsed_us=0", 1),
             output.replace(b"write_elapsed_us=20", b"write_elapsed_us=20000001", 1),
-            output.replace(b"SYNTHETIC delta verify HTTP_CLASS class=get attempts=1", b"SYNTHETIC delta verify HTTP_CLASS class=get attempts=0", 1),
+            output.replace(b"SYNTHETIC delta verify HTTP_CLASS class=get attempts=33",
+                           b"SYNTHETIC delta verify HTTP_CLASS class=get attempts=32", 1).replace(b"status_2xx=33", b"status_2xx=32", 1),
             output.replace(b"class=put attempts=67", b"class=put attempts=66", 1).replace(b"status_2xx=67", b"status_2xx=66", 1),
             output.replace(b"SYNTHETIC history write HTTP_CLASS class=get", b"SYNTHETIC history verify HTTP_CLASS class=get", 1),
             output.replace(b"class=get", b"class=head", 1),

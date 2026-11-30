@@ -168,8 +168,9 @@ def validate_synthetic_output(output, timeout):
     all_request_bytes = 0
     all_response_bytes = 0
     width = 1 + 2 * len(HTTP_CLASSES)
-    for index, (kind, checkpoints, minimum_puts) in enumerate((
-            ("delta", "8,16,24", 67), ("history", "none", 32))):
+    # Delta verification directly fetches the root and 32 retained deltas.
+    for index, (kind, checkpoints, minimum_puts, minimum_verify_gets) in enumerate((
+            ("delta", "8,16,24", 67, 33), ("history", "none", 32, 1))):
         start = index * width
         summary = ordered_fields(lines[start], "SYNTHETIC-WRITE", (
             "layout", "published", "retained", "checkpoints", "write_elapsed_us", "verify_elapsed_us"))
@@ -183,7 +184,8 @@ def validate_synthetic_output(output, timeout):
         write = http_class_rows(lines[write_start:verify_start], "SYNTHETIC " + kind + " write")
         verify = http_class_rows(lines[verify_start:verify_start + len(HTTP_CLASSES)],
                                  "SYNTHETIC " + kind + " verify")
-        require(write["put"]["status_2xx"] >= minimum_puts and verify["get"]["status_2xx"] > 0,
+        require(write["put"]["status_2xx"] >= minimum_puts
+                and verify["get"]["status_2xx"] >= minimum_verify_gets,
                 "synthetic layout lacks expected writes or verification reads")
         for phase in (write, verify):
             writes += sum(phase[name]["attempts"] for name in MUTATION_CLASSES)
