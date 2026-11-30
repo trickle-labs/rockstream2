@@ -20,6 +20,7 @@ class AccountArm:
         self.calls = []
         self.create_status = 202
         self.availability = True
+        self.states = ['Succeeded']
 
     def call(self, method, path, *, body=None, content_type='application/json', create=False, with_location=False):
         self.calls.append((method, path, body, create))
@@ -31,7 +32,8 @@ class AccountArm:
             c=self.config
             item={'id':path.split('?')[0], 'name':c['account'], 'location':'norwayeast', 'kind':'StorageV2',
                   'tags':{'purpose':'rockstream-g02','run':c['run_id']}, 'sku':{'name':'Standard_ZRS'},
-                  'properties':{'provisioningState':'Succeeded','accessTier':'Hot','allowSharedKeyAccess':False,
+                  'properties':{'provisioningState':self.states.pop(0) if len(self.states) > 1 else self.states[0],
+                                'accessTier':'Hot','allowSharedKeyAccess':False,
                                 'allowBlobPublicAccess':False,'supportsHttpsTrafficOnly':True,'minimumTlsVersion':'TLS1_2',
                                 'primaryEndpoints':{'blob':c['primary_blob_endpoint']},'creationTime':'2026-11-30T13:00:00Z'}}
             return 200, json.dumps(item).encode()
@@ -95,6 +97,26 @@ class TrialAccountTests(unittest.TestCase):
         with self.assertRaises(Inconclusive): self.invoke()
         self.assertTrue(Path(self.directory,'account-attempt.json').exists())
         self.assertFalse(Path(self.directory,'account-accepted.json').exists())
+
+    def test_resolving_dns_is_bounded_transient_then_succeeds(self):
+        self.arm.states = ['ResolvingDNS', 'Succeeded']
+        self.assertEqual(self.invoke()['result'], 'empty_account_observed')
+        self.assertEqual(sum(method == 'GET' for method, *_ in self.arm.calls), 2)
+        self.assertEqual(sum(method == 'PUT' for method, *_ in self.arm.calls), 1)
+
+    def test_failed_state_does_not_claim_success(self):
+        self.arm.states = ['Failed']
+        with self.assertRaises(Inconclusive):
+            self.invoke()
+        self.assertFalse(Path(self.directory, 'account-observed.json').exists())
+
+    def test_dns_resolution_timeout_remains_inconclusive(self):
+        self.arm.states = ['ResolvingDNS']
+        with self.assertRaises(Inconclusive):
+            self.invoke()
+        self.assertEqual(sum(method == 'GET' for method, *_ in self.arm.calls), 20)
+        self.assertEqual(sum(method == 'PUT' for method, *_ in self.arm.calls), 1)
+        self.assertFalse(Path(self.directory, 'account-observed.json').exists())
 
 
 if __name__=='__main__':

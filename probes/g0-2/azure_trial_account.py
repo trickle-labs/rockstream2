@@ -97,7 +97,7 @@ def provision(directory, arm, subscription, *, now=None, verify_finalizer=finali
                     and field(item, "tags", "purpose") == "rockstream-g02"
                     and field(item, "tags", "run") == config["run_id"], "account ownership differs")
             state = field(item, "properties", "provisioningState")
-            if state in ("Creating", "Updating"):
+            if state in ("Creating", "ResolvingDNS", "Updating"):
                 sleep(3)
                 continue
             require(state == "Succeeded", "account provisioning failed")
