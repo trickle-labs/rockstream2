@@ -22,7 +22,7 @@ Follow the [incremental build sequence](implementation-plan.md#incremental-build
 
 Obtain one binary (or container image), start an isolated local database with one documented command, connect with `psql` or standard PostgreSQL drivers, create tables and a maintained view, commit a transaction, wait for publication under the declared consistency policy, and query the exact result. Kill and restart the binary to verify durable state. Moving to cloud mode uses the exact same binary pointed at a qualified object-store bucket—zero external etcd, ZooKeeper, or metadata DB required.
 
-Aim for **five minutes from a clean supported environment with the binary and client available to the first correct maintained view and observed update**. Essential control and diagnostic operations should be accessible through SQL and the CLI. An optional upstream ADBC PostgreSQL-driver probe may reuse this path; a native read-only Flight SQL adapter qualifies independently after G2 when selected. Neither adapter is a prerequisite for this quickstart or the G3a baseline. See the [adapter work IDs](implementation-plan.md#independently-qualified-client-adapters).
+Aim for **five minutes from a clean supported environment with the binary and client available to the first correct maintained view and observed update**. Essential control and diagnostic operations should be accessible through SQL and the CLI. A native read-only Arrow Flight SQL adapter with upstream ADBC drivers qualifies independently after G2 when selected. It is not a prerequisite for this quickstart or the G3a baseline. See the [adapter work item](implementation-plan.md#independently-qualified-client-adapters).
 
 ### Narrow initial platform matrix
 

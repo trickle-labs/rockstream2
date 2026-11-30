@@ -65,7 +65,7 @@ Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 001
 | **G6-S** | Single-node Object-Native production | After G3a plus selected capabilities; full applicable security, resource, backup/restore, upgrade/rollback, eligible suspension, 72-hour soak and two-partner economic evidence; no mandatory G4 |
 | **G6-D** | Distributed production | After G4 plus selected capabilities; the same production contract applied to the distributed topology and advertised guarantees |
 
-**Interface direction:** prioritize SQL/pgwire, the single-binary CLI and core diagnostics in G2, then PostgreSQL CDC and resumable subscriptions in G3a. Probe standard ADBC client compatibility through pgwire; qualify native Arrow Flight SQL / ADBC independently after G2, without requiring distribution or a proprietary driver. See the [interface priorities](docs/reference/sql-and-apis.md#interface-priorities) and [adapter work IDs](docs/planning/implementation-plan.md#independently-qualified-client-adapters). All remain planned.
+**Interface direction:** prioritize SQL/pgwire, the single-binary CLI and core diagnostics in G2, then PostgreSQL CDC and resumable subscriptions in G3a. Qualify native Arrow Flight SQL with upstream ADBC drivers independently after G2, without requiring distribution or a proprietary driver. See the [interface priorities](docs/reference/sql-and-apis.md#interface-priorities) and [adapter work item](docs/planning/implementation-plan.md#independently-qualified-client-adapters). All remain planned.
 
 The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
 
