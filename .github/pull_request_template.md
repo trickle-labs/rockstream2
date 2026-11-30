@@ -13,7 +13,7 @@ If order or ownership is the point, show a small diff sketch or state transition
 identify the independent expected result (e.g. W1-G rows at the affected cut) and include the seed or replay link when relevant.
 For design-only work, compare the old and proposed rule and cite the sections checked for consistency. -->
 
-**Verified:** <!-- Exact command or manual check, observed result, and CI run or artifact link if available. -->
+**Verified:** <!-- Exact command or manual check, observed result, and CI run or artifact link if available. For new tests, name the lowest effective layer and why any expensive integration/E2E coverage is needed. Record measured feedback duration or slowest affected suite when available. -->
 
 **Not verified:** <!-- What was not run and why? Distinguish outstanding required pre-merge checks from background or release qualification. -->
 

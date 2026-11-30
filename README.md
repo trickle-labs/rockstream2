@@ -65,7 +65,33 @@ Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 001
 
 The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
 
-### G0.1 fast checks
+### Developer feedback commands
+
+Use the smallest applicable command while iterating; focused results are not
+substitutes for the full applicable integration evidence. Install the pinned
+Rust toolchain and fetch locked workspace dependencies first
+(`cargo fetch --locked`).
+
+| Command | Scope / prerequisites |
+| --- | --- |
+| `cargo test -p w1g-kernel --locked --offline TEST_NAME` | Focused native-kernel test (substitute a real test name); no database, Docker or cloud credentials |
+| `scripts/check-fast.sh semantic` | Offline locked workspace tests (including the independent in-process oracle) and the cross-term control; Rust and Python, no service |
+| `scripts/check-fast.sh workspace` | Formatting, Clippy, workspace tests, root Python checks, dependency graph and cross-term controls; no live PostgreSQL or storage service; Cargo may resolve/fetch locked dependencies |
+| `scripts/check-fast.sh postgres` | Real PostgreSQL W1-G comparison; disposable PostgreSQL and `psql` |
+| `scripts/check-fast.sh probe-python` | Existing G0.2 Python test suite |
+| `scripts/check-fast.sh` (or `all`) | Full unchanged-in-scope fast baseline, in its original order; includes PostgreSQL and G0.2 Python checks |
+| `cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml` and `scripts/check-silo.sh` | Separate storage-probe Rust and local Silo smoke; Silo requires Docker |
+
+The dispatcher prints the command and POSIX `time -p` elapsed/user/system
+times for each step, fails on the first unsuccessful step, and rejects unknown
+modes. These are observations, not per-step deadlines. A missing dependency or
+failed test is not a pass. The current hosted workflow continues to run the full
+baseline plus the separate storage-probe job on every PR and main push; no CI
+selection or qualification requirement is changed by this command split.
+See [the G1 preparation baseline](evidence/g0-1/g1-test-pyramid-baseline-2026-11-30.md)
+and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/95).
+
+### Full fast baseline
 
 With Rust 1.100.0, Python 3, PostgreSQL 17 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
