@@ -110,7 +110,16 @@ documentation checks and both existing CI jobs' checks: the full fast baseline,
 the standalone probe tests and the Silo smoke. The documentation checks are
 currently local only.
 
-With Rust 1.100.0, Python 3, PostgreSQL 17 and `psql` installed, start a
+For a PR whose integration diff only modifies the existing W1-G kernel source,
+CI may skip the standalone storage probe when its reviewed dependency identities
+are unchanged. Unknown changes and dependency drift run it. A reviewer can add
+the `full-probe` label to request the probe. Verify the resulting Actions run
+was created after the label was added, tested the current integration revision,
+reported `Storage probe: run`, and passed both the probe tests and Silo smoke;
+a green status from an earlier or concurrent run is insufficient. Repeat the
+review if the head, base or label changes. Main always runs the probe.
+
+With Rust 1.100.0, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
 `PGPASSWORD` variables for a disposable test database. Run
 `scripts/check-fast.sh`. The check creates only temporary tables in database

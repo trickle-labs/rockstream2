@@ -1,6 +1,7 @@
 name: Fast checks
 on:
   pull_request:
+    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
   push:
     branches: [main]
 permissions:
@@ -11,7 +12,7 @@ jobs:
     timeout-minutes: 5
     services:
       postgres:
-        image: postgres:17.6
+        image: postgres:18.7
         env:
           POSTGRES_PASSWORD: postgres
         ports:
@@ -39,9 +40,40 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Select storage probe
+        id: selection
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-probe') }}
+        run: |
+          selection=run
+          if [ "$EVENT_NAME" = pull_request ] && [ "$FORCE_FULL" = false ] &&
+             git show "$BASE_SHA:scripts/select-probe.py" > "$RUNNER_TEMP/select-probe.py" 2>/dev/null; then
+            selection=$(python3 "$RUNNER_TEMP/select-probe.py" "$BASE_SHA" HEAD) || selection=run
+          fi
+          case "$selection" in run|skip) ;; *) echo 'Invalid probe selection' >&2; exit 1 ;; esac
+          echo "probe=$selection" >> "$GITHUB_OUTPUT"
+          echo "Storage probe: $selection"
       - name: Install pinned Rust toolchain
+        id: install
+        if: steps.selection.outputs.probe == 'run'
         run: rustup toolchain install 1.100.0 --profile minimal
       - name: Test the standalone storage probe
+        id: probe
+        if: steps.selection.outputs.probe == 'run'
         run: cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml
       - name: Run the local Silo smoke test
+        id: silo
+        if: steps.selection.outputs.probe == 'run'
         run: scripts/check-silo.sh
+      - name: Verify probe evidence
+        if: always()
+        env:
+          SELECTION: ${{ steps.selection.outputs.probe }}
+          SELECTION_OUTCOME: ${{ steps.selection.outcome }}
+          INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          PROBE_OUTCOME: ${{ steps.probe.outcome }}
+          SILO_OUTCOME: ${{ steps.silo.outcome }}
+        run: python3 scripts/check-probe-result.py
