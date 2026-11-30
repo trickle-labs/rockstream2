@@ -45,7 +45,7 @@ async fn clone_value(
     Ok(value)
 }
 
-async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn verify(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     let index = Db::open("exact-parent/index", store.clone()).await?;
     let mut first = WriteBatch::new();
     first.put(b"value", b"10");
@@ -172,12 +172,13 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
         clone_value(store, registered, "exact-parent/wrong-delta", stale).await?,
         13
     );
-    println!("EXACT-PARENT");
     Ok(())
 }
 
 pub async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
-    exercise(store).await
+    verify(store).await?;
+    println!("EXACT-PARENT");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -187,6 +188,6 @@ mod tests {
 
     #[tokio::test]
     async fn recovers_only_current_owner_parent_and_delta() {
-        exercise(Arc::new(InMemory::new())).await.unwrap();
+        verify(Arc::new(InMemory::new())).await.unwrap();
     }
 }

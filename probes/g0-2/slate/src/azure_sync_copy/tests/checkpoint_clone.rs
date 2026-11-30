@@ -55,6 +55,7 @@ struct Backend {
     copies: Vec<(String, String)>,
     destination_reads: Vec<(String, bool)>,
     layout_requests: usize,
+    control_rejected_cas: BTreeMap<String, usize>,
     pending_copy: bool,
 }
 #[derive(Clone)]
@@ -163,7 +164,12 @@ impl HttpService for Connector {
                 }
                 return false;
             }
-            assert!(key.starts_with("copy-control/") || key.starts_with("layout-comparison/"));
+            assert!(
+                key.starts_with("copy-control/")
+                    || key.starts_with("layout-comparison/")
+                    || key.starts_with("exact-parent/")
+                    || key.starts_with("overlay-probe/")
+            );
             key.starts_with("layout-comparison/")
         };
         let mut provider = self.provider.lock().unwrap();
@@ -245,6 +251,14 @@ impl HttpService for Connector {
                     || header("if-match")
                         .is_some_and(|expected| current.is_none_or(|blob| blob.etag() != expected))
                 {
+                    for namespace in ["exact-parent/", "overlay-probe/"] {
+                        if key.starts_with(&format!("{run_prefix}{namespace}")) {
+                            *provider
+                                .control_rejected_cas
+                                .entry(namespace.into())
+                                .or_default() += 1;
+                        }
+                    }
                     response
                         .headers_mut()
                         .insert("x-ms-error-code", "ConditionNotMet".parse().unwrap());
@@ -271,6 +285,16 @@ impl HttpService for Connector {
                         (
                             "layout-comparison/hybrid/index/wal/",
                             "layout-comparison/hybrid/cold-recovered/wal/",
+                        ),
+                        ("exact-parent/index/wal/", "exact-parent/recovered/wal/"),
+                        (
+                            "exact-parent/index/wal/",
+                            "exact-parent/wrong-checkpoint/wal/",
+                        ),
+                        ("exact-parent/index/wal/", "exact-parent/wrong-delta/wal/"),
+                        (
+                            "overlay-probe/index/wal/",
+                            "overlay-probe/registered-checkpoint/wal/",
                         ),
                         (
                             "synthetic-replay-crash/synthetic-delta/index/wal/",
@@ -607,4 +631,125 @@ async fn nonempty_checkpoint_clone_uses_guarded_synchronous_wal_copies() {
             .expect("local layout harness timed out")
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn guarded_layout_controls_use_scoped_fake_sdk_and_journal() -> Result<(), Box<dyn Error>> {
+    let provider = Arc::new(Mutex::new(Backend::default()));
+    let fixture = Fixture::new();
+    let grant = fixture.install_layout_with_attempts(8192);
+    let worker = fixture.consume_as(&grant, true)?;
+    let metrics = Arc::new(HttpMetrics::for_azure_layout(worker.container.clone()));
+    let fatal = Arc::new(AtomicBool::new(false));
+    let journal = worker.journal_directory.clone();
+    let prefix = format!("{}/", worker.container);
+    let fake = Connector {
+        provider: provider.clone(),
+        account: worker.account.clone(),
+        container: worker.container.clone(),
+        last_modified: http_date(),
+        crash_state: None,
+        crash_namespace: None,
+        synthetic_layout: None,
+        cold_layout: None,
+    };
+    let deadline = tokio::time::Instant::from_std(worker.deadline);
+    let store = store_from_env(
+        metrics.clone(),
+        fatal.clone(),
+        None,
+        Some(worker),
+        Some(Arc::new(fake)),
+    )?;
+    let receipt = tokio::time::timeout_at(
+        deadline,
+        abort_on_sync_copy_fault(
+            crate::run_azure_layout_with_controls(store, &metrics),
+            fatal.clone(),
+            true,
+        ),
+    )
+    .await??;
+    assert!(!fatal.load(Ordering::SeqCst));
+    assert!(receipt.contains("AZURE-LAYOUT-CONTROLS exact_parent=15 orphan_parent=105 stale_delta=13 denied_count=1 denied_bytes=1 registered_cut=1 published_cut=3 copied_logical_bytes="));
+    let provider = provider.lock().unwrap();
+    assert!(
+        provider
+            .control_rejected_cas
+            .get("exact-parent/")
+            .copied()
+            .unwrap_or(0)
+            >= 2
+    );
+    assert!(
+        provider
+            .control_rejected_cas
+            .get("overlay-probe/")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
+    assert_eq!(
+        provider.blobs[&format!("{prefix}exact-parent/owner-1/delta-2")].body,
+        b"3"
+    );
+    assert_eq!(
+        provider.blobs[&format!("{prefix}exact-parent/owner-2/delta-2")].body,
+        b"5"
+    );
+    assert!(provider.blobs[&format!("{prefix}exact-parent/root")]
+        .body
+        .starts_with(b"2:2:"));
+    assert_eq!(
+        provider.blobs[&format!("{prefix}overlay-probe/delta/3")].body,
+        b"c=C"
+    );
+    assert!(provider.blobs[&format!("{prefix}overlay-probe/root")]
+        .body
+        .starts_with(b"3:"));
+    drop(provider);
+    let files = fs::read_dir(journal)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(files.len(), 1);
+    let journal_text = fs::read_to_string(files[0].path())?;
+    assert!(!journal_text.contains("sig="));
+    assert!(!receipt.contains("sig="));
+    let records: Vec<serde_json::Value> = journal_text
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let dispatched: BTreeSet<_> = records
+        .iter()
+        .filter(|r| r["event"] == "dispatch")
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    let unresolved: BTreeSet<_> = records
+        .iter()
+        .filter(|r| r["event"] == "outcome" && r["state"] == "ambiguous")
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert!(!dispatched.is_empty());
+    assert_eq!(dispatched, unresolved);
+    assert_eq!(
+        records.iter().filter(|r| r["event"] == "dispatch").count(),
+        dispatched.len()
+    );
+    assert_eq!(
+        records.iter().filter(|r| r["event"] == "outcome").count(),
+        unresolved.len()
+    );
+    let classes = metrics.class_snapshot();
+    let mutation_attempts: u64 = ["put", "delete", "copy", "block", "blocklist"]
+        .into_iter()
+        .map(|kind| {
+            classes[crate::http_metrics::CLASS_NAMES
+                .iter()
+                .position(|name| *name == kind)
+                .unwrap()]
+            .attempts
+        })
+        .sum();
+    assert!(dispatched.len() as u64 >= mutation_attempts);
+    print!("{receipt}");
+    println!("FAKE-CONTROL-JOURNAL unresolved={}", dispatched.len());
+    Ok(())
 }
