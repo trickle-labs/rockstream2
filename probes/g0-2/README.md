@@ -40,6 +40,12 @@ and soft delete enabled, so retained data and costs remain unmeasured; this does
 not prove crash recovery or durability under provider failures. The redacted
 record is `evidence/g0-2/azure-slatedb-restart-2026-11-30.md`.
 
+An earlier fake-transport test found that the pinned Azure adapter returned success
+for HTTP 202 copy responses reporting pending, failed, or no copy status; an
+HTTP 500 was an error. This was a local simulated response, not a live Azure
+result or proof of Azure copy behavior. The Rust regression remains in the
+SlateDB probe.
+
 The 2026-11-30 Azure cutoff witness was **inconclusive**: its first blob write
 received HTTP 403. A separate later diagnostic wrote and read a blob successfully
 after the owner's identity received container-scoped access. That diagnostic did
