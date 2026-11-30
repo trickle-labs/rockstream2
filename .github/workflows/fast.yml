@@ -9,7 +9,7 @@ permissions:
 jobs:
   fast:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 25
     services:
       postgres:
         image: postgres:18.7
@@ -29,18 +29,18 @@ jobs:
       PGPASSWORD: postgres
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      - name: Install pinned Rust toolchain
-        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-      - name: Run fast checks
-        run: scripts/check-fast.sh
-  g0-2-probe:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        timeout-minutes: 5
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Install pinned Rust toolchain
+        id: install
+        timeout-minutes: 5
+        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
+      - name: Run fast checks
+        id: fast_checks
+        timeout-minutes: 5
+        run: scripts/check-fast.sh
       - name: Select storage probe
         id: selection
         env:
@@ -56,17 +56,15 @@ jobs:
           case "$selection" in run|skip) ;; *) echo 'Invalid probe selection' >&2; exit 1 ;; esac
           echo "probe=$selection" >> "$GITHUB_OUTPUT"
           echo "Storage probe: $selection"
-      - name: Install pinned Rust toolchain
-        id: install
-        if: steps.selection.outputs.probe == 'run'
-        run: rustup toolchain install 1.100.0 --profile minimal
       - name: Test the standalone storage probe
         id: probe
         if: steps.selection.outputs.probe == 'run'
+        timeout-minutes: 20
         run: cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml
       - name: Run the local Silo smoke test
         id: silo
         if: steps.selection.outputs.probe == 'run'
+        timeout-minutes: 20
         run: scripts/check-silo.sh
       - name: Verify probe evidence
         if: always()
@@ -74,6 +72,7 @@ jobs:
           SELECTION: ${{ steps.selection.outputs.probe }}
           SELECTION_OUTCOME: ${{ steps.selection.outcome }}
           INSTALL_OUTCOME: ${{ steps.install.outcome }}
+          FAST_OUTCOME: ${{ steps.fast_checks.outcome }}
           PROBE_OUTCOME: ${{ steps.probe.outcome }}
           SILO_OUTCOME: ${{ steps.silo.outcome }}
         run: python3 scripts/check-probe-result.py

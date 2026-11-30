@@ -69,6 +69,11 @@ The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1
 
 ### G0.1 fast checks
 
+The hosted `fast` aggregate runs the full fast baseline first, then the
+standalone probe except for the reviewed narrow case described below. This
+replaces the former separate `fast` and `g0-2-probe` job statuses;
+qualification requirements are unchanged.
+
 For local documentation checks, install the official [Lychee 0.24.2
 release](https://github.com/lycheeverse/lychee/releases/tag/lychee-v0.24.2)
 and put its `lychee` executable on `PATH`. Verify the archive before extracting
@@ -108,7 +113,7 @@ checked. It is not yet a CI selection gate.
 After that bootstrap, run `scripts/check-all.sh` for the complete local
 baseline, with disposable PostgreSQL, Docker and Silo prerequisites as
 described below and in [the probe guide](probes/g0-2/README.md). It runs the
-documentation checks and both existing CI jobs' checks: the full fast baseline,
+documentation checks and the hosted aggregate's checks: the full fast baseline,
 the standalone probe tests and the Silo smoke. The documentation checks are
 currently local only.
 

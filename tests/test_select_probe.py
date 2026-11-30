@@ -139,18 +139,24 @@ class ProbeSelection(unittest.TestCase):
     def test_required_steps_and_final_check_are_wired(self):
         import re
         workflow = (ROOT / '.github/workflows/fast.yml').read_text()
+        self.assertEqual(workflow.count('    runs-on: ubuntu-latest\n'), 1)
+        self.assertLess(workflow.index('      - name: Run fast checks\n'),
+                        workflow.index('      - name: Select storage probe\n'))
+        self.assertIn('        id: install\n        timeout-minutes: 5\n        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy\n', workflow)
+        self.assertIn(' # v4.2.2\n        timeout-minutes: 5\n        with:\n', workflow)
+        self.assertIn('        id: fast_checks\n        timeout-minutes: 5\n        run: scripts/check-fast.sh\n', workflow)
         for name, step_id, command in (
-            ('Install pinned Rust toolchain', 'install', 'rustup toolchain install 1.100.0 --profile minimal'),
             ('Test the standalone storage probe', 'probe', 'cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml'),
             ('Run the local Silo smoke test', 'silo', 'scripts/check-silo.sh'),
         ):
             with self.subTest(step=name):
                 expected = (f'      - name: {name}\n        id: {step_id}\n'
-                            f"        if: steps.selection.outputs.probe == 'run'\n        run: {command}\n")
+                            f"        if: steps.selection.outputs.probe == 'run'\n"
+                            f'        timeout-minutes: 20\n        run: {command}\n')
                 self.assertIn(expected, workflow)
         gate = workflow.split('      - name: Verify probe evidence\n', 1)[1]
         self.assertIn('        if: always()\n', gate)
-        for name in ('selection', 'install', 'probe', 'silo'):
+        for name in ('selection', 'install', 'fast_checks', 'probe', 'silo'):
             self.assertIn(f'${{{{ steps.{name}.outcome }}}}', gate)
         self.assertIn('SELECTION: ${{ steps.selection.outputs.probe }}', gate)
         self.assertIn('run: python3 scripts/check-probe-result.py', gate)
