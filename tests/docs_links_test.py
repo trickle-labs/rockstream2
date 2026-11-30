@@ -1,5 +1,6 @@
 import importlib.util
 import os
+import shlex
 import shutil
 from pathlib import Path
 import subprocess
@@ -16,8 +17,8 @@ BINARY = shutil.which('lychee')
 class DocLinks(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        if BINARY is None:
-            raise RuntimeError('install the pinned Lychee 0.24.2 binary on PATH')
+        global BINARY
+        BINARY = doc_links.verified_tool(BINARY)
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -41,6 +42,20 @@ class DocLinks(unittest.TestCase):
             doc_links.verified_tool(wrong)
         with self.assertRaises(ValueError):
             doc_links.verified_tool(None)
+
+    def test_suite_never_executes_an_unverified_binary(self):
+        fake = self.root / 'lychee'
+        marker = self.root / 'executed'
+        fake.write_text(f'#!/bin/sh\nprintf called > {shlex.quote(str(marker))}\nexit 1\n')
+        fake.chmod(0o755)
+        subprocess.run([str(fake)], check=False)
+        self.assertTrue(marker.exists(), 'fake executable must be runnable for this control')
+        marker.unlink()
+        env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'])
+        result = subprocess.run([sys.executable, str(Path(__file__)), 'DocLinks.test_links_fragments_and_fenced_examples'],
+                                env=env, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(marker.exists(), 'unverified binary was executed')
 
     def test_links_fragments_and_fenced_examples(self):
         self.write('readme.md', '[good](with%20space.md#title) [ref][r] ![img](image.png)\n\n[r]: with%20space.md\n\n```\n[ignore](missing.md)\n```\n')
