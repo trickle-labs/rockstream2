@@ -346,20 +346,27 @@ async fn run_azure_layout(
     }
 
     layout_compare::prepare_idle(isolate_store(store, Path::from("layout-comparison"))).await?;
-    let classes = metrics.class_snapshot();
-    let copies = classes[5].responses_2xx;
+    let classes = metrics
+        .layout_class_snapshot()
+        .ok_or("missing Azure layout request counters")?;
+    let copies = metrics.class_snapshot()[5].responses_2xx;
     let logical_bytes = metrics.copied_logical_bytes();
+    let [pure, hybrid, control, unattributed] = metrics
+        .layout_copy_bytes()
+        .ok_or("missing Azure layout copy counters")?;
     let mut report = String::new();
-    for (name, snapshot) in http_metrics::CLASS_NAMES.into_iter().zip(classes) {
-        writeln!(
-            report,
-            "LAYOUT {}",
-            http_metrics::format_class(name, snapshot)
-        )?;
+    for (scope, scoped_classes) in http_metrics::LAYOUT_SCOPES.into_iter().zip(classes) {
+        for (name, snapshot) in http_metrics::CLASS_NAMES.into_iter().zip(scoped_classes) {
+            writeln!(
+                report,
+                "LAYOUT {scope} {}",
+                http_metrics::format_class(name, snapshot)
+            )?;
+        }
     }
     writeln!(
         report,
-        "AZURE-LAYOUT-COMPARED copies={copies} logical_bytes={logical_bytes}"
+        "AZURE-LAYOUT-COMPARED copies={copies} logical_bytes={logical_bytes} pure_history_bytes={pure} hybrid_bytes={hybrid} copy_control_bytes={control} unattributed_bytes={unattributed}"
     )?;
     Ok(report)
 }
@@ -453,6 +460,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )?))
         } else {
             None
+        };
+        let http_metrics = if workload == Workload::Layout {
+            Arc::new(http_metrics::HttpMetrics::for_azure_layout(
+                worker.container.clone(),
+            ))
+        } else {
+            http_metrics
         };
         let store = store_from_env(
             http_metrics.clone(),

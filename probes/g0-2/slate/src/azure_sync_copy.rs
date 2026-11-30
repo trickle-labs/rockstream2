@@ -239,7 +239,7 @@ impl AzureSyncCopyStore {
             .map_err(|_| self.failed())?;
         if response.status().as_u16() == 201 {
             if let Some(metrics) = &self.metrics {
-                metrics.record_copy_bytes(size);
+                metrics.record_copy_bytes(to.as_ref(), size);
             }
             pending.definitive = true;
             return Ok(());

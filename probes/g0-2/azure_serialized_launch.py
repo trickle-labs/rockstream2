@@ -99,8 +99,8 @@ def validate_metadata_output(output):
     return put_attempts + 1
 
 
-def evidence_lines(output, count):
-    require(len(output) <= 8192 and output.isascii(), "HTTP evidence exceeds the bounded ASCII record")
+def evidence_lines(output, count, max_bytes=8192):
+    require(len(output) <= max_bytes and output.isascii(), "HTTP evidence exceeds the bounded ASCII record")
     lines = output.decode("ascii").splitlines(keepends=True)
     require(len(lines) == count and all(line == " ".join(line.split()) + "\n" for line in lines),
             "incomplete or noncanonical HTTP evidence")
@@ -123,20 +123,41 @@ def http_class_rows(lines, label):
 
 
 def validate_layout_output(output, max_bytes):
-    lines = evidence_lines(output, len(HTTP_CLASSES) + 1)
-    measurements = http_class_rows(lines[:-1], "LAYOUT")
-    puts = measurements["put"]
+    scopes = ("pure-history", "hybrid", "copy-control", "unattributed")
+    lines = evidence_lines(output, len(HTTP_CLASSES) * len(scopes) + 1, max_bytes=16384)
+    scoped = {}
+    for index, scope in enumerate(scopes):
+        start = index * len(HTTP_CLASSES)
+        scoped[scope] = http_class_rows(lines[start:start + len(HTTP_CLASSES)], "LAYOUT " + scope)
     # Four pure roots, one hybrid setup root, four hybrid updates and four deltas.
-    require(measurements["get"]["status_2xx"] > 0 and measurements["head"]["status_2xx"] > 0
-            and puts["status_2xx"] >= 13 and puts["status_4xx"] > 0,
-            "missing layout reads, fixed writes or stale-root rejection")
-    summary = ordered_fields(lines[-1], "AZURE-LAYOUT-COMPARED", ("copies", "logical_bytes"))
+    for scope, minimum_puts in (("pure-history", 4), ("hybrid", 9)):
+        require(scoped[scope]["get"]["status_2xx"] > 0
+                and scoped[scope]["put"]["status_2xx"] >= minimum_puts,
+                "missing candidate reads or fixed writes")
+    require(scoped["pure-history"]["put"]["status_4xx"] > 0, "missing stale-root rejection")
+    require(scoped["copy-control"]["copy"]["status_2xx"] > 0,
+            "missing copy-control copy")
+    measurements = {}
+    for kind in HTTP_CLASSES:
+        names = scoped[scopes[0]][kind]
+        totals = {name: sum(scoped[scope][kind][name] for scope in scopes) for name in names}
+        require(all(value < 2**64 for value in totals.values()), "layout aggregate counter overflow")
+        measurements[kind] = totals
+    require(measurements["head"]["status_2xx"] > 0, "missing layout HEAD")
+    byte_fields = ("pure_history_bytes", "hybrid_bytes", "copy_control_bytes", "unattributed_bytes")
+    summary = ordered_fields(lines[-1], "AZURE-LAYOUT-COMPARED", ("copies", "logical_bytes", *byte_fields))
     copies = unsigned_counter(summary["copies"])
     logical_bytes = unsigned_counter(summary["logical_bytes"])
     copy = measurements["copy"]
     require(0 < copies == copy["status_2xx"] <= copy["attempts"]
             and 0 < logical_bytes <= max_bytes, "invalid layout copy totals")
-    return sum(measurements[kind]["attempts"] for kind in MUTATION_CLASSES)
+    scoped_bytes = [unsigned_counter(summary[name]) for name in byte_fields]
+    require(sum(scoped_bytes) == logical_bytes and scoped_bytes[2] > 0
+            and all(size == 0 or scoped[scope]["copy"]["status_2xx"] > 0
+                    for scope, size in zip(scopes, scoped_bytes)), "invalid scoped logical copy bytes")
+    writes = sum(measurements[kind]["attempts"] for kind in MUTATION_CLASSES)
+    require(writes < 2**64, "layout aggregate mutation count overflow")
+    return writes
 
 
 def validate_recovery_output(output, crash, journal, timeout):

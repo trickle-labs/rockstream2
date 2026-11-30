@@ -133,8 +133,12 @@ verifies that the reopened clone sees the older value and marker. It also
 runs both W1-G layouts against the frozen rows and checks all four retained
 cuts. The two stages use separate namespaces inside the authorized run prefix.
 It verifies that a positive number of logical bytes were copied and retains
-the connector counts in the bounded private evidence. If any copy is ambiguous,
-the whole worker stops. Leave cleanup armed after exit as for metadata.
+connector counts for pure history, hybrid, and the checkpoint copy control in
+the bounded private evidence. Requests without an exact blob or listing scope
+are recorded as unattributed. Each copy request and its successfully copied
+logical bytes are attributed to the destination's scope.
+If any copy is ambiguous, the whole worker stops. Leave cleanup armed after
+exit as for metadata.
 
 These observations cover the fixed W1-G comparison and copy conformance.
 Cross-process crash recovery, phase-specific latency and resource use, the
