@@ -4,8 +4,7 @@ The separate Rust advisories workflow installs `cargo-audit` 0.22.2 with its
 locked dependencies and checks both Cargo lockfiles on pull requests, main and
 weekly. It updates the RustSec database when it runs. Vulnerability findings,
 scanner failures and database failures fail the job. Unsound and unmaintained
-advisories also fail, except for the individually listed temporary exceptions
-below. Yanked-version checks are best effort: cargo-audit can return success
+advisories also fail. No advisory IDs are ignored. Yanked-version checks are best effort: cargo-audit can return success
 when registry access fails, so a green job does not establish that yanked checks
 completed. Review scanner warnings and changes on each update; this is not a license audit, a
 complete supply-chain review, or a release qualification. Dependabot proposes
@@ -13,12 +12,12 @@ updates for both Cargo roots and Actions; proposals do not authorize automerge.
 
 The following unmaintained warnings were observed on the #148 candidate
 lockfiles with RustSec database commit `8cfccd2c20916f01964332b40623bc7cb8e1f211`
-on 2026-11-30. These narrowly scoped ignored advisory IDs require independent review before
-integration. Owner for each is the #148 implementation agent (Codex `/root`);
-expiry for each is 2027-02-28, or sooner if a security advisory appears. Before
-expiry, the owner must determine whether a compatible upstream replacement exists
-and remove or explicitly re-review the exception. The ignore applies to the
-specified advisory ID, not every advisory for that dependency.
+on 2026-11-30. These warnings currently fail the proposed workflow; no exception is in force.
+Owner for investigation of each is the #148 implementation agent (Codex `/root`);
+revisit by 2027-02-28 or sooner if a security advisory appears. Determine whether
+a compatible upstream replacement exists or a narrowly scoped, independently
+reviewed exception is justified. An advisory-ID-only ignore is too broad to
+enforce the listed version and lockfile scope.
 
 | Advisory | Dependency | Lockfile | Reason for interim warning treatment |
 | --- | --- | --- | --- |
