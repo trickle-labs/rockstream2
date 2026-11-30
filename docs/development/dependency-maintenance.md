@@ -2,12 +2,13 @@
 
 The separate Rust advisories workflow installs `cargo-audit` 0.22.2 with its
 locked dependencies and checks both Cargo lockfiles on pull requests, main and
-weekly. It updates the RustSec database when it runs. Vulnerability findings,
-A nonzero scanner exit or a RustSec database failure fails the job. Unsound and unmaintained
-advisories also fail. No advisory IDs are ignored. Yanked-version checks are best effort: cargo-audit can return success
-when registry access fails, so a green job does not establish that yanked checks
-completed. Review scanner warnings and changes on each update; this is not a license audit, a
-complete supply-chain review, or a release qualification. Dependabot proposes
+weekly. It updates the RustSec database when it runs. Vulnerability findings, a
+nonzero scanner exit, or a RustSec database failure fail the job. Unsound and
+unmaintained advisories also fail. No advisory IDs are ignored. Yanked-version
+checks are best effort: cargo-audit can return success when registry access fails,
+so a green job does not establish that yanked checks completed. Review scanner
+warnings and changes on each update; this is not a license audit, a complete
+supply-chain review, or a release qualification. Dependabot proposes
 updates for both Cargo roots and Actions; proposals do not authorize automerge.
 
 The following unmaintained warnings were observed on the #148 candidate
