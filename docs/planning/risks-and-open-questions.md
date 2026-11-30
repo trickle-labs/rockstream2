@@ -36,6 +36,10 @@
 
 The upgraded Arrow fallible APIs and SlateDB checkpoint, fencing, cancellation and caller-cache controls are mitigation candidates for R01/R02/R07/R09/R17/R21/R23, not closed risks. Use the owning G1/G2 evidence in the [implementation plan](implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse); do not replace proven semantic, exact-parent, retention or process resource guarantees with a library version number. Experimental compaction and mirroring remain deferred unless measured need warrants them.
 
+Delivery-specific refinement of R05/R24 (P3.4, optional W2 consumer extension): a filter is not authorization; separate authorized snapshot/live/replay and enforce typed binding/cursor identity. Independent delivery can share one result log without independent maintenance, but registration/acknowledgement/renewal CAS, slow-cursor retained bytes, idle wake obligations, hot-key fanout and replay scans can erase the savings. Compare admitted filtering/isolated baseline with selected indexed delivery, test wrong-binding/revoked cursors, gap and full-scan negative controls, and bound retention/expiry/physical resource costs. Retain baseline or reject the optional capability if economics/isolation fail. Automatic lifting also risks amplifying state and widening numeric/error/quarantine or security scope; require explicit equivalence and cost evidence (including empty aggregate/NULL/retraction counterexamples) before adoption.
+
+Maintenance-specific refinement of R24 (P2.5): short bursts can conceal debt saturation at small intervals. At the selected durable profile distinguish cadence from physical writes/checkpoints, measure bounded sustained throughput and drain costs at equivalent freshness and correctness, and preserve all promised cuts. Growing debt is a failed sustained claim; adjust the declared envelope or qualify a measured bounded improvement, not a speculative scheduler. Candidate interval and consumer ladders do not add gates.
+
 ## 2. Open choices that need evidence, not another abstract architecture
 
 | Question | Current recommendation | Evidence that can change it |

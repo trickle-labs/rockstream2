@@ -54,6 +54,8 @@ One active interval remains the default. Published interval-boundary history rem
 
 G4 depends on the capabilities its selected distributed workload actually uses. Sharing across independent result groups and compatible-cut imports/joins across those groups cannot bypass G3b-I, but partitioning a single publication group does not require unrelated online isolation.
 
+**Clarification proposed under [issue #160](https://github.com/trickle-labs/rockstream2/issues/160):** independent consumers in G3b-I mean independently maintained result domains with independent publication/cadence, arbitrary-cut history and online isolation. Independent delivery subscribers to a single already-maintained relation at its published boundaries are the P3.4 contract, not separate maintenance participants; bounded cursor positions and retention obligations alone do not require G3b-I. This preserves all G3b-I protections when those capabilities actually apply. Optional keyed delivery or shared-result/parameter-lifting experiments require named workloads and exact semantic/security and economic qualification; none adds a gate or changes the G3a/G6-S prerequisite graph. The [implementation plan](../planning/implementation-plan.md) remains the sole roadmap authority.
+
 ### 4. Select one storage layout using a neutral rubric
 
 The immutable-delta + SlateDB working-index + bounded-overlay design remains a candidate, with its detailed recovery and checkpoint obligations. Pure SlateDB history is a competing candidate. G2 evaluates the chosen layout against the applicable workload, correctness, recovery and resource limits; the bounded G0.2 integration does not select a layout.
