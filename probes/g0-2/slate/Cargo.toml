@@ -22,5 +22,5 @@ w1g-oracle = { path = "../../../crates/w1g-oracle" }
 uuid = "1"
 
 [dev-dependencies]
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 http-body = "=1.1.0"
