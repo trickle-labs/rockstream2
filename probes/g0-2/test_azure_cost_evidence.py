@@ -174,11 +174,55 @@ class AzureCostEvidenceTests(unittest.TestCase):
                 self.assertIsNone(json.loads(self.output.read_text())["response"])
                 self.output.unlink()
 
+    def test_billed_meter_rows_are_exact_account_daily_evidence(self):
+        account = f"{SCOPE}/providers/Microsoft.Storage/storageAccounts/{config()['account']}"
+        subscription = f"/subscriptions/{SUB}"
+        meter = "020a1002-0b76-498d-bac9-c3ae0329ee44"
+        reply = {
+            "id": f"{subscription}/providers/Microsoft.CostManagement/query/9af9459d-441d-4055-9ed0-83d4c4a363fb",
+            "properties": {
+                "columns": [{"name": name, "type": kind} for name, kind in (
+                    ("UsageDate", "Number"), ("MeterId", "String"), ("Currency", "String"),
+                    ("ResourceId", "String"), ("PreTaxCost", "Number"))],
+                "rows": [[20261129, meter, "NOK", account, COST],
+                         [20261128, meter, "NOK", account, 0]],
+                "nextLink": None,
+            },
+        }
+        flags = ("--billed-meters", "--owner-authorized-subscription-history", "--expected-currency", "NOK")
+        code, status = self.invoke(reply, extra=flags)
+        self.assertEqual((code, status), (0, {"result": "cost_meter_rows_observed"}))
+        evidence = json.loads(self.output.read_text())
+        self.assertEqual(evidence["response"], reply)
+        dataset = evidence["request"]["dataset"]
+        self.assertEqual([group["name"] for group in dataset["grouping"]], ["ResourceId", "MeterId"])
+        self.assertEqual(dataset["filter"], {"and": [
+            {"dimensions": {"name": "ResourceGroup", "operator": "In", "values": [GROUP]}},
+            {"dimensions": {"name": "ResourceId", "operator": "In", "values": [account]}},
+        ]})
+        self.assertEqual(stat.S_IMODE(self.output.stat().st_mode), 0o600)
+        self.output.unlink()
+        for change in ("malformed trace", "different account", "unexpected currency", "duplicate day and meter", "paginated"):
+            with self.subTest(change=change):
+                bad = json.loads(json.dumps(reply))
+                rows = bad["properties"]["rows"]
+                if change == "malformed trace": rows[0][1] = "invalid-meter"
+                if change == "different account": rows[0][3] += "-sibling"
+                if change == "unexpected currency": rows[0][2] = "USD"
+                if change == "duplicate day and meter": rows[1][:2] = [rows[0][0], meter.upper()]
+                if change == "paginated": bad["properties"]["nextLink"] = "opaque private continuation"
+                code, status = self.invoke(bad, extra=flags)
+                self.assertEqual((code, status["result"]), (2, "inconclusive"))
+                self.assertIsNone(json.loads(self.output.read_text())["response"])
+                self.output.unlink()
+
     def test_history_requires_currency_and_canonical_disposable_before_dispatch(self):
         for frozen, flags in (
             (config(), ("--owner-authorized-subscription-history",)),
             (config(), ("--owner-authorized-subscription-history", "--expected-currency", "nok")),
             (config(), ("--expected-currency", "NOK")),
+            (config(), ("--billed-meters",)),
+            (config(), ("--billed-meters", "--expected-currency", "NOK")),
             (dict(config(), account="rockstreamg0236a4a6ed0cf"),
              ("--owner-authorized-subscription-history", "--expected-currency", "NOK")),
         ):
