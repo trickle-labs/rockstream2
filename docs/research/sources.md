@@ -24,6 +24,8 @@ The [current-system audit](current-system-audit.md) provides more precise implem
 
 ## 2. Primary research
 
+The [IVM research candidates](ivm-opportunities.md) note (2026-11-30) distinguishes maintenance change-impact routing, compact published results and exact-cut partial materialization from the existing roadmap and records bounded optional experiments, research provenance and limits. It does not add a gate, contract or implementation commitment.
+
 | Source | What it supports | What this proposal does not infer |
 | --- | --- | --- |
 | Budiu et al., [DBSP, PVLDB 2023](https://docs.feldera.com/vldb23.pdf); [extended 2025 article](https://doi.org/10.1007/s00778-025-00922-y) | Compositional formulation of incremental computation and rich query languages | That this compiler or every SQL feature is already correct, efficient, implemented or production-ready |
