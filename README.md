@@ -69,9 +69,29 @@ The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1
 
 For local documentation checks, install the official [Lychee 0.24.2
 release](https://github.com/lycheeverse/lychee/releases/tag/lychee-v0.24.2)
-and put its `lychee` executable on `PATH`. Use the arm64 or x86-64 macOS
-archive, or the arm64 or x86-64 Linux musl archive; the checker verifies the
-executable against the pinned release hashes. Then run
+and put its `lychee` executable on `PATH`. Verify the archive before extracting
+it; the checker also verifies the executable against the pinned release hashes.
+
+| Official archive | SHA-256 |
+| --- | --- |
+| `lychee-aarch64-apple-darwin.tar.gz` | `c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977` |
+| `lychee-x86_64-apple-darwin.tar.gz` | `887503a9cff667d322b8d0892b40bf49976eb9507af8483220a3706cdad55978` |
+| `lychee-aarch64-unknown-linux-musl.tar.gz` | `5d0b0e3aeab240f41920c633a6eaf97599be6eedda034b36e858ede7dba5e535` |
+| `lychee-x86_64-unknown-linux-musl.tar.gz` | `73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5` |
+
+For example, on macOS arm64 (replace the archive and hash for another platform):
+
+```sh
+lychee_archive=lychee-aarch64-apple-darwin.tar.gz
+lychee_sha=c9d3740ea2d891854d37116c9fba840f37b6e7c89d330e7db84ac333631c4977
+lychee_dir="$(mktemp -d)"
+curl --fail --location -o "$lychee_dir/$lychee_archive" "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/$lychee_archive" &&
+python3 -c 'import hashlib,sys; p,e=sys.argv[1:]; sys.exit(hashlib.sha256(open(p,"rb").read()).hexdigest()!=e)' "$lychee_dir/$lychee_archive" "$lychee_sha" &&
+tar -xzf "$lychee_dir/$lychee_archive" -C "$lychee_dir" &&
+export PATH="$lychee_dir/${lychee_archive%.tar.gz}:$PATH"
+```
+
+Then run
 `python3 -B -m unittest discover -s tests -p 'docs_links_test.py'` and
 `python3 -B scripts/check_doc_links.py`.
 
