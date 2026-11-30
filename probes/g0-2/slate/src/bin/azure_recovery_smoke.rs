@@ -12,6 +12,18 @@ const MAX_OBJECTS: usize = 1000;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
+async fn verify_empty(store: &dyn ObjectStore, root: &str) -> Result<()> {
+    if store
+        .list(Some(&Path::from(format!("{root}/"))))
+        .try_next()
+        .await?
+        .is_some()
+    {
+        return Err("objects remain under the test prefix".into());
+    }
+    Ok(())
+}
+
 async fn phase(store: Arc<dyn ObjectStore>, root: &str, operation: &str) -> Result<()> {
     match operation {
         "write" => {
@@ -43,6 +55,7 @@ async fn phase(store: Arc<dyn ObjectStore>, root: &str, operation: &str) -> Resu
             for path in paths {
                 store.delete(&path).await?;
             }
+            verify_empty(store.as_ref(), root).await?;
         }
         _ => return Err("invalid phase".into()),
     }
@@ -107,7 +120,9 @@ mod tests {
             .unwrap();
         phase(store.clone(), root, "write").await.unwrap();
         phase(store.clone(), root, "read").await.unwrap();
+        assert!(verify_empty(store.as_ref(), root).await.is_err());
         phase(store.clone(), root, "cleanup").await.unwrap();
+        verify_empty(store.as_ref(), root).await.unwrap();
         assert!(store
             .list(Some(&Path::from(root)))
             .try_next()

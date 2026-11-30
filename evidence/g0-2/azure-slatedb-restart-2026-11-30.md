@@ -46,7 +46,7 @@ account had versioning, point-in-time restore, and seven-day blob soft delete
 enabled in the owner's earlier account observations, so deleted data may be
 retained and incur charges. No cost was measured. This is one clean process
 restart, not a crash test or a proof of durability under failures, and does not
-establish full G0.2 qualification.
+qualify provider durability.
 
 The existing local regression also passed on the same candidate:
 
