@@ -33,6 +33,49 @@ def check_trial_observation(observation):
         "trial effective-container observation is missing or invalid")
 
 
+def check_sibling_cleanup_guard(guard, registration, plan, before_time):
+    config = registration["config"]
+    require(field(guard, "result") == "sibling_schedule_observed" and field(guard, "run_id") == config["run_id"]
+            and timestamp(field(guard, "observed_at")) <= before_time < timestamp(field(guard, "valid_until")),
+            "sibling cleanup guard is missing or stale")
+    blob, finalizer = field(plan, "blob"), field(plan, "finalizer")
+    job = field(guard, "sibling")
+    account = field(blob, "automation_account_id")
+    require(field(job, "automation_account_id").casefold() == account.casefold()
+            and field(job, "principal_id") == field(blob, "principal_id")
+            and timestamp(field(blob, "expires")) + dt.timedelta(seconds=120) <= timestamp(field(job, "starts"))
+            and timestamp(field(job, "expires")) + dt.timedelta(seconds=120) <= timestamp(field(finalizer, "starts"))
+            and isinstance(field(job, "source_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", field(job, "source_sha256")), "sibling cleanup job differs")
+    control = validate_config(config)["account"] + "/blobServices/default/containers/rockstream-g02-control-" + config["run_id"].replace("-", "")[:8]
+    assignment = field(guard, "assignment")
+    require(field(assignment, "scope").casefold() == control.casefold()
+            and field(assignment, "principal_id") == field(blob, "principal_id")
+            and {x.casefold() for x in field(assignment, "actions")} == {
+                "microsoft.storage/storageaccounts/blobservices/containers/read",
+                "microsoft.storage/storageaccounts/blobservices/containers/delete"}
+            and {x.casefold() for x in field(assignment, "data_actions")} == {
+                "microsoft.storage/storageaccounts/blobservices/containers/blobs/read"}
+            and field(guard, "lease_asset").casefold() ==
+                (account + "/variables/rockstream-g02-control-lease-" + config["run_id"]).casefold(),
+            "sibling cleanup authorization differs")
+    probe = field(guard, "lease_probe")
+    live_leases = field(guard, "live_leases")
+    require(isinstance(live_leases, dict) and set(live_leases) == {"target", "sibling"}
+            and all(field(field(live_leases, name), "status") == 200
+                    and uuid_text(field(field(live_leases, name), "request_id")) for name in live_leases)
+            and uuid_text(field(field(live_leases, "sibling"), "empty_list_request_id")),
+            "live cleanup lease proof is missing")
+    require(uuid_text(field(probe, "job_id")) and isinstance(field(probe, "source_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", field(probe, "source_sha256"))
+            and timestamp(field(registration, "registered_at")) <= timestamp(field(probe, "finished_at")) <= before_time
+            and timestamp(field(guard, "valid_until")) <= min(
+                timestamp(field(job, "starts")) - dt.timedelta(seconds=120),
+                timestamp(field(guard, "observed_at")) + dt.timedelta(seconds=config["max_snapshot_age_seconds"]),
+                timestamp(field(probe, "finished_at")) + dt.timedelta(seconds=config["max_snapshot_age_seconds"])),
+            "cleanup lease proof is missing")
+
+
 def verified_witnesses(directory, registration, plan):
     """Read the generated witnesses at their canonical, owner-private names."""
     config = registration["config"]
@@ -55,6 +98,8 @@ def verified_witnesses(directory, registration, plan):
     before = results["cutoff-before"]
     if registration["version"] == 2:
         check_trial_observation(field(before, "trial_observation"))
+        check_sibling_cleanup_guard(field(before, "sibling_cleanup_guard"), registration, plan,
+                                    timestamp(field(before, "observed_at")))
     after = results["cutoff-after"]
     sibling = results["sibling-after"]
     require(field(sibling, "target_witness_sha256") ==

@@ -19,6 +19,36 @@ OTHER = "9a65bc6e-a06d-4e02-94f3-dba59896e832"
 
 
 class ContainmentEvidenceTests(unittest.TestCase):
+    def test_sibling_guard_binds_scope_timing_and_lease_probe(self):
+        config = self.registration['config']
+        plan = copy.deepcopy(self.plan)
+        plan['blob']['expires'] = stamp(self.now + dt.timedelta(minutes=1))
+        plan['finalizer']['starts'] = stamp(self.now + dt.timedelta(minutes=30))
+        account = plan['blob']['automation_account_id']
+        control = containment.validate_config(config)['account'] + '/blobServices/default/containers/rockstream-g02-control-' + RUN.replace('-', '')[:8]
+        guard = {'result':'sibling_schedule_observed', 'run_id':RUN, 'observed_at':stamp(self.now),
+                 'valid_until':stamp(self.now+dt.timedelta(minutes=2)),
+                 'sibling':{'automation_account_id':account, 'principal_id':plan['blob']['principal_id'],
+                            'starts':stamp(self.now+dt.timedelta(minutes=5)), 'expires':stamp(self.now+dt.timedelta(minutes=10)),
+                            'source_sha256':'a'*64},
+                 'assignment':{'scope':control, 'principal_id':plan['blob']['principal_id'],
+                               'actions':['Microsoft.Storage/storageAccounts/blobServices/containers/read',
+                                          'Microsoft.Storage/storageAccounts/blobServices/containers/delete'],
+                               'data_actions':['Microsoft.Storage/storageAccounts/blobServices/containers/blobs/read']},
+                 'lease_asset':account+'/variables/rockstream-g02-control-lease-'+RUN,
+                 'live_leases':{'target':{'status':200,'request_id':REQUEST},
+                                'sibling':{'status':200,'request_id':OTHER,'empty_list_request_id':REQUEST}},
+                 'lease_probe':{'job_id':REQUEST,'source_sha256':'b'*64,'finished_at':stamp(self.now)}}
+        containment.check_sibling_cleanup_guard(guard, self.registration, plan, self.now)
+        for key, value in [('run_id', OTHER), ('valid_until', stamp(self.now)), ('lease_asset', account+'/variables/wrong')]:
+            with self.subTest(key=key), self.assertRaises(Inconclusive):
+                containment.check_sibling_cleanup_guard({**guard, key:value}, self.registration, plan, self.now)
+        for leases in ({}, {'target':{'status':200,'request_id':REQUEST}},
+                       {'target':{'status':403,'request_id':REQUEST},'sibling':{'status':200,'request_id':OTHER}},
+                       {'target':{'status':200,'request_id':'bad'},'sibling':{'status':200,'request_id':OTHER}}):
+            with self.subTest(leases=leases), self.assertRaises(Inconclusive):
+                containment.check_sibling_cleanup_guard({**guard, 'live_leases':leases}, self.registration, plan, self.now)
+
     def test_trial_observation_requires_effective_false_and_provider_ids(self):
         observed = {"status": 200, "request_id": REQUEST, "client_request_id": OTHER,
                     "container_immutability": False, "account_immutability": "unknown"}
