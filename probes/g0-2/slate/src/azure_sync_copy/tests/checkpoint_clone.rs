@@ -65,6 +65,7 @@ struct Connector {
     last_modified: String,
     crash_state: Option<PathBuf>,
     crash_namespace: Option<&'static str>,
+    synthetic: bool,
 }
 fn persist_blobs(path: &Path, blobs: &BTreeMap<String, Blob>) -> std::io::Result<()> {
     let directory = path.parent().unwrap();
@@ -116,6 +117,12 @@ impl HttpService for Connector {
             let key = key
                 .strip_prefix(&run_prefix)
                 .expect("run-scoped object key");
+            if self.synthetic {
+                assert!(
+                    key.starts_with("synthetic-delta/") || key.starts_with("synthetic-history/")
+                );
+                return false;
+            }
             if let Some(namespace) = self.crash_namespace {
                 let child = key
                     .strip_prefix(namespace)
@@ -315,6 +322,7 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         last_modified: http_date(),
         crash_state: None,
         crash_namespace: None,
+        synthetic: false,
     };
     let run_prefix = format!("{}/", worker.container);
     let run_id = worker.run_id.clone();
@@ -490,6 +498,77 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         print!("{receipt}");
         println!("FAKE-LAYOUT-JOURNAL unresolved={}", unresolved.len());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn guarded_synthetic_writer_uses_only_the_fixed_namespaces_and_journal(
+) -> Result<(), Box<dyn Error>> {
+    let provider = Arc::new(Mutex::new(Backend::default()));
+    let fixture = Fixture::new();
+    let grant = fixture.install_synthetic();
+    let worker = fixture.consume_synthetic(&grant)?;
+    let fake = Connector {
+        provider: provider.clone(),
+        account: worker.account.clone(),
+        container: worker.container.clone(),
+        last_modified: http_date(),
+        crash_state: None,
+        crash_namespace: None,
+        synthetic: true,
+    };
+    let prefix = worker.container.clone();
+    let journal = worker.journal_directory.clone();
+    let deadline = tokio::time::Instant::from_std(worker.deadline);
+    let metrics = Arc::new(HttpMetrics::default());
+    let store = store_from_env(
+        metrics.clone(),
+        Arc::new(AtomicBool::new(false)),
+        None,
+        Some(worker),
+        Some(Arc::new(fake)),
+    )?;
+    let receipt = tokio::time::timeout_at(
+        deadline,
+        crate::synthetic::guarded_paired_write(store, &metrics),
+    )
+    .await??;
+    let provider = provider.lock().unwrap();
+    assert!(provider.copies.is_empty());
+    assert_eq!(
+        provider.blobs[&format!("{prefix}/synthetic-history/root")].body,
+        b"32"
+    );
+    assert!(provider.blobs[&format!("{prefix}/synthetic-delta/root")]
+        .body
+        .starts_with(b"32:"));
+    for cut in 1..=32 {
+        assert_eq!(
+            provider.blobs[&format!("{prefix}/synthetic-delta/delta/{cut}")].body,
+            b"1"
+        );
+    }
+    let files = fs::read_dir(journal)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(files.len(), 1);
+    let mutations = fs::read_to_string(files[0].path())?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<Vec<serde_json::Value>, _>>()?;
+    let attempts = mutations
+        .iter()
+        .filter(|record| record["event"] == "dispatch")
+        .count();
+    assert!(attempts >= 99);
+    assert_eq!(
+        attempts,
+        mutations
+            .iter()
+            .filter(|record| record["state"] == "ambiguous")
+            .count()
+    );
+    assert_eq!(receipt.lines().count(), 38);
+    print!("{receipt}");
+    println!("FAKE-SYNTHETIC-JOURNAL unresolved={attempts}");
     Ok(())
 }
 

@@ -89,6 +89,32 @@ class SupervisorTests(unittest.TestCase):
             with self.subTest(invalid=invalid):
                 self.assertFalse(handoff_matches(json.dumps(invalid).encode(), command))
 
+    def test_synthetic_handoff_is_fixed_and_excludes_other_workloads(self):
+        command = "azure-synthetic-write-worker"
+        grant = {"version": 6, "synthetic": "paired-write"}
+        self.assertTrue(handoff_matches(json.dumps(grant).encode(), command))
+        for invalid, wrong_command in (
+            ({"version": 6}, command),
+            ({**grant, "synthetic": "paired-read"}, command),
+            ({**grant, "copy": {}}, command),
+            ({**grant, "crash": {}}, command),
+            ({**grant, "proof_sha256": "a" * 64}, command),
+            ({**grant, "version": 2}, "azure-serialized-worker"),
+            (grant, "azure-layout-worker"),
+        ):
+            with self.subTest(invalid=invalid, command=wrong_command):
+                self.assertFalse(handoff_matches(json.dumps(invalid).encode(), wrong_command))
+        for argv, packet in (
+            ([sys.executable, command], None),
+            ([sys.executable, command, "extra"], json.dumps(grant).encode()),
+        ):
+            with patch("subprocess.Popen") as spawn:
+                result = supervise(self.directory, self.run_id, argv, 1,
+                                   evidence_directory=self.directory, evidence_limit=1024,
+                                   handoff=packet, verify_executable=lambda: None)
+                self.assertEqual(result["journal"]["reason"], "invalid_handoff")
+                spawn.assert_not_called()
+
     def test_crash_requires_exact_readiness_and_its_own_signal(self):
         for name, body, expected in (
             ("ready", "os.write(1, b'RE'); os.write(1, b'ADY\\n'); time.sleep(10)", "killed_at_ready"),

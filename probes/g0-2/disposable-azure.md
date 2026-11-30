@@ -190,8 +190,10 @@ prefix. It requests snapshots, versions, deleted and uncommitted blobs. Its
 private receipt binds the registration and records per-page response digests,
 request identifiers and redacted per-object identities and observed logical
 lengths. The receipt gives separate object counts and logical lengths for pure
-history, hybrid, the copy control, and unattributed objects. The breakdown
-includes uncommitted blob counts whose byte sizes remain unknown. The receipt
+history, hybrid, the copy control, and unattributed objects. It also reports
+`synthetic-delta` and `synthetic-history` for objects under the exact
+`synthetic-delta/` and `synthetic-history/` namespaces within the run prefix.
+The breakdown includes uncommitted blob counts whose byte sizes remain unknown. The receipt
 excludes names, opaque continuation markers, credentials and
 raw provider XML. It caps the complete traversal at 16 pages of at most 100
 items, 1 MB of response data and 45 seconds after the bounded token read, and
