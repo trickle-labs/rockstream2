@@ -206,7 +206,7 @@ esac
         self.assertEqual(workflow.count('    runs-on: ubuntu-latest\n'), 1)
         self.assertLess(workflow.index('      - name: Run fast checks\n'),
                         workflow.index('      - name: Select storage probe\n'))
-        self.assertIn('        id: install\n        timeout-minutes: 5\n        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy\n', workflow)
+        self.assertIn('        id: install\n        timeout-minutes: 5\n        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy\n', workflow)
         self.assertIn(' # v4.2.2\n        timeout-minutes: 5\n        with:\n', workflow)
         self.assertIn('        id: fast_checks\n        timeout-minutes: 5\n        run: scripts/check-fast.sh\n', workflow)
         for name, step_id, command in (
