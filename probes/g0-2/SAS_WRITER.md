@@ -197,6 +197,25 @@ in the counters and journal. Keep cleanup armed throughout the run.
 The fresh-process results cover historical lookups after preflight. Cold
 recovery, idle, and billing measurements require their own live evidence.
 
+## Launch the Azure cold recovery comparison
+
+Use `cold_plan` in place of `synthetic_plan` for a separate registered
+run. Its `write`, `delta`, and `history` entries have the same quota
+and private directory fields as the fresh-process historical lookup plan.
+Add `copy` with a UUID-named private claims `directory`, `max_bytes`,
+`write_bytes`, and `history_bytes`. The two positive stage allowances
+must sum to no more than `max_bytes`. Freeze all request, body, response,
+copy, time and cost allowances before launch. The deadline must accommodate
+both two-second idle observations and all preparation and recovery work.
+
+The prepare worker produces both layouts and verifies their retained cuts.
+After a clean, verified exit, separate fresh processes recover pure history
+and hybrid from the same frozen data. Each reports open, replay, read, idle,
+and close phases. The root publishes cut 4 while both readers recover cut 3.
+Hybrid reports the verified cut-4 delta as deferred. Process memory and
+sampled scratch use accompany the reports. The idle samples describe the
+measured windows and do not establish a full lifetime cost.
+
 ## Launch the Azure pure W1-G post-publication crash diagnostic
 
 Use the same owner launcher and admission inputs with the additional field

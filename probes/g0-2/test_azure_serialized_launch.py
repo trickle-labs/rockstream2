@@ -10,13 +10,13 @@ from types import SimpleNamespace
 from unittest.mock import patch
 import uuid
 
-from azure_metadata_admission import pin_empty_journal
+from azure_metadata_admission import pin_cold_copy, pin_empty_journal
 from azure_preflight import Inconclusive
 from azure_serialized_launch import (
-    launch, launch_crash, validate_layout_output, validate_metadata_output, validate_reader_output,
+    launch, launch_crash, validate_cold_reader_output, validate_layout_output, validate_metadata_output, validate_reader_output,
     validate_recovery_output, validate_synthetic_output,
 )
-from journal_supervisor import SYNTHETIC_COMMANDS, supervise
+from journal_supervisor import COLD_COMMANDS, SYNTHETIC_COMMANDS, supervise
 import test_silo_smoke
 
 
@@ -329,36 +329,56 @@ class AzureSerializedLaunchTests(unittest.TestCase):
                 with self.subTest(role=role, sample=malformed[:160]), self.assertRaises((Inconclusive, ValueError)):
                     validate_reader_output(malformed, role, 1)
 
-    def paired_fixture(self, case, *, writer_requests=1154, delta_body=0, delta_journal=1, delta_limit=117):
+    def paired_fixture(self, case, *, writer_requests=1154, delta_body=0, delta_journal=1, delta_limit=117, cold=False, hybrid_copied=8, pure_bad_cut=False):
         directory = self.root / case
         directory.mkdir(mode=0o700)
+        mode = "cold" if cold else "synthetic"
+        commands = COLD_COMMANDS if cold else SYNTHETIC_COMMANDS
         output = {
             "write": self.synthetic_output().replace(b"request_body_declared_bytes=0",
                                                     f"request_body_declared_bytes={writer_requests}".encode(), 1),
             "delta": self.reader_output("delta", writes=1, body=delta_body),
             "history": self.reader_output("history"),
         }
-        spec = {**self.spec, "synthetic_plan": {}}
+        spec = {**self.spec, mode + "_plan": {}}
         frozen = {}
-        for role, attempts, byte_limit in (("write", 133, 1154), ("delta", delta_limit, 5), ("history", 5, 1)):
+        limits = (("write", 18, 980), ("delta", 1, 1), ("history", 8, 1)) if cold else (
+            ("write", 133, 1154), ("delta", delta_limit, 5), ("history", 5, 1))
+        for role, attempts, byte_limit in limits:
             journal, evidence = (directory / f"{role}-{kind}" for kind in ("journal", "evidence"))
             for path in (journal, evidence):
                 path.mkdir(mode=0o700)
             quota = {"attempts": attempts, "body_bytes": byte_limit}
             paths = {"journal_directory": str(journal), "evidence_directory": str(evidence)}
-            spec["synthetic_plan"][role] = quota if role == "write" else {**quota, **paths}
+            spec[mode + "_plan"][role] = quota if role == "write" else {**quota, **paths}
             if role == "write":
                 spec.update(paths)
             frozen[role], frozen[role + "_journal"] = quota, pin_empty_journal(str(journal))
+
+        copy_binding = {}
+        counts = {"write": 99, "delta": delta_journal, "history": 0}
+        if cold:
+            claims = directory / self.run
+            claims.mkdir(mode=0o700)
+            copy = {"directory": str(claims), "max_bytes": 25, "write_bytes": 17, "history_bytes": 8}
+            copy_binding = {"cold_copy": pin_cold_copy(copy, self.run, ())}
+            spec["cold_plan"]["copy"] = copy
+            pure = self.cold_output("pure")
+            output = {"write": self.layout_output().replace(b"request_body_declared_bytes=0",
+                                                            b"request_body_declared_bytes=980", 1),
+                      "delta": pure.replace(b"recovered=3", b"recovered=4") if pure_bad_cut else pure,
+                      "history": self.cold_output("hybrid", copied=hybrid_copied)}
+            counts = {"write": 15, "delta": 0, "history": 1}
 
         binary = directory / "probe"
         binary.write_text(
             f"#!{sys.executable}\n"
             "import json, os, pathlib, sys, uuid\n"
             "packet = json.load(sys.stdin)\n"
-            "role = packet['synthetic_role']\n"
-            f"assert sys.argv[1:] == [{SYNTHETIC_COMMANDS!r}[role]]\n"
-            f"assert packet['synthetic_plan'] == {frozen!r}\n"
+            f"role = packet[{mode + '_role'!r}]\n"
+            f"assert sys.argv[1:] == [{commands!r}[role]]\n"
+            f"assert packet[{mode + '_plan'!r}] == {frozen!r}\n"
+            f"assert packet.get('cold_copy') == {copy_binding.get('cold_copy')!r}\n"
             f"assert packet['expires_unix'] == {int(self.now.timestamp()) + 20}\n"
             "root = pathlib.Path(packet['journal_directory'])\n"
             "run = packet['run_id']\n"
@@ -366,7 +386,7 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             "fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)\n"
             "with os.fdopen(fd, 'w') as stream:\n"
             "    stream.write(json.dumps({'version': 1, 'event': 'run', 'run_id': run}) + '\\n')\n"
-            f"    for _ in range({{'write': 99, 'delta': {delta_journal}, 'history': 0}}[role]):\n"
+            f"    for _ in range({counts!r}[role]):\n"
             "        entry = str(uuid.uuid4())\n"
             "        stream.write(json.dumps({'version': 1, 'event': 'dispatch', 'id': entry, 'method': 'PUT', "
             "'path_sha256': 'a' * 64, 'body_bytes': 1}) + '\\n')\n"
@@ -376,11 +396,11 @@ class AzureSerializedLaunchTests(unittest.TestCase):
         )
         binary.chmod(0o700)
         spec.update(binary=str(binary), binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
-        grant = {**json.loads(self.packet), "version": 7, "run_id": self.run,
-                 "synthetic_role": "write", "synthetic_plan": frozen,
+        grant = {**json.loads(self.packet), "version": 8 if cold else 7, "run_id": self.run,
+                 mode + "_role": "write", mode + "_plan": frozen, **copy_binding,
                  **{f"journal_{key}": value for key, value in frozen["write_journal"].items()}}
         readers = {
-            role: json.dumps({**grant, "synthetic_role": role, "proof_sha256": "f" * 64,
+            role: json.dumps({**grant, mode + "_role": role, "proof_sha256": "f" * 64,
                               **{f"journal_{key}": value for key, value in frozen[role + "_journal"].items()}}).encode()
             for role in ("delta", "history")}
         return spec, json.dumps(grant).encode(), readers, output
@@ -460,6 +480,84 @@ class AzureSerializedLaunchTests(unittest.TestCase):
             with patch("azure_serialized_launch.prepare") as prepare, self.assertRaises(Inconclusive):
                 launch(invalid, lambda: self.now)
             prepare.assert_not_called()
+
+    @staticmethod
+    def cold_output(layout, *, copied=0):
+        records = []
+        for phase in ("open", "replay", "read", "idle", "close"):
+            active = layout == "hybrid" or phase != "replay"
+            elapsed = 2_000_000 if phase == "idle" else 2 * int(active)
+            records.append(f"COLD-PHASE layout={layout} phase={phase} applicable={int(active)} elapsed_us={elapsed}")
+            for kind in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
+                gets = {("hybrid", "open"): 1, ("hybrid", "replay"): 4, ("hybrid", "read"): 2, ("pure", "read"): 1}.get((layout, phase), 0)
+                count = gets if kind == "get" else int(layout == "hybrid" and phase == "open" and kind == "copy")
+                records.append(f"COLD {layout} {phase} HTTP_CLASS class={kind} attempts={count} request_body_declared_bytes=0 "
+                               f"status_2xx={count} status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 "
+                               "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
+                               "response_body_errors=0 response_length_unknown=0")
+        records.append(f"AZURE-COLD-COMPARED layout={layout} published=4 recovered=3 "
+                       f"deferred_deltas={int(layout == 'hybrid')} copied_logical_bytes={copied}")
+        return ("\n".join(records) + "\n").encode()
+
+    def test_cold_receipt_reconciles_cross_phase_outcomes_and_bounds(self):
+        output = self.cold_output("hybrid", copied=8)
+        baseline = validate_cold_reader_output(output, "hybrid", 3, 8)
+        self.assertEqual((baseline["published_cut"], baseline["recovered_cut"], baseline["deferred_deltas"]), (4, 3, 1))
+        self.assertEqual((baseline["http_attempts"], baseline["copied_logical_bytes"]), (8, 8))
+        early_attempt = output.replace(b"phase=idle applicable=1 elapsed_us=2000000",
+                                       b"phase=idle applicable=1 elapsed_us=2000001")
+        early_attempt = early_attempt.replace(b"hybrid idle HTTP_CLASS class=head attempts=0",
+                                              b"hybrid idle HTTP_CLASS class=head attempts=1")
+        settled = early_attempt.replace(b"hybrid close HTTP_CLASS class=head attempts=0 request_body_declared_bytes=0 status_2xx=0",
+                                        b"hybrid close HTTP_CLASS class=head attempts=0 request_body_declared_bytes=0 status_2xx=1")
+        self.assertEqual(validate_cold_reader_output(settled, "hybrid", 3, 8)["http_attempts"], 9)
+        for bad in (
+            early_attempt, output[:-1], output.replace(b"recovered=3", b"recovered=4"),
+            output.replace(b"published=4", b"published=3"), output.replace(b"deferred_deltas=1", b"deferred_deltas=0"),
+            output.replace(b"elapsed_us=2000000", b"elapsed_us=1999999"),
+            output.replace(b"replay HTTP_CLASS class=get attempts=4", b"replay HTTP_CLASS class=get attempts=3")
+                  .replace(b"status_2xx=4", b"status_2xx=3"),
+            output.replace(b"copied_logical_bytes=8", b"copied_logical_bytes=9"),
+        ):
+            with self.subTest(receipt=bad[-80:]), self.assertRaises((Inconclusive, ValueError)):
+                validate_cold_reader_output(bad, "hybrid", 3, 8)
+        pure = self.cold_output("pure")
+        self.assertFalse(validate_cold_reader_output(pure, "pure", 3, 0)["http_phases"]["replay"]["applicable"])
+        unexpected = pure.replace(b"replay applicable=0 elapsed_us=0", b"replay applicable=0 elapsed_us=1")
+        with self.assertRaises(Inconclusive):
+            validate_cold_reader_output(unexpected, "pure", 3, 0)
+
+    def test_cold_plan_refuses_impossible_idle_window_before_preparation(self):
+        spec, _, _, _ = self.paired_fixture("cold-impossible-window", cold=True)
+        with patch("azure_serialized_launch.prepare") as prepare, self.assertRaisesRegex(Inconclusive, "idle"):
+            launch({**spec, "timeout": 4}, lambda: self.now)
+        prepare.assert_not_called()
+
+    def test_cold_plan_uses_fixed_commands_private_evidence_and_partitioned_copy_cap(self):
+        for case, options, expected_roles in (
+            ("cold-ok", {}, ("write", "delta", "history")),
+            ("cold-pure-rejected", {"pure_bad_cut": True}, ("write", "delta")),
+            ("cold-hybrid-copy-exhausted", {"hybrid_copied": 9}, ("write", "delta", "history")),
+        ):
+            spec, packet, readers, output = self.paired_fixture(case, cold=True, **options)
+            with self.subTest(case=case), patch("azure_serialized_launch.prepare", return_value=self.prepared), \
+                 patch("azure_serialized_launch.issue_grant", return_value=packet) as issue, \
+                 patch("azure_serialized_launch.seal_cold_readers", return_value=readers) as seal, \
+                 patch("azure_serialized_launch.supervise", wraps=supervise) as runner:
+                result = launch(spec, lambda: self.now)
+            self.assertEqual(issue.call_args.kwargs["cold_plan"], spec["cold_plan"])
+            self.assertEqual(seal.call_args.args[:3], (packet, result["write"], output["write"]))
+            self.assertEqual([call.args[2][1] for call in runner.call_args_list],
+                             [COLD_COMMANDS[role] for role in expected_roles])
+            self.assertEqual(len({call.kwargs["absolute_deadline"] for call in runner.call_args_list}), 1)
+            if options:
+                self.assertEqual(result["measurement"], {"state": "inconclusive"})
+            else:
+                self.assertEqual(result["measurement"]["state"], "observed")
+                measurements = result["measurement"]["phases"]
+                self.assertEqual([measurements[role]["copied_logical_bytes"] for role in expected_roles], [17, 0, 8])
+                self.assertEqual(measurements["history"]["stdout_sha256"],
+                                 hashlib.sha256(output["history"]).hexdigest())
 
     @staticmethod
     def recovery_output(hybrid=False, wrong_marker=False):

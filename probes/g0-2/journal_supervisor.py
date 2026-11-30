@@ -28,6 +28,12 @@ SYNTHETIC_COMMANDS = {
     "delta": "azure-synthetic-delta-reader",
     "history": "azure-synthetic-history-reader",
 }
+COLD_COMMANDS = {
+    "write": "azure-cold-prepare-worker",
+    "delta": "azure-cold-pure-reader",
+    "history": "azure-cold-hybrid-reader",
+}
+STAGED_COMMANDS = {7: ("synthetic", SYNTHETIC_COMMANDS), 8: ("cold", COLD_COMMANDS)}
 READY = b"READY\n"
 SCRATCH_SAMPLE_INTERVAL = 0.02
 
@@ -40,13 +46,29 @@ def handoff_matches(packet, command):
     if not isinstance(grant, dict) or type(grant.get("version")) is not int:
         return False
     version = grant["version"]
-    if version == 7:
-        role = grant.get("synthetic_role")
-        return (isinstance(role, str) and SYNTHETIC_COMMANDS.get(role) == command
-                and isinstance(grant.get("synthetic_plan"), dict)
+    cold_fields = {"cold_role", "cold_plan", "cold_copy"}
+    synthetic_fields = {"synthetic_role", "synthetic_plan"}
+    if version in STAGED_COMMANDS:
+        kind, commands = STAGED_COMMANDS[version]
+        role = grant.get(kind + "_role")
+        if not (isinstance(role, str) and commands.get(role) == command
+                and isinstance(grant.get(kind + "_plan"), dict)
                 and ("proof_sha256" in grant) == (role in ("delta", "history"))
-                and not {"synthetic", "crash", "role", "copy"}.intersection(grant))
-    if {"synthetic_role", "synthetic_plan"}.intersection(grant):
+                and not {"synthetic", "crash", "role", "copy"}.intersection(grant)):
+            return False
+        if version == 7:
+            return not cold_fields.intersection(grant)
+        copy = grant.get("cold_copy")
+        return (not synthetic_fields.intersection(grant) and isinstance(copy, dict)
+                and set(copy) == {"directory", "device", "inode", "max_bytes", "write_bytes", "history_bytes"}
+                and isinstance(copy["directory"], str) and os.path.isabs(copy["directory"])
+                and os.path.normpath(copy["directory"]) == copy["directory"]
+                and os.path.basename(copy["directory"]) == grant.get("run_id")
+                and all(type(copy[name]) is int and 0 <= copy[name] < 2**64 for name in ("device", "inode"))
+                and all(type(copy[name]) is int and 0 < copy[name] <= 256 * 1024 * 1024
+                        for name in ("max_bytes", "write_bytes", "history_bytes"))
+                and copy["write_bytes"] + copy["history_bytes"] <= copy["max_bytes"])
+    if (cold_fields | synthetic_fields).intersection(grant):
         return False
     if ("synthetic" in grant and (version != 6 or grant["synthetic"] != "paired-write")
             or version == 6 and "synthetic" not in grant):
@@ -187,7 +209,7 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
         return result
     if (handoff is None and (verify_executable is not None
                              or len(argv) > 1 and argv[1] in (*HANDOFF_COMMANDS.values(), *CRASH_COMMANDS.values(),
-                                                             *SYNTHETIC_COMMANDS.values()))) or (handoff is not None and (
+                                                             *SYNTHETIC_COMMANDS.values(), *COLD_COMMANDS.values()))) or (handoff is not None and (
                                 not isinstance(handoff, bytes) or not callable(verify_executable)
                                 or not 0 < len(handoff) <= MAX_HANDOFF_BYTES
                                 or not capture or worker_limits is not None
@@ -197,8 +219,9 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
         return result
     crash = handoff is not None and argv[1] in CRASH_COMMANDS.values()
     kill_when_ready = crash and argv[1] == CRASH_COMMANDS["publish"]
-    synthetic_pair = handoff is not None and json.loads(handoff)["version"] == 7
-    staged = crash or synthetic_pair
+    staged_version = json.loads(handoff)["version"] if handoff is not None else None
+    staged_commands = STAGED_COMMANDS.get(staged_version)
+    staged = crash or staged_commands is not None
     if staged and (type(absolute_deadline) not in (float, int) or not math.isfinite(absolute_deadline)
                   or absolute_deadline <= time.monotonic()):
         result["journal"] = {"state": "inconclusive", "reason": "invalid_deadline"}
@@ -320,8 +343,8 @@ def supervise(directory, run_id, argv, timeout, worker_limits=None, *,
             if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != pinned:
                 raise Inconclusive("directory binding changed")
             counts = inspect(fd, run_id)
-            synthetic_write = synthetic_pair and argv[1] == SYNTHETIC_COMMANDS["write"]
-            if (state == "killed_at_ready" or synthetic_write and state == "exited") and counts["files"] == 1:
+            staged_write = staged_commands is not None and argv[1] == staged_commands[1]["write"]
+            if (state == "killed_at_ready" or staged_write and state == "exited") and counts["files"] == 1:
                 [name] = journal_names(fd, run_id)
                 counts["journal_sha256"] = hashlib.sha256(private_bytes(fd, name, MAX_FILE_BYTES)).hexdigest()
             result["journal"] = {"state": "unresolved" if counts["unresolved"] else "no_unresolved_observed",

@@ -329,6 +329,122 @@ async fn abort_on_sync_copy_fault<T>(
     }
 }
 
+type ColdSnapshot = [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()];
+
+struct ColdPhase {
+    name: &'static str,
+    applicable: u8,
+    elapsed_us: u128,
+    before: ColdSnapshot,
+    after: ColdSnapshot,
+}
+
+async fn measure_cold_layout(
+    store: &Arc<dyn ObjectStore>,
+    kind: &str,
+    metrics: &http_metrics::HttpMetrics,
+    guarded: bool,
+) -> Result<(Vec<ColdPhase>, u8), Box<dyn Error>> {
+    if !matches!(kind, "pure" | "hybrid") {
+        return Err("invalid layout".into());
+    }
+    let mut phases = Vec::with_capacity(if guarded { 5 } else { 4 });
+    let mut previous = metrics.class_snapshot();
+    let mut record = |name, applicable, elapsed_us| {
+        let after = if applicable == 0 {
+            previous
+        } else {
+            metrics.class_snapshot()
+        };
+        phases.push(ColdPhase {
+            name,
+            applicable,
+            elapsed_us,
+            before: previous,
+            after,
+        });
+        previous = after;
+    };
+
+    let start = std::time::Instant::now();
+    let db = layout_compare::cold_open(store, kind).await?;
+    record("open", 1, start.elapsed().as_micros());
+    if kind == "hybrid" {
+        let start = std::time::Instant::now();
+        layout_compare::cold_replay(&db, store, kind).await?;
+        record("replay", 1, start.elapsed().as_micros());
+    } else {
+        record("replay", 0, 0);
+    }
+    let start = std::time::Instant::now();
+    let deferred_deltas = if guarded {
+        layout_compare::validate_cold_cut(&db, store, kind).await?
+    } else {
+        layout_compare::validate_idle_cut(&db, store, kind).await?;
+        0
+    };
+    record("read", 1, start.elapsed().as_micros());
+    if guarded {
+        let start = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        record("idle", 1, start.elapsed().as_micros());
+    }
+    let start = std::time::Instant::now();
+    db.close().await?;
+    record("close", 1, start.elapsed().as_micros());
+    Ok((phases, deferred_deltas))
+}
+
+async fn run_azure_cold(
+    store: Arc<dyn ObjectStore>,
+    kind: &str,
+    metrics: &http_metrics::HttpMetrics,
+) -> Result<String, Box<dyn Error>> {
+    use std::fmt::Write;
+    let store = isolate_store(store, Path::from("layout-comparison"));
+    let copied_before = metrics.copied_logical_bytes();
+    let (phases, deferred_deltas) = measure_cold_layout(&store, kind, metrics, true).await?;
+    let copied = metrics
+        .copied_logical_bytes()
+        .checked_sub(copied_before)
+        .ok_or("cold logical copy counter regressed")?;
+    if kind == "pure" && copied != 0 {
+        return Err("unexpected logical copy in pure cold reader".into());
+    }
+    let mut report = String::new();
+    for ColdPhase {
+        name,
+        applicable,
+        elapsed_us,
+        before,
+        after,
+    } in phases
+    {
+        writeln!(
+            report,
+            "COLD-PHASE layout={kind} phase={name} applicable={applicable} elapsed_us={elapsed_us}"
+        )?;
+        for (class, (before, after)) in http_metrics::CLASS_NAMES
+            .into_iter()
+            .zip(before.into_iter().zip(after))
+        {
+            let delta = after
+                .checked_difference(before)
+                .ok_or("cold HTTP counter regressed")?;
+            writeln!(
+                report,
+                "COLD {kind} {name} {}",
+                http_metrics::format_class(class, delta)
+            )?;
+        }
+    }
+    writeln!(
+        report,
+        "AZURE-COLD-COMPARED layout={kind} published=4 recovered=3 deferred_deltas={deferred_deltas} copied_logical_bytes={copied}"
+    )?;
+    Ok(report)
+}
+
 async fn run_azure_layout(
     store: Arc<dyn ObjectStore>,
     metrics: &http_metrics::HttpMetrics,
@@ -492,6 +608,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let workload = match mode.as_str() {
         "azure-serialized-worker" => Some(Workload::Metadata),
         "azure-layout-worker" => Some(Workload::Layout),
+        "azure-cold-prepare-worker" => Some(Workload::ColdPrepare),
+        "azure-cold-pure-reader" => Some(Workload::ColdPure),
+        "azure-cold-hybrid-reader" => Some(Workload::ColdHybrid),
         "azure-synthetic-write-worker" => Some(Workload::SyntheticWrite),
         "azure-synthetic-delta-reader" => Some(Workload::SyntheticDelta),
         "azure-synthetic-history-reader" => Some(Workload::SyntheticHistory),
@@ -513,7 +632,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else {
             None
         };
-        let http_metrics = if workload == Workload::Layout {
+        let http_metrics = if matches!(workload, Workload::Layout | Workload::ColdPrepare) {
             Arc::new(http_metrics::HttpMetrics::for_azure_layout(
                 worker.container.clone(),
             ))
@@ -534,11 +653,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     let fault = fault.ok_or("metadata fault configuration is missing")?;
                     azure_metadata_suite::run(store, &fault, &http_metrics).await
                 }
-                Workload::Layout => {
+                Workload::Layout | Workload::ColdPrepare => {
                     let report = abort_on_sync_copy_fault(
                         run_azure_layout(store, &http_metrics),
                         copy_fatal,
                         true,
+                    )
+                    .await?;
+                    io::stdout().lock().write_all(report.as_bytes())?;
+                    Ok(())
+                }
+                Workload::ColdPure | Workload::ColdHybrid => {
+                    let hybrid = workload == Workload::ColdHybrid;
+                    let kind = if hybrid { "hybrid" } else { "pure" };
+                    let report = abort_on_sync_copy_fault(
+                        run_azure_cold(store, kind, &http_metrics),
+                        copy_fatal,
+                        hybrid,
                     )
                     .await?;
                     io::stdout().lock().write_all(report.as_bytes())?;
@@ -697,49 +828,36 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if mode == "layout-cold" {
         let store = isolate_store(store, Path::from(prefix.as_str()));
         let kind = args.get(3).ok_or("missing layout")?;
-        if kind != "pure" && kind != "hybrid" {
-            return Err("invalid layout".into());
-        }
-        let mut phases = Vec::new();
-        let counts = || (http_metrics.idle_counts(), http_metrics.class_snapshot());
-        let before = counts();
-        let start = std::time::Instant::now();
-        let db = abort_on_sync_copy_fault(
-            layout_compare::cold_open(&store, kind),
-            copy_fatal.clone(),
+        let (phases, _) = abort_on_sync_copy_fault(
+            measure_cold_layout(&store, kind, &http_metrics, false),
+            copy_fatal,
             copy_watch_enabled,
         )
         .await?;
-        phases.push(("open", 1, start.elapsed().as_micros(), before, counts()));
-        if kind == "hybrid" {
-            let before = counts();
-            let start = std::time::Instant::now();
-            layout_compare::cold_replay(&db, &store, kind).await?;
-            phases.push(("replay", 1, start.elapsed().as_micros(), before, counts()));
-        } else {
-            let snapshot = counts();
-            phases.push(("replay", 0, 0, snapshot, snapshot));
-        }
-        let before = counts();
-        let start = std::time::Instant::now();
-        layout_compare::validate_idle_cut(&db, &store, kind).await?;
-        let elapsed = start.elapsed().as_micros();
-        let after_read = counts();
-        phases.push(("read", 1, elapsed, before, after_read));
-        let start = std::time::Instant::now();
-        db.close().await?;
-        let elapsed = start.elapsed().as_micros();
-        phases.push(("close", 1, elapsed, after_read, counts()));
-        for (phase, applicable, elapsed, before, after) in phases {
-            let mut delta = [0; 4];
-            for i in 0..4 {
-                delta[i] = after.0[i]
-                    .checked_sub(before.0[i])
-                    .ok_or("cold counter regressed")?;
-            }
-            let (request_bytes, response_bytes) = cold_byte_difference(before.1, after.1)
+        for ColdPhase {
+            name,
+            applicable,
+            elapsed_us,
+            before,
+            after,
+        } in phases
+        {
+            let counts = before
+                .into_iter()
+                .zip(after)
+                .try_fold([0_u64; 4], |total, (before, after)| {
+                    let delta = after.checked_difference(before)?;
+                    Some([
+                        total[0].checked_add(delta.attempts)?,
+                        total[1].checked_add(delta.responses_4xx)?,
+                        total[2].checked_add(delta.responses_5xx)?,
+                        total[3].checked_add(delta.transport_errors)?,
+                    ])
+                })
+                .ok_or("cold HTTP counter regressed or overflowed")?;
+            let (request_bytes, response_bytes) = cold_byte_difference(before, after)
                 .ok_or("cold HTTP byte counter regressed or overflowed")?;
-            println!("LAYOUT-COLD layout={kind} cut=3 phase={phase} applicable={applicable} elapsed_us={elapsed} http_attempts={} status_4xx={} status_5xx={} transport_errors={} request_body_declared_bytes={request_bytes} response_body_consumed_bytes={response_bytes}", delta[0], delta[1], delta[2], delta[3]);
+            println!("LAYOUT-COLD layout={kind} cut=3 phase={name} applicable={applicable} elapsed_us={elapsed_us} http_attempts={} status_4xx={} status_5xx={} transport_errors={} request_body_declared_bytes={request_bytes} response_body_consumed_bytes={response_bytes}", counts[0], counts[1], counts[2], counts[3]);
         }
         return Ok(());
     }
@@ -989,6 +1107,75 @@ mod w1g;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn cold_worker_reports_verified_phases_with_bounded_idle() {
+        use slatedb::object_store::{memory::InMemory, path::Path, ObjectStore};
+        use std::sync::Arc;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        super::layout_compare::prepare_idle(super::isolate_store(
+            store.clone(),
+            Path::from("layout-comparison"),
+        ))
+        .await
+        .unwrap();
+        let pure = super::http_metrics::HttpMetrics::default();
+        let hybrid = super::http_metrics::HttpMetrics::default();
+        let (pure_report, hybrid_report) = tokio::join!(
+            super::run_azure_cold(store.clone(), "pure", &pure),
+            super::run_azure_cold(store, "hybrid", &hybrid),
+        );
+        for (kind, report) in [("pure", pure_report), ("hybrid", hybrid_report)] {
+            let report = report.unwrap();
+            let mut lines = report.lines();
+            for phase in ["open", "replay", "read", "idle", "close"] {
+                let applicable = kind != "pure" || phase != "replay";
+                let elapsed = lines
+                    .next()
+                    .unwrap()
+                    .strip_prefix(&format!(
+                        "COLD-PHASE layout={kind} phase={phase} applicable={} elapsed_us=",
+                        u8::from(applicable),
+                    ))
+                    .unwrap()
+                    .parse::<u128>()
+                    .unwrap();
+                if !applicable {
+                    assert_eq!(elapsed, 0);
+                }
+                if phase == "idle" {
+                    assert!(elapsed >= 2_000_000);
+                }
+                for class in super::http_metrics::CLASS_NAMES {
+                    let row = lines.next().unwrap();
+                    assert!(
+                        row.starts_with(&format!("COLD {kind} {phase} HTTP_CLASS class={class} "))
+                    );
+                    if !applicable {
+                        assert_eq!(
+                            row,
+                            format!(
+                                "COLD {kind} {phase} {}",
+                                super::http_metrics::format_class(
+                                    class,
+                                    super::http_metrics::ClassSnapshot::default(),
+                                )
+                            )
+                        );
+                    }
+                }
+            }
+            assert_eq!(
+                lines.next(),
+                Some(
+                    format!("AZURE-COLD-COMPARED layout={kind} published=4 recovered=3 deferred_deltas={} copied_logical_bytes=0", u8::from(kind == "hybrid"))
+                        .as_str()
+                )
+            );
+            assert_eq!(lines.next(), None);
+        }
+    }
+
     #[test]
     fn cold_byte_differences_sum_classes_and_reject_regression_or_overflow() {
         use crate::http_metrics::{ClassSnapshot, CLASS_NAMES};

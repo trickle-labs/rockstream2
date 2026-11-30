@@ -1,9 +1,10 @@
 //! Real worker processes share a persisted test-only Blob service.
 use super::{http_date, Backend, Blob, Connector, Fixture};
 use crate::{
+    abort_on_sync_copy_fault,
     azure_metadata_worker::{CrashCase, HybridPoint, Worker, Workload},
     http_metrics::HttpMetrics,
-    run_crash_worker, run_synthetic_worker, store_from_env,
+    run_azure_cold, run_azure_layout, run_crash_worker, run_synthetic_worker, store_from_env,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -47,6 +48,9 @@ fn fake_crash_worker_child() {
         "synthetic-write" => Workload::SyntheticWrite,
         "synthetic-delta" => Workload::SyntheticDelta,
         "synthetic-history" => Workload::SyntheticHistory,
+        "cold-prepare" => Workload::ColdPrepare,
+        "cold-pure" => Workload::ColdPure,
+        "cold-hybrid" => Workload::ColdHybrid,
         _ => panic!("unknown test worker phase"),
     };
     let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, phase).unwrap();
@@ -58,7 +62,11 @@ fn fake_crash_worker_child() {
     let state = std::path::PathBuf::from(std::env::var_os(STATE).unwrap());
     let blobs = if matches!(
         phase,
-        Workload::CrashRecover | Workload::SyntheticDelta | Workload::SyntheticHistory
+        Workload::CrashRecover
+            | Workload::SyntheticDelta
+            | Workload::SyntheticHistory
+            | Workload::ColdPure
+            | Workload::ColdHybrid
     ) {
         serde_json::from_slice(&fs::read(&state).unwrap()).unwrap()
     } else {
@@ -82,11 +90,20 @@ fn fake_crash_worker_child() {
             Workload::SyntheticHistory => Some("history"),
             _ => None,
         },
+        cold_layout: match phase {
+            Workload::ColdPure => Some("pure"),
+            Workload::ColdHybrid => Some("hybrid"),
+            _ => None,
+        },
     };
     let deadline = worker.deadline;
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let fatal = Arc::new(AtomicBool::new(false));
-        let metrics = Arc::new(HttpMetrics::default());
+        let metrics = Arc::new(if phase == Workload::ColdPrepare {
+            HttpMetrics::for_azure_layout(worker.container.clone())
+        } else {
+            HttpMetrics::default()
+        });
         let store = store_from_env(
             metrics.clone(),
             fatal.clone(),
@@ -96,11 +113,23 @@ fn fake_crash_worker_child() {
         )
         .unwrap();
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
-            if let Some(case) = case {
-                run_crash_worker(store, phase, case, fatal, &metrics).await
-            } else {
-                run_synthetic_worker(store, phase, &metrics).await
-            }
+            let report = match phase {
+                Workload::CrashPublish | Workload::CrashRecover => {
+                    return run_crash_worker(store, phase, case.unwrap(), fatal, &metrics).await;
+                }
+                Workload::ColdPrepare => {
+                    abort_on_sync_copy_fault(run_azure_layout(store, &metrics), fatal, true).await?
+                }
+                Workload::ColdPure | Workload::ColdHybrid => {
+                    let hybrid = phase == Workload::ColdHybrid;
+                    let kind = if hybrid { "hybrid" } else { "pure" };
+                    abort_on_sync_copy_fault(run_azure_cold(store, kind, &metrics), fatal, hybrid)
+                        .await?
+                }
+                _ => return run_synthetic_worker(store, phase, &metrics).await,
+            };
+            io::stdout().lock().write_all(report.as_bytes())?;
+            Ok(())
         })
         .await
         .expect("test crash worker deadline elapsed")
@@ -396,36 +425,54 @@ fn admitted_hybrid_w1g_crashes_reopen_after_real_sigkill() {
     }
 }
 
+fn run_staged_child(
+    fixture: &Fixture,
+    state: &Path,
+    role: &str,
+    grant: &Value,
+    workload: Workload,
+    marker: &str,
+) -> (Vec<u8>, String) {
+    let packet = fixture.place_synthetic_pair(grant, workload);
+    let output = spawn(role, &packet, state).wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{role} failed: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let stdout = recovery_records(&output.stdout).concat();
+    let path = Path::new(grant["journal_directory"].as_str().unwrap());
+    let journals = fs::read_dir(path)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(journals.len(), 1);
+    let journal = fs::read(journals[0].path()).unwrap();
+    let attempts = journal
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| serde_json::from_slice::<Value>(line).unwrap())
+        .filter(|row| row["event"] == "dispatch")
+        .count();
+    print!("{}", std::str::from_utf8(&stdout).unwrap());
+    println!("{marker} role={role} journal_attempts={attempts}");
+    (stdout, digest(&journal))
+}
+
 #[test]
 fn admitted_synthetic_pair_uses_two_fresh_reader_processes() {
     let fixture = Fixture::new();
     let grant = fixture.install_synthetic_pair();
     let state = fixture.directory().join("synthetic-fake-blobs.json");
     let run_phase = |role: &str, grant: &Value, workload| {
-        let packet = fixture.place_synthetic_pair(grant, workload);
-        let output = spawn(role, &packet, &state).wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{role} failed: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let stdout = recovery_records(&output.stdout).concat();
-        let path = Path::new(grant["journal_directory"].as_str().unwrap());
-        let journals = fs::read_dir(path)
-            .unwrap()
-            .collect::<Result<Vec<_>, _>>()
-            .unwrap();
-        assert_eq!(journals.len(), 1);
-        let journal = fs::read(journals[0].path()).unwrap();
-        let attempts = journal
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice::<Value>(line).unwrap())
-            .filter(|row| row["event"] == "dispatch")
-            .count();
-        print!("{}", std::str::from_utf8(&stdout).unwrap());
-        println!("FAKE-SYNTHETIC-PAIR role={role} journal_attempts={attempts}");
-        (stdout, digest(&journal))
+        run_staged_child(
+            &fixture,
+            &state,
+            role,
+            grant,
+            workload,
+            "FAKE-SYNTHETIC-PAIR",
+        )
     };
 
     let (stdout, writer_journal) = run_phase("synthetic-write", &grant, Workload::SyntheticWrite);
@@ -445,5 +492,64 @@ fn admitted_synthetic_pair_uses_two_fresh_reader_processes() {
         assert!(stdout.starts_with(
             format!("PAIRED-READ layout={layout} root=32 retained=32 queries=4 ").as_bytes()
         ));
+    }
+}
+
+#[test]
+fn admitted_cold_pair_reopens_one_prepared_cut_in_two_fresh_processes() {
+    let fixture = Fixture::new();
+    let grant = fixture.install_cold();
+    let state = fixture.directory().join("cold-fake-blobs.json");
+    let run_phase = |role: &str, grant: &Value, workload| {
+        run_staged_child(&fixture, &state, role, grant, workload, "FAKE-COLD-PAIR")
+    };
+
+    let (stdout, writer_journal) = run_phase("cold-prepare", &grant, Workload::ColdPrepare);
+    let last_line = |output: &[u8]| {
+        std::str::from_utf8(output)
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned()
+    };
+    assert!(last_line(&stdout).starts_with("AZURE-LAYOUT-COMPARED copies="));
+    let run = grant["run_id"].as_str().unwrap();
+    let namespace = format!("rockstream-g02-{run}/layout-comparison");
+    let pure_root = format!("{namespace}/pure-history/root");
+    let hybrid_root = format!("{namespace}/hybrid/root");
+    let cold_prefix = format!("{namespace}/hybrid/cold-recovered/");
+    let read_state =
+        || serde_json::from_slice::<BTreeMap<String, Blob>>(&fs::read(&state).unwrap()).unwrap();
+    let prepared = read_state();
+    assert_eq!(
+        prepared[&pure_root].body.as_slice(),
+        b"4:attempt-1,attempt-2,attempt-3,attempt-4"
+    );
+    assert!(prepared[&hybrid_root].body.starts_with(b"4:"));
+    assert!(!prepared.keys().any(|name| name.starts_with(&cold_prefix)));
+
+    let [pure, hybrid] = fixture.seal_cold(&grant, &writer_journal, &digest(&stdout));
+    for (role, layout, reader, workload) in [
+        ("cold-pure", "pure", pure, Workload::ColdPure),
+        ("cold-hybrid", "hybrid", hybrid, Workload::ColdHybrid),
+    ] {
+        let (stdout, _) = run_phase(role, &reader, workload);
+        assert_eq!(stdout.split(|byte| *byte == b'\n').count(), 52);
+        assert!(last_line(&stdout).starts_with(&format!(
+            "AZURE-COLD-COMPARED layout={layout} published=4 recovered=3 deferred_deltas={} ",
+            u8::from(layout == "hybrid"),
+        )));
+        let reopened = read_state();
+        assert_eq!(reopened[&pure_root].body, prepared[&pure_root].body);
+        assert_eq!(reopened[&hybrid_root].body, prepared[&hybrid_root].body);
+        for cut in 1..=4 {
+            let delta = format!("{namespace}/hybrid/delta/{cut}");
+            assert_eq!(reopened[&delta].body, prepared[&delta].body);
+        }
+        assert_eq!(
+            reopened.keys().any(|name| name.starts_with(&cold_prefix)),
+            layout == "hybrid"
+        );
     }
 }
