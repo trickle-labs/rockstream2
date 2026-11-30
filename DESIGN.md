@@ -48,7 +48,7 @@ Autonomous coding agents are the primary implementation workforce, operating und
 
 ## 2. Product boundary
 
-The product is a SQL-first, IVM-first database for application read models, live operational analytics, and maintained relational pipelines. The initial path is PostgreSQL CDC, PostgreSQL wire (`pgwire`) access and bounded direct ingestion. Kafka sources/output remain independently qualified capabilities selected when a workload requires them.
+The product is a SQL-first, IVM-first database for application read models, live operational analytics, and maintained relational pipelines. The initial path is PostgreSQL wire (`pgwire`) access, bounded direct ingestion, a single-binary CLI, core diagnostics and PostgreSQL CDC. Expose required control operations through SQL/CLI before adding a dedicated management protocol. Probe upstream ADBC compatibility through pgwire and independently qualify read-only Arrow Flight SQL / ADBC after G2 for analytical workloads; single-process serving needs no G4 dependency. Kafka sources/output also remain independently qualified capabilities selected when a workload requires them. See the [interface priorities](docs/reference/sql-and-apis.md#interface-priorities).
 
 The first stable release does not attempt general OLTP concurrency, arbitrary user code in the data plane, full PostgreSQL emulation, active-active multi-region writes, or every streaming connector. Build incrementally; the [implementation plan](docs/planning/implementation-plan.md) is the single authority for each gate's contents, exit evidence and stop/pivot signals. Summary:
 
@@ -231,7 +231,7 @@ Separate **stateless compute scale-to-zero** (stopping idle maintenance or servi
 | `rock-state` | Immutable delta traces, SlateDB working indexes, manifests | `rock-core` and storage adapters; no SQL |
 | `rock-meta` | Metadata authority, pins, fencing, GC; batching and leases when adopted | `rock-core`; no query execution |
 | `rock-io` | PostgreSQL CDC, Kafka source/sink, direct-write normalization | Uses admission/publication contracts |
-| `rock-server` | `pgwire`, snapshot serving, subscriptions, diagnostics | Uses compiler, serving, and catalog APIs |
+| `rock-server` | `pgwire`, snapshot serving, subscriptions, diagnostics; independently qualified Arrow Flight SQL adapter when selected | Uses the same compiler, serving, authorization and catalog contracts; no alternate semantics |
 | `rock-cli` | Single binary entrypoint, local/cloud profiles, admin CLI | Integration boundary; no alternate semantics |
 
 Create crates **only as their owning gate begins** (`G0.1` starts with the minimal prototype crates; never scaffold empty placeholder crates). Enforce dependency direction in CI from G0.1 onward. In G1, the executable lowering (P1.3) consumes P1.2's pure semantic contracts. P1.4 owns SQL-to-engine conformance tests, coordinated with P1.3/P1.5. Reuse a suitable existing test harness if available; otherwise use a minimal test-only workspace member with development dependencies on the SQL adapter and engine. The existing dependency checker includes development and transitive edges: register the test member's actual reachable workspace dependencies, permit no production crate to reach it, and retain the negative-control policy. Do not weaken the checker or add an engine-to-SQL dependency merely to host tests. No new production crate or verification framework is needed.
