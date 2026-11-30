@@ -56,7 +56,7 @@ def valid_lease(value):
     return lease is not None and lease.version == 4 and str(lease) == value
 
 
-def register(directory, config, lease_id, deadline, now=None):
+def register(directory, config, lease_id, deadline, now=None, *, trial_only=False):
     started = now if now is not None else dt.datetime.now(dt.timezone.utc)
     require(isinstance(config, dict) and set(config) == CONFIG_FIELDS, "invalid registration configuration")
     validate_config(config)
@@ -70,7 +70,9 @@ def register(directory, config, lease_id, deadline, now=None):
         with tempfile.TemporaryDirectory(prefix=".g02-arm-", dir=directory) as tmp:
             snapshots = capture(config, os.path.join(tmp, "snapshot.json"))
             verified = dt.datetime.now(dt.timezone.utc) if now is None else now
-            check(config, snapshots, verified)
+            observation = check(config, snapshots, verified, trial_only=True) if trial_only else check(config, snapshots, verified)
+            if trial_only:
+                require(observation is not None, "trial-only registration requires unknown immutability")
             created = provider_timestamp(field(snapshots["account"]["resource"], "properties", "creationTime"))
             require(created < verified < deadline and
                     deadline <= created + dt.timedelta(hours=24, seconds=-MARGIN_SECONDS),
@@ -87,6 +89,8 @@ def register(directory, config, lease_id, deadline, now=None):
                   "registered_at": verified.isoformat().replace("+00:00", "Z"),
                   "deadline": deadline.isoformat().replace("+00:00", "Z"),
                   "directory_device": info.st_dev, "directory_inode": info.st_ino}
+        if trial_only:
+            record.update(version=2, trial_observation=observation)
         data = json.dumps(record, separators=(",", ":"), sort_keys=True).encode()
         require(len(data) <= MAX_RECORD_BYTES, "registration too large")
         name = config["run_id"] + ".json"
@@ -123,10 +127,20 @@ def read_registration(directory, run_id):
             require((meta.st_dev, meta.st_ino, meta.st_size, meta.st_ctime_ns, meta.st_nlink) ==
                     (after.st_dev, after.st_ino, after.st_size, after.st_ctime_ns, after.st_nlink),
                     "registration changed while reading")
-        require(isinstance(record, dict) and set(record) == {"version", "config", "lease_id", "created_at", "registered_at", "deadline", "directory_device", "directory_inode"}
-                and type(record["version"]) is int and record["version"] == 1 and
+        base_fields = {"version", "config", "lease_id", "created_at", "registered_at", "deadline", "directory_device", "directory_inode"}
+        require(isinstance(record, dict) and type(record.get("version")) is int
+                and ((record["version"] == 1 and set(record) == base_fields)
+                     or (record["version"] == 2 and set(record) == base_fields | {"trial_observation"})) and
                 (record["directory_device"], record["directory_inode"]) == (info.st_dev, info.st_ino),
                 "invalid registration binding")
+        if record["version"] == 2:
+            observed = record["trial_observation"]
+            require(isinstance(observed, dict) and set(observed) == {"status", "request_id", "client_request_id",
+                    "container_immutability", "account_immutability"} and observed["status"] == 200
+                    and observed["container_immutability"] is False and observed["account_immutability"] == "unknown"
+                    and valid_lease(observed["client_request_id"])
+                    and isinstance(observed["request_id"], str) and re.fullmatch(r"[0-9a-fA-F-]{36}", observed["request_id"]),
+                    "invalid trial observation")
         config = record["config"]
         require(isinstance(config, dict) and set(config) == CONFIG_FIELDS, "invalid registered configuration")
         validate_config(config)
@@ -174,13 +188,14 @@ def main():
     arm.add_argument("directory")
     arm.add_argument("config")
     arm.add_argument("deadline", help="UTC RFC 3339 deadline")
+    arm.add_argument("--trial-only", action="store_true", help="record unknown account immutability for bounded containment trial")
     start = sub.add_parser("run")
     start.add_argument("directory")
     start.add_argument("run_id")
     args = parser.parse_args()
     try:
         if args.action == "register":
-            result = register(args.directory, load_json(args.config), os.environ.get("ROCKSTREAM_G02_CONTAINER_LEASE_ID"), args.deadline)
+            result = register(args.directory, load_json(args.config), os.environ.get("ROCKSTREAM_G02_CONTAINER_LEASE_ID"), args.deadline, trial_only=args.trial_only)
         else:
             result = execute(args.directory, args.run_id)
     except (Inconclusive, OSError, ValueError, OverflowError):

@@ -205,7 +205,7 @@ def capture_storage_registration(registration_dir, registration, now):
     config = registration["config"]
     with tempfile.TemporaryDirectory(prefix=".g02-cutoff-", dir=registration_dir) as scratch:
         snapshots = capture(config, os.path.join(scratch, "snapshot.json"))
-        check(config, snapshots, now())
+        check(config, snapshots, now(), trial_only=True) if registration["version"] == 2 else check(config, snapshots, now())
     container = field(snapshots, "container", "resource", "properties")
     require(field(container, "leaseStatus") == "Locked" and field(container, "leaseState") == "Leased"
             and field(container, "leaseDuration") == "Infinite"
@@ -219,7 +219,10 @@ def before(directory, registration_dir, registration, plan, sas, binding, now):
     run_id = config["run_id"]
     snapshots = capture_storage_registration(registration_dir, registration, now)
     receipt = readback(registration, plan, now)
-    check(config, snapshots, now())
+    observation = (check(config, snapshots, now(), trial_only=True) if registration["version"] == 2
+                   else check(config, snapshots, now()))
+    if registration["version"] == 2:
+        require(observation is not None, "trial observation unavailable")
     snapshot_age = dt.timedelta(seconds=config["max_snapshot_age_seconds"])
     snapshot_expiry = min(timestamp(field(item, "captured_at")) + snapshot_age for item in snapshots.values())
     deadline = min(timestamp(receipt["valid_until"]), timestamp(registration["deadline"]), snapshot_expiry)
@@ -230,6 +233,8 @@ def before(directory, registration_dir, registration, plan, sas, binding, now):
     require(now() + PHASE_TIME < deadline, "schedule expired before dispatch")
     write, etag, _ = blob_request(config, sas, "PUT", BEFORE_KEY)
     report = {"result": "inconclusive", "write": write, "schedules": receipt}
+    if registration["version"] == 2:
+        report["trial_observation"] = observation
     if write["status"] == 201 and write["request_id"] and etag is not None and now() + REQUEST_TIME < deadline:
         read, same_etag, length = blob_request(config, sas, "HEAD", BEFORE_KEY, etag)
         report["read"] = read

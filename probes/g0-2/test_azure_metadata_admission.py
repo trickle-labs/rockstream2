@@ -22,6 +22,15 @@ WORKER = "28bee679-07a2-41aa-9b39-dcc56c7f2ca2"
 
 
 class MetadataAdmissionTests(unittest.TestCase):
+    def test_trial_only_current_registration_cannot_admit_worker(self):
+        actual = admission.read_registration
+        def registration(directory, run_id):
+            record = actual(directory, run_id)
+            return {**record, "version": 2} if run_id == CURRENT else record
+        with patch("azure_metadata_admission.read_registration", side_effect=registration):
+            with self.assertRaisesRegex(Inconclusive, "trial-only"):
+                self.prepare()
+
     def setUp(self):
         self.prior = containment.ContainmentEvidenceTests()
         self.prior.setUp()

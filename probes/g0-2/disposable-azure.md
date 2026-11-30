@@ -174,6 +174,17 @@ remaining provider settings and scope separately. Scoped writer authentication,
 independent watchdog activation and the live drill remain required before
 qualifying this environment. Local Silo evidence applies to local diagnostics.
 
+For a disposable containment trial only, `watchdog_schedule.py register` accepts
+`--trial-only` when Azure omits the account or container versioned-immutability
+field. The signed-in owner must be able to read the exact container with Entra:
+registration and the pre-cutoff witness independently require a successful live
+HEAD reporting false for versioned immutability, policy and legal hold. All other
+retention checks remain strict. The private version-2 registration records the
+account capability as unknown and binds the observed request IDs; it does not
+claim the account capability is disabled. This exception cannot admit a campaign
+worker. It does not replace fresh-resource ownership evidence, the separate
+watchdogs, trial containment, or cost verification.
+
 ## Owner retained-object inventory diagnostic
 
 After all campaign writers and background writers are confirmed stopped, and
