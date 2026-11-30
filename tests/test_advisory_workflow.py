@@ -1,41 +1,82 @@
-"""Exercise advisory dispatch and failure propagation without network access."""
-import os
+"""Verify scoped advisory dispositions and failure propagation without network."""
+import contextlib
+import datetime
+import importlib.util
+import io
+import json
 from pathlib import Path
-import subprocess
-import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
+spec = importlib.util.spec_from_file_location('audit_dependencies', ROOT / 'scripts/audit-dependencies.py')
+audit = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(audit)
+
+
+def report():
+    return {'settings': {'ignore': [], 'target_arch': [], 'target_os': [], 'severity': None,
+                         'informational_warnings': ['unmaintained', 'unsound', 'notice']},
+            'vulnerabilities': {'found': False, 'count': 0, 'list': []}, 'warnings': {}}
+
+
+def warning(advisory='RUSTSEC-2026-0543', name='chrono', version='0.4.45'):
+    return {'kind': 'unmaintained',
+            'advisory': {'id': advisory, 'package': name, 'informational': 'unmaintained'},
+            'package': {'name': name, 'version': version,
+                        'source': 'registry+https://github.com/rust-lang/crates.io-index'}}
 
 
 class AdvisoryWorkflow(unittest.TestCase):
-    def test_both_lockfiles_are_checked_and_either_failure_fails(self):
-        workflow = (ROOT / '.github/workflows/advisories.yml').read_text()
-        body = workflow.split('      - name: Audit both lockfiles\n        run: |\n', 1)[1]
-        script = '\n'.join(line[10:] for line in body.splitlines())
-        with tempfile.TemporaryDirectory() as directory:
-            cargo = Path(directory) / 'cargo'
-            cargo.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$CALL_LOG"\n'
-                             'case "$*" in *probes/*) exit "$STORAGE_RESULT";; '
-                             '*) exit "$SEMANTIC_RESULT";; esac\n')
-            cargo.chmod(0o755)
-            for semantic, storage in ((0, 0), (1, 0), (0, 1), (1, 1)):
-                with self.subTest(semantic=semantic, storage=storage):
-                    log = Path(directory) / 'calls'
-                    log.write_text('')
-                    env = dict(os.environ, PATH=directory + ':' + os.environ['PATH'],
-                               CALL_LOG=str(log), SEMANTIC_RESULT=str(semantic),
-                               STORAGE_RESULT=str(storage))
-                    result = subprocess.run(['bash', '-e', '-c', script], env=env, check=False)
-                    calls = log.read_text().splitlines()
-                    self.assertEqual(len(calls), 2)
-                    self.assertIn('--file Cargo.lock', calls[0])
-                    self.assertIn('--file probes/g0-2/slate/Cargo.lock', calls[1])
-                    for call in calls:
-                        self.assertIn('--deny unmaintained', call)
-                        self.assertIn('--deny unsound', call)
-                        self.assertNotIn('--ignore', call)
-                    self.assertEqual(result.returncode == 0, semantic == storage == 0)
+    def test_exact_scope_and_expiry_fail_closed(self):
+        current = datetime.date(2026, 11, 30)
+        known = report()
+        known['warnings'] = {'unmaintained': [warning()]}
+        audit.validate(known, 'Cargo.lock', current)
+        for item in (warning(version='0.4.46'), warning('RUSTSEC-2025-0141', 'bincode', '1.3.3')):
+            changed = report()
+            changed['warnings'] = {'unmaintained': [item]}
+            with self.assertRaises(ValueError):
+                audit.validate(changed, 'Cargo.lock', current)
+        known['warnings']['unmaintained'][0]['advisory']['informational'] = 'unsound'
+        with self.assertRaises(ValueError):
+            audit.validate(known, 'Cargo.lock', current)
+        expired = report()
+        expired['warnings'] = {'unmaintained': [warning()]}
+        with self.assertRaises(ValueError):
+            audit.validate(expired, 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
+        audit.validate(report(), 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
+
+    def test_vulnerability_filters_and_unknown_warning_fail(self):
+        current = datetime.date(2026, 11, 30)
+        for mutate in ('vulnerability', 'ignore', 'target', 'unknown'):
+            with self.subTest(mutate=mutate):
+                data = report()
+                if mutate == 'vulnerability':
+                    data['vulnerabilities'] = {'found': True, 'count': 1, 'list': [{}]}
+                elif mutate == 'ignore':
+                    data['settings']['ignore'] = ['RUSTSEC-2026-0543']
+                elif mutate == 'target':
+                    data['settings']['target_os'] = ['linux']
+                else:
+                    data['warnings'] = {'unsound': [warning()]}
+                with self.assertRaises(ValueError):
+                    audit.validate(data, 'Cargo.lock', current)
+
+    def test_both_scans_run_after_first_failure(self):
+        failed = SimpleNamespace(returncode=1, stdout='failure', stderr='')
+        passed = SimpleNamespace(returncode=0, stdout=json.dumps(report()), stderr='')
+        with patch.object(audit.subprocess, 'run', side_effect=[failed, passed]) as run, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(audit.main(), 1)
+        self.assertEqual(run.call_count, 2)
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(commands[0][-1], 'Cargo.lock')
+        self.assertEqual(commands[1][-1], 'probes/g0-2/slate/Cargo.lock')
+        self.assertTrue(all('--no-yanked' in command and '--json' in command for command in commands))
+        self.assertIn('run: python3 scripts/audit-dependencies.py',
+                      (ROOT / '.github/workflows/advisories.yml').read_text())
 
 
 if __name__ == '__main__':

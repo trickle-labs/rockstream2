@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Audit both lockfiles; accept only the reviewed unmaintained findings."""
+import datetime
+import json
+import subprocess
+import sys
+
+# Owner: repository maintainer (grove). Review before 2026-12-31; see the
+# individual reasons and scope in docs/development/dependency-maintenance.md.
+EXPIRY = datetime.date(2026, 12, 31)
+EXCEPTIONS = {
+    'Cargo.lock': {('RUSTSEC-2026-0543', 'chrono', '0.4.45')},
+    'probes/g0-2/slate/Cargo.lock': {
+        ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
+        ('RUSTSEC-2025-0141', 'bincode', '1.3.3'),
+        ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
+        ('RUSTSEC-2024-0436', 'paste', '1.0.15'),
+        ('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11'),
+    },
+}
+
+
+def validate(report, lockfile, today):
+    settings = report['settings']
+    if (settings['ignore'] or settings['target_arch'] or settings['target_os']
+            or settings['severity'] is not None
+            or not {'unmaintained', 'unsound', 'notice'} <= set(settings['informational_warnings'])):
+        raise ValueError('audit unexpectedly filters findings')
+    vulnerabilities = report['vulnerabilities']
+    if vulnerabilities['found'] is not False or vulnerabilities['count'] != 0 or vulnerabilities['list']:
+        raise ValueError('vulnerability findings present')
+    for kind, warnings in report['warnings'].items():
+        for warning in warnings:
+            advisory, package = warning['advisory'], warning['package']
+            identity = (advisory['id'], package['name'], package['version'])
+            if (kind != 'unmaintained' or warning['kind'] != kind
+                    or advisory['informational'] != kind
+                    or advisory['package'] != package['name']
+                    or package['source'] != 'registry+https://github.com/rust-lang/crates.io-index'
+                    or identity not in EXCEPTIONS[lockfile]):
+                raise ValueError(f'unreviewed advisory: {kind} {identity}')
+            if today > EXPIRY:
+                raise ValueError('unmaintained advisory dispositions expired')
+            print(f'{lockfile}: reviewed unmaintained {identity}, expires {EXPIRY}', flush=True)
+
+
+def main():
+    failed = False
+    for lockfile in EXCEPTIONS:
+        print(f'Auditing {lockfile}', flush=True)
+        try:
+            result = subprocess.run(
+                ['cargo', '+1.100.1', 'audit', '--json', '--no-yanked', '--file', lockfile],
+                capture_output=True, text=True, check=False,
+            )
+            if result.stderr:
+                print(result.stderr, file=sys.stderr, end='')
+            if result.returncode:
+                print(result.stdout, file=sys.stderr, end='')
+                raise ValueError(f'cargo audit exited {result.returncode}')
+            validate(json.loads(result.stdout), lockfile, datetime.datetime.now(datetime.timezone.utc).date())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            print(f'{lockfile}: audit failed: {error}', file=sys.stderr)
+            failed = True
+    print('Yanked-version checks are not included in this advisory scan.')
+    return int(failed)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

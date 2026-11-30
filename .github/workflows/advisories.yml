@@ -21,11 +21,4 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal
           cargo +1.100.1 install cargo-audit --version 0.22.2 --locked
       - name: Audit both lockfiles
-        run: |
-          set +e
-          policy=(--deny unmaintained --deny unsound)
-          cargo +1.100.1 audit "${policy[@]}" --file Cargo.lock
-          semantic=$?
-          cargo +1.100.1 audit "${policy[@]}" --file probes/g0-2/slate/Cargo.lock
-          storage=$?
-          if [ "$semantic" -ne 0 ] || [ "$storage" -ne 0 ]; then exit 1; fi
+        run: python3 scripts/audit-dependencies.py

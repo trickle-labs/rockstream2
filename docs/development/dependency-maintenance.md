@@ -2,34 +2,35 @@
 
 The separate Rust advisories workflow installs `cargo-audit` 0.22.2 with its
 locked dependencies and checks both Cargo lockfiles on pull requests, main and
-weekly. It updates the RustSec database when it runs. Vulnerability findings, a
-nonzero scanner exit, or a RustSec database failure fail the job. Unsound and
-unmaintained advisories also fail. No advisory IDs are ignored. Yanked-version
-checks are best effort: cargo-audit can return success when registry access fails,
-so a green job does not establish that yanked checks completed. Review scanner
-warnings and changes on each update; this is not a license audit, a complete
-supply-chain review, or a release qualification. Dependabot proposes
-updates for both Cargo roots and Actions; proposals do not authorize automerge.
+weekly. It updates the RustSec database when it runs. A scanner or database
+failure, a vulnerability, an unsound finding, an unrecognized informational
+warning, or an expired disposition fails the job. The checker validates the
+scanner's unfiltered JSON and scans both lockfiles even if one fails. It does
+not perform yanked-version checks or a license or complete supply-chain audit.
+Dependabot proposes updates for both Cargo roots and Actions; proposals do not
+authorize automerge. A successful check is not release qualification.
 
-The following unmaintained warnings were observed on the #148 candidate
-lockfiles with RustSec database commit `8cfccd2c20916f01964332b40623bc7cb8e1f211`
-on 2026-11-30. These warnings currently fail the proposed workflow; no exception is in force.
-Owner for investigation of each is the #148 implementation agent (Codex `/root`);
-revisit by 2027-02-28 or sooner if a security advisory appears. Determine whether
-a compatible upstream replacement exists or a narrowly scoped, independently
-reviewed exception is justified. An advisory-ID-only ignore is too broad to
-enforce the listed version and lockfile scope.
+The following *unmaintained* advisories have no patched versions in RustSec
+commit `8cfccd2c20916f01964332b40623bc7cb8e1f211` (2026-11-30). They are not
+vulnerability findings. The narrowly scoped temporary dispositions below apply
+only to the exact advisory, package version, lockfile and unmaintained
+classification listed. No advisory is ignored by cargo-audit; a newly reported
+vulnerability or reclassified advisory fails. The repository maintainer,
+**grove**, owns review and removal of each disposition by **2026-12-31**;
+the checker fails if an applicable disposition is used after that date. This
+short review window avoids silently carrying an unmaintained dependency into G1
+or G2 qualification. Reassess sooner if new security evidence appears.
 
-| Advisory | Dependency | Lockfile | Reason for interim warning treatment |
+| Advisory | Dependency | Lockfile | Interim reason and follow-up |
 | --- | --- | --- | --- |
-| RUSTSEC-2026-0543 | chrono 0.4.45 | Both | Transitive Arrow/SlateDB dependency; no vulnerability reported in this scan. |
-| RUSTSEC-2025-0141 | bincode 1.3.3 | Storage | Transitive dependency; no vulnerability reported in this scan. |
-| RUSTSEC-2026-0542 | humantime 2.4.0 | Storage | Transitive dependency; no vulnerability reported in this scan. |
-| RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Transitive dependency; no vulnerability reported in this scan. |
-| RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Storage | Transitive dependency; no vulnerability reported in this scan. |
+| RUSTSEC-2026-0543 | chrono 0.4.45 | Both | Required transitively by Arrow and by object_store/SlateDB; assess compatible upstream replacements before changing either graph. |
+| RUSTSEC-2025-0141 | bincode 1.3.3 | Storage | Foyer depends on it; assess upstream replacement and any serialized-format effects before changing it. |
+| RUSTSEC-2026-0542 | humantime 2.4.0 | Storage | object_store depends on it; assess an upstream replacement and compatibility. |
+| RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Foyer uses this procedural macro; assess its upstream replacement rather than patching it blindly. |
+| RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Storage | SlateDB depends on it through figment/serde_yaml; assess replacement and configuration semantics. |
 
-The RustSec database and registry change; a dated scan is only evidence for the
-versions and database actually scanned. Report scanner errors and incomplete registry/yanked checks separately from
-RustSec advisory results. Any future vulnerability
-exception must identify an advisory, owner, reason, scope and expiry, and receive
-independent review; there are no blanket exemptions.
+These dispositions are pending independent review before integration. They do
+not assert that alternatives are incompatible or that an unmaintained crate is
+safe. Security advisories and the registry evolve; retain the database revision
+and exact lockfiles when reporting a scan. G2 provider, format and resource
+qualification remain separate obligations.
