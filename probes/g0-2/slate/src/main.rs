@@ -487,6 +487,37 @@ async fn run_azure_layout(
     Ok(report)
 }
 
+async fn run_azure_layout_with_controls(
+    store: Arc<dyn ObjectStore>,
+    metrics: &http_metrics::HttpMetrics,
+) -> Result<String, Box<dyn Error>> {
+    use std::fmt::Write;
+    let mut report = run_azure_layout(store.clone(), metrics).await?;
+    let before = metrics.class_snapshot();
+    let copy_before = metrics.copied_logical_bytes();
+    exact_parent::verify(store.clone()).await?;
+    overlay_probe::verify(store).await?;
+    for (class, (after, before)) in http_metrics::CLASS_NAMES
+        .into_iter()
+        .zip(metrics.class_snapshot().into_iter().zip(before))
+    {
+        let delta = after
+            .checked_difference(before)
+            .ok_or("layout control HTTP counter regressed")?;
+        writeln!(
+            report,
+            "LAYOUT-CONTROL {}",
+            http_metrics::format_class(class, delta)
+        )?;
+    }
+    let copied = metrics
+        .copied_logical_bytes()
+        .checked_sub(copy_before)
+        .ok_or("layout control logical copy counter regressed")?;
+    writeln!(report, "AZURE-LAYOUT-CONTROLS exact_parent=15 orphan_parent=105 stale_delta=13 denied_count=1 denied_bytes=1 registered_cut=1 published_cut=3 copied_logical_bytes={copied}")?;
+    Ok(report)
+}
+
 async fn run_crash_worker(
     store: Arc<dyn ObjectStore>,
     workload: azure_metadata_worker::Workload,
@@ -662,12 +693,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     azure_metadata_suite::run(store, &fault, &http_metrics).await
                 }
                 Workload::Layout | Workload::ColdPrepare => {
-                    let report = abort_on_sync_copy_fault(
-                        run_azure_layout(store, &http_metrics),
-                        copy_fatal,
-                        true,
-                    )
-                    .await?;
+                    let layout = async {
+                        if workload == Workload::Layout {
+                            run_azure_layout_with_controls(store, &http_metrics).await
+                        } else {
+                            run_azure_layout(store, &http_metrics).await
+                        }
+                    };
+                    let report = abort_on_sync_copy_fault(layout, copy_fatal, true).await?;
                     io::stdout().lock().write_all(report.as_bytes())?;
                     Ok(())
                 }

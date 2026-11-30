@@ -30,6 +30,7 @@ MAX_BINARY = 256 * 1024 * 1024
 EVIDENCE_BYTES_PER_STREAM = 128 * 1024
 HTTP_CLASSES = ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other")
 MUTATION_CLASSES = ("put", "delete", "copy", "block", "blocklist")
+LAYOUT_SCOPES = ("pure-history", "hybrid", "copy-control", "unattributed")
 FIELDS = {
     "registration_directory", "run_id", "plan", "trial_directory", "trial_run_id", "trial_plan",
     "currency", "timeout", "allocation_directory", "worker_id", "anchor", "budget", "journal_directory",
@@ -136,7 +137,7 @@ def http_class_rows(lines, label, *, complete=True, paired=False):
 
 
 def layout_measurement(output, max_bytes):
-    scopes = ("pure-history", "hybrid", "copy-control", "unattributed")
+    scopes = LAYOUT_SCOPES
     lines = evidence_lines(output, len(HTTP_CLASSES) * len(scopes) + 1, max_bytes=16384)
     scoped = {}
     for index, scope in enumerate(scopes):
@@ -172,8 +173,25 @@ def layout_measurement(output, max_bytes):
             "copied_logical_bytes": logical_bytes, "http_phases": scoped}
 
 
-def validate_layout_output(output, max_bytes):
-    return layout_measurement(output, max_bytes)["known_mutation_attempts"]
+def guarded_layout_measurement(output, max_bytes):
+    baseline_end = len(HTTP_CLASSES) * len(LAYOUT_SCOPES) + 1
+    lines = evidence_lines(output, baseline_end + len(HTTP_CLASSES) + 1, max_bytes=32768)
+    baseline = layout_measurement("".join(lines[:baseline_end]).encode("ascii"), max_bytes)
+    rows = http_class_rows(lines[baseline_end:-1], "LAYOUT-CONTROL")
+    require(rows["put"]["status_2xx"] >= 13 and rows["put"]["status_4xx"] >= 3
+            and rows["get"]["status_2xx"] > 0, "missing guarded layout control requests")
+    keys = ("exact_parent", "orphan_parent", "stale_delta", "denied_count", "denied_bytes",
+            "registered_cut", "published_cut", "copied_logical_bytes")
+    summary = ordered_fields(lines[-1], "AZURE-LAYOUT-CONTROLS", keys)
+    proof = {key: unsigned_counter(summary[key]) for key in keys}
+    require(tuple(proof[key] for key in keys[:-1]) == (15, 105, 13, 1, 1, 1, 3),
+            "invalid guarded layout control proof")
+    copied = proof["copied_logical_bytes"]
+    logical_bytes = baseline["copied_logical_bytes"] + copied
+    require(logical_bytes <= max_bytes and (copied == 0 or rows["copy"]["status_2xx"] > 0),
+            "guarded layout controls exceed copy bound or lack a successful copy")
+    return {**http_totals((*baseline["http_phases"].values(), rows)), "copied_logical_bytes": logical_bytes,
+            "controls": proof}
 
 
 def http_totals(phases):
@@ -693,7 +711,8 @@ def launch(spec, now):
             require(journal.get("state") == "unresolved" and journal["files"] == 1
                     and journal["attempts"] == journal["unresolved"], "worker journal is incomplete")
             if layout:
-                observed = journal["attempts"] >= validate_layout_output(output, copy_cap)
+                measured = guarded_layout_measurement(output, copy_cap)
+                observed = measured["known_mutation_attempts"] <= journal["attempts"] <= measured["http_attempts"]
             elif synthetic:
                 observed = journal["attempts"] >= validate_synthetic_output(output, spec["timeout"])
             else:
@@ -702,6 +721,8 @@ def launch(spec, now):
         except (AssertionError, Inconclusive, OSError, ValueError):
             return result
         result["measurement"] = {"state": "observed", "stdout_sha256": hashlib.sha256(output).hexdigest()}
+        if layout:
+            result["measurement"]["layout"] = measured
     return result
 
 

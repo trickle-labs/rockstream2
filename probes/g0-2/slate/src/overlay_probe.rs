@@ -9,9 +9,9 @@ struct Delta {
     value: &'static str,
 }
 
-fn admit(
-    overlay: &mut Vec<Delta>,
-    delta: Delta,
+fn check_admission(
+    overlay: &[Delta],
+    delta: &Delta,
     count_cap: usize,
     byte_cap: usize,
 ) -> Result<(), &'static str> {
@@ -29,7 +29,36 @@ fn admit(
     if overlay.len() >= count_cap || bytes > byte_cap {
         return Err("overlay cap");
     }
+    Ok(())
+}
+
+fn admit(
+    overlay: &mut Vec<Delta>,
+    delta: Delta,
+    count_cap: usize,
+    byte_cap: usize,
+) -> Result<(), &'static str> {
+    check_admission(overlay, &delta, count_cap, byte_cap)?;
     overlay.push(delta);
+    Ok(())
+}
+
+const COUNT_CAP: usize = 2;
+const BYTE_CAP: usize = 6;
+
+async fn stage_delta(
+    store: &dyn ObjectStore,
+    overlay: &[Delta],
+    delta: &Delta,
+) -> Result<(), Box<dyn Error>> {
+    check_admission(overlay, delta, COUNT_CAP, BYTE_CAP)?;
+    store
+        .put_opts(
+            &Path::from(format!("overlay-probe/delta/{}", delta.cut)),
+            format!("{}={}", delta.key, delta.value).into(),
+            PutMode::Create.into(),
+        )
+        .await?;
     Ok(())
 }
 
@@ -58,7 +87,7 @@ fn expected(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         .collect()
 }
 
-async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
+pub(crate) async fn verify(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     let root = Path::from("overlay-probe/root");
     let mut overlay = Vec::new();
     let a = Delta {
@@ -79,13 +108,7 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
     let initial = store
         .put_opts(&root, "0:none".into(), PutMode::Create.into())
         .await?;
-    store
-        .put_opts(
-            &Path::from("overlay-probe/delta/1"),
-            "a=A".into(),
-            PutMode::Create.into(),
-        )
-        .await?;
+    stage_delta(store.as_ref(), &overlay, &a).await?;
     let first = store
         .put_opts(
             &root,
@@ -93,7 +116,29 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
             PutMode::Update(initial.into()).into(),
         )
         .await?;
-    admit(&mut overlay, a, 2, 4)?;
+    admit(&mut overlay, a, COUNT_CAP, BYTE_CAP)?;
+
+    // One slot is free, but the new entry would exceed the byte cap.
+    let wide = Delta {
+        value: "12345",
+        ..c.clone()
+    };
+    assert_eq!(
+        stage_delta(store.as_ref(), &overlay, &wide)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "overlay cap"
+    );
+    let observed = store.get(&root).await?;
+    assert_eq!(observed.meta.e_tag, first.e_tag);
+    assert_eq!(observed.meta.version, first.version);
+    assert_eq!(observed.bytes().await?.as_ref(), b"1:none");
+    assert_eq!(view(None, &overlay).await?, expected(&[("a", "A")]));
+    assert!(matches!(
+        store.get(&Path::from("overlay-probe/delta/3")).await,
+        Err(slatedb::object_store::Error::NotFound { .. })
+    ));
 
     let index = Db::open("overlay-probe/index", store.clone()).await?;
     let mut batch = WriteBatch::new();
@@ -106,13 +151,7 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
             &slatedb::config::CheckpointOptions::default(),
         )
         .await?;
-    store
-        .put_opts(
-            &Path::from("overlay-probe/delta/2"),
-            "b=B".into(),
-            PutMode::Create.into(),
-        )
-        .await?;
+    stage_delta(store.as_ref(), &overlay, &b).await?;
     let second = store
         .put_opts(
             &root,
@@ -120,7 +159,7 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
             PutMode::Update(first.clone().into()).into(),
         )
         .await?;
-    admit(&mut overlay, b, 2, 4)?;
+    admit(&mut overlay, b, COUNT_CAP, BYTE_CAP)?;
     let published = expected(&[("a", "A"), ("b", "B")]);
     assert_eq!(view(None, &overlay).await?, published);
 
@@ -136,8 +175,18 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
         Err(slatedb::object_store::Error::Precondition { .. })
     ));
     assert_eq!(store.get(&root).await?.bytes().await?.as_ref(), b"2:none");
-    assert_eq!(admit(&mut overlay, c.clone(), 2, 4), Err("overlay cap"));
-    assert_eq!(store.get(&root).await?.bytes().await?.as_ref(), b"2:none");
+    // The third entry fits the remaining bytes, but the count cap is full.
+    assert_eq!(
+        stage_delta(store.as_ref(), &overlay, &c)
+            .await
+            .unwrap_err()
+            .to_string(),
+        "overlay cap"
+    );
+    let observed = store.get(&root).await?;
+    assert_eq!(observed.meta.e_tag, second.e_tag);
+    assert_eq!(observed.meta.version, second.version);
+    assert_eq!(observed.bytes().await?.as_ref(), b"2:none");
     assert_eq!(view(None, &overlay).await?, published);
     let mut premature = overlay.clone();
     premature.retain(|entry| entry.cut > 1);
@@ -186,14 +235,7 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
         published,
         "negative control: over-trimming loses a trailing key"
     );
-    admit(&mut overlay.clone(), c.clone(), 2, 4)?;
-    store
-        .put_opts(
-            &Path::from("overlay-probe/delta/3"),
-            "c=C".into(),
-            PutMode::Create.into(),
-        )
-        .await?;
+    stage_delta(store.as_ref(), &overlay, &c).await?;
     store
         .put_opts(
             &root,
@@ -201,19 +243,20 @@ async fn exercise(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
             PutMode::Update(registered_version.into()).into(),
         )
         .await?;
-    admit(&mut overlay, c, 2, 4)?;
+    admit(&mut overlay, c, COUNT_CAP, BYTE_CAP)?;
     assert_eq!(
         view(Some(&registered), &overlay).await?,
         expected(&[("a", "A"), ("b", "B"), ("c", "C")])
     );
     registered.close().await?;
     index.close().await?;
-    println!("OVERLAY-CHECKPOINT");
     Ok(())
 }
 
 pub async fn run(store: Arc<dyn ObjectStore>) -> Result<(), Box<dyn Error>> {
-    exercise(store).await
+    verify(store).await?;
+    println!("OVERLAY-CHECKPOINT");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -246,6 +289,6 @@ mod tests {
 
     #[tokio::test]
     async fn checkpoint_registration_preserves_overlay_until_cas() {
-        exercise(Arc::new(InMemory::new())).await.unwrap();
+        verify(Arc::new(InMemory::new())).await.unwrap();
     }
 }

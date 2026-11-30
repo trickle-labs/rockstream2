@@ -145,6 +145,9 @@ connector counts for pure history, hybrid, and the checkpoint copy control in
 the bounded private evidence. Requests without an exact blob or listing scope
 are recorded as unattributed. Each copy request and its successfully copied
 logical bytes are attributed to the destination's scope.
+The same worker also tests stale-parent rejection and count and byte overlay
+limits, then checks admission after registering a checkpoint. Include their
+requests and any copies in the frozen allowance.
 If any copy is ambiguous, the whole worker stops. Leave cleanup armed after
 exit as for metadata.
 

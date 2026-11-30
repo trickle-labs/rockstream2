@@ -1110,7 +1110,21 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn install_layout(&self) -> Value {
-            let mut grant = self.install_with_limits(60, 1024, 10 * 1024 * 1024, 2 * 1024 * 1024);
+            self.layout_fixture(1024, 45)
+        }
+
+        pub(crate) fn install_layout_with_attempts(&self, attempts: u64) -> Value {
+            self.layout_fixture(attempts, 75)
+        }
+
+        fn layout_fixture(&self, attempts: u64, handoff_seconds: i64) -> Value {
+            let mut grant = self.install_with_limits(
+                handoff_seconds + 15,
+                attempts,
+                10 * 1024 * 1024,
+                2 * 1024 * 1024,
+            );
+            grant["expires_unix"] = json!(self.started.unix_timestamp() + handoff_seconds);
             let claims = self.directory.join(RUN);
             std::fs::DirBuilder::new()
                 .mode(0o700)
