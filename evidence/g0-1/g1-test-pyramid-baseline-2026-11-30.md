@@ -18,6 +18,10 @@ with `gh api repos/trickle-labs/rockstream2/actions/runs/46453718583` and
 Workflow blob: `51111c6a491c30a9486f6991970cc2401d9183c1`.
 All timestamps UTC.
 
+This historical run used PostgreSQL 17.6. The candidate now selects
+PostgreSQL 18.7; the historical observations remain evidence only for the
+original workflow and are not measurements of the new service version.
+
 | Observation | Start | End | Elapsed |
 | --- | --- | --- | ---: |
 | Run creation to first required job start | 15:44:06 | 16:03:07 | 19m 01s |

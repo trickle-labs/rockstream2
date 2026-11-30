@@ -93,7 +93,7 @@ and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/
 
 ### Full fast baseline
 
-With Rust 1.100.0, Python 3, PostgreSQL 17 and `psql` installed, start a
+With Rust 1.100.0, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
 `PGPASSWORD` variables for a disposable test database. Run
 `scripts/check-fast.sh`. The check creates only temporary tables in database
