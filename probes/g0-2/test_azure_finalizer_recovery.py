@@ -127,11 +127,39 @@ class FinalizerRecoveryTests(unittest.TestCase):
                 self.assertFalse((self.root / 'recovery-attempt.json').exists())
 
     def test_existing_link_refuses_without_publish(self):
-        self.arm.links = [{'name': 'different', 'properties': {'runbook': {'name': self.plan['runbook']},
+        self.arm.links = [{'id': AUTO + '/jobSchedules/2f4d8f35-ecd5-44ee-a019-2382fec58fb7',
+                           'properties': {'jobScheduleId': '2f4d8f35-ecd5-44ee-a019-2382fec58fb7',
+                           'runbook': {'name': self.plan['runbook']},
                            'schedule': {'name': 'different'}}}]
         with self.assertRaises(Inconclusive):
             self.invoke()
         self.assertEqual(self.writes(), [])
+
+    def test_documented_existing_job_links_without_name_are_checked_by_id(self):
+        identifier = '2f4d8f35-ecd5-44ee-a019-2382fec58fb7'
+        self.arm.links = [{'id': AUTO + '/jobSchedules/' + identifier,
+                           'properties': {'jobScheduleId': identifier, 'runbook': {'name': 'OtherBook'},
+                                          'schedule': {'name': 'OtherSchedule'}}}]
+        self.assertEqual(self.invoke()['result'], 'finalizer_schedule_observed')
+
+    def test_job_link_id_must_belong_to_same_automation_account(self):
+        self.arm.links = [{'id': AUTO + '/other/2f4d8f35-ecd5-44ee-a019-2382fec58fb7',
+                           'properties': {'jobScheduleId': '2f4d8f35-ecd5-44ee-a019-2382fec58fb7',
+                                          'runbook': {'name': 'OtherBook'}, 'schedule': {'name': 'OtherSchedule'}}}]
+        with self.assertRaises(Inconclusive):
+            self.invoke()
+        self.assertEqual(self.writes(), [])
+
+    def test_duplicate_or_inconsistent_job_link_id_refuses(self):
+        for identifier, claimed in ((self.plan['link_id'], self.plan['link_id']),
+                                    ('2f4d8f35-ecd5-44ee-a019-2382fec58fb7', self.plan['link_id'])):
+            with self.subTest(identifier=identifier):
+                self.arm.links = [{'id': AUTO + '/jobSchedules/' + identifier,
+                                   'properties': {'jobScheduleId': claimed, 'runbook': {'name': 'OtherBook'},
+                                                  'schedule': {'name': 'OtherSchedule'}}}]
+                with self.assertRaises(Inconclusive):
+                    self.invoke()
+                self.assertEqual(self.writes(), [])
 
     def test_publish_not_observed_prevents_schedule_and_retry(self):
         self.arm.publish_completes = False
