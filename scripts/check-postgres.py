@@ -96,6 +96,11 @@ projection_sql = [
     projection_cut(3),
     'BEGIN; COMMIT;',
     projection_cut(4),
+    "INSERT INTO orders VALUES ('Y',9223372036854775807);",
+    f"DO $$ BEGIN BEGIN PERFORM result FROM ({original}) AS result_rows; "
+    "RAISE EXCEPTION 'expected projection overflow'; "
+    "EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END; END $$;",
+    "DELETE FROM orders WHERE region='Y';",
     'CREATE TEMP TABLE names (first bigint, second bigint);',
     'INSERT INTO names VALUES (11,29);',
     'SELECT second FROM names;',
