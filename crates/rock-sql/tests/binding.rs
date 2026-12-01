@@ -70,6 +70,7 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
+        "SELECT SUM(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -443,5 +444,44 @@ fn count_rejects_unsupported_forms_before_lowering() {
             schema()
         ),
         Err(BindError::UnknownRelation)
+    );
+}
+
+#[test]
+fn derived_numeric_input_is_not_sql_bindable() {
+    let numeric = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "v".into(),
+        data_type: LogicalType::Numeric,
+        nullable: true,
+    }])
+    .unwrap();
+    assert_eq!(
+        bind(
+            "SELECT v FROM orders",
+            "orders",
+            RelationId(7),
+            numeric.clone()
+        ),
+        Err(BindError::Unsupported)
+    );
+    let relations = [
+        rock_sql::Relation {
+            name: "orders",
+            id: RelationId(7),
+            schema: &numeric,
+        },
+        rock_sql::Relation {
+            name: "other",
+            id: RelationId(8),
+            schema: &numeric,
+        },
+    ];
+    assert_eq!(
+        rock_sql::bind_join(
+            "SELECT o.v FROM orders o JOIN other x ON o.v = x.v",
+            &relations
+        ),
+        Err(BindError::Unsupported)
     );
 }

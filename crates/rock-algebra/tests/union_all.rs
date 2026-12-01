@@ -314,3 +314,45 @@ fn count_and_union_compose_and_check_nested_source_identity() {
         Err(PlanError::ConflictingSource(RelationId(1)))
     );
 }
+
+#[test]
+fn sum_descendants_keep_source_identity_and_numeric_union_fails_closed() {
+    use rock_algebra::{Expr, Projection};
+    let left = schema(1, "v", true, LogicalType::BigInt);
+    let incompatible = schema(1, "different", true, LogicalType::BigInt);
+    let sum = |s| {
+        Plan::sum_bigint(
+            Plan::source(RelationId(1), s),
+            vec![],
+            FieldId(1),
+            FieldId(2),
+            "sum".into(),
+        )
+        .unwrap()
+    };
+    let first = sum(left);
+    let second = sum(incompatible);
+    // Derived NUMERIC equality/consolidation is not qualified for UNION yet.
+    assert_eq!(
+        Plan::union_all(first.clone(), first.clone()),
+        Err(PlanError::IncompatibleUnion)
+    );
+    let discard = |p| {
+        Plan::project(
+            p,
+            vec![Projection {
+                id: FieldId(3),
+                name: "v".into(),
+                expr: Expr::Literal {
+                    value: Value::BigInt(1),
+                    data_type: LogicalType::BigInt,
+                },
+            }],
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        Plan::union_all(discard(first), discard(second)),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}
