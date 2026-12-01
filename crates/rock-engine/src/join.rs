@@ -519,4 +519,9 @@ fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
             );
         }
     }
+    // BTreeMap may retain an empty leaf root after removing its last entry.
+    // Drop that backing before state_bytes is allowed to reach zero.
+    if state.is_empty() {
+        *state = Arrangement::new();
+    }
 }

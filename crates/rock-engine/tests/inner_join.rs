@@ -287,6 +287,25 @@ fn multirow_histories_match_raw_expected_bags_at_every_cut() {
         old_l = next_l;
         old_r = next_r;
     }
+    assert!(engine.apply(Epoch(5), &vec![], &vec![]).unwrap().is_empty());
+    let delta = engine
+        .apply(
+            Epoch(6),
+            &vec![(left_rows[0].clone(), 1)],
+            &vec![(right_rows[0].clone(), 1)],
+        )
+        .unwrap();
+    let expected = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(10),
+            Value::BigInt(1),
+            Value::BigInt(20),
+        ],
+    )
+    .unwrap();
+    assert_eq!(delta, &[(expected, 1)]);
 }
 
 #[test]
