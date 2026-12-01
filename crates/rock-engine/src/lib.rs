@@ -154,6 +154,7 @@ impl<'a> Engine<'a> {
                 | Node::SumBigInt { .. }
                 | Node::SumBigIntExpr { .. }
                 | Node::SumDecimal { .. }
+                | Node::CountSumDecimal { .. }
                 | Node::AvgBigInt { .. } => {
                     return Err(Error::UnsupportedPlan);
                 }
@@ -480,6 +481,7 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
         | Node::SumBigInt { .. }
         | Node::SumBigIntExpr { .. }
         | Node::SumDecimal { .. }
+        | Node::CountSumDecimal { .. }
         | Node::AvgBigInt { .. } => {
             unreachable!("COUNT plans are rejected during construction")
         }
