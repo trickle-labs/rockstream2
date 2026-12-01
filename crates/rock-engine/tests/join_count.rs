@@ -75,6 +75,16 @@ fn nested_filter_and_filtered_join_input_remain_unsupported() {
         },
     )
     .unwrap();
+    assert_eq!(
+        Plan::avg_bigint(
+            filtered.clone(),
+            vec![],
+            FieldId(4),
+            FieldId(5),
+            "avg".into()
+        ),
+        Err(rock_algebra::PlanError::WrongExpressionType)
+    );
     let nested = Plan::filter(
         filtered,
         Expr::Literal {

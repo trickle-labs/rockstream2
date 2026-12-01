@@ -47,6 +47,13 @@ fn sql_bound_filtered_self_join_count_keeps_cross_term_and_retries() {
         id: RelationId(1),
         schema: &s,
     }];
+    assert_eq!(
+        bind_join(
+            "SELECT AVG(a.v) FROM t a JOIN t b ON a.id = b.id WHERE a.v > 1",
+            &relations
+        ),
+        Err(rock_sql::BindError::Unsupported)
+    );
     let p = bind_join(
         "SELECT a.id, COUNT(*) FROM t a JOIN t b ON a.id = b.id WHERE a.v > 1 GROUP BY a.id",
         &relations,
