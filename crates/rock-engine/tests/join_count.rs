@@ -338,7 +338,7 @@ fn combined_state_limit_rejects_after_both_preparations_and_retries() {
     assert_eq!(engine.epoch(), Epoch(1));
 }
 #[test]
-fn fixed_delta_does_not_scan_unrelated_groups() {
+fn fixed_delta_work_admission_with_unrelated_groups() {
     for (filtered, background) in [false, true]
         .into_iter()
         .flat_map(|filtered| [1, 10, 100].map(|n| (filtered, n)))
