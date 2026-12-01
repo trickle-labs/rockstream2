@@ -1,6 +1,6 @@
 //! Typed relational meaning for complete, in-memory snapshots.
 
-pub mod wide_integer;
+mod wide_integer;
 
 use crate::wide_integer::WideInteger;
 use rock_core::scaled_numeric::ScaledNumeric;
@@ -561,7 +561,6 @@ pub enum EvaluationError {
     RowLimit,
     ByteLimit,
     Allocation,
-    UnsupportedWidePlan,
 }
 
 /// Cumulative evaluation budgets for reference-owned work and allocations.
@@ -822,38 +821,83 @@ pub fn evaluate(
     evaluate_node(plan, sources, &mut Budget { remaining: limits }, 0)
 }
 
-/// A joined SUM result keyed by its group row; the final field of each key is NULL.
-/// The Boolean says whether the SUM has any non-NULL inputs.
-pub type WideJoinSum = (BTreeMap<Row, (wide_integer::WideInteger, bool)>, i16);
+// The final field of each group key is NULL until the SUM is materialized.
+type WideJoinSum = (BTreeMap<Row, (WideInteger, bool)>, i16);
 
-/// Evaluate only a root SUM over a direct-source join with a 384-bit coefficient.
-pub fn evaluate_wide_join_sum(
-    plan: &Plan,
-    sources: &Sources,
-    limits: ReferenceLimits,
-) -> Result<WideJoinSum, EvaluationError> {
-    let (input, groups, field) = match plan.node() {
-        Node::SumBigInt {
-            input,
-            groups,
-            field,
-        }
-        | Node::SumDecimal {
-            input,
-            groups,
-            field,
-        } if matches!(input.node(), Node::InnerJoin { .. }) => (input, groups, *field),
-        _ => return Err(EvaluationError::UnsupportedWidePlan),
-    };
-    evaluate_join_sum(
-        plan,
-        input,
-        groups,
-        field,
-        sources,
-        &mut Budget { remaining: limits },
-        0,
-    )
+fn materialize_wide_sum(
+    sum: WideInteger,
+    scale: i16,
+    budget: &mut Budget,
+) -> Result<ScaledNumeric, EvaluationError> {
+    if let Some(value) = sum.to_i256() {
+        return Ok(ScaledNumeric::new(value, scale).expect("validated scale"));
+    }
+    // At most 13 divisions of 12 32-bit limbs, then 13 fixed-width i256
+    // multiply/add checks. 8192 logical units cover both and fixed handling.
+    // Admit the largest possible 13-limb backing before allocation.
+    budget.work(8192)?;
+    let bytes = 13 * std::mem::size_of::<u32>();
+    budget.bytes(bytes)?;
+    let (limbs, len) = sum.decimal_limbs();
+    let value = ScaledNumeric::try_from_limbs(&limbs[..len], sum.is_negative(), scale).map_err(
+        |error| match error {
+            rock_core::scaled_numeric::NumericError::Allocation => EvaluationError::Allocation,
+            _ => unreachable!("384-bit sum and validated scale fit NUMERIC"),
+        },
+    )?;
+    budget.bytes(
+        value
+            .allocated_bytes()
+            .ok_or(EvaluationError::ByteLimit)?
+            .saturating_sub(bytes),
+    )?;
+    Ok(value)
+}
+
+#[cfg(test)]
+mod wide_sum_materialization_tests {
+    use super::*;
+
+    #[test]
+    fn wide_allocation_and_conversion_require_admission() {
+        let sum = WideInteger::from_i128(i128::MAX)
+            .checked_mul_i128(i128::MAX)
+            .unwrap()
+            .checked_mul_i128(4)
+            .unwrap();
+        let mut budget = Budget {
+            remaining: ReferenceLimits {
+                work: 8191,
+                rows: 1,
+                bytes: 52,
+            },
+        };
+        assert_eq!(
+            materialize_wide_sum(sum, 0, &mut budget),
+            Err(EvaluationError::WorkLimit)
+        );
+        let mut budget = Budget {
+            remaining: ReferenceLimits {
+                work: 8192,
+                rows: 1,
+                bytes: 51,
+            },
+        };
+        assert_eq!(
+            materialize_wide_sum(sum, 0, &mut budget),
+            Err(EvaluationError::ByteLimit)
+        );
+        let mut budget = Budget {
+            remaining: ReferenceLimits {
+                work: 8192,
+                rows: 1,
+                bytes: 1024,
+            },
+        };
+        let value = materialize_wide_sum(sum, -2, &mut budget).unwrap();
+        assert!(value.try_coefficient().is_none());
+        assert_eq!(value.scale(), -2);
+    }
 }
 
 // A joined SUM consumes complete source bags directly: intermediate join row
@@ -1140,13 +1184,7 @@ fn evaluate_node(
                         values.push(budget.clone_value(value)?);
                     }
                     values.push(if seen {
-                        Value::Numeric(
-                            ScaledNumeric::new(
-                                sum.to_i256().ok_or(EvaluationError::Overflow)?,
-                                scale,
-                            )
-                            .expect("validated scale"),
-                        )
+                        Value::Numeric(materialize_wide_sum(sum, scale, budget)?)
                     } else {
                         Value::Null
                     });

@@ -1,7 +1,5 @@
 //! Raw wide join-SUM expectations without materializing i64 join weights.
-use rock_algebra::{
-    EvaluationError, Plan, ReferenceLimits, Sources, evaluate, evaluate_wide_join_sum,
-};
+use rock_algebra::{EvaluationError, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -83,43 +81,49 @@ fn joined_decimal_sum_exceeds_i256_and_cancels_exactly() {
         bytes: 100_000_000,
     };
     let eval = |r: &Vec<(Row, i64)>, limits| {
-        evaluate_wide_join_sum(
+        evaluate(
             &plan,
             &Sources::from([(RelationId(1), l.clone()), (RelationId(2), r.clone())]),
             limits,
         )
     };
-    assert_eq!(
-        evaluate_wide_join_sum(
-            &Plan::source(RelationId(1), left.clone()),
-            &Sources::new(),
-            limits
-        ),
-        Err(EvaluationError::UnsupportedWidePlan)
-    );
     let output = eval(&r, limits).unwrap();
-    let (rows, scale) = output;
-    assert_eq!(scale, 0);
-    let (value, seen) = rows.values().next().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert!(*seen);
+    let [Value::Numeric(value)] = output.keys().next().unwrap().values() else {
+        panic!("expected wide numeric result");
+    };
+    assert_eq!(output.len(), 1);
+    assert_eq!(value.scale(), 0);
     assert_eq!(
         value.to_string(),
         "212676479325586539618492269460581253120373235206744134603815077305394187468775"
     );
-    assert_eq!(
-        evaluate(
-            &plan,
-            &Sources::from([(RelationId(1), l.clone()), (RelationId(2), r.clone())]),
-            limits
-        ),
-        Err(EvaluationError::Overflow)
-    );
+    let projected = Plan::project(
+        plan.clone(),
+        vec![Projection {
+            id: FieldId(7),
+            name: "result".into(),
+            expr: Expr::Column(FieldId(6)),
+        }],
+    )
+    .unwrap();
+    let projected = evaluate(
+        &projected,
+        &Sources::from([(RelationId(1), l.clone()), (RelationId(2), r.clone())]),
+        limits,
+    )
+    .unwrap();
+    let [Value::Numeric(projected_value)] = projected.keys().next().unwrap().values() else {
+        panic!("expected projected wide numeric result");
+    };
+    assert_eq!(projected_value.to_string(), value.to_string());
+    assert_eq!(projected_value.scale(), 0);
+    let negative = (0..5).map(|i| make_r(i, -max)).collect();
+    let negative_output = eval(&negative, limits).unwrap();
+    let [Value::Numeric(negative_value)] = negative_output.keys().next().unwrap().values() else {
+        panic!("expected negative wide numeric result");
+    };
+    assert_eq!(negative_value.to_string(), format!("-{value}"));
     r.extend((5..10).map(|i| make_r(i, -max)));
-    let output = eval(&r, limits).unwrap();
-    let (value, seen) = output.0.values().next().unwrap();
-    assert!(*seen);
-    assert_eq!(value.to_string(), "0");
     let expected = Row::new(
         plan.schema(),
         vec![Value::Numeric(
@@ -168,7 +172,7 @@ fn joined_decimal_sum_exceeds_i256_and_cancels_exactly() {
 }
 
 #[test]
-fn wide_api_preserves_extreme_scale_and_null_sum() {
+fn joined_sum_preserves_extreme_scale_and_null_sum() {
     for scale in [-1000, 1000] {
         let ty = DecimalType::new(38, scale).unwrap();
         let left = Schema::new(vec![Field {
@@ -206,20 +210,15 @@ fn wide_api_preserves_extreme_scale_and_null_sum() {
             rows: 100,
             bytes: 10_000_000,
         };
-        for (value, expected, seen) in [
-            (Value::Decimal(Decimal::new(ty, -7).unwrap()), "-14", true),
-            (Value::Null, "0", false),
+        for (value, seen) in [
+            (Value::Decimal(Decimal::new(ty, -7).unwrap()), true),
+            (Value::Null, false),
         ] {
             let r = Row::new(&right, vec![Value::BigInt(1), value]).unwrap();
             let sources = Sources::from([
                 (RelationId(11), vec![(l.clone(), 2)]),
                 (RelationId(12), vec![(r, 1)]),
             ]);
-            let (result, actual_scale) = evaluate_wide_join_sum(&plan, &sources, limits).unwrap();
-            assert_eq!(actual_scale, scale);
-            let (coefficient, actual_seen) = result.values().next().unwrap();
-            assert_eq!(coefficient.to_string(), expected);
-            assert_eq!(*actual_seen, seen);
             let generic = evaluate(&plan, &sources, limits).unwrap();
             let [actual] = generic.keys().next().unwrap().values() else {
                 panic!("expected one aggregate");

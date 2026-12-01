@@ -73,11 +73,21 @@ impl WideInteger {
         }
         Some(i256::from_le_bytes(out))
     }
+    pub fn decimal_limbs(self) -> ([u32; 13], usize) {
+        let mut limbs = [0; 13];
+        let mut len = 0;
+        let mut magnitude = self.magnitude;
+        let base = NonZero::new(Limb::from(1_000_000_000u32)).unwrap();
+        while magnitude != U384::ZERO {
+            let (next, remainder) = magnitude.div_rem_limb(base);
+            limbs[len] = remainder.0 as u32;
+            len += 1;
+            magnitude = next;
+        }
+        (limbs, len)
+    }
     pub fn is_negative(self) -> bool {
         self.negative
-    }
-    pub fn is_zero(self) -> bool {
-        self.magnitude == U384::ZERO
     }
 }
 impl From<i256> for WideInteger {
