@@ -211,19 +211,33 @@ fn wide_api_preserves_extreme_scale_and_null_sum() {
             (Value::Null, "0", false),
         ] {
             let r = Row::new(&right, vec![Value::BigInt(1), value]).unwrap();
-            let (result, actual_scale) = evaluate_wide_join_sum(
-                &plan,
-                &Sources::from([
-                    (RelationId(11), vec![(l.clone(), 2)]),
-                    (RelationId(12), vec![(r, 1)]),
-                ]),
-                limits,
-            )
-            .unwrap();
+            let sources = Sources::from([
+                (RelationId(11), vec![(l.clone(), 2)]),
+                (RelationId(12), vec![(r, 1)]),
+            ]);
+            let (result, actual_scale) = evaluate_wide_join_sum(&plan, &sources, limits).unwrap();
             assert_eq!(actual_scale, scale);
             let (coefficient, actual_seen) = result.values().next().unwrap();
             assert_eq!(coefficient.to_string(), expected);
             assert_eq!(*actual_seen, seen);
+            let generic = evaluate(&plan, &sources, limits).unwrap();
+            let [actual] = generic.keys().next().unwrap().values() else {
+                panic!("expected one aggregate");
+            };
+            if seen {
+                let Value::Numeric(actual) = actual else {
+                    panic!("expected numeric sum");
+                };
+                assert_eq!(actual.scale(), scale);
+                let text = if scale < 0 {
+                    format!("-14{}", "0".repeat(1000))
+                } else {
+                    format!("-0.{}14", "0".repeat(998))
+                };
+                assert_eq!(actual.to_string(), text);
+            } else {
+                assert_eq!(actual, &Value::Null);
+            }
         }
     }
 }
