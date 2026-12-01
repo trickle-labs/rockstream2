@@ -807,3 +807,76 @@ pub(super) fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
         *state = Arrangement::new();
     }
 }
+
+#[cfg(test)]
+mod self_join_locality_tests {
+    use super::*;
+    use rock_core::{Field, LogicalType};
+
+    #[test]
+    fn different_key_self_join_charged_work_is_independent_of_unrelated_rows() {
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "a".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "b".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let source = Plan::source(RelationId(1), schema.clone());
+        let alias = Plan::project(
+            source.clone(),
+            vec![
+                rock_algebra::Projection {
+                    id: FieldId(3),
+                    name: "a".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                rock_algebra::Projection {
+                    id: FieldId(4),
+                    name: "b".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap();
+        let plan = Plan::inner_join(source, alias, vec![(FieldId(1), FieldId(4))]).unwrap();
+        let limits = Limits {
+            input_rows: 256,
+            state_rows: 1024,
+            output_rows: 256,
+            bytes: 20_000_000,
+            work: 100_000_000,
+        };
+        let row = |a, b| Row::new(&schema, vec![Value::BigInt(a), Value::BigInt(b)]).unwrap();
+        let mut used = Vec::new();
+        for unrelated in [0, 128] {
+            let mut e = JoinEngine::new(&plan, limits).unwrap();
+            for i in 0..unrelated {
+                e.apply_self(Epoch(i as u64), &vec![(row(10_000 + i, 20_000 + i), 1)])
+                    .unwrap();
+            }
+            let delta = vec![(row(1, 2), 1), (row(2, 1), 1)];
+            let mut budget = Budget {
+                remaining_bytes: limits.bytes,
+                remaining_work: limits.work,
+            };
+            let prepared = e
+                .prepare_self_epoch(Epoch(unrelated as u64), &delta, &mut budget)
+                .unwrap();
+            assert_eq!(prepared.output.len(), 2);
+            used.push(limits.work - budget.remaining_work);
+        }
+        assert_eq!(
+            used[0], used[1],
+            "unrelated rows must not increase logical work charge"
+        );
+    }
+}
