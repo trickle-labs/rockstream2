@@ -628,20 +628,18 @@ impl Budget {
     }
 
     fn clone_value(&mut self, value: &Value) -> Result<Value, EvaluationError> {
-        if let Value::Text(text) = value {
-            self.bytes(text.capacity())?;
-            self.work(
-                text.len()
-                    .checked_add(1)
-                    .and_then(|n| n.checked_mul(2))
-                    .ok_or(EvaluationError::WorkLimit)?,
-            )?;
-            let copy = text.clone();
-            self.bytes(copy.capacity().saturating_sub(text.capacity()))?;
-            return Ok(Value::Text(copy));
-        }
         self.work(2)?;
-        Ok(value.clone())
+        let bytes = value.allocated_bytes().ok_or(EvaluationError::ByteLimit)?;
+        self.bytes(bytes)?;
+        self.work(bytes.checked_mul(2).ok_or(EvaluationError::WorkLimit)?)?;
+        let copy = value.try_clone().map_err(|_| EvaluationError::Allocation)?;
+        let extra = copy
+            .allocated_bytes()
+            .ok_or(EvaluationError::ByteLimit)?
+            .saturating_sub(bytes);
+        self.work(extra.checked_mul(2).ok_or(EvaluationError::WorkLimit)?)?;
+        self.bytes(extra)?;
+        Ok(copy)
     }
 
     fn row_bytes(&mut self, row: &Row) -> Result<usize, EvaluationError> {
@@ -663,9 +661,11 @@ impl Budget {
                 .and_then(|n| n.checked_mul(2))
                 .ok_or(EvaluationError::WorkLimit)?,
         )?;
-        let copy = row.clone();
+        let copy = row.try_clone().map_err(|_| EvaluationError::Allocation)?;
         let actual = self.row_bytes(&copy)?;
-        self.bytes(actual.saturating_sub(bytes))?;
+        let extra = actual.saturating_sub(bytes);
+        self.work(extra.checked_mul(2).ok_or(EvaluationError::WorkLimit)?)?;
+        self.bytes(extra)?;
         Ok(copy)
     }
 
@@ -1164,5 +1164,46 @@ mod avg_bound_tests {
         let zero = avg_bigint_value(NumericInteger::ZERO, count).unwrap();
         assert_eq!(zero.scale(), 56);
         assert_eq!(zero.to_string(), format!("0.{}", "0".repeat(56)));
+    }
+}
+
+#[cfg(test)]
+mod owned_numeric_tests {
+    use super::*;
+    use rock_core::{Field, LogicalType};
+    #[test]
+    fn wide_value_and_row_clone_admit_backing_before_copy() {
+        let mut limbs = vec![0; 112];
+        limbs[0] = 1;
+        limbs[111] = 1;
+        let value = Value::Numeric(ScaledNumeric::try_from_limbs(&limbs, false, 999).unwrap());
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = Row::new(&schema, vec![value.try_clone().unwrap()]).unwrap();
+        let value_bytes = value.allocated_bytes().unwrap();
+        let row_bytes = row.allocated_bytes().unwrap();
+        let bound = |bytes| Budget {
+            remaining: ReferenceLimits {
+                work: usize::MAX,
+                rows: usize::MAX,
+                bytes,
+            },
+        };
+        assert_eq!(
+            bound(value_bytes - 1).clone_value(&value),
+            Err(EvaluationError::ByteLimit)
+        );
+        assert_eq!(
+            bound(row_bytes - 1).clone_row(&row),
+            Err(EvaluationError::ByteLimit)
+        );
+        let mut sufficient = bound(value_bytes + row_bytes + 8192);
+        assert_eq!(sufficient.clone_value(&value).unwrap(), value);
+        assert_eq!(sufficient.clone_row(&row).unwrap(), row);
     }
 }
