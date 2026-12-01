@@ -1,6 +1,6 @@
 # Rockstream 2: design for a cloud-native incremental database
 
-**Status:** Proposed for review, updated 2026-11-27. **Implementation:** early G0 workspace, oracle, kernel and protocol-model probes exist; no production engine or qualified deployment profile. Recorded experiments do not imply a gate pass.
+**Status:** Proposed architecture, updated 2026-11-27. **Implementation:** [G0 complete; G1 ongoing](docs/planning/implementation-plan.md#1-delivery-strategy). No production engine or qualified deployment profile. Scoped G0 observations do not establish later-gate guarantees.
 
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
