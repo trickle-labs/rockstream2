@@ -4,7 +4,7 @@
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestError, TestRunner};
-use rock_algebra::{EvaluationError, Expr, Plan, Projection, Sources, evaluate};
+use rock_algebra::{EvaluationError, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -115,7 +115,16 @@ fn expected(rows: &[RawRow]) -> Result<ExpectedBag, EvaluationError> {
 }
 
 fn observed(plan: &Plan, rows: &[RawRow]) -> Result<ExpectedBag, EvaluationError> {
-    evaluate(plan, &source(rows)).map(|bag| {
+    evaluate(
+        plan,
+        &source(rows),
+        ReferenceLimits {
+            work: 10_000_000,
+            rows: 100_000,
+            bytes: 100_000_000,
+        },
+    )
+    .map(|bag| {
         bag.into_iter()
             .map(|(row, count)| match row.values() {
                 [Value::Text(name), Value::BigInt(value)] => ((name.clone(), *value), count),

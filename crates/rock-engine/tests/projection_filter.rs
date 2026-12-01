@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rock_algebra::{Expr, Plan, Projection, Sources, evaluate};
+use rock_algebra::{Expr, Plan, Projection, Sources};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Value};
 use rock_engine::{Engine, Error, Limits};
 
@@ -363,4 +363,32 @@ fn oversized_input_vec_capacity_is_charged() {
             .unwrap(),
         &[(result(3), 1)]
     );
+}
+
+#[test]
+fn unsupported_join_is_rejected_during_engine_construction() {
+    let left = Plan::source(RelationId(1), schema());
+    let right_schema =
+        rock_core::Schema::new(vec![field(3, "other", LogicalType::BigInt, true)]).unwrap();
+    let right = Plan::source(RelationId(2), right_schema);
+    let plan = Plan::inner_join(left, right, vec![(FieldId(2), FieldId(3))]).unwrap();
+    assert!(matches!(
+        Engine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+fn evaluate(
+    plan: &rock_algebra::Plan,
+    sources: &rock_algebra::Sources,
+) -> Result<rock_algebra::Bag, rock_algebra::EvaluationError> {
+    rock_algebra::evaluate(
+        plan,
+        sources,
+        rock_algebra::ReferenceLimits {
+            work: 10_000_000,
+            rows: 100_000,
+            bytes: 100_000_000,
+        },
+    )
 }

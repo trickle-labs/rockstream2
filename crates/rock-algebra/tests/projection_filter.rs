@@ -2,7 +2,7 @@
 //! typed source, filter and projection. The batch interpreter owns no engine
 //! state. SQL binding, delta execution and full G1 operators remain uncovered.
 
-use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources, evaluate};
+use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
 use std::collections::BTreeMap;
 
@@ -262,4 +262,19 @@ fn equality_returns_unknown_for_null_and_projection_to_zero_columns_keeps_rows()
         evaluate(&plan, &BTreeMap::from([(RelationId(7), rows)])),
         Ok(expected)
     );
+}
+
+fn evaluate(
+    plan: &rock_algebra::Plan,
+    sources: &rock_algebra::Sources,
+) -> Result<rock_algebra::Bag, rock_algebra::EvaluationError> {
+    rock_algebra::evaluate(
+        plan,
+        sources,
+        rock_algebra::ReferenceLimits {
+            work: 10_000_000,
+            rows: 100_000,
+            bytes: 100_000_000,
+        },
+    )
 }
