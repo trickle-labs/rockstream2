@@ -124,15 +124,20 @@ fn transcript() -> Vec<String> {
     let mut lines = Vec::new();
     for (index, sql) in QUERIES.iter().enumerate() {
         let plan = bind(sql, "orders", RelationId(1), s.clone()).unwrap();
+        let limits = Limits {
+            input_rows: 32,
+            state_rows: 32,
+            output_rows: 32,
+            bytes: 2_000_000,
+            work: 50_000_000,
+        };
+        assert!(matches!(
+            CountEngine::new(&plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
         let mut engine = CountEngine::new(
             direct_count(&plan).expect("direct COUNT with identity projection"),
-            Limits {
-                input_rows: 32,
-                state_rows: 32,
-                output_rows: 32,
-                bytes: 2_000_000,
-                work: 50_000_000,
-            },
+            limits,
         )
         .unwrap();
         let mut bag = BTreeMap::new();
