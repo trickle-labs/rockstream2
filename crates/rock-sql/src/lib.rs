@@ -3,9 +3,9 @@
 use rock_algebra::{Expr, Plan, PlanError, Projection};
 use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
-    BinaryOperator, Expr as SqlExpr, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectNamePart, Query, Select, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor,
-    Value as SqlValue,
+    BinaryOperator, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectFlavor,
+    SelectItem, SetExpr, Statement, TableFactor, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -29,7 +29,7 @@ pub fn bind(
     id: RelationId,
     schema: Schema,
 ) -> Result<Plan, BindError> {
-    let (from, projection, selection) = parse_select(sql)?;
+    let (from, projection, selection, groups) = parse_select(sql)?;
     let table = &from[0];
     if !table.joins.is_empty() {
         return Err(BindError::Unsupported);
@@ -43,6 +43,16 @@ pub fn bind(
     if let Some(predicate) = selection {
         let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
+    }
+    let has_function = projection.iter().any(|item| {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return false,
+        };
+        matches!(unnest(expr), SqlExpr::Function(_))
+    });
+    if has_function || !groups.is_empty() {
+        return bind_count(plan, &projection, &groups, &qualifier);
     }
     let mut expressions = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
@@ -68,6 +78,7 @@ type ParsedSelect = (
     Vec<sqlparser::ast::TableWithJoins>,
     Vec<SelectItem>,
     Option<SqlExpr>,
+    Vec<SqlExpr>,
 );
 
 fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
@@ -159,7 +170,7 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
         || !lateral_views.is_empty()
         || prewhere.is_some()
         || !connect_by.is_empty()
-        || !matches!(group_by, GroupByExpr::Expressions(ref e, ref m) if e.is_empty() && m.is_empty())
+        || !matches!(group_by, GroupByExpr::Expressions(_, ref m) if m.is_empty())
         || !cluster_by.is_empty()
         || !distribute_by.is_empty()
         || !sort_by.is_empty()
@@ -172,7 +183,10 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
     {
         return Err(BindError::Unsupported);
     }
-    Ok((from, projection, selection))
+    let GroupByExpr::Expressions(groups, _) = group_by else {
+        return Err(BindError::Unsupported);
+    };
+    Ok((from, projection, selection, groups))
 }
 
 fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
@@ -180,7 +194,114 @@ fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
         SqlExpr::Identifier(name) => ident(name),
         SqlExpr::CompoundIdentifier(names) if names.len() == 2 => ident(&names[1]),
         SqlExpr::Nested(inner) => output_name(inner),
+        SqlExpr::Function(function) if is_count_name(function)? => Ok("count".into()),
         _ => Ok("?column?".to_owned()),
+    }
+}
+
+fn unnest(mut expr: &SqlExpr) -> &SqlExpr {
+    while let SqlExpr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn is_count_name(function: &Function) -> Result<bool, BindError> {
+    match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => Ok(ident(name)? == "count"),
+        _ => Ok(false),
+    }
+}
+
+fn bind_count(
+    mut plan: Plan,
+    projection: &[SelectItem],
+    groups: &[SqlExpr],
+    qualifier: &str,
+) -> Result<Plan, BindError> {
+    let mut group_ids = Vec::new();
+    for group in groups {
+        let (expr, _) = expression(group, plan.schema(), qualifier)?;
+        let Expr::Column(id) = expr else {
+            return Err(BindError::Unsupported);
+        };
+        if group_ids.contains(&id) {
+            return Err(BindError::Unsupported);
+        }
+        group_ids.push(id);
+    }
+    let count_id = (0..=group_ids.len())
+        .map(|n| FieldId(n as u64))
+        .find(|id| !group_ids.contains(id))
+        .ok_or(BindError::ResourceLimit)?;
+    let mut count_arg = None;
+    let mut selected = Vec::new();
+    for (index, item) in projection.iter().enumerate() {
+        let (expr, name) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, output_name(expr)?),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
+            _ => return Err(BindError::Unsupported),
+        };
+        let bound = match unnest(expr) {
+            SqlExpr::Function(function) => {
+                if count_arg.is_some() {
+                    return Err(BindError::Unsupported);
+                }
+                count_arg = Some(count_argument(function, plan.schema(), qualifier)?);
+                Expr::Column(count_id)
+            }
+            _ => {
+                let (expr, _) = expression(expr, plan.schema(), qualifier)?;
+                match expr {
+                    Expr::Column(id) if group_ids.contains(&id) => Expr::Column(id),
+                    _ => return Err(BindError::Unsupported),
+                }
+            }
+        };
+        selected.push(Projection {
+            id: FieldId(index as u64),
+            name,
+            expr: bound,
+        });
+    }
+    let arg = count_arg.ok_or(BindError::Unsupported)?;
+    plan = Plan::count(plan, group_ids, arg, count_id, "count".into())
+        .map_err(BindError::InvalidPlan)?;
+    Plan::project(plan, selected).map_err(BindError::InvalidPlan)
+}
+
+fn count_argument(
+    function: &Function,
+    schema: &Schema,
+    qualifier: &str,
+) -> Result<Option<Expr>, BindError> {
+    if !is_count_name(function)?
+        || function.uses_odbc_syntax
+        || !matches!(function.parameters, FunctionArguments::None)
+        || !function.within_group.is_empty()
+        || function.filter.is_some()
+        || function.null_treatment.is_some()
+        || function.over.is_some()
+    {
+        return Err(BindError::Unsupported);
+    }
+    let FunctionArguments::List(args) = &function.args else {
+        return Err(BindError::Unsupported);
+    };
+    if args.duplicate_treatment.is_some() || !args.clauses.is_empty() {
+        return Err(BindError::Unsupported);
+    }
+    match args.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Ok(None),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))] => {
+            let (expr, _) = expression(expr, schema, qualifier)?;
+            if matches!(expr, Expr::Column(_)) {
+                Ok(Some(expr))
+            } else {
+                Err(BindError::Unsupported)
+            }
+        }
+        _ => Err(BindError::Unsupported),
     }
 }
 
@@ -380,7 +501,10 @@ fn join_expression(
 
 /// Bind exactly one inner equi-join, without claiming incremental execution.
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
-    let (from, projection, selection) = parse_select(sql)?;
+    let (from, projection, selection, groups) = parse_select(sql)?;
+    if !groups.is_empty() {
+        return Err(BindError::Unsupported);
+    }
     if relations.is_empty() || relations.len() > 2 {
         return Err(BindError::Unsupported);
     }
