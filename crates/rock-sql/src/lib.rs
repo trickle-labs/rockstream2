@@ -318,7 +318,18 @@ fn bind_aggregate(
             if !matches!(plan.node(), rock_algebra::Node::Source(_)) {
                 return Err(BindError::Unsupported);
             }
-            Plan::sum_bigint(plan, group_ids, id, count_id, "sum".into())
+            let data_type = plan
+                .schema()
+                .fields()
+                .iter()
+                .find(|field| field.id == id)
+                .expect("resolved SUM field")
+                .data_type;
+            if matches!(data_type, LogicalType::Decimal(_)) {
+                Plan::sum_decimal(plan, group_ids, id, count_id, "sum".into())
+            } else {
+                Plan::sum_bigint(plan, group_ids, id, count_id, "sum".into())
+            }
         }
     }
     .map_err(BindError::InvalidPlan)?;
