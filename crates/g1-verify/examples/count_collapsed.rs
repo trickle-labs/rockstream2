@@ -42,6 +42,7 @@ fn cuts() -> Vec<String> {
         },
     )
     .unwrap();
+    assert!(e.output().is_empty(), "grouped Q(empty) must be empty");
     let mut bag = BTreeMap::<Row, i64>::new();
     let mut result = vec!["0|".to_owned()];
     let epochs = [
