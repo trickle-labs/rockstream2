@@ -20,7 +20,7 @@ Follow the [incremental build sequence](implementation-plan.md#incremental-build
 
 ### Target user journey (G2 MVP)
 
-Obtain one binary (or container image), start an isolated local database with one documented command, connect with `psql` or standard PostgreSQL drivers, create tables and a maintained view, commit a transaction, wait for publication under the declared consistency policy, and query the exact result. Kill and restart the binary to verify durable state. Moving to cloud mode uses the exact same binary pointed at a qualified object-store bucket—zero external etcd, ZooKeeper, or metadata DB required.
+Obtain one binary (or container image), start an isolated local database with one documented command, connect with `psql` or standard PostgreSQL drivers, create tables and a maintained view, commit a transaction, wait for publication under the declared consistency policy, and query the exact result. Kill and restart the binary to verify durable state. The portable deployment uses the same binary in an OCI image installed by Helm on Kubernetes with a qualified object-store endpoint—no separately operated etcd, ZooKeeper or metadata DB required.
 
 Aim for **five minutes from a clean supported environment with the binary and client available to the first correct maintained view and observed update**. Essential control and diagnostic operations should be accessible through SQL and the CLI. A native read-only Arrow Flight SQL adapter with upstream ADBC drivers qualifies independently after G2 when selected. It is not a prerequisite for this quickstart or the G3a baseline. See the [adapter work item](implementation-plan.md#independently-qualified-client-adapters).
 
@@ -31,9 +31,9 @@ Aim for **five minutes from a clean supported environment with the binary and cl
 | Development | Linux canonical CI/agent environment; macOS supported for local development |
 | Server | One Linux target (`x86_64` starting candidate) |
 | Local persistence | One specified POSIX filesystem (`fsync`-capable) |
-| Cloud persistence | Azure Blob Storage as first real provider; record the actual test profile; Silo is the default for local development and routine tests ([ADR 0015](../adr/0015-azure-first-object-storage.md)) |
+| Object persistence | Qualified object-store endpoint through a portable interface; record the actual backend/API/configuration. Azure is a bounded G0.2 test, Silo the local/routine-test backend, not production preferences ([ADR 0015](../adr/0015-azure-first-object-storage.md), [ADR 0016](../adr/0016-kubernetes-production-deployment.md)) |
 | Client | PostgreSQL wire (`pgwire`), named driver versions, declared SQL subset |
-| Packaging | Standalone binary + container image; no mandatory Kubernetes |
+| Packaging | Standalone binary for local development/test; OCI image + minimal Helm chart at G2; Kubernetes only for supported production |
 
 ## 2. Canonical golden workload W1-G
 
