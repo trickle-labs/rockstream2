@@ -51,6 +51,20 @@ impl<'a> JoinCountEngine<'a> {
     pub fn sources(&self) -> (RelationId, RelationId) {
         self.join.sources()
     }
+    /// Apply a single transaction to both aliases of a self-join.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply_self(
+        &mut self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let joined = self.join.prepare_self_epoch(epoch, changes, &mut budget)?;
+        self.finish_epoch(epoch, joined, &mut budget)
+    }
     #[allow(clippy::ptr_arg)]
     pub fn apply(
         &mut self,
@@ -63,9 +77,17 @@ impl<'a> JoinCountEngine<'a> {
             remaining_work: self.limits.work,
         };
         let joined = self.join.prepare_epoch(epoch, left, right, &mut budget)?;
+        self.finish_epoch(epoch, joined, &mut budget)
+    }
+    fn finish_epoch(
+        &mut self,
+        epoch: Epoch,
+        joined: crate::join::JoinEpoch,
+        budget: &mut Budget,
+    ) -> Result<&[(Row, i64)], Error> {
         let counted = self
             .count
-            .prepare_join_epoch(epoch, &joined.output, &mut budget)?;
+            .prepare_join_epoch(epoch, &joined.output, budget)?;
         if joined
             .peak_rows
             .checked_add(counted.peak_rows)

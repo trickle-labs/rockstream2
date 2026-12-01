@@ -307,3 +307,97 @@ if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_
         or join_count_pg[1] == join_count_pg[2]):
     raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, incremental={join_count_incremental!r}, postgres={join_count_pg!r}')
 print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
+
+# Direct-source BIGINT SUM: submit original SQL and compare complete bags.
+sum_queries = [
+    'SELECT SUM(amount) AS total FROM orders',
+    'SELECT o.region AS r, SUM(o.amount) AS total FROM orders AS o GROUP BY o.region',
+]
+sum_commands = ['CREATE TEMP TABLE orders (region text COLLATE "C", amount bigint, other bigint);']
+for cut in range(4):
+    if cut == 1:
+        sum_commands.append("INSERT INTO orders VALUES ('A',2,NULL),('A',2,NULL),('A',NULL,9),(NULL,NULL,8),('B',4,NULL);")
+    elif cut == 2:
+        sum_commands.extend([
+            "DELETE FROM orders WHERE ctid = (SELECT ctid FROM orders WHERE region='A' AND amount=2 LIMIT 1);",
+            'DELETE FROM orders WHERE region IS NULL;',
+            "INSERT INTO orders VALUES ('B',NULL,7);",
+        ])
+    elif cut == 3:
+        sum_commands.append('DELETE FROM orders;')
+    for index, query in enumerate(sum_queries):
+        columns = '(total)' if index == 0 else '(region,total)'
+        encoded_sum = "CASE WHEN total IS NULL THEN 'N' ELSE 'I' || total::text END"
+        encoded = f'({encoded_sum})' if index == 0 else f"(CASE WHEN region IS NULL THEN 'N' ELSE 'T' || region END) || '|' || ({encoded_sum})"
+        sum_commands.append(f"SELECT '{cut}:{index}:' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') FROM (SELECT {encoded} AS record FROM ({query}) AS result{columns}) AS encoded;")
+    if cut == 1:
+        sum_commands.append("SELECT 'wrong:' || SUM(other)::text FROM orders;")
+sum_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(sum_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+wrong = sum_pg.pop(4)
+if wrong != 'wrong:17' or sum_pg[2] != '1:0:I8':
+    raise AssertionError('SUM wrong-column control was not distinguishable')
+sum_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'sum'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if sum_reference != sum_pg:
+    raise AssertionError(f'SUM SQL/reference mismatch: reference={sum_reference!r}, postgres={sum_pg!r}')
+print('PostgreSQL original-SQL SUM cuts and wrong-column control passed')
+
+# Same source is replayed once; the original SQL reads both aliases.
+self_join_query = 'SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id'
+wrong_self_join = 'SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id AND a.v <> b.v GROUP BY a.id'
+def self_join_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(id::text || ':' || n::text || ':' || w::text, ',' ORDER BY id,n), '') "
+            f'FROM (SELECT id,n,count(*) AS w FROM ({query}) AS result(id,n) GROUP BY id,n) AS bag;')
+self_join_sql = [
+    'CREATE TEMP TABLE items (id bigint, v bigint);',
+    self_join_cut(0, self_join_query),
+    'INSERT INTO items VALUES (5,11),(5,11),(5,29),(5,29),(5,29),(NULL,88),(NULL,88),(NULL,88),(NULL,88);',
+    self_join_cut(1, self_join_query), self_join_cut(1, wrong_self_join),
+    'DELETE FROM items WHERE id=5 AND v=11;',
+    self_join_cut(2, self_join_query),
+    'INSERT INTO items VALUES (5,11);',
+    self_join_cut(3, self_join_query),
+]
+self_join_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(self_join_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+self_join_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'self_join_count'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(self_join_pg) != 5 or self_join_engine != self_join_pg[:2] + self_join_pg[3:] or self_join_pg[1] == self_join_pg[2]:
+    raise AssertionError(f'self-join cuts or wrong-pair control failed: engine={self_join_engine!r}, postgres={self_join_pg!r}')
+print('PostgreSQL original-SQL self-join COUNT cuts and wrong-pair control passed')
+
+# Different source positions require two indexes but one source history.
+different_self_query = 'SELECT COUNT(*) FROM items a JOIN items b ON a.id = b.v'
+wrong_different_self = 'SELECT COUNT(*) FROM items a JOIN items b ON a.id = b.id'
+def different_self_cut(cut, query):
+    return f"SELECT '{cut}|' || n::text || ':1' FROM ({query}) AS result(n);"
+different_self_commands = [
+    'CREATE TEMP TABLE items (id bigint, v bigint);',
+    different_self_cut(0, different_self_query),
+    'INSERT INTO items VALUES (1,2),(1,2),(2,1),(2,1),(2,1);',
+    different_self_cut(1, different_self_query), different_self_cut(1, wrong_different_self),
+    'DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 AND v=2 LIMIT 1);',
+    different_self_cut(2, different_self_query),
+    'INSERT INTO items VALUES (NULL,99);',
+    different_self_cut(3, different_self_query),
+]
+different_self_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(different_self_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+different_self_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'self_join_different'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(different_self_pg) != 5 or different_self_engine != different_self_pg[:2] + different_self_pg[3:] or different_self_pg[1] == different_self_pg[2]:
+    raise AssertionError(f'different-key self-join mismatch or wrong-key control failed: engine={different_self_engine!r}, postgres={different_self_pg!r}')
+print('PostgreSQL original-SQL different-key self-join COUNT cuts and wrong-key control passed')

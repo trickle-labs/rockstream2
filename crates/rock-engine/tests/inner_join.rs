@@ -393,7 +393,7 @@ fn exhausted_input_work_and_bytes_are_retryable() {
 }
 
 #[test]
-fn complex_projected_inputs_and_self_join_are_explicitly_unsupported() {
+fn complex_projected_inputs_are_unsupported() {
     let project = |input: Plan, key: u64, payload: u64, old_key: u64, old_payload: u64| {
         Plan::project(
             input,
@@ -414,11 +414,8 @@ fn complex_projected_inputs_and_self_join_are_explicitly_unsupported() {
     };
     let input = Plan::source(RelationId(1), schema(1, 2));
     let alias = project(input.clone(), 3, 4, 1, 2);
-    let self_join = Plan::inner_join(input, alias, vec![(FieldId(1), FieldId(3))]).unwrap();
-    assert!(matches!(
-        JoinEngine::new(&self_join, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let self_join = Plan::inner_join(input, alias, vec![(FieldId(1), FieldId(4))]).unwrap();
+    assert!(JoinEngine::new(&self_join, limits()).is_ok());
     let left = Plan::source(RelationId(1), schema(1, 2));
     let right = Plan::project(
         Plan::source(RelationId(2), schema(3, 4)),

@@ -144,7 +144,7 @@ fn ungrouped_join_count_starts_at_zero_and_rolls_back_late_overflow() {
     );
 }
 #[test]
-fn key_dropping_and_self_join_stay_unsupported() {
+fn key_dropping_stays_unsupported() {
     let s = schema();
     let relations = [
         Relation {
@@ -161,20 +161,6 @@ fn key_dropping_and_self_join_stay_unsupported() {
     let p = bind_join(
         "SELECT COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
         &relations,
-    )
-    .unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
-    let single = [Relation {
-        name: "lefts",
-        id: RelationId(1),
-        schema: &s,
-    }];
-    let p = bind_join(
-        "SELECT COUNT(*) FROM lefts l JOIN lefts r ON l.id = r.id",
-        &single,
     )
     .unwrap();
     assert!(matches!(
@@ -279,6 +265,95 @@ fn repeated_reordered_projection_budget_failures_preserve_epoch() {
 }
 
 #[test]
+fn self_join_count_applies_one_source_epoch_and_retries_atomically() {
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id",
+        &relations,
+    )
+    .unwrap();
+    let output = |n| Row::new(p.schema(), vec![Value::BigInt(5), Value::BigInt(n)]).unwrap();
+    let a = row(&s, Some(5), Some(11));
+    let b = row(&s, Some(5), Some(29));
+    let null = row(&s, None, Some(88));
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    // Supplying two independently chosen batches is not a self-join transaction.
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 2)], &vec![]),
+        Err(Error::UnsupportedPlan)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 2), (b.clone(), 3), (null, 4)])
+            .unwrap(),
+        &[(output(25), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -3)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -2)]).unwrap(),
+        &[(output(25), -1), (output(9), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(2), &vec![(a, 1)]).unwrap(),
+        &[(output(9), -1), (output(16), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(3), &vec![(b, i64::MAX - 3)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(3));
+    assert!(e.apply_self(Epoch(3), &vec![]).unwrap().is_empty());
+}
+
+#[test]
+fn self_join_uses_one_source_arrangement_and_counts_cross_term() {
+    use rock_engine::JoinEngine;
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT a.v, b.v FROM items a JOIN items b ON a.id = b.id",
+        &relations,
+    )
+    .unwrap();
+    let mut bound = limits();
+    // One source row and one projected result; two stored copies would exceed this.
+    bound.state_rows = 2;
+    let a = row(&s, Some(5), Some(11));
+    let mut exhausted = bound;
+    exhausted.input_rows = 0;
+    let mut rejected = JoinEngine::new(&p, exhausted).unwrap();
+    assert_eq!(
+        rejected.apply_self(Epoch(0), &vec![(a.clone(), 1)]),
+        Err(Error::InputLimit)
+    );
+    assert_eq!(rejected.epoch(), Epoch(0));
+    assert!(rejected.apply_self(Epoch(0), &vec![]).unwrap().is_empty());
+    let mut e = JoinEngine::new(&p, bound).unwrap();
+    let expected = Row::new(p.schema(), vec![Value::BigInt(11), Value::BigInt(11)]).unwrap();
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 2)]).unwrap(),
+        &[(expected.clone(), 4)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a, -1)]).unwrap(),
+        &[(expected, -3)]
+    );
+}
+
+#[test]
 fn sql_join_count_preserves_decimal_groups_and_null_counted_values() {
     use rock_core::decimal::{Decimal, DecimalType};
     let ty = DecimalType::new(3, 2).unwrap();
@@ -335,5 +410,239 @@ fn sql_join_count_preserves_decimal_groups_and_null_counted_values() {
             .cloned()
             .collect::<std::collections::BTreeMap<_, _>>(),
         std::collections::BTreeMap::from([(output(6), -1), (output(2), 1)])
+    );
+}
+
+#[test]
+fn self_join_count_supports_decimal_payload_but_rejects_decimal_keys() {
+    use rock_algebra::PlanError;
+    use rock_core::decimal::{Decimal, DecimalType};
+    use rock_sql::BindError;
+    let ty = DecimalType::new(3, 2).unwrap();
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    assert_eq!(
+        bind_join(
+            "SELECT COUNT(*) FROM items a JOIN items b ON a.amount = b.amount",
+            &relations
+        ),
+        Err(BindError::InvalidPlan(
+            PlanError::UnsupportedDecimalOperation
+        ))
+    );
+    let p = bind_join("SELECT a.amount, COUNT(b.amount) FROM items a JOIN items b ON a.id = b.id GROUP BY a.amount", &relations).unwrap();
+    let value = Value::Decimal(Decimal::new(ty, 42).unwrap());
+    let a = Row::new(&s, vec![Value::BigInt(5), value.clone()]).unwrap();
+    let n = Row::new(&s, vec![Value::BigInt(5), Value::Null]).unwrap();
+    let expected = Row::new(p.schema(), vec![value, Value::BigInt(4)]).unwrap();
+    let null_group = Row::new(p.schema(), vec![Value::Null, Value::BigInt(2)]).unwrap();
+    let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
+    let changes = engine.apply_self(Epoch(0), &vec![(a, 2), (n, 1)]).unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        changes
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        std::collections::BTreeMap::from([(expected, 1), (null_group, 1)])
+    );
+}
+
+#[test]
+fn self_join_keeps_sum_and_numeric_keys_outside_runtime_scope() {
+    use rock_algebra::{Plan, PlanError};
+    use rock_engine::JoinEngine;
+    use rock_sql::BindError;
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let join = bind_join(
+        "SELECT a.v, b.v FROM items a JOIN items b ON a.id = b.id",
+        &relations,
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::sum_bigint(join, vec![], FieldId(0), FieldId(9), "s".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    let sum = Plan::sum_bigint(
+        Plan::source(RelationId(1), s),
+        vec![],
+        FieldId(2),
+        FieldId(9),
+        "s".into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&sum, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        JoinEngine::new(&sum, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let numeric = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::Numeric,
+        nullable: true,
+    }])
+    .unwrap();
+    let numeric_relation = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &numeric,
+    }];
+    assert_eq!(
+        bind_join(
+            "SELECT COUNT(*) FROM items a JOIN items b ON a.x = b.x",
+            &numeric_relation
+        ),
+        Err(BindError::Unsupported)
+    );
+    let source = Plan::source(RelationId(1), numeric);
+    let alias = Plan::project(
+        source.clone(),
+        vec![rock_algebra::Projection {
+            id: FieldId(2),
+            name: "x".into(),
+            expr: rock_algebra::Expr::Column(FieldId(1)),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::inner_join(source, alias, vec![(FieldId(1), FieldId(2))]),
+        Err(PlanError::WrongExpressionType)
+    );
+}
+
+#[test]
+fn different_key_self_join_counts_cross_term_and_retries_atomically() {
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM items l JOIN items r ON l.id = r.v",
+        &relations,
+    )
+    .unwrap();
+    let output = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    let a = row(&s, Some(1), Some(2));
+    let b = row(&s, Some(2), Some(1));
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(e.output(), &[(output(0), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 2)], &vec![]),
+        Err(Error::UnsupportedPlan)
+    );
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 2), (b.clone(), 3)])
+            .unwrap(),
+        &[(output(0), -1), (output(12), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -3)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(output(0), -1), (output(12), 1)]);
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a, -1)]).unwrap(),
+        &[(output(12), -1), (output(6), 1)]
+    );
+    let null = row(&s, None, Some(99));
+    assert!(e.apply_self(Epoch(2), &vec![(null, 1)]).unwrap().is_empty());
+}
+
+#[test]
+fn different_key_self_join_accounts_two_indexes_and_one_input_batch() {
+    use rock_algebra::Node;
+    use rock_engine::JoinEngine;
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM items l JOIN items r ON l.id = r.v",
+        &relations,
+    )
+    .unwrap();
+    let Node::Project { input, .. } = p.node() else {
+        panic!()
+    };
+    let Node::Count { input: join, .. } = input.node() else {
+        panic!()
+    };
+    let changes = vec![
+        (row(&s, Some(1), Some(2)), 1),
+        (row(&s, Some(2), Some(1)), 1),
+    ];
+    let mut bounded = limits();
+    bounded.input_rows = 2;
+    bounded.state_rows = 3;
+    let mut e = JoinEngine::new(join, bounded).unwrap();
+    assert_eq!(e.apply_self(Epoch(0), &changes), Err(Error::StateLimit));
+    assert_eq!(e.epoch(), Epoch(0));
+    bounded.state_rows = 4;
+    let mut e = JoinEngine::new(join, bounded).unwrap();
+    assert_eq!(e.apply_self(Epoch(0), &changes).unwrap().len(), 2);
+}
+
+#[test]
+fn different_key_self_join_preserves_nonnull_alias_of_asymmetric_null_rows() {
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM items l JOIN items r ON l.id = r.v",
+        &relations,
+    )
+    .unwrap();
+    let result = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    let a = row(&s, None, Some(1));
+    let b = row(&s, Some(1), None);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 1), (b.clone(), 1)])
+            .unwrap(),
+        &[(result(0), -1), (result(1), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a, -1)]).unwrap(),
+        &[(result(1), -1), (result(0), 1)]
     );
 }
