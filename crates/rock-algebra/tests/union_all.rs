@@ -530,3 +530,87 @@ fn union_traverses_paired_aggregate_and_checks_source_identity() {
         Err(PlanError::ConflictingSource(RelationId(1)))
     );
 }
+
+#[test]
+fn equal_paired_sums_with_distinct_scales_are_rejected_as_union_outputs() {
+    use rock_algebra::{Expr, Projection};
+    use rock_core::decimal::{Decimal, DecimalType};
+    let branch = |base: u64, scale: i16, coefficient: i128| {
+        let ty = DecimalType::new(8, scale).unwrap();
+        let left = schema(base, "key", false, LogicalType::BigInt);
+        let right = Schema::new(vec![
+            Field {
+                id: FieldId(base + 1),
+                name: "key".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(base + 2),
+                name: "amount".into(),
+                data_type: LogicalType::Decimal(ty),
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let sources = Sources::from([
+            (
+                RelationId(base),
+                vec![(Row::new(&left, vec![Value::BigInt(1)]).unwrap(), 1)],
+            ),
+            (
+                RelationId(base + 1),
+                vec![(
+                    Row::new(
+                        &right,
+                        vec![
+                            Value::BigInt(1),
+                            Value::Decimal(Decimal::new(ty, coefficient).unwrap()),
+                        ],
+                    )
+                    .unwrap(),
+                    1,
+                )],
+            ),
+        ]);
+        let join = Plan::inner_join(
+            Plan::source(RelationId(base), left),
+            Plan::source(RelationId(base + 1), right),
+            vec![(FieldId(base), FieldId(base + 1))],
+        )
+        .unwrap();
+        let paired = Plan::count_sum_decimal(
+            join,
+            vec![],
+            FieldId(base + 2),
+            FieldId(base + 3),
+            "count".into(),
+            FieldId(base + 4),
+            "sum".into(),
+        )
+        .unwrap();
+        let result = evaluate(&paired, &sources, limits()).unwrap();
+        let [_, Value::Numeric(sum)] = result.keys().next().unwrap().values() else {
+            panic!("paired sum")
+        };
+        let value = sum.clone();
+        let projected = Plan::project(
+            paired,
+            vec![Projection {
+                id: FieldId(base + 5),
+                name: "sum".into(),
+                expr: Expr::Column(FieldId(base + 4)),
+            }],
+        )
+        .unwrap();
+        (projected, value)
+    };
+    let (left, a) = branch(1, 1, 10);
+    let (right, b) = branch(10, 2, 100);
+    assert_eq!(a, b);
+    assert_eq!((a.scale(), b.scale()), (1, 2));
+    assert_eq!(
+        Plan::union_all(left, right),
+        Err(PlanError::IncompatibleUnion)
+    );
+}
