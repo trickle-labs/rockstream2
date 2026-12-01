@@ -414,7 +414,6 @@ fn count_rejects_unsupported_forms_before_lowering() {
     for sql in [
         "SELECT COUNT(DISTINCT amount) FROM orders",
         "SELECT COUNT(ALL amount) FROM orders",
-        "SELECT COUNT(amount + 1) FROM orders",
         "SELECT COUNT() FROM orders",
         "SELECT COUNT(region, amount) FROM orders",
         "SELECT COUNT(*) FILTER (WHERE amount > 0) FROM orders",
@@ -669,6 +668,49 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
     ] {
         assert_eq!(
             bind(sql, "orders", RelationId(7), input.clone()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn count_expressions_bind_but_unsupported_forms_remain_closed() {
+    for sql in [
+        "SELECT COUNT(amount + 1) FROM orders",
+        "SELECT region, COUNT(amount > 0) FROM orders WHERE amount > 0 GROUP BY region",
+        "SELECT COUNT(1) FROM orders",
+    ] {
+        assert!(
+            bind(sql, "orders", RelationId(7), schema()).is_ok(),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        bind(
+            "SELECT COUNT(missing + 1) FROM orders",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownField(_))
+    ));
+    assert_eq!(
+        bind(
+            "SELECT COUNT(orders.amount + 1) FROM orders AS o",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownRelation)
+    );
+    for sql in [
+        "SELECT SUM(amount + 1) FROM orders",
+        "SELECT COUNT(DISTINCT amount + 1) FROM orders",
+        "SELECT COUNT(amount + 1) FILTER (WHERE amount > 0) FROM orders",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
             Err(BindError::Unsupported),
             "{sql}"
         );
