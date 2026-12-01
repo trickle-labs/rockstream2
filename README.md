@@ -73,7 +73,7 @@ Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 001
 
 **Interface direction:** prioritize SQL/pgwire, the single-binary CLI and core diagnostics in G2, then PostgreSQL CDC and resumable subscriptions in G3a. Qualify native Arrow Flight SQL with upstream ADBC drivers independently after G2, without requiring distribution or a proprietary driver. See the [interface priorities](docs/reference/sql-and-apis.md#interface-priorities) and [adapter work item](docs/planning/implementation-plan.md#independently-qualified-client-adapters). All remain planned.
 
-The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
+The project uses the [Apache-2.0 license](LICENSE). See [NOTICE](NOTICE), [contribution guidelines](CONTRIBUTING.md) and the [IP and open-source safeguards](IP_POLICY.md) for contribution rights, reuse, attribution and patent-risk handling. Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
 
 **Reactive application direction (planned):** separate maintained relations from delivery subscriptions. P3.4 provides bounded resumable consumption of committed results; optional equality-key routing over existing views and workload-driven shared-result maintenance may let many consumers reuse a small number of computations. Neither is required for the first production profile. See the [implementation plan](docs/planning/implementation-plan.md#6-g3a-real-world-single-node-sql-and-live-connectors) and [subscription contract](docs/reference/sql-and-apis.md#5-subscriptions-and-external-delivery).
 

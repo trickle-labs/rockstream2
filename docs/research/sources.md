@@ -87,3 +87,27 @@ The versions above identify documentation inspected for this design; they are no
 Use **Observed implementation** for a pinned code path actually inspected; **Declared support** for a versioned capability contract; **Research precedent** for a cited result; **Proposed requirement** for this repository's design; and **Measured result** only for a reproducible executed bundle. A unit fixture, mock UI number, unexecuted test specification or model with unstated bounds must never be labelled a measured result.
 
 When a source changes, preserve the qualified dependency revision in the evidence bundle. When a design inference changes, update the ADR and affected contracts. Keep primary sources close to factual claims; keep this index as a navigation aid rather than a substitute for local reasoning.
+
+## 5. Dated technical disclosure and prior-art research
+
+Added 2026-12-01 under the [IP policy](../../IP_POLICY.md#4-technical-publications-and-defensive-prior-art).
+The following dated bibliographic records seed the technical research index.
+Dates are documented publication/submission dates, not a determination of the
+earliest possible public disclosure, patent priority or legal prior-art status.
+Link the specific version and teaching when relying on a source; retain
+evidence of public availability if a date matters.
+
+| Dated reference | Technical relevance |
+| --- | --- |
+| June 1995: [Gupta and Mumick, Maintenance of Materialized Views](https://www.vldb.org/dblp/db/journals/debu/GuptaM95.html) | Established survey of view maintenance problems and approaches; first-order baseline and maintenance taxonomy |
+| 2018-12-06: [Shared Arrangements, arXiv v1](https://arxiv.org/abs/1812.02639v1) | Reuse of indexed maintained state among concurrent dataflows; sharing and retention research |
+| 2022-03-30: [DBSP, arXiv v1](https://arxiv.org/abs/2203.16684v1) | Compositional incrementalization of rich query languages; semantic and compiler foundations |
+| 2023-03-15: [F-IVM, arXiv v1](https://arxiv.org/abs/2303.08583v1) | Factorized and higher-order maintenance with algebraic payloads; optional optimization research |
+
+Continue to use the source-specific limitations above and owning ADRs. For
+Rockstream disclosures, preserve the exact public revision/release, date
+evidence, technical mechanism and limitations; do not treat a private commit
+timestamp as proof of public availability. Research and public descriptions
+are not permission to copy expressive material, a patent license or a
+non-infringement conclusion. Claim interpretation and legal assessments belong
+in the process in the IP policy, not this public technical index.
