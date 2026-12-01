@@ -1,4 +1,4 @@
-use rock_algebra::{Plan, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinEngine, Limits};
 use std::collections::BTreeMap;
@@ -331,4 +331,40 @@ fn exhausted_input_work_and_bytes_are_retryable() {
         assert!(engine.apply(Epoch(0), &vec![], &vec![]).unwrap().is_empty());
         assert_eq!(engine.epoch(), Epoch(1));
     }
+}
+
+#[test]
+fn projected_inputs_and_self_join_are_explicitly_unsupported() {
+    let project = |input: Plan, key: u64, payload: u64, old_key: u64, old_payload: u64| {
+        Plan::project(
+            input,
+            vec![
+                Projection {
+                    id: FieldId(key),
+                    name: "key".into(),
+                    expr: Expr::Column(FieldId(old_key)),
+                },
+                Projection {
+                    id: FieldId(payload),
+                    name: "payload".into(),
+                    expr: Expr::Column(FieldId(old_payload)),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let input = Plan::source(RelationId(1), schema(1, 2));
+    let alias = project(input.clone(), 3, 4, 1, 2);
+    let self_join = Plan::inner_join(input, alias, vec![(FieldId(1), FieldId(3))]).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&self_join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let left = Plan::source(RelationId(1), schema(1, 2));
+    let right = project(Plan::source(RelationId(2), schema(3, 4)), 5, 6, 3, 4);
+    let join = Plan::inner_join(left, right, vec![(FieldId(1), FieldId(5))]).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
 }
