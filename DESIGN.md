@@ -57,7 +57,7 @@ The first stable release does not attempt general OLTP concurrency, arbitrary us
 - **G3a (first public single-node preview):** Real-world SQL—outer/semi/anti joins, `DISTINCT`, delete-safe `MIN`/`MAX`—online view lifecycle, PostgreSQL CDC and resumable subscriptions; Kafka source/sink qualifies independently when selected.
 - **G3b (independent IVM capabilities):** G3b-S same-group/cadence sharing; G3b-F eligible factorization; G3b-I independent consumer schedules, arbitrary-cut logical MVCC and online isolation; G3b-P evidence-triggered depth-one pipelining.
 - **G4 (distributed preview):** Multi-node execution, reader leases and grace-window GC, serving pools, cross-domain imports, distributed suspension, optional Embedded OpenRaft.
-- **G5 (independent track):** Advanced SQL/IVM features graduate individually without blocking G6.
+- **G5 (independent track):** Advanced SQL/IVM features graduate individually without blocking initial G6 profiles. Full PostgreSQL-compatible recursive SQL and durable recursive views are a committed subsequent product capability ([ADR 0017](docs/adr/0017-full-recursive-sql.md)); the P5.5 track starts after G1 and does not expand G1/G2/G3a scope.
 - **G6-S:** Complete single-node Object-Native production qualification after G3a plus selected capabilities, with no unconditional G4 dependency.
 - **G6-D:** Distributed production qualification after G4 plus selected capabilities. Both profiles require applicable security, resource, backup/restore, upgrade/rollback, 72-hour soak, v1 migration and two-partner economic evidence at the exact release candidate.
 
@@ -136,7 +136,7 @@ Separate input acceptance, input durability, computation, publication, historica
 
 **Logical MVCC** gives each relation/arrangement a computed upper `Cc`, durable published upper `Cp <= Cc`, inclusive earliest supported cut `S` and explicit cut coverage. A read at `C` includes epochs `e < C`. Initially only retained published interval boundaries are promised; G3b-I adds arbitrary cuts within its declared hot coverage window, reconstructed from protected state and history. Coverage gaps from an explicit repair are never hidden. Physical SlateDB checkpoints need not coincide with these logical cuts. Compaction must preserve intermediate results, including nonlinear operator outputs, at every promised cut. [ADR 0009](docs/adr/0009-logical-mvcc.md) states this contract and its limits.
 
-Start with scalar domain time and explicit dependency edges. Nested iteration time can be introduced for recursion after its progress and termination rules are qualified. Arbitrary multidimensional clocks are not a prerequisite for independent pipelines.
+Start with scalar domain time and explicit dependency edges. P5.5 introduces scoped feedback and nested iteration time only after the relevant progress, termination and resource rules are qualified. Recursive scopes compose with ordinary relational plans; internal iteration never advances external commit time. Preserve exact-parent recovery and atomic complete-result publication; arbitrary multidimensional clocks are not a prerequisite for independent pipelines. G4 need not implement recursion early, but its progress and ownership contracts must remain extensible to P5.5f without a second publication protocol.
 
 ### Domain assignment and cross-domain reads
 
