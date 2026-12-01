@@ -44,3 +44,7 @@ test = true
 [[example]]
 name = "avg_bigint_reference"
 test = true
+
+[[example]]
+name = "filtered_join_count_postgres"
+test = true
