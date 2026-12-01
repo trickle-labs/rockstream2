@@ -14,10 +14,7 @@ impl<'a> SumEngine<'a> {
                 if matches!(
                     input.node(),
                     Node::SumBigInt { .. } | Node::SumDecimal { .. }
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             _ => return Err(Error::UnsupportedPlan),
         }
         Ok(Self(CountEngine::new_inner(plan, limits, false)?))
