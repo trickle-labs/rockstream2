@@ -2,7 +2,8 @@
 use crate::{CountEngine, Error, Limits};
 use arrow_buffer::i256;
 use rock_algebra::{Node, Plan};
-use rock_core::{Epoch, RelationId, Row, scaled_numeric::ScaledNumeric};
+use rock_core::{Epoch, RelationId, Row, Value, scaled_numeric::ScaledNumeric};
+use std::cmp::Ordering;
 
 // For admitted BIGINT state, numerator has at most 15 base-10000 digits and
 // denominator at most 10. The threshold scans use at most 23 multiplies;
@@ -11,6 +12,85 @@ use rock_core::{Epoch, RelationId, Row, scaled_numeric::ScaledNumeric};
 // bounded number of fixed-width operations. Charge all four calls per group
 // before finalization; physical CPU and allocator qualification remain P2.5.
 pub(super) const FINALIZE_WORK: usize = 8192;
+
+/// An AVG output key whose identity preserves observable numeric representation.
+#[derive(Clone, Debug)]
+pub struct AvgRow(Row);
+impl AvgRow {
+    pub fn values(&self) -> &[Value] {
+        self.0.values()
+    }
+}
+impl PartialEq for AvgRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+impl Eq for AvgRow {}
+impl PartialOrd for AvgRow {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for AvgRow {
+    fn cmp(&self, other: &Self) -> Ordering {
+        representation_cmp(&self.0, &other.0)
+    }
+}
+fn representation_cmp(a: &Row, b: &Row) -> Ordering {
+    a.cmp(b).then_with(|| {
+        a.values()
+            .iter()
+            .zip(b.values())
+            .find_map(|(a, b)| match (a, b) {
+                (Value::Numeric(a), Value::Numeric(b)) => {
+                    let order = a
+                        .scale()
+                        .cmp(&b.scale())
+                        .then_with(|| a.coefficient().cmp(&b.coefficient()));
+                    (order != Ordering::Equal).then_some(order)
+                }
+                _ => None,
+            })
+            .unwrap_or(Ordering::Equal)
+    })
+}
+/// A borrowed AVG output row; copying into a materialized bag retains its identity.
+#[derive(Clone, Copy, Debug)]
+pub struct AvgRowRef<'a>(&'a Row);
+impl AvgRowRef<'_> {
+    pub fn values(&self) -> &[Value] {
+        self.0.values()
+    }
+    pub fn to_owned(self) -> AvgRow {
+        AvgRow(self.0.clone())
+    }
+}
+/// Complete-epoch AVG deltas with representation-aware row keys.
+#[derive(Clone, Copy, Debug)]
+pub struct AvgChanges<'a>(&'a [(Row, i64)]);
+impl PartialEq for AvgChanges<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(other.0)
+                .all(|((a, aw), (b, bw))| aw == bw && representation_cmp(a, b) == Ordering::Equal)
+    }
+}
+impl Eq for AvgChanges<'_> {}
+impl<'a> AvgChanges<'a> {
+    pub fn len(self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn iter(self) -> impl Iterator<Item = (AvgRowRef<'a>, i64)> + 'a {
+        self.0.iter().map(|(row, weight)| (AvgRowRef(row), *weight))
+    }
+}
 
 /// Direct-source BIGINT AVG; the initial output is Q(empty).
 pub struct AvgEngine<'a>(CountEngine<'a>);
@@ -24,8 +104,8 @@ impl<'a> AvgEngine<'a> {
     pub fn epoch(&self) -> Epoch {
         self.0.epoch()
     }
-    pub fn output(&self) -> &[(Row, i64)] {
-        self.0.output()
+    pub fn output(&self) -> AvgChanges<'_> {
+        AvgChanges(self.0.output())
     }
     #[allow(clippy::ptr_arg)]
     pub fn apply(
@@ -33,8 +113,8 @@ impl<'a> AvgEngine<'a> {
         epoch: Epoch,
         source: RelationId,
         changes: &Vec<(Row, i64)>,
-    ) -> Result<&[(Row, i64)], Error> {
-        self.0.apply(epoch, source, changes)
+    ) -> Result<AvgChanges<'_>, Error> {
+        self.0.apply(epoch, source, changes).map(AvgChanges)
     }
 }
 

@@ -3,7 +3,7 @@ use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     scaled_numeric::ScaledNumeric,
 };
-use rock_engine::{AvgEngine, CountEngine, Error, Limits, SumEngine};
+use rock_engine::{AvgChanges, AvgEngine, AvgRow, CountEngine, Error, Limits, SumEngine};
 use std::collections::BTreeMap;
 fn schema() -> Schema {
     Schema::new(vec![
@@ -57,14 +57,34 @@ fn numeric(coeff: i128, scale: i16) -> Value {
 fn out(p: &Plan, values: Vec<Value>) -> Row {
     Row::new(p.schema(), values).unwrap()
 }
-fn add(bag: &mut BTreeMap<Row, i64>, changes: &[(Row, i64)]) {
-    for (r, w) in changes {
-        *bag.entry(r.clone()).or_default() += w;
-    }
-    bag.retain(|_, w| *w != 0);
+fn snapshot(changes: AvgChanges<'_>) -> Vec<(AvgRow, i64)> {
+    changes
+        .iter()
+        .map(|(row, weight)| (row.to_owned(), weight))
+        .collect()
 }
-fn check(p: &Plan, bag: &BTreeMap<Row, i64>, input: Vec<(Row, i64)>, expected: BTreeMap<Row, i64>) {
-    assert_eq!(bag, &expected);
+fn add(bag: &mut BTreeMap<AvgRow, i64>, changes: AvgChanges<'_>) {
+    for (row, weight) in changes.iter() {
+        *bag.entry(row.to_owned()).or_default() += weight;
+    }
+    bag.retain(|_, weight| *weight != 0);
+}
+fn check(
+    p: &Plan,
+    bag: &BTreeMap<AvgRow, i64>,
+    input: Vec<(Row, i64)>,
+    expected: BTreeMap<Row, i64>,
+) {
+    let observed = bag
+        .iter()
+        .map(|(row, weight)| {
+            (
+                Row::new(p.schema(), row.values().to_vec()).unwrap(),
+                *weight,
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(observed, expected);
     assert_eq!(
         evaluate(
             p,
@@ -140,15 +160,17 @@ fn ungrouped_null_and_late_limit_retry() {
     let mut lim = limits();
     lim.output_rows = 1;
     let mut e = AvgEngine::new(&p, lim).unwrap();
-    let initial = vec![(out(&p, vec![Value::Null]), 1)];
-    assert_eq!(e.output(), initial);
+    let initial = snapshot(e.output());
+    assert_eq!(initial.len(), 1);
+    assert_eq!(initial[0].0.values(), &[Value::Null]);
+    assert_eq!(initial[0].1, 1);
     let input = row(Some(1), Some(5));
     assert_eq!(
         e.apply(Epoch(0), RelationId(1), &vec![(input.clone(), 1)]),
         Err(Error::OutputLimit)
     );
     assert_eq!(e.epoch(), Epoch(0));
-    assert_eq!(e.output(), initial);
+    assert_eq!(snapshot(e.output()), initial);
     assert!(
         e.apply(Epoch(0), RelationId(1), &vec![(row(None, None), 1)])
             .unwrap()
@@ -179,6 +201,7 @@ fn equal_values_with_different_display_scale_emit_replacement() {
     let k = 99_999_999i64;
     let changes = vec![(one, 9999 * (k - 1)), (two, k - 1)];
     let delta = e.apply(Epoch(1), RelationId(1), &changes).unwrap();
+    let delta: Vec<_> = delta.iter().collect();
     assert_eq!(delta.len(), 2);
     let [Value::Numeric(old)] = delta[0].0.values() else {
         panic!("old numeric")
@@ -301,6 +324,7 @@ fn widened_count_and_negative_tie() {
             ],
         )
         .unwrap();
+    let result: Vec<_> = result.iter().collect();
     let [Value::Numeric(value)] = result[1].0.values() else {
         panic!("numeric")
     };
@@ -331,13 +355,13 @@ fn work_limit_rejection_preserves_source_and_epoch() {
     let mut lim = limits();
     lim.work = lo - 1;
     let mut e = AvgEngine::new(&p, lim).unwrap();
-    let before = e.output().to_vec();
+    let before = snapshot(e.output());
     assert_eq!(
         e.apply(Epoch(0), RelationId(1), &vec![(input.clone(), 1)]),
         Err(Error::WorkLimit)
     );
     assert_eq!(e.epoch(), Epoch(0));
-    assert_eq!(e.output(), before);
+    assert_eq!(snapshot(e.output()), before);
     assert!(
         e.apply(Epoch(0), RelationId(1), &vec![])
             .unwrap()
@@ -388,4 +412,47 @@ fn avg_finalization_work_is_charged_before_commit() {
         lo
     };
     assert_eq!(threshold(true) - threshold(false), 4 * 8192);
+}
+
+#[test]
+fn materialized_output_preserves_equal_values_with_different_scales() {
+    let p = plan(false);
+    let mut engine = AvgEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    add(&mut bag, engine.output());
+    let one = row(None, Some(1));
+    let two = row(None, Some(2));
+    add(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(one.clone(), 9999), (two.clone(), 1)],
+            )
+            .unwrap(),
+    );
+    let old = bag.keys().next().unwrap().clone();
+    let k = 99_999_999i64;
+    add(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(1),
+                RelationId(1),
+                &vec![(one, 9999 * (k - 1)), (two, k - 1)],
+            )
+            .unwrap(),
+    );
+    assert_eq!(bag.len(), 1);
+    let new = bag.keys().next().unwrap();
+    let ([Value::Numeric(a)], [Value::Numeric(b)]) = (old.values(), new.values()) else {
+        panic!()
+    };
+    assert_eq!(a, b);
+    assert_ne!(&old, new);
+    assert_eq!(a.to_string(), "1.00010000000000000000");
+    assert_eq!(b.to_string(), "1.0001000000000000");
+    assert_eq!(b.scale(), 16);
+    assert_eq!(bag[new], 1);
 }
