@@ -253,19 +253,21 @@ fn multirow_histories_match_raw_expected_bags_at_every_cut() {
         let l = left_rows
             .iter()
             .zip(next_l.iter().zip(old_l))
-            .filter_map(|(row, (&new, old))| (new != old).then(|| (row.clone(), new - old)))
+            .filter(|(_, (new, old))| **new != *old)
+            .map(|(row, (&new, old))| (row.clone(), new - old))
             .collect::<Vec<_>>();
         let r = right_rows
             .iter()
             .zip(next_r.iter().zip(old_r))
-            .filter_map(|(row, (&new, old))| (new != old).then(|| (row.clone(), new - old)))
+            .filter(|(_, (new, old))| **new != *old)
+            .map(|(row, (&new, old))| (row.clone(), new - old))
             .collect::<Vec<_>>();
         let output = engine.apply(Epoch(cut as u64), &l, &r).unwrap();
         apply_output(&mut actual, output);
         let mut expected = BTreeMap::new();
-        for i in 0..2 {
-            for j in 0..2 {
-                let count = next_l[i] * next_r[j];
+        for (i, &left_count) in next_l.iter().enumerate().take(2) {
+            for (j, &right_count) in next_r.iter().enumerate().take(2) {
+                let count = left_count * right_count;
                 if count > 0 {
                     let row = Row::new(
                         plan.schema(),
