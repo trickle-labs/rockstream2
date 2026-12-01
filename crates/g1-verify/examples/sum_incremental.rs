@@ -109,6 +109,7 @@ fn transcript() -> Vec<String> {
         for (index, bag) in bags.iter().enumerate() {
             let mut records = Vec::new();
             for (row, weight) in bag {
+                assert!(*weight > 0, "complete bag multiplicity must be positive");
                 let record = row
                     .values()
                     .iter()
