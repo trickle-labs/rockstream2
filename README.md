@@ -20,6 +20,8 @@ Existing streaming databases typically force a painful trade-off between operati
 
 ## Start here
 
+For external contributors, start with [CONTRIBUTING.md](CONTRIBUTING.md) for the issue-first contribution process and development guidance.
+
 For coding agents, [AGENTS.md](AGENTS.md) is the mandatory entry point. It requires the four foundational policies below; detailed specifications and planning remain scoped to the task.
 
 | Foundational document | Purpose |
