@@ -196,6 +196,49 @@ if count_postgres[7].split(':', 2)[2] == count_postgres[11].split(':', 2)[2]:
     raise AssertionError('COUNT wrong-column negative control was not distinguishable')
 print('PostgreSQL original-SQL COUNT cuts and wrong-column control passed')
 
+# The exact SQL below is independently replayed against the incremental transcript.
+incremental_count_queries = [
+    'SELECT COUNT(amount) FROM orders',
+    'SELECT region, COUNT(amount) FROM orders GROUP BY region',
+]
+incremental_count_sql = ['CREATE TEMP TABLE orders (region text COLLATE "C", amount bigint, other bigint);']
+for cut in range(4):
+    if cut == 1:
+        incremental_count_sql.append("INSERT INTO orders VALUES ('A',2,NULL),('A',2,NULL),('A',NULL,9),(NULL,NULL,8),('B',4,NULL);")
+    elif cut == 2:
+        incremental_count_sql.extend([
+            "DELETE FROM orders WHERE ctid = (SELECT ctid FROM orders WHERE region='A' AND amount=2 LIMIT 1);",
+            "DELETE FROM orders WHERE region IS NULL;",
+            "INSERT INTO orders VALUES ('B',NULL,7);",
+        ])
+    elif cut == 3:
+        incremental_count_sql.append('DELETE FROM orders;')
+    for index, query in enumerate(incremental_count_queries):
+        columns = '(n)' if index == 0 else '(region,n)'
+        encoded = "'I' || n::text" if index == 0 else "(CASE WHEN region IS NULL THEN 'N' ELSE 'T' || region END) || '|I' || n::text"
+        incremental_count_sql.append(
+            f"SELECT '{index}:{cut}:' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
+            f"FROM (SELECT {encoded} AS record FROM ({query}) AS result{columns}) AS encoded;"
+        )
+    if cut == 1:
+        incremental_count_sql.append("SELECT 'wrong:' || count(other)::text FROM orders;")
+incremental_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(incremental_count_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+wrong = incremental_count_pg.pop(4)
+if wrong != 'wrong:2' or incremental_count_pg[2] != '0:1:I3':
+    raise AssertionError('incremental COUNT wrong-column control was not distinguishable')
+incremental_count = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+# PostgreSQL emits cut-major order; the Rust transcript is query-major.
+incremental_count_pg.sort()
+if incremental_count != incremental_count_pg:
+    raise AssertionError(f'incremental COUNT SQL mismatch: engine={incremental_count!r}, postgres={incremental_count_pg!r}')
+print('PostgreSQL original-SQL incremental COUNT cuts and wrong-column control passed')
+
 # Compare the original SQL directly, without deriving it from the bound plan.
 join_observed = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_reference'],
