@@ -171,3 +171,73 @@ fn wide_nonnull_count_and_admission_errors() {
         Err(EvaluationError::InvalidMultiplicity)
     );
 }
+
+#[test]
+fn negative_fraction_and_leading_digit_scale_boundary() {
+    let p = plan(false);
+    for (values, expected, scale) in [
+        (
+            vec![(row(Some(1), Some(-1)), 1), (row(Some(2), Some(0)), 2)],
+            "-0.33333333333333333333",
+            20,
+        ),
+        (
+            vec![(row(Some(1), Some(1)), 9999), (row(Some(2), Some(2)), 1)],
+            "1.00010000000000000000",
+            20,
+        ),
+        (
+            vec![(row(Some(1), Some(2)), 10000)],
+            "2.0000000000000000",
+            16,
+        ),
+        (
+            vec![(row(Some(1), Some(2)), 1), (row(Some(2), Some(-2)), 1)],
+            "0.00000000000000000000",
+            20,
+        ),
+    ] {
+        let result = evaluate(&p, &Sources::from([(RelationId(1), values)]), limits()).unwrap();
+        let [Value::Numeric(value)] = result.keys().next().unwrap().values() else {
+            panic!()
+        };
+        assert_eq!(value.scale(), scale);
+        assert_eq!(value.to_string(), expected);
+    }
+}
+
+#[test]
+fn avg_finalization_work_is_precharged() {
+    let avg = plan(false);
+    let sum = Plan::sum_bigint(
+        Plan::source(RelationId(1), schema()),
+        vec![],
+        FieldId(2),
+        FieldId(3),
+        "sum".into(),
+    )
+    .unwrap();
+    let src = Sources::from([(RelationId(1), vec![(row(Some(1), Some(7)), 1)])]);
+    let threshold = |p: &Plan| {
+        let mut lo = 0usize;
+        let mut hi = limits().work;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut bound = limits();
+            bound.work = mid;
+            if evaluate(p, &src, bound).is_ok() {
+                hi = mid
+            } else {
+                lo = mid + 1
+            }
+        }
+        lo
+    };
+    let sum_work = threshold(&sum);
+    let avg_work = threshold(&avg);
+    assert_eq!(avg_work - sum_work, 4096);
+    let mut bound = limits();
+    bound.work = avg_work - 1;
+    assert_eq!(evaluate(&avg, &src, bound), Err(EvaluationError::WorkLimit));
+    assert!(evaluate(&sum, &src, bound).is_ok());
+}
