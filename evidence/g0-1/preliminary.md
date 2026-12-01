@@ -157,7 +157,7 @@ in ADR 0011 are evidence-only relative to `c258891`; re-run CI on the resulting
 PR head and again on the actual integration revision. A green earlier commit or
 synthetic merge cannot qualify a later source revision. Human review of the
 completed milestone remains separate. For G0, the owner-directed procedure in
-the [development workflow](../../docs/design/development-workflow.md#3-risk-based-required-checks)
+the [development workflow](../../DEVELOPMENT.md#3-risk-based-required-checks)
 uses independent review and observed required CI without claiming branch
 enforcement. The workflow retains its separate protection requirement or
 reviewed maintainer decision for G1 and later.
