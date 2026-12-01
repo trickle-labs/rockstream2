@@ -361,7 +361,7 @@ fn rejected_output_and_bad_preimages_are_atomic_and_retryable() {
 }
 
 #[test]
-fn unsupported_expressions_and_initial_output_limits_reject() {
+fn count_expression_and_initial_output_limits() {
     let expression = Expr::Add(
         Box::new(Expr::Column(FieldId(2))),
         Box::new(Expr::Literal {
@@ -377,10 +377,18 @@ fn unsupported_expressions_and_initial_output_limits_reject() {
         "count".into(),
     )
     .unwrap();
-    assert!(matches!(
-        CountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = CountEngine::new(&p, limits()).unwrap();
+    let changes = engine
+        .apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(row(Some("A"), Some(1)), 1), (row(Some("A"), None), 1)],
+        )
+        .unwrap();
+    assert_eq!(
+        changes.iter().cloned().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([(result(&p, None, 0), -1), (result(&p, None, 1), 1)])
+    );
     let p = plan(false, false);
     let mut bounds = limits();
     bounds.output_rows = 0;

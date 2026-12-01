@@ -604,7 +604,7 @@ fn projected_avg_rejects_computation_and_preserves_display_scale() {
     assert_eq!(a.scale(), 16);
     assert_eq!(a.to_string(), "1.0001000000000000");
     assert_eq!(a.scale(), b.scale());
-    assert_eq!(a.coefficient(), b.coefficient());
+    assert_eq!(a.try_coefficient(), b.try_coefficient());
 }
 
 #[test]
@@ -739,7 +739,7 @@ fn dropped_avg_group_keys_keep_colliding_display_representations() {
                     panic!("expected repeated AVG");
                 };
                 assert_eq!(a.scale(), b.scale());
-                assert_eq!(a.coefficient(), b.coefficient());
+                assert_eq!(a.try_coefficient(), b.try_coefficient());
                 (a.to_string(), *w)
             })
             .collect::<BTreeMap<_, _>>()
