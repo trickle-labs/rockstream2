@@ -110,7 +110,26 @@ fn grouped_null_retraction_and_atomic_invalid_retry() {
             (out(&p, vec![Value::Null, Value::Null]), 1),
         ]),
     );
+    let scaled = e
+        .output()
+        .iter()
+        .find_map(|(row, _)| match row.values() {
+            [Value::BigInt(1), Value::Numeric(value)] => Some(value),
+            _ => None,
+        })
+        .expect("numeric group");
+    assert_eq!(scaled.scale(), 2);
+    assert_eq!(scaled.to_string(), "2.46");
     let previous = e.output().to_vec();
+    let wrong = row(DecimalType::new(8, 3).unwrap(), Some(1), Some(123));
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(wrong, 1)]),
+        Err(Error::InvalidRow(rock_core::RowError::WrongType(FieldId(
+            2
+        ))))
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), previous);
     assert_eq!(
         e.apply(Epoch(1), RelationId(1), &vec![(a.clone(), -3)]),
         Err(Error::InvalidMultiplicity)
