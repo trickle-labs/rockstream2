@@ -435,3 +435,43 @@ decimal_sum_reference = subprocess.run(
 if len(decimal_sum_pg) != 9 or decimal_sum_reference != [line for i, line in enumerate(decimal_sum_pg) if i % 3 != 2] or any(decimal_sum_pg[i] == decimal_sum_pg[i + 1] for i in [1, 4, 7]):
     raise AssertionError(f'DECIMAL SUM cuts or wrong-column control failed: reference={decimal_sum_reference!r}, postgres={decimal_sum_pg!r}')
 print('PostgreSQL original-SQL DECIMAL SUM cuts and wrong-column controls passed')
+
+# Incremental grouped DECIMAL SUM uses the exact bound SQL and repeated keys.
+decimal_incremental_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_sum_incremental', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_decimal_incremental = 'SELECT SUM(other), g, g FROM items GROUP BY g'
+def decimal_incremental_cut(index, cut, query):
+    return (f"SELECT '{index}:{cut}:' || COALESCE(string_agg(COALESCE('I' || total::text, 'N') || ':' || g::text || ':' || g2::text || ':' || w::text, ',' ORDER BY g), '') "
+            f'FROM (SELECT total,g,g2,count(*) AS w FROM ({query}) AS result(total,g,g2) GROUP BY total,g,g2) AS bag;')
+decimal_incremental_commands = []
+for index, (precision, scale, amount, other) in enumerate([
+    (8, 2, '1.23', '4.56'),
+    (1, -1000, '1e1000', '2e1000'),
+    (1, 1000, '1e-1000', '2e-1000'),
+]):
+    delete_one = f"DO $$ BEGIN DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE amount={amount} LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing decimal preimage'; END IF; END $$;"
+    decimal_incremental_commands.extend([
+        f'CREATE TEMP TABLE items (g bigint, amount numeric({precision},{scale}), other numeric({precision},{scale}));',
+        decimal_incremental_cut(index, 0, decimal_incremental_query),
+        f'INSERT INTO items VALUES (1,{amount},{other}),(1,{amount},{other}),(1,NULL,{other});',
+        decimal_incremental_cut(index, 1, decimal_incremental_query),
+        decimal_incremental_cut(index, 1, wrong_decimal_incremental),
+        delete_one, decimal_incremental_cut(index, 2, decimal_incremental_query),
+        delete_one, decimal_incremental_cut(index, 3, decimal_incremental_query),
+        "DO $$ BEGIN DELETE FROM items WHERE amount IS NULL; IF NOT FOUND THEN RAISE EXCEPTION 'missing NULL preimage'; END IF; END $$;",
+        decimal_incremental_cut(index, 4, decimal_incremental_query),
+        'DROP TABLE items;',
+    ])
+decimal_incremental_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(decimal_incremental_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+decimal_incremental_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_sum_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(decimal_incremental_pg) != 18 or decimal_incremental_engine != [line for i, line in enumerate(decimal_incremental_pg) if i % 6 != 2] or any(decimal_incremental_pg[i] == decimal_incremental_pg[i + 1] for i in [1, 7, 13]):
+    raise AssertionError(f'DECIMAL incremental SUM mismatch or wrong-column control: engine={decimal_incremental_engine!r}, postgres={decimal_incremental_pg!r}')
+print('PostgreSQL original-SQL incremental DECIMAL SUM cuts and wrong-column controls passed')
