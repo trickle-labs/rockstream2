@@ -177,3 +177,50 @@ fn bound_join_count_remains_unsupported_by_direct_count_runtime() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn bound_count_projection_preserves_decimal_groups_and_nulls() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(3, -2).unwrap();
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let p = bind(
+        "SELECT COUNT(v), g FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        input.clone(),
+    )
+    .unwrap();
+    let value = |n| Value::Decimal(Decimal::new(ty, n).unwrap());
+    let a = Row::new(&input, vec![value(-2), value(1)]).unwrap();
+    let null = Row::new(&input, vec![value(-2), Value::Null]).unwrap();
+    let out = |n| Row::new(p.schema(), vec![Value::BigInt(n), value(-2)]).unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 2), (null, 1)])
+            .unwrap(),
+        &[(out(2), 1)]
+    );
+    let changes = e.apply(Epoch(1), RelationId(1), &vec![(a, -2)]).unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        changes
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        std::collections::BTreeMap::from([(out(0), 1), (out(2), -1)])
+    );
+}
