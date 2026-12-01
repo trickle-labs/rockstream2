@@ -5,7 +5,7 @@
 ## 1. The smallest exceptional Rockstream
 
 Build toward the ultimate cloud-native IVM through a narrow, production-worthy first product: exact durable SQL results, one binary with zero external coordination dependencies, economical object-backed state and fast qualified warm reads. Shared and factorized maintenance, independent serving and distributed scale remain goals; their adoption follows real workload requirements and evidence ([ADR 0013](../adr/0013-minimum-mechanisms-and-independent-qualification.md)). The [implementation plan](implementation-plan.md) is the single roadmap authority; this is a summary. Build **step by step**:
-- **G0 foundation:** `G0.1` workspace/CI/oracle and a new independently reviewed `G0.4` native semantic/progress/ownership feasibility verdict satisfy the foundation dependency; complete the [pre-G1 baseline refresh (#148)](implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) before starting G1. Historical inconclusive evidence remains unchanged.
+- **G0 foundation:** `G0.1` workspace/CI/oracle and a new independently reviewed `G0.4` native semantic/progress/ownership feasibility verdict satisfy the foundation dependency; the [pre-G1 baseline refresh (#148)](implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) was completed before G1. Historical inconclusive evidence remains unchanged.
 - **G0 durability physics:** `G0.2` storage probe and `G0.3` Quint model run in parallel with G1 and unlock G2. The timebox bounds scope, not delivery date.
 - **G1:** Pure in-memory semantic kernel with independent PostgreSQL/batch oracle verification.
 - **G2 (developer preview):** Single-node durable MVP—one binary, 5-minute local quickstart, standard `pgwire` clients, single-node object-store durability, crash recovery, view-level fault quarantine, and warm in-process reads.
@@ -85,7 +85,7 @@ Do not extend the throwaway native spike into a production allocator or runtime 
 
 ## 4. Start with three parallel lanes (WIP ≤ 3)
 
-Start immediately after design approval with three clean, non-overlapping lanes (one issue per lane):
+The initial G0 plan used three clean, non-overlapping lanes:
 
 | Lane | First issue | Unblocks |
 | --- | --- | --- |
@@ -93,4 +93,4 @@ Start immediately after design approval with three clean, non-overlapping lanes 
 | **Lane B** | **G0.2** — Silo tests and bounded Azure SlateDB integration | G2 together with G0.3 |
 | **Lane C** | **G0.3** — Concise Quint model | G2 together with G0.2 |
 
-G1 starts after the foundation lane passes under the revised, independently reviewed criteria and the owner-selected #148 dependency refresh is accepted and integrated. The refresh is maintenance, not a new gate or permission to bypass integration policy. G2 starts when the durability-physics lane passes; it records and qualifies the applicable storage, metadata and runtime choices before the durable-preview claim; P2.5 must close the selected profile’s physical resource gaps before a G2 preview is published. Keep design-partner engagement parallel; do not make G1 wait for storage physics or launch another speculative design phase. Existing inconclusive verdicts and local probe evidence retain their recorded limits; this sequence promotes no gate.
+G1 starts after the foundation lane passes under the revised, independently reviewed criteria and the owner-selected #148 maintenance prerequisite (now integrated). Use the current [integration procedure](../design/development-workflow.md#3-risk-based-required-checks). G2 starts when the durability-physics lane passes; it records and qualifies the applicable storage, metadata and runtime choices before the durable-preview claim; P2.5 must close the selected profile’s physical resource gaps before a G2 preview is published. Keep design-partner engagement parallel; do not make G1 wait for storage physics or launch another speculative design phase. Existing inconclusive verdicts and local probe evidence retain their recorded limits; this sequence promotes no gate.
