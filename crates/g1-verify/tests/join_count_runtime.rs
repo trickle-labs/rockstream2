@@ -1,0 +1,184 @@
+//! SQL-bound join COUNT through the atomic incremental runtime.
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_engine::{Error, JoinCountEngine, Limits};
+use rock_sql::{Relation, bind_join};
+fn schema() -> Schema {
+    Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap()
+}
+fn row(s: &Schema, id: Option<i64>, v: Option<i64>) -> Row {
+    Row::new(
+        s,
+        vec![
+            id.map_or(Value::Null, Value::BigInt),
+            v.map_or(Value::Null, Value::BigInt),
+        ],
+    )
+    .unwrap()
+}
+fn limits() -> Limits {
+    Limits {
+        input_rows: 32,
+        state_rows: 64,
+        output_rows: 32,
+        bytes: 2_000_000,
+        work: 50_000_000,
+    }
+}
+#[test]
+fn grouped_join_count_accumulates_exact_raw_deltas_and_retries() {
+    let s = schema();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let p = bind_join(
+        "SELECT COUNT(r.v), l.id FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
+        &relations,
+    )
+    .unwrap();
+    let out = |n, id| Row::new(p.schema(), vec![Value::BigInt(n), Value::BigInt(id)]).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty());
+    let l = row(&s, Some(5), Some(11));
+    let r = row(&s, Some(5), Some(29));
+    let rn = row(&s, Some(5), None);
+    let no_key = row(&s, None, Some(77));
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(l.clone(), 2), (no_key, 1)],
+            &vec![(r.clone(), 3), (rn.clone(), 1)]
+        )
+        .unwrap(),
+        &[(out(6, 5), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(row(&s, Some(99), None), -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l.clone(), -1)], &vec![(r.clone(), -1)])
+            .unwrap(),
+        &[(out(6, 5), -1), (out(2, 5), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![], &vec![(r, -2)]).unwrap(),
+        &[(out(2, 5), -1), (out(0, 5), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(3), &vec![(l, -1)], &vec![(rn, -1)]).unwrap(),
+        &[(out(0, 5), -1)]
+    );
+}
+#[test]
+fn ungrouped_join_count_starts_at_zero_and_rolls_back_late_overflow() {
+    let s = schema();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id",
+        &relations,
+    )
+    .unwrap();
+    let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(e.output(), &[(out(0), 1)]);
+    let l = row(&s, Some(1), Some(1));
+    let l2 = row(&s, Some(1), Some(2));
+    let r = row(&s, Some(1), Some(1));
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(l.clone(), 1)],
+            &vec![(r.clone(), i64::MAX)]
+        )
+        .unwrap(),
+        &[(out(0), -1), (out(i64::MAX), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l2.clone(), 1)], &vec![]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(l, -1), (l2, 1)],
+            &vec![(r, -(i64::MAX - 1))]
+        )
+        .unwrap(),
+        &[(out(i64::MAX), -1), (out(1), 1)]
+    );
+}
+#[test]
+fn key_dropping_and_self_join_stay_unsupported() {
+    let s = schema();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
+        &relations,
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let single = [Relation {
+        name: "lefts",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM lefts l JOIN lefts r ON l.id = r.id",
+        &single,
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
