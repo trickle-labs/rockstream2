@@ -1,8 +1,8 @@
 //! Same-descriptor decimal grouping through direct and joined COUNT.
 use rock_algebra::{Expr, Plan};
 use rock_core::decimal::{Decimal, DecimalType};
-use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{CountEngine, JoinCountEngine, Limits};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
+use rock_engine::{CountEngine, Error, JoinCountEngine, Limits};
 fn limits() -> Limits {
     Limits {
         input_rows: 16,
@@ -50,6 +50,16 @@ fn direct_count_groups_decimal_values_and_counts_nulls() {
             .unwrap(),
         &[(out(2), 1)]
     );
+    let other = DecimalType::new(3, -1).unwrap();
+    let mut wrong_fields = schema.fields().to_vec();
+    wrong_fields[0].data_type = LogicalType::Decimal(other);
+    let wrong_schema = Schema::new(wrong_fields).unwrap();
+    let wrong = Row::new(&wrong_schema, vec![decimal(other, -2), Value::Null]).unwrap();
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(wrong, 1)]),
+        Err(Error::InvalidRow(RowError::WrongType(FieldId(1))))
+    );
+    assert_eq!(e.epoch(), Epoch(1));
     assert_eq!(
         e.apply(Epoch(1), RelationId(1), &vec![(x, -2)]).unwrap(),
         &[(out(2), -1), (out(0), 1)]
