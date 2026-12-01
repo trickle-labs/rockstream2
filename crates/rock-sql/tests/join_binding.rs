@@ -290,3 +290,31 @@ fn ungrouped_join_count_empty_returns_zero() {
         )]))
     );
 }
+
+#[test]
+fn grouped_count_self_join_multiplies_weights_and_excludes_null_keys() {
+    let s = schema(1);
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(7),
+        schema: &s,
+    }];
+    let plan = bind_join(
+        "SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id",
+        &relations,
+    )
+    .unwrap();
+    let sources = Sources::from([(
+        RelationId(7),
+        vec![
+            (row(&s, Some(5), 11), 2),
+            (row(&s, Some(5), 29), 3),
+            (row(&s, None, 77), 4),
+        ],
+    )]);
+    let expected = Row::new(plan.schema(), vec![Value::BigInt(5), Value::BigInt(25)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([(expected, 1)]))
+    );
+}
