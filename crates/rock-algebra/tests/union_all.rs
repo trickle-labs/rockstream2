@@ -378,6 +378,24 @@ fn sum_descendants_keep_source_identity_and_numeric_union_fails_closed() {
         Plan::union_all(first.clone(), first.clone()),
         Err(PlanError::IncompatibleUnion)
     );
+    let decimal = schema(
+        1,
+        "v",
+        true,
+        LogicalType::Decimal(rock_core::decimal::DecimalType::new(8, 2).unwrap()),
+    );
+    let decimal_sum = Plan::sum_decimal(
+        Plan::source(RelationId(2), decimal),
+        vec![],
+        FieldId(1),
+        FieldId(2),
+        "sum".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::union_all(decimal_sum.clone(), decimal_sum),
+        Err(PlanError::IncompatibleUnion)
+    );
     let discard = |p| {
         Plan::project(
             p,
