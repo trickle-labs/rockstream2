@@ -331,3 +331,158 @@ fn count_above_join_remains_unsupported() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn renamed_inputs_compose_with_top_level_filter_and_projection_atomically() {
+    let input = schema(1, 2);
+    let rename = |source, key, value| {
+        Plan::project(
+            Plan::source(RelationId(source), input.clone()),
+            vec![
+                Projection {
+                    id: FieldId(key),
+                    name: "key".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(value),
+                    name: "value".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let joined = Plan::inner_join(
+        rename(1, 11, 12),
+        rename(2, 21, 22),
+        vec![(FieldId(11), FieldId(21))],
+    )
+    .unwrap();
+    let filtered = Plan::filter(
+        joined,
+        Expr::Greater(Box::new(Expr::Column(FieldId(12))), Box::new(literal(0))),
+    )
+    .unwrap();
+    let p = Plan::project(
+        filtered,
+        vec![Projection {
+            id: FieldId(30),
+            name: "result".into(),
+            expr: Expr::Add(Box::new(Expr::Column(FieldId(22))), Box::new(literal(1))),
+        }],
+    )
+    .unwrap();
+    let l = row(&input, 7, Some(2));
+    let null = row(&input, 7, None);
+    let r = row(&input, 7, Some(5));
+    let bad = row(&input, 7, Some(i64::MAX));
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    apply_delta(
+        &mut observed,
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(l.clone(), 2), (null.clone(), 1)],
+                &vec![(r.clone(), 3)],
+            )
+            .unwrap(),
+    );
+    check(
+        &p,
+        Sources::from([
+            (RelationId(1), vec![(l.clone(), 2), (null.clone(), 1)]),
+            (RelationId(2), vec![(r.clone(), 3)]),
+        ]),
+        &observed,
+        BTreeMap::from([(output(&p, Some(6)), 6)]),
+    );
+    let before = observed.clone();
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(l.clone(), 1)], &vec![(bad, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(observed, before);
+    apply_delta(
+        &mut observed,
+        engine
+            .apply(Epoch(1), &vec![(l.clone(), 1)], &vec![(r.clone(), -1)])
+            .unwrap(),
+    );
+    check(
+        &p,
+        Sources::from([
+            (RelationId(1), vec![(l.clone(), 3), (null.clone(), 1)]),
+            (RelationId(2), vec![(r.clone(), 2)]),
+        ]),
+        &observed,
+        BTreeMap::from([(output(&p, Some(6)), 6)]),
+    );
+    apply_delta(
+        &mut observed,
+        engine
+            .apply(Epoch(2), &vec![(l, -3), (null, -1)], &vec![(r, -2)])
+            .unwrap(),
+    );
+    check(
+        &p,
+        Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+        &observed,
+        BTreeMap::new(),
+    );
+}
+
+#[test]
+fn composed_join_accounts_for_renamed_input_plan_storage() {
+    let input = schema(1, 2);
+    let mut large_name = String::with_capacity(100_000);
+    large_name.push('k');
+    let left = Plan::project(
+        Plan::source(RelationId(1), input.clone()),
+        vec![
+            Projection {
+                id: FieldId(11),
+                name: large_name,
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(12),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let right = Plan::project(
+        Plan::source(RelationId(2), input),
+        vec![
+            Projection {
+                id: FieldId(21),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(22),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let join = Plan::inner_join(left, right, vec![(FieldId(11), FieldId(21))]).unwrap();
+    let p = Plan::project(
+        join,
+        vec![Projection {
+            id: FieldId(30),
+            name: "result".into(),
+            expr: Expr::Column(FieldId(22)),
+        }],
+    )
+    .unwrap();
+    let mut bounds = limits();
+    bounds.bytes = 50_000;
+    assert!(matches!(JoinEngine::new(&p, bounds), Err(Error::ByteLimit)));
+    assert!(JoinEngine::new(&p, limits()).is_ok());
+}
