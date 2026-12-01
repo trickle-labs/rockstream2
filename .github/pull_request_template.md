@@ -1,6 +1,6 @@
 ## Change and risk
 
-<!-- Link the issue (Refs for partial work, Closes only when acceptance is complete). Explain the observable change, affected contract/invariants, risk tier and blast radius. Link existing scope rather than copying it. For applicable safety/resource changes, identify enforcement, controlled failure, accounting/limits and independent evidence. Note compatibility, rollback or RockStyle departures when relevant. -->
+<!-- Link the issue (Refs for partial work, Closes only when acceptance is complete). Explain the observable change, affected contract/invariants, risk tier and blast radius. Link the owning policy/contract sections and applicable RockStyle constraints; reuse existing scope rather than copying it. For applicable safety/resource changes, identify enforcement, controlled failure, accounting/limits and independent evidence. Note compatibility, rollback or RockStyle departures when relevant. -->
 
 ## Evidence
 
@@ -8,4 +8,4 @@
 
 ## Integration
 
-<!-- Independent reviewer records identity, findings, exact reviewed and tested integration revision/parents, applicable successful checks and requested scope here or in the review thread. Link affected contract/ledger/capability updates and follow-up only where relevant. No self-approval; merge is not qualification. -->
+<!-- Independent reviewer checks the actual diff and evidence against applicable policies (not a read receipt), then records identity, findings, exact reviewed and tested integration revision/parents, applicable successful checks and requested scope here or in the review thread. Link affected contract/ledger/capability updates and follow-up only where relevant. No self-approval; merge is not qualification. -->

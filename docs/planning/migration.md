@@ -81,7 +81,7 @@ named test IDs and independent expected results before accepting a port.
 
 Retain donor tests even when their implementation is replaced. A rejected or
 inapplicable test needs an explicit semantic reason and replacement coverage,
-not silent deletion. The [verification architecture](../design/testing-and-verification.md)
+not silent deletion. The [verification architecture](../../VERIFICATION.md)
 defines the independent three-way comparison required for every migrated capability.
 
 ## 2. Inventory before building
