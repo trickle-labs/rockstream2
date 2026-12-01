@@ -94,20 +94,6 @@ fn bound_grouped_count_reorders_columns_and_preserves_null_groups() {
         ]
     );
 }
-#[test]
-fn input_filter_is_explicitly_unsupported() {
-    let p = bind(
-        "SELECT g, COUNT(*) FROM t WHERE v > 1 GROUP BY g",
-        "t",
-        RelationId(1),
-        schema(),
-    )
-    .unwrap();
-    assert!(matches!(
-        CountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
-}
 
 #[test]
 fn dropped_group_keys_consolidate_and_retry() {
@@ -443,4 +429,122 @@ fn sql_bound_sum_is_only_admitted_by_sum_engine() {
         panic!()
     };
     assert!(SumEngine::new(input, limits()).is_ok());
+}
+
+#[test]
+fn bound_filtered_count_validates_excluded_source_rows_and_retries() {
+    let p = bind(
+        "SELECT g, COUNT(*) FROM t WHERE v > 1 GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let pass = row(Some(1), Some(2));
+    let no = row(Some(1), Some(0));
+    let null = row(None, None);
+    let out = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(pass.clone(), 2), (no.clone(), 1), (null.clone(), 1)]
+        )
+        .unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no.clone(), -2), (pass.clone(), -1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out.clone(), 1)]);
+    let new = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no, -1), (null, -1), (pass, -1)]
+        )
+        .unwrap(),
+        &[(out, -1), (new, 1)]
+    );
+}
+
+#[test]
+fn filtered_key_dropping_consolidates_and_rolls_back() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate};
+    use std::collections::BTreeMap;
+    let p = bind(
+        "SELECT COUNT(v) FROM t WHERE v > 1 GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.output_rows = 1;
+    let mut e = CountEngine::new(&p, bound).unwrap();
+    let a = row(Some(1), Some(2));
+    let b = row(Some(2), Some(2));
+    let no = row(Some(1), Some(0));
+    let null = row(None, None);
+    let input = vec![
+        (a.clone(), 1),
+        (b.clone(), 1),
+        (no.clone(), 1),
+        (null.clone(), 1),
+    ];
+    let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &input).unwrap(),
+        &[(out(1), 2)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), input)]),
+            ReferenceLimits {
+                work: 1_000_000,
+                rows: 1000,
+                bytes: 1_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(out(1), 2)])
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no.clone(), -2), (a.clone(), -1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out(1), 2)]);
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a.clone(), 1)]),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out(1), 2)]);
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no, -1), (null, -1), (a, -1)]
+        )
+        .unwrap(),
+        &[(out(1), -1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(b, -1)]).unwrap(),
+        &[(out(1), -1)]
+    );
 }

@@ -3,7 +3,7 @@ use crate::join::{
     Arrangement, Key, Prepared, RESULT_NODE, Stored, charge_probe, charge_result_probe, commit,
     key_bytes, prepare,
 };
-use crate::{Budget, Change, Error, Limits, clone_value, consolidate};
+use crate::{Budget, Change, Error, Limits, clone_value, consolidate, expression, inspect_expr};
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::numeric::checked_weighted_sum;
@@ -61,6 +61,7 @@ pub struct CountEngine<'a> {
     collapsing: bool,
     source: RelationId,
     schema: &'a Schema,
+    predicate: Option<&'a Expr>,
     indices: Vec<usize>,
     counted: Option<usize>,
     sum_mode: bool,
@@ -108,14 +109,34 @@ impl<'a> CountEngine<'a> {
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
-        let source = match input.node() {
-            Node::Source(source) => *source,
-            Node::InnerJoin { .. } if allow_join => RelationId(0),
-            _ => return Err(Error::UnsupportedPlan),
-        };
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
+        };
+        let (source, predicate) = match input.node() {
+            Node::Source(source) => (*source, None),
+            Node::InnerJoin { .. } if allow_join => (RelationId(0), None),
+            Node::Filter {
+                input: source,
+                predicate,
+            } if !allow_join && !sum_mode => {
+                let Node::Source(id) = source.node() else {
+                    return Err(Error::UnsupportedPlan);
+                };
+                budget.bytes(size_of::<Plan>())?;
+                budget.work(
+                    source
+                        .schema()
+                        .fields()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+                budget.bytes(source.schema().allocated_bytes().ok_or(Error::ByteLimit)?)?;
+                inspect_expr(predicate, &mut budget, 0)?;
+                (*id, Some(predicate))
+            }
+            _ => return Err(Error::UnsupportedPlan),
         };
         let mut projection = Vec::new();
         let mut collapsing = false;
@@ -248,6 +269,7 @@ impl<'a> CountEngine<'a> {
             collapsing,
             source,
             schema: input.schema(),
+            predicate,
             indices,
             counted,
             sum_mode,
@@ -362,6 +384,11 @@ impl<'a> CountEngine<'a> {
         let mut groups: Vec<GroupChange> = Vec::new();
         budget.reserve(&mut groups, prepared.len())?;
         for item in &prepared {
+            if let Some(predicate) = self.predicate
+                && expression(predicate, self.schema, &item.row, budget, 0)? != Value::Boolean(true)
+            {
+                continue;
+            }
             let mut index = None;
             for (i, group) in groups.iter().enumerate() {
                 charge_group(budget, &item.key)?;
