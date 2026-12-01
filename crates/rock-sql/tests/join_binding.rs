@@ -168,6 +168,14 @@ fn names_and_unsupported_join_shapes_fail_closed() {
             "SELECT * FROM lefts l JOIN rights r ON l.id = r.id",
             BindError::Unsupported,
         ),
+        (
+            "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.value",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::Unsupported,
+        ),
     ];
     for (sql, error) in cases {
         assert_eq!(bind_join(sql, &relations), Err(error), "{sql}");
