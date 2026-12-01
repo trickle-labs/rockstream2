@@ -126,6 +126,8 @@ Keep the existing W1-G fixture, independent expectations, fast commands and nega
 
 ## 5. G2: durable single-node vertical slice
 
+Under [ADR 0016](../adr/0016-kubernetes-production-deployment.md), deliver the standalone local quickstart, one OCI image and a minimal Helm chart on a named conformant Kubernetes test cluster. Use standard Kubernetes APIs and a configurable, qualified object-store endpoint; no proprietary cloud service or separate orchestration runtime. Run the P2.7 lifecycle smoke through the actual chart in addition to the existing direct-process tests. Preserve the existing G0/G1 sequencing and all G2 correctness and resource obligations.
+
 | Work ID | Deliverable | Dependencies | Acceptance |
 | --- | --- | --- | --- |
 | P2.1 | Durable input log, bounded PK admission index, and idempotency | G0.2, G0.3, P1.1 | Acknowledgement survives crash; conflicting preimages rejected against accepted state; expired sequences never readmitted; keyed direct-DML PK image index uses the selected layout with bounded accepted-head state and zero-double-apply recovery after `SIGKILL` (hybrid candidate: checkpoint + input-log overlay, metadata checkpoint registration before trimming, and hard overlay-cap backpressure); evaluate upstream checkpoint and fenced-open mechanisms for the chosen PK-index layout; use owned transaction bytes where beneficial without weakening atomic apply |
@@ -231,6 +233,8 @@ G4 requires G3a and only the G3b capabilities the distributed profile actually u
 A first release can promote one useful subset, such as integer outer joins or Top-K, ahead of advanced research. Preserve the API capability matrix when doing so. Recursion cannot be declared general because insert-only reachability works. Approximate algorithms and user-defined aggregates need their own semantic contracts.
 
 ## 10. G6: production qualification by profile
+
+Kubernetes is the sole supported production deployment platform ([ADR 0016](../adr/0016-kubernetes-production-deployment.md)). Qualify the actual versioned OCI image, Helm chart, rendered manifests, named Kubernetes version/configuration and storage backend as part of P6.1–P6.6, including install, readiness, explicit drain/stop, safe replacement, node loss, upgrades/rollback, restore, resource enforcement and eligible scale-to-zero/wake. A single-node chart must not allow overlapping serving on uncertain predecessor termination. G4 extends the same chart/image with the distributed roles and independently scalable pools when their runtime contracts qualify. Kubernetes APIs do not replace Rockstream's ownership fences or authoritative object metadata; do not claim all Kubernetes distributions or storage implementations are qualified by one run.
 
 **G6-S** qualifies the single-node Object-Native product after G3a and its selected capabilities. **G6-D** qualifies a distributed product after G4 and its selected capabilities. Both apply the same P6.1–P6.6 assurance obligations to the exact release candidate; no automatic inheritance from a preview or another profile. A single owner does not promise uninterrupted service during owner loss. Freeze its availability and recovery envelope before comparing economics.
 

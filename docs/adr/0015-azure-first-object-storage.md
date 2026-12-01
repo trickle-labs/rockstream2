@@ -1,6 +1,6 @@
 # ADR 0015: Silo development and bounded Azure integration
 
-**Status:** Updated by owner direction for G0, 2026-11-30. This restages the G0.2 scope in earlier ADRs; it does not qualify a production provider or choose a storage layout.
+**Status:** Updated by owner direction for G0, 2026-11-30. This restages the G0.2 scope in earlier ADRs; it does not qualify a production provider or choose a storage layout. [ADR 0016](0016-kubernetes-production-deployment.md) clarifies that this is scoped test evidence only, not a preferred production vendor, and does not reopen or waive the historical G0.2 obligations.
 
 ## Decision
 
