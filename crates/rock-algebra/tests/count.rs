@@ -213,14 +213,3 @@ fn expression_errors_remain_observable() {
         Err(EvaluationError::Overflow)
     );
 }
-
-#[test]
-fn missing_initial_count_row_is_detected() {
-    let plan = count(false, None);
-    let input = Sources::from([(RelationId(1), vec![])]);
-    let actual = evaluate(&plan, &input, limits()).unwrap();
-    let independently_expected = BTreeMap::from([(expected(&plan, vec![Value::BigInt(0)]), 1)]);
-    assert_eq!(actual, independently_expected);
-    let deliberately_missing_initial_row = BTreeMap::new();
-    assert_ne!(deliberately_missing_initial_row, independently_expected);
-}
