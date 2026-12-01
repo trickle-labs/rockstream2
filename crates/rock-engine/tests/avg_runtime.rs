@@ -456,3 +456,70 @@ fn materialized_output_preserves_equal_values_with_different_scales() {
     assert_eq!(b.scale(), 16);
     assert_eq!(bag[new], 1);
 }
+
+#[test]
+fn avg_handles_narrow_group_and_payload_with_retry() {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::SmallInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "payload".into(),
+            data_type: LogicalType::Integer,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let p = Plan::avg_bigint(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![FieldId(1)],
+        FieldId(2),
+        FieldId(4),
+        "avg".into(),
+    )
+    .unwrap();
+    let input = Row::new(
+        &schema,
+        vec![
+            Value::SmallInt(i16::MIN),
+            Value::BigInt(2),
+            Value::Integer(i32::MAX),
+        ],
+    )
+    .unwrap();
+    let mut e = AvgEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    add(
+        &mut bag,
+        e.apply(Epoch(0), RelationId(1), &vec![(input.clone(), 2)])
+            .unwrap(),
+    );
+    assert_eq!(bag.len(), 1);
+    let [Value::SmallInt(group), Value::Numeric(value)] = bag.keys().next().unwrap().values()
+    else {
+        panic!("AVG output")
+    };
+    assert_eq!(*group, i16::MIN);
+    assert_eq!(value.to_string(), "2.0000000000000000");
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(input.clone(), -3)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    add(
+        &mut bag,
+        e.apply(Epoch(1), RelationId(1), &vec![(input, -2)])
+            .unwrap(),
+    );
+    assert!(bag.is_empty());
+}
