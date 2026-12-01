@@ -185,6 +185,12 @@ pub enum Node {
         groups: Vec<FieldId>,
         field: FieldId,
     },
+    /// COUNT(*) and DECIMAL SUM over the same direct-source join and groups.
+    CountSumDecimal {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        field: FieldId,
+    },
     InnerJoin {
         left: Box<Plan>,
         right: Box<Plan>,
@@ -305,6 +311,88 @@ impl Plan {
                 input: Box::new(input),
                 groups,
                 expr,
+            },
+        })
+    }
+
+    /// COUNT(*) and DECIMAL SUM over the same direct-source join and groups.
+    pub fn count_sum_decimal(
+        input: Self,
+        groups: Vec<FieldId>,
+        field: FieldId,
+        count_id: FieldId,
+        count_name: String,
+        sum_id: FieldId,
+        sum_name: String,
+    ) -> Result<Self, PlanError> {
+        let Node::InnerJoin { left, right, .. } = input.node() else {
+            return Err(PlanError::WrongExpressionType);
+        };
+        if !matches!(left.node(), Node::Source(_)) || !matches!(right.node(), Node::Source(_)) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        if !matches!(
+            Expr::Column(field).descriptor(&input.schema)?.0,
+            LogicalType::Decimal(_)
+        ) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let count = Self::count(input, groups, None, count_id, count_name)?;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let field_count = count
+            .schema
+            .fields()
+            .len()
+            .checked_add(1)
+            .ok_or(PlanError::ResourceLimit)?;
+        let name_bytes = count
+            .schema
+            .fields()
+            .iter()
+            .try_fold(sum_name.capacity(), |bytes, field| {
+                bytes.checked_add(field.name.capacity())
+            })
+            .ok_or(PlanError::ResourceLimit)?;
+        let within_limit = |capacity: usize| {
+            capacity
+                .checked_mul(std::mem::size_of::<Field>())
+                .and_then(|bytes| bytes.checked_add(name_bytes))
+                .is_some_and(|bytes| bytes <= MAX_BYTES)
+        };
+        if !within_limit(field_count) {
+            return Err(PlanError::ResourceLimit);
+        }
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(field_count)
+            .map_err(|_| PlanError::ResourceLimit)?;
+        if !within_limit(fields.capacity()) {
+            return Err(PlanError::ResourceLimit);
+        }
+        fields.extend(count.schema.fields().iter().cloned());
+        fields.push(Field {
+            id: sum_id,
+            name: sum_name,
+            data_type: LogicalType::Numeric,
+            nullable: true,
+        });
+        let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
+        if schema
+            .allocated_bytes()
+            .is_none_or(|bytes| bytes > MAX_BYTES)
+        {
+            return Err(PlanError::ResourceLimit);
+        }
+        let Node::Count { input, groups, .. } = count.node else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema,
+            depth: count.depth,
+            node: Node::CountSumDecimal {
+                input,
+                groups,
+                field,
             },
         })
     }
@@ -480,6 +568,7 @@ impl Plan {
                 | Node::Count { input, .. }
                 | Node::SumBigInt { input, .. }
                 | Node::SumDecimal { input, .. }
+                | Node::CountSumDecimal { input, .. }
                 | Node::AvgBigInt { input, .. } => pending.push((input, depth + 1)),
                 Node::InnerJoin { left, right, .. } => {
                     pending.push((left, depth + 1));
@@ -558,6 +647,8 @@ pub enum EvaluationError {
     RowLimit,
     ByteLimit,
     Allocation,
+    RepresentationCollision,
+    UnsupportedRepresentationPlan,
 }
 
 /// Cumulative evaluation budgets for reference-owned work and allocations.
@@ -643,13 +734,18 @@ impl Budget {
     }
 
     fn row_bytes(&mut self, row: &Row) -> Result<usize, EvaluationError> {
+        Ok(self.row_metadata(row)?.0)
+    }
+
+    fn row_metadata(&mut self, row: &Row) -> Result<(usize, bool), EvaluationError> {
         self.work(
             row.values()
                 .len()
                 .checked_add(1)
                 .ok_or(EvaluationError::WorkLimit)?,
         )?;
-        row.allocated_bytes().ok_or(EvaluationError::ByteLimit)
+        row.allocated_bytes_and_numeric()
+            .ok_or(EvaluationError::ByteLimit)
     }
 
     fn clone_row(&mut self, row: &Row) -> Result<Row, EvaluationError> {
@@ -748,6 +844,90 @@ fn add(
     Ok(())
 }
 
+fn representation_cmp(a: &Row, b: &Row) -> std::cmp::Ordering {
+    a.cmp(b).then_with(|| {
+        a.values()
+            .iter()
+            .zip(b.values())
+            .find_map(|(a, b)| match (a, b) {
+                (Value::Numeric(a), Value::Numeric(b)) => {
+                    let cmp = a.scale().cmp(&b.scale());
+                    (cmp != std::cmp::Ordering::Equal).then_some(cmp)
+                }
+                _ => None,
+            })
+            .unwrap_or(std::cmp::Ordering::Equal)
+    })
+}
+
+/// A reference row whose ordering preserves NUMERIC display-scale identity.
+#[derive(Clone, Debug)]
+pub struct RepresentationRow(Row);
+impl RepresentationRow {
+    pub fn values(&self) -> &[Value] {
+        self.0.values()
+    }
+}
+impl PartialEq for RepresentationRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+impl Eq for RepresentationRow {}
+impl PartialOrd for RepresentationRow {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for RepresentationRow {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        representation_cmp(&self.0, &other.0)
+    }
+}
+
+fn representation_probe(
+    budget: &mut Budget,
+    existing: usize,
+    row: &Row,
+    bytes: usize,
+) -> Result<(), EvaluationError> {
+    budget.work(row.values().len())?;
+    let numeric =
+        rock_core::numeric_comparison_work(row.values()).ok_or(EvaluationError::WorkLimit)?;
+    let per_probe = bytes
+        .checked_add(numeric)
+        .and_then(|v| v.checked_add(row.values().len()))
+        .and_then(|v| v.checked_add(2))
+        .ok_or(EvaluationError::WorkLimit)?;
+    budget.work(
+        existing
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(per_probe))
+            .ok_or(EvaluationError::WorkLimit)?,
+    )
+}
+
+fn add_checked(
+    wide: &mut BTreeMap<Row, i128>,
+    row: Row,
+    count: i128,
+    budget: &mut Budget,
+) -> Result<(), EvaluationError> {
+    let (bytes, numeric) = budget.row_metadata(&row)?;
+    if numeric {
+        representation_probe(budget, wide.len(), &row, bytes)?;
+        if let Some((old, _)) = wide.get_key_value(&row)
+            && representation_cmp(old, &row) != std::cmp::Ordering::Equal
+        {
+            return Err(EvaluationError::RepresentationCollision);
+        }
+    }
+    budget.entry(wide.len(), bytes, &row)?;
+    let value = wide.entry(row).or_default();
+    *value = value.checked_add(count).ok_or(EvaluationError::Overflow)?;
+    Ok(())
+}
+
 // PostgreSQL's base-10000 normalized leading digit and weight for nonnegative
 // scale-zero integers. A zero has weight and first digit zero.
 fn avg_leading(mut value: NumericInteger) -> Result<(i32, i128), EvaluationError> {
@@ -818,6 +998,100 @@ pub fn evaluate(
     evaluate_node(plan, sources, &mut Budget { remaining: limits }, 0)
 }
 
+/// Evaluate direct BIGINT AVG and column-only projection chains without losing
+/// distinct NUMERIC display scales. Other shapes fail closed.
+pub fn evaluate_avg_representations(
+    plan: &Plan,
+    sources: &Sources,
+    limits: ReferenceLimits,
+) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
+    fn eval(
+        plan: &Plan,
+        sources: &Sources,
+        budget: &mut Budget,
+        depth: usize,
+    ) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
+        if depth >= 128 {
+            return Err(EvaluationError::WorkLimit);
+        }
+        budget.work(1)?;
+        match plan.node() {
+            Node::AvgBigInt { .. } => {
+                let rows = evaluate_node(plan, sources, budget, depth + 1)?;
+                let mut output = BTreeMap::new();
+                for (row, count) in rows {
+                    let bytes = budget.row_bytes(&row)?;
+                    budget.entry(output.len(), bytes, &row)?;
+                    budget.work(
+                        output
+                            .len()
+                            .checked_add(2)
+                            .and_then(|n| n.checked_mul(row.values().len().checked_add(1)?))
+                            .ok_or(EvaluationError::WorkLimit)?,
+                    )?;
+                    output.insert(RepresentationRow(row), count);
+                }
+                Ok(output)
+            }
+            Node::Project { input, expressions } => {
+                budget.work(expressions.len())?;
+                if expressions
+                    .iter()
+                    .any(|p| !matches!(p.expr, Expr::Column(_)))
+                {
+                    return Err(EvaluationError::UnsupportedRepresentationPlan);
+                }
+                let rows = eval(input, sources, budget, depth + 1)?;
+                let mut wide: BTreeMap<RepresentationRow, i128> = BTreeMap::new();
+                for (row, count) in rows {
+                    let mut values = budget.values(expressions.len())?;
+                    for projection in expressions {
+                        values.push(expression(
+                            &projection.expr,
+                            &input.schema,
+                            &row.0,
+                            budget,
+                            0,
+                        )?);
+                    }
+                    let row = Row::new(&plan.schema, values).expect("validated projection");
+                    let bytes = budget.row_bytes(&row)?;
+                    budget.entry(wide.len(), bytes, &row)?;
+                    budget.work(
+                        wide.len()
+                            .checked_add(2)
+                            .and_then(|n| n.checked_mul(row.values().len().checked_add(1)?))
+                            .ok_or(EvaluationError::WorkLimit)?,
+                    )?;
+                    let count_out = wide.entry(RepresentationRow(row)).or_default();
+                    *count_out = count_out
+                        .checked_add(i128::from(count))
+                        .ok_or(EvaluationError::Overflow)?;
+                }
+                let mut output = BTreeMap::new();
+                for (row, count) in wide {
+                    let bytes = budget.row_bytes(&row.0)?;
+                    budget.entry(output.len(), bytes, &row.0)?;
+                    budget.work(
+                        output
+                            .len()
+                            .checked_add(2)
+                            .and_then(|n| n.checked_mul(row.values().len().checked_add(1)?))
+                            .ok_or(EvaluationError::WorkLimit)?,
+                    )?;
+                    output.insert(
+                        row,
+                        i64::try_from(count).map_err(|_| EvaluationError::Overflow)?,
+                    );
+                }
+                Ok(output)
+            }
+            _ => Err(EvaluationError::UnsupportedRepresentationPlan),
+        }
+    }
+    eval(plan, sources, &mut Budget { remaining: limits }, 0)
+}
+
 fn evaluate_node(
     plan: &Plan,
     sources: &Sources,
@@ -849,7 +1123,7 @@ fn evaluate_node(
             for (row, count) in rows {
                 if *count != 0 {
                     let copy = budget.clone_row(row)?;
-                    add(&mut wide, copy, i128::from(*count), budget)?;
+                    add_checked(&mut wide, copy, i128::from(*count), budget)?;
                 }
             }
             finish(wide, budget)
@@ -882,7 +1156,7 @@ fn evaluate_node(
                 }
                 let row = Row::new(&plan.schema, values)
                     .expect("validated projection must match its schema");
-                add(&mut wide, row, i128::from(count), budget)?;
+                add_checked(&mut wide, row, i128::from(count), budget)?;
             }
             finish(wide, budget)
         }
@@ -937,6 +1211,100 @@ fn evaluate_node(
                 }
                 values.push(Value::BigInt(count));
                 let row = Row::new(&plan.schema, values).expect("validated count result");
+                let bytes = budget.row_bytes(&row)?;
+                budget.entry(output.len(), bytes, &row)?;
+                output.insert(row, 1);
+            }
+            Ok(output)
+        }
+        Node::CountSumDecimal {
+            input,
+            groups,
+            field,
+        } => {
+            // A successful COUNT(*) bounds every group's nonnegative support by
+            // i64::MAX, so its DECIMAL coefficient sum is strictly below 2^190.
+            // Join evaluation validates both sources before multiplying rows.
+            let rows = evaluate_node(input, sources, budget, depth + 1)?;
+            budget.work(input.schema.fields().len())?;
+            let index = input
+                .schema
+                .fields()
+                .iter()
+                .position(|f| f.id == *field)
+                .expect("validated decimal field");
+            let LogicalType::Decimal(ty) = input.schema.fields()[index].data_type else {
+                unreachable!("validated decimal type")
+            };
+            let mut grouped: BTreeMap<Row, (i64, NumericInteger, bool)> = BTreeMap::new();
+            if groups.is_empty() {
+                let mut values = budget.values(2)?;
+                values.push(Value::BigInt(0));
+                values.push(Value::Null);
+                let key = Row::new(&plan.schema, values).expect("validated aggregate schema");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(0, bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<(i64, NumericInteger, bool)>())?;
+                grouped.insert(key, (0, NumericInteger::ZERO, false));
+            }
+            for (row, weight) in rows {
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(2)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for id in groups {
+                    budget.work(input.schema.fields().len())?;
+                    let i = input
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *id)
+                        .expect("validated group field");
+                    values.push(budget.clone_value(&row.values()[i])?);
+                }
+                values.push(Value::BigInt(0));
+                values.push(Value::Null);
+                let key = Row::new(&plan.schema, values).expect("validated aggregate schema");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(grouped.len(), bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<(i64, NumericInteger, bool)>())?;
+                let group = grouped
+                    .entry(key)
+                    .or_insert((0, NumericInteger::ZERO, false));
+                group.0 = group
+                    .0
+                    .checked_add(weight)
+                    .ok_or(EvaluationError::Overflow)?;
+                if let Value::Decimal(value) = row.values()[index] {
+                    let term = NumericInteger::from(value.coefficient())
+                        .checked_mul(NumericInteger::from(weight))
+                        .ok_or(EvaluationError::Overflow)?;
+                    group.1 = group.1.checked_add(term).ok_or(EvaluationError::Overflow)?;
+                    group.2 = true;
+                }
+            }
+            let mut output = BTreeMap::new();
+            for (key, (count, sum, nonnull)) in grouped {
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(2)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for value in &key.values()[..groups.len()] {
+                    values.push(budget.clone_value(value)?);
+                }
+                values.push(Value::BigInt(count));
+                values.push(if nonnull {
+                    Value::Numeric(
+                        ScaledNumeric::new(sum, ty.scale()).expect("validated decimal scale"),
+                    )
+                } else {
+                    Value::Null
+                });
+                let row = Row::new(&plan.schema, values).expect("validated aggregate output");
                 let bytes = budget.row_bytes(&row)?;
                 budget.entry(output.len(), bytes, &row)?;
                 output.insert(row, 1);
@@ -1171,6 +1539,36 @@ mod avg_bound_tests {
 mod owned_numeric_tests {
     use super::*;
     use rock_core::{Field, LogicalType};
+    #[test]
+    fn collision_probe_is_precharged_for_narrow_against_wide() {
+        let mut limbs = vec![0; 10];
+        limbs[9] = 1;
+        let wide = Value::Numeric(ScaledNumeric::try_from_limbs(&limbs, false, 81).unwrap());
+        let narrow = Value::Numeric(ScaledNumeric::new(NumericInteger::from(1), 0).unwrap());
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let wide = Row::new(&schema, vec![wide]).unwrap();
+        let narrow = Row::new(&schema, vec![narrow]).unwrap();
+        let mut limits = ReferenceLimits {
+            work: 1_000_000,
+            rows: 100,
+            bytes: 1_000_000,
+        };
+        let mut unchecked = BTreeMap::from([(wide.clone(), 1)]);
+        let mut baseline = Budget { remaining: limits };
+        add(&mut unchecked, narrow.clone(), 1, &mut baseline).unwrap();
+        limits.work -= baseline.remaining.work;
+        let mut checked = BTreeMap::from([(wide, 1)]);
+        assert_eq!(
+            add_checked(&mut checked, narrow, 1, &mut Budget { remaining: limits }),
+            Err(EvaluationError::WorkLimit)
+        );
+    }
     #[test]
     fn wide_value_and_row_clone_admit_backing_before_copy() {
         let mut limbs = vec![0; 112];
