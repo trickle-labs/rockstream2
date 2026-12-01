@@ -287,6 +287,8 @@ Protect evidence against accidental overwrite and include checksums. For agent-l
 
 ## 10. Release gates and regression policy
 
+For both production profiles, [ADR 0016](../adr/0016-kubernetes-production-deployment.md) requires qualification through the actual Kubernetes installation: pin the image digest, chart and values, rendered manifests, Kubernetes version/configuration, object-store API/backend/configuration, resource limits and activation mode. Verify ordinary install, authenticated ready serving, graceful drain, restart and cache loss, abrupt pod/node loss, uncertain predecessor termination (single-node replacement must fail closed), competing activation, health/readiness behavior, upgrades/rollback, restore and eligible scale-to-zero/wake. Add distributed pool scaling and placement failures only to the applicable distributed profile. Observe exact public SQL results and authoritative state with existing independent checks; a Ready pod or successful Helm command is not a correctness verdict. Preserve real-backend fault and economic evidence, including Kubernetes and storage costs. Record the exact supported platform envelope rather than claiming every conformant cluster is automatically qualified.
+
 G6-S and G6-D are instances of the same production qualification contract. G6-S follows G3a and selected capabilities without waiting for G4 or all of G3b. G6-D additionally requires the distributed profile’s G4 evidence. Every production candidate must provide:
 
 - Exact public-path semantic, transaction, acknowledgement, pin/GC and crash/recovery evidence on the qualified real provider, including loss of every local file and stale-owner return.
