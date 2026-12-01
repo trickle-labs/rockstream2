@@ -1,5 +1,6 @@
 //! Shared logical values and identities for the in-memory semantic kernel.
 
+pub mod decimal;
 pub mod numeric;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
