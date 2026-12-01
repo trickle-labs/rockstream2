@@ -40,3 +40,7 @@ test = true
 [[example]]
 name = "self_join_different"
 test = true
+
+[[example]]
+name = "join_pg_histories"
+test = true

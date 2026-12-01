@@ -435,3 +435,41 @@ decimal_sum_reference = subprocess.run(
 if len(decimal_sum_pg) != 9 or decimal_sum_reference != [line for i, line in enumerate(decimal_sum_pg) if i % 3 != 2] or any(decimal_sum_pg[i] == decimal_sum_pg[i + 1] for i in [1, 4, 7]):
     raise AssertionError(f'DECIMAL SUM cuts or wrong-column control failed: reference={decimal_sum_reference!r}, postgres={decimal_sum_pg!r}')
 print('PostgreSQL original-SQL DECIMAL SUM cuts and wrong-column controls passed')
+
+# Deterministic two-source snapshots, compared with the original join SQL.
+# The fixture is shared input only; PostgreSQL calculates each complete bag.
+join_history_query = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id'
+join_history_wrong = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.value'
+join_history_cuts = [{ 'L': [], 'R': [] } for _ in range(9)]
+for line in (root / 'fixtures/g1-join-pg/snapshots.csv').read_text().splitlines():
+    if not line or line.startswith('#'):
+        continue
+    cut, side, key, value, weight = line.split(',')
+    assert side in ('L', 'R') and 0 < int(cut) < 9 and int(weight) > 0
+    key_sql = 'NULL' if key == 'N' else str(int(key))
+    join_history_cuts[int(cut)][side].extend([(key_sql, int(value))] * int(weight))
+def join_history_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a,b), '') "
+            f'FROM (SELECT a,b,count(*) AS n FROM ({query}) AS result(a,b) GROUP BY a,b) AS bag;')
+join_history_sql = ['CREATE TEMP TABLE lefts (id bigint, value bigint);', 'CREATE TEMP TABLE rights (id bigint, value bigint);']
+for cut, snapshot in enumerate(join_history_cuts):
+    join_history_sql.append('BEGIN; DELETE FROM lefts; DELETE FROM rights;')
+    for side, table in [('L', 'lefts'), ('R', 'rights')]:
+        if snapshot[side]:
+            values = ','.join(f'({key},{value})' for key, value in snapshot[side])
+            join_history_sql.append(f'INSERT INTO {table} VALUES {values};')
+    join_history_sql.append('COMMIT;')
+    join_history_sql.append(join_history_cut(cut, join_history_query))
+    if cut == 1:
+        join_history_sql.append(join_history_cut('wrong', join_history_wrong))
+join_history_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(join_history_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+join_history_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_pg_histories'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(join_history_pg) != 10 or join_history_pg[2] != 'wrong|' or join_history_pg[1] != '1|10:100:6' or join_history_engine != join_history_pg[:2] + join_history_pg[3:]:
+    raise AssertionError(f'join history mismatch or wrong-key control failed: engine={join_history_engine!r}, postgres={join_history_pg!r}')
+print('PostgreSQL seeded two-source join cuts and wrong-key control passed')
