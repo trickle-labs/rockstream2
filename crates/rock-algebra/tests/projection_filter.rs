@@ -1,0 +1,265 @@
+//! P1.2, #142. INV-01: independently specified complete-bag expectations for
+//! typed source, filter and projection. The batch interpreter owns no engine
+//! state. SQL binding, delta execution and full G1 operators remain uncovered.
+
+use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources, evaluate};
+use rock_core::{Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
+use std::collections::BTreeMap;
+
+fn source_schema() -> Schema {
+    Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "region".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap()
+}
+
+fn source() -> Plan {
+    Plan::source(RelationId(7), source_schema())
+}
+
+fn col(id: u64) -> Expr {
+    Expr::Column(FieldId(id))
+}
+
+fn int(n: i64) -> Expr {
+    Expr::Literal {
+        value: Value::BigInt(n),
+        data_type: LogicalType::BigInt,
+    }
+}
+
+fn plus(left: Expr, right: Expr) -> Expr {
+    Expr::Add(Box::new(left), Box::new(right))
+}
+
+fn greater(left: Expr, right: Expr) -> Expr {
+    Expr::Greater(Box::new(left), Box::new(right))
+}
+
+fn project(id: u64, expr: Expr) -> Projection {
+    Projection {
+        id: FieldId(id),
+        name: format!("c{id}"),
+        expr,
+    }
+}
+
+fn row(schema: &Schema, values: Vec<Value>) -> Row {
+    Row::new(schema, values).unwrap()
+}
+
+#[test]
+fn typed_plan_rejects_unbound_mismatched_and_duplicate_fields() {
+    assert_eq!(
+        Plan::filter(source(), col(1)),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert_eq!(
+        Plan::filter(source(), col(99)),
+        Err(PlanError::UnknownField(FieldId(99)))
+    );
+    assert_eq!(
+        Plan::filter(source(), greater(col(1), int(2))),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert_eq!(
+        Plan::project(source(), vec![project(4, col(1)), project(4, col(2))]),
+        Err(PlanError::DuplicateOutput(FieldId(4)))
+    );
+    let bad = Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::BigInt,
+    };
+    assert_eq!(
+        Plan::project(source(), vec![project(4, bad)]),
+        Err(PlanError::InvalidLiteral)
+    );
+    let equal = Expr::Equal(Box::new(col(1)), Box::new(col(2)));
+    assert_eq!(
+        Plan::filter(source(), equal),
+        Err(PlanError::WrongExpressionType)
+    );
+}
+
+#[test]
+fn filter_null_projection_and_duplicates_match_the_complete_bag() {
+    let source_schema = source_schema();
+    let plan = Plan::project(
+        Plan::filter(source(), greater(col(2), int(0))).unwrap(),
+        vec![project(11, col(1)), project(12, plus(col(2), int(1)))],
+    )
+    .unwrap();
+    assert_eq!(
+        plan.schema().fields()[0].data_type,
+        LogicalType::BinaryUtf8V1
+    );
+    assert!(plan.schema().fields()[1].nullable);
+    let inputs = [
+        (vec![Value::Text("A".into()), Value::BigInt(2)], 2),
+        (vec![Value::Text("A".into()), Value::BigInt(2)], 1),
+        (vec![Value::Text("A".into()), Value::Null], 1),
+        (vec![Value::Text("B".into()), Value::BigInt(-1)], 1),
+    ];
+    let sources = BTreeMap::from([(
+        RelationId(7),
+        inputs
+            .into_iter()
+            .map(|(values, count)| (row(&source_schema, values), count))
+            .collect(),
+    )]);
+    let expected = BTreeMap::from([(
+        row(
+            plan.schema(),
+            vec![Value::Text("A".into()), Value::BigInt(3)],
+        ),
+        3,
+    )]);
+    assert_eq!(evaluate(&plan, &sources), Ok(expected));
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), vec![])])),
+        Ok(BTreeMap::new())
+    );
+}
+
+#[test]
+fn projection_consolidates_collisions_and_preserves_errors() {
+    let input = source_schema();
+    let plan = Plan::project(source(), vec![project(11, col(1))]).unwrap();
+    let rows = vec![
+        (
+            row(&input, vec![Value::Text("A".into()), Value::BigInt(1)]),
+            2,
+        ),
+        (
+            row(&input, vec![Value::Text("A".into()), Value::BigInt(2)]),
+            3,
+        ),
+    ];
+    let expected = BTreeMap::from([(row(plan.schema(), vec![Value::Text("A".into())]), 5)]);
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), rows)])),
+        Ok(expected)
+    );
+    let plan = Plan::project(source(), vec![project(11, plus(col(2), int(1)))]).unwrap();
+    let values = vec![Value::Text("A".into()), Value::BigInt(i64::MAX)];
+    let overflow = BTreeMap::from([(RelationId(7), vec![(row(&input, values), 1)])]);
+    assert_eq!(evaluate(&plan, &overflow), Err(EvaluationError::Overflow));
+    let null = BTreeMap::from([(
+        RelationId(7),
+        vec![(row(&input, vec![Value::Text("A".into()), Value::Null]), 1)],
+    )]);
+    let expected = BTreeMap::from([(row(plan.schema(), vec![Value::Null]), 1)]);
+    assert_eq!(evaluate(&plan, &null), Ok(expected));
+}
+
+#[test]
+fn source_admission_rejects_wrong_schema_negative_and_overflow() {
+    let source = source();
+    assert_eq!(
+        evaluate(&source, &Sources::new()),
+        Err(EvaluationError::MissingSource(RelationId(7)))
+    );
+    let input = source_schema();
+    let input_row = row(&input, vec![Value::Text("A".into()), Value::BigInt(1)]);
+    assert_eq!(
+        evaluate(
+            &source,
+            &BTreeMap::from([(RelationId(7), vec![(input_row.clone(), -1)])])
+        ),
+        Err(EvaluationError::InvalidMultiplicity)
+    );
+    assert_eq!(
+        evaluate(
+            &source,
+            &BTreeMap::from([(
+                RelationId(7),
+                vec![(input_row.clone(), i64::MAX), (input_row, 1)]
+            )])
+        ),
+        Err(EvaluationError::Overflow)
+    );
+    let other = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let wrong = row(&other, vec![Value::BigInt(1)]);
+    assert_eq!(
+        evaluate(
+            &source,
+            &BTreeMap::from([(RelationId(7), vec![(wrong, 1)])])
+        ),
+        Err(EvaluationError::InvalidRow(RowError::Arity {
+            expected: 2,
+            actual: 1
+        }))
+    );
+}
+
+#[test]
+fn filtered_rows_do_not_evaluate_failing_projection() {
+    let input = source_schema();
+    let plan = Plan::project(
+        Plan::filter(source(), greater(int(0), col(2))).unwrap(),
+        vec![project(11, plus(col(2), int(1)))],
+    )
+    .unwrap();
+    let rows = vec![
+        (
+            row(
+                &input,
+                vec![Value::Text("A".into()), Value::BigInt(i64::MAX)],
+            ),
+            1,
+        ),
+        (
+            row(&input, vec![Value::Text("B".into()), Value::BigInt(-2)]),
+            1,
+        ),
+    ];
+    let expected = BTreeMap::from([(row(plan.schema(), vec![Value::BigInt(-1)]), 1)]);
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), rows)])),
+        Ok(expected)
+    );
+}
+
+#[test]
+fn equality_returns_unknown_for_null_and_projection_to_zero_columns_keeps_rows() {
+    let input = source_schema();
+    let predicate = Expr::Equal(Box::new(col(2)), Box::new(int(3)));
+    let plan = Plan::project(Plan::filter(source(), predicate).unwrap(), vec![]).unwrap();
+    let rows = vec![
+        (
+            row(&input, vec![Value::Text("A".into()), Value::BigInt(3)]),
+            2,
+        ),
+        (
+            row(&input, vec![Value::Text("B".into()), Value::BigInt(3)]),
+            1,
+        ),
+        (row(&input, vec![Value::Text("C".into()), Value::Null]), 4),
+        (
+            row(&input, vec![Value::Text("D".into()), Value::BigInt(4)]),
+            1,
+        ),
+    ];
+    let expected = BTreeMap::from([(row(plan.schema(), vec![]), 3)]);
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), rows)])),
+        Ok(expected)
+    );
+}
