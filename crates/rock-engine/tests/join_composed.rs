@@ -322,3 +322,12 @@ fn rejects_join_with_non_source_input() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn count_above_join_remains_unsupported() {
+    let counted = Plan::count(plan(0), vec![], None, FieldId(99), "count".into()).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&counted, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
