@@ -71,6 +71,7 @@ pub struct JoinEngine<'a> {
     state_rows: usize,
     state_bytes: usize,
     pub(super) plan_bytes: usize,
+    pub(super) plan_work: usize,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
@@ -159,6 +160,7 @@ impl<'a> JoinEngine<'a> {
             state_rows: 0,
             state_bytes: 0,
             plan_bytes: limits.bytes - budget.remaining_bytes,
+            plan_work: limits.work - budget.remaining_work,
             output: Vec::new(),
             output_bytes: 0,
         })

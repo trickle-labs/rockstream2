@@ -25,6 +25,10 @@ impl<'a> JoinCountEngine<'a> {
                 .bytes
                 .checked_sub(join.plan_bytes)
                 .ok_or(Error::ByteLimit)?,
+            work: limits
+                .work
+                .checked_sub(join.plan_work)
+                .ok_or(Error::WorkLimit)?,
             ..limits
         };
         let count = CountEngine::new_inner(plan, count_limits, true)?;
@@ -68,5 +72,47 @@ impl<'a> JoinCountEngine<'a> {
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
         Ok(self.count.output())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rock_core::{Field, FieldId, LogicalType, Schema};
+    #[test]
+    fn construction_shares_the_work_limit() {
+        let schema = |id| {
+            Schema::new(vec![Field {
+                id: FieldId(id),
+                name: "k".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            }])
+            .unwrap()
+        };
+        let join = Plan::inner_join(
+            Plan::source(RelationId(1), schema(1)),
+            Plan::source(RelationId(2), schema(2)),
+            vec![(FieldId(1), FieldId(2))],
+        )
+        .unwrap();
+        let p = Plan::count(join, vec![FieldId(1)], None, FieldId(3), "n".into()).unwrap();
+        let Node::Count { input, .. } = p.node() else {
+            panic!()
+        };
+        let mut limits = Limits {
+            input_rows: 8,
+            state_rows: 8,
+            output_rows: 8,
+            bytes: 1_000_000,
+            work: 1_000_000,
+        };
+        let join = JoinEngine::new(input, limits).unwrap();
+        limits.work = join.plan_work;
+        assert!(JoinEngine::new(input, limits).is_ok());
+        assert!(matches!(
+            JoinCountEngine::new(&p, limits),
+            Err(Error::WorkLimit)
+        ));
     }
 }
