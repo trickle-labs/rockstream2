@@ -749,8 +749,7 @@ impl<'a> CountEngine<'a> {
                     push_output(
                         self.plan.schema(),
                         &group.key,
-                        old_value,
-                        old_extra,
+                        (old_value, old_extra),
                         -1,
                         &mut output,
                         &mut output_bytes,
@@ -761,8 +760,7 @@ impl<'a> CountEngine<'a> {
                     push_output(
                         self.plan.schema(),
                         &group.key,
-                        value,
-                        extra,
+                        (value, extra),
                         1,
                         &mut output,
                         &mut output_bytes,
@@ -1061,8 +1059,7 @@ fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
 fn push_output(
     schema: &Schema,
     key: &Key,
-    value: Value,
-    extra: Option<Value>,
+    (value, extra): (Value, Option<Value>),
     weight: i64,
     output: &mut Vec<(Row, i64)>,
     output_bytes: &mut usize,

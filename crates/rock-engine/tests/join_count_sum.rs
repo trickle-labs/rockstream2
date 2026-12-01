@@ -294,3 +294,66 @@ fn signed_wide_replacement_cancels_only_after_complete_epoch() {
         "-922337203685477580699999999999999999990776627963145224193"
     );
 }
+
+#[test]
+fn extreme_decimal_scales_preserve_coefficient_and_display() {
+    for scale in [-1000, 1000] {
+        let ty = DecimalType::new(1, scale).unwrap();
+        let ls = Schema::new(vec![field(1, LogicalType::BigInt)]).unwrap();
+        let rs = Schema::new(vec![
+            field(2, LogicalType::BigInt),
+            field(3, LogicalType::Decimal(ty)),
+        ])
+        .unwrap();
+        let join = Plan::inner_join(
+            Plan::source(RelationId(1), ls.clone()),
+            Plan::source(RelationId(2), rs.clone()),
+            vec![(FieldId(1), FieldId(2))],
+        )
+        .unwrap();
+        let p = Plan::count_sum_decimal(
+            join,
+            vec![],
+            FieldId(3),
+            FieldId(4),
+            "n".into(),
+            FieldId(5),
+            "s".into(),
+        )
+        .unwrap();
+        let l = Row::new(&ls, vec![Value::BigInt(1)]).unwrap();
+        let r = Row::new(
+            &rs,
+            vec![
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(ty, 1).unwrap()),
+            ],
+        )
+        .unwrap();
+        let mut engine = JoinCountSumEngine::new(&p, limits()).unwrap();
+        let changes = engine
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r.clone(), 1)])
+            .unwrap();
+        let [(_, -1), (added, 1)] = changes else {
+            panic!()
+        };
+        let [Value::BigInt(1), Value::Numeric(n)] = added.values() else {
+            panic!()
+        };
+        assert_eq!(n.try_coefficient().unwrap(), NumericInteger::from(1));
+        assert_eq!(n.scale(), scale);
+        let expected = if scale < 0 {
+            format!("1{}", "0".repeat(1000))
+        } else {
+            format!("0.{}1", "0".repeat(999))
+        };
+        assert_eq!(n.to_string(), expected);
+        let changes = engine
+            .apply(Epoch(1), &vec![(l, -1)], &vec![(r, -1)])
+            .unwrap();
+        let [(_, -1), (empty, 1)] = changes else {
+            panic!()
+        };
+        assert_eq!(empty.values(), &[Value::BigInt(0), Value::Null]);
+    }
+}
