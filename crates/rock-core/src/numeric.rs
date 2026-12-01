@@ -4,6 +4,7 @@ use arrow_buffer::i256;
 
 /// Largest magnitude of an admitted precision-38 decimal coefficient.
 pub const MAX_COEFFICIENT: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+const _: () = assert!(usize::BITS <= 64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SumError {
@@ -21,18 +22,18 @@ pub enum SumError {
 /// The result is an exact unscaled coefficient, not yet an output cast.
 pub fn checked_weighted_sum(
     previous_sum: i256,
-    previous_count: u64,
+    previous_count: u128,
     changes: &[(i128, i64)],
     max_terms: usize,
 ) -> Result<i256, SumError> {
     if changes.len() > max_terms {
         return Err(SumError::WorkLimit);
     }
-    if previous_count > i64::MAX as u64 {
+    if previous_count > (usize::MAX as u128) * (i64::MAX as u128) {
         return Err(SumError::InvalidPreviousCount);
     }
     let previous_bound = i256::from(MAX_COEFFICIENT)
-        .checked_mul(i256::from(previous_count as i64))
+        .checked_mul(i256::from(previous_count as i128))
         .ok_or(SumError::Overflow)?;
     if previous_sum < -previous_bound || previous_sum > previous_bound {
         return Err(SumError::InvalidPreviousSum);
