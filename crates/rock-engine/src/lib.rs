@@ -1,9 +1,11 @@
 //! Bounded in-memory incremental evaluation for the current linear plan slice.
 
+mod avg;
 mod count;
 mod join;
 mod join_count;
 mod sum;
+pub use avg::AvgEngine;
 pub use count::CountEngine;
 pub use join::JoinEngine;
 pub use join_count::JoinCountEngine;
