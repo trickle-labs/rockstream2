@@ -8,6 +8,8 @@ use rock_engine::{Engine, Error, Limits};
 use rock_sql::{BindError, bind};
 
 const QUERY: &str = "SELECT region, amount + 1 AS result FROM orders WHERE amount > 0";
+const QUALIFIED_QUERY: &str =
+    "SELECT o.region, o.amount + 1 AS result FROM orders AS o WHERE o.amount > 0";
 
 fn schema() -> Schema {
     Schema::new(vec![
@@ -38,8 +40,8 @@ fn row(region: &str, amount: Option<i64>) -> Row {
     .unwrap()
 }
 
-fn transcript() -> Vec<String> {
-    let plan = bind(QUERY, "orders", RelationId(1), schema()).unwrap();
+fn transcript(query: &str) -> Vec<String> {
+    let plan = bind(query, "orders", RelationId(1), schema()).unwrap();
     assert!(matches!(
         bind(
             "SELECT DISTINCT region FROM orders",
@@ -181,8 +183,10 @@ fn binding_control() -> String {
 }
 
 fn main() {
-    for line in transcript() {
-        println!("{line}");
+    for query in [QUERY, QUALIFIED_QUERY] {
+        for line in transcript(query) {
+            println!("{line}");
+        }
     }
     println!("{}", binding_control());
 }
@@ -228,15 +232,14 @@ mod tests {
     #[test]
     fn sql_to_engine_transcript() {
         assert_eq!(binding_control(), "binding|29|11");
-        assert_eq!(
-            transcript(),
-            [
-                "0|",
-                "1|A:3:2",
-                "2|A:3:1,B:5:2",
-                "3|B:5:2,D:4:1",
-                "4|B:5:2,D:4:1",
-            ]
-        );
+        let expected = [
+            "0|",
+            "1|A:3:2",
+            "2|A:3:1,B:5:2",
+            "3|B:5:2,D:4:1",
+            "4|B:5:2,D:4:1",
+        ];
+        assert_eq!(transcript(QUERY), expected);
+        assert_eq!(transcript(QUALIFIED_QUERY), expected);
     }
 }
