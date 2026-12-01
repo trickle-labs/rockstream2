@@ -58,6 +58,33 @@ for epoch in range(4):
     sql.append('COMMIT;')
     check(epoch + 1)
 sql.append("DO $$ BEGIN IF (SELECT count(*) FROM orders) <> 0 THEN RAISE EXCEPTION 'empty COUNT mismatch'; END IF; END $$;")
+sql.append('''
+DO $$ BEGIN
+  IF (1.25::numeric(3,2))::numeric(2,1) <> 1.3 OR
+     (-1.25::numeric(3,2))::numeric(2,1) <> -1.3 OR
+     (1.24::numeric(3,2))::numeric(2,1) <> 1.2 OR
+     (-1.24::numeric(3,2))::numeric(2,1) <> -1.2 OR
+     (9.94::numeric(3,2))::numeric(2,1) <> 9.9 OR
+     (9::numeric(2,0))::numeric(3,2) <> 9.00 OR
+     (1e-1000::numeric(1,1000))::numeric(1,-1000) <> 0 OR
+     (0::numeric(1,-1000))::numeric(1,1000) <> 0 OR
+     (0.5::numeric(38,38))::numeric(1,0) <> 1 OR
+     (-0.5::numeric(38,38))::numeric(1,0) <> -1 OR
+     (1e-39::numeric(38,39))::numeric(1,0) <> 0 OR
+     (150::numeric(2,-1))::numeric(2,-2) <> 200 OR
+     (-150::numeric(2,-1))::numeric(2,-2) <> -200 OR
+     (0.00010::numeric(2,5))::numeric(1,4) <> 0.0001
+  THEN RAISE EXCEPTION 'decimal cast rounding mismatch'; END IF;
+  BEGIN
+    PERFORM (9.95::numeric(3,2))::numeric(2,1);
+    RAISE EXCEPTION 'decimal cast must overflow';
+  EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END;
+  BEGIN
+    PERFORM (1e1000::numeric(1,-1000))::numeric(38,1000);
+    RAISE EXCEPTION 'decimal cast across extreme scales must overflow';
+  EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END;
+END $$;
+''')
 subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-d', 'postgres'], input='\n'.join(sql), text=True, check=True, env=os.environ)
 print('PostgreSQL W1-G complete-cut comparisons passed')
 
