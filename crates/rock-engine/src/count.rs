@@ -9,6 +9,8 @@ use std::{collections::BTreeMap, mem::size_of};
 const NODE_FIXED: usize = 15 * size_of::<usize>();
 const GROUP_NODE: usize = 2 * (NODE_FIXED + 11 * size_of::<(Key, Group)>());
 const PROBE_STEPS: usize = 32 * usize::BITS as usize;
+// The checked i128 support proof below assumes at most 64-bit row counts.
+const _: () = assert!(usize::BITS <= 64);
 
 struct Group {
     total: i128,
@@ -207,6 +209,12 @@ impl<'a> CountEngine<'a> {
         if peak_rows > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
+        // The peak check includes every old input row and every newly introduced
+        // row, before any group accumulation. Each row is consolidated once and
+        // its old/new multiplicities are in 0..=i64::MAX. Every prefix therefore
+        // represents at most peak_rows old/new row counts, even when additions
+        // precede removals. On <=64-bit usize, peak_rows * i64::MAX is less than
+        // i128::MAX. Non-NULL support is a subset of total support.
         let mut groups: Vec<GroupChange> = Vec::new();
         budget.reserve(&mut groups, prepared.len())?;
         for item in &prepared {
@@ -392,4 +400,13 @@ fn push_output(
         .ok_or(Error::ByteLimit)?;
     output.push((row, weight));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn maximum_supported_row_union_fits_widened_support() {
+        let max_support = u128::from(u64::MAX) * u128::from(i64::MAX as u64);
+        assert!(max_support < i128::MAX as u128);
+    }
 }

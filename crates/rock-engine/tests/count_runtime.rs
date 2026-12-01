@@ -462,3 +462,43 @@ fn deterministic_valid_histories_match_raw_bags_and_reference_at_every_cut() {
         check(&p, sources, &observed, expected);
     }
 }
+
+#[test]
+fn high_presence_replacement_is_order_independent() {
+    let p = plan(false, true);
+    let mut engine = CountEngine::new(&p, limits()).unwrap();
+    let a = row(Some("A"), None);
+    let b = row(Some("B"), None);
+    let c = row(Some("C"), None);
+    assert!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), i64::MAX), (b.clone(), i64::MAX)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        engine
+            .apply(
+                Epoch(1),
+                RelationId(1),
+                &vec![(c.clone(), i64::MAX), (a, -i64::MAX)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        engine
+            .apply(
+                Epoch(2),
+                RelationId(1),
+                &vec![(b, -i64::MAX), (c, -i64::MAX)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(engine.epoch(), Epoch(3));
+}
