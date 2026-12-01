@@ -435,3 +435,36 @@ decimal_sum_reference = subprocess.run(
 if len(decimal_sum_pg) != 9 or decimal_sum_reference != [line for i, line in enumerate(decimal_sum_pg) if i % 3 != 2] or any(decimal_sum_pg[i] == decimal_sum_pg[i + 1] for i in [1, 4, 7]):
     raise AssertionError(f'DECIMAL SUM cuts or wrong-column control failed: reference={decimal_sum_reference!r}, postgres={decimal_sum_pg!r}')
 print('PostgreSQL original-SQL DECIMAL SUM cuts and wrong-column controls passed')
+
+# Key-dropping COUNT: preserve the exact SQL bound by the engine.
+collapsed_count_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_collapsed', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_collapsed_count = 'SELECT COUNT(v) FROM items GROUP BY v'
+def collapsed_count_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(n::text || ':' || w::text, ',' ORDER BY n), '') "
+            f'FROM (SELECT n, count(*) AS w FROM ({query}) AS result(n) GROUP BY n) AS bag;')
+collapsed_count_commands = [
+    'CREATE TEMP TABLE items (g bigint, v bigint);',
+    collapsed_count_cut(0, collapsed_count_query),
+    'INSERT INTO items VALUES (1,10),(1,10),(2,10),(2,10),(3,NULL);',
+    collapsed_count_cut(1, collapsed_count_query), collapsed_count_cut(1, wrong_collapsed_count),
+    'DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE g=1 AND v=10 LIMIT 1);',
+    collapsed_count_cut(2, collapsed_count_query),
+    'DELETE FROM items WHERE g=2 AND v=10;',
+    collapsed_count_cut(3, collapsed_count_query),
+    'DELETE FROM items WHERE g=1 OR g=3;',
+    collapsed_count_cut(4, collapsed_count_query),
+]
+collapsed_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(collapsed_count_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+collapsed_count_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_collapsed'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(collapsed_count_pg) != 6 or collapsed_count_engine != collapsed_count_pg[:2] + collapsed_count_pg[3:] or collapsed_count_pg[1] == collapsed_count_pg[2]:
+    raise AssertionError(f'collapsed COUNT cuts or wrong-group control failed: engine={collapsed_count_engine!r}, postgres={collapsed_count_pg!r}')
+print('PostgreSQL original-SQL key-dropping COUNT cuts and wrong-group control passed')
