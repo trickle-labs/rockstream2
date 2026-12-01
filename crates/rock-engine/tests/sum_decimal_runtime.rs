@@ -328,3 +328,53 @@ fn signed_decimal_cancellation_and_retraction() {
         BTreeMap::from([(out(&p, vec![n(123, 2)]), 1)]),
     );
 }
+
+#[test]
+fn filtered_count_and_unfiltered_decimal_sum_keep_separate_modes() {
+    use rock_algebra::Expr;
+    use rock_engine::CountEngine;
+    let t = DecimalType::new(8, 2).unwrap();
+    let source = Plan::source(RelationId(1), schema(t));
+    let filtered = Plan::filter(
+        source,
+        Expr::Greater(
+            Box::new(Expr::Column(FieldId(1))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        ),
+    )
+    .unwrap();
+    let count = Plan::count(
+        filtered,
+        vec![],
+        Some(Expr::Column(FieldId(2))),
+        FieldId(3),
+        "count".into(),
+    )
+    .unwrap();
+    let sum = plan(t, false);
+    let a = row(t, Some(1), Some(123));
+    let b = row(t, Some(-1), Some(222));
+    let mut c = CountEngine::new(&count, limits()).unwrap();
+    let mut s = SumEngine::new(&sum, limits()).unwrap();
+    let count_row = |n| Row::new(count.schema(), vec![Value::BigInt(n)]).unwrap();
+    assert_eq!(
+        c.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 1), (b.clone(), 1)]
+        )
+        .unwrap(),
+        &[(count_row(0), -1), (count_row(1), 1)]
+    );
+    assert_eq!(
+        s.apply(Epoch(0), RelationId(1), &vec![(a, 1), (b, 1)])
+            .unwrap(),
+        &[
+            (out(&sum, vec![Value::Null]), -1),
+            (out(&sum, vec![n(345, 2)]), 1)
+        ]
+    );
+}
