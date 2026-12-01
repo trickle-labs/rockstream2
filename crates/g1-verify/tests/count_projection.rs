@@ -95,17 +95,63 @@ fn bound_grouped_count_reorders_columns_and_preserves_null_groups() {
     );
 }
 #[test]
-fn key_dropping_projection_and_filter_are_explicitly_unsupported() {
-    for sql in [
+fn key_dropping_projection_is_explicitly_unsupported() {
+    let p = bind(
         "SELECT COUNT(*) FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    assert!(matches!(
+        CountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn bound_filtered_count_validates_excluded_source_rows_and_retries() {
+    let p = bind(
         "SELECT g, COUNT(*) FROM t WHERE v > 1 GROUP BY g",
-    ] {
-        let p = bind(sql, "t", RelationId(1), schema()).unwrap();
-        assert!(matches!(
-            CountEngine::new(&p, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
-    }
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let pass = row(Some(1), Some(2));
+    let no = row(Some(1), Some(0));
+    let null = row(None, None);
+    let out = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(pass.clone(), 2), (no.clone(), 1), (null.clone(), 1)]
+        )
+        .unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no.clone(), -2), (pass.clone(), -1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out.clone(), 1)]);
+    let new = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no, -1), (null, -1), (pass, -1)]
+        )
+        .unwrap(),
+        &[(out, -1), (new, 1)]
+    );
 }
 
 #[test]
