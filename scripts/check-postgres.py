@@ -520,3 +520,18 @@ avg_reference = subprocess.run(
 if avg_reference != avg_pg:
     raise AssertionError(f'BIGINT AVG mismatch: reference={avg_reference!r}, postgres={avg_pg!r}')
 print('PostgreSQL BIGINT AVG reference scale and rounding comparisons passed')
+
+# BIGINT AVG finalization: small real AVG and weighted scale-boundary division.
+# The latter avoids expanding nearly a trillion identical input rows.
+avg_runtime_sql = """
+SELECT avg(v)::text FROM (VALUES (1::bigint), (2::bigint), (2::bigint)) AS t(v);
+SELECT (sum(v::numeric * w) / sum(w)::numeric)::text FROM (VALUES (1::bigint,9999::bigint), (2::bigint,1::bigint)) AS t(v,w);
+SELECT (sum(v::numeric * w) / sum(w)::numeric)::text FROM (VALUES (1::bigint,999899990001::bigint), (2::bigint,99999999::bigint)) AS t(v,w);
+"""
+avg_runtime_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input=avg_runtime_sql, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if avg_runtime_pg != ['1.6666666666666667', '1.00010000000000000000', '1.0001000000000000']:
+    raise AssertionError(f'BIGINT AVG runtime raw expectations differ from PostgreSQL: {avg_runtime_pg!r}')
+print('PostgreSQL BIGINT AVG and weighted scale-boundary expectations passed')

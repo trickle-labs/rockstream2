@@ -760,7 +760,7 @@ fn excluded_rows_consume_state_and_remain_key_local() {
 }
 
 #[test]
-fn nested_filters_and_filtered_sum_remain_unsupported() {
+fn nested_filters_remain_unsupported() {
     let predicate = || Expr::Literal {
         value: Value::Boolean(true),
         data_type: LogicalType::Boolean,
@@ -772,7 +772,7 @@ fn nested_filters_and_filtered_sum_remain_unsupported() {
         CountEngine::new(&count, limits()),
         Err(Error::UnsupportedPlan)
     ));
-    let filtered = Plan::filter(source(), predicate()).unwrap();
+    let filtered = Plan::filter(Plan::filter(source(), predicate()).unwrap(), predicate()).unwrap();
     assert_eq!(
         Plan::sum_bigint(filtered, vec![], FieldId(2), FieldId(3), "s".into()),
         Err(rock_algebra::PlanError::WrongExpressionType)
