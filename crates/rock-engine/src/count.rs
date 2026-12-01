@@ -124,6 +124,13 @@ impl<'a> CountEngine<'a> {
             Node::Source(source) => (*source, None),
             Node::InnerJoin { .. } if allow_join => (RelationId(0), None),
             Node::Filter {
+                input: join,
+                predicate,
+            } if allow_join && matches!(join.node(), Node::InnerJoin { .. }) => {
+                inspect_expr(predicate, &mut budget, 0)?;
+                (RelationId(0), Some(predicate))
+            }
+            Node::Filter {
                 input: source,
                 predicate,
             } if !allow_join && !sum_mode => {
@@ -508,6 +515,11 @@ impl<'a> CountEngine<'a> {
         let mut groups: Vec<GroupChange> = Vec::new();
         budget.reserve(&mut groups, changes.len())?;
         for (row, weight) in changes {
+            if let Some(predicate) = self.predicate
+                && expression(predicate, self.schema, row, budget, 0)? != Value::Boolean(true)
+            {
+                continue;
+            }
             let mut key = Vec::new();
             budget.reserve(&mut key, self.indices.len())?;
             for &index in &self.indices {

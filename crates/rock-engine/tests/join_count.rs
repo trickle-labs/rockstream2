@@ -60,7 +60,7 @@ fn output(plan: &Plan, values: Vec<Value>) -> Row {
 }
 
 #[test]
-fn count_over_filtered_join_remains_unsupported() {
+fn nested_filter_and_filtered_join_input_remain_unsupported() {
     let join = Plan::inner_join(
         Plan::source(RelationId(1), schema(1)),
         Plan::source(RelationId(2), schema(3)),
@@ -75,7 +75,15 @@ fn count_over_filtered_join_remains_unsupported() {
         },
     )
     .unwrap();
-    let p = Plan::count(filtered, vec![], None, FieldId(5), "n".into()).unwrap();
+    let nested = Plan::filter(
+        filtered,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let p = Plan::count(nested, vec![], None, FieldId(5), "n".into()).unwrap();
     assert!(matches!(
         JoinCountEngine::new(&p, limits()),
         Err(Error::UnsupportedPlan)
@@ -99,6 +107,134 @@ fn count_over_filtered_join_remains_unsupported() {
         JoinCountEngine::new(&p, limits()),
         Err(Error::UnsupportedPlan)
     ));
+}
+
+#[test]
+fn filtered_join_count_matches_raw_and_reference_and_validates_false_rows() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate};
+    use std::collections::BTreeMap;
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1)),
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let predicate = Expr::Greater(
+        Box::new(Expr::Column(FieldId(4))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let p = Plan::count(
+        Plan::filter(join, predicate).unwrap(),
+        vec![FieldId(1)],
+        None,
+        FieldId(5),
+        "n".into(),
+    )
+    .unwrap();
+    let left = row(&schema(1), Some(1), Some(9));
+    let yes = row(&schema(3), Some(1), Some(3));
+    let no = row(&schema(3), Some(1), Some(0));
+    let null = row(&schema(3), Some(1), None);
+    let expected = output(&p, vec![Value::BigInt(1), Value::BigInt(6)]);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(left.clone(), 2)],
+            &vec![(yes.clone(), 3), (no.clone(), 1), (null.clone(), 1)]
+        )
+        .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    let sources = Sources::from([
+        (RelationId(1), vec![(left.clone(), 2)]),
+        (
+            RelationId(2),
+            vec![(yes.clone(), 3), (no.clone(), 1), (null, 1)],
+        ),
+    ]);
+    assert_eq!(
+        evaluate(
+            &p,
+            &sources,
+            ReferenceLimits {
+                work: 10_000_000,
+                rows: 10_000,
+                bytes: 10_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(left.clone(), -1)], &vec![(no.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(expected.clone(), 1)]);
+    let next = output(&p, vec![Value::BigInt(1), Value::BigInt(3)]);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(left, -1)], &vec![(no, -1)])
+            .unwrap(),
+        &[(expected, -1), (next, 1)]
+    );
+}
+
+#[test]
+fn join_filter_expression_failure_rolls_back_both_sources() {
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1)),
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let predicate = Expr::Greater(
+        Box::new(Expr::Add(
+            Box::new(Expr::Column(FieldId(4))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(1),
+                data_type: LogicalType::BigInt,
+            }),
+        )),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(0),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let p = Plan::count(
+        Plan::filter(join, predicate).unwrap(),
+        vec![],
+        None,
+        FieldId(5),
+        "n".into(),
+    )
+    .unwrap();
+    let left = row(&schema(1), Some(1), Some(0));
+    let bad = row(&schema(3), Some(1), Some(i64::MAX));
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let initial = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(left.clone(), 1)], &vec![(bad.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(e.output(), initial);
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(left.clone(), -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let good = row(&schema(3), Some(1), Some(2));
+    assert!(
+        e.apply(Epoch(0), &vec![(left, 1)], &vec![(good, 1)])
+            .is_ok()
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(bad, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
 }
 #[test]
 fn grouped_counts_simultaneous_changes_null_and_retractions() {
