@@ -3,8 +3,9 @@
 use rock_algebra::{Expr, Plan, PlanError, Projection};
 use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
-    BinaryOperator, Expr as SqlExpr, GroupByExpr, Ident, ObjectNamePart, Query, Select,
-    SelectFlavor, SelectItem, SetExpr, Statement, TableFactor, Value as SqlValue,
+    BinaryOperator, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
+    GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectFlavor,
+    SelectItem, SetExpr, Statement, TableFactor, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -28,6 +29,68 @@ pub fn bind(
     id: RelationId,
     schema: Schema,
 ) -> Result<Plan, BindError> {
+    let (from, projection, selection, groups) = parse_select(sql)?;
+    if schema.fields().len() > 4096 {
+        return Err(BindError::ResourceLimit);
+    }
+    if schema
+        .fields()
+        .iter()
+        .any(|field| field.data_type == LogicalType::Numeric)
+    {
+        return Err(BindError::Unsupported);
+    }
+    let table = &from[0];
+    if !table.joins.is_empty() {
+        return Err(BindError::Unsupported);
+    }
+    let (name, qualifier) = table_reference(&table.relation)?;
+    if name != relation_name {
+        return Err(BindError::UnknownRelation);
+    }
+
+    let mut plan = Plan::source(id, schema);
+    if let Some(predicate) = selection {
+        let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
+        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
+    }
+    if has_function(&projection) || !groups.is_empty() {
+        return bind_aggregate(
+            plan,
+            &projection,
+            &groups,
+            &|expr, schema| expression(expr, schema, &qualifier),
+            true,
+        );
+    }
+    let mut expressions = Vec::with_capacity(projection.len());
+    for (index, item) in projection.iter().enumerate() {
+        let (expr, name) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, output_name(expr)?),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
+            _ => return Err(BindError::Unsupported),
+        };
+        let (bound, result_type) = expression(expr, plan.schema(), &qualifier)?;
+        if result_type.is_none() {
+            return Err(BindError::Unsupported);
+        }
+        expressions.push(Projection {
+            id: FieldId(u64::try_from(index).map_err(|_| BindError::Unsupported)?),
+            name,
+            expr: bound,
+        });
+    }
+    Plan::project(plan, expressions).map_err(BindError::InvalidPlan)
+}
+
+type ParsedSelect = (
+    Vec<sqlparser::ast::TableWithJoins>,
+    Vec<SelectItem>,
+    Option<SqlExpr>,
+    Vec<SqlExpr>,
+);
+
+fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
     if sql.len() > 65_536 {
         return Err(BindError::ResourceLimit);
     }
@@ -116,7 +179,7 @@ pub fn bind(
         || !lateral_views.is_empty()
         || prewhere.is_some()
         || !connect_by.is_empty()
-        || !matches!(group_by, GroupByExpr::Expressions(ref e, ref m) if e.is_empty() && m.is_empty())
+        || !matches!(group_by, GroupByExpr::Expressions(_, ref m) if m.is_empty())
         || !cluster_by.is_empty()
         || !distribute_by.is_empty()
         || !sort_by.is_empty()
@@ -129,74 +192,10 @@ pub fn bind(
     {
         return Err(BindError::Unsupported);
     }
-    let table = &from[0];
-    if !table.joins.is_empty() {
-        return Err(BindError::Unsupported);
-    }
-    let TableFactor::Table {
-        name,
-        alias,
-        args,
-        with_hints,
-        version,
-        with_ordinality,
-        partitions,
-        json_path,
-        sample,
-        index_hints,
-    } = &table.relation
-    else {
+    let GroupByExpr::Expressions(groups, _) = group_by else {
         return Err(BindError::Unsupported);
     };
-    if args.is_some()
-        || !with_hints.is_empty()
-        || version.is_some()
-        || *with_ordinality
-        || !partitions.is_empty()
-        || json_path.is_some()
-        || sample.is_some()
-        || !index_hints.is_empty()
-    {
-        return Err(BindError::Unsupported);
-    }
-    let [ObjectNamePart::Identifier(table_name)] = name.0.as_slice() else {
-        return Err(BindError::Unsupported);
-    };
-    if ident(table_name)? != relation_name {
-        return Err(BindError::UnknownRelation);
-    }
-    let qualifier = if let Some(alias) = alias {
-        if !alias.columns.is_empty() || alias.at.is_some() {
-            return Err(BindError::Unsupported);
-        }
-        ident(&alias.name)?
-    } else {
-        ident(table_name)?
-    };
-
-    let mut plan = Plan::source(id, schema);
-    if let Some(predicate) = selection {
-        let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
-        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
-    }
-    let mut expressions = Vec::with_capacity(projection.len());
-    for (index, item) in projection.iter().enumerate() {
-        let (expr, name) = match item {
-            SelectItem::UnnamedExpr(expr) => (expr, output_name(expr)?),
-            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
-            _ => return Err(BindError::Unsupported),
-        };
-        let (bound, result_type) = expression(expr, plan.schema(), &qualifier)?;
-        if result_type.is_none() {
-            return Err(BindError::Unsupported);
-        }
-        expressions.push(Projection {
-            id: FieldId(u64::try_from(index).map_err(|_| BindError::Unsupported)?),
-            name,
-            expr: bound,
-        });
-    }
-    Plan::project(plan, expressions).map_err(BindError::InvalidPlan)
+    Ok((from, projection, selection, groups))
 }
 
 fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
@@ -204,7 +203,170 @@ fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
         SqlExpr::Identifier(name) => ident(name),
         SqlExpr::CompoundIdentifier(names) if names.len() == 2 => ident(&names[1]),
         SqlExpr::Nested(inner) => output_name(inner),
+        SqlExpr::Function(function) if is_count_name(function)? => Ok("count".into()),
+        SqlExpr::Function(function) if is_sum_name(function)? => Ok("sum".into()),
         _ => Ok("?column?".to_owned()),
+    }
+}
+
+fn unnest(mut expr: &SqlExpr) -> &SqlExpr {
+    while let SqlExpr::Nested(inner) = expr {
+        expr = inner;
+    }
+    expr
+}
+
+fn is_count_name(function: &Function) -> Result<bool, BindError> {
+    match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => Ok(ident(name)? == "count"),
+        _ => Ok(false),
+    }
+}
+
+fn is_sum_name(function: &Function) -> Result<bool, BindError> {
+    match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => Ok(ident(name)? == "sum"),
+        _ => Ok(false),
+    }
+}
+
+enum Aggregate {
+    Count(Option<Expr>),
+    Sum(FieldId),
+}
+
+fn has_function(projection: &[SelectItem]) -> bool {
+    projection.iter().any(|item| {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return false,
+        };
+        matches!(unnest(expr), SqlExpr::Function(_))
+    })
+}
+
+fn bind_aggregate(
+    mut plan: Plan,
+    projection: &[SelectItem],
+    groups: &[SqlExpr],
+    resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
+    allow_sum: bool,
+) -> Result<Plan, BindError> {
+    let mut group_ids = Vec::new();
+    for group in groups {
+        let (expr, _) = resolve(group, plan.schema())?;
+        let Expr::Column(id) = expr else {
+            return Err(BindError::Unsupported);
+        };
+        if group_ids.contains(&id) {
+            return Err(BindError::Unsupported);
+        }
+        group_ids.push(id);
+    }
+    let count_id = (0..=group_ids.len())
+        .map(|n| FieldId(n as u64))
+        .find(|id| !group_ids.contains(id))
+        .ok_or(BindError::ResourceLimit)?;
+    let mut aggregate = None;
+    let mut selected = Vec::new();
+    for (index, item) in projection.iter().enumerate() {
+        let (expr, name) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, output_name(expr)?),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
+            _ => return Err(BindError::Unsupported),
+        };
+        let bound = match unnest(expr) {
+            SqlExpr::Function(function) => {
+                if aggregate.is_some() {
+                    return Err(BindError::Unsupported);
+                }
+                let is_count = is_count_name(function)?;
+                let is_sum = allow_sum && is_sum_name(function)?;
+                if !is_count && !is_sum {
+                    return Err(BindError::Unsupported);
+                }
+                let arg = aggregate_argument(function, plan.schema(), resolve)?;
+                aggregate = Some(if is_count {
+                    Aggregate::Count(arg)
+                } else if is_sum {
+                    let Some(Expr::Column(id)) = arg else {
+                        return Err(BindError::Unsupported);
+                    };
+                    Aggregate::Sum(id)
+                } else {
+                    return Err(BindError::Unsupported);
+                });
+                Expr::Column(count_id)
+            }
+            _ => {
+                let (expr, _) = resolve(expr, plan.schema())?;
+                match expr {
+                    Expr::Column(id) if group_ids.contains(&id) => Expr::Column(id),
+                    _ => return Err(BindError::Unsupported),
+                }
+            }
+        };
+        selected.push(Projection {
+            id: FieldId(index as u64),
+            name,
+            expr: bound,
+        });
+    }
+    plan = match aggregate.ok_or(BindError::Unsupported)? {
+        Aggregate::Count(arg) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
+        Aggregate::Sum(id) => {
+            if !matches!(plan.node(), rock_algebra::Node::Source(_)) {
+                return Err(BindError::Unsupported);
+            }
+            let data_type = plan
+                .schema()
+                .fields()
+                .iter()
+                .find(|field| field.id == id)
+                .expect("resolved SUM field")
+                .data_type;
+            if matches!(data_type, LogicalType::Decimal(_)) {
+                Plan::sum_decimal(plan, group_ids, id, count_id, "sum".into())
+            } else {
+                Plan::sum_bigint(plan, group_ids, id, count_id, "sum".into())
+            }
+        }
+    }
+    .map_err(BindError::InvalidPlan)?;
+    Plan::project(plan, selected).map_err(BindError::InvalidPlan)
+}
+
+fn aggregate_argument(
+    function: &Function,
+    schema: &Schema,
+    resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
+) -> Result<Option<Expr>, BindError> {
+    if function.uses_odbc_syntax
+        || !matches!(function.parameters, FunctionArguments::None)
+        || !function.within_group.is_empty()
+        || function.filter.is_some()
+        || function.null_treatment.is_some()
+        || function.over.is_some()
+    {
+        return Err(BindError::Unsupported);
+    }
+    let FunctionArguments::List(args) = &function.args else {
+        return Err(BindError::Unsupported);
+    };
+    if args.duplicate_treatment.is_some() || !args.clauses.is_empty() {
+        return Err(BindError::Unsupported);
+    }
+    match args.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Ok(None),
+        [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))] => {
+            let (expr, _) = resolve(expr, schema)?;
+            if matches!(expr, Expr::Column(_)) {
+                Ok(Some(expr))
+            } else {
+                Err(BindError::Unsupported)
+            }
+        }
+        _ => Err(BindError::Unsupported),
     }
 }
 
@@ -285,4 +447,249 @@ fn column(name: &Ident, schema: &Schema) -> Result<(Expr, Option<LogicalType>), 
         return Err(BindError::AmbiguousField(name));
     }
     Ok((Expr::Column(field.id), Some(field.data_type)))
+}
+
+/// A caller-supplied catalog entry for the bounded two-table join binder.
+pub struct Relation<'a> {
+    pub name: &'a str,
+    pub id: RelationId,
+    pub schema: &'a Schema,
+}
+
+struct JoinColumn {
+    side: usize,
+    qualifier: String,
+    name: String,
+    id: FieldId,
+    data_type: LogicalType,
+}
+
+fn table_reference(factor: &TableFactor) -> Result<(String, String), BindError> {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+    } = factor
+    else {
+        return Err(BindError::Unsupported);
+    };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+    {
+        return Err(BindError::Unsupported);
+    }
+    let [ObjectNamePart::Identifier(table_name)] = name.0.as_slice() else {
+        return Err(BindError::Unsupported);
+    };
+    let name = ident(table_name)?;
+    let qualifier = if let Some(alias) = alias {
+        if !alias.columns.is_empty() || alias.at.is_some() {
+            return Err(BindError::Unsupported);
+        }
+        ident(&alias.name)?
+    } else {
+        name.clone()
+    };
+    Ok((name, qualifier))
+}
+
+fn join_column<'a>(expr: &SqlExpr, columns: &'a [JoinColumn]) -> Result<&'a JoinColumn, BindError> {
+    let (qualifier, name) = match expr {
+        SqlExpr::Identifier(name) => (None, ident(name)?),
+        SqlExpr::CompoundIdentifier(parts) if parts.len() == 2 => {
+            (Some(ident(&parts[0])?), ident(&parts[1])?)
+        }
+        SqlExpr::Nested(inner) => return join_column(inner, columns),
+        _ => return Err(BindError::Unsupported),
+    };
+    if qualifier
+        .as_ref()
+        .is_some_and(|q| !columns.iter().any(|column| &column.qualifier == q))
+    {
+        return Err(BindError::UnknownRelation);
+    }
+    let mut matches = columns.iter().filter(|column| {
+        column.name == name && qualifier.as_ref().is_none_or(|q| &column.qualifier == q)
+    });
+    let result = matches
+        .next()
+        .ok_or_else(|| BindError::UnknownField(name.clone()))?;
+    if matches.next().is_some() {
+        return Err(BindError::AmbiguousField(name));
+    }
+    Ok(result)
+}
+
+fn join_expression(
+    expr: &SqlExpr,
+    columns: &[JoinColumn],
+    schema: &Schema,
+) -> Result<(Expr, Option<LogicalType>), BindError> {
+    match expr {
+        SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
+            let column = join_column(expr, columns)?;
+            Ok((Expr::Column(column.id), Some(column.data_type)))
+        }
+        SqlExpr::Nested(inner) => join_expression(inner, columns, schema),
+        SqlExpr::BinaryOp { left, op, right } => {
+            let (left, left_type) = join_expression(left, columns, schema)?;
+            let (right, right_type) = join_expression(right, columns, schema)?;
+            if (left_type.is_none() && right_type != Some(LogicalType::BigInt))
+                || (right_type.is_none() && left_type != Some(LogicalType::BigInt))
+            {
+                return Err(BindError::Unsupported);
+            }
+            let (left, right) = (Box::new(left), Box::new(right));
+            match op {
+                BinaryOperator::Plus => Ok((Expr::Add(left, right), Some(LogicalType::BigInt))),
+                BinaryOperator::Eq => Ok((Expr::Equal(left, right), Some(LogicalType::Boolean))),
+                BinaryOperator::Gt => Ok((Expr::Greater(left, right), Some(LogicalType::Boolean))),
+                _ => Err(BindError::Unsupported),
+            }
+        }
+        _ => expression(expr, schema, ""),
+    }
+}
+
+/// Bind exactly one inner equi-join, without claiming incremental execution.
+pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
+    let (from, projection, selection, groups) = parse_select(sql)?;
+    if relations.is_empty() || relations.len() > 2 {
+        return Err(BindError::Unsupported);
+    }
+    if relations.len() == 2
+        && (relations[0].name == relations[1].name || relations[0].id == relations[1].id)
+    {
+        return Err(BindError::Unsupported);
+    }
+    let table = &from[0];
+    let [join] = table.joins.as_slice() else {
+        return Err(BindError::Unsupported);
+    };
+    if join.global {
+        return Err(BindError::Unsupported);
+    }
+    let condition = match &join.join_operator {
+        JoinOperator::Join(JoinConstraint::On(expr))
+        | JoinOperator::Inner(JoinConstraint::On(expr)) => expr,
+        _ => return Err(BindError::Unsupported),
+    };
+    let mut columns = Vec::new();
+    let mut plans = Vec::new();
+    let mut qualifiers = Vec::new();
+    for (side, factor) in [&table.relation, &join.relation].into_iter().enumerate() {
+        let (name, qualifier) = table_reference(factor)?;
+        if qualifiers.contains(&qualifier) {
+            return Err(BindError::Unsupported);
+        }
+        qualifiers.push(qualifier.clone());
+        let relation = relations
+            .iter()
+            .find(|item| item.name == name)
+            .ok_or(BindError::UnknownRelation)?;
+        if relation.schema.fields().len() > 128
+            || relation
+                .schema
+                .allocated_bytes()
+                .is_none_or(|bytes| bytes > 65_536)
+        {
+            return Err(BindError::ResourceLimit);
+        }
+        if relation
+            .schema
+            .fields()
+            .iter()
+            .any(|field| field.data_type == LogicalType::Numeric)
+        {
+            return Err(BindError::Unsupported);
+        }
+        let projections = relation
+            .schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let id = FieldId(columns.len() as u64);
+                columns.push(JoinColumn {
+                    side,
+                    qualifier: qualifier.clone(),
+                    name: field.name.clone(),
+                    id,
+                    data_type: field.data_type,
+                });
+                Projection {
+                    id,
+                    name: field.name.clone(),
+                    expr: Expr::Column(field.id),
+                }
+            })
+            .collect();
+        plans.push(
+            Plan::project(
+                Plan::source(relation.id, relation.schema.clone()),
+                projections,
+            )
+            .map_err(BindError::InvalidPlan)?,
+        );
+    }
+    let SqlExpr::BinaryOp {
+        left,
+        op: BinaryOperator::Eq,
+        right,
+    } = condition
+    else {
+        return Err(BindError::Unsupported);
+    };
+    let (a, b) = (join_column(left, &columns)?, join_column(right, &columns)?);
+    let keys = match (a.side, b.side) {
+        (0, 1) => vec![(a.id, b.id)],
+        (1, 0) => vec![(b.id, a.id)],
+        _ => return Err(BindError::Unsupported),
+    };
+    let right = plans.pop().expect("two inputs");
+    let left = plans.pop().expect("two inputs");
+    let mut plan = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
+    if let Some(predicate) = selection {
+        let (expr, _) = join_expression(&predicate, &columns, plan.schema())?;
+        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
+    }
+    if has_function(&projection) || !groups.is_empty() {
+        return bind_aggregate(
+            plan,
+            &projection,
+            &groups,
+            &|expr, schema| join_expression(expr, &columns, schema),
+            false,
+        );
+    }
+    let mut output = Vec::with_capacity(projection.len());
+    for (index, item) in projection.iter().enumerate() {
+        let (expr, name) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr, output_name(expr)?),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
+            _ => return Err(BindError::Unsupported),
+        };
+        let (expr, data_type) = join_expression(expr, &columns, plan.schema())?;
+        if data_type.is_none() {
+            return Err(BindError::Unsupported);
+        }
+        output.push(Projection {
+            id: FieldId(index as u64),
+            name,
+            expr,
+        });
+    }
+    Plan::project(plan, output).map_err(BindError::InvalidPlan)
 }

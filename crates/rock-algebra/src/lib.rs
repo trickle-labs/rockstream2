@@ -1,6 +1,9 @@
 //! Typed relational meaning for complete, in-memory snapshots.
 
-use rock_core::{Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
+use rock_core::scaled_numeric::ScaledNumeric;
+use rock_core::{
+    Field, FieldId, LogicalType, NumericInteger, RelationId, Row, RowError, Schema, Value,
+};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,6 +23,7 @@ pub enum PlanError {
     UnknownField(FieldId),
     WrongExpressionType,
     InvalidLiteral,
+    UnsupportedDecimalOperation,
     DuplicateOutput(FieldId),
     ResourceLimit,
     EmptyJoinKeys,
@@ -55,7 +59,9 @@ impl Expr {
                         | (Value::Boolean(_), LogicalType::Boolean)
                         | (Value::BigInt(_), LogicalType::BigInt)
                         | (Value::Text(_), LogicalType::BinaryUtf8V1)
-                );
+                ) || matches!((value, data_type),
+                    (Value::Decimal(value), LogicalType::Decimal(data_type))
+                        if value.data_type() == *data_type);
                 if valid {
                     Ok((*data_type, *value == Value::Null))
                 } else {
@@ -78,8 +84,11 @@ impl Expr {
             Self::Equal(left, right) => {
                 let (left_type, left_null) = left.descriptor_at(schema, depth + 1, nodes)?;
                 let (right_type, right_null) = right.descriptor_at(schema, depth + 1, nodes)?;
-                if left_type != right_type {
+                if left_type != right_type || left_type == LogicalType::Numeric {
                     return Err(PlanError::WrongExpressionType);
+                }
+                if matches!(left_type, LogicalType::Decimal(_)) {
+                    return Err(PlanError::UnsupportedDecimalOperation);
                 }
                 Ok((LogicalType::Boolean, left_null || right_null))
             }
@@ -157,6 +166,18 @@ pub enum Node {
         input: Box<Plan>,
         groups: Vec<FieldId>,
         expr: Option<Expr>,
+    },
+    /// Direct-source SUM of a BIGINT column, producing scale-zero NUMERIC.
+    SumBigInt {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        field: FieldId,
+    },
+    /// Direct-source SUM of a homogeneous declared DECIMAL column.
+    SumDecimal {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        field: FieldId,
     },
     InnerJoin {
         left: Box<Plan>,
@@ -259,6 +280,9 @@ impl Plan {
                 .iter()
                 .find(|field| field.id == *group)
                 .ok_or(PlanError::UnknownField(*group))?;
+            if field.data_type == LogicalType::Numeric {
+                return Err(PlanError::WrongExpressionType);
+            }
             fields.push(field.clone());
         }
         fields.push(Field {
@@ -276,6 +300,83 @@ impl Plan {
                 groups,
                 expr,
             },
+        })
+    }
+
+    /// Direct-source BIGINT SUM. Empty and all-NULL groups produce NULL.
+    pub fn sum_bigint(
+        input: Self,
+        groups: Vec<FieldId>,
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
+        if input.schema.fields().len() > 4096 {
+            return Err(PlanError::ResourceLimit);
+        }
+        if !matches!(input.node, Node::Source(_)) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        if Expr::Column(field).descriptor(&input.schema)?.0 != LogicalType::BigInt {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let count = Self::count(input, groups, None, id, name)?;
+        let mut fields = count.schema.fields().to_vec();
+        let result = fields.last_mut().expect("aggregate result field");
+        result.data_type = LogicalType::Numeric;
+        result.nullable = true;
+        let schema = Schema::new(fields).expect("count schema has unique fields");
+        let Node::Count { input, groups, .. } = count.node else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema,
+            node: Node::SumBigInt {
+                input,
+                groups,
+                field,
+            },
+            depth: count.depth,
+        })
+    }
+
+    /// Direct-source homogeneous DECIMAL SUM with an exact scaled result.
+    pub fn sum_decimal(
+        input: Self,
+        groups: Vec<FieldId>,
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
+        if input.schema.fields().len() > 4096 {
+            return Err(PlanError::ResourceLimit);
+        }
+        if !matches!(input.node, Node::Source(_)) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        if !matches!(
+            Expr::Column(field).descriptor(&input.schema)?.0,
+            LogicalType::Decimal(_)
+        ) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let count = Self::count(input, groups, None, id, name)?;
+        let mut fields = count.schema.fields().to_vec();
+        let result = fields.last_mut().expect("aggregate result field");
+        result.data_type = LogicalType::Numeric;
+        result.nullable = true;
+        let schema = Schema::new(fields).expect("count schema has unique fields");
+        let Node::Count { input, groups, .. } = count.node else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema,
+            node: Node::SumDecimal {
+                input,
+                groups,
+                field,
+            },
+            depth: count.depth,
         })
     }
 
@@ -331,7 +432,9 @@ impl Plan {
                 }
                 Node::Filter { input, .. }
                 | Node::Project { input, .. }
-                | Node::Count { input, .. } => pending.push((input, depth + 1)),
+                | Node::Count { input, .. }
+                | Node::SumBigInt { input, .. }
+                | Node::SumDecimal { input, .. } => pending.push((input, depth + 1)),
                 Node::InnerJoin { left, right, .. } => {
                     pending.push((left, depth + 1));
                     pending.push((right, depth + 1));
@@ -350,8 +453,11 @@ impl Plan {
         for (left_id, right_id) in &keys {
             let left_type = Expr::Column(*left_id).descriptor(&left.schema)?.0;
             let right_type = Expr::Column(*right_id).descriptor(&right.schema)?.0;
-            if left_type != right_type {
+            if left_type != right_type || left_type == LogicalType::Numeric {
                 return Err(PlanError::WrongExpressionType);
+            }
+            if matches!(left_type, LogicalType::Decimal(_)) {
+                return Err(PlanError::UnsupportedDecimalOperation);
             }
         }
         let fields = left
@@ -430,7 +536,12 @@ impl Budget {
         Ok(())
     }
 
-    fn entry(&mut self, existing: usize, row_bytes: usize) -> Result<(), EvaluationError> {
+    fn entry(
+        &mut self,
+        existing: usize,
+        row_bytes: usize,
+        row: &Row,
+    ) -> Result<(), EvaluationError> {
         self.remaining.rows = self
             .remaining
             .rows
@@ -442,12 +553,21 @@ impl Budget {
             .and_then(|n| n.checked_add(16 * std::mem::size_of::<usize>() + 256))
             .ok_or(EvaluationError::ByteLimit)?;
         self.bytes(node)?;
-        // Include cleanup work if a later admission fails.
-        let comparisons = existing
-            .checked_add(2)
-            .and_then(|n| n.checked_mul(row_bytes.checked_add(1)?))
-            .ok_or(EvaluationError::WorkLimit)?;
-        self.work(comparisons)
+        // Base byte-scan charge also covers inspecting the row for Numeric
+        // fields before admitting their additional fixed comparison cost.
+        let probes = existing.checked_add(2).ok_or(EvaluationError::WorkLimit)?;
+        self.work(
+            probes
+                .checked_mul(row_bytes.checked_add(1).ok_or(EvaluationError::WorkLimit)?)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        let numeric =
+            rock_core::numeric_comparison_work(row.values()).ok_or(EvaluationError::WorkLimit)?;
+        self.work(
+            probes
+                .checked_mul(numeric)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )
     }
 
     fn clone_value(&mut self, value: &Value) -> Result<Value, EvaluationError> {
@@ -565,7 +685,7 @@ fn add(
     budget: &mut Budget,
 ) -> Result<(), EvaluationError> {
     let row_bytes = budget.row_bytes(&row)?;
-    budget.entry(wide.len(), row_bytes)?;
+    budget.entry(wide.len(), row_bytes, &row)?;
     let value = wide.entry(row).or_default();
     *value = value.checked_add(count).ok_or(EvaluationError::Overflow)?;
     Ok(())
@@ -577,7 +697,7 @@ fn finish(wide: BTreeMap<Row, i128>, budget: &mut Budget) -> Result<Bag, Evaluat
         if count != 0 {
             let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
             let row_bytes = budget.row_bytes(&row)?;
-            budget.entry(output.len(), row_bytes)?;
+            budget.entry(output.len(), row_bytes, &row)?;
             output.insert(row, count);
         }
     }
@@ -635,7 +755,7 @@ fn evaluate_node(
             for (row, count) in input {
                 if expression(predicate, &plan.schema, &row, budget, 0)? == Value::Boolean(true) {
                     let row_bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), row_bytes)?;
+                    budget.entry(output.len(), row_bytes, &row)?;
                     output.insert(row, count);
                 }
             }
@@ -713,7 +833,104 @@ fn evaluate_node(
                 values.push(Value::BigInt(count));
                 let row = Row::new(&plan.schema, values).expect("validated count result");
                 let bytes = budget.row_bytes(&row)?;
-                budget.entry(output.len(), bytes)?;
+                budget.entry(output.len(), bytes, &row)?;
+                output.insert(row, 1);
+            }
+            Ok(output)
+        }
+        Node::SumBigInt {
+            input,
+            groups,
+            field,
+        }
+        | Node::SumDecimal {
+            input,
+            groups,
+            field,
+        } => {
+            // With at most U distinct rows, each multiplicity <= i64::MAX,
+            // every prefix has magnitude <= U * i64::MAX * (10^38-1)
+            // < 2^254 on <=64-bit targets, even before cancellation.
+            const _: () = assert!(usize::BITS <= 64);
+            let rows = evaluate_node(input, sources, budget, depth + 1)?;
+            let mut grouped: BTreeMap<Row, (NumericInteger, bool)> = BTreeMap::new();
+            if groups.is_empty() {
+                let mut values = budget.values(1)?;
+                values.push(Value::Null);
+                let key = Row::new(&plan.schema, values).expect("validated sum schema");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(grouped.len(), bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<(NumericInteger, bool)>())?;
+                grouped.insert(key, (NumericInteger::ZERO, false));
+            }
+            budget.work(input.schema.fields().len())?;
+            let index = input
+                .schema
+                .fields()
+                .iter()
+                .position(|f| f.id == *field)
+                .expect("validated sum field");
+            let scale = match input.schema.fields()[index].data_type {
+                LogicalType::BigInt => 0,
+                LogicalType::Decimal(ty) => ty.scale(),
+                _ => unreachable!("validated sum type"),
+            };
+            for (row, count) in rows {
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(1)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for id in groups {
+                    budget.work(input.schema.fields().len())?;
+                    let i = input
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *id)
+                        .expect("validated group field");
+                    values.push(budget.clone_value(&row.values()[i])?);
+                }
+                values.push(Value::Null);
+                let key = Row::new(&plan.schema, values).expect("validated sum group");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(grouped.len(), bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<(NumericInteger, bool)>())?;
+                let state = grouped.entry(key).or_insert((NumericInteger::ZERO, false));
+                match row.values()[index] {
+                    Value::Null => (),
+                    Value::BigInt(value) => {
+                        let term = NumericInteger::from(value)
+                            .checked_mul(NumericInteger::from(count))
+                            .ok_or(EvaluationError::Overflow)?;
+                        state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
+                        state.1 = true;
+                    }
+                    Value::Decimal(value) => {
+                        let term = NumericInteger::from(value.coefficient())
+                            .checked_mul(NumericInteger::from(count))
+                            .ok_or(EvaluationError::Overflow)?;
+                        state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
+                        state.1 = true;
+                    }
+                    _ => unreachable!("validated sum argument"),
+                }
+            }
+            let mut output = BTreeMap::new();
+            for (key, (sum, seen)) in grouped {
+                let mut values = budget.values(key.values().len())?;
+                for value in &key.values()[..groups.len()] {
+                    values.push(budget.clone_value(value)?);
+                }
+                values.push(if seen {
+                    Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated scale"))
+                } else {
+                    Value::Null
+                });
+                let row = Row::new(&plan.schema, values).expect("validated sum result");
+                let bytes = budget.row_bytes(&row)?;
+                budget.entry(output.len(), bytes, &row)?;
                 output.insert(row, 1);
             }
             Ok(output)
@@ -796,7 +1013,7 @@ fn evaluate_node(
                     let row = Row::new(&plan.schema, values)
                         .expect("validated join output must match its schema");
                     let row_bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), row_bytes)?;
+                    budget.entry(output.len(), row_bytes, &row)?;
                     assert!(
                         output.insert(row, count).is_none(),
                         "distinct input pairs yield distinct concatenated rows"

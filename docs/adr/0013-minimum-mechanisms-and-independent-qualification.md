@@ -30,10 +30,10 @@ Future capabilities remain explicit goals with adoption gates. Their contracts b
 
 | Qualification | Prerequisites | Supported topology |
 | --- | --- | --- |
-| **G6-S** | G0/G1/G2/G3a plus only the independently qualified capabilities selected for the release | Single-node Object-Native: one active owning/serving process, one binary plus a qualified object store |
-| **G6-D** | G4 and the capabilities selected for the distributed release | Multiple instances of the same binary; each claimed distributed, serving, import or consensus behavior qualified explicitly |
+| **G6-S** | G0/G1/G2/G3a plus only the independently qualified capabilities selected for the release | Single-node Object-Native: one active owning/serving process on Kubernetes plus a qualified object store |
+| **G6-D** | G4 and the capabilities selected for the distributed release | Multiple Kubernetes workloads using the same OCI image; each claimed distributed, serving, import or consensus behavior qualified explicitly |
 
-Neither profile must implement every G3b or G5 capability. Selecting multiple capabilities requires combined-path evidence, not a union of unrelated component results. A local-only or different durability profile requires its own named evidence; G6-S does not silently certify it.
+Neither profile must implement every G3b or G5 capability. Selecting multiple capabilities requires combined-path evidence, not a union of unrelated component results. Local-only execution remains development/test; a different durability profile requires its own named evidence and a production platform change requires a reviewed ADR. G6-S does not silently certify it. See [ADR 0016](0016-kubernetes-production-deployment.md).
 
 Every production profile still requires the applicable exact-candidate security, quota/resource, backup/empty-environment restore, new-incarnation fencing, upgrade/rollback, incident/runbook and 72-hour mixed-load soak evidence. Cloud recovery must succeed after all local state is lost. Preserve the two real design-partner workload business gate and the predeclared cost target at equivalent semantics, durability, freshness and retention. Workloads must fit the declared profile; a single-node result cannot establish a horizontal scale or distributed-availability claim.
 

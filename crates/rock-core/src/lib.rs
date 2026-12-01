@@ -2,6 +2,12 @@
 
 pub mod decimal;
 pub mod numeric;
+pub mod scaled_numeric;
+
+/// Exact scale-zero coefficient for derived NUMERIC results.
+pub use arrow_buffer::i256 as NumericInteger;
+use decimal::{Decimal, DecimalType};
+use scaled_numeric::ScaledNumeric;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelationId(pub u64);
@@ -24,6 +30,9 @@ impl Epoch {
 pub enum LogicalType {
     Boolean,
     BigInt,
+    /// Derived NUMERIC for bounded direct integer/decimal SUM; general inputs are unsupported.
+    Numeric,
+    Decimal(DecimalType),
     BinaryUtf8V1,
 }
 
@@ -72,7 +81,19 @@ pub enum Value {
     Null,
     Boolean(bool),
     BigInt(i64),
+    Numeric(ScaledNumeric),
+    Decimal(Decimal),
     Text(String),
+}
+
+/// Extra bounded work for comparing a value slice, beyond byte scanning.
+/// Callers must separately precharge visiting the slice itself.
+pub fn numeric_comparison_work(values: &[Value]) -> Option<usize> {
+    values
+        .iter()
+        .filter(|v| matches!(v, Value::Numeric(_)))
+        .count()
+        .checked_mul(scaled_numeric::COMPARISON_WORK)
 }
 
 /// Equality and ordering apply within one schema. Validate against the target
@@ -109,6 +130,8 @@ impl Row {
                 Value::Null => return Err(RowError::UnexpectedNull(field.id)),
                 Value::Boolean(_) => LogicalType::Boolean,
                 Value::BigInt(_) => LogicalType::BigInt,
+                Value::Numeric(_) => LogicalType::Numeric,
+                Value::Decimal(value) => LogicalType::Decimal(value.data_type()),
                 Value::Text(_) => LogicalType::BinaryUtf8V1,
             };
             if field.data_type != actual {
