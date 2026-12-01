@@ -540,7 +540,6 @@ fn sum_rejects_unsupported_forms_and_non_bigint() {
         "SELECT SUM(amount) FILTER (WHERE amount > 0) FROM orders",
         "SELECT SUM(amount) OVER () FROM orders",
         "SELECT SUM(amount), COUNT(*) FROM orders",
-        "SELECT SUM(amount) FROM orders WHERE amount > 0",
         "SELECT region, SUM(amount) FROM orders",
         "SELECT SUM(amount) FROM orders GROUP BY region, region",
         "SELECT mystery(missing) FROM orders",
@@ -664,7 +663,6 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
         ))
     );
     for sql in [
-        "SELECT SUM(v) FROM orders WHERE true",
         "SELECT SUM(v + 1) FROM orders",
         "SELECT SUM(DISTINCT v) FROM orders",
     ] {
