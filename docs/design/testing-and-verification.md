@@ -67,6 +67,8 @@ G1 owning tests:
 
 - [P1.1 typed rows, epoch and weight contracts](../../crates/rock-core/tests/contracts.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). The binary UTF-8 ordering case adapts the pinned [v1 canonical type regression](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-types/tests/canonical_type_tests.rs). Logical structural equality and Rust UTF-8 order suffice at this boundary. The donor key codec and serialization dependencies are unnecessary here.
 
+- [P1.1 exact weighted coefficient preparation](../../crates/rock-core/tests/numeric.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). Coverage excludes output type/scale, composed-plan state and the complete numeric matrix.
+
 Illustrative allocation of regression evidence:
 
 | Contract | Lowest effective evidence | Additional boundary evidence |
