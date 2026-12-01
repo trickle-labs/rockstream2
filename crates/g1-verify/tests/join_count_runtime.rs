@@ -189,6 +189,53 @@ fn key_dropping_consolidates_join_groups() {
 }
 
 #[test]
+fn key_dropping_join_output_failure_rolls_back_both_inputs() {
+    let s = schema();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
+        &relations,
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.output_rows = 1;
+    let mut e = JoinCountEngine::new(&p, bound).unwrap();
+    let a = row(&s, Some(1), Some(1));
+    let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(a.clone(), 1)])
+            .unwrap(),
+        &[(out(1), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(a.clone(), 1)], &vec![]),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out(1), 1)]);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(a.clone(), -1)], &vec![]).unwrap(),
+        &[(out(1), -1)]
+    );
+    assert!(
+        e.apply(Epoch(2), &vec![], &vec![(a, -1)])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn repeated_reordered_projection_budget_failures_preserve_epoch() {
     use rock_algebra::Node;
     let s = schema();
