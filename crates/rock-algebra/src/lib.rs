@@ -1,5 +1,6 @@
 //! Typed relational meaning for complete, in-memory snapshots.
 
+use rock_core::scaled_numeric::ScaledNumeric;
 use rock_core::{
     Field, FieldId, LogicalType, NumericInteger, RelationId, Row, RowError, Schema, Value,
 };
@@ -172,6 +173,12 @@ pub enum Node {
         groups: Vec<FieldId>,
         field: FieldId,
     },
+    /// Direct-source SUM of a homogeneous declared DECIMAL column.
+    SumDecimal {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        field: FieldId,
+    },
     InnerJoin {
         left: Box<Plan>,
         right: Box<Plan>,
@@ -333,6 +340,46 @@ impl Plan {
         })
     }
 
+    /// Direct-source homogeneous DECIMAL SUM with an exact scaled result.
+    pub fn sum_decimal(
+        input: Self,
+        groups: Vec<FieldId>,
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
+        if input.schema.fields().len() > 4096 {
+            return Err(PlanError::ResourceLimit);
+        }
+        if !matches!(input.node, Node::Source(_)) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        if !matches!(
+            Expr::Column(field).descriptor(&input.schema)?.0,
+            LogicalType::Decimal(_)
+        ) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let count = Self::count(input, groups, None, id, name)?;
+        let mut fields = count.schema.fields().to_vec();
+        let result = fields.last_mut().expect("aggregate result field");
+        result.data_type = LogicalType::Numeric;
+        result.nullable = true;
+        let schema = Schema::new(fields).expect("count schema has unique fields");
+        let Node::Count { input, groups, .. } = count.node else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema,
+            node: Node::SumDecimal {
+                input,
+                groups,
+                field,
+            },
+            depth: count.depth,
+        })
+    }
+
     /// Equi-join fields belong to their respective inputs and have identical
     /// logical types. Output preserves left then right field identity and order.
     pub fn inner_join(
@@ -386,7 +433,8 @@ impl Plan {
                 Node::Filter { input, .. }
                 | Node::Project { input, .. }
                 | Node::Count { input, .. }
-                | Node::SumBigInt { input, .. } => pending.push((input, depth + 1)),
+                | Node::SumBigInt { input, .. }
+                | Node::SumDecimal { input, .. } => pending.push((input, depth + 1)),
                 Node::InnerJoin { left, right, .. } => {
                     pending.push((left, depth + 1));
                     pending.push((right, depth + 1));
@@ -780,11 +828,15 @@ fn evaluate_node(
             input,
             groups,
             field,
+        }
+        | Node::SumDecimal {
+            input,
+            groups,
+            field,
         } => {
             // With at most U distinct rows, each multiplicity <= i64::MAX,
-            // every prefix has magnitude <= U * i64::MAX * 2^63 < 2^190
-            // on supported <=64-bit targets. Checked i256 therefore covers
-            // all admitted direct-source snapshots, including cancellation.
+            // every prefix has magnitude <= U * i64::MAX * (10^38-1)
+            // < 2^254 on <=64-bit targets, even before cancellation.
             const _: () = assert!(usize::BITS <= 64);
             let rows = evaluate_node(input, sources, budget, depth + 1)?;
             let mut grouped: BTreeMap<Row, (NumericInteger, bool)> = BTreeMap::new();
@@ -804,6 +856,11 @@ fn evaluate_node(
                 .iter()
                 .position(|f| f.id == *field)
                 .expect("validated sum field");
+            let scale = match input.schema.fields()[index].data_type {
+                LogicalType::BigInt => 0,
+                LogicalType::Decimal(ty) => ty.scale(),
+                _ => unreachable!("validated sum type"),
+            };
             for (row, count) in rows {
                 let mut values = budget.values(
                     groups
@@ -836,6 +893,13 @@ fn evaluate_node(
                         state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
                         state.1 = true;
                     }
+                    Value::Decimal(value) => {
+                        let term = NumericInteger::from(value.coefficient())
+                            .checked_mul(NumericInteger::from(count))
+                            .ok_or(EvaluationError::Overflow)?;
+                        state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
+                        state.1 = true;
+                    }
                     _ => unreachable!("validated sum argument"),
                 }
             }
@@ -846,7 +910,7 @@ fn evaluate_node(
                     values.push(budget.clone_value(value)?);
                 }
                 values.push(if seen {
-                    Value::Numeric(sum)
+                    Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated scale"))
                 } else {
                     Value::Null
                 });

@@ -506,7 +506,7 @@ fn bigint_sum_binds_raw_grouped_and_empty_results() {
             Row::new(
                 plan.schema(),
                 vec![
-                    Value::Numeric(NumericInteger::from(14)),
+                    Value::Numeric(NumericInteger::from(14).into()),
                     Value::Text("A".into()),
                 ],
             )

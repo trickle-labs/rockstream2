@@ -2,10 +2,12 @@
 
 pub mod decimal;
 pub mod numeric;
+pub mod scaled_numeric;
 
 /// Exact scale-zero coefficient for derived NUMERIC results.
 pub use arrow_buffer::i256 as NumericInteger;
 use decimal::{Decimal, DecimalType};
+use scaled_numeric::ScaledNumeric;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelationId(pub u64);
@@ -28,7 +30,7 @@ impl Epoch {
 pub enum LogicalType {
     Boolean,
     BigInt,
-    /// Scale-zero derived NUMERIC; general NUMERIC inputs are not supported.
+    /// Derived NUMERIC for bounded direct integer/decimal SUM; general inputs are unsupported.
     Numeric,
     Decimal(DecimalType),
     BinaryUtf8V1,
@@ -79,7 +81,7 @@ pub enum Value {
     Null,
     Boolean(bool),
     BigInt(i64),
-    Numeric(NumericInteger),
+    Numeric(ScaledNumeric),
     Decimal(Decimal),
     Text(String),
 }

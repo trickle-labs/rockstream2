@@ -675,7 +675,7 @@ fn aggregate_value(sum_mode: bool, count: i128, sum: i256) -> Result<Value, Erro
         Ok(if count == 0 {
             Value::Null
         } else {
-            Value::Numeric(sum)
+            Value::Numeric(sum.into())
         })
     } else {
         Ok(Value::BigInt(
