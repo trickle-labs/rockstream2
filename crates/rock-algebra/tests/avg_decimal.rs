@@ -250,3 +250,42 @@ fn finalization_admission_and_filter() {
     );
     assert!(evaluate(&unfiltered, &src, limits()).is_ok());
 }
+
+#[test]
+fn equal_averages_with_different_scales_cannot_be_projected_into_a_bag() {
+    use rock_algebra::{Expr, Projection};
+    let ty = DecimalType::new(1, 0).unwrap();
+    let aggregate = plan(ty, true);
+    let k = 99_999_999;
+    let src = Sources::from([(
+        RelationId(1),
+        vec![
+            (row(ty, 1, Some(1)), 9999),
+            (row(ty, 1, Some(2)), 1),
+            (row(ty, 2, Some(1)), 9999 * k),
+            (row(ty, 2, Some(2)), k),
+        ],
+    )]);
+    let got = evaluate(&aggregate, &src, limits()).unwrap();
+    let actual: Vec<_> = got
+        .keys()
+        .map(|r| match r.values() {
+            [Value::BigInt(_), Value::Numeric(n)] => n.to_string(),
+            _ => panic!(),
+        })
+        .collect();
+    assert_eq!(actual, ["1.00010000000000000000", "1.0001000000000000"]);
+    let projected = Plan::project(
+        aggregate,
+        vec![Projection {
+            id: FieldId(4),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate(&projected, &src, limits()),
+        Err(EvaluationError::UnsupportedPlan)
+    );
+}

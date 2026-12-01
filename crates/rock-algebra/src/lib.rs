@@ -596,6 +596,7 @@ pub enum EvaluationError {
     MissingSource(RelationId),
     InvalidRow(RowError),
     InvalidMultiplicity,
+    UnsupportedPlan,
     Overflow,
     WorkLimit,
     RowLimit,
@@ -1021,6 +1022,11 @@ fn evaluate_node(
         return Err(EvaluationError::WorkLimit);
     }
     budget.work(1)?;
+    // A Bag compares NUMERIC by value, so an outer operation can collapse
+    // equal AVG values whose display scales differ.
+    if depth != 0 && matches!(plan.node, Node::AvgDecimal { .. }) {
+        return Err(EvaluationError::UnsupportedPlan);
+    }
     match &plan.node {
         Node::Source(id) => {
             let rows = sources.get(id).ok_or(EvaluationError::MissingSource(*id))?;
