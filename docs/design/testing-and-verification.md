@@ -63,6 +63,10 @@ Use the owner-selected PostgreSQL 18.7 oracle after #148 with actual server vers
 
 For each migrated capability, replay one captured normalized transaction history through original Rockstream, the new kernel and the independent batch oracle. Compare every selected complete cut, including intermediate history after compaction/recovery, and preserve all three results with source-cut mappings. This is not a majority vote: two engines may share an inherited bug, and a reference may not implement an intentional dialect difference. Classify old defects, new regressions, explicit semantic differences and oracle/checker defects; require an independently justified expected result and zero unexplained differences before promotion. A missing old-engine capability or unsupported oracle case is a recorded coverage gap, not a passing three-way comparison. Use independently specified expectations for intentional differences and keep them separate from compatible-subset results.
 
+G1 owning tests:
+
+- [P1.1 typed rows, epoch and weight contracts](../../crates/rock-core/tests/contracts.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). The binary UTF-8 ordering case adapts the pinned [v1 canonical type regression](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-types/tests/canonical_type_tests.rs). Logical structural equality and Rust UTF-8 order suffice at this boundary. The donor key codec and serialization dependencies are unnecessary here.
+
 Illustrative allocation of regression evidence:
 
 | Contract | Lowest effective evidence | Additional boundary evidence |
