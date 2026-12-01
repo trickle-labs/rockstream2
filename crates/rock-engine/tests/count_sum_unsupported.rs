@@ -1,6 +1,8 @@
-use rock_algebra::Plan;
+use rock_algebra::{Expr, Plan, Projection};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
-use rock_engine::{CountEngine, Engine, Error, JoinCountEngine, Limits, SumEngine};
+use rock_engine::{
+    AvgEngine, CountEngine, Engine, Error, JoinCountEngine, JoinEngine, Limits, SumEngine,
+};
 
 #[test]
 fn paired_reference_plan_is_not_an_incremental_engine() {
@@ -50,20 +52,39 @@ fn paired_reference_plan_is_not_an_incremental_engine() {
         bytes: 1_000_000,
         work: 1_000_000,
     };
-    assert!(matches!(
-        Engine::new(&p, limits),
-        Err(Error::UnsupportedPlan)
-    ));
-    assert!(matches!(
-        CountEngine::new(&p, limits),
-        Err(Error::UnsupportedPlan)
-    ));
-    assert!(matches!(
-        SumEngine::new(&p, limits),
-        Err(Error::UnsupportedPlan)
-    ));
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits),
-        Err(Error::UnsupportedPlan)
-    ));
+    let projected = Plan::project(
+        p.clone(),
+        vec![Projection {
+            id: FieldId(6),
+            name: "count".into(),
+            expr: Expr::Column(FieldId(4)),
+        }],
+    )
+    .unwrap();
+    for plan in [&p, &projected] {
+        assert!(matches!(
+            Engine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            CountEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            SumEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            AvgEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            JoinEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            JoinCountEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
 }

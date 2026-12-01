@@ -284,33 +284,46 @@ fn rejects_nondirect_inputs_wrong_field_and_duplicate_output() {
 #[test]
 fn reference_budgets_reject_without_result() {
     let p = plan(vec![FieldId(2)]);
+    let input = join();
     let rows = Sources::from([
         (RelationId(1), vec![(left(Some(1), Some(7)), 1)]),
         (RelationId(2), vec![(right(Some(1), Some(123)), 1)]),
     ]);
-    for (bound, error) in [
-        (
-            ReferenceLimits {
-                work: 0,
-                ..limits()
-            },
-            EvaluationError::WorkLimit,
-        ),
-        (
-            ReferenceLimits {
-                rows: 0,
-                ..limits()
-            },
-            EvaluationError::RowLimit,
-        ),
-        (
-            ReferenceLimits {
-                bytes: 0,
-                ..limits()
-            },
-            EvaluationError::ByteLimit,
-        ),
+    assert!(evaluate(&p, &rows, limits()).is_ok());
+    for (dimension, error) in [
+        (0, EvaluationError::WorkLimit),
+        (1, EvaluationError::RowLimit),
+        (2, EvaluationError::ByteLimit),
     ] {
+        let with_limit = |n| {
+            let mut bound = limits();
+            match dimension {
+                0 => bound.work = n,
+                1 => bound.rows = n,
+                2 => bound.bytes = n,
+                _ => unreachable!(),
+            }
+            bound
+        };
+        let mut low = 0;
+        let mut high = match dimension {
+            0 => limits().work,
+            1 => limits().rows,
+            2 => limits().bytes,
+            _ => unreachable!(),
+        };
+        assert!(evaluate(&input, &rows, with_limit(high)).is_ok());
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if evaluate(&input, &rows, with_limit(mid)).is_ok() {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        // The paired node itself spends one work unit before evaluating its join.
+        let bound = with_limit(low + usize::from(dimension == 0));
+        assert!(evaluate(&input, &rows, bound).is_ok());
         assert_eq!(evaluate(&p, &rows, bound), Err(error));
     }
 }
