@@ -22,6 +22,7 @@ pub enum PlanError {
     UnknownField(FieldId),
     WrongExpressionType,
     InvalidLiteral,
+    UnsupportedDecimalOperation,
     DuplicateOutput(FieldId),
     ResourceLimit,
     EmptyJoinKeys,
@@ -57,7 +58,9 @@ impl Expr {
                         | (Value::Boolean(_), LogicalType::Boolean)
                         | (Value::BigInt(_), LogicalType::BigInt)
                         | (Value::Text(_), LogicalType::BinaryUtf8V1)
-                );
+                ) || matches!((value, data_type),
+                    (Value::Decimal(value), LogicalType::Decimal(data_type))
+                        if value.data_type() == *data_type);
                 if valid {
                     Ok((*data_type, *value == Value::Null))
                 } else {
@@ -82,6 +85,9 @@ impl Expr {
                 let (right_type, right_null) = right.descriptor_at(schema, depth + 1, nodes)?;
                 if left_type != right_type || left_type == LogicalType::Numeric {
                     return Err(PlanError::WrongExpressionType);
+                }
+                if matches!(left_type, LogicalType::Decimal(_)) {
+                    return Err(PlanError::UnsupportedDecimalOperation);
                 }
                 Ok((LogicalType::Boolean, left_null || right_null))
             }
@@ -401,6 +407,9 @@ impl Plan {
             let right_type = Expr::Column(*right_id).descriptor(&right.schema)?.0;
             if left_type != right_type || left_type == LogicalType::Numeric {
                 return Err(PlanError::WrongExpressionType);
+            }
+            if matches!(left_type, LogicalType::Decimal(_)) {
+                return Err(PlanError::UnsupportedDecimalOperation);
             }
         }
         let fields = left

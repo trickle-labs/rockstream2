@@ -296,3 +296,70 @@ fn admission_types_and_limits() {
         Err(EvaluationError::ByteLimit)
     );
 }
+
+#[test]
+fn decimal_group_keys_and_derived_numeric_results_remain_distinct() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(6, 2).unwrap();
+    let decimal = |n| Value::Decimal(Decimal::new(ty, n).unwrap());
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(10),
+            name: "g".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(11),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let src = Plan::source(RelationId(2), schema.clone());
+    assert_eq!(
+        Plan::sum_bigint(src.clone(), vec![], FieldId(10), FieldId(12), "sum".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    let plan = Plan::sum_bigint(
+        src,
+        vec![FieldId(10)],
+        FieldId(11),
+        FieldId(12),
+        "sum".into(),
+    )
+    .unwrap();
+    let inputs = Sources::from([(
+        RelationId(2),
+        vec![
+            (
+                Row::new(&schema, vec![decimal(125), Value::BigInt(3)]).unwrap(),
+                2,
+            ),
+            (
+                Row::new(&schema, vec![decimal(125), Value::Null]).unwrap(),
+                1,
+            ),
+            (
+                Row::new(&schema, vec![Value::Null, Value::BigInt(-2)]).unwrap(),
+                3,
+            ),
+        ],
+    )]);
+    assert_eq!(
+        evaluate(&plan, &inputs, limits()),
+        Ok(BTreeMap::from([
+            (result(&plan, vec![decimal(125), n(6)]), 1),
+            (result(&plan, vec![Value::Null, n(-6)]), 1),
+        ]))
+    );
+    assert_eq!(
+        Row::new(plan.schema(), vec![decimal(125), decimal(600)]),
+        Err(RowError::WrongType(FieldId(12)))
+    );
+    assert_eq!(
+        Row::new(plan.schema(), vec![n(1), n(6)]),
+        Err(RowError::WrongType(FieldId(10)))
+    );
+}

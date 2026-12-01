@@ -5,6 +5,7 @@ pub mod numeric;
 
 /// Exact scale-zero coefficient for derived NUMERIC results.
 pub use arrow_buffer::i256 as NumericInteger;
+use decimal::{Decimal, DecimalType};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelationId(pub u64);
@@ -29,6 +30,7 @@ pub enum LogicalType {
     BigInt,
     /// Scale-zero derived NUMERIC; general NUMERIC inputs are not supported.
     Numeric,
+    Decimal(DecimalType),
     BinaryUtf8V1,
 }
 
@@ -78,6 +80,7 @@ pub enum Value {
     Boolean(bool),
     BigInt(i64),
     Numeric(NumericInteger),
+    Decimal(Decimal),
     Text(String),
 }
 
@@ -116,6 +119,7 @@ impl Row {
                 Value::Boolean(_) => LogicalType::Boolean,
                 Value::BigInt(_) => LogicalType::BigInt,
                 Value::Numeric(_) => LogicalType::Numeric,
+                Value::Decimal(value) => LogicalType::Decimal(value.data_type()),
                 Value::Text(_) => LogicalType::BinaryUtf8V1,
             };
             if field.data_type != actual {

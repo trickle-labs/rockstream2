@@ -3,6 +3,65 @@ use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Val
 use rock_engine::{Error, JoinEngine, Limits};
 use std::collections::BTreeMap;
 
+#[test]
+fn integer_key_join_preserves_decimal_payload_and_retractions() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(3, 5).unwrap();
+    let left_schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let right_schema = Schema::new(vec![Field {
+        id: FieldId(3),
+        name: "key".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let plan = Plan::inner_join(
+        Plan::source(RelationId(1), left_schema.clone()),
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let amount = Value::Decimal(Decimal::new(ty, -123).unwrap());
+    let left = Row::new(&left_schema, vec![Value::BigInt(7), amount.clone()]).unwrap();
+    let right = Row::new(&right_schema, vec![Value::BigInt(7)]).unwrap();
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::BigInt(7), amount, Value::BigInt(7)],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(left.clone(), 2)],
+                &vec![(right.clone(), 3)]
+            )
+            .unwrap(),
+        &[(expected.clone(), 6)]
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), &vec![(left, -1)], &vec![(right, -1)])
+            .unwrap(),
+        &[(expected, -4)]
+    );
+}
+
 fn schema(key: u64, payload: u64) -> Schema {
     Schema::new(vec![
         Field {
