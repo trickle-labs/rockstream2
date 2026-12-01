@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rock_algebra::{Expr, Plan, Projection, Sources};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Value};
-use rock_engine::{Engine, Error, Limits};
+use rock_engine::{Engine, Error, Limits, SumEngine};
 
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
     Field {
@@ -402,6 +402,10 @@ fn union_all_is_rejected_until_incremental_execution_exists() {
     .unwrap();
     assert!(matches!(
         Engine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        SumEngine::new(&plan, limits()),
         Err(Error::UnsupportedPlan)
     ));
 }
