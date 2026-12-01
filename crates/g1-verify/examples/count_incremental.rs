@@ -161,7 +161,7 @@ mod tests {
         );
     }
     #[test]
-    fn filtered_count_input_is_not_admitted() {
+    fn filtered_count_preserves_excluded_source_rows() {
         use super::*;
         let plan = bind(
             "SELECT COUNT(amount) FROM orders WHERE amount > 0",
@@ -177,9 +177,36 @@ mod tests {
             bytes: 2_000_000,
             work: 50_000_000,
         };
-        assert!(matches!(
-            CountEngine::new(&plan, limits),
-            Err(Error::UnsupportedPlan)
-        ));
+        let s = schema();
+        let selected = row(&s, Some("A"), Some(2), None);
+        let excluded = row(&s, Some("B"), Some(0), None);
+        let null = row(&s, None, None, None);
+        let mut engine = CountEngine::new(&plan, limits).unwrap();
+        let mut bag = BTreeMap::new();
+        apply_delta(&mut bag, engine.output());
+        assert_eq!(record(&bag), "I0");
+        apply_delta(
+            &mut bag,
+            engine
+                .apply(
+                    Epoch(0),
+                    RelationId(1),
+                    &vec![(selected, 2), (excluded.clone(), 1), (null, 1)],
+                )
+                .unwrap(),
+        );
+        assert_eq!(record(&bag), "I2");
+        assert_eq!(
+            engine.apply(Epoch(1), RelationId(1), &vec![(excluded.clone(), -2)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(engine.epoch(), Epoch(1));
+        assert!(
+            engine
+                .apply(Epoch(1), RelationId(1), &vec![(excluded, -1)])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(record(&bag), "I2");
     }
 }
