@@ -179,3 +179,49 @@ join_postgres = join_run.stdout.splitlines()
 if len(join_postgres) != 2 or join_observed != [join_postgres[0]] or join_postgres[0] == join_postgres[1]:
     raise AssertionError(f'join binding mismatch or wrong-key control failed: reference={join_observed!r}, postgres={join_postgres!r}')
 print('PostgreSQL original-SQL join and wrong-key control passed')
+
+# Observe actual incremental deltas through the original bound SQL at each cut.
+incremental_join_query = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id'
+incremental_join = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def incremental_join_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a, b), '') "
+            f'FROM (SELECT a, b, count(*) AS n FROM ({query}) AS rows(a, b) GROUP BY a, b) AS bag;')
+incremental_join_sql = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint NOT NULL);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint NOT NULL);',
+    incremental_join_cut(0, incremental_join_query),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (5,11),(5,11),(NULL,77);',
+    'INSERT INTO rights VALUES (5,29),(5,29),(5,29),(NULL,88);',
+    'COMMIT;',
+    incremental_join_cut(1, incremental_join_query), incremental_join_cut(1, wrong_join),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE ctid = (SELECT ctid FROM lefts WHERE id=5 AND value=11 LIMIT 1);',
+    'INSERT INTO lefts VALUES (6,12);',
+    'DELETE FROM rights WHERE ctid = (SELECT ctid FROM rights WHERE id=5 AND value=29 LIMIT 1);',
+    'INSERT INTO rights VALUES (6,30);',
+    'COMMIT;',
+    incremental_join_cut(2, incremental_join_query),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE id=5 AND value=11;',
+    'DELETE FROM rights WHERE id=6 AND value=30;',
+    'COMMIT;',
+    incremental_join_cut(3, incremental_join_query),
+    'BEGIN; COMMIT;',
+    incremental_join_cut(4, incremental_join_query),
+]
+incremental_join_run = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(incremental_join_sql), text=True, capture_output=True, env=os.environ,
+)
+if incremental_join_run.returncode != 0:
+    raise RuntimeError(f'PostgreSQL incremental join comparison failed: {incremental_join_run.stderr.strip()}')
+incremental_join_postgres = incremental_join_run.stdout.splitlines()
+if (len(incremental_join_postgres) != 6 or
+        incremental_join != incremental_join_postgres[:2] + incremental_join_postgres[3:] or
+        incremental_join_postgres[1] == incremental_join_postgres[2]):
+    raise AssertionError(f'incremental join cuts or wrong-key control failed: engine={incremental_join!r}, postgres={incremental_join_postgres!r}')
+print('PostgreSQL original-SQL incremental join cuts and wrong-key control passed')
