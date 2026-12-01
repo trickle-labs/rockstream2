@@ -182,3 +182,78 @@ fn key_dropping_and_self_join_stay_unsupported() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn repeated_reordered_projection_budget_failures_preserve_epoch() {
+    use rock_algebra::Node;
+    let s = schema();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let sql = "SELECT COUNT(*), l.id, l.id, l.id, l.id, l.id, l.id, l.id, l.id FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id";
+    let p = bind_join(sql, &relations).unwrap();
+    let Node::Project { input, .. } = p.node() else {
+        panic!("expected projection")
+    };
+    for bytes_limited in [true, false] {
+        let l = vec![(row(&s, Some(5), Some(1)), 1)];
+        let r = vec![(row(&s, Some(5), Some(2)), 1)];
+        let mut lo = 0usize;
+        let mut hi = if bytes_limited { 2_000_000 } else { 50_000_000 };
+        while lo < hi {
+            let amount = lo + (hi - lo) / 2;
+            let mut bound = limits();
+            if bytes_limited {
+                bound.bytes = amount;
+            } else {
+                bound.work = amount;
+            }
+            let success = JoinCountEngine::new(&p, bound)
+                .is_ok_and(|mut e| e.apply(Epoch(0), &l, &r).is_ok());
+            if success {
+                hi = amount;
+            } else {
+                lo = amount + 1;
+            }
+        }
+        let mut bound = limits();
+        if bytes_limited {
+            bound.bytes = lo - 1;
+        } else {
+            bound.work = lo - 1;
+        }
+        let mut projected = JoinCountEngine::new(&p, bound).unwrap();
+        let mut direct = JoinCountEngine::new(input, bound).unwrap();
+        assert!(direct.apply(Epoch(0), &l, &r).is_ok());
+        assert_eq!(
+            projected.apply(Epoch(0), &l, &r),
+            Err(if bytes_limited {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            })
+        );
+        assert_eq!(projected.epoch(), Epoch(0));
+        assert!(projected.output().is_empty());
+        assert!(
+            projected
+                .apply(Epoch(0), &vec![], &vec![])
+                .unwrap()
+                .is_empty()
+        );
+        eprintln!(
+            "{} bound={}",
+            if bytes_limited { "bytes" } else { "work" },
+            lo - 1
+        );
+    }
+}
