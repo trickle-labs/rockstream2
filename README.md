@@ -14,9 +14,9 @@ Existing streaming databases typically force a painful trade-off between operati
 4. **Honest cloud latency profiles:** An **Object-Native** default (zero resident coordination, pre-allocated owner-generation namespaces, scale-to-zero eligible) and an optional G4+ **Low-Latency Cloud** profile (embedded OpenRaft metadata tier and optional cross-AZ fast WAL tier, adopted only on measured evidence). Latency targets are hypotheses until G0/G4.0 measure them: sub-5 ms warm cached reads, ~150 ms–1.5 s object-store freshness (prior S3-derived target, not an Azure prediction), `<10 ms` strict-latest and `≤100 ms` end-to-end freshness for the optional profile.
 5. **Exact, independently verified SQL semantics:** Checked widened integer/decimal arithmetic, retractions, `Q(empty)` initialization, and independent PostgreSQL/batch oracle verification from day one.
 
-**Repository status: architecture, implementation plan and early G0 experiments; no production engine or qualified deployment profile.** The Rust workspace, independent W1-G oracle, native-kernel spike and bounded Quint model have scoped evidence records. Public API/deployment capabilities and performance targets remain proposals; those experiments do not establish a gate pass or production result. Baseline audit was prepared against Rockstream commit [`d3f973a`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478) (`0.72.0`).
+**Repository status: architecture, implementation plan, scoped G0 experiments and early G1 semantic implementation; no production engine or qualified deployment profile.** The Rust workspace, independent W1-G oracle, native-kernel spike and bounded Quint model have scoped evidence records. Public API/deployment capabilities and performance targets remain proposals; those experiments do not establish a gate pass or production result. Baseline audit was prepared against Rockstream commit [`d3f973a`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478) (`0.72.0`).
 
-**Immediate execution order:** finish the [pre-G1 dependency baseline refresh (#148)](https://github.com/trickle-labs/rockstream2/issues/148), then start G1 under the [implementation plan](docs/planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) and applicable integration policy. PostgreSQL 18.7 is the owner-selected baseline. These are target pins, not evidence that the upgrade or G1 is complete.
+**Immediate execution order:** the [pre-G1 dependency baseline refresh (#148)](https://github.com/trickle-labs/rockstream2/issues/148) is integrated. Implement G1 under the [implementation plan](docs/planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) and [procedural integration policy](docs/design/development-workflow.md#3-risk-based-required-checks). PostgreSQL 18.7 is the selected oracle baseline. This does not claim G1 or G2 qualification.
 
 ## Start here
 
@@ -154,8 +154,9 @@ override label or an unavailable label lookup run it. A reviewer can add
 the `full-probe` label to request the probe. Verify the resulting Actions run
 was created after the label was added, tested the current integration revision,
 reported `Storage probe: run`, and passed both the probe tests and Silo smoke;
-a green status from an earlier or concurrent run is insufficient. Repeat the
-review if the head, base or label changes. Main always runs the probe.
+a green status from an earlier or concurrent run is insufficient. Revalidate the current integration and reviewer-requested scope if the head, base
+or label changes; independently review material changes or reconciliation rather
+than repeating unchanged review work. Main always runs the probe.
 
 With Rust 1.100.1, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
