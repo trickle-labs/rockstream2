@@ -12,7 +12,11 @@ pub struct JoinCountEngine<'a> {
 
 impl<'a> JoinCountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        let Node::Count { input, .. } = plan.node() else {
+        let count_plan = match plan.node() {
+            Node::Project { input, .. } => input.as_ref(),
+            _ => plan,
+        };
+        let Node::Count { input, .. } = count_plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
         if !matches!(input.node(), Node::InnerJoin { .. }) {
