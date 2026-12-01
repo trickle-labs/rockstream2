@@ -878,3 +878,74 @@ fn collapsed_avg_output_limit_rejects_and_retries() {
         Some(Error::InvalidMultiplicity)
     );
 }
+
+#[test]
+fn collapsed_avg_byte_and_work_limits_leave_source_uncommitted() {
+    use rock_algebra::{Expr, Projection};
+    let p = Plan::project(
+        plan(true),
+        vec![Projection {
+            id: FieldId(10),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    let a = row(Some(1), Some(4));
+    for work in [false, true] {
+        let mut lo = 1usize;
+        let mut hi = if work { 2_000_000_000 } else { 5_000_000 };
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut bound = limits();
+            if work {
+                bound.work = mid;
+            } else {
+                bound.bytes = mid;
+                bound.work = 2_000_000_000;
+            }
+            let ok = AvgEngine::new(&p, bound).is_ok_and(|mut e| {
+                e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                    .is_ok()
+            });
+            if ok {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let mut bound = limits();
+        if work {
+            bound.work = lo - 1;
+        } else {
+            bound.bytes = lo - 1;
+            bound.work = 2_000_000_000;
+        }
+        let mut engine = AvgEngine::new(&p, bound).unwrap();
+        let error = if work {
+            Error::WorkLimit
+        } else {
+            Error::ByteLimit
+        };
+        assert_eq!(
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                .err(),
+            Some(error)
+        );
+        assert_eq!(engine.epoch(), Epoch(0));
+        assert!(engine.output().is_empty());
+        assert!(
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine
+                .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+                .err(),
+            Some(Error::InvalidMultiplicity)
+        );
+    }
+}
