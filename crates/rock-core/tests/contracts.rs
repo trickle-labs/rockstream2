@@ -11,6 +11,27 @@ use rock_core::{
 };
 
 #[test]
+fn cast_decimal_is_admitted_only_by_its_target_descriptor() {
+    let source = DecimalType::new(3, 2).unwrap();
+    let target = DecimalType::new(2, 1).unwrap();
+    let schema = Schema::new(vec![field(
+        7,
+        "amount",
+        LogicalType::Decimal(target),
+        false,
+    )])
+    .unwrap();
+    let original = Decimal::new(source, 125).unwrap();
+    assert_eq!(
+        Row::new(&schema, vec![Value::Decimal(original)]),
+        Err(RowError::WrongType(FieldId(7)))
+    );
+    let converted = original.cast(target).unwrap();
+    assert_eq!(converted.coefficient(), 13);
+    assert!(Row::new(&schema, vec![Value::Decimal(converted)]).is_ok());
+}
+
+#[test]
 fn decimal_rows_require_exact_declared_type_and_order_coefficients() {
     let ty = DecimalType::new(3, -1000).unwrap();
     let schema = Schema::new(vec![field(7, "amount", LogicalType::Decimal(ty), true)]).unwrap();
