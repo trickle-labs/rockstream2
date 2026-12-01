@@ -82,7 +82,13 @@ The [clone design](https://slatedb.io/docs/design/clones/) also describes refere
 
 The versions above identify documentation inspected for this design; they are not a compatible dependency lockfile or a recommendation to use these exact releases. G0 must select and pin a mutually compatible set. No external etcd, ZooKeeper, Redis or PostgreSQL catalog service is required by the proposed deployment contract.
 
-## 4. Dated technical disclosure and prior-art research
+## 4. Evidence classifications for future work
+
+Use **Observed implementation** for a pinned code path actually inspected; **Declared support** for a versioned capability contract; **Research precedent** for a cited result; **Proposed requirement** for this repository's design; and **Measured result** only for a reproducible executed bundle. A unit fixture, mock UI number, unexecuted test specification or model with unstated bounds must never be labelled a measured result.
+
+When a source changes, preserve the qualified dependency revision in the evidence bundle. When a design inference changes, update the ADR and affected contracts. Keep primary sources close to factual claims; keep this index as a navigation aid rather than a substitute for local reasoning.
+
+## 5. Dated technical disclosure and prior-art research
 
 Added 2026-12-01 under the [IP policy](../../IP_POLICY.md#4-technical-publications-and-defensive-prior-art).
 The following dated bibliographic records seed the technical research index.
@@ -105,9 +111,3 @@ timestamp as proof of public availability. Research and public descriptions
 are not permission to copy expressive material, a patent license or a
 non-infringement conclusion. Claim interpretation and legal assessments belong
 in the process in the IP policy, not this public technical index.
-
-## 5. Evidence classifications for future work
-
-Use **Observed implementation** for a pinned code path actually inspected; **Declared support** for a versioned capability contract; **Research precedent** for a cited result; **Proposed requirement** for this repository's design; and **Measured result** only for a reproducible executed bundle. A unit fixture, mock UI number, unexecuted test specification or model with unstated bounds must never be labelled a measured result.
-
-When a source changes, preserve the qualified dependency revision in the evidence bundle. When a design inference changes, update the ADR and affected contracts. Keep primary sources close to factual claims; keep this index as a navigation aid rather than a substitute for local reasoning.
