@@ -250,6 +250,26 @@ fn repeated_reordered_projection_budget_failures_preserve_epoch() {
                 .unwrap()
                 .is_empty()
         );
+        assert!(projected.apply(Epoch(1), &l, &vec![]).unwrap().is_empty());
+        let expected = Row::new(
+            p.schema(),
+            vec![
+                Value::BigInt(1),
+                Value::BigInt(5),
+                Value::BigInt(5),
+                Value::BigInt(5),
+                Value::BigInt(5),
+                Value::BigInt(5),
+                Value::BigInt(5),
+                Value::BigInt(5),
+                Value::BigInt(5),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            projected.apply(Epoch(2), &vec![], &r).unwrap(),
+            &[(expected, 1)]
+        );
         eprintln!(
             "{} bound={}",
             if bytes_limited { "bytes" } else { "work" },
