@@ -41,6 +41,8 @@ pub(super) struct CountEpoch {
 /// A direct-source COUNT. Initial output is Q(empty); later output is one epoch's delta.
 pub struct CountEngine<'a> {
     plan: &'a Plan,
+    output_plan: Option<&'a Plan>,
+    projection: Vec<usize>,
     source: RelationId,
     schema: &'a Schema,
     indices: Vec<usize>,
@@ -65,11 +67,15 @@ impl<'a> CountEngine<'a> {
         limits: Limits,
         allow_join: bool,
     ) -> Result<Self, Error> {
+        let (count_plan, output_plan) = match plan.node() {
+            Node::Project { input, .. } if !allow_join => (input.as_ref(), Some(plan)),
+            _ => (plan, None),
+        };
         let Node::Count {
             input,
             groups,
             expr,
-        } = plan.node()
+        } = count_plan.node()
         else {
             return Err(Error::UnsupportedPlan);
         };
@@ -82,6 +88,52 @@ impl<'a> CountEngine<'a> {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
+        let mut projection = Vec::new();
+        if let Some(outer) = output_plan {
+            let Node::Project { expressions, .. } = outer.node() else {
+                unreachable!()
+            };
+            budget.bytes(size_of::<Plan>())?;
+            budget.work(
+                outer
+                    .schema()
+                    .fields()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            budget.bytes(outer.schema().allocated_bytes().ok_or(Error::ByteLimit)?)?;
+            budget.bytes(
+                expressions
+                    .capacity()
+                    .checked_mul(size_of::<rock_algebra::Projection>())
+                    .ok_or(Error::ByteLimit)?,
+            )?;
+            budget.reserve(&mut projection, expressions.len())?;
+            for item in expressions {
+                budget.bytes(item.name.capacity())?;
+                budget.work(
+                    count_plan
+                        .schema()
+                        .fields()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+                let Expr::Column(id) = item.expr else {
+                    return Err(Error::UnsupportedPlan);
+                };
+                projection.push(field_index(count_plan.schema(), id));
+            }
+            // Retaining every COUNT output field makes the projection injective.
+            for index in 0..count_plan.schema().fields().len() {
+                budget.work(projection.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+                if !projection.contains(&index) {
+                    return Err(Error::UnsupportedPlan);
+                }
+            }
+        }
+        let plan = count_plan;
         let counted = match expr {
             None => None,
             Some(Expr::Column(id)) => {
@@ -128,8 +180,13 @@ impl<'a> CountEngine<'a> {
             output_bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
             output.push((row, 1));
         }
+        if let Some(outer) = output_plan {
+            (output, output_bytes) = project_output(outer, &projection, output, &mut budget)?;
+        }
         Ok(Self {
             plan,
+            output_plan,
+            projection,
             source,
             schema: input.schema(),
             indices,
@@ -469,6 +526,9 @@ impl<'a> CountEngine<'a> {
                 }
             }
         }
+        if let Some(outer) = self.output_plan {
+            (output, output_bytes) = project_output(outer, &self.projection, output, budget)?;
+        }
         Ok(CountEpoch {
             input,
             groups,
@@ -523,6 +583,31 @@ impl<'a> CountEngine<'a> {
     }
 }
 
+fn project_output(
+    plan: &Plan,
+    indices: &[usize],
+    input: Vec<(Row, i64)>,
+    budget: &mut Budget,
+) -> Result<(Vec<(Row, i64)>, usize), Error> {
+    let mut output = Vec::new();
+    budget.reserve(&mut output, input.len())?;
+    let mut bytes = 0usize;
+    for (row, weight) in input {
+        let mut values = Vec::new();
+        budget.reserve(&mut values, indices.len())?;
+        budget.work(indices.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+        for &index in indices {
+            values.push(clone_value(&row.values()[index], budget)?);
+        }
+        let projected = Row::new(plan.schema(), values).expect("validated column projection");
+        bytes = bytes
+            .checked_add(projected.allocated_bytes().ok_or(Error::ByteLimit)?)
+            .ok_or(Error::ByteLimit)?;
+        output.push((projected, weight));
+    }
+    Ok((output, bytes))
+}
+
 fn field_index(schema: &Schema, id: FieldId) -> usize {
     schema
         .fields()
@@ -565,6 +650,44 @@ fn push_output(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projection_schema_scan_is_admitted_before_visiting_fields() {
+        use super::*;
+        let schema = Schema::new(vec![rock_core::Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: rock_core::LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let count = Plan::count(
+            Plan::source(RelationId(1), schema),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let projections = (0..64)
+            .map(|i| rock_algebra::Projection {
+                id: FieldId(i),
+                name: "wide".into(),
+                expr: Expr::Column(if i % 2 == 0 { FieldId(1) } else { FieldId(2) }),
+            })
+            .collect();
+        let plan = Plan::project(count, projections).unwrap();
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 8,
+            output_rows: 8,
+            bytes: size_of::<Plan>(),
+            work: 0,
+        };
+        assert!(matches!(
+            CountEngine::new(&plan, limits),
+            Err(Error::WorkLimit)
+        ));
+    }
     #[test]
     fn join_group_support_above_i128_retains_null_group() {
         use super::*;
