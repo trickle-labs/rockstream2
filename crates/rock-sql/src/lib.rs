@@ -284,5 +284,11 @@ fn column(name: &Ident, schema: &Schema) -> Result<(Expr, Option<LogicalType>), 
     if fields.next().is_some() {
         return Err(BindError::AmbiguousField(name));
     }
+    if matches!(
+        field.data_type,
+        LogicalType::SmallInt | LogicalType::Integer
+    ) {
+        return Err(BindError::Unsupported);
+    }
     Ok((Expr::Column(field.id), Some(field.data_type)))
 }

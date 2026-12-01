@@ -293,3 +293,26 @@ fn evaluate(
         },
     )
 }
+
+#[test]
+fn narrow_integer_sql_binding_is_explicitly_unsupported() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: ty,
+            nullable: false,
+        }])
+        .unwrap();
+        for sql in [
+            "SELECT n FROM t",
+            "SELECT n + 1 FROM t",
+            "SELECT n FROM t WHERE n = n",
+        ] {
+            assert!(matches!(
+                bind(sql, "t", RelationId(1), schema.clone()),
+                Err(BindError::Unsupported)
+            ));
+        }
+    }
+}

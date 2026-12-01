@@ -278,3 +278,21 @@ fn evaluate(
         },
     )
 }
+
+#[test]
+fn narrow_integer_arithmetic_is_rejected_by_plan_validation() {
+    for data_type in [LogicalType::SmallInt, LogicalType::Integer] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type,
+            nullable: false,
+        }])
+        .unwrap();
+        let source = Plan::source(RelationId(1), schema);
+        assert_eq!(
+            Plan::project(source, vec![project(2, plus(col(1), col(1)))]),
+            Err(PlanError::WrongExpressionType)
+        );
+    }
+}

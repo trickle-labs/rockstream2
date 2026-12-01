@@ -23,6 +23,8 @@ impl Epoch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogicalType {
     Boolean,
+    SmallInt,
+    Integer,
     BigInt,
     BinaryUtf8V1,
 }
@@ -71,6 +73,8 @@ impl Schema {
 pub enum Value {
     Null,
     Boolean(bool),
+    SmallInt(i16),
+    Integer(i32),
     BigInt(i64),
     Text(String),
 }
@@ -108,6 +112,8 @@ impl Row {
                 Value::Null if field.nullable => continue,
                 Value::Null => return Err(RowError::UnexpectedNull(field.id)),
                 Value::Boolean(_) => LogicalType::Boolean,
+                Value::SmallInt(_) => LogicalType::SmallInt,
+                Value::Integer(_) => LogicalType::Integer,
                 Value::BigInt(_) => LogicalType::BigInt,
                 Value::Text(_) => LogicalType::BinaryUtf8V1,
             };
