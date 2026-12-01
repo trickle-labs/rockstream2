@@ -613,3 +613,36 @@ fn different_key_self_join_accounts_two_indexes_and_one_input_batch() {
     let mut e = JoinEngine::new(join, bounded).unwrap();
     assert_eq!(e.apply_self(Epoch(0), &changes).unwrap().len(), 2);
 }
+
+#[test]
+fn different_key_self_join_preserves_nonnull_alias_of_asymmetric_null_rows() {
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM items l JOIN items r ON l.id = r.v",
+        &relations,
+    )
+    .unwrap();
+    let result = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    let a = row(&s, None, Some(1));
+    let b = row(&s, Some(1), None);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 1), (b.clone(), 1)])
+            .unwrap(),
+        &[(result(0), -1), (result(1), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a, -1)]).unwrap(),
+        &[(result(1), -1), (result(0), 1)]
+    );
+}
