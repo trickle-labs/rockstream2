@@ -338,15 +338,38 @@ impl Plan {
             return Err(PlanError::WrongExpressionType);
         }
         let count = Self::count(input, groups, None, count_id, count_name)?;
-        if count
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let field_count = count
             .schema
-            .allocated_bytes()
-            .and_then(|n| n.checked_add(sum_name.capacity()))
-            .is_none_or(|n| n > 16 * 1024 * 1024)
-        {
+            .fields()
+            .len()
+            .checked_add(1)
+            .ok_or(PlanError::ResourceLimit)?;
+        let name_bytes = count
+            .schema
+            .fields()
+            .iter()
+            .try_fold(sum_name.capacity(), |bytes, field| {
+                bytes.checked_add(field.name.capacity())
+            })
+            .ok_or(PlanError::ResourceLimit)?;
+        let within_limit = |capacity: usize| {
+            capacity
+                .checked_mul(std::mem::size_of::<Field>())
+                .and_then(|bytes| bytes.checked_add(name_bytes))
+                .is_some_and(|bytes| bytes <= MAX_BYTES)
+        };
+        if !within_limit(field_count) {
             return Err(PlanError::ResourceLimit);
         }
-        let mut fields = count.schema.fields().to_vec();
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(field_count)
+            .map_err(|_| PlanError::ResourceLimit)?;
+        if !within_limit(fields.capacity()) {
+            return Err(PlanError::ResourceLimit);
+        }
+        fields.extend(count.schema.fields().iter().cloned());
         fields.push(Field {
             id: sum_id,
             name: sum_name,
@@ -354,6 +377,12 @@ impl Plan {
             nullable: true,
         });
         let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
+        if schema
+            .allocated_bytes()
+            .is_none_or(|bytes| bytes > MAX_BYTES)
+        {
+            return Err(PlanError::ResourceLimit);
+        }
         let Node::Count { input, groups, .. } = count.node else {
             unreachable!()
         };

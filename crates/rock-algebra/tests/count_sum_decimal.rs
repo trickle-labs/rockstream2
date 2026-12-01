@@ -327,3 +327,39 @@ fn reference_budgets_reject_without_result() {
         assert_eq!(evaluate(&p, &rows, bound), Err(error));
     }
 }
+
+#[test]
+fn paired_schema_capacity_is_admitted_before_growth() {
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    let count = Plan::count(join(), vec![FieldId(2)], None, FieldId(5), "n".into()).unwrap();
+    let oversized_name = "x".repeat(MAX_BYTES - count.schema().allocated_bytes().unwrap());
+    let result = Plan::count_sum_decimal(
+        join(),
+        vec![FieldId(2)],
+        FieldId(4),
+        FieldId(5),
+        "n".into(),
+        FieldId(6),
+        oversized_name,
+    );
+    assert!(matches!(result, Err(PlanError::ResourceLimit)));
+    let names = count
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name.capacity())
+        .sum::<usize>();
+    let field_bytes = (count.schema().fields().len() + 1) * std::mem::size_of::<Field>();
+    let accepted_name = "x".repeat(MAX_BYTES - names - field_bytes);
+    let admitted = Plan::count_sum_decimal(
+        join(),
+        vec![FieldId(2)],
+        FieldId(4),
+        FieldId(5),
+        "n".into(),
+        FieldId(6),
+        accepted_name,
+    )
+    .unwrap();
+    assert!(admitted.schema().allocated_bytes().unwrap() <= MAX_BYTES);
+}
