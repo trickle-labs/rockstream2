@@ -608,3 +608,67 @@ fn sql_bound_decimal_sum_remains_unsupported_by_incremental_sum_engine() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn filtered_collapsed_count_over_decimal_values_remains_count() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(8, 2).unwrap();
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let plan = bind(
+        "SELECT COUNT(v) FROM t WHERE g > 0 GROUP BY g",
+        "t",
+        RelationId(1),
+        input.clone(),
+    )
+    .unwrap();
+    let row = |g: i64| {
+        Row::new(
+            &input,
+            vec![
+                Value::BigInt(g),
+                Value::Decimal(Decimal::new(ty, 123).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let a = row(1);
+    let b = row(2);
+    let excluded = row(-1);
+    let out = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
+    let mut engine = CountEngine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 1), (excluded.clone(), 1)]
+            )
+            .unwrap(),
+        &[(out.clone(), 2)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(excluded.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(a, -1), (excluded, -1)])
+            .unwrap(),
+        &[(out, -1)]
+    );
+}
