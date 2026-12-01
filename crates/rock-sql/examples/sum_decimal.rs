@@ -62,6 +62,10 @@ fn transcript() -> Vec<String> {
     result
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--sql") {
+        println!("{SQL}");
+        return;
+    }
     for line in transcript() {
         println!("{line}");
     }

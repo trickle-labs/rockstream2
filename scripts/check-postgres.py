@@ -403,6 +403,13 @@ if len(different_self_pg) != 5 or different_self_engine != different_self_pg[:2]
 print('PostgreSQL original-SQL different-key self-join COUNT cuts and wrong-key control passed')
 
 # Original Decimal SUM SQL across declared positive and negative extreme scales.
+decimal_sum_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'sum_decimal', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_decimal_sum_query = 'SELECT SUM(other) FROM items'
+def decimal_sum_cut(index, cut, query):
+    return f"SELECT '{index}:{cut}:' || COALESCE('I' || total::text, 'N') FROM ({query}) AS result(total);"
 decimal_sum_commands = []
 for index, (precision, scale, amount, other) in enumerate([
     (8, 2, '1.23', '4.56'),
@@ -411,10 +418,10 @@ for index, (precision, scale, amount, other) in enumerate([
 ]):
     decimal_sum_commands.extend([
         f'CREATE TEMP TABLE items (amount numeric({precision},{scale}), other numeric({precision},{scale}));',
-        f"SELECT '{index}:0:' || COALESCE('I' || SUM(amount)::text, 'N') FROM items;",
+        decimal_sum_cut(index, 0, decimal_sum_query),
         f'INSERT INTO items VALUES ({amount},{other}),({amount},{other});',
-        f"SELECT '{index}:1:' || COALESCE('I' || SUM(amount)::text, 'N') FROM items;",
-        f"SELECT '{index}:1:' || COALESCE('I' || SUM(other)::text, 'N') FROM items;",
+        decimal_sum_cut(index, 1, decimal_sum_query),
+        decimal_sum_cut(index, 1, wrong_decimal_sum_query),
         'DROP TABLE items;',
     ])
 decimal_sum_pg = subprocess.run(
