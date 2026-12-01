@@ -479,3 +479,74 @@ fn self_join_count_supports_decimal_payload_but_rejects_decimal_keys() {
         std::collections::BTreeMap::from([(expected, 1), (null_group, 1)])
     );
 }
+
+#[test]
+fn self_join_keeps_sum_and_numeric_keys_outside_runtime_scope() {
+    use rock_algebra::{Plan, PlanError};
+    use rock_engine::JoinEngine;
+    use rock_sql::BindError;
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let join = bind_join(
+        "SELECT a.v, b.v FROM items a JOIN items b ON a.id = b.id",
+        &relations,
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::sum_bigint(join, vec![], FieldId(0), FieldId(9), "s".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    let sum = Plan::sum_bigint(
+        Plan::source(RelationId(1), s),
+        vec![],
+        FieldId(2),
+        FieldId(9),
+        "s".into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&sum, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        JoinEngine::new(&sum, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let numeric = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::Numeric,
+        nullable: true,
+    }])
+    .unwrap();
+    let numeric_relation = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &numeric,
+    }];
+    assert_eq!(
+        bind_join(
+            "SELECT COUNT(*) FROM items a JOIN items b ON a.x = b.x",
+            &numeric_relation
+        ),
+        Err(BindError::Unsupported)
+    );
+    let source = Plan::source(RelationId(1), numeric);
+    let alias = Plan::project(
+        source.clone(),
+        vec![rock_algebra::Projection {
+            id: FieldId(2),
+            name: "x".into(),
+            expr: rock_algebra::Expr::Column(FieldId(1)),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::inner_join(source, alias, vec![(FieldId(1), FieldId(2))]),
+        Err(PlanError::WrongExpressionType)
+    );
+}
