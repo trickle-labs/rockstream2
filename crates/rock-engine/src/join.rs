@@ -12,6 +12,13 @@ pub(super) struct Stored {
     pub(super) count: i64,
     pub(super) charge: usize,
 }
+impl Stored {
+    fn multiplicity(&self) -> i64 {
+        observe!(visits, 1);
+        self.count
+    }
+}
+
 pub(super) type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
 
 // Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
@@ -167,6 +174,21 @@ impl<'a> JoinEngine<'a> {
             output_bytes: 0,
         })
     }
+    #[cfg(test)]
+    pub(super) fn scan_rows(&self, copy: bool) {
+        // Use the ordinary multiplicity access on the scan-only control. The second
+        // control deliberately bypasses our copy counters to exercise the allocator.
+        for bucket in self.left.values().chain(self.right.values()) {
+            for (row, stored) in bucket {
+                if copy {
+                    std::hint::black_box(row.clone());
+                } else {
+                    std::hint::black_box(stored.multiplicity());
+                }
+            }
+        }
+    }
+
     pub fn epoch(&self) -> Epoch {
         self.epoch
     }
@@ -325,9 +347,10 @@ impl<'a> JoinEngine<'a> {
                 continue;
             }
             charge_probe(budget, &p.key, &p.row)?;
+            observe!(probes, 1);
             if let Some(bucket) = right_state.get(&p.key) {
                 for (row, stored) in bucket {
-                    let old = stored.count;
+                    let old = stored.multiplicity();
                     let new = prepared_count(r, &p.key, row, old, budget)?;
                     emit(
                         self.join.schema(),
@@ -346,9 +369,10 @@ impl<'a> JoinEngine<'a> {
                 continue;
             }
             charge_probe(budget, &p.key, &p.row)?;
+            observe!(probes, 1);
             if let Some(bucket) = self.left.get(&p.key) {
                 for (row, stored) in bucket {
-                    let old = stored.count;
+                    let old = stored.multiplicity();
                     let new = prepared_count(&l, &p.key, row, old, budget)?;
                     emit(
                         self.join.schema(),
@@ -663,8 +687,9 @@ pub(super) fn prepare(
             key.push(clone_value(&c.row.values()[index], budget)?);
         }
         charge_probe(budget, &key, &c.row)?;
+        observe!(probes, 1);
         let stored = state.get(&key).and_then(|b| b.get(&c.row));
-        let old = stored.map_or(0, |entry| entry.count);
+        let old = stored.map_or(0, Stored::multiplicity);
         let charge = stored.map_or(0, |entry| entry.charge);
         let value = i128::from(old)
             .checked_add(c.weight)
@@ -696,6 +721,7 @@ pub(super) fn prepare(
         )?;
         let mut key_size = key_bytes(&prepared[i].key)?;
         charge_probe(budget, &prepared[i].key, &prepared[i].row)?;
+        observe!(probes, 1);
         if let Some((existing, _)) = state.get_key_value(&prepared[i].key) {
             budget.work(existing.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             key_size = key_size.max(key_bytes(existing)?);
@@ -743,6 +769,7 @@ fn emit(
     } else {
         (other_old, other_new, change.old, change.new)
     };
+    observe!(matches, 1);
     let old_product = i128::from(left_old) * i128::from(right_old);
     let new_product = i128::from(left_new) * i128::from(right_new);
     i64::try_from(old_product).map_err(|_| Error::Overflow)?;
@@ -779,6 +806,8 @@ fn emit(
 }
 pub(super) fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
     for p in prepared {
+        observe!(probes, 1);
+        observe!(visits, usize::from(p.old != 0));
         if p.new == 0 {
             let bucket = state.get_mut(&p.key).expect("prepared old key");
             bucket.remove(&p.row);

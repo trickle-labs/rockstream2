@@ -109,6 +109,11 @@ impl<'a> CountEngine<'a> {
                 groups,
                 expr,
             } => (input, groups, expr.as_ref(), None),
+            Node::CountSumDecimal {
+                input,
+                groups,
+                field,
+            } if allow_join => (input, groups, None, Some(*field)),
             Node::SumBigInt {
                 input,
                 groups,
@@ -264,7 +269,11 @@ impl<'a> CountEngine<'a> {
             }
             budget.reserve(&mut output, 1)?;
             let mut values = Vec::new();
-            budget.reserve(&mut values, 1)?;
+            let paired = matches!(plan.node(), Node::CountSumDecimal { .. });
+            budget.reserve(&mut values, 1 + usize::from(paired))?;
+            if paired {
+                values.push(Value::BigInt(0));
+            }
             values.push(if sum_mode {
                 Value::Null
             } else {
@@ -553,12 +562,14 @@ impl<'a> CountEngine<'a> {
                 i
             } else {
                 charge_group(budget, &key)?;
+                observe!(probes, 1);
                 let prior = self.groups.get(&key);
+                observe!(visits, usize::from(prior.is_some()));
                 groups.push(GroupChange {
                     key,
                     old_total: prior.map_or(i256::ZERO, |g| g.total),
                     old_count: prior.map_or(0, |g| g.count),
-                    old_sum: i256::ZERO,
+                    old_sum: prior.map_or(i256::ZERO, |g| g.sum),
                     sum: i256::ZERO,
                     total: i256::ZERO,
                     count: 0,
@@ -574,6 +585,20 @@ impl<'a> CountEngine<'a> {
                 .counted
                 .is_none_or(|column| row.values()[column] != Value::Null)
             {
+                if self.sum_mode {
+                    budget.work(32)?; // Bounded four-limb multiply and addition.
+                    let Value::Decimal(amount) =
+                        &row.values()[self.counted.expect("paired SUM field")]
+                    else {
+                        unreachable!("validated decimal argument")
+                    };
+                    // Each delta has at most usize::MAX terms of magnitude < 2^190.
+                    // Their sum plus an admitted prior group remains inside signed i256.
+                    let term = i256::from(amount.coefficient())
+                        .checked_mul(i256::from(*weight))
+                        .ok_or(Error::Overflow)?;
+                    groups[i].sum = groups[i].sum.checked_add(term).ok_or(Error::Overflow)?;
+                }
                 groups[i].count = groups[i]
                     .count
                     .checked_add(i128::from(*weight))
@@ -581,6 +606,10 @@ impl<'a> CountEngine<'a> {
             }
         }
         for group in &mut groups {
+            group.sum = group
+                .old_sum
+                .checked_add(group.sum)
+                .ok_or(Error::Overflow)?;
             group.total = group
                 .old_total
                 .checked_add(group.total)
@@ -598,6 +627,26 @@ impl<'a> CountEngine<'a> {
             budget,
         )
     }
+    fn output_values(
+        &self,
+        total: i256,
+        count: i128,
+        sum: i256,
+    ) -> Result<(Option<i64>, Value), Error> {
+        let paired_count = if matches!(self.plan.node(), Node::CountSumDecimal { .. }) {
+            Some(
+                total
+                    .to_i128()
+                    .and_then(|n| i64::try_from(n).ok())
+                    .ok_or(Error::Overflow)?,
+            )
+        } else {
+            None
+        };
+        let value = aggregate_value(self.sum_mode, self.avg_mode, self.sum_scale, count, sum)?;
+        Ok((paired_count, value))
+    }
+
     fn finish_groups(
         &self,
         input: Option<Vec<Prepared>>,
@@ -617,21 +666,9 @@ impl<'a> CountEngine<'a> {
                 // bounded finalizations before doing any of them.
                 budget.work(4 * crate::avg::FINALIZE_WORK)?;
             }
-            let old_value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.old_count,
-                group.old_sum,
-            )?;
-            let value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.count,
-                group.sum,
-            )?;
-            if let (Value::Numeric(old), Value::Numeric(new)) = (&old_value, &value)
+            let old_value = self.output_values(group.old_total, group.old_count, group.old_sum)?;
+            let value = self.output_values(group.total, group.count, group.sum)?;
+            if let (Value::Numeric(old), Value::Numeric(new)) = (&old_value.1, &value.1)
                 && (old.wide_coefficient().is_some() || new.wide_coefficient().is_some())
             {
                 // Both passes may compare these old and new NUMERIC values.
@@ -675,22 +712,12 @@ impl<'a> CountEngine<'a> {
         budget.work(groups.len())?;
         let mut output_bytes = 0usize;
         for group in &groups {
-            let old_value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.old_count,
-                group.old_sum,
-            )
-            .expect("prepared old aggregate");
-            let value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.count,
-                group.sum,
-            )
-            .expect("prepared aggregate");
+            let old_value = self
+                .output_values(group.old_total, group.old_count, group.old_sum)
+                .expect("prepared old aggregate");
+            let value = self
+                .output_values(group.total, group.count, group.sum)
+                .expect("prepared aggregate");
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
@@ -823,6 +850,8 @@ impl<'a> CountEngine<'a> {
             commit(&mut self.input, prepared);
         }
         for group in groups {
+            observe!(probes, 1);
+            observe!(visits, usize::from(group.old_total != i256::ZERO));
             if group.total == i256::ZERO {
                 self.groups.remove(&group.key);
             } else if group.old_total == i256::ZERO {
@@ -975,7 +1004,11 @@ fn charge_projected_result_probe(budget: &mut Budget, row: &Row, avg: bool) -> R
     Ok(())
 }
 
-fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
+fn output_changed(avg_mode: bool, old: &(Option<i64>, Value), new: &(Option<i64>, Value)) -> bool {
+    if old.0 != new.0 {
+        return true;
+    }
+    let (old, new) = (&old.1, &new.1);
     if let (true, Value::Numeric(a), Value::Numeric(b)) = (avg_mode, old, new) {
         a.scale() != b.scale() || a != b
     } else {
@@ -985,7 +1018,7 @@ fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
 fn push_output(
     schema: &Schema,
     key: &Key,
-    value: Value,
+    (paired_count, value): (Option<i64>, Value),
     weight: i64,
     output: &mut Vec<(Row, i64)>,
     output_bytes: &mut usize,
@@ -994,10 +1027,15 @@ fn push_output(
     let mut values = Vec::new();
     budget.reserve(
         &mut values,
-        key.len().checked_add(1).ok_or(Error::ByteLimit)?,
+        key.len()
+            .checked_add(1 + usize::from(paired_count.is_some()))
+            .ok_or(Error::ByteLimit)?,
     )?;
     for value in key {
         values.push(clone_value(value, budget)?);
+    }
+    if let Some(count) = paired_count {
+        values.push(Value::BigInt(count));
     }
     values.push(value);
     let row = Row::new(schema, values).expect("validated COUNT output");

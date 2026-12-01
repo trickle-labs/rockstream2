@@ -1,0 +1,221 @@
+use rock_algebra::{Expr, Plan, Projection};
+use rock_core::{
+    Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
+    decimal::{Decimal, DecimalType},
+    scaled_numeric::ScaledNumeric,
+};
+use rock_engine::{
+    AvgEngine, CountEngine, Engine, Error, JoinCountEngine, JoinEngine, Limits, SumEngine,
+};
+
+fn ungrouped() -> (Plan, Schema, Schema) {
+    let schema = |id, ty| {
+        Schema::new(vec![Field {
+            id: FieldId(id),
+            name: "v".into(),
+            data_type: ty,
+            nullable: false,
+        }])
+        .unwrap()
+    };
+    let left = schema(1, LogicalType::BigInt);
+    let right = Schema::new(vec![
+        Field {
+            id: FieldId(2),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(DecimalType::new(38, 2).unwrap()),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), left.clone()),
+        Plan::source(RelationId(2), right.clone()),
+        vec![(FieldId(1), FieldId(2))],
+    )
+    .unwrap();
+    let p = Plan::count_sum_decimal(
+        join,
+        vec![],
+        FieldId(3),
+        FieldId(4),
+        "count".into(),
+        FieldId(5),
+        "sum".into(),
+    )
+    .unwrap();
+    (p, left, right)
+}
+
+fn limits() -> Limits {
+    Limits {
+        input_rows: 8,
+        state_rows: 8,
+        output_rows: 8,
+        bytes: 1_000_000,
+        work: 100_000_000,
+    }
+}
+
+#[test]
+fn only_join_count_accepts_the_paired_plan() {
+    let (p, _, _) = ungrouped();
+    let limits = limits();
+    let projected = Plan::project(
+        p.clone(),
+        vec![Projection {
+            id: FieldId(6),
+            name: "count".into(),
+            expr: Expr::Column(FieldId(4)),
+        }],
+    )
+    .unwrap();
+    for plan in [&p, &projected] {
+        assert!(matches!(
+            Engine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            CountEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            SumEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            AvgEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+        assert!(matches!(
+            JoinEngine::new(plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
+    assert!(JoinCountEngine::new(&p, limits).is_ok());
+    assert!(matches!(
+        JoinCountEngine::new(&projected, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+fn amount(schema: &Schema, cents: Option<i128>) -> Row {
+    let value = cents.map_or(Value::Null, |n| {
+        Value::Decimal(Decimal::new(DecimalType::new(38, 2).unwrap(), n).unwrap())
+    });
+    Row::new(schema, vec![Value::BigInt(1), value]).unwrap()
+}
+
+fn result(plan: &Plan, count: i64, coefficient: Option<i128>) -> Row {
+    let value = coefficient.map_or(Value::Null, |n| {
+        Value::Numeric(ScaledNumeric::new(n.into(), 2).unwrap())
+    });
+    Row::new(plan.schema(), vec![Value::BigInt(count), value]).unwrap()
+}
+
+#[test]
+fn count_only_changes_null_sum_and_retracts_to_empty() {
+    let (p, left, right) = ungrouped();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
+    let null = amount(&right, None);
+    let value = amount(&right, Some(-100));
+    let zero = result(&p, 0, None);
+    let two = result(&p, 2, None);
+    let three = result(&p, 3, Some(-100));
+    assert_eq!(e.output(), &[(zero.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(null.clone(), 2)])
+            .unwrap(),
+        &[(zero.clone(), -1), (two.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(value.clone(), 1)])
+            .unwrap(),
+        &[(two, -1), (three.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(l, -1)], &vec![(null, -2), (value, -1)])
+            .unwrap(),
+        &[(three, -1), (zero, 1)]
+    );
+}
+
+#[test]
+fn late_count_overflow_discards_both_aggregates_and_allows_same_epoch_retry() {
+    let (p, left, right) = ungrouped();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let max = i64::MAX;
+    let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
+    let one = amount(&right, Some(1));
+    let ten = amount(&right, Some(10));
+    let old = result(&p, max - 1, Some(i128::from(max) - 1));
+    let initial = [(result(&p, 0, None), -1), (old.clone(), 1)];
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(l, 1)], &vec![(one, max - 1)])
+            .unwrap(),
+        &initial
+    );
+    // Each joined row fits i64 and SUM is prepared. Final COUNT(*) exceeds BIGINT.
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(ten.clone(), 2)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &initial);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(ten, 1)]).unwrap(),
+        &[(old, -1), (result(&p, max, Some(i128::from(max) + 9)), 1)]
+    );
+    assert_eq!(e.epoch(), Epoch(2));
+}
+
+#[test]
+fn wide_sum_changes_sign_at_constant_maximum_count() {
+    let (p, left, right) = ungrouped();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
+    let coefficient = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+    let positive = amount(&right, Some(coefficient));
+    let negative = amount(&right, Some(-coefficient));
+    let wide: rock_core::NumericInteger =
+        "922337203685477580699999999999999999990776627963145224193"
+            .parse()
+            .unwrap();
+    let expected = |n| {
+        Row::new(
+            p.schema(),
+            vec![
+                Value::BigInt(i64::MAX),
+                Value::Numeric(ScaledNumeric::new(n, 2).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let prior = expected(wide);
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(l, 1)], &vec![(positive.clone(), i64::MAX)])
+            .unwrap(),
+        &[(result(&p, 0, None), -1), (prior.clone(), 1)]
+    );
+    let changes = e
+        .apply(
+            Epoch(1),
+            &vec![],
+            &vec![(negative, i64::MAX), (positive, -i64::MAX)],
+        )
+        .unwrap();
+    assert_eq!(changes, &[(prior, -1), (expected(-wide), 1)]);
+    for (row, _) in changes {
+        let Value::Numeric(sum) = &row.values()[1] else {
+            panic!("expected numeric sum")
+        };
+        assert_eq!(sum.scale(), 2);
+    }
+}

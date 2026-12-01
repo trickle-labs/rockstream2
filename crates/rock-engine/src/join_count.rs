@@ -1,4 +1,8 @@
-//! Atomic COUNT over a direct inner join.
+//! Atomic COUNT and optional decimal SUM over a direct inner join.
+#[cfg(test)]
+#[path = "w1_work.rs"]
+pub(crate) mod w1_work;
+
 use crate::{Budget, CountEngine, Error, JoinEngine, Limits};
 use rock_algebra::{Node, Plan};
 use rock_core::{Epoch, RelationId, Row};
@@ -16,8 +20,9 @@ impl<'a> JoinCountEngine<'a> {
             Node::Project { input, .. } => input.as_ref(),
             _ => plan,
         };
-        let Node::Count { input, .. } = count_plan.node() else {
-            return Err(Error::UnsupportedPlan);
+        let input = match count_plan.node() {
+            Node::Count { input, .. } | Node::CountSumDecimal { input, .. } => input,
+            _ => return Err(Error::UnsupportedPlan),
         };
         if !matches!(input.node(), Node::InnerJoin { .. }) {
             return Err(Error::UnsupportedPlan);
@@ -97,6 +102,8 @@ impl<'a> JoinCountEngine<'a> {
         }
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
+        #[cfg(test)]
+        w1_work::scan_if_enabled(&self.join);
         Ok(self.count.output())
     }
 }

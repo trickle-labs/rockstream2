@@ -1,0 +1,314 @@
+//! Fixed-delta W1 work evidence. Counters measure logical index operations and owned copies.
+//! Allocator requests and peak live growth are captured separately across the complete apply.
+use std::cell::Cell;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Counts {
+    pub(crate) visits: usize,
+    pub(crate) probes: usize,
+    pub(crate) matches: usize,
+    pub(crate) copied_bytes: usize,
+    pub(crate) possible_move_bytes: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Control {
+    Indexed,
+    Scan,
+    Copy,
+}
+
+thread_local! {
+    static COUNTS: Cell<Counts> = Cell::default();
+    static CONTROL: Cell<Control> = const { Cell::new(Control::Indexed) };
+}
+
+pub(super) fn scan_if_enabled(join: &crate::JoinEngine<'_>) {
+    match CONTROL.with(Cell::get) {
+        Control::Indexed => (),
+        Control::Scan => join.scan_rows(false),
+        Control::Copy => join.scan_rows(true),
+    }
+}
+
+pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
+    COUNTS.with(|slot| {
+        let mut counts = slot.get();
+        update(&mut counts);
+        slot.set(counts);
+    });
+}
+
+use rock_core::decimal::{Decimal, DecimalType};
+use rock_core::{Field, FieldId, LogicalType, Row, Schema, Value};
+use std::collections::BTreeMap;
+
+fn field(id: u64, name: &str, data_type: LogicalType) -> Field {
+    Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type,
+        nullable: false,
+    }
+}
+
+fn schemas() -> (Schema, Schema) {
+    let customer = Schema::new(vec![
+        field(1, "id", LogicalType::BigInt),
+        field(2, "region", LogicalType::BinaryUtf8V1),
+    ])
+    .unwrap();
+    let orders = Schema::new(vec![
+        field(3, "id", LogicalType::BigInt),
+        field(4, "customer_id", LogicalType::BigInt),
+        field(
+            5,
+            "amount",
+            LogicalType::Decimal(DecimalType::new(18, 2).unwrap()),
+        ),
+    ])
+    .unwrap();
+    (customer, orders)
+}
+
+fn customer(schema: &Schema, id: i64, region: &str) -> Row {
+    Row::new(schema, vec![Value::BigInt(id), Value::Text(region.into())]).unwrap()
+}
+
+fn order(schema: &Schema, id: i64, customer_id: i64, cents: i128) -> Row {
+    let amount = Decimal::new(DecimalType::new(18, 2).unwrap(), cents).unwrap();
+    Row::new(
+        schema,
+        vec![
+            Value::BigInt(id),
+            Value::BigInt(customer_id),
+            Value::Decimal(amount),
+        ],
+    )
+    .unwrap()
+}
+
+type Delta = Vec<(Row, i64)>;
+type Bag = BTreeMap<Row, i64>;
+
+fn transactions(customers: &Schema, orders: &Schema) -> [(Delta, Delta); 4] {
+    let mut epochs: [(Delta, Delta); 4] = Default::default();
+    for line in include_str!("../../../fixtures/w1g/transactions.csv")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split(',').collect();
+        let [epoch, table, weight, id, payload, cents] = fields.as_slice() else {
+            panic!("fixture row {line}")
+        };
+        let epoch = &mut epochs[epoch.parse::<usize>().unwrap()];
+        let weight = weight.parse().unwrap();
+        let id = id.parse().unwrap();
+        match *table {
+            "customer" => epoch.0.push((customer(customers, id, payload), weight)),
+            "order" => epoch.1.push((
+                order(orders, id, payload.parse().unwrap(), cents.parse().unwrap()),
+                weight,
+            )),
+            _ => panic!("fixture table {table}"),
+        }
+    }
+    epochs
+}
+
+fn accumulate(bag: &mut Bag, delta: &[(Row, i64)]) {
+    for (row, weight) in delta {
+        let count = bag.entry(row.clone()).or_default();
+        *count += weight;
+    }
+    bag.retain(|_, weight| *weight != 0);
+}
+
+fn expected_row(schema: &Schema, region: &str, count: i64, cents: i128) -> Row {
+    let sum = rock_core::scaled_numeric::ScaledNumeric::new(cents.into(), 2).unwrap();
+    Row::new(
+        schema,
+        vec![
+            Value::Text(region.into()),
+            Value::BigInt(count),
+            Value::Numeric(sum),
+        ],
+    )
+    .unwrap()
+}
+
+fn expected(schema: &Schema, background: &Bag) -> [Bag; 5] {
+    let mut cuts = std::array::from_fn(|_| background.clone());
+    for line in include_str!("../../../fixtures/w1g/expected.csv")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
+        let fields: Vec<_> = line.split(',').collect();
+        let [cut, region, count, cents] = fields.as_slice() else {
+            panic!("fixture row {line}")
+        };
+        let row = expected_row(
+            schema,
+            region,
+            count.parse().unwrap(),
+            cents.parse().unwrap(),
+        );
+        assert!(cuts[cut.parse::<usize>().unwrap()].insert(row, 1).is_none());
+    }
+    cuts
+}
+
+use crate::{JoinCountEngine, Limits};
+use rock_algebra::Plan;
+use std::time::Instant;
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Measurement {
+    ops: Counts,
+    allocated: u64,
+    peak_growth: u64,
+    emissions: usize,
+}
+
+fn replay(
+    plan: &Plan,
+    customers: &Schema,
+    orders: &Schema,
+    background: i64,
+    control: Control,
+) -> [Measurement; 5] {
+    let mut engine = JoinCountEngine::new(
+        plan,
+        Limits {
+            input_rows: 32,
+            state_rows: 512,
+            output_rows: 32,
+            bytes: 16_000_000,
+            work: 150_000_000,
+        },
+    )
+    .unwrap();
+    let mut actual = Bag::new();
+    let mut baseline = Bag::new();
+    assert!(engine.output().is_empty());
+    for n in 0..background {
+        let key = 1_000 + n;
+        let region = format!("B{n:04}");
+        let left = vec![(customer(customers, key, &region), 1)];
+        let right = vec![(order(orders, key, key, 100), 1)];
+        let row = expected_row(plan.schema(), &region, 1, 100);
+        baseline.insert(row, 1);
+        let changes = engine.apply(engine.epoch(), &left, &right).unwrap();
+        accumulate(&mut actual, changes);
+        assert_eq!(actual, baseline);
+    }
+    let expected = expected(plan.schema(), &baseline);
+    assert_eq!(actual, expected[0]);
+    let mut measurements = [Measurement::default(); 5];
+    // Empty final epoch accounts for retiring the previous delta. The implementation is synchronous.
+    for (i, (left, right)) in transactions(customers, orders)
+        .into_iter()
+        .chain([Default::default()])
+        .enumerate()
+    {
+        COUNTS.with(|v| v.set(Counts::default()));
+        CONTROL.with(|v| v.set(control));
+        let start = Instant::now();
+        let alloc = allocation_counter::measure(|| {
+            engine.apply(engine.epoch(), &left, &right).unwrap();
+        });
+        let elapsed = start.elapsed();
+        CONTROL.with(|v| v.set(Control::Indexed));
+        let m = Measurement {
+            ops: COUNTS.with(Cell::get),
+            allocated: alloc.bytes_total,
+            peak_growth: alloc.bytes_max,
+            emissions: engine.output().len(),
+        };
+        eprintln!(
+            "background={background} control={control:?} update={i} {m:?} elapsed={elapsed:?}"
+        );
+        measurements[i] = m;
+        accumulate(&mut actual, engine.output());
+        assert_eq!(actual, expected[(i + 1).min(4)]);
+    }
+    measurements
+}
+
+fn within_bounds(m: Measurement, small: Measurement) -> bool {
+    // Same updated W1 keys and outputs at every scale. Allow two 4 KiB index-node
+    // splits beyond the smallest run. The largest control copies at least 200 rows.
+    m.ops.probes <= 48
+        && m.ops.visits <= 40
+        && m.ops.matches <= 32
+        && m.ops.copied_bytes + m.ops.possible_move_bytes <= 32 * 1024
+        && m.emissions <= 6
+        && m.allocated <= 64 * 1024
+        && m.peak_growth <= 64 * 1024
+        && m.allocated <= small.allocated + 8 * 1024
+}
+
+fn check_ladder(plan: &Plan, customers: &Schema, orders: &Schema) {
+    let small = replay(plan, customers, orders, 1, Control::Indexed);
+    for n in [1, 10, 100] {
+        let indexed = if n == 1 {
+            small
+        } else {
+            replay(plan, customers, orders, n, Control::Indexed)
+        };
+        for (m, reference) in indexed.into_iter().zip(small) {
+            assert!(
+                within_bounds(m, reference),
+                "indexed {n}× exceeded frozen limits: {m:?}"
+            );
+        }
+    }
+    let scan = replay(plan, customers, orders, 100, Control::Scan);
+    let copy = replay(plan, customers, orders, 100, Control::Copy);
+    assert!(
+        scan.into_iter()
+            .zip(small)
+            .all(|(m, r)| m.ops.visits > 40 && !within_bounds(m, r))
+    );
+    assert!(
+        copy.into_iter()
+            .zip(small)
+            .all(|(m, r)| m.allocated > r.allocated + 8 * 1024 && !within_bounds(m, r))
+    );
+}
+
+fn plan(customers: &Schema, orders: &Schema) -> Plan {
+    use rock_core::RelationId;
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), customers.clone()),
+        Plan::source(RelationId(2), orders.clone()),
+        vec![(FieldId(1), FieldId(4))],
+    )
+    .unwrap();
+    Plan::count_sum_decimal(
+        join,
+        vec![FieldId(2)],
+        FieldId(5),
+        FieldId(6),
+        "order_count".into(),
+        FieldId(7),
+        "revenue".into(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn w1_small_fixed_delta() {
+    let (customers, orders) = schemas();
+    let p = plan(&customers, &orders);
+    for m in replay(&p, &customers, &orders, 1, Control::Indexed) {
+        assert!(within_bounds(m, m), "{m:?}");
+    }
+}
+
+#[test]
+#[ignore = "full W1 1×/10×/100× ladder and result-equivalent scan/copy controls"]
+fn w1_fixed_delta_ladder() {
+    let (customers, orders) = schemas();
+    check_ladder(&plan(&customers, &orders), &customers, &orders);
+}
