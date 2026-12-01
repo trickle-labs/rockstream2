@@ -1,0 +1,527 @@
+//! Direct-source inner joins over complete two-source epochs.
+
+use crate::{Budget, Change, Error, Limits, clone_value, consolidate};
+use rock_algebra::{Node, Plan};
+use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
+use std::{collections::BTreeMap, mem::size_of};
+
+type Key = Vec<Value>;
+struct Stored {
+    count: i64,
+    charge: usize,
+}
+type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
+
+// Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
+// pointers. Each nonempty tree has at most one node per entry. Charge two
+// maximal internal nodes for each of the two map levels, covering transient
+// split/root growth as well as the retained tree. Revalidate this layout bound
+// when the pinned toolchain changes; physical allocator qualification is P2.5.
+const NODE_FIXED: usize = 15 * size_of::<usize>();
+const OUTER_NODE: usize = NODE_FIXED + 11 * size_of::<(Key, BTreeMap<Row, Stored>)>();
+const INNER_NODE: usize = NODE_FIXED + 11 * size_of::<(Row, Stored)>();
+const ENTRY_BYTES: usize = 2 * (OUTER_NODE + INNER_NODE);
+const PROBE_STEPS: usize = 32 * usize::BITS as usize;
+
+struct Prepared {
+    key: Key,
+    row: Row,
+    old: i64,
+    new: i64,
+    charge: usize,
+}
+
+/// A direct-source join. Both inputs and the returned delta belong to one cut.
+pub struct JoinEngine<'a> {
+    plan: &'a Plan,
+    left_id: RelationId,
+    right_id: RelationId,
+    left_schema: &'a Schema,
+    right_schema: &'a Schema,
+    left_keys: Vec<usize>,
+    right_keys: Vec<usize>,
+    limits: Limits,
+    epoch: Epoch,
+    left: Arrangement,
+    right: Arrangement,
+    state_rows: usize,
+    state_bytes: usize,
+    plan_bytes: usize,
+    output: Vec<(Row, i64)>,
+    output_bytes: usize,
+}
+
+impl<'a> JoinEngine<'a> {
+    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        let Node::InnerJoin { left, right, keys } = plan.node() else {
+            return Err(Error::UnsupportedPlan);
+        };
+        let (Node::Source(left_id), Node::Source(right_id)) = (left.node(), right.node()) else {
+            return Err(Error::UnsupportedPlan);
+        };
+        if left_id == right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        let mut budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let mut left_keys = Vec::new();
+        let mut right_keys = Vec::new();
+        budget.reserve(&mut left_keys, keys.len())?;
+        budget.reserve(&mut right_keys, keys.len())?;
+        for &(l, r) in keys {
+            budget.work(
+                left.schema()
+                    .fields()
+                    .len()
+                    .checked_add(right.schema().fields().len())
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            left_keys.push(field_index(left.schema(), l));
+            right_keys.push(field_index(right.schema(), r));
+        }
+        for schema in [plan.schema(), left.schema(), right.schema()] {
+            budget.work(
+                schema
+                    .fields()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            budget.bytes(schema.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+        }
+        budget.bytes(size_of::<Plan>().checked_mul(3).ok_or(Error::ByteLimit)?)?;
+        budget.bytes(
+            keys.capacity()
+                .checked_mul(size_of::<(FieldId, FieldId)>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        Ok(Self {
+            plan,
+            left_id: *left_id,
+            right_id: *right_id,
+            left_schema: left.schema(),
+            right_schema: right.schema(),
+            left_keys,
+            right_keys,
+            limits,
+            epoch: Epoch(0),
+            left: Arrangement::new(),
+            right: Arrangement::new(),
+            state_rows: 0,
+            state_bytes: 0,
+            plan_bytes: limits.bytes - budget.remaining_bytes,
+            output: Vec::new(),
+            output_bytes: 0,
+        })
+    }
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Both batches form a complete epoch. Failure leaves the prior cut intact.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let next_epoch = epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        if left
+            .len()
+            .checked_add(right.len())
+            .is_none_or(|n| n > self.limits.input_rows)
+        {
+            return Err(Error::InputLimit);
+        }
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        budget.bytes(self.plan_bytes)?;
+        budget.bytes(self.state_bytes)?;
+        budget.bytes(self.output_bytes)?;
+        let output_capacity = self
+            .output
+            .capacity()
+            .checked_mul(size_of::<(Row, i64)>())
+            .ok_or(Error::ByteLimit)?;
+        budget.bytes(output_capacity)?;
+        budget.work(
+            output_capacity
+                .checked_add(self.output_bytes)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        for batch in [left, right] {
+            budget.bytes(
+                batch
+                    .capacity()
+                    .checked_mul(size_of::<(Row, i64)>())
+                    .ok_or(Error::ByteLimit)?,
+            )?;
+            for (row, _) in batch {
+                budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+                budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+            }
+        }
+        let l = prepare(
+            left,
+            self.left_schema,
+            &self.left_keys,
+            &self.left,
+            &mut budget,
+        )?;
+        let r = prepare(
+            right,
+            self.right_schema,
+            &self.right_keys,
+            &self.right,
+            &mut budget,
+        )?;
+        let mut state_rows = self.state_rows;
+        let mut state_bytes = self.state_bytes;
+        for p in l.iter().chain(&r) {
+            // Precharge the tree searches and node shifts in commit.
+            charge_probe(&mut budget, &p.key, &p.row)?;
+            let charge = p.charge;
+            if p.old == 0 && p.new != 0 {
+                state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
+                budget.bytes(charge)?;
+            } else if p.old != 0 && p.new == 0 {
+                state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
+                state_bytes = state_bytes.checked_sub(charge).ok_or(Error::ByteLimit)?;
+                budget.work(charge)?;
+            }
+        }
+        if state_rows > self.limits.state_rows {
+            return Err(Error::StateLimit);
+        }
+        let mut delta = Vec::new();
+        for p in &l {
+            if has_null(&p.key) {
+                continue;
+            }
+            charge_probe(&mut budget, &p.key, &p.row)?;
+            if let Some(bucket) = self.right.get(&p.key) {
+                for (row, stored) in bucket {
+                    let old = stored.count;
+                    let new = prepared_count(&r, &p.key, row, old, &mut budget)?;
+                    emit(
+                        self.plan.schema(),
+                        p,
+                        row,
+                        (old, new),
+                        true,
+                        &mut delta,
+                        &mut budget,
+                    )?;
+                }
+            }
+        }
+        for p in &r {
+            if has_null(&p.key) {
+                continue;
+            }
+            charge_probe(&mut budget, &p.key, &p.row)?;
+            if let Some(bucket) = self.left.get(&p.key) {
+                for (row, stored) in bucket {
+                    let old = stored.count;
+                    let new = prepared_count(&l, &p.key, row, old, &mut budget)?;
+                    emit(
+                        self.plan.schema(),
+                        p,
+                        row,
+                        (old, new),
+                        false,
+                        &mut delta,
+                        &mut budget,
+                    )?;
+                }
+            }
+            for left in &l {
+                charge_compare(&mut budget, &left.key, &left.row)?;
+                if left.old == 0 && left.new != 0 && left.key == p.key {
+                    emit(
+                        self.plan.schema(),
+                        p,
+                        &left.row,
+                        (0, left.new),
+                        false,
+                        &mut delta,
+                        &mut budget,
+                    )?;
+                }
+            }
+        }
+        consolidate(&mut delta, &mut budget)?;
+        if delta.len() > self.limits.output_rows {
+            return Err(Error::OutputLimit);
+        }
+        let mut output = Vec::new();
+        budget.reserve(&mut output, delta.len())?;
+        let mut output_bytes = 0usize;
+        for c in delta {
+            let weight = i64::try_from(c.weight).map_err(|_| Error::Overflow)?;
+            output_bytes = output_bytes
+                .checked_add(c.row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                .ok_or(Error::ByteLimit)?;
+            output.push((c.row, weight));
+        }
+        commit(&mut self.left, l);
+        commit(&mut self.right, r);
+        self.state_rows = state_rows;
+        self.state_bytes = state_bytes;
+        self.output = output;
+        self.output_bytes = output_bytes;
+        self.epoch = next_epoch;
+        Ok(&self.output)
+    }
+    pub fn sources(&self) -> (RelationId, RelationId) {
+        (self.left_id, self.right_id)
+    }
+}
+
+fn field_index(schema: &Schema, id: FieldId) -> usize {
+    schema
+        .fields()
+        .iter()
+        .position(|f| f.id == id)
+        .expect("validated key")
+}
+fn has_null(key: &Key) -> bool {
+    key.contains(&Value::Null)
+}
+fn key_bytes(key: &Key) -> Result<usize, Error> {
+    key.iter().try_fold(
+        key.capacity()
+            .checked_mul(size_of::<Value>())
+            .ok_or(Error::ByteLimit)?,
+        |sum, v| {
+            sum.checked_add(if let Value::Text(s) = v {
+                s.capacity()
+            } else {
+                0
+            })
+            .ok_or(Error::ByteLimit)
+        },
+    )
+}
+fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
+    budget.work(
+        key.len()
+            .checked_add(row.values().len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    budget.work(
+        key_bytes(key)?
+            .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+            .and_then(|x| x.checked_add(1))
+            .ok_or(Error::WorkLimit)?,
+    )
+}
+fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
+    budget.work(
+        key.len()
+            .checked_add(row.values().len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    let bytes = key_bytes(key)?
+        .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+        .and_then(|x| {
+            x.checked_add(
+                size_of::<(Key, BTreeMap<Row, Stored>)>()
+                    + size_of::<(Row, Stored)>()
+                    + size_of::<usize>(),
+            )
+        })
+        .ok_or(Error::WorkLimit)?;
+    budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+}
+fn prepare(
+    batch: &[(Row, i64)],
+    schema: &Schema,
+    indices: &[usize],
+    state: &Arrangement,
+    budget: &mut Budget,
+) -> Result<Vec<Prepared>, Error> {
+    let mut changes = Vec::new();
+    budget.reserve(&mut changes, batch.len())?;
+    for (row, weight) in batch {
+        budget.work(
+            schema
+                .fields()
+                .len()
+                .checked_add(1)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        row.validate(schema).map_err(Error::InvalidRow)?;
+        if *weight != 0 {
+            changes.push(Change {
+                row: budget.copy_row(row)?,
+                weight: i128::from(*weight),
+            });
+        }
+    }
+    consolidate(&mut changes, budget)?;
+    let mut prepared = Vec::new();
+    budget.reserve(&mut prepared, changes.len())?;
+    for c in changes {
+        let mut key = Vec::new();
+        budget.reserve(&mut key, indices.len())?;
+        for &index in indices {
+            key.push(clone_value(&c.row.values()[index], budget)?);
+        }
+        charge_probe(budget, &key, &c.row)?;
+        let stored = state.get(&key).and_then(|b| b.get(&c.row));
+        let old = stored.map_or(0, |entry| entry.count);
+        let charge = stored.map_or(0, |entry| entry.charge);
+        let value = i128::from(old)
+            .checked_add(c.weight)
+            .ok_or(Error::Overflow)?;
+        if value < 0 {
+            return Err(Error::InvalidMultiplicity);
+        }
+        let new = i64::try_from(value).map_err(|_| Error::Overflow)?;
+        prepared.push(Prepared {
+            key,
+            row: c.row,
+            old,
+            new,
+            charge,
+        });
+    }
+    // Any new entry may become the bucket's owning key after deletions in
+    // this same epoch. Charge each for the largest possible backing key.
+    for i in 0..prepared.len() {
+        if prepared[i].old != 0 || prepared[i].new == 0 {
+            continue;
+        }
+        budget.work(
+            prepared[i]
+                .key
+                .len()
+                .checked_add(1)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        let mut key_size = key_bytes(&prepared[i].key)?;
+        charge_probe(budget, &prepared[i].key, &prepared[i].row)?;
+        if let Some((existing, _)) = state.get_key_value(&prepared[i].key) {
+            budget.work(existing.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            key_size = key_size.max(key_bytes(existing)?);
+        }
+        for p in &prepared {
+            charge_compare(budget, &p.key, &p.row)?;
+            if p.key == prepared[i].key {
+                key_size = key_size.max(key_bytes(&p.key)?);
+            }
+        }
+        prepared[i].charge = ENTRY_BYTES
+            .checked_add(key_size)
+            .and_then(|n| n.checked_add(prepared[i].row.allocated_bytes()?))
+            .ok_or(Error::ByteLimit)?;
+    }
+    Ok(prepared)
+}
+fn prepared_count(
+    items: &[Prepared],
+    key: &Key,
+    row: &Row,
+    old: i64,
+    budget: &mut Budget,
+) -> Result<i64, Error> {
+    for p in items {
+        charge_compare(budget, &p.key, &p.row)?;
+        if &p.key == key && &p.row == row {
+            return Ok(p.new);
+        }
+    }
+    Ok(old)
+}
+fn emit(
+    schema: &Schema,
+    change: &Prepared,
+    other: &Row,
+    (other_old, other_new): (i64, i64),
+    left_change: bool,
+    output: &mut Vec<Change>,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    charge_compare(budget, &change.key, other)?;
+    let (left_old, left_new, right_old, right_new) = if left_change {
+        (change.old, change.new, other_old, other_new)
+    } else {
+        (other_old, other_new, change.old, change.new)
+    };
+    let old_product = i128::from(left_old) * i128::from(right_old);
+    let new_product = i128::from(left_new) * i128::from(right_new);
+    i64::try_from(old_product).map_err(|_| Error::Overflow)?;
+    i64::try_from(new_product).map_err(|_| Error::Overflow)?;
+    let term = if left_change {
+        (i128::from(change.new) - i128::from(change.old)) * i128::from(other_old)
+    } else {
+        i128::from(other_new) * (i128::from(change.new) - i128::from(change.old))
+    };
+    if term == 0 {
+        return Ok(());
+    }
+    let (left, right) = if left_change {
+        (&change.row, other)
+    } else {
+        (other, &change.row)
+    };
+    let n = left
+        .values()
+        .len()
+        .checked_add(right.values().len())
+        .ok_or(Error::ByteLimit)?;
+    let mut values = Vec::new();
+    budget.reserve(&mut values, n)?;
+    for v in left.values().iter().chain(right.values()) {
+        values.push(clone_value(v, budget)?);
+    }
+    let row = Row::new(schema, values).expect("validated join output");
+    if output.len() == output.capacity() {
+        budget.reserve(output, output.len().checked_add(1).ok_or(Error::ByteLimit)?)?;
+    }
+    output.push(Change { row, weight: term });
+    Ok(())
+}
+fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
+    for p in prepared {
+        if p.new == 0 {
+            let bucket = state.get_mut(&p.key).expect("prepared old key");
+            bucket.remove(&p.row);
+            if bucket.is_empty() {
+                state.remove(&p.key);
+            }
+        } else if p.old != 0 {
+            state
+                .get_mut(&p.key)
+                .expect("prepared key")
+                .get_mut(&p.row)
+                .expect("prepared row")
+                .count = p.new;
+        } else {
+            state.entry(p.key).or_default().insert(
+                p.row,
+                Stored {
+                    count: p.new,
+                    charge: p.charge,
+                },
+            );
+        }
+    }
+    // BTreeMap may retain an empty leaf root after removing its last entry.
+    // Drop that backing before state_bytes is allowed to reach zero.
+    if state.is_empty() {
+        *state = Arrangement::new();
+    }
+}
