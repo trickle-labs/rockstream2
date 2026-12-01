@@ -72,7 +72,7 @@ G1 owning tests:
 - [P1.4 SQL binding cases](crates/rock-sql/tests/binding.rs), owned by [#144](https://github.com/trickle-labs/rockstream2/issues/144). These cover the first internal projection/filter subset and unsupported-clause rejection. Engine composition and original-SQL PostgreSQL comparisons remain open.
 - [P1.1 exact weighted coefficient preparation](crates/rock-core/tests/numeric.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). Coverage excludes output type/scale, composed-plan state and the complete numeric matrix.
 
-- [P1.4 SQL-to-engine transcript](../../crates/g1-verify/examples/projection.rs), owned by [#144](https://github.com/trickle-labs/rockstream2/issues/144), observes emitted changes at every cut and compares the original SQL against PostgreSQL through [the existing oracle command](../../scripts/check-postgres.py). It covers one projection/filter path, NULL, duplicates, retractions, an empty epoch, checked overflow/retry and a wrong-binding control. Joins, aggregates, wider SQL and generated histories remain open.
+- [P1.4 SQL-to-engine transcript](crates/g1-verify/examples/projection.rs), owned by [#144](https://github.com/trickle-labs/rockstream2/issues/144), observes emitted changes at every cut and compares the original SQL against PostgreSQL through [the existing oracle command](scripts/check-postgres.py). It covers one projection/filter path, NULL, duplicates, retractions, an empty epoch, checked overflow/retry and a wrong-binding control. Joins, aggregates, wider SQL and generated histories remain open.
 
 Illustrative allocation of regression evidence:
 
