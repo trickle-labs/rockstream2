@@ -536,7 +536,12 @@ impl Budget {
         Ok(())
     }
 
-    fn entry(&mut self, existing: usize, row_bytes: usize) -> Result<(), EvaluationError> {
+    fn entry(
+        &mut self,
+        existing: usize,
+        row_bytes: usize,
+        row: &Row,
+    ) -> Result<(), EvaluationError> {
         self.remaining.rows = self
             .remaining
             .rows
@@ -549,9 +554,17 @@ impl Budget {
             .ok_or(EvaluationError::ByteLimit)?;
         self.bytes(node)?;
         // Include cleanup work if a later admission fails.
+        self.work(
+            row.values()
+                .len()
+                .checked_add(1)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        let numeric =
+            rock_core::numeric_comparison_work(row.values()).ok_or(EvaluationError::WorkLimit)?;
         let comparisons = existing
             .checked_add(2)
-            .and_then(|n| n.checked_mul(row_bytes.checked_add(1)?))
+            .and_then(|n| n.checked_mul(row_bytes.checked_add(1)?.checked_add(numeric)?))
             .ok_or(EvaluationError::WorkLimit)?;
         self.work(comparisons)
     }
@@ -671,7 +684,7 @@ fn add(
     budget: &mut Budget,
 ) -> Result<(), EvaluationError> {
     let row_bytes = budget.row_bytes(&row)?;
-    budget.entry(wide.len(), row_bytes)?;
+    budget.entry(wide.len(), row_bytes, &row)?;
     let value = wide.entry(row).or_default();
     *value = value.checked_add(count).ok_or(EvaluationError::Overflow)?;
     Ok(())
@@ -683,7 +696,7 @@ fn finish(wide: BTreeMap<Row, i128>, budget: &mut Budget) -> Result<Bag, Evaluat
         if count != 0 {
             let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
             let row_bytes = budget.row_bytes(&row)?;
-            budget.entry(output.len(), row_bytes)?;
+            budget.entry(output.len(), row_bytes, &row)?;
             output.insert(row, count);
         }
     }
@@ -741,7 +754,7 @@ fn evaluate_node(
             for (row, count) in input {
                 if expression(predicate, &plan.schema, &row, budget, 0)? == Value::Boolean(true) {
                     let row_bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), row_bytes)?;
+                    budget.entry(output.len(), row_bytes, &row)?;
                     output.insert(row, count);
                 }
             }
@@ -819,7 +832,7 @@ fn evaluate_node(
                 values.push(Value::BigInt(count));
                 let row = Row::new(&plan.schema, values).expect("validated count result");
                 let bytes = budget.row_bytes(&row)?;
-                budget.entry(output.len(), bytes)?;
+                budget.entry(output.len(), bytes, &row)?;
                 output.insert(row, 1);
             }
             Ok(output)
@@ -845,7 +858,7 @@ fn evaluate_node(
                 values.push(Value::Null);
                 let key = Row::new(&plan.schema, values).expect("validated sum schema");
                 let bytes = budget.row_bytes(&key)?;
-                budget.entry(grouped.len(), bytes)?;
+                budget.entry(grouped.len(), bytes, &key)?;
                 budget.bytes(16 * std::mem::size_of::<(NumericInteger, bool)>())?;
                 grouped.insert(key, (NumericInteger::ZERO, false));
             }
@@ -881,7 +894,7 @@ fn evaluate_node(
                 values.push(Value::Null);
                 let key = Row::new(&plan.schema, values).expect("validated sum group");
                 let bytes = budget.row_bytes(&key)?;
-                budget.entry(grouped.len(), bytes)?;
+                budget.entry(grouped.len(), bytes, &key)?;
                 budget.bytes(16 * std::mem::size_of::<(NumericInteger, bool)>())?;
                 let state = grouped.entry(key).or_insert((NumericInteger::ZERO, false));
                 match row.values()[index] {
@@ -916,7 +929,7 @@ fn evaluate_node(
                 });
                 let row = Row::new(&plan.schema, values).expect("validated sum result");
                 let bytes = budget.row_bytes(&row)?;
-                budget.entry(output.len(), bytes)?;
+                budget.entry(output.len(), bytes, &row)?;
                 output.insert(row, 1);
             }
             Ok(output)
@@ -999,7 +1012,7 @@ fn evaluate_node(
                     let row = Row::new(&plan.schema, values)
                         .expect("validated join output must match its schema");
                     let row_bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), row_bytes)?;
+                    budget.entry(output.len(), row_bytes, &row)?;
                     assert!(
                         output.insert(row, count).is_none(),
                         "distinct input pairs yield distinct concatenated rows"

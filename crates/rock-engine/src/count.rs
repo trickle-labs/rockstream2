@@ -667,6 +667,7 @@ fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let bytes = key_bytes(key)?
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(key)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }

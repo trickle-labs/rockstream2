@@ -6,6 +6,11 @@ use arrow_buffer::i256;
 use std::cmp::Ordering;
 use std::fmt::{self, Write};
 
+/// Conservative logical work units for one scaled comparison. Arrow's two
+/// fixed-width divisions per operand use at most four u64 limbs; two 78-byte
+/// renderings and their digit comparisons remain below this fixed charge.
+pub const COMPARISON_WORK: usize = 8192;
+
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledNumeric {
     coefficient: i256,
@@ -28,6 +33,11 @@ impl ScaledNumeric {
         self.scale.max(0) as u16
     }
     pub(crate) fn compare(a: i256, sa: i16, b: i256, sb: i16) -> Ordering {
+        // The overwhelmingly common homogeneous-scale path stays a single
+        // fixed-width integer comparison, including direct SUM epoch output.
+        if sa == sb {
+            return a.cmp(&b);
+        }
         if a == i256::ZERO {
             return i256::ZERO.cmp(&b);
         }

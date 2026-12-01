@@ -401,6 +401,9 @@ fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Err
                 .allocated_bytes()
                 .ok_or(Error::ByteLimit)?
                 .checked_add(size_of::<Change>())
+                .and_then(|n| {
+                    n.checked_add(rock_core::numeric_comparison_work(change.row.values())?)
+                })
                 .ok_or(Error::WorkLimit)?;
             Ok::<_, Error>(max.max(bytes))
         })?;
@@ -628,6 +631,9 @@ impl Budget {
                 .allocated_bytes()
                 .ok_or(Error::ByteLimit)?
                 .checked_add(size_of::<Entry>())
+                .and_then(|n| {
+                    n.checked_add(rock_core::numeric_comparison_work(change.row.values())?)
+                })
                 .ok_or(Error::WorkLimit)?;
             Ok::<_, Error>(max.max(bytes))
         })?;

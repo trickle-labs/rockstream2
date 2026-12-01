@@ -86,6 +86,16 @@ pub enum Value {
     Text(String),
 }
 
+/// Extra bounded work for comparing a value slice, beyond byte scanning.
+/// Callers must separately precharge visiting the slice itself.
+pub fn numeric_comparison_work(values: &[Value]) -> Option<usize> {
+    values
+        .iter()
+        .filter(|v| matches!(v, Value::Numeric(_)))
+        .count()
+        .checked_mul(scaled_numeric::COMPARISON_WORK)
+}
+
 /// Equality and ordering apply within one schema. Validate against the target
 /// schema when admitting an existing row to a typed relation.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]

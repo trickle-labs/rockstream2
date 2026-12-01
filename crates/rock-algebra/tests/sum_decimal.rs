@@ -145,3 +145,25 @@ fn full_precision_weighted_sum_and_display_scale() {
         "18446744073709551613999999999999999999815532559262904483.86"
     );
 }
+
+#[test]
+fn numeric_comparison_work_is_admitted_before_reference_map_access() {
+    use rock_algebra::EvaluationError;
+    let s = Schema::new(vec![Field {
+        id: FieldId(9),
+        name: "n".into(),
+        data_type: LogicalType::Numeric,
+        nullable: false,
+    }])
+    .unwrap();
+    let p = Plan::source(RelationId(3), s.clone());
+    let item = Row::new(&s, vec![n(1, 1)]).unwrap();
+    let source = Sources::from([(RelationId(3), vec![(item, 1)])]);
+    let mut bound = limits();
+    bound.work = 10_000;
+    assert_eq!(
+        evaluate(&p, &source, bound),
+        Err(EvaluationError::WorkLimit)
+    );
+    assert!(evaluate(&p, &source, limits()).is_ok());
+}
