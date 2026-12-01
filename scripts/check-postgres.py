@@ -309,10 +309,12 @@ if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_
 print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
 
 # Direct-source BIGINT SUM: submit original SQL and compare complete bags.
-sum_queries = [
-    'SELECT SUM(amount) AS total FROM orders',
-    'SELECT o.region AS r, SUM(o.amount) AS total FROM orders AS o GROUP BY o.region',
-]
+sum_queries = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_incremental', '--', '--queries'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(sum_queries) != 2:
+    raise AssertionError('expected the two original incremental SUM queries')
 sum_commands = ['CREATE TEMP TABLE orders (region text COLLATE "C", amount bigint, other bigint);']
 for cut in range(4):
     if cut == 1:
@@ -343,9 +345,13 @@ sum_reference = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'sum'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if sum_reference != sum_pg:
-    raise AssertionError(f'SUM SQL/reference mismatch: reference={sum_reference!r}, postgres={sum_pg!r}')
-print('PostgreSQL original-SQL SUM cuts and wrong-column control passed')
+sum_incremental = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if sum_reference != sum_pg or sum_incremental != sum_pg:
+    raise AssertionError(f'SUM mismatch: reference={sum_reference!r}, incremental={sum_incremental!r}, postgres={sum_pg!r}')
+print('PostgreSQL original-SQL SUM reference/incremental cuts and wrong-column control passed')
 
 # Same source is replayed once; the original SQL reads both aliases.
 self_join_query = 'SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id'
