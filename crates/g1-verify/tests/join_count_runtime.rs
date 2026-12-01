@@ -366,3 +366,63 @@ fn self_join_uses_one_source_arrangement_and_counts_cross_term() {
         &[(expected, -3)]
     );
 }
+
+#[test]
+fn sql_join_count_preserves_decimal_groups_and_null_counted_values() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(3, 2).unwrap();
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let p = bind_join("SELECT COUNT(r.amount), l.amount FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.amount", &relations).unwrap();
+    let decimal = |n| Value::Decimal(Decimal::new(ty, n).unwrap());
+    let left = Row::new(&s, vec![Value::BigInt(7), decimal(-12)]).unwrap();
+    let right = Row::new(&s, vec![Value::BigInt(7), decimal(42)]).unwrap();
+    let null = Row::new(&s, vec![Value::BigInt(7), Value::Null]).unwrap();
+    let output = |n| Row::new(p.schema(), vec![Value::BigInt(n), decimal(-12)]).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(left.clone(), 2)],
+            &vec![(right.clone(), 3), (null, 4)]
+        )
+        .unwrap(),
+        &[(output(6), 1)]
+    );
+    let changes = e
+        .apply(Epoch(1), &vec![(left, -1)], &vec![(right, -1)])
+        .unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        changes
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        std::collections::BTreeMap::from([(output(6), -1), (output(2), 1)])
+    );
+}

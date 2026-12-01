@@ -318,3 +318,67 @@ fn grouped_count_self_join_multiplies_weights_and_excludes_null_keys() {
         Ok(BTreeMap::from([(expected, 1)]))
     );
 }
+
+#[test]
+fn join_count_accepts_decimal_payload_and_counts_only_nonnull_values() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let decimal = DecimalType::new(3, 2).unwrap();
+    let left = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "id".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let right = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(decimal),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &right,
+        },
+    ];
+    let plan = bind_join(
+        "SELECT l.id, COUNT(r.amount) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
+        &relations,
+    )
+    .unwrap();
+    let left_row = Row::new(&left, vec![Value::BigInt(7)]).unwrap();
+    let value = Row::new(
+        &right,
+        vec![
+            Value::BigInt(7),
+            Value::Decimal(Decimal::new(decimal, 42).unwrap()),
+        ],
+    )
+    .unwrap();
+    let null = Row::new(&right, vec![Value::BigInt(7), Value::Null]).unwrap();
+    let sources = Sources::from([
+        (RelationId(1), vec![(left_row, 2)]),
+        (RelationId(2), vec![(value, 3), (null, 4)]),
+    ]);
+    let expected = Row::new(plan.schema(), vec![Value::BigInt(7), Value::BigInt(6)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([(expected, 1)]))
+    );
+}
