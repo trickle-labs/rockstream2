@@ -152,6 +152,42 @@ if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[10] or
     raise AssertionError(f'SQL wrong-binding control failed: engine={observed[10]!r}, postgres={postgres[10]!r}')
 print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
 
+# The CAST SQL is independently replayed against the same input cuts.
+cast_observed = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_cast_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+cast_original = 'SELECT CAST(v AS NUMERIC(4,1)) AS x FROM t'
+cast_wrong = 'SELECT CAST(other AS NUMERIC(4,1)) AS x FROM t'
+def cast_cut(cut, query):
+    return (
+        f"SELECT '{cut}|' || COALESCE(string_agg(k || ':' || n::text, ',' ORDER BY k COLLATE \"C\"), '') "
+        f"FROM (SELECT COALESCE((x * 10)::numeric(4,0)::text, 'N') AS k, count(*) AS n "
+        f"FROM ({query}) AS cast_rows GROUP BY x) AS grouped;"
+    )
+cast_sql = ['CREATE TEMP TABLE t (v numeric(8,2), other numeric(8,2));']
+def cast_check(cut):
+    cast_sql.extend([cast_cut(cut, cast_original), cast_cut(cut, cast_wrong)])
+cast_check(0)
+cast_sql.append('INSERT INTO t VALUES (1.23,7.77),(1.24,8.88),(1.24,8.88),(-1.25,9.99),(NULL,1.11);')
+cast_check(1)
+cast_sql.extend([
+    'DELETE FROM t WHERE ctid = (SELECT ctid FROM t WHERE v=1.24 LIMIT 1);',
+    'DELETE FROM t WHERE v=-1.25;',
+])
+cast_check(2)
+cast_sql.append('DELETE FROM t;')
+cast_check(3)
+cast_postgres = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(cast_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(cast_observed) != 8 or len(cast_postgres) != 8 or
+        cast_observed[:4] != cast_postgres[::2] or cast_observed[4:] != cast_postgres[1::2] or
+        cast_observed[1] == cast_postgres[3]):
+    raise AssertionError(f'SQL decimal CAST cuts or wrong-binding control failed: engine={cast_observed!r}, postgres={cast_postgres!r}')
+print('PostgreSQL original-SQL decimal CAST cuts and wrong-binding control passed')
+
 # These are the original SQL texts used by the SQL-to-reference transcript,
 # evaluated directly by PostgreSQL against the independent input history.
 count_queries = [
