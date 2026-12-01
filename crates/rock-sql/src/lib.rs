@@ -30,6 +30,16 @@ pub fn bind(
     schema: Schema,
 ) -> Result<Plan, BindError> {
     let (from, projection, selection, groups) = parse_select(sql)?;
+    if schema.fields().len() > 4096 {
+        return Err(BindError::ResourceLimit);
+    }
+    if schema
+        .fields()
+        .iter()
+        .any(|field| field.data_type == LogicalType::Numeric)
+    {
+        return Err(BindError::Unsupported);
+    }
     let table = &from[0];
     if !table.joins.is_empty() {
         return Err(BindError::Unsupported);
@@ -547,6 +557,14 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
                 .is_none_or(|bytes| bytes > 65_536)
         {
             return Err(BindError::ResourceLimit);
+        }
+        if relation
+            .schema
+            .fields()
+            .iter()
+            .any(|field| field.data_type == LogicalType::Numeric)
+        {
+            return Err(BindError::Unsupported);
         }
         let projections = relation
             .schema
