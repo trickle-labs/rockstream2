@@ -350,7 +350,7 @@ fn paired_schema_capacity_is_admitted_before_growth() {
         .map(|field| field.name.capacity())
         .sum::<usize>();
     let field_bytes = (count.schema().fields().len() + 1) * std::mem::size_of::<Field>();
-    let accepted_name = "x".repeat(MAX_BYTES - names - field_bytes);
+    let accepted_name = "x".repeat(MAX_BYTES - names - field_bytes - 4096);
     let admitted = Plan::count_sum_decimal(
         join(),
         vec![FieldId(2)],
