@@ -21,14 +21,43 @@ for row in expected:
         raise ValueError('invalid expected region')
     if int(row[0]) not in range(5):
         raise ValueError('invalid expected cut')
-sql = ['CREATE TEMP TABLE customers (id bigint primary key, region text COLLATE "C" NOT NULL);',
-       'CREATE TEMP TABLE orders (id bigint primary key, customer bigint NOT NULL, amount numeric(18,2) NOT NULL);']
-query = 'SELECT c.region, count(*)::bigint AS n, sum(o.amount) AS revenue FROM customers c JOIN orders o ON c.id=o.customer GROUP BY c.region'
+reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'w1g_count_sum_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(reference) != 5:
+    raise ValueError('invalid W1-G reference transcript length')
+reference_cuts = []
+for cut, line in enumerate(reference):
+    prefix, separator, contents = line.partition('|')
+    if separator != '|' or prefix != str(cut):
+        raise ValueError('invalid W1-G reference cut')
+    entries = []
+    seen = set()
+    for entry in contents.split(',') if contents else []:
+        region, count, cents = entry.split(':')
+        if region not in ('North', 'South') or region in seen:
+            raise ValueError('invalid W1-G reference region')
+        seen.add(region)
+        entries.append((region, int(count), int(cents)))
+    reference_cuts.append(entries)
+
+sql = ['CREATE TEMP TABLE customers (customer_id bigint primary key, region text COLLATE "C" NOT NULL);',
+       'CREATE TEMP TABLE orders (order_id bigint primary key, customer_id bigint NOT NULL, amount numeric(18,2) NOT NULL);']
+query = '''SELECT c.region, COUNT(*) AS order_count, SUM(o.amount) AS revenue
+FROM customers c JOIN orders o ON c.customer_id = o.customer_id
+GROUP BY c.region'''
+wrong_key = query.replace('c.customer_id = o.customer_id', 'c.customer_id = o.order_id')
 
 def check(cut):
     values = [f"('{r[1]}', {int(r[2])}::bigint, {int(r[3])}::numeric / 100)" for r in expected if int(r[0]) == cut]
     want = 'VALUES ' + ','.join(values) if values else 'SELECT NULL::text, NULL::bigint, NULL::numeric WHERE false'
     sql.append(f"DO $$ BEGIN IF EXISTS (({query}) EXCEPT ALL ({want})) OR EXISTS (({want}) EXCEPT ALL ({query})) THEN RAISE EXCEPTION 'W1-G cut {cut} mismatch'; END IF; END $$;")
+    reference_values = [f"('{region}', {count}::bigint, {cents}::numeric / 100)" for region, count, cents in reference_cuts[cut]]
+    ref = 'VALUES ' + ','.join(reference_values) if reference_values else 'SELECT NULL::text, NULL::bigint, NULL::numeric WHERE false'
+    sql.append(f"DO $$ BEGIN IF EXISTS (({query}) EXCEPT ALL ({ref})) OR EXISTS (({ref}) EXCEPT ALL ({query})) THEN RAISE EXCEPTION 'W1-G reference cut {cut} mismatch'; END IF; END $$;")
+    if cut == 1:
+        sql.append(f"DO $$ BEGIN IF NOT EXISTS (({query}) EXCEPT ALL ({wrong_key})) AND NOT EXISTS (({wrong_key}) EXCEPT ALL ({query})) THEN RAISE EXCEPTION 'W1-G wrong-key control did not differ'; END IF; END $$;")
 
 check(0)
 for epoch in range(4):
@@ -40,13 +69,13 @@ for epoch in range(4):
         if table == 'customer':
             if value not in ('North', 'South'):
                 raise ValueError('invalid fixture region')
-            predicate = f"id={identifier} AND region='{value}'"
+            predicate = f"customer_id={identifier} AND region='{value}'"
             vals = f"{identifier}, '{value}'"
             target = 'customers'
         else:
             if table != 'order':
                 raise ValueError('invalid fixture table')
-            predicate = f'id={identifier} AND customer={int(value)} AND amount={int(cents)}::numeric/100'
+            predicate = f'order_id={identifier} AND customer_id={int(value)} AND amount={int(cents)}::numeric/100'
             vals = f'{identifier}, {int(value)}, {int(cents)}::numeric/100'
             target = 'orders'
         if weight == '1':
@@ -86,7 +115,7 @@ DO $$ BEGIN
 END $$;
 ''')
 subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-d', 'postgres'], input='\n'.join(sql), text=True, check=True, env=os.environ)
-print('PostgreSQL W1-G complete-cut comparisons passed')
+print('PostgreSQL W1-G original-SQL reference and handwritten complete-cut comparisons and wrong-key control passed')
 
 # Run the bound SQL through the engine and compare its emitted changes at each
 # complete cut with the original SQL independently replayed in PostgreSQL.

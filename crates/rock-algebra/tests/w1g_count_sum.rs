@@ -6,8 +6,7 @@ use rock_core::{
 };
 use std::collections::BTreeMap;
 
-#[test]
-fn paired_reference_matches_handwritten_and_pinned_donor_cuts() {
+pub fn reference_cuts() -> Vec<String> {
     let field = |id, name: &str, data_type| Field {
         id: FieldId(id),
         name: name.into(),
@@ -66,9 +65,10 @@ fn paired_reference_matches_handwritten_and_pinned_donor_cuts() {
     assert_eq!(donor.len(), 5);
     let mut customer_rows = BTreeMap::<i64, String>::new();
     let mut order_rows = BTreeMap::<i64, (i64, i128)>::new();
-    let check = |cut: usize,
-                 customer_rows: &BTreeMap<i64, String>,
-                 order_rows: &BTreeMap<i64, (i64, i128)>| {
+    let mut transcript = Vec::new();
+    let mut check = |cut: usize,
+                     customer_rows: &BTreeMap<i64, String>,
+                     order_rows: &BTreeMap<i64, (i64, i128)>| {
         let source = Sources::from([
             (
                 RelationId(1),
@@ -143,6 +143,14 @@ fn paired_reference_matches_handwritten_and_pinned_donor_cuts() {
                     .is_none()
             );
         }
+        transcript.push(format!(
+            "{cut}|{}",
+            actual
+                .iter()
+                .map(|(region, (count, cents))| format!("{region}:{count}:{cents}"))
+                .collect::<Vec<_>>()
+                .join(",")
+        ));
         assert_eq!(actual, expected[cut], "handwritten cut {cut}");
         assert_eq!(
             format!("cut {cut}: {donor_bag:?}"),
@@ -189,4 +197,10 @@ fn paired_reference_matches_handwritten_and_pinned_donor_cuts() {
         }
         check(epoch + 1, &customer_rows, &order_rows);
     }
+    transcript
+}
+
+#[test]
+fn paired_reference_matches_handwritten_and_pinned_donor_cuts() {
+    assert_eq!(reference_cuts().len(), 5);
 }

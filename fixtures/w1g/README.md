@@ -53,5 +53,7 @@ diff -u "$FIXTURE_REPO/fixtures/w1g/donor-count-sum-cuts.txt" "$DONOR_TMP/cuts.t
 
 Offline reproduction requires cached dependencies. The donor uses i64 count and
 sum and does not establish the wider paired-reference numeric envelope. The
-comparison is batch-reference evidence; incremental, SQL and full G1 gate
+comparison is batch-reference evidence. The PostgreSQL checker also compares
+these reference cuts directly with the original W1-G SQL and exercises a
+wrong-join-key control. SQL binding, incremental execution and full G1 gate
 qualification remain open.
