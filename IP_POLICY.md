@@ -7,171 +7,168 @@ patent clearance, extra license restriction or promise of non-infringement.
 third-party material retains its applicable terms. Rockstream is not an Apache
 Software Foundation project merely because it uses that license.
 
+**Autonomous default:** IP hygiene is part of the existing agent development,
+independent review and release-evidence workflow, not a separate milestone,
+approval queue, legal project or routine human handoff. This policy requires
+no human IP reviewer, paid search, attorney assessment, separate patent
+sign-off or recurring per-PR search. Agents have standing authority to apply
+the procedures below, choose a compatible alternative within the authorized
+design scope, and defer an affected optional mechanism. Existing architecture,
+integration and release authority remains unchanged. No agent may waive a
+known rights obligation, issue a legal opinion or claim clearance.
+
 ## 1. Contributions and rights
 
 Follow [CONTRIBUTING.md](CONTRIBUTING.md). Apache-2.0 sections 2, 3 and 5
-provide the applicable contribution copyright and limited contributor patent
-grants. Section 3 includes patent-litigation termination for the work in the
-circumstances specified there. Neither these grants nor an independent
-implementation confer permission under unrelated third-party patents.
-Do not imply that the project owns all contributors' copyrights, that every
-dependency grants patent rights, or that the license offers indemnification.
-Preserve existing ownership and attribution evidence. Do not add a copyright
-owner or year without a factual basis.
+provide the applicable copyright and limited contributor patent grants;
+section 3 includes patent-litigation termination in the specified circumstances.
+Neither these grants nor independent implementation cover unrelated third-party
+patent claims. Do not imply universal patent permission, indemnification or
+ownership of all contributors' copyrights. Preserve ownership and attribution
+evidence; do not invent a copyright owner or year.
 
-Humans are responsible for rights to material they submit, including authorized
-agent-assisted work. Record the actual source and permission for imported
-material, and do not attribute authorship, sign a certificate, assert an
-employer's consent or accept legal terms on somebody else's behalf. Escalate
-uncertain employment, contractor, corporate, commissioned-work or donor rights
-to the maintainer; obtain appropriate written permission before accepting the
-affected material. No blanket copyright assignment or CLA is required by this
-policy; a specific grant or agreement may be needed for unusual contributions.
+For authorized agent work, use existing task authority and provenance; do not
+seek repeated human confirmation. Never fabricate authorship, a DCO sign-off,
+employer consent or a grant of rights. If third-party or donor rights cannot
+be established from available evidence, do not incorporate that material:
+use an authorized alternative or defer it. External contributors provide
+their own truthful DCO confirmation; independent agents can check it. No CLA
+or blanket assignment is required.
 
 ## 2. Provenance and third-party materials
 
-- Apply the independent implementation boundary in
-  [research sources](docs/research/sources.md). Public accessibility is not
-  permission to copy code, tests, diagrams, documentation, data or other assets.
-  Cite technical ideas and use independently authored implementations/tests,
-  or deliberately reuse material under verified compatible terms.
-- For a new or changed dependency, vendored asset, donor port or generated
-  artifact containing third-party material, record upstream identity, exact
-  version/commit and path, applicable license(s) and selected alternative
-  where relevant, modifications, required notices and permission/approval
-  evidence in the existing PR or donor record. Include build/test dependencies,
-  native libraries, bundled tools, images and assets in the relevant inventory;
-  distinguish what is actually redistributed from what is only used to build
-  or test. Check transitive obligations and the intended integration and
-  distribution model. A declared SPDX expression or registry label alone is
-  not conclusive evidence of rights.
-- Prefer well-understood permissive licenses with compatible obligations.
-  Do not import material with unknown, missing, incompatible, source-available
-  or otherwise restrictive terms without resolving actual rights and
-  compatibility; seek maintainer and legal review where needed. Do not
-  assume a permissive copyright license supplies a third-party patent grant.
-  Review standards-related licensing obligations when adopting a mechanism
-  that may require them. Preserve upstream license, patent, trademark and
-  attribution notices and mark modified upstream files as required.
-- AI output is subject to the same policy: no copying from unauthorized
-  sources, no confidential or restricted material in prompts or commits,
-  no laundering through translation or regeneration. Investigate suspicious
-  similarity or uncertain provenance; replace or obtain permission rather
-  than silently stripping attribution. Record meaningful external sources
-  and imported material, not private prompts or routine AI usage receipts.
+Apply the independent implementation boundary in
+[research sources](docs/research/sources.md). Public access does not authorize
+copying code, tests, diagrams, documentation, data or other assets. Cite
+research ideas and independently implement them, or deliberately reuse
+material under verified compatible terms. These measures address provenance,
+not patent clearance.
+
+For new or materially changed third-party material, use the existing PR,
+dependency metadata or donor record to identify the exact upstream
+version/commit/path, applicable license and selected alternative where
+relevant, permission, modifications and required notices. Reuse lockfiles,
+upstream license texts and existing inventory/checks rather than duplicate
+records. Include relevant transitive, native, build/test and bundled assets;
+distinguish redistribution from build/test use. Review only the changed
+rights and obligations; an SPDX expression alone is not conclusive.
+
+Prefer well-understood permissive terms. Preserve required license, patent,
+trademark, attribution and modification notices. Check applicable patent
+grants and standards obligations; do not infer them from a permissive
+copyright license. If terms are missing, incompatible or uncertain, replace
+or defer the material instead of requesting an exception or new permission.
+Apply the same rules to AI output; investigate suspicious similarity, avoid
+confidential or restricted inputs, and never strip attribution or launder
+copied material. No routine AI receipt or private prompt history is needed.
 
 ## 3. Patent risk and freedom to operate
 
-Distinguish technical prior art (potential evidence about patent validity)
-from freedom to operate (FTO: rights relevant to a specific implementation,
-activity and jurisdiction). Independent development, research publication,
-open-source availability, a different language, elapsed time or use of a
-standard primitive is not by itself a defense or a clearance finding.
-Patent rights can affect development, distribution, use and commercial hosting,
-including open-source and noncommercial activities. Counsel determines the
-applicable law and scope.
+Prior art is potential evidence about patent validity; freedom to operate
+(FTO) concerns rights relevant to actual implementation, activity and
+jurisdiction. Neither an old or published idea, an open-source implementation,
+an independent rewrite, nor a standard primitive guarantees non-infringement.
+Patent rights may affect open-source development, use, distribution and
+hosting. Agents conduct preliminary factual screening, not legal clearance.
 
-Use the existing ADR/issue/PR workflow to identify IP-sensitive mechanisms
-when a new algorithm, storage/publication protocol, reuse decision or release
-changes the risk. Routine implementation of an already reviewed mechanism
-within its reviewed scope does not require a new blanket patent search.
-Do not introduce a separate approval queue or a public patent watchlist.
+Use the lightest relevant check in the existing work item and independent
+review. No new patent-search job, checklist, report or approval for routine
+work within existing reviewed scope.
 
-Initial targeted review scope (not findings of infringement and not an
-amendment to technical gate acceptance):
-
-| Adoption point | Mechanisms to screen before affected adoption |
+| Situation | Agent action |
 | --- | --- |
-| G1 | First-order delta and weighted-bag execution; DBSP-based incremental compilation, join/aggregate lowering |
+| Routine implementation, fixes, refactors, established mechanism within reviewed scope | Continue; cite existing sources only where needed. No repeat search or IP report. |
+| New IP-sensitive algorithm, protocol, optimization or material change of scope | Alongside normal design research, run a bounded, targeted search of dated research and potentially relevant patent families; compare actual technical behavior and available status evidence. Reuse prior findings and narrow to the selected mechanism. Run in parallel with unrelated implementation, not as a milestone-wide prerequisite. Record meaningful factual sources and limitations in the existing work item or appropriate restricted evidence. Independent agents review the affected evidence as part of normal review. |
+| Concrete credible rights concern | Contain only the affected material/mechanism or distribution; preserve evidence and use a compatible alternative, verified existing permission or omission/deferral. Continue unrelated work. Do not activate or distribute an affected mechanism while a credible concern is unresolved. |
+| Release/capability promotion | Reuse current scoped evidence; check distribution-specific license/notice obligations and known unresolved concerns. Refresh only material changes in implementation, deployment territories, distribution, patent status or known claims. No separate FTO certificate, mandatory external counsel or legal approval for a preview or production release. |
+
+A credible concern is supported by specific evidence, e.g. a relevant
+potentially enforceable claim whose limitations plausibly map to the selected
+behavior, a specific license conflict, uncertain rights to imported material
+or an actual rights assertion. A keyword/title match, a competitor patent
+portfolio, inability to prove universal freedom to operate or a published
+paper alone is not such a finding. Document material uncertainty without
+calling it clearance; use a bounded, risk-proportionate search rather than
+an open-ended investigation.
+
+Initial research priorities, not new gate prerequisites:
+
+| Adoption point | Mechanisms for targeted screening as selected |
+| --- | --- |
+| G1 | First-order delta and weighted-bag execution; DBSP-based compilation and lowering |
 | G2 | Immutable object data/metadata, conditional publication, admission, checkpoint/overlay and exact-parent recovery |
 | G3a | Online view lifecycle, CDC and resumable delivery |
-| G3b-S/F/I/P and G5 | Shared arrangements, factorized/higher-order maintenance, logical MVCC, independent scheduling, parameter lifting, pipelining and advanced optimization, as selected |
+| G3b-S/F/I/P and G5 | Shared arrangements, factorized/higher-order maintenance, logical MVCC, independent scheduling, parameter lifting, pipelining and advanced optimization |
 | G4 and selected deployment profiles | Distributed ownership/fencing, reader leases/GC, serving separation, suspension/wake and alternative coordination |
 
-The maintainer owns the scope, including the actual implementation and intended
-countries of development, distribution, use and deployment. Start with G1/G2
-because work is underway; review the existing public baseline too. Use a
-qualified patent professional for targeted FTO searches and claim interpretation
-when the risk warrants it, and obtain a release-specific counsel assessment
-before the first external runnable preview or commercial deployment (whichever
-is earlier) covering the mechanisms actually offered and intended territories.
-Refresh at material changes in architecture, distribution, claims/status,
-territories or release scope; confirm disposition at release authorization
-rather than repeat unchanged searches for each PR.
+Prioritize G1/G2 and the already-public baseline in parallel with existing
+work; do not delay unrelated increments or research all future alternatives
+before choosing one. If specific findings warrant deeper investigation,
+identify the examined revision/configuration, relevant claim/family,
+priority/publication dates, relevant territories, available official status
+evidence, technical behavior and alternatives. Use actual claims, not just
+abstracts; distinguish granted rights, pending applications, unknown status
+and published prior art. Check official registers when relying on status;
+record gaps instead of guessing. Patent scope, equivalents, validity,
+enforceability and unpublished applications limit what screening can establish.
 
-For a credible issue or counsel-directed search, the restricted working record
-should identify the examined revision/configuration, claim and patent family,
-priority/publication dates, relevant jurisdictions, verified legal status,
-claim limitations mapped to actual behavior, possible alternatives or licenses,
-owner, disposition and review triggers. Check official national/regional
-registers; a search result or abstract is not an infringement conclusion.
-Published applications and unavailable/unpublished applications remain
-limitations of any search. Do not claim universal patent safety. Counsel
-evaluates claims, applicable equivalents, validity, enforceability and
-permissions. Agents can support factual research, not provide clearance.
-
-Keep the affected adoption or release on hold when a credible concern is
-unresolved; unrelated authorized work may proceed. Options include an
-appropriately reviewed alternative design, a verified license/permission,
-omission or other counsel-advised resolution. Preserve the semantic contracts
-and independent baseline where possible; a fallback or feature flag does not
-itself make existing public distribution or use safe. The maintainer
-authorizes the disposition, with qualified advice where needed. Do not
-announce a non-infringement finding or negotiate rights on behalf of the project.
+Independent agents may verify a factual permission or a genuinely distinct
+implementation and select it within existing authorization; they may not
+declare a disputed claim invalid, unenforceable or legally non-infringed.
+If a credible issue cannot be resolved on that basis, leave the affected
+mechanism out of the supported scope or stop affected use/distribution,
+including reconsidering already-public affected material as appropriate.
+A feature flag alone does not resolve existing distribution. Preserve exact
+semantic contracts and reference paths where possible; if no authorized
+alternative meets the contract, report the scoped blocker. Do not make
+human/counsel availability a dependency of unaffected development. A formal
+legal opinion, negotiated permission, filing or response to an actual legal
+demand is outside agent authority; this policy does not authorize or require
+commissioning those services.
 
 ## 4. Technical publications and defensive prior art
 
-Extend [the existing research index](docs/research/sources.md) rather than
-maintain a duplicate registry. For substantive mechanisms, record a stable
-versioned public reference, documented publication date (distinguish a
-submission/commit date from evidence of actual public availability), precise
-technical teaching, applicable ADR or implementation and limitations. Prior art
-must be evaluated against the relevant claim and date; later publications do
-not automatically invalidate earlier patents.
+Extend [the existing research index](docs/research/sources.md) when useful:
+record a stable public version, supported publication date, precise technical
+teaching, applicable ADR or implementation and limitations. Distinguish a
+commit timestamp from actual public availability. Later research does not
+automatically invalidate earlier patent claims.
 
-Publish technically reproducible design explanations and versioned code for
-approved open mechanisms, with invariants, algorithms, limitations and
-examples. Keep public tags/releases and dated references to establish what
-was disclosed and when; do not backdate evidence. For potentially patentable
-new project inventions, the maintainer decides whether to publish defensively
-or seek advice about filing before public disclosure. Disclosure can destroy
-novelty in many jurisdictions. Do not publish confidential inventions,
-counsel communications, or a third party's restricted material in order to
-create prior art. No patent filing or licensing commitment is authorized by
-this policy.
+Default to defensive publication through the existing authorized public
+design/implementation workflow, not a separate disclosure approval. Preserve
+versioned technical explanations, invariants, limitations and reproducible
+examples in existing docs, commits and releases. Do not backdate evidence
+or expose confidential inventions or restricted material. Public disclosure
+can destroy novelty in many jurisdictions; do not publish anything outside
+authorized public scope, promise patent ownership or initiate patent filings.
 
 ## 5. Releases and concern handling
 
-Before an external runnable distribution, the release owner records the
-exact source/binary revision, distribution contents, resolved dependency
-inventory/SBOM, license compatibility disposition, relevant license texts,
-attributions and applicable NOTICE material. Include the full Apache-2.0
-license with source and binary distributions; include applicable NOTICE and
-other required third-party notices, including for vendored or statically
-linked material, and upstream modification notices. An SBOM is an inventory,
-not license compliance or patent clearance. Use the existing development
-license/dependency checks and approved, pinned tools; missing obligations or
-unresolved rights block affected distribution. No routine publication of
-crates, signing or release is authorized here.
+Use the existing release evidence for the exact distributed source/binary
+revision: resolved dependency inventory/SBOM, applicable license texts,
+attribution/NOTICE and modification notices, and disposition of known rights
+concerns. Include Apache-2.0 and applicable third-party obligations for the
+actual distribution, including vendored or linked material. Reuse the
+existing pinned dependency/license checks and build provenance; no separate
+IP release report or additional legal sign-off. Missing applicable license
+obligations or unresolved credible rights concerns still block the affected
+distribution. An SBOM and a screening result are not patent clearance.
+Existing release authorization remains separate.
 
-A rights holder or contributor with a credible concern can contact a
-maintainer through an established private channel; if none is available,
-request private contact via a minimal public GitHub issue without posting
-confidential details. Do not promise confidentiality through a public issue.
-Preserve relevant commits, sources, dependency identities and communications,
-notify the maintainer promptly, and do not delete evidence, make admissions,
-offer a license or contact an asserting party on the project's behalf.
-The maintainer coordinates counsel and any appropriate containment, correction,
-notice, redesign or release decision. Preserve accurate public engineering
-records; do not suppress known concerns or use confidentiality as a reason to
-continue an unresolved affected adoption.
+A contributor or rights holder may use an established private contact channel,
+or request private contact via a minimal public issue without confidential
+details. Preserve relevant evidence and report a concrete blocker through
+existing project channels; do not delete evidence, make admissions, negotiate
+rights or contact asserting parties on behalf of the project. Use existing
+authorized containment and alternative-design procedures; an actual legal
+demand cannot be adjudicated by agents.
 
-Keep claim charts, legal opinions and sensitive correspondence in a
-maintainer-controlled restricted location, with confidentiality/privilege
-arrangements directed by counsel. Public PRs need only the technical scope and
-review disposition necessary for integration, not speculative legal conclusions
-or confidential materials. Independent reviewers verify relevant engineering
-and provenance evidence; they do not certify legal clearance.
+Keep sensitive claim analysis and correspondence in an authorized restricted
+location if available; do not create or publish such a record in a public
+repository. Do not claim privilege for agent research. If no authorized
+restricted location exists, record only non-sensitive factual scope and the
+necessary blocker/disposition; do not fabricate or conceal material facts.
+Independent agents review evidence and technical choices, not legal clearance.
 
 ## References
 
