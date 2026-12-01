@@ -1,0 +1,87 @@
+//! Same-descriptor decimal order and fail-closed mixed descriptors.
+use rock_algebra::{Expr, Plan, PlanError, Projection, ReferenceLimits, Sources, evaluate};
+use rock_core::{
+    Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
+    decimal::{Decimal, DecimalType},
+};
+use std::collections::BTreeMap;
+fn field(id: u64, ty: LogicalType) -> Field {
+    Field {
+        id: FieldId(id),
+        name: format!("f{id}"),
+        data_type: ty,
+        nullable: true,
+    }
+}
+#[test]
+fn same_descriptor_compares_raw_extrema_and_null_at_all_scale_ends() {
+    for scale in [-1000, 0, 1000] {
+        let ty = DecimalType::new(38, scale).unwrap();
+        let schema = Schema::new(vec![
+            field(1, LogicalType::Decimal(ty)),
+            field(2, LogicalType::Decimal(ty)),
+        ])
+        .unwrap();
+        let p = Plan::project(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![Projection {
+                id: FieldId(3),
+                name: "gt".into(),
+                expr: Expr::Greater(
+                    Box::new(Expr::Column(FieldId(1))),
+                    Box::new(Expr::Column(FieldId(2))),
+                ),
+            }],
+        )
+        .unwrap();
+        let m = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+        let d = |n| Value::Decimal(Decimal::new(ty, n).unwrap());
+        let rows = vec![
+            (Row::new(&schema, vec![d(m), d(-m)]).unwrap(), 1),
+            (Row::new(&schema, vec![d(-m), d(m)]).unwrap(), 1),
+            (Row::new(&schema, vec![d(0), d(0)]).unwrap(), 1),
+            (Row::new(&schema, vec![Value::Null, d(0)]).unwrap(), 1),
+        ];
+        let bag = evaluate(
+            &p,
+            &Sources::from([(RelationId(1), rows)]),
+            ReferenceLimits {
+                rows: 100,
+                bytes: 1_000_000,
+                work: 10_000_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            bag,
+            BTreeMap::from([
+                (Row::new(p.schema(), vec![Value::Boolean(true)]).unwrap(), 1),
+                (
+                    Row::new(p.schema(), vec![Value::Boolean(false)]).unwrap(),
+                    2
+                ),
+                (Row::new(p.schema(), vec![Value::Null]).unwrap(), 1)
+            ])
+        );
+    }
+}
+#[test]
+fn mixed_descriptors_and_numeric_coercions_remain_rejected() {
+    let a = DecimalType::new(8, 2).unwrap();
+    let b = DecimalType::new(8, 1).unwrap();
+    for right in [
+        LogicalType::Decimal(b),
+        LogicalType::BigInt,
+        LogicalType::Numeric,
+    ] {
+        let schema = Schema::new(vec![field(1, LogicalType::Decimal(a)), field(2, right)]).unwrap();
+        let expr = Expr::Greater(
+            Box::new(Expr::Column(FieldId(1))),
+            Box::new(Expr::Column(FieldId(2))),
+        );
+        assert_eq!(
+            Plan::filter(Plan::source(RelationId(1), schema), expr),
+            Err(PlanError::WrongExpressionType)
+        );
+    }
+}

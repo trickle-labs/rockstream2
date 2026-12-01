@@ -537,6 +537,9 @@ fn expression(
                 (Expr::Greater(..), Value::BigInt(a), Value::BigInt(b)) => {
                     Ok(Value::Boolean(a > b))
                 }
+                (Expr::Greater(..), Value::Decimal(a), Value::Decimal(b)) => {
+                    Ok(Value::Boolean(a.coefficient() > b.coefficient()))
+                }
                 (Expr::Equal(..), a, b) => Ok(Value::Boolean(a == b)),
                 _ => unreachable!("validated expression types"),
             }

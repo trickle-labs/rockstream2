@@ -152,6 +152,47 @@ if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[10] or
     raise AssertionError(f'SQL wrong-binding control failed: engine={observed[10]!r}, postgres={postgres[10]!r}')
 print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
 
+# Same-descriptor DECIMAL ordering, using the exact original SQL for every scale.
+decimal_greater_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_greater', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+decimal_greater_wrong = 'SELECT id FROM items WHERE b > a'
+def decimal_greater_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(id::text || ':' || n::text, ',' ORDER BY id), '') "
+            f'FROM (SELECT id, count(*) AS n FROM ({query}) AS rows(id) GROUP BY id) AS bag;')
+for scale in (-1000, 2, 1000):
+    def d(coefficient):
+        return f'{coefficient}e{-scale}'
+    decimal_greater_commands = [
+        f'CREATE TEMP TABLE items (id bigint NOT NULL, a numeric(38,{scale}), b numeric(38,{scale}));',
+        decimal_greater_cut(0, decimal_greater_sql),
+        'BEGIN;',
+        f'INSERT INTO items VALUES (1,{d(2)},{d(1)}),(1,{d(2)},{d(1)}),(2,{d(-2)},{d(-1)}),(3,NULL,{d(0)}),(4,{d(1)},{d(1)}),(5,{d(-1)},{d(-2)});',
+        'COMMIT;',
+        decimal_greater_cut(1, decimal_greater_sql), decimal_greater_cut(1, decimal_greater_wrong),
+        'BEGIN;',
+        'DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 LIMIT 1);',
+        'DELETE FROM items WHERE id=2;',
+        f'INSERT INTO items VALUES (2,{d(2)},{d(-1)});',
+        'COMMIT;',
+        decimal_greater_cut(2, decimal_greater_sql),
+        'DELETE FROM items;',
+        decimal_greater_cut(3, decimal_greater_sql),
+    ]
+    decimal_greater_pg = subprocess.run(
+        ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+        input='\n'.join(decimal_greater_commands), text=True, capture_output=True, check=True, env=os.environ,
+    ).stdout.splitlines()
+    decimal_greater_engine = subprocess.run(
+        ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_greater', '--', str(scale)],
+        cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+    ).stdout.splitlines()
+    if (len(decimal_greater_pg) != 5 or decimal_greater_engine != decimal_greater_pg[:2] + decimal_greater_pg[3:] or
+            decimal_greater_pg[1] == decimal_greater_pg[2]):
+        raise AssertionError(f'DECIMAL ordering SQL or wrong-column control failed at scale {scale}: engine={decimal_greater_engine!r}, postgres={decimal_greater_pg!r}')
+print('PostgreSQL original-SQL same-descriptor DECIMAL ordering cuts and wrong-column controls passed')
+
 # These are the original SQL texts used by the SQL-to-reference transcript,
 # evaluated directly by PostgreSQL against the independent input history.
 count_queries = [
