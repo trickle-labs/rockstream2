@@ -291,3 +291,40 @@ fn decimal_sum_projection_remains_unsupported() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn signed_decimal_cancellation_and_retraction() {
+    let t = DecimalType::new(8, 2).unwrap();
+    let p = plan(t, false);
+    let positive = row(t, Some(1), Some(123));
+    let negative = row(t, Some(2), Some(-123));
+    let mut e = SumEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    accum(&mut bag, e.output());
+    accum(
+        &mut bag,
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(positive.clone(), 2), (negative.clone(), 2)],
+        )
+        .unwrap(),
+    );
+    check(
+        &p,
+        &bag,
+        vec![(positive.clone(), 2), (negative.clone(), 2)],
+        BTreeMap::from([(out(&p, vec![n(0, 2)]), 1)]),
+    );
+    accum(
+        &mut bag,
+        e.apply(Epoch(1), RelationId(1), &vec![(negative.clone(), -1)])
+            .unwrap(),
+    );
+    check(
+        &p,
+        &bag,
+        vec![(positive, 2), (negative, 1)],
+        BTreeMap::from([(out(&p, vec![n(123, 2)]), 1)]),
+    );
+}
