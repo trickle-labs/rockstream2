@@ -6,6 +6,13 @@ This specification defines the safety boundary shared by ingestion, incremental 
 
 ## Mechanism adoption
 
+The [2026-12-01 G1/G2 investigation](../research/g1-g2-technical-screening.md)
+records a scoped unresolved durable table-data/metadata representation concern,
+including the existing SlateDB-backed G0 paths. [#211](https://github.com/trickle-labs/rockstream2/issues/211)
+owns its representation and existing-use disposition within current G2 work.
+The candidate layouts below are not approved for affected adoption by that
+research; unaffected protocol work continues with every stated invariant intact.
+
 [ADR 0013](../adr/0013-minimum-mechanisms-and-independent-qualification.md) separates the supported capability set from the complete target architecture. The initial single-process profile promises exact retained published boundaries, durable input and publication, in-process short-read protection, durable pins for transferable/long-lived obligations, and fenced recovery. Same-group, same-cadence sharing (`G3b-S`) and eligible factorization (`G3b-F`) can qualify independently. Arbitrary-cut history, independently scheduled shared consumers and online isolation belong to `G3b-I`; pipelining belongs to evidence-triggered `G3b-P`. Out-of-process readers and their lease/GC protocol remain G4 mechanisms.
 
 [ADR 0014](../adr/0014-incremental-delivery-and-earned-complexity.md) starts metadata with a bounded compact manifest and one logical operation per CAS. Batching and immutable metadata pages require a measured workload limit; their complete safety contracts apply whenever enabled. Internal runnable increments do not replace full preview qualification.
