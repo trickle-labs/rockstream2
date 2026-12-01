@@ -192,6 +192,14 @@ pub enum Node {
     },
 }
 
+fn source_or_filtered_source(plan: &Plan) -> bool {
+    match plan.node() {
+        Node::Source(_) => true,
+        Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+        _ => false,
+    }
+}
+
 impl Plan {
     pub fn source(id: RelationId, schema: Schema) -> Self {
         Self {
@@ -320,7 +328,7 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !matches!(input.node, Node::Source(_)) {
+        if !source_or_filtered_source(&input) {
             return Err(PlanError::WrongExpressionType);
         }
         if Expr::Column(field).descriptor(&input.schema)?.0 != LogicalType::BigInt {
@@ -354,6 +362,12 @@ impl Plan {
         id: FieldId,
         name: String,
     ) -> Result<Self, PlanError> {
+        if input.schema.fields().len() > 4096 {
+            return Err(PlanError::ResourceLimit);
+        }
+        if !matches!(input.node(), Node::Source(_)) {
+            return Err(PlanError::WrongExpressionType);
+        }
         let sum = Self::sum_bigint(input, groups, field, id, name)?;
         let Node::SumBigInt {
             input,
@@ -385,7 +399,7 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !matches!(input.node, Node::Source(_)) {
+        if !source_or_filtered_source(&input) {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(

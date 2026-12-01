@@ -241,17 +241,8 @@ fn bound_decimal_projection_work_rejection_is_atomic() {
 }
 
 #[test]
-fn decimal_sum_filter_and_join_remain_unsupported() {
+fn decimal_sum_join_remains_unsupported() {
     use rock_sql::{BindError, Relation, bind_join};
-    assert_eq!(
-        bind(
-            "SELECT SUM(v) FROM items WHERE true",
-            "items",
-            RelationId(1),
-            schema()
-        ),
-        Err(BindError::Unsupported)
-    );
     let s = schema();
     let relations = [
         Relation {
