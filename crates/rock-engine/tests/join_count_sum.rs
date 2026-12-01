@@ -8,7 +8,7 @@ use rock_engine::{
     AvgEngine, CountEngine, Engine, Error, JoinCountEngine, JoinEngine, Limits, SumEngine,
 };
 
-fn ungrouped() -> (Plan, Schema, Schema) {
+fn ungrouped(scale: i16) -> (Plan, Schema, Schema) {
     let schema = |id, ty| {
         Schema::new(vec![Field {
             id: FieldId(id),
@@ -29,7 +29,7 @@ fn ungrouped() -> (Plan, Schema, Schema) {
         Field {
             id: FieldId(3),
             name: "v".into(),
-            data_type: LogicalType::Decimal(DecimalType::new(38, 2).unwrap()),
+            data_type: LogicalType::Decimal(DecimalType::new(38, scale).unwrap()),
             nullable: true,
         },
     ])
@@ -65,7 +65,7 @@ fn limits() -> Limits {
 
 #[test]
 fn only_join_count_accepts_the_paired_plan() {
-    let (p, _, _) = ungrouped();
+    let (p, _, _) = ungrouped(2);
     let limits = limits();
     let projected = Plan::project(
         p.clone(),
@@ -106,8 +106,11 @@ fn only_join_count_accepts_the_paired_plan() {
 }
 
 fn amount(schema: &Schema, cents: Option<i128>) -> Row {
+    let LogicalType::Decimal(ty) = schema.fields()[1].data_type else {
+        panic!("amount type")
+    };
     let value = cents.map_or(Value::Null, |n| {
-        Value::Decimal(Decimal::new(DecimalType::new(38, 2).unwrap(), n).unwrap())
+        Value::Decimal(Decimal::new(ty, n).unwrap())
     });
     Row::new(schema, vec![Value::BigInt(1), value]).unwrap()
 }
@@ -121,7 +124,7 @@ fn result(plan: &Plan, count: i64, coefficient: Option<i128>) -> Row {
 
 #[test]
 fn count_only_changes_null_sum_and_retracts_to_empty() {
-    let (p, left, right) = ungrouped();
+    let (p, left, right) = ungrouped(2);
     let mut e = JoinCountEngine::new(&p, limits()).unwrap();
     let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
     let null = amount(&right, None);
@@ -149,7 +152,7 @@ fn count_only_changes_null_sum_and_retracts_to_empty() {
 
 #[test]
 fn late_count_overflow_discards_both_aggregates_and_allows_same_epoch_retry() {
-    let (p, left, right) = ungrouped();
+    let (p, left, right) = ungrouped(2);
     let mut e = JoinCountEngine::new(&p, limits()).unwrap();
     let max = i64::MAX;
     let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
@@ -178,7 +181,7 @@ fn late_count_overflow_discards_both_aggregates_and_allows_same_epoch_retry() {
 
 #[test]
 fn wide_sum_changes_sign_at_constant_maximum_count() {
-    let (p, left, right) = ungrouped();
+    let (p, left, right) = ungrouped(2);
     let mut e = JoinCountEngine::new(&p, limits()).unwrap();
     let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
     let coefficient = 99_999_999_999_999_999_999_999_999_999_999_999_999;
@@ -217,5 +220,80 @@ fn wide_sum_changes_sign_at_constant_maximum_count() {
             panic!("expected numeric sum")
         };
         assert_eq!(sum.scale(), 2);
+    }
+}
+
+#[test]
+fn extreme_decimal_scales_preserve_the_coefficient_and_display() {
+    for scale in [-1000, 1000] {
+        let (p, left, right) = ungrouped(scale);
+        let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+        let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
+        let r = amount(&right, Some(1));
+        let changes = e
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r.clone(), 1)])
+            .unwrap();
+        let [(_, -1), (added, 1)] = changes else {
+            panic!("replaced empty aggregate")
+        };
+        let [Value::BigInt(1), Value::Numeric(sum)] = added.values() else {
+            panic!("paired result")
+        };
+        assert_eq!(
+            sum.try_coefficient().unwrap(),
+            rock_core::NumericInteger::from(1)
+        );
+        assert_eq!(sum.scale(), scale);
+        let expected = if scale < 0 {
+            format!("1{}", "0".repeat(1000))
+        } else {
+            format!("0.{}1", "0".repeat(999))
+        };
+        assert_eq!(sum.to_string(), expected);
+        let changes = e.apply(Epoch(1), &vec![(l, -1)], &vec![(r, -1)]).unwrap();
+        let [(_, -1), (empty, 1)] = changes else {
+            panic!("returned to empty aggregate")
+        };
+        assert_eq!(empty.values(), &[Value::BigInt(0), Value::Null]);
+    }
+}
+
+#[test]
+fn paired_work_and_state_exhaustion_leave_both_sources_at_the_old_epoch() {
+    let (p, left, right) = ungrouped(2);
+    let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
+    let r = amount(&right, Some(1));
+    for (bounds, error) in [
+        (
+            Limits {
+                work: 2_500_000,
+                ..limits()
+            },
+            Error::WorkLimit,
+        ),
+        (
+            Limits {
+                state_rows: 1,
+                ..limits()
+            },
+            Error::StateLimit,
+        ),
+    ] {
+        let mut e = JoinCountEngine::new(&p, bounds).unwrap();
+        assert_eq!(
+            e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r.clone(), 1)]),
+            Err(error)
+        );
+        assert_eq!(e.epoch(), Epoch(0));
+        assert_eq!(e.output(), &[(result(&p, 0, None), 1)]);
+        assert_eq!(
+            e.apply(Epoch(0), &vec![], &vec![(r.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert!(
+            e.apply(Epoch(0), &vec![], &vec![(r.clone(), 1)])
+                .unwrap()
+                .is_empty()
+        );
     }
 }
