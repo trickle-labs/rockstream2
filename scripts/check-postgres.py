@@ -60,3 +60,53 @@ for epoch in range(4):
 sql.append("DO $$ BEGIN IF (SELECT count(*) FROM orders) <> 0 THEN RAISE EXCEPTION 'empty COUNT mismatch'; END IF; END $$;")
 subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-d', 'postgres'], input='\n'.join(sql), text=True, check=True, env=os.environ)
 print('PostgreSQL W1-G complete-cut comparisons passed')
+
+# Run the bound SQL through the engine and compare its emitted changes at each
+# complete cut with the original SQL independently replayed in PostgreSQL.
+observed = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(observed) != 6:
+    raise ValueError('invalid SQL-to-engine transcript length')
+
+original = 'SELECT region, amount + 1 AS result FROM orders WHERE amount > 0'
+def projection_cut(cut):
+    return (
+        f"SELECT '{cut}|' || COALESCE(string_agg(region || ':' || result::text || ':' || n::text, "
+        f"',' ORDER BY region COLLATE \"C\", result), '') FROM "
+        f"(SELECT region, result, count(*) AS n FROM ({original}) AS result_rows "
+        f"GROUP BY region, result) AS grouped;"
+    )
+
+projection_sql = [
+    'CREATE TEMP TABLE orders (region text COLLATE "C" NOT NULL, amount bigint);',
+    projection_cut(0),
+    "INSERT INTO orders VALUES ('A',2),('A',2),('B',NULL),('C',-1);",
+    projection_cut(1),
+    'BEGIN;',
+    "DELETE FROM orders WHERE ctid = (SELECT ctid FROM orders WHERE region='A' AND amount=2 LIMIT 1);",
+    "INSERT INTO orders VALUES ('B',4),('B',4);",
+    'COMMIT;',
+    projection_cut(2),
+    'BEGIN;',
+    "DELETE FROM orders WHERE region='A' AND amount=2;",
+    "INSERT INTO orders VALUES ('D',3);",
+    'COMMIT;',
+    projection_cut(3),
+    'BEGIN; COMMIT;',
+    projection_cut(4),
+    'CREATE TEMP TABLE names (first bigint, second bigint);',
+    'INSERT INTO names VALUES (11,29);',
+    'SELECT second FROM names;',
+]
+postgres = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(projection_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(postgres) != 6 or observed[:5] != postgres[:5]:
+    raise AssertionError(f'SQL projection cuts differ: engine={observed[:5]!r}, postgres={postgres[:5]!r}')
+binding = observed[5].split('|')
+if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[5] or binding[2] == postgres[5]:
+    raise AssertionError(f'SQL wrong-binding control failed: engine={observed[5]!r}, postgres={postgres[5]!r}')
+print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
