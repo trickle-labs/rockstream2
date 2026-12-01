@@ -344,6 +344,7 @@ impl<'a> JoinEngine<'a> {
                     budget.bytes(charge)?;
                     state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
                     state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                    peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
                     charge
                 } else {
                     let charge = stored.expect("existing result").charge;
@@ -373,7 +374,8 @@ impl<'a> JoinEngine<'a> {
                 output.push((c.row, weight));
             }
         }
-        if state_rows > self.limits.state_rows {
+        // Source and result commits can insert before their old entries are removed.
+        if peak_rows > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
         commit(&mut self.left, l);

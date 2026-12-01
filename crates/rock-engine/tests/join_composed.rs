@@ -486,3 +486,29 @@ fn composed_join_accounts_for_renamed_input_plan_storage() {
     assert!(matches!(JoinEngine::new(&p, bounds), Err(Error::ByteLimit)));
     assert!(JoinEngine::new(&p, limits()).is_ok());
 }
+
+#[test]
+fn row_limit_covers_projected_result_replacement_peak() {
+    let p = plan(0);
+    let l = row(&schema(1, 2), 1, Some(2));
+    let old = row(&schema(3, 4), 1, Some(5));
+    let new = row(&schema(3, 4), 1, Some(4));
+    let mut bounds = limits();
+    bounds.state_rows = 4;
+    let mut engine = JoinEngine::new(&p, bounds).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(old.clone(), 1)])
+            .unwrap(),
+        &[(output(&p, Some(5)), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![], &vec![(old.clone(), -1), (new, 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![], &vec![(old, -1)]).unwrap(),
+        &[(output(&p, Some(5)), -1)]
+    );
+}
