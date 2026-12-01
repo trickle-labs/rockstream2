@@ -70,6 +70,8 @@ G1 owning tests:
 
 - [P1.1 exact weighted coefficient preparation](../../crates/rock-core/tests/numeric.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). Coverage excludes output type/scale, composed-plan state and the complete numeric matrix.
 
+- [P1.5 projection/filter snapshot properties](../../crates/rock-algebra/tests/properties.rs), owned by [#145](https://github.com/trickle-labs/rockstream2/issues/145). Raw generated snapshots independently determine complete expected bags and overflow errors. Fixed ChaCha seeds and bounded shrinking reproduce the reversed-predicate control and its minimized regression. Transaction histories, incremental deltas, SQL binding and PostgreSQL replay remain uncovered by this slice.
+
 Illustrative allocation of regression evidence:
 
 | Contract | Lowest effective evidence | Additional boundary evidence |
