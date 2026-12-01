@@ -16,18 +16,26 @@ Existing streaming databases typically force a painful trade-off between operati
 
 **Repository status: architecture, implementation plan, scoped G0 experiments and early G1 semantic implementation; no production engine or qualified deployment profile.** The Rust workspace, independent W1-G oracle, native-kernel spike and bounded Quint model have scoped evidence records. Public API/deployment capabilities and performance targets remain proposals; those experiments do not establish a gate pass or production result. Baseline audit was prepared against Rockstream commit [`d3f973a`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478) (`0.72.0`).
 
-**Immediate execution order:** the [pre-G1 dependency baseline refresh (#148)](https://github.com/trickle-labs/rockstream2/issues/148) is integrated. Implement G1 under the [implementation plan](docs/planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) and [procedural integration policy](docs/design/development-workflow.md#3-risk-based-required-checks). PostgreSQL 18.7 is the selected oracle baseline. This does not claim G1 or G2 qualification.
+**Immediate execution order:** the [pre-G1 dependency baseline refresh (#148)](https://github.com/trickle-labs/rockstream2/issues/148) is integrated. Implement G1 under the [implementation plan](docs/planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) and [procedural integration policy](DEVELOPMENT.md#3-risk-based-required-checks). PostgreSQL 18.7 is the selected oracle baseline. This does not claim G1 or G2 qualification.
 
 ## Start here
 
-| Read | Purpose |
+For coding agents, [AGENTS.md](AGENTS.md) is the mandatory entry point. It requires the four foundational policies below; detailed specifications and planning remain scoped to the task.
+
+| Foundational document | Purpose |
 | --- | --- |
-| [Design](DESIGN.md) | Integrated architecture, dual cloud profiles, invariants, storage/metadata model, and transaction walkthrough |
+| [AGENTS.md](AGENTS.md) | Agent entry point and task operating instructions |
+| [DESIGN.md](DESIGN.md) | Architecture, product contracts and invariants |
+| [ROCK_STYLE.md](ROCK_STYLE.md) | Engineering principles and enforceable constraints |
+| [VERIFICATION.md](VERIFICATION.md) | Verification architecture and correctness evidence |
+| [DEVELOPMENT.md](DEVELOPMENT.md) | Workflow, CI and integration policy |
+
+| Further reading | Purpose |
+| --- | --- |
 | [Requirements](docs/planning/requirements.md) | Product thesis, guarantees, target workloads, and honest profile SLOs |
 | [Implementation plan](docs/planning/implementation-plan.md) | The single roadmap: gate ladder, work IDs, exit evidence, and stop/pivot signals (`G0 → G1 → G2 → G3a`, independent IVM capabilities, and profile-based `G6-S`/`G6-D`) |
 | [Implementation start](docs/planning/implementation-start.md) | Two-track G0 kill-switch probes, canonical `W1-G` golden workload, and initial issue seeds |
 | [Decision records](docs/adr/README.md) | Architectural commitments, alternatives, and decision gates (`ADR 0001`–`0014`) |
-| [RockStyle](ROCK_STYLE.md) | Engineering constraints: types, release safety checks, bounds, and a small verification stack |
 | [Current-system audit](docs/research/current-system-audit.md) | Evidence-based comparison with Rockstream v1 |
 | [Implementation experience report](docs/research/implementation-experience-report.md) | Lessons from Rockstream v1's delivery history, verification, and CI |
 
@@ -38,8 +46,6 @@ Existing streaming databases typically force a painful trade-off between operati
 | [Semantics and compiler](docs/design/semantics-and-compiler.md) | What does a query mean, how is it incrementalized, and what makes a rewrite safe? |
 | [Consistency and storage](docs/design/consistency-and-storage.md) | What is durable, how do single-root metadata CAS, measured batching, immutable deltas, SlateDB indexes, logical MVCC, reader leases (G4), and grace-window GC work? |
 | [Runtime and operations](docs/design/runtime-and-operations.md) | How do execution, memory/spill, connectors, view fault isolation, elasticity, suspension, and DR work? |
-| [Testing and verification](docs/design/testing-and-verification.md) | How do we verify semantics and protocols pragmatically at the lowest effective layer? |
-| [Development workflow](docs/design/development-workflow.md) | How do we keep PR CI fast (<5 min) while running deep verification asynchronously? |
 | [Agent-first development](docs/design/agent-development.md) | How do autonomous agents and human maintainers collaborate without turning review into a bottleneck? |
 | [SQL and API contract](docs/reference/sql-and-apis.md) | Which capabilities arrive when, and what do reads, writes, subscriptions, and errors mean? |
 | [Qualification](docs/planning/qualification.md) | How are correctness, resilience, economics, and performance proved before promotion? |

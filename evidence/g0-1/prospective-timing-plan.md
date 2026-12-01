@@ -1,7 +1,7 @@
 # Prospective G0.1 ordinary-PR timing observation plan
 
 This plan records a repeatable observation, not a new release gate or a pass.
-The existing [delivery objective](../../docs/design/development-workflow.md#1-fast-and-safe-delivery)
+The existing [delivery objective](../../DEVELOPMENT.md#1-fast-and-safe-delivery)
 and [G0.1 exit criteria](../../docs/planning/qualification.md#g0-feasibility-decisions)
 remain authoritative. The [preliminary record](preliminary.md) explains why
 selected historical runs and same-head reruns do not establish the ordinary-PR
