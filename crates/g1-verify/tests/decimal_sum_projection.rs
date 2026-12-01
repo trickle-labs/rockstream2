@@ -273,3 +273,68 @@ fn decimal_sum_filter_and_join_remain_unsupported() {
         Err(BindError::Unsupported)
     );
 }
+
+#[test]
+fn projected_decimal_sum_preserves_extreme_scales_and_retractions() {
+    use rock_algebra::{Expr, Plan, Projection};
+    for scale in [-1000, 1000] {
+        let ty = DecimalType::new(1, scale).unwrap();
+        let input = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        }])
+        .unwrap();
+        let direct = Plan::sum_decimal(
+            Plan::source(RelationId(1), input.clone()),
+            vec![],
+            FieldId(1),
+            FieldId(2),
+            "sum".into(),
+        )
+        .unwrap();
+        let plan = Plan::project(
+            direct,
+            vec![
+                Projection {
+                    id: FieldId(3),
+                    name: "a".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+                Projection {
+                    id: FieldId(4),
+                    name: "b".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap();
+        let row = Row::new(&input, vec![Value::Decimal(Decimal::new(ty, 1).unwrap())]).unwrap();
+        let mut e = SumEngine::new(&plan, limits()).unwrap();
+        let result = e
+            .apply(Epoch(0), RelationId(1), &vec![(row.clone(), 2)])
+            .unwrap();
+        let [Value::Numeric(a), Value::Numeric(b)] = result[1].0.values() else {
+            panic!("projected numeric")
+        };
+        assert_eq!(a.coefficient(), NumericInteger::from(2));
+        assert_eq!(b.coefficient(), NumericInteger::from(2));
+        assert_eq!(a.scale(), scale);
+        assert_eq!(b.scale(), scale);
+        let expected = if scale < 0 {
+            format!("2{}", "0".repeat(1000))
+        } else {
+            format!("0.{}2", "0".repeat(999))
+        };
+        assert_eq!(a.to_string(), expected);
+        assert_eq!(b.to_string(), expected);
+        let null = Row::new(plan.schema(), vec![Value::Null, Value::Null]).unwrap();
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(row, -2)])
+                .unwrap()
+                .last(),
+            Some(&(null, 1))
+        );
+    }
+}
