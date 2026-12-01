@@ -173,6 +173,24 @@ fn wide_nonnull_count_and_admission_errors() {
 }
 
 #[test]
+fn filtered_avg_remains_outside_the_direct_reference_scope() {
+    use rock_algebra::Expr;
+    let source = Plan::source(RelationId(1), schema());
+    let filtered = Plan::filter(
+        source,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::avg_bigint(filtered, vec![], FieldId(2), FieldId(3), "avg".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+}
+
+#[test]
 fn negative_fraction_and_leading_digit_scale_boundary() {
     let p = plan(false);
     for (values, expected, scale) in [

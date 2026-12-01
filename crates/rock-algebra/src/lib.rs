@@ -309,7 +309,7 @@ impl Plan {
         })
     }
 
-    /// BIGINT SUM over a source or a direct-source join. Empty and all-NULL groups produce NULL.
+    /// BIGINT SUM over a source, filtered source, or direct-source join.
     pub fn sum_bigint(
         input: Self,
         groups: Vec<FieldId>,
@@ -357,7 +357,7 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !matches!(input.node, Node::Source(_)) {
+        if !matches!(input.node(), Node::Source(_)) {
             return Err(PlanError::WrongExpressionType);
         }
         let sum = Self::sum_bigint(input, groups, field, id, name)?;
@@ -380,7 +380,7 @@ impl Plan {
         })
     }
 
-    /// Homogeneous DECIMAL SUM over a source or a direct-source join.
+    /// Homogeneous DECIMAL SUM over a source, filtered source, or direct-source join.
     pub fn sum_decimal(
         input: Self,
         groups: Vec<FieldId>,
@@ -531,6 +531,7 @@ impl Plan {
 fn sum_input(input: &Plan) -> bool {
     match input.node() {
         Node::Source(_) => true,
+        Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
         Node::InnerJoin { left, right, .. } => {
             matches!(left.node(), Node::Source(_)) && matches!(right.node(), Node::Source(_))
         }

@@ -1,4 +1,4 @@
-use rock_algebra::{EvaluationError, Plan, PlanError, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{EvaluationError, Expr, Plan, PlanError, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -195,6 +195,18 @@ fn joined_sum_complete_bags_cover_nulls_duplicates_and_retractions() {
         if ty == LogicalType::BigInt {
             assert_eq!(
                 Plan::avg_bigint(join.clone(), vec![], FieldId(4), FieldId(5), "avg".into()),
+                Err(PlanError::WrongExpressionType)
+            );
+            let filtered_join = Plan::filter(
+                join.clone(),
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    data_type: LogicalType::Boolean,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                Plan::sum_bigint(filtered_join, vec![], FieldId(4), FieldId(5), "s".into()),
                 Err(PlanError::WrongExpressionType)
             );
         }
