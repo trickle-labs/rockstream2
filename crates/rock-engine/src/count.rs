@@ -68,6 +68,7 @@ pub struct CountEngine<'a> {
     predicate: Option<&'a Expr>,
     indices: Vec<usize>,
     counted: Option<usize>,
+    count_expr: Option<&'a Expr>,
     sum_mode: bool,
     avg_mode: bool,
     sum_scale: i16,
@@ -203,15 +204,19 @@ impl<'a> CountEngine<'a> {
             }
         }
         let plan = count_plan;
-        let counted = match (sum_field, expr) {
+        let (counted, count_expr) = match (sum_field, expr) {
             (Some(id), _) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), id))
+                (Some(field_index(input.schema(), id)), None)
             }
-            (None, None) => None,
+            (None, None) => (None, None),
             (None, Some(Expr::Column(id))) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), *id))
+                (Some(field_index(input.schema(), *id)), None)
+            }
+            (None, Some(expr)) if !allow_join => {
+                inspect_expr(expr, &mut budget, 0)?;
+                (None, Some(expr))
             }
             _ => return Err(Error::UnsupportedPlan),
         };
@@ -302,6 +307,7 @@ impl<'a> CountEngine<'a> {
             predicate,
             indices,
             counted,
+            count_expr,
             sum_mode,
             avg_mode,
             sum_scale,
@@ -460,10 +466,13 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(delta))
                 .ok_or(Error::Overflow)?;
-            if self
-                .counted
-                .is_none_or(|column| item.row.values()[column] != Value::Null)
-            {
+            let non_null = if let Some(expr) = self.count_expr {
+                expression(expr, self.schema, &item.row, budget, 0)? != Value::Null
+            } else {
+                self.counted
+                    .is_none_or(|column| item.row.values()[column] != Value::Null)
+            };
+            if non_null {
                 if self.sum_mode {
                     let coefficient = match item.row.values()[self.counted.expect("SUM column")] {
                         Value::BigInt(value) => i128::from(value),
@@ -619,6 +628,12 @@ impl<'a> CountEngine<'a> {
                 group.count,
                 group.sum,
             )?;
+            if let (Value::Numeric(old), Value::Numeric(new)) = (&old_value, &value)
+                && (old.wide_coefficient().is_some() || new.wide_coefficient().is_some())
+            {
+                // Both passes may compare these old and new NUMERIC values.
+                budget.work(2 * rock_core::scaled_numeric::COMPARISON_WORK)?;
+            }
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
@@ -959,7 +974,7 @@ fn charge_projected_result_probe(budget: &mut Budget, row: &Row, avg: bool) -> R
 
 fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
     if let (true, Value::Numeric(a), Value::Numeric(b)) = (avg_mode, old, new) {
-        a.scale() != b.scale() || a.coefficient() != b.coefficient()
+        a.scale() != b.scale() || a != b
     } else {
         old != new
     }

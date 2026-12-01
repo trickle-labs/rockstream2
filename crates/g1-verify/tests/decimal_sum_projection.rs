@@ -298,8 +298,8 @@ fn projected_decimal_sum_preserves_extreme_scales_and_retractions() {
         let [Value::Numeric(a), Value::Numeric(b)] = result[1].0.values() else {
             panic!("projected numeric")
         };
-        assert_eq!(a.coefficient(), NumericInteger::from(2));
-        assert_eq!(b.coefficient(), NumericInteger::from(2));
+        assert_eq!(a.try_coefficient(), Some(NumericInteger::from(2)));
+        assert_eq!(b.try_coefficient(), Some(NumericInteger::from(2)));
         assert_eq!(a.scale(), scale);
         assert_eq!(b.scale(), scale);
         let expected = if scale < 0 {

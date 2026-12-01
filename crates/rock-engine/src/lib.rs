@@ -153,6 +153,7 @@ impl<'a> Engine<'a> {
                 | Node::Count { .. }
                 | Node::SumBigInt { .. }
                 | Node::SumDecimal { .. }
+                | Node::CountSumDecimal { .. }
                 | Node::AvgBigInt { .. } => {
                     return Err(Error::UnsupportedPlan);
                 }
@@ -478,6 +479,7 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
         Node::Count { .. }
         | Node::SumBigInt { .. }
         | Node::SumDecimal { .. }
+        | Node::CountSumDecimal { .. }
         | Node::AvgBigInt { .. } => {
             unreachable!("COUNT plans are rejected during construction")
         }
@@ -553,16 +555,17 @@ fn value(schema: &Schema, row: &Row, id: FieldId, budget: &mut Budget) -> Result
 }
 
 fn clone_value(value: &Value, budget: &mut Budget) -> Result<Value, Error> {
-    if let Value::Text(text) = value {
-        budget.bytes(text.capacity())?;
-        budget.work(text.capacity().checked_mul(2).ok_or(Error::WorkLimit)?)?;
-        let copied = text.clone();
-        let extra = copied.capacity().saturating_sub(text.capacity());
-        budget.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
-        budget.bytes(extra)?;
-        return Ok(Value::Text(copied));
-    }
-    Ok(value.clone())
+    let bytes = value.allocated_bytes().ok_or(Error::ByteLimit)?;
+    budget.bytes(bytes)?;
+    budget.work(bytes.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+    let copied = value.try_clone().map_err(|_| Error::Allocation)?;
+    let extra = copied
+        .allocated_bytes()
+        .ok_or(Error::ByteLimit)?
+        .saturating_sub(bytes);
+    budget.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+    budget.bytes(extra)?;
+    Ok(copied)
 }
 
 struct Budget {
@@ -644,7 +647,7 @@ impl Budget {
         let bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
         self.work(bytes.checked_mul(2).ok_or(Error::WorkLimit)?)?;
         self.bytes(bytes)?;
-        let copied = row.clone();
+        let copied = row.try_clone().map_err(|_| Error::Allocation)?;
         let actual = copied.allocated_bytes().ok_or(Error::ByteLimit)?;
         let extra = actual.saturating_sub(bytes);
         self.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
@@ -714,6 +717,41 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_value_and_row_copy_admit_backing_before_clone() {
+        use rock_core::{Field, LogicalType, scaled_numeric::ScaledNumeric};
+        let mut limbs = vec![0; 112];
+        limbs[0] = 1;
+        limbs[111] = 1;
+        let value = Value::Numeric(ScaledNumeric::try_from_limbs(&limbs, false, 999).unwrap());
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = Row::new(&schema, vec![value.try_clone().unwrap()]).unwrap();
+        let value_bytes = value.allocated_bytes().unwrap();
+        let row_bytes = row.allocated_bytes().unwrap();
+        let mut limited = Budget {
+            remaining_bytes: value_bytes - 1,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(clone_value(&value, &mut limited), Err(Error::ByteLimit));
+        let mut limited = Budget {
+            remaining_bytes: row_bytes - 1,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(limited.copy_row(&row), Err(Error::ByteLimit));
+        let mut sufficient = Budget {
+            remaining_bytes: value_bytes + row_bytes + 8192,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(clone_value(&value, &mut sufficient).unwrap(), value);
+        assert_eq!(sufficient.copy_row(&row).unwrap(), row);
+    }
 
     #[test]
     fn representation_consolidation_requires_tie_break_work() {

@@ -86,6 +86,34 @@ pub enum Value {
     Text(String),
 }
 
+impl Value {
+    /// Fallible copying for caller- or budget-owned row construction.
+    pub fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        Ok(match self {
+            Self::Null => Self::Null,
+            Self::Boolean(v) => Self::Boolean(*v),
+            Self::BigInt(v) => Self::BigInt(*v),
+            Self::Numeric(v) => Self::Numeric(v.try_clone()?),
+            Self::Decimal(v) => Self::Decimal(*v),
+            Self::Text(v) => {
+                let mut text = String::new();
+                text.try_reserve_exact(v.len())?;
+                text.push_str(v);
+                Self::Text(text)
+            }
+        })
+    }
+
+    /// Heap capacity owned by a value, excluding its inline storage.
+    pub fn allocated_bytes(&self) -> Option<usize> {
+        match self {
+            Self::Text(text) => Some(text.capacity()),
+            Self::Numeric(value) => value.allocated_bytes(),
+            _ => Some(0),
+        }
+    }
+}
+
 /// Extra bounded work for comparing a value slice, beyond byte scanning.
 /// Callers must separately precharge visiting the slice itself.
 pub fn numeric_comparison_work(values: &[Value]) -> Option<usize> {
@@ -143,21 +171,36 @@ impl Row {
 
     /// Heap capacity owned by this row, excluding the Row value itself.
     pub fn allocated_bytes(&self) -> Option<usize> {
+        self.allocated_bytes_and_numeric().map(|(bytes, _)| bytes)
+    }
+
+    /// Return owned heap capacity and whether the row contains a NUMERIC value.
+    pub fn allocated_bytes_and_numeric(&self) -> Option<(usize, bool)> {
         let values = self
             .0
             .capacity()
             .checked_mul(std::mem::size_of::<Value>())?;
-        self.0.iter().try_fold(values, |bytes, value| {
-            let text = match value {
-                Value::Text(text) => text.capacity(),
-                _ => 0,
-            };
-            bytes.checked_add(text)
-        })
+        self.0
+            .iter()
+            .try_fold((values, false), |(bytes, numeric), value| {
+                Some((
+                    bytes.checked_add(value.allocated_bytes()?)?,
+                    numeric || matches!(value, Value::Numeric(_)),
+                ))
+            })
     }
 
     pub fn values(&self) -> &[Value] {
         &self.0
+    }
+
+    pub fn try_clone(&self) -> Result<Self, std::collections::TryReserveError> {
+        let mut values = Vec::new();
+        values.try_reserve_exact(self.0.len())?;
+        for value in &self.0 {
+            values.push(value.try_clone()?);
+        }
+        Ok(Self(values))
     }
 }
 
