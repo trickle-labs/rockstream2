@@ -69,7 +69,6 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
-        "SELECT AVG(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",

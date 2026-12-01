@@ -470,3 +470,35 @@ avg_runtime_pg = subprocess.run(
 if avg_runtime_pg != ['1.6666666666666667', '1.00010000000000000000', '1.0001000000000000']:
     raise AssertionError(f'BIGINT AVG runtime raw expectations differ from PostgreSQL: {avg_runtime_pg!r}')
 print('PostgreSQL BIGINT AVG and weighted scale-boundary expectations passed')
+
+# Bind and submit the same original BIGINT AVG SQL at each complete snapshot.
+avg_sql_queries = [subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_sql_reference', '--', f'--sql-{index}'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip() for index in range(2)]
+def avg_sql_cut(cut, index, query):
+    if index == 0:
+        return f"SELECT '{cut}:0:' || COALESCE('I' || value::text, 'N') FROM ({query}) AS result(value);"
+    return (f"SELECT '{cut}:1:' || COALESCE(string_agg('G' || g::text || '|' || COALESCE('I' || value::text, 'N'), ',' ORDER BY g), '') "
+            f'FROM ({query}) AS result(g,value);')
+avg_sql_commands = ['CREATE TEMP TABLE items (g bigint, v bigint, other bigint);']
+for cut in range(3):
+    if cut == 1:
+        avg_sql_commands.append('INSERT INTO items VALUES (1,1,9),(1,2,9),(1,2,9),(2,NULL,4);')
+    elif cut == 2:
+        avg_sql_commands.append("DO $$ BEGIN DELETE FROM items WHERE v=1; IF NOT FOUND THEN RAISE EXCEPTION 'missing AVG preimage'; END IF; END $$;")
+    for index, query in enumerate(avg_sql_queries):
+        avg_sql_commands.append(avg_sql_cut(cut, index, query))
+    if cut == 1:
+        avg_sql_commands.append(avg_sql_cut(cut, 0, 'SELECT AVG(other) FROM items'))
+avg_sql_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_sql_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_sql_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_sql_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(avg_sql_pg) != 7 or avg_sql_reference != avg_sql_pg[:4] + avg_sql_pg[5:] or avg_sql_pg[2] == avg_sql_pg[4]:
+    raise AssertionError(f'bound BIGINT AVG SQL mismatch or wrong-column control: reference={avg_sql_reference!r}, postgres={avg_sql_pg!r}')
+print('PostgreSQL original-SQL BIGINT AVG reference cuts and wrong-column control passed')

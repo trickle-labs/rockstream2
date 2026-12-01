@@ -205,6 +205,7 @@ fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
         SqlExpr::Nested(inner) => output_name(inner),
         SqlExpr::Function(function) if is_count_name(function)? => Ok("count".into()),
         SqlExpr::Function(function) if is_sum_name(function)? => Ok("sum".into()),
+        SqlExpr::Function(function) if is_avg_name(function)? => Ok("avg".into()),
         _ => Ok("?column?".to_owned()),
     }
 }
@@ -230,9 +231,17 @@ fn is_sum_name(function: &Function) -> Result<bool, BindError> {
     }
 }
 
+fn is_avg_name(function: &Function) -> Result<bool, BindError> {
+    match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => Ok(ident(name)? == "avg"),
+        _ => Ok(false),
+    }
+}
+
 enum Aggregate {
     Count(Option<Expr>),
     Sum(FieldId),
+    Avg(FieldId),
 }
 
 fn has_function(projection: &[SelectItem]) -> bool {
@@ -282,17 +291,22 @@ fn bind_aggregate(
                 }
                 let is_count = is_count_name(function)?;
                 let is_sum = allow_sum && is_sum_name(function)?;
-                if !is_count && !is_sum {
+                let is_avg = allow_sum && is_avg_name(function)?;
+                if !is_count && !is_sum && !is_avg {
                     return Err(BindError::Unsupported);
                 }
                 let arg = aggregate_argument(function, plan.schema(), resolve)?;
                 aggregate = Some(if is_count {
                     Aggregate::Count(arg)
-                } else if is_sum {
+                } else if is_sum || is_avg {
                     let Some(Expr::Column(id)) = arg else {
                         return Err(BindError::Unsupported);
                     };
-                    Aggregate::Sum(id)
+                    if is_avg {
+                        Aggregate::Avg(id)
+                    } else {
+                        Aggregate::Sum(id)
+                    }
                 } else {
                     return Err(BindError::Unsupported);
                 });
@@ -314,6 +328,12 @@ fn bind_aggregate(
     }
     plan = match aggregate.ok_or(BindError::Unsupported)? {
         Aggregate::Count(arg) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
+        Aggregate::Avg(id) => {
+            if !matches!(plan.node(), rock_algebra::Node::Source(_)) {
+                return Err(BindError::Unsupported);
+            }
+            Plan::avg_bigint(plan, group_ids, id, count_id, "avg".into())
+        }
         Aggregate::Sum(id) => {
             let data_type = plan
                 .schema()
