@@ -590,3 +590,21 @@ fn filtered_key_dropping_state_limit_counts_excluded_rows_and_results() {
         &[(out, 1)]
     );
 }
+
+#[test]
+fn sql_bound_decimal_sum_remains_unsupported_by_incremental_sum_engine() {
+    use rock_core::decimal::DecimalType;
+    use rock_engine::SumEngine;
+    let input = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "v".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    let plan = bind("SELECT SUM(v) FROM t", "t", RelationId(1), input).unwrap();
+    assert!(matches!(
+        SumEngine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

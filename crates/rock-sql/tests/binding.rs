@@ -565,24 +565,113 @@ fn sum_rejects_unsupported_forms_and_non_bigint() {
 }
 
 #[test]
-fn sum_rejects_declared_decimal_input() {
-    use rock_core::decimal::DecimalType;
+fn sum_binds_declared_decimal_with_exact_display_scale() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(8, 2).unwrap();
     let input = Schema::new(vec![Field {
         id: FieldId(1),
         name: "amount".into(),
-        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        data_type: LogicalType::Decimal(ty),
         nullable: true,
     }])
     .unwrap();
+    let plan = bind(
+        "SELECT SUM(amount) FROM orders",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    let row = Row::new(&input, vec![Value::Decimal(Decimal::new(ty, 123).unwrap())]).unwrap();
+    let result = evaluate(&plan, &BTreeMap::from([(RelationId(7), vec![(row, 2)])])).unwrap();
+    let (row, weight) = result.iter().next().unwrap();
+    assert_eq!(*weight, 1);
+    let [Value::Numeric(value)] = row.values() else {
+        panic!("NUMERIC result")
+    };
+    assert_eq!(value.scale(), 2);
+    assert_eq!(value.to_string(), "2.46");
+}
+
+#[test]
+fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(8, 2).unwrap();
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let plan = bind(
+        "SELECT SUM(o.v) AS total, o.g FROM orders o GROUP BY o.g",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    let row = |g: Option<&str>, v: Option<i128>| {
+        Row::new(
+            &input,
+            vec![
+                g.map_or(Value::Null, |g| Value::Text(g.into())),
+                v.map_or(Value::Null, |v| {
+                    Value::Decimal(Decimal::new(ty, v).unwrap())
+                }),
+            ],
+        )
+        .unwrap()
+    };
+    let bag = evaluate(
+        &plan,
+        &BTreeMap::from([(
+            RelationId(7),
+            vec![(row(Some("a"), Some(123)), 2), (row(None, None), 1)],
+        )]),
+    )
+    .unwrap();
+    assert_eq!(bag.len(), 2);
+    for (row, weight) in bag {
+        assert_eq!(weight, 1);
+        match row.values() {
+            [Value::Numeric(v), Value::Text(g)] => {
+                assert_eq!(g, "a");
+                assert_eq!(v.scale(), 2);
+                assert_eq!(v.to_string(), "2.46");
+            }
+            [Value::Null, Value::Null] => (),
+            _ => panic!("unexpected decimal SUM group"),
+        }
+    }
     assert_eq!(
         bind(
-            "SELECT SUM(amount) FROM orders",
+            "SELECT SUM(v) FROM orders WHERE v = v",
             "orders",
             RelationId(7),
-            input
+            input.clone()
         ),
         Err(BindError::InvalidPlan(
-            rock_algebra::PlanError::WrongExpressionType
+            rock_algebra::PlanError::UnsupportedDecimalOperation
         ))
     );
+    for sql in [
+        "SELECT SUM(v) FROM orders WHERE true",
+        "SELECT SUM(v + 1) FROM orders",
+        "SELECT SUM(DISTINCT v) FROM orders",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), input.clone()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
 }
