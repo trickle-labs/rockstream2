@@ -69,6 +69,7 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
+        "SELECT AVG(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -540,7 +541,6 @@ fn sum_rejects_unsupported_forms_and_non_bigint() {
         "SELECT SUM(amount) FILTER (WHERE amount > 0) FROM orders",
         "SELECT SUM(amount) OVER () FROM orders",
         "SELECT SUM(amount), COUNT(*) FROM orders",
-        "SELECT SUM(amount) FROM orders WHERE amount > 0",
         "SELECT region, SUM(amount) FROM orders",
         "SELECT SUM(amount) FROM orders GROUP BY region, region",
         "SELECT mystery(missing) FROM orders",
@@ -664,7 +664,6 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
         ))
     );
     for sql in [
-        "SELECT SUM(v) FROM orders WHERE true",
         "SELECT SUM(v + 1) FROM orders",
         "SELECT SUM(DISTINCT v) FROM orders",
     ] {
