@@ -1,8 +1,9 @@
-//! Original SQL BIGINT AVG through the bounded reference only.
+//! Original SQL BIGINT AVG through the bounded reference and incremental engine.
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
-use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{AvgEngine, Error, Limits};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_engine::{AvgEngine, AvgRow, Error, Limits};
 use rock_sql::bind;
+use std::collections::BTreeMap;
 
 const SQL: [&str; 2] = [
     "SELECT AVG(v) FROM items",
@@ -47,28 +48,39 @@ fn cuts() -> Vec<String> {
     let a = row(Some(1), Some(1), 9);
     let b = row(Some(1), Some(2), 9);
     let null = row(Some(2), None, 4);
-    let inputs = [
+    let snapshots = [
         vec![],
-        vec![(a, 1), (b.clone(), 2), (null.clone(), 1)],
-        vec![(b, 2), (null, 1)],
+        vec![(a.clone(), 1), (b.clone(), 2), (null.clone(), 1)],
+        vec![(b.clone(), 2), (null.clone(), 1)],
     ];
+    let changes = [vec![], snapshots[1].clone(), vec![(a.clone(), -1)]];
     let mut output = Vec::new();
-    for (cut, rows) in inputs.into_iter().enumerate() {
-        for (index, sql) in SQL.iter().enumerate() {
-            let plan = bind(sql, "items", RelationId(1), s.clone()).unwrap();
-            assert!(matches!(
-                AvgEngine::new(
-                    &plan,
-                    Limits {
-                        input_rows: 16,
-                        state_rows: 32,
-                        output_rows: 16,
-                        bytes: 2_000_000,
-                        work: 10_000_000
-                    }
-                ),
-                Err(Error::UnsupportedPlan)
-            ));
+    for (index, sql) in SQL.iter().enumerate() {
+        let plan = bind(sql, "items", RelationId(1), s.clone()).unwrap();
+        let mut engine = AvgEngine::new(
+            &plan,
+            Limits {
+                input_rows: 16,
+                state_rows: 32,
+                output_rows: 16,
+                bytes: 2_000_000,
+                work: 10_000_000,
+            },
+        )
+        .unwrap();
+        let mut materialized = BTreeMap::<AvgRow, i64>::new();
+        for (row, weight) in engine.output().iter() {
+            *materialized.entry(row.to_owned()).or_default() += weight;
+        }
+        for (cut, (rows, delta)) in snapshots.iter().zip(changes.iter()).enumerate() {
+            for (row, weight) in engine
+                .apply(Epoch(cut as u64), RelationId(1), delta)
+                .unwrap()
+                .iter()
+            {
+                *materialized.entry(row.to_owned()).or_default() += weight;
+            }
+            materialized.retain(|_, weight| *weight != 0);
             let bag = evaluate(
                 &plan,
                 &Sources::from([(RelationId(1), rows.clone())]),
@@ -79,28 +91,56 @@ fn cuts() -> Vec<String> {
                 },
             )
             .unwrap();
-            let mut records = Vec::new();
-            for (row, weight) in bag {
-                assert!(weight > 0);
-                let values = row
-                    .values()
-                    .iter()
-                    .map(|v| match v {
-                        Value::Null => "N".to_owned(),
-                        Value::BigInt(n) => format!("G{n}"),
-                        Value::Numeric(n) => format!("I{n}"),
-                        _ => panic!("unexpected AVG output"),
-                    })
-                    .collect::<Vec<_>>()
-                    .join("|");
-                for _ in 0..weight {
-                    records.push(values.clone());
+            let records = |entries: Vec<(&[Value], i64)>| {
+                let mut records = Vec::new();
+                for (values, weight) in entries {
+                    assert!(weight > 0);
+                    let values = values
+                        .iter()
+                        .map(|v| match v {
+                            Value::Null => "N".to_owned(),
+                            Value::BigInt(n) => format!("G{n}"),
+                            Value::Numeric(n) => format!("I{n}"),
+                            _ => panic!("unexpected AVG output"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join("|");
+                    for _ in 0..weight {
+                        records.push(values.clone());
+                    }
                 }
-            }
-            records.sort();
-            output.push(format!("{cut}:{index}:{}", records.join(",")));
+                records.sort();
+                records
+            };
+            let expected = records(
+                bag.iter()
+                    .map(|(row, weight)| (row.values(), *weight))
+                    .collect(),
+            );
+            let actual = records(
+                materialized
+                    .iter()
+                    .map(|(row, weight)| (row.values(), *weight))
+                    .collect(),
+            );
+            assert_eq!(actual, expected);
+            output.push(format!("{cut}:{index}:{}", actual.join(",")));
         }
+        assert_eq!(
+            engine
+                .apply(Epoch(3), RelationId(1), &vec![(a.clone(), -1)])
+                .err(),
+            Some(Error::InvalidMultiplicity)
+        );
+        assert_eq!(engine.epoch(), Epoch(3));
+        assert!(
+            engine
+                .apply(Epoch(3), RelationId(1), &vec![])
+                .unwrap()
+                .is_empty()
+        );
     }
+    output.sort();
     output
 }
 fn main() {
@@ -136,6 +176,85 @@ mod tests {
                 "2:1:G1|I2.0000000000000000,G2|N"
             ]
         );
+    }
+    #[test]
+    fn bound_avg_preserves_scale_only_replacement() {
+        let s = schema();
+        let row = |value| {
+            Row::new(
+                &s,
+                vec![Value::Null, Value::BigInt(value), Value::BigInt(0)],
+            )
+            .unwrap()
+        };
+        let one = row(1);
+        let two = row(2);
+        let plan = bind(SQL[0], "items", RelationId(1), s).unwrap();
+        let mut engine = AvgEngine::new(
+            &plan,
+            Limits {
+                input_rows: 16,
+                state_rows: 32,
+                output_rows: 16,
+                bytes: 2_000_000,
+                work: 10_000_000,
+            },
+        )
+        .unwrap();
+        let mut bag = BTreeMap::<AvgRow, i64>::new();
+        for (row, weight) in engine.output().iter() {
+            *bag.entry(row.to_owned()).or_default() += weight;
+        }
+        let multiplier = 99_999_999i64;
+        for (epoch, delta, snapshot, expected) in [
+            (
+                0,
+                vec![(one.clone(), 9999), (two.clone(), 1)],
+                vec![(one.clone(), 9999), (two.clone(), 1)],
+                "1.00010000000000000000",
+            ),
+            (
+                1,
+                vec![
+                    (one.clone(), 9999 * (multiplier - 1)),
+                    (two.clone(), multiplier - 1),
+                ],
+                vec![(one, 9999 * multiplier), (two, multiplier)],
+                "1.0001000000000000",
+            ),
+        ] {
+            for (row, weight) in engine
+                .apply(Epoch(epoch), RelationId(1), &delta)
+                .unwrap()
+                .iter()
+            {
+                *bag.entry(row.to_owned()).or_default() += weight;
+            }
+            bag.retain(|_, weight| *weight != 0);
+            assert_eq!(bag.len(), 1);
+            let (result, weight) = bag.first_key_value().unwrap();
+            assert_eq!(*weight, 1);
+            let [Value::Numeric(actual)] = result.values() else {
+                panic!("AVG output");
+            };
+            assert_eq!(actual.to_string(), expected);
+            let reference = evaluate(
+                &plan,
+                &Sources::from([(RelationId(1), snapshot)]),
+                ReferenceLimits {
+                    work: 10_000_000,
+                    rows: 1000,
+                    bytes: 10_000_000,
+                },
+            )
+            .unwrap();
+            let (row, weight) = reference.first_key_value().unwrap();
+            assert_eq!(*weight, 1);
+            let [Value::Numeric(value)] = row.values() else {
+                panic!("reference AVG output");
+            };
+            assert_eq!(value.to_string(), expected);
+        }
     }
     #[test]
     fn unsupported_avg_shapes_remain_closed() {
