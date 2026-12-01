@@ -44,3 +44,7 @@ test = true
 [[example]]
 name = "decimal_sum_incremental"
 test = true
+
+[[example]]
+name = "avg_bigint_reference"
+test = true
