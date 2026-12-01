@@ -339,8 +339,35 @@ fn combined_state_limit_rejects_after_both_preparations_and_retries() {
 }
 #[test]
 fn fixed_delta_does_not_scan_unrelated_groups() {
-    for background in [1, 10, 100] {
-        let p = plan(true, false);
+    for (filtered, background) in [false, true]
+        .into_iter()
+        .flat_map(|filtered| [1, 10, 100].map(|n| (filtered, n)))
+    {
+        let p = if filtered {
+            let join = Plan::inner_join(
+                Plan::source(RelationId(1), schema(1)),
+                Plan::source(RelationId(2), schema(3)),
+                vec![(FieldId(1), FieldId(3))],
+            )
+            .unwrap();
+            let predicate = Expr::Greater(
+                Box::new(Expr::Column(FieldId(4))),
+                Box::new(Expr::Literal {
+                    value: Value::BigInt(0),
+                    data_type: LogicalType::BigInt,
+                }),
+            );
+            Plan::count(
+                Plan::filter(join, predicate).unwrap(),
+                vec![FieldId(1)],
+                None,
+                FieldId(5),
+                "n".into(),
+            )
+            .unwrap()
+        } else {
+            plan(true, false)
+        };
         let mut bounds = limits();
         bounds.state_rows = 512;
         bounds.work = 5_000_000;
