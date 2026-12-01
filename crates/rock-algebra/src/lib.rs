@@ -360,7 +360,12 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !matches!(input.node(), Node::Source(_)) {
+        let supported = match input.node() {
+            Node::Source(_) => true,
+            Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+            _ => false,
+        };
+        if !supported {
             return Err(PlanError::WrongExpressionType);
         }
         let sum = Self::sum_bigint(input, groups, field, id, name)?;
