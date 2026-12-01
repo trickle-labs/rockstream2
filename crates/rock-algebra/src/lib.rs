@@ -191,6 +191,12 @@ pub enum Node {
         groups: Vec<FieldId>,
         field: FieldId,
     },
+    /// COUNT(*) and DECIMAL SUM over the same direct-source join and groups.
+    CountSumDecimal {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        field: FieldId,
+    },
     InnerJoin {
         left: Box<Plan>,
         right: Box<Plan>,
@@ -311,6 +317,88 @@ impl Plan {
                 input: Box::new(input),
                 groups,
                 expr,
+            },
+        })
+    }
+
+    /// COUNT(*) and DECIMAL SUM over the same direct-source join and groups.
+    pub fn count_sum_decimal(
+        input: Self,
+        groups: Vec<FieldId>,
+        field: FieldId,
+        count_id: FieldId,
+        count_name: String,
+        sum_id: FieldId,
+        sum_name: String,
+    ) -> Result<Self, PlanError> {
+        let Node::InnerJoin { left, right, .. } = input.node() else {
+            return Err(PlanError::WrongExpressionType);
+        };
+        if !matches!(left.node(), Node::Source(_)) || !matches!(right.node(), Node::Source(_)) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        if !matches!(
+            Expr::Column(field).descriptor(&input.schema)?.0,
+            LogicalType::Decimal(_)
+        ) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let count = Self::count(input, groups, None, count_id, count_name)?;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let field_count = count
+            .schema
+            .fields()
+            .len()
+            .checked_add(1)
+            .ok_or(PlanError::ResourceLimit)?;
+        let name_bytes = count
+            .schema
+            .fields()
+            .iter()
+            .try_fold(sum_name.capacity(), |bytes, field| {
+                bytes.checked_add(field.name.capacity())
+            })
+            .ok_or(PlanError::ResourceLimit)?;
+        let within_limit = |capacity: usize| {
+            capacity
+                .checked_mul(std::mem::size_of::<Field>())
+                .and_then(|bytes| bytes.checked_add(name_bytes))
+                .is_some_and(|bytes| bytes <= MAX_BYTES)
+        };
+        if !within_limit(field_count) {
+            return Err(PlanError::ResourceLimit);
+        }
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(field_count)
+            .map_err(|_| PlanError::ResourceLimit)?;
+        if !within_limit(fields.capacity()) {
+            return Err(PlanError::ResourceLimit);
+        }
+        fields.extend(count.schema.fields().iter().cloned());
+        fields.push(Field {
+            id: sum_id,
+            name: sum_name,
+            data_type: LogicalType::Numeric,
+            nullable: true,
+        });
+        let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
+        if schema
+            .allocated_bytes()
+            .is_none_or(|bytes| bytes > MAX_BYTES)
+        {
+            return Err(PlanError::ResourceLimit);
+        }
+        let Node::Count { input, groups, .. } = count.node else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema,
+            depth: count.depth,
+            node: Node::CountSumDecimal {
+                input,
+                groups,
+                field,
             },
         })
     }
@@ -522,6 +610,7 @@ impl Plan {
                 | Node::Count { input, .. }
                 | Node::SumBigInt { input, .. }
                 | Node::SumDecimal { input, .. }
+                | Node::CountSumDecimal { input, .. }
                 | Node::AvgBigInt { input, .. }
                 | Node::AvgDecimal { input, .. } => pending.push((input, depth + 1)),
                 Node::InnerJoin { left, right, .. } => {
@@ -1321,6 +1410,100 @@ fn evaluate_node(
                 }
                 values.push(Value::BigInt(count));
                 let row = Row::new(&plan.schema, values).expect("validated count result");
+                let bytes = budget.row_bytes(&row)?;
+                budget.entry(output.len(), bytes, &row)?;
+                output.insert(row, 1);
+            }
+            Ok(output)
+        }
+        Node::CountSumDecimal {
+            input,
+            groups,
+            field,
+        } => {
+            // A successful COUNT(*) bounds every group's nonnegative support by
+            // i64::MAX, so its DECIMAL coefficient sum is strictly below 2^190.
+            // Join evaluation validates both sources before multiplying rows.
+            let rows = evaluate_node(input, sources, budget, depth + 1)?;
+            budget.work(input.schema.fields().len())?;
+            let index = input
+                .schema
+                .fields()
+                .iter()
+                .position(|f| f.id == *field)
+                .expect("validated decimal field");
+            let LogicalType::Decimal(ty) = input.schema.fields()[index].data_type else {
+                unreachable!("validated decimal type")
+            };
+            let mut grouped: BTreeMap<Row, (i64, NumericInteger, bool)> = BTreeMap::new();
+            if groups.is_empty() {
+                let mut values = budget.values(2)?;
+                values.push(Value::BigInt(0));
+                values.push(Value::Null);
+                let key = Row::new(&plan.schema, values).expect("validated aggregate schema");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(0, bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<(i64, NumericInteger, bool)>())?;
+                grouped.insert(key, (0, NumericInteger::ZERO, false));
+            }
+            for (row, weight) in rows {
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(2)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for id in groups {
+                    budget.work(input.schema.fields().len())?;
+                    let i = input
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *id)
+                        .expect("validated group field");
+                    values.push(budget.clone_value(&row.values()[i])?);
+                }
+                values.push(Value::BigInt(0));
+                values.push(Value::Null);
+                let key = Row::new(&plan.schema, values).expect("validated aggregate schema");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(grouped.len(), bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<(i64, NumericInteger, bool)>())?;
+                let group = grouped
+                    .entry(key)
+                    .or_insert((0, NumericInteger::ZERO, false));
+                group.0 = group
+                    .0
+                    .checked_add(weight)
+                    .ok_or(EvaluationError::Overflow)?;
+                if let Value::Decimal(value) = row.values()[index] {
+                    let term = NumericInteger::from(value.coefficient())
+                        .checked_mul(NumericInteger::from(weight))
+                        .ok_or(EvaluationError::Overflow)?;
+                    group.1 = group.1.checked_add(term).ok_or(EvaluationError::Overflow)?;
+                    group.2 = true;
+                }
+            }
+            let mut output = BTreeMap::new();
+            for (key, (count, sum, nonnull)) in grouped {
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(2)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for value in &key.values()[..groups.len()] {
+                    values.push(budget.clone_value(value)?);
+                }
+                values.push(Value::BigInt(count));
+                values.push(if nonnull {
+                    Value::Numeric(
+                        ScaledNumeric::new(sum, ty.scale()).expect("validated decimal scale"),
+                    )
+                } else {
+                    Value::Null
+                });
+                let row = Row::new(&plan.schema, values).expect("validated aggregate output");
                 let bytes = budget.row_bytes(&row)?;
                 budget.entry(output.len(), bytes, &row)?;
                 output.insert(row, 1);
