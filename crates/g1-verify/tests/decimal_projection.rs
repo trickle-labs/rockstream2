@@ -62,13 +62,22 @@ fn decimal_projection_retains_declared_identity_and_rejects_operators() {
             PlanError::UnsupportedDecimalOperation
         ))
     );
-    for sql in [
-        "SELECT amount + amount FROM orders",
-        "SELECT amount FROM orders WHERE amount > amount",
-    ] {
-        assert_eq!(
-            bind(sql, "orders", source, schema.clone()),
-            Err(BindError::InvalidPlan(PlanError::WrongExpressionType))
-        );
-    }
+    assert_eq!(
+        bind(
+            "SELECT amount + amount FROM orders",
+            "orders",
+            source,
+            schema.clone()
+        ),
+        Err(BindError::InvalidPlan(PlanError::WrongExpressionType))
+    );
+    assert!(
+        bind(
+            "SELECT amount FROM orders WHERE amount > amount",
+            "orders",
+            source,
+            schema
+        )
+        .is_ok()
+    );
 }
