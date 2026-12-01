@@ -147,7 +147,7 @@ fn projection_byte_rejection_keeps_the_epoch_retryable() {
 }
 
 #[test]
-fn bound_join_count_remains_unsupported_by_direct_count_runtime() {
+fn bound_join_count_is_not_a_direct_count_plan() {
     use rock_engine::JoinCountEngine;
     use rock_sql::{Relation, bind_join};
     let schema = schema();
@@ -172,8 +172,5 @@ fn bound_join_count_remains_unsupported_by_direct_count_runtime() {
         CountEngine::new(&p, limits()),
         Err(Error::UnsupportedPlan)
     ));
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    assert!(JoinCountEngine::new(&p, limits()).is_ok());
 }

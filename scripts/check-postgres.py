@@ -318,6 +318,10 @@ join_count_reference = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_count_reference'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
+join_count_incremental = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_count_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
 join_count_sql = 'SELECT l.id, COUNT(r.value) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id'
 wrong_count_sql = 'SELECT l.id, COUNT(r.id) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id'
 def join_count_cut(cut, query):
@@ -342,6 +346,7 @@ join_count_pg = subprocess.run(
     input='\n'.join(join_count_commands), text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
 if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_count_pg[3:]
+        or join_count_incremental != join_count_pg[:2] + join_count_pg[3:]
         or join_count_pg[1] == join_count_pg[2]):
-    raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, postgres={join_count_pg!r}')
-print('PostgreSQL original-SQL join COUNT cuts and wrong-column control passed')
+    raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, incremental={join_count_incremental!r}, postgres={join_count_pg!r}')
+print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
