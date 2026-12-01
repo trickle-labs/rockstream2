@@ -226,7 +226,7 @@ fn rejects_key_dropping_computation_filter_and_wrong_engine() {
     ));
 }
 #[test]
-fn late_projection_byte_failure_preserves_source_and_allows_retry() {
+fn projection_byte_budget_rejection_preserves_source_and_allows_retry() {
     let direct = sum(true);
     let p = projection(direct.clone(), &[1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3]);
     let a = row(Some(1), Some(4));
@@ -264,4 +264,52 @@ fn late_projection_byte_failure_preserves_source_and_allows_retry() {
         }
     }
     assert!(found, "expected projection-specific ByteLimit");
+}
+
+#[test]
+fn projection_work_budget_rejection_preserves_source_and_allows_retry() {
+    let direct = sum(true);
+    let p = projection(direct.clone(), &[1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3, 1, 3]);
+    let a = row(Some(1), Some(4));
+    let mut lo = 0usize;
+    let mut hi = limits().work;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut bound = limits();
+        bound.work = mid;
+        let success = SumEngine::new(&p, bound).is_ok_and(|mut e| {
+            e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                .is_ok()
+        });
+        if success {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let mut bound = limits();
+    bound.work = lo - 1;
+    let mut projected = SumEngine::new(&p, bound).unwrap();
+    let mut base = SumEngine::new(&direct, bound).unwrap();
+    assert!(
+        base.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .is_ok()
+    );
+    assert_eq!(
+        projected.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)]),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(projected.epoch(), Epoch(0));
+    assert!(projected.output().is_empty());
+    assert!(
+        projected
+            .apply(Epoch(0), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        projected.apply(Epoch(1), RelationId(1), &vec![(a, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(projected.epoch(), Epoch(1));
 }
