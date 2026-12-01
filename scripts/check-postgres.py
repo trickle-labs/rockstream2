@@ -151,3 +151,121 @@ binding = observed[10].split('|')
 if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[10] or binding[2] == postgres[10]:
     raise AssertionError(f'SQL wrong-binding control failed: engine={observed[10]!r}, postgres={postgres[10]!r}')
 print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
+
+# These are the original SQL texts used by the SQL-to-reference transcript,
+# evaluated directly by PostgreSQL against the independent input history.
+count_queries = [
+    'SELECT COUNT(*) AS n FROM orders',
+    'SELECT COUNT(amount) AS n FROM orders',
+    'SELECT o.region AS r, COUNT(o.amount) AS n FROM orders AS o GROUP BY o.region',
+    'SELECT COUNT(amount) AS n FROM orders GROUP BY region',
+    'SELECT region AS r, COUNT(*) AS n FROM orders WHERE amount > 0 GROUP BY region',
+    'SELECT COUNT(other) AS n FROM orders',
+]
+count_sql = ['CREATE TEMP TABLE orders (region text COLLATE "C", amount bigint, other bigint);']
+for cut in range(4):
+    if cut == 1:
+        count_sql.append("INSERT INTO orders VALUES ('A',2,NULL),('A',2,NULL),('A',NULL,9),(NULL,NULL,8),('B',4,NULL);")
+    elif cut == 2:
+        count_sql.extend([
+            "DELETE FROM orders WHERE ctid = (SELECT ctid FROM orders WHERE region='A' AND amount=2 LIMIT 1);",
+            "DELETE FROM orders WHERE region IS NULL;",
+            "INSERT INTO orders VALUES ('B',NULL,7);",
+        ])
+    elif cut == 3:
+        count_sql.append('DELETE FROM orders;')
+    for index, query in enumerate(count_queries):
+        record = "'I' || n::text"
+        if index in (2, 4):
+            record = "(CASE WHEN r IS NULL THEN 'N' ELSE 'T' || r END) || '|' || 'I' || n::text"
+        count_sql.append(
+            f"SELECT '{cut}:{index}:' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
+            f"FROM (SELECT {record} AS record FROM ({query}) AS result_rows) AS encoded;"
+        )
+count_postgres = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(count_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+count_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'count'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(count_postgres) != 24 or count_reference != count_postgres:
+    raise AssertionError(f'COUNT SQL/reference mismatch: reference={count_reference!r}, postgres={count_postgres!r}')
+if count_postgres[7].split(':', 2)[2] == count_postgres[11].split(':', 2)[2]:
+    raise AssertionError('COUNT wrong-column negative control was not distinguishable')
+print('PostgreSQL original-SQL COUNT cuts and wrong-column control passed')
+
+# Compare the original SQL directly, without deriving it from the bound plan.
+join_observed = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+join_query = 'SELECT l.value AS a, r.value AS b FROM lefts l JOIN rights r ON l.id = r.id'
+wrong_join = 'SELECT l.value AS a, r.value AS b FROM lefts l JOIN rights r ON l.value = r.id'
+def join_bag(query):
+    return ("SELECT COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a, b), '') "
+            f'FROM (SELECT a, b, count(*) AS n FROM ({query}) AS rows GROUP BY a, b) AS bag;')
+join_sql = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint NOT NULL);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint NOT NULL);',
+    'INSERT INTO lefts VALUES (5,11),(5,11),(NULL,77);',
+    'INSERT INTO rights VALUES (5,29),(5,29),(5,29),(NULL,88);',
+    join_bag(join_query), join_bag(wrong_join),
+]
+join_run = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(join_sql), text=True, capture_output=True, env=os.environ,
+)
+if join_run.returncode != 0:
+    raise RuntimeError(f'PostgreSQL join query failed: {join_run.stderr.strip()}')
+join_postgres = join_run.stdout.splitlines()
+if len(join_postgres) != 2 or join_observed != [join_postgres[0]] or join_postgres[0] == join_postgres[1]:
+    raise AssertionError(f'join binding mismatch or wrong-key control failed: reference={join_observed!r}, postgres={join_postgres!r}')
+print('PostgreSQL original-SQL join and wrong-key control passed')
+
+# Observe actual incremental deltas through the original bound SQL at each cut.
+incremental_join_query = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id'
+incremental_join = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def incremental_join_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a, b), '') "
+            f'FROM (SELECT a, b, count(*) AS n FROM ({query}) AS rows(a, b) GROUP BY a, b) AS bag;')
+incremental_join_sql = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint NOT NULL);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint NOT NULL);',
+    incremental_join_cut(0, incremental_join_query),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (5,11),(5,11),(NULL,77);',
+    'INSERT INTO rights VALUES (5,29),(5,29),(5,29),(NULL,88);',
+    'COMMIT;',
+    incremental_join_cut(1, incremental_join_query), incremental_join_cut(1, wrong_join),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE ctid = (SELECT ctid FROM lefts WHERE id=5 AND value=11 LIMIT 1);',
+    'INSERT INTO lefts VALUES (6,12);',
+    'DELETE FROM rights WHERE ctid = (SELECT ctid FROM rights WHERE id=5 AND value=29 LIMIT 1);',
+    'INSERT INTO rights VALUES (6,30);',
+    'COMMIT;',
+    incremental_join_cut(2, incremental_join_query),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE id=5 AND value=11;',
+    'DELETE FROM rights WHERE id=6 AND value=30;',
+    'COMMIT;',
+    incremental_join_cut(3, incremental_join_query),
+    'BEGIN; COMMIT;',
+    incremental_join_cut(4, incremental_join_query),
+]
+incremental_join_run = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(incremental_join_sql), text=True, capture_output=True, env=os.environ,
+)
+if incremental_join_run.returncode != 0:
+    raise RuntimeError(f'PostgreSQL incremental join comparison failed: {incremental_join_run.stderr.strip()}')
+incremental_join_postgres = incremental_join_run.stdout.splitlines()
+if (len(incremental_join_postgres) != 6 or
+        incremental_join != incremental_join_postgres[:2] + incremental_join_postgres[3:] or
+        incremental_join_postgres[1] == incremental_join_postgres[2]):
+    raise AssertionError(f'incremental join cuts or wrong-key control failed: engine={incremental_join!r}, postgres={incremental_join_postgres!r}')
+print('PostgreSQL original-SQL incremental join cuts and wrong-key control passed')

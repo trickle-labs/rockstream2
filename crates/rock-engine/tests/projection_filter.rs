@@ -407,7 +407,7 @@ fn union_all_is_rejected_until_incremental_execution_exists() {
 }
 
 #[test]
-fn count_is_rejected_until_incremental_execution_exists() {
+fn linear_engine_rejects_count_plans() {
     let plan = Plan::count(
         Plan::source(RelationId(1), schema()),
         vec![],
