@@ -307,3 +307,42 @@ if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_
         or join_count_pg[1] == join_count_pg[2]):
     raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, incremental={join_count_incremental!r}, postgres={join_count_pg!r}')
 print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
+
+# Direct-source BIGINT SUM: submit original SQL and compare complete bags.
+sum_queries = [
+    'SELECT SUM(amount) AS total FROM orders',
+    'SELECT o.region AS r, SUM(o.amount) AS total FROM orders AS o GROUP BY o.region',
+]
+sum_commands = ['CREATE TEMP TABLE orders (region text COLLATE "C", amount bigint, other bigint);']
+for cut in range(4):
+    if cut == 1:
+        sum_commands.append("INSERT INTO orders VALUES ('A',2,NULL),('A',2,NULL),('A',NULL,9),(NULL,NULL,8),('B',4,NULL);")
+    elif cut == 2:
+        sum_commands.extend([
+            "DELETE FROM orders WHERE ctid = (SELECT ctid FROM orders WHERE region='A' AND amount=2 LIMIT 1);",
+            'DELETE FROM orders WHERE region IS NULL;',
+            "INSERT INTO orders VALUES ('B',NULL,7);",
+        ])
+    elif cut == 3:
+        sum_commands.append('DELETE FROM orders;')
+    for index, query in enumerate(sum_queries):
+        columns = '(total)' if index == 0 else '(region,total)'
+        encoded_sum = "CASE WHEN total IS NULL THEN 'N' ELSE 'I' || total::text END"
+        encoded = f'({encoded_sum})' if index == 0 else f"(CASE WHEN region IS NULL THEN 'N' ELSE 'T' || region END) || '|' || ({encoded_sum})"
+        sum_commands.append(f"SELECT '{cut}:{index}:' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') FROM (SELECT {encoded} AS record FROM ({query}) AS result{columns}) AS encoded;")
+    if cut == 1:
+        sum_commands.append("SELECT 'wrong:' || SUM(other)::text FROM orders;")
+sum_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(sum_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+wrong = sum_pg.pop(4)
+if wrong != 'wrong:17' or sum_pg[2] != '1:0:I8':
+    raise AssertionError('SUM wrong-column control was not distinguishable')
+sum_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'sum'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if sum_reference != sum_pg:
+    raise AssertionError(f'SUM SQL/reference mismatch: reference={sum_reference!r}, postgres={sum_pg!r}')
+print('PostgreSQL original-SQL SUM cuts and wrong-column control passed')

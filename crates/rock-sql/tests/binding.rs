@@ -69,7 +69,6 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
-        "SELECT SUM(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -482,5 +481,85 @@ fn derived_numeric_input_is_not_sql_bindable() {
             &relations
         ),
         Err(BindError::Unsupported)
+    );
+}
+
+#[test]
+fn bigint_sum_binds_raw_grouped_and_empty_results() {
+    use rock_core::NumericInteger;
+    let s = schema();
+    let plan = bind(
+        "SELECT SUM(o.amount) AS total, o.region FROM orders AS o GROUP BY o.region",
+        "orders",
+        RelationId(7),
+        s.clone(),
+    )
+    .unwrap();
+    assert_eq!(plan.schema().fields()[0].name, "total");
+    assert_eq!(plan.schema().fields()[0].data_type, LogicalType::Numeric);
+    let a = Row::new(&s, vec![Value::Text("A".into()), Value::BigInt(7)]).unwrap();
+    let a_null = Row::new(&s, vec![Value::Text("A".into()), Value::Null]).unwrap();
+    let b = Row::new(&s, vec![Value::Text("B".into()), Value::Null]).unwrap();
+    let sources = BTreeMap::from([(RelationId(7), vec![(a, 2), (a_null, 3), (b, 1)])]);
+    let expected = BTreeMap::from([
+        (
+            Row::new(
+                plan.schema(),
+                vec![
+                    Value::Numeric(NumericInteger::from(14)),
+                    Value::Text("A".into()),
+                ],
+            )
+            .unwrap(),
+            1,
+        ),
+        (
+            Row::new(plan.schema(), vec![Value::Null, Value::Text("B".into())]).unwrap(),
+            1,
+        ),
+    ]);
+    assert_eq!(evaluate(&plan, &sources), Ok(expected));
+    let empty = bind("SELECT SUM(amount) FROM orders", "orders", RelationId(7), s).unwrap();
+    assert_eq!(empty.schema().fields()[0].name, "sum");
+    assert_eq!(
+        evaluate(&empty, &BTreeMap::from([(RelationId(7), vec![])])),
+        Ok(BTreeMap::from([(
+            Row::new(empty.schema(), vec![Value::Null]).unwrap(),
+            1
+        )]))
+    );
+}
+
+#[test]
+fn sum_rejects_unsupported_forms_and_non_bigint() {
+    for sql in [
+        "SELECT SUM(*) FROM orders",
+        "SELECT SUM(DISTINCT amount) FROM orders",
+        "SELECT SUM(ALL amount) FROM orders",
+        "SELECT SUM(amount + 1) FROM orders",
+        "SELECT SUM(amount) FILTER (WHERE amount > 0) FROM orders",
+        "SELECT SUM(amount) OVER () FROM orders",
+        "SELECT SUM(amount), COUNT(*) FROM orders",
+        "SELECT SUM(amount) FROM orders WHERE amount > 0",
+        "SELECT region, SUM(amount) FROM orders",
+        "SELECT SUM(amount) FROM orders GROUP BY region, region",
+        "SELECT mystery(missing) FROM orders",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        bind(
+            "SELECT SUM(region) FROM orders",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::InvalidPlan(
+            rock_algebra::PlanError::WrongExpressionType
+        ))
     );
 }

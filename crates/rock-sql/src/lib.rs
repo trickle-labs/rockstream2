@@ -55,9 +55,13 @@ pub fn bind(
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
-        return bind_count(plan, &projection, &groups, &|expr, schema| {
-            expression(expr, schema, &qualifier)
-        });
+        return bind_aggregate(
+            plan,
+            &projection,
+            &groups,
+            &|expr, schema| expression(expr, schema, &qualifier),
+            true,
+        );
     }
     let mut expressions = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
@@ -200,6 +204,7 @@ fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
         SqlExpr::CompoundIdentifier(names) if names.len() == 2 => ident(&names[1]),
         SqlExpr::Nested(inner) => output_name(inner),
         SqlExpr::Function(function) if is_count_name(function)? => Ok("count".into()),
+        SqlExpr::Function(function) if is_sum_name(function)? => Ok("sum".into()),
         _ => Ok("?column?".to_owned()),
     }
 }
@@ -218,6 +223,18 @@ fn is_count_name(function: &Function) -> Result<bool, BindError> {
     }
 }
 
+fn is_sum_name(function: &Function) -> Result<bool, BindError> {
+    match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => Ok(ident(name)? == "sum"),
+        _ => Ok(false),
+    }
+}
+
+enum Aggregate {
+    Count(Option<Expr>),
+    Sum(FieldId),
+}
+
 fn has_function(projection: &[SelectItem]) -> bool {
     projection.iter().any(|item| {
         let expr = match item {
@@ -228,11 +245,12 @@ fn has_function(projection: &[SelectItem]) -> bool {
     })
 }
 
-fn bind_count(
+fn bind_aggregate(
     mut plan: Plan,
     projection: &[SelectItem],
     groups: &[SqlExpr],
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
+    allow_sum: bool,
 ) -> Result<Plan, BindError> {
     let mut group_ids = Vec::new();
     for group in groups {
@@ -249,7 +267,7 @@ fn bind_count(
         .map(|n| FieldId(n as u64))
         .find(|id| !group_ids.contains(id))
         .ok_or(BindError::ResourceLimit)?;
-    let mut count_arg = None;
+    let mut aggregate = None;
     let mut selected = Vec::new();
     for (index, item) in projection.iter().enumerate() {
         let (expr, name) = match item {
@@ -259,10 +277,25 @@ fn bind_count(
         };
         let bound = match unnest(expr) {
             SqlExpr::Function(function) => {
-                if count_arg.is_some() {
+                if aggregate.is_some() {
                     return Err(BindError::Unsupported);
                 }
-                count_arg = Some(count_argument(function, plan.schema(), resolve)?);
+                let is_count = is_count_name(function)?;
+                let is_sum = allow_sum && is_sum_name(function)?;
+                if !is_count && !is_sum {
+                    return Err(BindError::Unsupported);
+                }
+                let arg = aggregate_argument(function, plan.schema(), resolve)?;
+                aggregate = Some(if is_count {
+                    Aggregate::Count(arg)
+                } else if is_sum {
+                    let Some(Expr::Column(id)) = arg else {
+                        return Err(BindError::Unsupported);
+                    };
+                    Aggregate::Sum(id)
+                } else {
+                    return Err(BindError::Unsupported);
+                });
                 Expr::Column(count_id)
             }
             _ => {
@@ -279,19 +312,25 @@ fn bind_count(
             expr: bound,
         });
     }
-    let arg = count_arg.ok_or(BindError::Unsupported)?;
-    plan = Plan::count(plan, group_ids, arg, count_id, "count".into())
-        .map_err(BindError::InvalidPlan)?;
+    plan = match aggregate.ok_or(BindError::Unsupported)? {
+        Aggregate::Count(arg) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
+        Aggregate::Sum(id) => {
+            if !matches!(plan.node(), rock_algebra::Node::Source(_)) {
+                return Err(BindError::Unsupported);
+            }
+            Plan::sum_bigint(plan, group_ids, id, count_id, "sum".into())
+        }
+    }
+    .map_err(BindError::InvalidPlan)?;
     Plan::project(plan, selected).map_err(BindError::InvalidPlan)
 }
 
-fn count_argument(
+fn aggregate_argument(
     function: &Function,
     schema: &Schema,
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
 ) -> Result<Option<Expr>, BindError> {
-    if !is_count_name(function)?
-        || function.uses_odbc_syntax
+    if function.uses_odbc_syntax
         || !matches!(function.parameters, FunctionArguments::None)
         || !function.within_group.is_empty()
         || function.filter.is_some()
@@ -616,9 +655,13 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
-        return bind_count(plan, &projection, &groups, &|expr, schema| {
-            join_expression(expr, &columns, schema)
-        });
+        return bind_aggregate(
+            plan,
+            &projection,
+            &groups,
+            &|expr, schema| join_expression(expr, &columns, schema),
+            false,
+        );
     }
     let mut output = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
