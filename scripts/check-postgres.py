@@ -312,3 +312,36 @@ if (len(incremental_join_postgres) != 6 or
         incremental_join_postgres[1] == incremental_join_postgres[2]):
     raise AssertionError(f'incremental join cuts or wrong-key control failed: engine={incremental_join!r}, postgres={incremental_join_postgres!r}')
 print('PostgreSQL original-SQL incremental join cuts and wrong-key control passed')
+
+# Compare join/COUNT binding to the original SQL, not the bound plan.
+join_count_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_count_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+join_count_sql = 'SELECT l.id, COUNT(r.value) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id'
+wrong_count_sql = 'SELECT l.id, COUNT(r.id) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id'
+def join_count_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(id::text || ':' || n::text || ':' || w::text, ',' ORDER BY id, n), '') "
+            f'FROM (SELECT id, n, count(*) AS w FROM ({query}) AS result(id,n) GROUP BY id,n) AS bag;')
+join_count_commands = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint);',
+    join_count_cut(0, join_count_sql),
+    'INSERT INTO lefts VALUES (5,11),(5,11),(NULL,77);',
+    'INSERT INTO rights VALUES (5,29),(5,29),(5,29),(5,NULL);',
+    join_count_cut(1, join_count_sql), join_count_cut(1, wrong_count_sql),
+    'DELETE FROM lefts WHERE ctid=(SELECT ctid FROM lefts WHERE id=5 LIMIT 1);',
+    'DELETE FROM lefts WHERE id IS NULL;',
+    'INSERT INTO lefts VALUES (6,12);',
+    'DELETE FROM rights WHERE value=29;',
+    'INSERT INTO rights VALUES (6,30);',
+    join_count_cut(2, join_count_sql),
+]
+join_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(join_count_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_count_pg[3:]
+        or join_count_pg[1] == join_count_pg[2]):
+    raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, postgres={join_count_pg!r}')
+print('PostgreSQL original-SQL join COUNT cuts and wrong-column control passed')

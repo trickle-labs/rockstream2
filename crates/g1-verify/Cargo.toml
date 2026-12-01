@@ -28,3 +28,7 @@ test = true
 [[example]]
 name = "count_incremental"
 test = true
+
+[[example]]
+name = "join_count_reference"
+test = true

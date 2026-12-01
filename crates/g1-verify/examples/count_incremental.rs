@@ -1,5 +1,4 @@
 //! Original SQL through direct-source incremental COUNT at complete cuts.
-use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{CountEngine, Error, Limits};
 use rock_sql::bind;
@@ -43,28 +42,6 @@ fn row(s: &Schema, region: Option<&str>, amount: Option<i64>, other: Option<i64>
         ],
     )
     .unwrap()
-}
-// Only a positional, structurally identical projection can be removed here.
-// Other SQL shapes remain the engine's unsupported plans.
-fn direct_count(plan: &Plan) -> Option<&Plan> {
-    let Node::Project { input, expressions } = plan.node() else {
-        return None;
-    };
-    if plan.schema() != input.schema() || expressions.len() != input.schema().fields().len() {
-        return None;
-    }
-    if !expressions
-        .iter()
-        .zip(input.schema().fields())
-        .all(|(p, f)| p.id == f.id && p.name == f.name && p.expr == Expr::Column(f.id))
-    {
-        return None;
-    }
-    if !matches!(input.node(), Node::Count { input, .. } if matches!(input.node(), Node::Source(_)))
-    {
-        return None;
-    }
-    Some(input)
 }
 fn record(bag: &BTreeMap<Row, i64>) -> String {
     let mut rows = Vec::new();
@@ -131,15 +108,7 @@ fn transcript() -> Vec<String> {
             bytes: 2_000_000,
             work: 50_000_000,
         };
-        assert!(matches!(
-            CountEngine::new(&plan, limits),
-            Err(Error::UnsupportedPlan)
-        ));
-        let mut engine = CountEngine::new(
-            direct_count(&plan).expect("direct COUNT with identity projection"),
-            limits,
-        )
-        .unwrap();
+        let mut engine = CountEngine::new(&plan, limits).unwrap();
         let mut bag = BTreeMap::new();
         apply_delta(&mut bag, engine.output());
         lines.push(format!("{index}:0:{}", record(&bag)));
@@ -192,14 +161,25 @@ mod tests {
         );
     }
     #[test]
-    fn nonidentity_projection_and_filtered_input_are_not_admitted() {
+    fn filtered_count_input_is_not_admitted() {
         use super::*;
-        for sql in [
-            "SELECT COUNT(amount) AS n FROM orders",
+        let plan = bind(
             "SELECT COUNT(amount) FROM orders WHERE amount > 0",
-        ] {
-            let plan = bind(sql, "orders", RelationId(1), schema()).unwrap();
-            assert!(direct_count(&plan).is_none());
-        }
+            "orders",
+            RelationId(1),
+            schema(),
+        )
+        .unwrap();
+        let limits = Limits {
+            input_rows: 32,
+            state_rows: 32,
+            output_rows: 32,
+            bytes: 2_000_000,
+            work: 50_000_000,
+        };
+        assert!(matches!(
+            CountEngine::new(&plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
     }
 }
