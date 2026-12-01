@@ -502,3 +502,43 @@ avg_sql_reference = subprocess.run(
 if len(avg_sql_pg) != 7 or avg_sql_reference != avg_sql_pg[:4] + avg_sql_pg[5:] or avg_sql_pg[2] == avg_sql_pg[4]:
     raise AssertionError(f'bound BIGINT AVG SQL mismatch or wrong-column control: reference={avg_sql_reference!r}, postgres={avg_sql_pg!r}')
 print('PostgreSQL original-SQL BIGINT AVG reference cuts and wrong-column control passed')
+
+# Direct COUNT(expression): submit the exact SQL bound by the Rust transcript.
+count_expr_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_expression', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_count_expr_sql = 'SELECT COUNT(other + 1) FROM items WHERE flag > 0 GROUP BY g'
+def count_expr_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(n::text || ':' || multiplicity::text, ',' ORDER BY n), '') "
+            f"FROM (SELECT n, count(*) AS multiplicity FROM ({query}) AS q(n) GROUP BY n) AS groups;")
+count_expr_commands = [
+    'CREATE TEMP TABLE items (g bigint, v bigint, flag bigint, other bigint);',
+    count_expr_cut(0, count_expr_sql),
+    'BEGIN;',
+    'INSERT INTO items VALUES (1,4,1,9),(2,4,1,8),(3,NULL,1,7),(4,9223372036854775807,0,8),(5,9223372036854775807,NULL,9);',
+    'COMMIT;',
+    count_expr_cut(1, count_expr_sql),
+    count_expr_cut(1, wrong_count_expr_sql),
+    f"DO $$ BEGIN INSERT INTO items VALUES (6,9223372036854775807,1,NULL); PERFORM * FROM ({count_expr_sql}) AS q; RAISE EXCEPTION 'COUNT expression must overflow'; EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END $$;",
+    'BEGIN;',
+    "DO $$ DECLARE n bigint; BEGIN DELETE FROM items WHERE g=1 AND v=4 AND flag=1 AND other=9; GET DIAGNOSTICS n = ROW_COUNT; IF n <> 1 THEN RAISE EXCEPTION 'missing COUNT preimage'; END IF; END $$;",
+    'INSERT INTO items VALUES (1,NULL,1,9);',
+    'COMMIT;',
+    count_expr_cut(2, count_expr_sql),
+    'BEGIN;',
+    "DO $$ DECLARE n bigint; BEGIN DELETE FROM items; GET DIAGNOSTICS n = ROW_COUNT; IF n <> 5 THEN RAISE EXCEPTION 'unexpected COUNT preimage count'; END IF; END $$;",
+    'COMMIT;',
+    count_expr_cut(3, count_expr_sql),
+]
+count_expr_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(count_expr_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+count_expr_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_expression'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(count_expr_pg) != 5 or count_expr_engine != count_expr_pg[:2] + count_expr_pg[3:] or count_expr_pg[1] == count_expr_pg[2]:
+    raise AssertionError(f'COUNT expression cuts or wrong-column control failed: engine={count_expr_engine!r}, postgres={count_expr_pg!r}')
+print('PostgreSQL original-SQL COUNT(expression) cuts and wrong-column control passed')

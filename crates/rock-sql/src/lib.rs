@@ -295,7 +295,8 @@ fn bind_aggregate(
                 if !is_count && !is_sum && !is_avg {
                     return Err(BindError::Unsupported);
                 }
-                let arg = aggregate_argument(function, plan.schema(), resolve)?;
+                let arg =
+                    aggregate_argument(function, plan.schema(), resolve, is_count && allow_sum)?;
                 aggregate = Some(if is_count {
                     Aggregate::Count(arg)
                 } else if is_sum || is_avg {
@@ -357,6 +358,7 @@ fn aggregate_argument(
     function: &Function,
     schema: &Schema,
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
+    allow_expression: bool,
 ) -> Result<Option<Expr>, BindError> {
     if function.uses_odbc_syntax
         || !matches!(function.parameters, FunctionArguments::None)
@@ -377,7 +379,7 @@ fn aggregate_argument(
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Ok(None),
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))] => {
             let (expr, _) = resolve(expr, schema)?;
-            if matches!(expr, Expr::Column(_)) {
+            if allow_expression || matches!(expr, Expr::Column(_)) {
                 Ok(Some(expr))
             } else {
                 Err(BindError::Unsupported)
