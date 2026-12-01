@@ -230,3 +230,9 @@ fn minimized_dropped_count_delta_replays() {
     assert!(run(&history, false).is_ok());
     assert!(run(&history, true).is_err());
 }
+
+#[test]
+fn minimized_filter_bypass_mutant_case_replays() {
+    let history = vec![(vec![(None, None, 1)], false)];
+    assert!(run(&history, false).is_ok());
+}
