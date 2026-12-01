@@ -12,10 +12,15 @@ struct Stored {
 }
 type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
 
-// One conservative logical B-tree-node charge per stored row covers both
-// levels, including their keys and pointers. Physical allocator qualification
-// remains a separate P2.5 concern.
-const ENTRY_BYTES: usize = 2048;
+// Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
+// pointers. Each nonempty tree has at most one node per entry. Charge two
+// maximal internal nodes for each of the two map levels, covering transient
+// split/root growth as well as the retained tree. Revalidate this layout bound
+// when the pinned toolchain changes; physical allocator qualification is P2.5.
+const NODE_FIXED: usize = 15 * size_of::<usize>();
+const OUTER_NODE: usize = NODE_FIXED + 11 * size_of::<(Key, BTreeMap<Row, Stored>)>();
+const INNER_NODE: usize = NODE_FIXED + 11 * size_of::<(Row, Stored)>();
+const ENTRY_BYTES: usize = 2 * (OUTER_NODE + INNER_NODE);
 const PROBE_STEPS: usize = 32 * usize::BITS as usize;
 
 struct Prepared {
