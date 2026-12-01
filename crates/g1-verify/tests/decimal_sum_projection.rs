@@ -338,3 +338,88 @@ fn projected_decimal_sum_preserves_extreme_scales_and_retractions() {
         );
     }
 }
+
+#[test]
+fn sql_decimal_sum_accepts_unreferenced_narrow_payload_and_retries() {
+    for (ty, narrow) in [
+        (LogicalType::SmallInt, Value::SmallInt(i16::MIN)),
+        (LogicalType::Integer, Value::Integer(i32::MAX)),
+    ] {
+        let decimal_type = DecimalType::new(8, 2).unwrap();
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::Decimal(decimal_type),
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        assert!(matches!(
+            bind(
+                "SELECT SUM(n) FROM items",
+                "items",
+                RelationId(1),
+                schema.clone()
+            ),
+            Err(rock_sql::BindError::Unsupported)
+        ));
+        let plan = bind(
+            "SELECT SUM(v) FROM items",
+            "items",
+            RelationId(1),
+            schema.clone(),
+        )
+        .unwrap();
+        let input = Row::new(
+            &schema,
+            vec![
+                narrow,
+                Value::Decimal(Decimal::new(decimal_type, 123).unwrap()),
+            ],
+        )
+        .unwrap();
+        let mut engine = SumEngine::new(&plan, limits()).unwrap();
+        let mut bag = BTreeMap::new();
+        accum(&mut bag, engine.output());
+        accum(
+            &mut bag,
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![(input.clone(), 2)])
+                .unwrap(),
+        );
+        let expected = Row::new(
+            plan.schema(),
+            vec![Value::Numeric(
+                ScaledNumeric::new(NumericInteger::from(246), 2).unwrap(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(bag, BTreeMap::from([(expected, 1)]));
+        assert_eq!(
+            engine.apply(Epoch(1), RelationId(1), &vec![(input.clone(), -3)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(engine.epoch(), Epoch(1));
+        accum(
+            &mut bag,
+            engine
+                .apply(Epoch(1), RelationId(1), &vec![(input, -1)])
+                .unwrap(),
+        );
+        let expected = Row::new(
+            plan.schema(),
+            vec![Value::Numeric(
+                ScaledNumeric::new(NumericInteger::from(123), 2).unwrap(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(bag, BTreeMap::from([(expected, 1)]));
+    }
+}
