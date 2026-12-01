@@ -110,6 +110,15 @@ fn rejects_wrong_type_and_nondirect_input() {
         Plan::sum_decimal(src.clone(), vec![], FieldId(1), FieldId(3), "s".into()),
         Err(PlanError::WrongExpressionType)
     );
+    let predicate = || rock_algebra::Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    let nested = Plan::filter(Plan::filter(src, predicate()).unwrap(), predicate()).unwrap();
+    assert_eq!(
+        Plan::sum_decimal(nested, vec![], FieldId(2), FieldId(3), "s".into()),
+        Err(PlanError::WrongExpressionType)
+    );
 }
 
 #[test]

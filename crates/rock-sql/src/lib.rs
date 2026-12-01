@@ -315,9 +315,6 @@ fn bind_aggregate(
     plan = match aggregate.ok_or(BindError::Unsupported)? {
         Aggregate::Count(arg) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
         Aggregate::Sum(id) => {
-            if !matches!(plan.node(), rock_algebra::Node::Source(_)) {
-                return Err(BindError::Unsupported);
-            }
             let data_type = plan
                 .schema()
                 .fields()

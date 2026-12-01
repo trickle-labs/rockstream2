@@ -275,6 +275,14 @@ fn admission_types_and_limits() {
         },
     )
     .unwrap();
+    let filtered = Plan::filter(
+        filtered,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
     assert_eq!(
         Plan::sum_bigint(filtered, vec![], FieldId(2), FieldId(3), "s".into()),
         Err(PlanError::WrongExpressionType)
