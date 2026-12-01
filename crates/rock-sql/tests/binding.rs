@@ -652,16 +652,14 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
             _ => panic!("unexpected decimal SUM group"),
         }
     }
-    assert_eq!(
+    assert!(
         bind(
             "SELECT SUM(v) FROM orders WHERE v = v",
             "orders",
             RelationId(7),
             input.clone()
-        ),
-        Err(BindError::InvalidPlan(
-            rock_algebra::PlanError::UnsupportedDecimalOperation
-        ))
+        )
+        .is_ok()
     );
     for sql in [
         "SELECT SUM(v + 1) FROM orders",

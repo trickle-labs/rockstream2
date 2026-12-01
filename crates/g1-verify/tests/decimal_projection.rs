@@ -51,16 +51,14 @@ fn decimal_projection_retains_declared_identity_and_rejects_operators() {
         engine.apply(Epoch(1), source, &vec![(row, -1)]).unwrap(),
         &vec![(expected[1].0.clone(), -1)]
     );
-    assert_eq!(
+    assert!(
         bind(
             "SELECT amount FROM orders WHERE amount = amount",
             "orders",
             source,
             schema.clone()
-        ),
-        Err(BindError::InvalidPlan(
-            PlanError::UnsupportedDecimalOperation
-        ))
+        )
+        .is_ok()
     );
     for sql in [
         "SELECT amount + amount FROM orders",

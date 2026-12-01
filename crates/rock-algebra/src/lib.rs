@@ -87,7 +87,10 @@ impl Expr {
                 if left_type != right_type || left_type == LogicalType::Numeric {
                     return Err(PlanError::WrongExpressionType);
                 }
-                if matches!(left_type, LogicalType::Decimal(_)) {
+                if matches!(left_type, LogicalType::Decimal(_))
+                    && (!matches!(left.as_ref(), Expr::Column(_))
+                        || !matches!(right.as_ref(), Expr::Column(_)))
+                {
                     return Err(PlanError::UnsupportedDecimalOperation);
                 }
                 Ok((LogicalType::Boolean, left_null || right_null))

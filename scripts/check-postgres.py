@@ -470,3 +470,39 @@ avg_runtime_pg = subprocess.run(
 if avg_runtime_pg != ['1.6666666666666667', '1.00010000000000000000', '1.0001000000000000']:
     raise AssertionError(f'BIGINT AVG runtime raw expectations differ from PostgreSQL: {avg_runtime_pg!r}')
 print('PostgreSQL BIGINT AVG and weighted scale-boundary expectations passed')
+
+# Same-descriptor DECIMAL column equality: original bound SQL at complete cuts.
+decimal_eq_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_equality', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+def decimal_eq_cut(index, cut, query):
+    return (f"SELECT '{index}:{cut}:' || COALESCE(string_agg(id::text || ':' || n::text, ',' ORDER BY id), '') "
+            f'FROM (SELECT id,count(*) AS n FROM ({query}) AS selected GROUP BY id) AS bag;')
+decimal_eq_commands = []
+for index, (precision, scale, negative, positive) in enumerate([
+    (38, 2, '-' + '9' * 36 + '.99', '9' * 36 + '.99'), (1, -1000, '-1e1000', '1e1000'), (1, 1000, '-1e-1000', '1e-1000'),
+]):
+    decimal_eq_commands.extend([
+        f'CREATE TEMP TABLE items (id bigint, a numeric({precision},{scale}), b numeric({precision},{scale}));',
+        decimal_eq_cut(index, 0, decimal_eq_query),
+        f'INSERT INTO items VALUES (1,{negative},{negative}),(1,{negative},{negative}),(2,{negative},{positive}),(3,NULL,{positive}),(4,0,0);',
+        decimal_eq_cut(index, 1, decimal_eq_query),
+        decimal_eq_cut(index, 1, 'SELECT id FROM items WHERE a <> b'),
+        "DO $$ BEGIN DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing decimal equality preimage'; END IF; DELETE FROM items WHERE id=2; IF NOT FOUND THEN RAISE EXCEPTION 'missing excluded preimage'; END IF; END $$;",
+        decimal_eq_cut(index, 2, decimal_eq_query),
+        "DO $$ BEGIN DELETE FROM items WHERE id=1; IF NOT FOUND THEN RAISE EXCEPTION 'missing equality preimage'; END IF; DELETE FROM items WHERE id=3; IF NOT FOUND THEN RAISE EXCEPTION 'missing null preimage'; END IF; END $$;",
+        decimal_eq_cut(index, 3, decimal_eq_query),
+        'DROP TABLE items;',
+    ])
+decimal_eq_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(decimal_eq_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+decimal_eq_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_equality'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(decimal_eq_pg) != 15 or decimal_eq_engine != [line for i, line in enumerate(decimal_eq_pg) if i % 5 != 2] or any(decimal_eq_pg[i] == decimal_eq_pg[i+1] for i in [1,6,11]):
+    raise AssertionError(f'DECIMAL equality mismatch or wrong-filter control: engine={decimal_eq_engine!r}, postgres={decimal_eq_pg!r}')
+print('PostgreSQL original-SQL same-descriptor DECIMAL equality and wrong-filter controls passed')
