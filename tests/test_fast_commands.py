@@ -16,8 +16,9 @@ WORKSPACE_PYTHON = 'python3 -B -m unittest discover -s tests -p test_*.py'
 PROBE_PYTHON = 'python3 -B -m unittest discover -s probes/g0-2 -p test_*.py'
 DEPENDENCIES = 'python3 scripts/check-dependencies.py'
 CROSS_TERM = 'python3 scripts/check-cross-term.py'
+DONOR = 'python3 scripts/check-w1g-donor.py'
 POSTGRES = 'python3 scripts/check-postgres.py'
-FULL = RUST + [WORKSPACE_PYTHON, PROBE_PYTHON, DEPENDENCIES, CROSS_TERM, POSTGRES]
+FULL = RUST + [WORKSPACE_PYTHON, PROBE_PYTHON, DEPENDENCIES, CROSS_TERM, DONOR, POSTGRES]
 
 
 class FastCommands(unittest.TestCase):
@@ -57,8 +58,8 @@ if [ "$command" = "$FAIL_COMMAND" ]; then exit 23; fi
 
     def test_focused_commands(self):
         for mode, expected in (
-            ('semantic', ['cargo test --workspace --locked --offline', CROSS_TERM]),
-            ('workspace', RUST + [WORKSPACE_PYTHON, DEPENDENCIES, CROSS_TERM]),
+            ('semantic', ['cargo test --workspace --locked --offline', CROSS_TERM, DONOR]),
+            ('workspace', RUST + [WORKSPACE_PYTHON, DEPENDENCIES, CROSS_TERM, DONOR]),
             ('probe-python', [PROBE_PYTHON]),
             ('postgres', [POSTGRES]),
         ):
