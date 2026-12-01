@@ -213,3 +213,48 @@ fn expression_errors_remain_observable() {
         Err(EvaluationError::Overflow)
     );
 }
+
+#[test]
+fn count_over_join_preserves_bag_weights_and_checks_nested_sources() {
+    let right_schema = Schema::new(vec![Field {
+        id: FieldId(5),
+        name: "group".into(),
+        data_type: LogicalType::BinaryUtf8V1,
+        nullable: true,
+    }])
+    .unwrap();
+    let right_row = Row::new(&right_schema, vec![Value::Text("A".into())]).unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema()),
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![(FieldId(1), FieldId(5))],
+    )
+    .unwrap();
+    let plan = Plan::count(
+        join,
+        vec![FieldId(1)],
+        Some(Expr::Column(FieldId(2))),
+        FieldId(3),
+        "n".into(),
+    )
+    .unwrap();
+    let sources = Sources::from([
+        (
+            RelationId(1),
+            vec![(row(Some("A"), Some(7)), 2), (row(Some("A"), None), 1)],
+        ),
+        (RelationId(2), vec![(right_row, 3)]),
+    ]);
+    let expected = BTreeMap::from([(
+        expected(&plan, vec![Value::Text("A".into()), Value::BigInt(6)]),
+        1,
+    )]);
+    assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+
+    let under_count = count(true, None);
+    let conflicting = Plan::source(RelationId(1), right_schema);
+    assert_eq!(
+        Plan::inner_join(under_count, conflicting, vec![(FieldId(1), FieldId(5))]),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}
