@@ -1,6 +1,9 @@
 //! Direct-source COUNT over complete single-source epochs.
-use crate::join::{Arrangement, Key, Prepared, charge_probe, commit, key_bytes, prepare};
-use crate::{Budget, Error, Limits, clone_value};
+use crate::join::{
+    Arrangement, Key, Prepared, RESULT_NODE, Stored, charge_probe, charge_result_probe, commit,
+    key_bytes, prepare,
+};
+use crate::{Budget, Change, Error, Limits, clone_value, consolidate};
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::numeric::checked_weighted_sum;
@@ -34,6 +37,7 @@ struct GroupChange {
 pub(super) struct CountEpoch {
     input: Option<Vec<Prepared>>,
     groups: Vec<GroupChange>,
+    results: Vec<ResultChange>,
     state_rows: usize,
     pub(super) peak_rows: usize,
     state_bytes: usize,
@@ -42,11 +46,19 @@ pub(super) struct CountEpoch {
     next: Epoch,
 }
 
+struct ResultChange {
+    row: Row,
+    old: i64,
+    new: i64,
+    charge: usize,
+}
+
 /// A direct-source COUNT. Initial output is Q(empty); later output is one epoch's delta.
 pub struct CountEngine<'a> {
     plan: &'a Plan,
     output_plan: Option<&'a Plan>,
     projection: Vec<usize>,
+    collapsing: bool,
     source: RelationId,
     schema: &'a Schema,
     indices: Vec<usize>,
@@ -56,6 +68,7 @@ pub struct CountEngine<'a> {
     epoch: Epoch,
     input: Arrangement,
     groups: BTreeMap<Key, Group>,
+    results: BTreeMap<Row, Stored>,
     state_rows: usize,
     state_bytes: usize,
     plan_bytes: usize,
@@ -103,6 +116,7 @@ impl<'a> CountEngine<'a> {
             remaining_work: limits.work,
         };
         let mut projection = Vec::new();
+        let mut collapsing = false;
         if let Some(outer) = output_plan {
             let Node::Project { expressions, .. } = outer.node() else {
                 unreachable!()
@@ -143,7 +157,7 @@ impl<'a> CountEngine<'a> {
             for index in 0..count_plan.schema().fields().len() {
                 budget.work(projection.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                 if !projection.contains(&index) {
-                    return Err(Error::UnsupportedPlan);
+                    collapsing = true;
                 }
             }
         }
@@ -205,10 +219,28 @@ impl<'a> CountEngine<'a> {
         if let Some(outer) = output_plan {
             (output, output_bytes) = project_output(outer, &projection, output, &mut budget)?;
         }
+        let mut results = BTreeMap::new();
+        let mut state_rows = 0;
+        let mut state_bytes = 0;
+        if collapsing && !output.is_empty() {
+            if limits.state_rows == 0 {
+                return Err(Error::StateLimit);
+            }
+            let row = &output[0].0;
+            charge_result_probe(&mut budget, row)?;
+            let charge = RESULT_NODE
+                .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                .ok_or(Error::ByteLimit)?;
+            budget.bytes(charge)?;
+            results.insert(budget.copy_row(row)?, Stored { count: 1, charge });
+            state_rows = 1;
+            state_bytes = charge;
+        }
         Ok(Self {
             plan,
             output_plan,
             projection,
+            collapsing,
             source,
             schema: input.schema(),
             indices,
@@ -218,8 +250,9 @@ impl<'a> CountEngine<'a> {
             epoch: Epoch(0),
             input: Arrangement::new(),
             groups: BTreeMap::new(),
-            state_rows: 0,
-            state_bytes: 0,
+            results,
+            state_rows,
+            state_bytes,
             plan_bytes,
             output,
             output_bytes,
@@ -530,7 +563,7 @@ impl<'a> CountEngine<'a> {
                 budget.work(group.charge)?;
             }
         }
-        if output_len > self.limits.output_rows {
+        if !self.collapsing && output_len > self.limits.output_rows {
             return Err(Error::OutputLimit);
         }
         if peak_rows > self.limits.state_rows {
@@ -575,9 +608,75 @@ impl<'a> CountEngine<'a> {
         if let Some(outer) = self.output_plan {
             (output, output_bytes) = project_output(outer, &self.projection, output, budget)?;
         }
+        let mut results = Vec::new();
+        if self.collapsing {
+            let mut changes = Vec::new();
+            budget.reserve(&mut changes, output.len())?;
+            for (row, weight) in output {
+                changes.push(Change {
+                    row,
+                    weight: i128::from(weight),
+                });
+            }
+            consolidate(&mut changes, budget)?;
+            if changes.len() > self.limits.output_rows {
+                return Err(Error::OutputLimit);
+            }
+            budget.reserve(&mut results, changes.len())?;
+            output = Vec::new();
+            budget.reserve(&mut output, changes.len())?;
+            output_bytes = 0;
+            for change in changes {
+                charge_result_probe(budget, &change.row)?;
+                let stored = self.results.get(&change.row);
+                let old = stored.map_or(0, |entry| entry.count);
+                let new = i128::from(old)
+                    .checked_add(change.weight)
+                    .ok_or(Error::Overflow)?;
+                if new < 0 {
+                    return Err(Error::InvalidMultiplicity);
+                }
+                let new = i64::try_from(new).map_err(|_| Error::Overflow)?;
+                let weight = i64::try_from(change.weight).map_err(|_| Error::Overflow)?;
+                let charge = if old == 0 {
+                    let charge = RESULT_NODE
+                        .checked_add(change.row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                        .ok_or(Error::ByteLimit)?;
+                    budget.bytes(charge)?;
+                    state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
+                    state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                    peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                    charge
+                } else {
+                    let charge = stored.expect("existing projected result").charge;
+                    if new == 0 {
+                        state_bytes = state_bytes.checked_sub(charge).ok_or(Error::ByteLimit)?;
+                        state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
+                        budget.work(charge)?;
+                    }
+                    charge
+                };
+                charge_result_probe(budget, &change.row)?;
+                let row = budget.copy_row(&change.row)?;
+                output_bytes = output_bytes
+                    .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                    .ok_or(Error::ByteLimit)?;
+                output.push((row, weight));
+                results.push(ResultChange {
+                    row: change.row,
+                    old,
+                    new,
+                    charge,
+                });
+            }
+            if peak_rows > self.limits.state_rows {
+                return Err(Error::StateLimit);
+            }
+        }
         Ok(CountEpoch {
             input,
             groups,
+            results,
             state_rows,
             peak_rows,
             state_bytes,
@@ -590,6 +689,7 @@ impl<'a> CountEngine<'a> {
         let CountEpoch {
             input: prepared,
             groups,
+            results,
             state_rows,
             state_bytes,
             output,
@@ -622,6 +722,27 @@ impl<'a> CountEngine<'a> {
         }
         if self.groups.is_empty() {
             self.groups = BTreeMap::new();
+        }
+        for item in results {
+            if item.new == 0 {
+                self.results.remove(&item.row).expect("prepared result");
+            } else if item.old == 0 {
+                self.results.insert(
+                    item.row,
+                    Stored {
+                        count: item.new,
+                        charge: item.charge,
+                    },
+                );
+            } else {
+                self.results
+                    .get_mut(&item.row)
+                    .expect("prepared result")
+                    .count = item.new;
+            }
+        }
+        if self.results.is_empty() {
+            self.results = BTreeMap::new();
         }
         self.state_rows = state_rows;
         self.state_bytes = state_bytes;

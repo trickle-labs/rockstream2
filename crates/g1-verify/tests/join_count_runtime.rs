@@ -144,7 +144,7 @@ fn ungrouped_join_count_starts_at_zero_and_rolls_back_late_overflow() {
     );
 }
 #[test]
-fn key_dropping_stays_unsupported() {
+fn key_dropping_consolidates_join_groups() {
     let s = schema();
     let relations = [
         Relation {
@@ -163,10 +163,29 @@ fn key_dropping_stays_unsupported() {
         &relations,
     )
     .unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
+    let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    let a = row(&s, Some(1), None);
+    let b = row(&s, Some(2), None);
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(a.clone(), 1), (b.clone(), 1)],
+                &vec![(a.clone(), 1), (b.clone(), 1)]
+            )
+            .unwrap(),
+        &[(out(1), 2)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(row(&s, Some(3), None), -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(a, -1)], &vec![]).unwrap(),
+        &[(out(1), -1)]
+    );
 }
 
 #[test]

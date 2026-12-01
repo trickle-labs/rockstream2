@@ -95,17 +95,88 @@ fn bound_grouped_count_reorders_columns_and_preserves_null_groups() {
     );
 }
 #[test]
-fn key_dropping_projection_and_filter_are_explicitly_unsupported() {
-    for sql in [
-        "SELECT COUNT(*) FROM t GROUP BY g",
+fn input_filter_is_explicitly_unsupported() {
+    let p = bind(
         "SELECT g, COUNT(*) FROM t WHERE v > 1 GROUP BY g",
-    ] {
-        let p = bind(sql, "t", RelationId(1), schema()).unwrap();
-        assert!(matches!(
-            CountEngine::new(&p, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
-    }
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    assert!(matches!(
+        CountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn dropped_group_keys_consolidate_and_retry() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate};
+    use std::collections::BTreeMap;
+    let p = bind(
+        "SELECT COUNT(v) FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut engine = CountEngine::new(&p, limits()).unwrap();
+    let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    let a = row(Some(1), Some(1));
+    let b = row(Some(2), Some(1));
+    let c = row(None, None);
+    let cut = vec![(a.clone(), 1), (b.clone(), 1), (c.clone(), 1)];
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &cut).unwrap(),
+        &[(out(0), 1), (out(1), 2)]
+    );
+    let expected = BTreeMap::from([(out(0), 1), (out(1), 2)]);
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), cut)]),
+            ReferenceLimits {
+                work: 1_000_000,
+                rows: 1000,
+                bytes: 1_000_000
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(row(Some(9), None), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(a, -1), (b, 1), (c, -1)])
+            .unwrap(),
+        &[(out(0), -1), (out(1), -2), (out(2), 1)]
+    );
+}
+
+#[test]
+fn dropped_count_consolidates_null_group_values() {
+    let p = bind(
+        "SELECT g FROM t GROUP BY g, v",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let out = Row::new(p.schema(), vec![Value::Null]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(row(None, Some(1)), 1), (row(None, Some(2)), 1)]
+        )
+        .unwrap(),
+        &[(out, 2)]
+    );
 }
 
 #[test]

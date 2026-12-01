@@ -9,8 +9,8 @@ use std::{collections::BTreeMap, mem::size_of};
 
 pub(super) type Key = Vec<Value>;
 pub(super) struct Stored {
-    count: i64,
-    charge: usize,
+    pub(super) count: i64,
+    pub(super) charge: usize,
 }
 pub(super) type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
 
@@ -24,7 +24,7 @@ const OUTER_NODE: usize = NODE_FIXED + 11 * size_of::<(Key, BTreeMap<Row, Stored
 const INNER_NODE: usize = NODE_FIXED + 11 * size_of::<(Row, Stored)>();
 const ENTRY_BYTES: usize = 2 * (OUTER_NODE + INNER_NODE);
 const PROBE_STEPS: usize = 32 * usize::BITS as usize;
-const RESULT_NODE: usize = 2 * (NODE_FIXED + 11 * size_of::<(Row, Stored)>());
+pub(super) const RESULT_NODE: usize = 2 * (NODE_FIXED + 11 * size_of::<(Row, Stored)>());
 
 pub(super) struct Prepared {
     pub(super) key: Key,
@@ -559,7 +559,7 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
     }
 }
 
-fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), Error> {
+pub(super) fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), Error> {
     budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let bytes = row
         .allocated_bytes()
