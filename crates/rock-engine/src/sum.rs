@@ -8,8 +8,10 @@ pub struct SumEngine<'a>(CountEngine<'a>);
 
 impl<'a> SumEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        if !matches!(plan.node(), Node::SumBigInt { .. }) {
-            return Err(Error::UnsupportedPlan);
+        match plan.node() {
+            Node::SumBigInt { .. } => (),
+            Node::Project { input, .. } if matches!(input.node(), Node::SumBigInt { .. }) => (),
+            _ => return Err(Error::UnsupportedPlan),
         }
         Ok(Self(CountEngine::new_inner(plan, limits, false)?))
     }

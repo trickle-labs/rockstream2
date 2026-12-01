@@ -65,8 +65,10 @@ pub struct CountEngine<'a> {
 
 impl<'a> CountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        if !matches!(plan.node(), Node::Count { .. } | Node::Project { .. }) {
-            return Err(Error::UnsupportedPlan);
+        match plan.node() {
+            Node::Count { .. } => (),
+            Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }) => (),
+            _ => return Err(Error::UnsupportedPlan),
         }
         Self::new_inner(plan, limits, false)
     }
@@ -89,7 +91,7 @@ impl<'a> CountEngine<'a> {
                 input,
                 groups,
                 field,
-            } if !allow_join && output_plan.is_none() => (input, groups, None, Some(*field)),
+            } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
@@ -139,7 +141,7 @@ impl<'a> CountEngine<'a> {
                 };
                 projection.push(field_index(count_plan.schema(), id));
             }
-            // Retaining every COUNT output field makes the projection injective.
+            // Retaining every aggregate output field makes the projection injective.
             for index in 0..count_plan.schema().fields().len() {
                 budget.work(projection.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                 if !projection.contains(&index) {
