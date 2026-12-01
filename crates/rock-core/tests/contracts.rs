@@ -1,0 +1,146 @@
+//! G1 P1.1, #141. Owning contract: docs/design/semantics-and-compiler.md §1–2.
+//! INV-01: schema and row constructors reject invalid input before relational
+//! execution; epoch advance and weight operations reject overflow before state
+//! mutation. Expected values and failures below are specified directly.
+//! Coverage is for the core contract. SQL/Arrow conversion, composed epoch
+//! rejection and accumulator finalization require their own boundary evidence.
+
+use rock_core::{
+    Epoch, Field, FieldId, LogicalType, Row, RowError, Schema, Value, Weight, WeightOverflow,
+};
+
+fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
+    Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type,
+        nullable,
+    }
+}
+
+#[test]
+fn schemas_use_full_structural_identity() {
+    let id = field(1, "id", LogicalType::BigInt, false);
+    let flag = field(2, "flag", LogicalType::Boolean, true);
+    let original = Schema::new(vec![id.clone(), flag.clone()]).unwrap();
+    assert_eq!(
+        original,
+        Schema::new(vec![id.clone(), flag.clone()]).unwrap()
+    );
+    assert_ne!(
+        original,
+        Schema::new(vec![flag.clone(), id.clone()]).unwrap()
+    );
+    let renamed = field(1, "customer_id", LogicalType::BigInt, false);
+    assert_eq!(renamed.id, id.id);
+    assert_ne!(
+        original,
+        Schema::new(vec![renamed.clone(), flag.clone()]).unwrap()
+    );
+    assert_eq!(Schema::new(vec![id, renamed]), Err(FieldId(1)));
+    let non_null_flag = field(2, "flag", LogicalType::Boolean, false);
+    let int_flag = field(2, "flag", LogicalType::BigInt, true);
+    for changed in [non_null_flag, int_flag] {
+        assert_ne!(Schema::new(vec![flag.clone()]), Schema::new(vec![changed]));
+    }
+}
+
+#[test]
+fn rows_preserve_types_nulls_and_binary_text() {
+    let schema = Schema::new(vec![
+        field(1, "id", LogicalType::BigInt, false),
+        field(2, "flag", LogicalType::Boolean, true),
+        field(3, "region", LogicalType::BinaryUtf8V1, false),
+    ])
+    .unwrap();
+    let raw = [
+        Value::BigInt(i64::MIN),
+        Value::Null,
+        Value::Text("Å".into()),
+    ];
+    let canonical = Row::new(&schema, raw.to_vec()).unwrap();
+    assert_eq!(
+        canonical.values(),
+        &[
+            Value::BigInt(-9223372036854775808),
+            Value::Null,
+            Value::Text("Å".into())
+        ]
+    );
+    assert_eq!(canonical, Row::new(&schema, raw.to_vec()).unwrap());
+    assert_eq!(
+        Row::new(&schema, raw[..2].to_vec()),
+        Err(RowError::Arity {
+            expected: 3,
+            actual: 2
+        })
+    );
+    let mut target = schema.fields().to_vec();
+    target[1].nullable = false;
+    assert_eq!(
+        canonical.validate(&Schema::new(target).unwrap()),
+        Err(RowError::UnexpectedNull(FieldId(2)))
+    );
+    let mut invalid = raw;
+    invalid[0] = Value::Null;
+    assert_eq!(
+        Row::new(&schema, invalid.to_vec()),
+        Err(RowError::UnexpectedNull(FieldId(1)))
+    );
+    invalid[0] = Value::Boolean(false);
+    assert_eq!(
+        Row::new(&schema, invalid.to_vec()),
+        Err(RowError::WrongType(FieldId(1)))
+    );
+
+    // Adapt the pinned v1 binary UTF-8 ordering case to logical values.
+    let text = Schema::new(vec![field(3, "region", LogicalType::BinaryUtf8V1, false)]).unwrap();
+    let mut rows = ["banana", "Apple", "Banana", "apple", ""]
+        .map(|s| Row::new(&text, vec![Value::Text(s.into())]).unwrap());
+    rows.sort();
+    assert_eq!(
+        rows.map(|row| row.values().to_vec()),
+        ["", "Apple", "Banana", "apple", "banana"].map(|s| vec![Value::Text(s.into())])
+    );
+}
+
+#[test]
+fn weights_are_checked_and_consolidation_is_order_independent() {
+    assert_eq!(Weight(2).checked_add(Weight(-2)), Ok(Weight(0)));
+    assert_eq!(Weight(-2).checked_mul(Weight(3)), Ok(Weight(-6)));
+    assert_eq!(Weight(i64::MAX).checked_add(Weight(1)), Err(WeightOverflow));
+    assert_eq!(
+        Weight(i64::MIN).checked_mul(Weight(-1)),
+        Err(WeightOverflow)
+    );
+    assert_eq!(Weight::consolidate(&[]), Ok(Weight(0)));
+    assert_eq!(
+        Weight::consolidate(&[Weight(3), Weight(3), Weight(-6)]),
+        Ok(Weight(0))
+    );
+
+    let max = Weight(i64::MAX);
+    let one = Weight(1);
+    let retract = Weight(-1);
+    for changes in [
+        [max, one, retract],
+        [max, retract, one],
+        [one, max, retract],
+        [one, retract, max],
+        [retract, max, one],
+        [retract, one, max],
+    ] {
+        assert_eq!(Weight::consolidate(&changes), Ok(max));
+    }
+    assert_eq!(Weight::consolidate(&[max, one]), Err(WeightOverflow));
+    assert_eq!(
+        Weight::consolidate(&[Weight(i64::MIN), retract]),
+        Err(WeightOverflow)
+    );
+}
+
+#[test]
+fn exclusive_upper_does_not_wrap() {
+    assert_eq!(Epoch(0).checked_next(), Some(Epoch(1)));
+    assert_eq!(Epoch(u64::MAX).checked_next(), None);
+}
