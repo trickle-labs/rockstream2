@@ -176,6 +176,58 @@ fn large_cancelling_source_changes_are_order_independent_and_atomic() {
         );
     }
 }
+
+#[test]
+fn simultaneous_max_weight_swap_cancels_wide_join_terms() {
+    let plan = plan();
+    let left = row(&schema(1, 2), Some(7), 10);
+    let right = row(&schema(3, 4), Some(7), 20);
+    let joined = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(10),
+            Value::BigInt(7),
+            Value::BigInt(20),
+        ],
+    )
+    .unwrap();
+    let max = i64::MAX;
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    let initial = engine
+        .apply(
+            Epoch(0),
+            &vec![(left.clone(), 1)],
+            &vec![(right.clone(), max)],
+        )
+        .unwrap();
+    apply_output(&mut observed, initial);
+    assert_eq!(observed, BTreeMap::from([(joined.clone(), max)]));
+
+    let replacement = engine
+        .apply(
+            Epoch(1),
+            &vec![(left.clone(), max - 1)],
+            &vec![(right.clone(), -(max - 1))],
+        )
+        .unwrap();
+    assert!(replacement.is_empty());
+    apply_output(&mut observed, replacement);
+    assert_eq!(observed, BTreeMap::from([(joined.clone(), max)]));
+
+    assert_eq!(
+        engine.apply(Epoch(2), &vec![], &vec![(right.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    let retry = engine
+        .apply(Epoch(2), &vec![(left, -(max - 1))], &vec![(right, max - 1)])
+        .unwrap();
+    assert!(retry.is_empty());
+    apply_output(&mut observed, retry);
+    assert_eq!(observed, BTreeMap::from([(joined, max)]));
+}
 #[test]
 fn complete_epochs_match_independent_bags_and_retry() {
     let plan = plan();
