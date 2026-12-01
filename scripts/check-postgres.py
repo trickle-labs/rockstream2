@@ -196,6 +196,35 @@ if count_postgres[7].split(':', 2)[2] == count_postgres[11].split(':', 2)[2]:
     raise AssertionError('COUNT wrong-column negative control was not distinguishable')
 print('PostgreSQL original-SQL COUNT cuts and wrong-column control passed')
 
+# Compare the exact original filtered COUNT query used by the incremental plan.
+filtered_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_filter_incremental', '--', '--query'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+filtered_incremental = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_filter_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_count_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
+            "FROM (SELECT (CASE WHEN g IS NULL THEN 'N' ELSE 'I' || g::text END) || ':' || n::text AS record "
+            f'FROM ({query}) AS result(g, n)) AS encoded;')
+filtered_sql = ['CREATE TEMP TABLE t (g bigint, v bigint);', filtered_count_cut(0, filtered_query),
+    'INSERT INTO t VALUES (1,2),(1,2),(2,3),(1,1),(NULL,NULL);',
+    filtered_count_cut(1, filtered_query),
+    filtered_count_cut('wrong', 'SELECT g, COUNT(v) FROM t WHERE v >= 1 GROUP BY g'),
+    'DELETE FROM t WHERE ctid = (SELECT ctid FROM t WHERE g=1 AND v=2 LIMIT 1);',
+    'INSERT INTO t VALUES (NULL,2);', filtered_count_cut(2, filtered_query),
+    'DELETE FROM t;', filtered_count_cut(3, filtered_query)]
+filtered_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(filtered_pg) != 5 or filtered_incremental != filtered_pg[:2] + filtered_pg[3:]
+        or filtered_pg[2] != 'wrong|I1:3,I2:1'):
+    raise AssertionError(f'filtered COUNT mismatch or wrong-filter control failed: incremental={filtered_incremental!r}, postgres={filtered_pg!r}')
+print('PostgreSQL original-SQL filtered COUNT incremental cuts and wrong-filter control passed')
+
 # Compare the original SQL directly, without deriving it from the bound plan.
 join_observed = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_reference'],
