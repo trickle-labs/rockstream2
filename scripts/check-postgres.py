@@ -67,35 +67,41 @@ observed = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'projection'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if len(observed) != 6:
+if len(observed) != 11:
     raise ValueError('invalid SQL-to-engine transcript length')
 
 original = 'SELECT region, amount + 1 AS result FROM orders WHERE amount > 0'
-def projection_cut(cut):
+qualified = 'SELECT o.region, o.amount + 1 AS result FROM orders AS o WHERE o.amount > 0'
+def projection_cut(cut, query):
     return (
         f"SELECT '{cut}|' || COALESCE(string_agg(region || ':' || result::text || ':' || n::text, "
         f"',' ORDER BY region COLLATE \"C\", result), '') FROM "
-        f"(SELECT region, result, count(*) AS n FROM ({original}) AS result_rows "
+        f"(SELECT region, result, count(*) AS n FROM ({query}) AS result_rows "
         f"GROUP BY region, result) AS grouped;"
     )
 
 projection_sql = [
     'CREATE TEMP TABLE orders (region text COLLATE "C" NOT NULL, amount bigint);',
-    projection_cut(0),
+    projection_cut(0, original),
+    projection_cut(0, qualified),
     "INSERT INTO orders VALUES ('A',2),('A',2),('B',NULL),('C',-1);",
-    projection_cut(1),
+    projection_cut(1, original),
+    projection_cut(1, qualified),
     'BEGIN;',
     "DELETE FROM orders WHERE ctid = (SELECT ctid FROM orders WHERE region='A' AND amount=2 LIMIT 1);",
     "INSERT INTO orders VALUES ('B',4),('B',4);",
     'COMMIT;',
-    projection_cut(2),
+    projection_cut(2, original),
+    projection_cut(2, qualified),
     'BEGIN;',
     "DELETE FROM orders WHERE region='A' AND amount=2;",
     "INSERT INTO orders VALUES ('D',3);",
     'COMMIT;',
-    projection_cut(3),
+    projection_cut(3, original),
+    projection_cut(3, qualified),
     'BEGIN; COMMIT;',
-    projection_cut(4),
+    projection_cut(4, original),
+    projection_cut(4, qualified),
     "INSERT INTO orders VALUES ('Y',9223372036854775807);",
     f"DO $$ BEGIN BEGIN PERFORM result FROM ({original}) AS result_rows; "
     "RAISE EXCEPTION 'expected projection overflow'; "
@@ -112,9 +118,9 @@ postgres_run = subprocess.run(
 if postgres_run.returncode != 0:
     raise RuntimeError(f'PostgreSQL projection query failed: {postgres_run.stderr.strip()}')
 postgres = postgres_run.stdout.splitlines()
-if len(postgres) != 6 or observed[:5] != postgres[:5]:
-    raise AssertionError(f'SQL projection cuts differ: engine={observed[:5]!r}, postgres={postgres[:5]!r}')
-binding = observed[5].split('|')
-if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[5] or binding[2] == postgres[5]:
-    raise AssertionError(f'SQL wrong-binding control failed: engine={observed[5]!r}, postgres={postgres[5]!r}')
+if len(postgres) != 11 or observed[:5] != postgres[:10:2] or observed[5:10] != postgres[1:10:2]:
+    raise AssertionError(f'SQL projection cuts differ: engine={observed[:10]!r}, postgres={postgres[:10]!r}')
+binding = observed[10].split('|')
+if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[10] or binding[2] == postgres[10]:
+    raise AssertionError(f'SQL wrong-binding control failed: engine={observed[10]!r}, postgres={postgres[10]!r}')
 print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
