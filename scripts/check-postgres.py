@@ -16,6 +16,12 @@ expected = rows('expected.csv')
 for row in transactions:
     if len(row) != 6 or int(row[0]) not in range(4):
         raise ValueError('invalid fixture epoch')
+    if row[1] not in ('customer', 'order'):
+        raise ValueError('invalid fixture table')
+    if row[2] not in ('1', '-1'):
+        raise ValueError('invalid fixture weight')
+    if row[1] == 'customer' and row[4] not in ('North', 'South'):
+        raise ValueError('invalid fixture region')
 for row in expected:
     if len(row) != 4 or row[1] not in ('North', 'South'):
         raise ValueError('invalid expected region')
@@ -67,22 +73,16 @@ for epoch in range(4):
             continue
         identifier = int(identifier)
         if table == 'customer':
-            if value not in ('North', 'South'):
-                raise ValueError('invalid fixture region')
             predicate = f"customer_id={identifier} AND region='{value}'"
             vals = f"{identifier}, '{value}'"
             target = 'customers'
         else:
-            if table != 'order':
-                raise ValueError('invalid fixture table')
             predicate = f'order_id={identifier} AND customer_id={int(value)} AND amount={int(cents)}::numeric/100'
             vals = f'{identifier}, {int(value)}, {int(cents)}::numeric/100'
             target = 'orders'
         if weight == '1':
             sql.append(f'INSERT INTO {target} VALUES ({vals});')
         else:
-            if weight != '-1':
-                raise ValueError('invalid fixture weight')
             sql.append(f"DO $$ BEGIN DELETE FROM {target} WHERE {predicate}; IF NOT FOUND THEN RAISE EXCEPTION 'missing preimage'; END IF; END $$;")
     sql.append('COMMIT;')
     check(epoch + 1)
