@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestError, TestRunner};
-use rock_algebra::{Expr, Plan, Projection, Sources, evaluate};
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Engine, Error, Limits};
 
@@ -166,16 +166,24 @@ fn run_history(history: &[(Snapshot, bool)], drop_first: bool) -> Result<(), Tes
                 .map(|(&key, &count)| (row(key), count))
                 .collect(),
         )]);
-        let reference = evaluate(&plan, &sources)
-            .unwrap()
-            .into_iter()
-            .map(|(row, count)| {
-                let [Value::BigInt(value)] = row.values() else {
-                    panic!("unexpected reference row")
-                };
-                (*value, count)
-            })
-            .collect::<Output>();
+        let reference = evaluate(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                work: 1_000_000,
+                rows: 10_000,
+                bytes: 1_000_000,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(row, count)| {
+            let [Value::BigInt(value)] = row.values() else {
+                panic!("unexpected reference row")
+            };
+            (*value, count)
+        })
+        .collect::<Output>();
         prop_assert_eq!(&reference, &expected);
         prop_assert_eq!(&output, &expected);
         prop_assert_eq!(engine.epoch(), Epoch(cut as u64 + 1));
