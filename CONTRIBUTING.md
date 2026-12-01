@@ -162,15 +162,14 @@ confirmation by the actual contributor in the PR covering the submitted
 commits is acceptable after reviewer verification. Do not sign for another
 person. Existing history is not retroactively certified or rewritten.
 
-For authorized agent-authored changes, record human authorization and
-provenance in the existing issue/PR as applicable. Agents may not fabricate
-a personal DCO sign-off or certify a human's rights. The maintainer remains
-responsible for authorized internal contributions; if rights or contributor
-authority are uncertain, hold the affected change until the responsible
-human resolves them. This preserves normal authorized agent integration
-without treating agent output as a legal attestation. For external
-agent-assisted contributions, the submitting human must provide the same
-confirmation as any other external contributor.
+For authorized internal agent-authored changes, reuse existing task authority
+and meaningful provenance in the issue/PR; no additional human confirmation
+or DCO sign-off is required for agent work. Agents may not fabricate a personal
+DCO sign-off or certify a human's rights. If rights or contributor authority
+are uncertain, omit or replace the affected material, or defer the change.
+For external agent-assisted contributions, the submitting contributor must
+provide the same truthful confirmation as any other external contributor.
+Independent agents may check contribution evidence through normal review.
 
 No blanket CLA or copyright assignment is required. A specific permission or
 agreement may be necessary where the rights to a contribution are unclear.

@@ -8,7 +8,7 @@
 
 ## Contribution rights / IP (when applicable)
 
-<!-- External human contributions: own DCO 1.1 sign-offs or explicit contributor confirmation as described in CONTRIBUTING.md. Authorized agent changes: document applicable authorization/provenance; do not fabricate sign-offs. For new/reused third-party material or an IP-sensitive mechanism, link exact sources, licenses, permission/notice disposition and any required maintainer review. For routine changes, no separate report. Do not publish confidential legal analysis or claim patent clearance. -->
+<!-- Routine authorized changes: omit this section; no additional IP report or approval. External human contributions: own DCO 1.1 sign-offs or contributor confirmation per CONTRIBUTING.md. For changed third-party material or new IP-sensitive mechanisms, link meaningful source/permission/notice and targeted screening evidence as applicable; record scoped blockers or alternatives in the existing review. No additional human approval or mandatory counsel. Never fabricate sign-offs, publish confidential legal analysis or claim patent clearance. -->
 
 ## Integration
 
