@@ -438,7 +438,10 @@ print('PostgreSQL original-SQL DECIMAL SUM cuts and wrong-column controls passed
 
 # Deterministic two-source snapshots, compared with the original join SQL.
 # The fixture is shared input only; PostgreSQL calculates each complete bag.
-join_history_query = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id'
+join_history_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_pg_histories', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
 join_history_wrong = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.value'
 join_history_cuts = [{ 'L': [], 'R': [] } for _ in range(9)]
 for line in (root / 'fixtures/g1-join-pg/snapshots.csv').read_text().splitlines():

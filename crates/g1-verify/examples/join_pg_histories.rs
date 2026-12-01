@@ -144,8 +144,12 @@ fn transcript() -> Vec<String> {
     lines
 }
 fn main() {
-    for line in transcript() {
-        println!("{line}");
+    if std::env::args().nth(1).as_deref() == Some("--sql") {
+        println!("{QUERY}");
+    } else {
+        for line in transcript() {
+            println!("{line}");
+        }
     }
 }
 #[cfg(test)]
