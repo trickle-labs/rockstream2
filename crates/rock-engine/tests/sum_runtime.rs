@@ -197,3 +197,41 @@ fn reject_other_shapes() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn mixed_sign_replacement_is_independent_of_batch_order() {
+    let p = plan(false);
+    let left = row(Some("a"), Some(i64::MAX));
+    let right = row(Some("b"), Some(-i64::MAX));
+    let later = row(Some("c"), Some(5));
+    let initial = vec![(left.clone(), i64::MAX), (right.clone(), i64::MAX)];
+    let changes = vec![
+        (left.clone(), -i64::MAX),
+        (right.clone(), -i64::MAX),
+        (later.clone(), 2),
+    ];
+    let mut reversed = changes.clone();
+    reversed.reverse();
+    for delta in [changes, reversed] {
+        let mut e = SumEngine::new(&p, limits()).unwrap();
+        let mut bag = BTreeMap::new();
+        add(&mut bag, e.output());
+        add(
+            &mut bag,
+            e.apply(Epoch(0), RelationId(1), &initial).unwrap(),
+        );
+        check(
+            &p,
+            &bag,
+            initial.clone(),
+            BTreeMap::from([(out(&p, None, Some(0)), 1)]),
+        );
+        add(&mut bag, e.apply(Epoch(1), RelationId(1), &delta).unwrap());
+        check(
+            &p,
+            &bag,
+            vec![(later.clone(), 2)],
+            BTreeMap::from([(out(&p, None, Some(10)), 1)]),
+        );
+    }
+}
