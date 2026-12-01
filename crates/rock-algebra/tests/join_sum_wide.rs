@@ -120,6 +120,22 @@ fn joined_decimal_sum_exceeds_i256_and_cancels_exactly() {
     let (value, seen) = output.0.values().next().unwrap();
     assert!(*seen);
     assert_eq!(value.to_string(), "0");
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::Numeric(
+            rock_core::scaled_numeric::ScaledNumeric::new(rock_core::NumericInteger::ZERO, 0)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), l.clone()), (RelationId(2), r.clone())]),
+            limits
+        ),
+        Ok(std::collections::BTreeMap::from([(expected, 1)]))
+    );
     // Both inputs are validated even when the other side is empty.
     assert_eq!(
         evaluate(
