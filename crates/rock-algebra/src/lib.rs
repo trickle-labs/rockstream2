@@ -242,6 +242,9 @@ impl Plan {
         let mut schema_bytes = key_bytes;
         while let Some((plan, depth)) = pending.pop() {
             nodes = nodes.checked_add(1).ok_or(PlanError::ResourceLimit)?;
+            if nodes > MAX_NODES || depth >= 128 || plan.schema.fields().len() > MAX_NODES {
+                return Err(PlanError::ResourceLimit);
+            }
             schema_bytes = schema_bytes
                 .checked_add(
                     plan.schema
@@ -249,11 +252,7 @@ impl Plan {
                         .ok_or(PlanError::ResourceLimit)?,
                 )
                 .ok_or(PlanError::ResourceLimit)?;
-            if nodes > MAX_NODES
-                || depth >= 128
-                || schema_bytes > MAX_BYTES
-                || plan.schema.fields().len() > MAX_NODES
-            {
+            if schema_bytes > MAX_BYTES {
                 return Err(PlanError::ResourceLimit);
             }
             match &plan.node {

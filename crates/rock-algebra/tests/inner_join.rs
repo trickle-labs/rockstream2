@@ -493,6 +493,15 @@ fn join_constructor_rejects_excessive_keys_and_plan_depth() {
         Err(PlanError::ResourceLimit)
     );
 
+    let fields = (0..4097)
+        .map(|id| field(id + 10, "x", LogicalType::BigInt, false))
+        .collect();
+    let oversized = Plan::source(RelationId(3), Schema::new(fields).unwrap());
+    assert_eq!(
+        Plan::inner_join(oversized, right(), vec![(FieldId(10), FieldId(3))]),
+        Err(PlanError::ResourceLimit)
+    );
+
     let mut deep = left();
     for _ in 0..127 {
         deep = Plan::filter(
