@@ -247,6 +247,26 @@ fn excluded_rows_consume_state_and_remain_key_local() {
 }
 
 #[test]
+fn nested_filters_and_filtered_sum_remain_unsupported() {
+    let predicate = || Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    let source = || Plan::source(RelationId(1), schema());
+    let nested = Plan::filter(Plan::filter(source(), predicate()).unwrap(), predicate()).unwrap();
+    let count = Plan::count(nested, vec![], None, FieldId(3), "n".into()).unwrap();
+    assert!(matches!(
+        CountEngine::new(&count, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let filtered = Plan::filter(source(), predicate()).unwrap();
+    assert_eq!(
+        Plan::sum_bigint(filtered, vec![], FieldId(2), FieldId(3), "s".into()),
+        Err(rock_algebra::PlanError::WrongExpressionType)
+    );
+}
+
+#[test]
 fn ungrouped_initial_zero_and_epoch_transitions() {
     let p = plan(false, false);
     let mut engine = CountEngine::new(&p, limits()).unwrap();
