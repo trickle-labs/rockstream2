@@ -159,7 +159,7 @@ fn expected(schema: &Schema, background: &Bag) -> [Bag; 5] {
 }
 
 use crate::{JoinCountEngine, Limits};
-use rock_algebra::Plan;
+use rock_algebra::{Expr, Plan, Projection};
 use std::time::Instant;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -285,7 +285,7 @@ fn plan(customers: &Schema, orders: &Schema) -> Plan {
         vec![(FieldId(1), FieldId(4))],
     )
     .unwrap();
-    Plan::count_sum_decimal(
+    let aggregate = Plan::count_sum_decimal(
         join,
         vec![FieldId(2)],
         FieldId(5),
@@ -293,6 +293,20 @@ fn plan(customers: &Schema, orders: &Schema) -> Plan {
         "order_count".into(),
         FieldId(7),
         "revenue".into(),
+    )
+    .unwrap();
+    // The SQL adapter emits a final column projection, including the visible aliases.
+    let columns = [(2, 8, "region"), (6, 9, "order_count"), (7, 10, "revenue")];
+    Plan::project(
+        aggregate,
+        columns
+            .into_iter()
+            .map(|(source, output, name)| Projection {
+                id: FieldId(output),
+                name: name.into(),
+                expr: Expr::Column(FieldId(source)),
+            })
+            .collect(),
     )
     .unwrap()
 }
