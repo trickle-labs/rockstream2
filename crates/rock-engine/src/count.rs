@@ -833,6 +833,68 @@ fn push_output(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn projected_multiplicity_overflow_does_not_commit() {
+        use super::*;
+        use rock_algebra::Projection;
+        use rock_core::{Field, LogicalType};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let count = Plan::count(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let plan = Plan::project(
+            count,
+            vec![Projection {
+                id: FieldId(3),
+                name: "n".into(),
+                expr: Expr::Column(FieldId(2)),
+            }],
+        )
+        .unwrap();
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 16,
+            output_rows: 8,
+            bytes: 1_000_000,
+            work: 10_000_000,
+        };
+        let mut engine = CountEngine::new(&plan, limits).unwrap();
+        let result = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
+        let charge = RESULT_NODE + result.allocated_bytes().unwrap();
+        engine.results.insert(
+            result.clone(),
+            Stored {
+                count: i64::MAX,
+                charge,
+            },
+        );
+        engine.state_rows = 1;
+        engine.state_bytes = charge;
+        let input = Row::new(&schema, vec![Value::BigInt(9)]).unwrap();
+        assert_eq!(
+            engine.apply(Epoch(0), RelationId(1), &vec![(input, 1)]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(engine.epoch(), Epoch(0));
+        assert_eq!(engine.results[&result].count, i64::MAX);
+        assert!(
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![])
+                .unwrap()
+                .is_empty()
+        );
+    }
+    #[test]
     fn projection_schema_scan_is_admitted_before_visiting_fields() {
         use super::*;
         let schema = Schema::new(vec![rock_core::Field {

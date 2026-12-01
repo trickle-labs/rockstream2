@@ -159,11 +159,22 @@ fn dropped_group_keys_consolidate_and_retry() {
 
 #[test]
 fn dropped_count_consolidates_null_group_values() {
-    let p = bind(
-        "SELECT g FROM t GROUP BY g, v",
-        "t",
-        RelationId(1),
-        schema(),
+    use rock_algebra::{Expr, Plan, Projection};
+    let count = Plan::count(
+        Plan::source(RelationId(1), schema()),
+        vec![FieldId(1), FieldId(2)],
+        None,
+        FieldId(3),
+        "count".into(),
+    )
+    .unwrap();
+    let p = Plan::project(
+        count,
+        vec![Projection {
+            id: FieldId(4),
+            name: "g".into(),
+            expr: Expr::Column(FieldId(1)),
+        }],
     )
     .unwrap();
     let mut e = CountEngine::new(&p, limits()).unwrap();
@@ -177,6 +188,124 @@ fn dropped_count_consolidates_null_group_values() {
         .unwrap(),
         &[(out, 2)]
     );
+}
+
+#[test]
+fn collapsed_projection_output_limit_rejects_before_commit() {
+    let p = bind(
+        "SELECT COUNT(v) FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.output_rows = 1;
+    let mut e = CountEngine::new(&p, bound).unwrap();
+    let a = row(Some(1), Some(1));
+    let b = row(Some(2), None);
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1), (b, 1)]),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert!(e.output().is_empty());
+    let out = Row::new(p.schema(), vec![Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(a, 1)]).unwrap(),
+        &[(out, 1)]
+    );
+}
+
+#[test]
+fn projected_result_replacement_requires_peak_headroom() {
+    let p = bind(
+        "SELECT COUNT(v) FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.state_rows = 3;
+    let mut e = CountEngine::new(&p, bound).unwrap();
+    let a = row(Some(1), Some(1));
+    let out = Row::new(p.schema(), vec![Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a, 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out, 1)]);
+    assert!(
+        e.apply(Epoch(1), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn collapsed_projection_byte_and_work_limits_leave_epoch_retryable() {
+    let p = bind(
+        "SELECT COUNT(v) FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let rock_algebra::Node::Project { input, .. } = p.node() else {
+        panic!()
+    };
+    for work_limit in [false, true] {
+        let mut found = false;
+        let range = if work_limit {
+            1_000..10_000_000
+        } else {
+            1_000..200_000
+        };
+        for limit in range.step_by(256) {
+            let mut bound = limits();
+            if work_limit {
+                bound.work = limit;
+            } else {
+                bound.bytes = limit;
+            }
+            let (Ok(mut projected), Ok(mut direct)) =
+                (CountEngine::new(&p, bound), CountEngine::new(input, bound))
+            else {
+                continue;
+            };
+            let change = vec![(row(Some(1), Some(1)), 1)];
+            let error = if work_limit {
+                Error::WorkLimit
+            } else {
+                Error::ByteLimit
+            };
+            if direct.apply(Epoch(0), RelationId(1), &change).is_ok()
+                && projected.apply(Epoch(0), RelationId(1), &change) == Err(error)
+            {
+                assert_eq!(projected.epoch(), Epoch(0));
+                assert!(projected.output().is_empty());
+                assert!(
+                    projected
+                        .apply(Epoch(0), RelationId(1), &vec![])
+                        .unwrap()
+                        .is_empty()
+                );
+                found = true;
+                break;
+            }
+        }
+        assert!(
+            found,
+            "expected extra projected-result admission for work={work_limit}"
+        );
+    }
 }
 
 #[test]
