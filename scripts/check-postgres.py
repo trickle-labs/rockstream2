@@ -319,14 +319,18 @@ filtered_join_commands = [
     'CREATE TEMP TABLE lefts (id bigint, value bigint);',
     'CREATE TEMP TABLE rights (id bigint, value bigint);',
     join_count_cut(0, filtered_join_sql),
+    'BEGIN;',
     'INSERT INTO lefts VALUES (5,0),(5,0),(NULL,77);',
     'INSERT INTO rights VALUES (5,2),(5,2),(5,2),(5,NULL);',
+    'COMMIT;',
     join_count_cut(1, filtered_join_sql), join_count_cut(1, wrong_filter_sql),
+    'BEGIN;',
     'DELETE FROM lefts WHERE ctid=(SELECT ctid FROM lefts WHERE id=5 LIMIT 1);',
     'DELETE FROM lefts WHERE id IS NULL;',
     'INSERT INTO lefts VALUES (6,3);',
     'DELETE FROM rights WHERE ctid IN (SELECT ctid FROM rights WHERE id=5 AND value=2 LIMIT 2);',
     'INSERT INTO rights VALUES (6,2);',
+    'COMMIT;',
     join_count_cut(2, filtered_join_sql),
 ]
 filtered_join_pg = subprocess.run(
