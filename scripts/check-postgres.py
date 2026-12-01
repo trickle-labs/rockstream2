@@ -374,3 +374,30 @@ self_join_engine = subprocess.run(
 if len(self_join_pg) != 5 or self_join_engine != self_join_pg[:2] + self_join_pg[3:] or self_join_pg[1] == self_join_pg[2]:
     raise AssertionError(f'self-join cuts or wrong-pair control failed: engine={self_join_engine!r}, postgres={self_join_pg!r}')
 print('PostgreSQL original-SQL self-join COUNT cuts and wrong-pair control passed')
+
+# Different source positions require two indexes but one source history.
+different_self_query = 'SELECT COUNT(*) FROM items a JOIN items b ON a.id = b.v'
+wrong_different_self = 'SELECT COUNT(*) FROM items a JOIN items b ON a.id = b.id'
+def different_self_cut(cut, query):
+    return f"SELECT '{cut}|' || n::text || ':1' FROM ({query}) AS result(n);"
+different_self_commands = [
+    'CREATE TEMP TABLE items (id bigint, v bigint);',
+    different_self_cut(0, different_self_query),
+    'INSERT INTO items VALUES (1,2),(1,2),(2,1),(2,1),(2,1);',
+    different_self_cut(1, different_self_query), different_self_cut(1, wrong_different_self),
+    'DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 AND v=2 LIMIT 1);',
+    different_self_cut(2, different_self_query),
+    'INSERT INTO items VALUES (NULL,99);',
+    different_self_cut(3, different_self_query),
+]
+different_self_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(different_self_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+different_self_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'self_join_different'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(different_self_pg) != 5 or different_self_engine != different_self_pg[:2] + different_self_pg[3:] or different_self_pg[1] == different_self_pg[2]:
+    raise AssertionError(f'different-key self-join mismatch or wrong-key control failed: engine={different_self_engine!r}, postgres={different_self_pg!r}')
+print('PostgreSQL original-SQL different-key self-join COUNT cuts and wrong-key control passed')
