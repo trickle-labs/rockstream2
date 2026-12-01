@@ -490,6 +490,17 @@ fn expression(
     match expr {
         Expr::Column(id) => value(schema, row, *id, budget),
         Expr::Literal { value, .. } => clone_value(value, budget),
+        Expr::CastDecimal { field, target } => {
+            budget.work(rock_core::decimal::CAST_WORK)?;
+            match value(schema, row, *field, budget)? {
+                Value::Null => Ok(Value::Null),
+                Value::Decimal(value) => value
+                    .cast(*target)
+                    .map(Value::Decimal)
+                    .map_err(|_| Error::Overflow),
+                _ => unreachable!("validated decimal cast input"),
+            }
+        }
         Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
             let left = expression(left, schema, row, budget, depth + 1)?;
             let right = expression(right, schema, row, budget, depth + 1)?;

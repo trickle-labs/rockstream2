@@ -1,5 +1,10 @@
 //! Validated logical decimal descriptors and unscaled values.
 
+/// Conservative work charge for one bounded decimal cast, including powers,
+/// fixed-width arithmetic and validation over the full declared scale range.
+/// At most 38 powers are needed; reference division operands fit in 128 bits.
+pub const CAST_WORK: usize = 8192;
+
 /// A declared decimal precision and scale.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DecimalType {
