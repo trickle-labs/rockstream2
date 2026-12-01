@@ -175,7 +175,7 @@ confirmation as any other external contributor.
 No blanket CLA or copyright assignment is required. A specific permission or
 agreement may be necessary where the rights to a contribution are unclear.
 
-Before incorporating external material shared outside a contribution PR
+Before incorporating material directly contributed outside a contribution PR
 (for example, SQL reproductions or benchmark scripts in issues), verify its
 provenance and rights. Obtain the actual contributor's explicit, truthful
 DCO 1.1 confirmation identifying the material; record it in the implementation
@@ -184,6 +184,10 @@ the confirmation covers the actual material. A maintainer's or agent's commit
 cannot substitute for the contributor's confirmation. If rights are uncertain,
 hold incorporation; consider an independently authored reproduction in
 accordance with [IP_POLICY.md](IP_POLICY.md).
+
+Reuse of independently published third-party material under verified compatible
+licenses follows [IP_POLICY.md](IP_POLICY.md) and does not require a new DCO
+confirmation from the upstream author.
 
 Follow [IP_POLICY.md](IP_POLICY.md) for provenance, license compatibility,
 notices, patent-risk escalation, and release IP assessment; see [NOTICE](NOTICE).
