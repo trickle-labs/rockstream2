@@ -322,3 +322,105 @@ fn filtered_sum_fixed_delta_logical_work_admission() {
         }
     }
 }
+
+#[test]
+fn decimal_equality_filters_decimal_sum_and_validates_excluded_rows() {
+    let ty = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "a".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "b".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(3),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let row = |a: Option<i128>, b: Option<i128>, v: i128| {
+        Row::new(
+            &schema,
+            vec![
+                a.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(ty, n).unwrap())
+                }),
+                b.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(ty, n).unwrap())
+                }),
+                Value::Decimal(Decimal::new(ty, v).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let plan = bind(
+        "SELECT SUM(v) FROM t WHERE a = b",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    let yes = row(Some(100), Some(100), 123);
+    let no = row(Some(100), Some(101), 999);
+    let null = row(None, Some(100), 555);
+    let mut engine = SumEngine::new(&plan, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    for (r, w) in engine.output() {
+        *bag.entry(r.clone()).or_insert(0i64) += w;
+    }
+    let input = vec![(yes.clone(), 2), (no.clone(), 1), (null.clone(), 1)];
+    for (r, w) in engine.apply(Epoch(0), RelationId(1), &input).unwrap() {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, n| *n != 0);
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::Numeric(
+            ScaledNumeric::new(NumericInteger::from(246), 2).unwrap(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(bag, BTreeMap::from([(expected, 1)]));
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), input)]),
+            ReferenceLimits {
+                work: 10_000_000,
+                rows: 1000,
+                bytes: 10_000_000
+            }
+        )
+        .unwrap(),
+        bag
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(no.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    for (r, w) in engine
+        .apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(yes, -2), (no, -1), (null, -1)],
+        )
+        .unwrap()
+    {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, n| *n != 0);
+    assert_eq!(
+        bag,
+        BTreeMap::from([(Row::new(plan.schema(), vec![Value::Null]).unwrap(), 1)])
+    );
+}
