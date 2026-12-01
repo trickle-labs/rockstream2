@@ -100,6 +100,20 @@ fn collapsed_count_accepts_cross_scale_source_values_but_rejects_numeric_group_k
         bytes: 1_000_000,
         work: usize::MAX / 4,
     };
+    let mut bounded = limits;
+    bounded.work = 10_000_000;
+    let mut limited = CountEngine::new(&plan, bounded).unwrap();
+    assert_eq!(
+        limited.apply(Epoch(0), RelationId(1), &vec![(row(1, 1, 0), 1)]),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(limited.epoch(), Epoch(0));
+    assert!(
+        limited
+            .apply(Epoch(0), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
     let mut engine = CountEngine::new(&plan, limits).unwrap();
     let out = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
     assert_eq!(
