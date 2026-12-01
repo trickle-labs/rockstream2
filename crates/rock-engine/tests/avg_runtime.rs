@@ -949,3 +949,45 @@ fn collapsed_avg_byte_and_work_limits_leave_source_uncommitted() {
         );
     }
 }
+
+#[test]
+fn grouped_zero_column_avg_consolidates_and_retries_retractions() {
+    let p = Plan::project(plan(true), vec![]).unwrap();
+    let mut engine = AvgEngine::new(&p, limits()).unwrap();
+    let a = row(Some(1), Some(1));
+    let b = row(None, None);
+    let mut bag = BTreeMap::new();
+    let delta = engine
+        .apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 1), (b.clone(), 1)],
+        )
+        .unwrap();
+    assert_eq!(delta.len(), 1);
+    let (empty, weight) = delta.iter().next().unwrap();
+    assert!(empty.values().is_empty());
+    assert_eq!(weight, 2);
+    add(&mut bag, delta);
+    let delta = engine
+        .apply(Epoch(1), RelationId(1), &vec![(a, -1)])
+        .unwrap();
+    assert_eq!(delta.iter().next().unwrap().1, -1);
+    add(&mut bag, delta);
+    assert_eq!(bag.values().copied().collect::<Vec<_>>(), vec![1]);
+    let prior = snapshot(engine.output());
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(b.clone(), -2)])
+            .err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    assert_eq!(snapshot(engine.output()), prior);
+    let delta = engine
+        .apply(Epoch(2), RelationId(1), &vec![(b, -1)])
+        .unwrap();
+    assert_eq!(delta.iter().next().unwrap().1, -1);
+    add(&mut bag, delta);
+    assert!(bag.is_empty());
+}
