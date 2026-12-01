@@ -253,3 +253,12 @@ fn minimized_dropped_avg_delta_replays() {
     assert!(run(&history, false).is_ok());
     assert!(run(&history, true).is_err());
 }
+
+#[test]
+fn minimized_visible_avg_update_replays() {
+    let history = vec![
+        (vec![(None, None, 1)], false),
+        (vec![(None, Some(0), 1)], false),
+    ];
+    assert!(run(&history, false).is_ok());
+}
