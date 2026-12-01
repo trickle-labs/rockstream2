@@ -162,7 +162,7 @@ fn signed_integer_widths_are_distinct_and_ordered_within_schema() {
         for (j, value) in values.iter().enumerate() {
             let actual = Row::new(&schema, vec![value.clone()]);
             if i == j {
-                assert_eq!(actual.unwrap().values(), &[value.clone()]);
+                assert_eq!(actual.unwrap().values(), std::slice::from_ref(value));
             } else {
                 assert_eq!(actual, Err(RowError::WrongType(FieldId(9))));
             }
