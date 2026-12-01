@@ -14,8 +14,9 @@ use std::cmp::Ordering;
 pub(super) const FINALIZE_WORK: usize = 8192;
 
 /// An AVG output key whose identity preserves observable numeric representation.
+#[repr(transparent)]
 #[derive(Clone, Debug)]
-pub struct AvgRow(Row);
+pub struct AvgRow(pub(super) Row);
 impl AvgRow {
     pub fn values(&self) -> &[Value] {
         self.0.values()
@@ -37,7 +38,7 @@ impl Ord for AvgRow {
         representation_cmp(&self.0, &other.0)
     }
 }
-fn representation_cmp(a: &Row, b: &Row) -> Ordering {
+pub(super) fn representation_cmp(a: &Row, b: &Row) -> Ordering {
     a.cmp(b).then_with(|| {
         a.values()
             .iter()
