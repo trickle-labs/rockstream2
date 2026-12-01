@@ -173,11 +173,19 @@ fn wide_nonnull_count_and_admission_errors() {
 }
 
 #[test]
-fn filtered_avg_remains_outside_the_direct_reference_scope() {
+fn nested_filtered_avg_remains_outside_the_direct_reference_scope() {
     use rock_algebra::Expr;
     let source = Plan::source(RelationId(1), schema());
     let filtered = Plan::filter(
         source,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let filtered = Plan::filter(
+        filtered,
         Expr::Literal {
             value: Value::Boolean(true),
             data_type: LogicalType::Boolean,
