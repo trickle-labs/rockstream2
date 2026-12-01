@@ -19,3 +19,7 @@ all = "deny"
 [[example]]
 name = "sum"
 test = true
+
+[[example]]
+name = "sum_decimal"
+test = true

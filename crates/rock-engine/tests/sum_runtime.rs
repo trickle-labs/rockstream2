@@ -56,7 +56,9 @@ fn out(p: &Plan, group: Option<Option<&str>>, n: Option<i64>) -> Row {
     if let Some(g) = group {
         v.push(g.map_or(Value::Null, |g| Value::Text(g.into())));
     }
-    v.push(n.map_or(Value::Null, |n| Value::Numeric(NumericInteger::from(n))));
+    v.push(n.map_or(Value::Null, |n| {
+        Value::Numeric(NumericInteger::from(n).into())
+    }));
     Row::new(p.schema(), v).unwrap()
 }
 fn add(bag: &mut BTreeMap<Row, i64>, changes: &[(Row, i64)]) {
@@ -178,7 +180,7 @@ fn wide_final_sum_and_support_are_not_narrowed() {
     add(&mut bag, e.apply(Epoch(0), RelationId(1), &input).unwrap());
     let exact: NumericInteger = "-255211775190703847569860839463261831168".parse().unwrap();
     let want = BTreeMap::from([(
-        Row::new(p.schema(), vec![Value::Numeric(exact)]).unwrap(),
+        Row::new(p.schema(), vec![Value::Numeric(exact.into())]).unwrap(),
         1,
     )]);
     check(&p, &bag, input, want);
