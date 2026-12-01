@@ -12,15 +12,23 @@ semantics. The project is still being built and verified incrementally; an
 implemented experiment is not a supported production capability. See the
 [README](README.md) for current status.
 
-For external contributions, Rockstream 2 uses an **issue-first contribution
-model**. Start by describing the problem or opportunity in a GitHub issue so
-that we can agree on its scope, the intended behavior, and the evidence needed
-before investing in an implementation.
+Rockstream 2 uses an **issue-first, maintainer-led contribution model**.
+Implementation of project code is reserved to the maintainers, who use coding
+agents as their primary implementation workforce. Maintainers own the product
+and engineering decisions and authorize the work; their coding agents implement,
+test, review independently, and integrate within that authorized scope.
 
-**Please wait for an explicit maintainer invitation before opening an external
-pull request.** Maintainers and agents already authorized to work on an approved
-milestone follow the existing [agent operating model](docs/design/agent-development.md)
-and [development workflow](DEVELOPMENT.md), without a separate invitation or
+**We do not accept external code pull requests, whether written by hand or
+with AI assistance.** Start with a GitHub issue describing the problem, desired
+behavior, and evidence. The maintainers decide whether to take it on and arrange
+the implementation. External contributors are welcome to investigate, suggest
+solutions, and share minimal reproductions or test scripts as evidence in issues;
+there is no expectation that they implement a fix for the project.
+
+Please do not open external PRs for documentation or other non-code changes
+without an explicit maintainer invitation. Authorized internal work follows the
+[agent operating model](docs/design/agent-development.md) and
+[development workflow](DEVELOPMENT.md), without a separate invitation or
 routine human approval for each PR.
 
 > **Quick navigation:**
@@ -28,8 +36,8 @@ routine human approval for each PR.
 >   with [Ways to contribute](#ways-to-contribute).
 > - Submitting a contribution? Read [Licensing](#licensing) and
 >   [Contribution rights and sign-off](#contribution-rights-and-sign-off).
-> - Invited to implement a change, or working on authorized milestone work?
->   Jump to [Before opening a pull request](#before-opening-a-pull-request).
+> - Working as a maintainer or an authorized coding agent, or invited to
+>   submit a non-code change? See [Before opening a pull request](#before-opening-a-pull-request).
 
 ## Ways to contribute
 
@@ -40,7 +48,7 @@ routine human approval for each PR.
 | Usage question or early idea | Search [existing issues](https://github.com/trickle-labs/rockstream2/issues) and open an issue if the question has not been addressed. |
 | Documentation error or gap | Report the file, section, and suggested correction in an issue. |
 | Benchmark, compatibility report, or investigation | Share the workload, exact revision, environment, methodology, and findings in an issue. |
-| Code or performance change | Discuss the issue first; wait for an invitation before opening an external PR. |
+| Code or performance change | Describe the problem and proposed approach in an issue. Maintainers and their authorized coding agents own implementation; external code PRs are not accepted. |
 | Security vulnerability | Follow [Security vulnerabilities](#security-vulnerabilities); do not report it publicly. |
 | Licensing or IP concern | Follow [IP policy: releases and concern handling](IP_POLICY.md#5-releases-and-concern-handling); keep confidential details private. |
 
@@ -57,10 +65,13 @@ speculative infrastructure for future milestones. Each change should preserve
 the simplest complete implementation that satisfies the applicable guarantees.
 
 An issue-first approach lets us evaluate an idea against these constraints
-before anyone spends time writing code or reviewing an implementation.
+before implementation. By keeping implementation within the maintainer-led
+agent workflow, we can apply a consistent architectural context, verification
+process, and review model, rather than asking external contributors to invest
+in patches that may not fit the project. A well-specified problem is often
+more useful to a coding agent than a proposed patch.
 
-Contributions do not need to contain code. Particularly valuable contributions
-include:
+We value contributions that help us understand what to build and verify, such as:
 
 - Small SQL examples or transaction histories that expose incorrect results,
   especially involving duplicates, retractions, NULLs, empty input, or numeric
@@ -120,20 +131,25 @@ benefit.
 ## From issue to pull request
 
 An open issue is an opportunity to discuss, investigate, reproduce, and evaluate
-a problem. It is not automatically an invitation to implement it.
+a problem. It is not an invitation to implement project code.
 
-For external contributors, a PR is appropriate once:
+For changes to project code (including committed tests, build scripts, CI, and
+other executable implementation material), maintainers decide the scope and
+carry out the work, primarily through their authorized coding agents. External
+code PRs may be closed without code review, regardless of size, quality, or how
+the code was produced. Please share the relevant problem, acceptance cases,
+reproduction, or design insight in the issue instead. External SQL examples,
+reproduction scripts, and benchmark programs are welcome as issue evidence;
+maintainers decide what to incorporate under the applicable rights and
+provenance policy.
 
-1. The problem or proposed improvement has been discussed in an issue.
-2. The contributor and maintainer have agreed on scope and direction, including
-   relevant acceptance cases and risks.
-3. A maintainer has explicitly invited the implementation.
+External non-code PRs are exceptional and require an explicit invitation and
+agreement on scope. In most cases, describing the documentation correction or
+other change in an issue is sufficient. This upstream contribution policy does
+not limit anyone's rights to use, modify, or distribute the software under
+[Apache-2.0](LICENSE), including maintaining a fork.
 
-If you would like to implement an issue, say so in its thread. Avoid competing
-implementations or taking over work that already has an active owner. An
-unsolicited PR may be closed without a full implementation review.
-
-Maintainers and agents assigned to authorized milestone work instead follow the
+Maintainers and their agents assigned to authorized milestone work follow the
 [issue-to-merge loop](docs/design/agent-development.md#4-issue-to-merge-loop):
 claim a ready issue, deliver a focused slice, obtain independent review, and
 integrate under the procedural rules in [DEVELOPMENT.md](DEVELOPMENT.md). This
@@ -145,25 +161,35 @@ and release authorization remain with the maintainer.
 
 The external issue-first approach also applies to small fixes. For a typo,
 incorrect claim, outdated command, or broken link, reporting the location and
-suggested correction is a complete and useful contribution. A maintainer may
-apply the fix directly through the normal development workflow.
+suggested correction is a complete and useful contribution. Maintainers may
+have their coding agents apply the fix through the normal development
+workflow. Small code fixes are subject to the same maintainer-only
+implementation policy.
 
-For substantial documentation changes, first agree on the intended content
-and its owning source of truth. A documentation-only change can still alter
-an architectural or safety contract and require more than a lightweight review.
+For substantial documentation changes, open an issue describing what should
+change and why. Maintainers may explicitly invite a non-code documentation PR
+once the scope is agreed. A documentation-only change can still alter an
+architectural or safety contract and require more than a lightweight review.
 
 ## AI-assisted contributions
 
-Rockstream 2 is deliberately agent-first. AI-assisted investigation, coding,
-testing, and review are integral to the project's development model. External
-contributors are welcome to use the same kinds of tools, but remain responsible
-for the accuracy, scope, and evidence of their submissions.
+Rockstream 2 is deliberately agent-first. The maintainers rely primarily on
+coding agents for implementation, testing, and independent review, rather than
+accepting externally authored patches. Maintainers remain responsible for the
+authorized work and decisions; agent autonomy does not replace independent
+evidence, review, or release authorization.
 
-Whether work is authored by a human or an agent:
+External contributors may use AI tools to investigate bugs, produce minimal
+reproductions, explore designs, or prepare issue reports and invited non-code
+contributions. You remain responsible for checking the accuracy and provenance
+of what you submit. AI assistance does not create an exception to the policy
+against external code PRs.
+
+For maintainer-led work and external submissions, as applicable:
 
 - Start from [AGENTS.md](AGENTS.md) and load its required policy context before
-  implementation or independent review. Agents must read the current four
-  foundational policies in full, not rely on summaries.
+  authorized implementation or independent review. Agents must read the
+  current four foundational policies in full, not rely on summaries.
 - Verify technical claims, APIs, dependencies, paths, and commands against the
   actual repository. Do not present planned capabilities as supported.
 - Reproduce reported failures and record tests actually executed. Do not invent
@@ -181,8 +207,8 @@ Whether work is authored by a human or an agent:
 - Follow [IP_POLICY.md](IP_POLICY.md#2-provenance-and-third-party-materials)
   for AI output and third-party material. Record actual sources and permission
   when applicable; never submit restricted material or fabricate a rights
-  attestation. External agent-assisted work still requires the submitting
-  human's [DCO confirmation](#contribution-rights-and-sign-off).
+  attestation. External agent-assisted material accepted for inclusion still
+  requires the submitting human's [DCO confirmation](#contribution-rights-and-sign-off).
 
 Unverified, speculative, fabricated, or high-volume submissions that create
 disproportionate triage work may be closed. We value independently verified
@@ -225,12 +251,13 @@ Use the existing public issue and PR threads for ordinary coordination so that
 context is available to contributors and future maintainers.
 
 Avoid duplicate issues, repeated status pings, unnecessary maintainer mentions,
-and unsolicited PRs. Maintainer availability varies; an open issue is not a
+and external code PRs or uninvited non-code PRs. Maintainer availability varies;
+an open issue is not a
 commitment to a fix or a response by a particular date.
 
 A useful rule of thumb: if you find a problem, show the problem; if you have an
-idea, describe the workload and desired outcome; if you have a solution, discuss
-it in the issue before opening an external PR.
+idea, describe the workload and desired outcome; if you have a solution, share
+your reasoning in the issue and let the maintainers arrange implementation.
 
 ## Licensing
 
@@ -241,6 +268,13 @@ with additional or incompatible terms without explicit review and agreement.
 See [IP_POLICY.md](IP_POLICY.md) for provenance, reuse and IP escalation.
 
 ## Contribution rights and sign-off
+
+The rights and sign-off requirements below apply to material accepted for
+inclusion, including invited non-code contributions and any external examples
+or reproduction material incorporated by maintainers. They do not establish
+an external code PR path. Apply the existing confirmation and provenance
+requirements to accepted material; agents cannot attest to a contributor's
+rights on their behalf.
 
 External human contributors must confirm that they have the right to submit
 their contribution under the indicated license, including any required
@@ -286,9 +320,11 @@ scope does not require a new patent search or a separate legal approval.
 
 ## Before opening a pull request
 
-This section applies to invited external contributions and to maintainers and
-agents working on authorized issues. It summarizes, rather than replaces, the
-repository's existing engineering policies.
+The implementation workflow below is for maintainers and coding agents acting
+within their authorized scope. Invited external non-code contributors follow
+the applicable parts only; this is not an invitation to submit code. These
+instructions summarize, rather than replace, the repository's existing
+engineering policies.
 
 ### Engineering workflow
 
@@ -319,8 +355,9 @@ owns autonomy and review.
    invariants, dependencies, risk, and positive and negative acceptance cases.
    Use the existing [implementation issue template](.github/ISSUE_TEMPLATE/implementation.md)
    for scoped implementation work.
-2. Create an isolated branch or worktree from current `main`. External
-   contributors normally work in a fork. Do not write directly to `main`.
+2. Create an isolated branch or worktree from current `main`. Invited external
+   non-code contributors normally work in a fork. Do not write directly to
+   `main`.
 3. Implement the smallest complete, runnable slice. Inspect relevant pinned
    [Rockstream v1 donors](docs/planning/g0-donor-register.md) and upstream
    capabilities before reimplementing them. Preserve applicable regressions
@@ -374,8 +411,8 @@ scripts/check-fast.sh semantic
 scripts/check-fast.sh workspace
 ```
 
-If you are contributing from a fork, clone your fork instead. Follow the
-[README's full fast baseline](README.md#full-fast-baseline) for the pinned
+For independent testing or invited non-code contributions from a fork, clone
+that fork instead. Follow the [README's full fast baseline](README.md#full-fast-baseline) for the pinned
 PostgreSQL image, disposable database settings, and verified Lychee installation
 needed for documentation checks. Use the [storage probe guide](probes/g0-2/README.md)
 for Docker, Silo, and any separately authorized cloud experiments.
@@ -503,7 +540,8 @@ an additional CI gate. External human contributors must also follow the
 
 ## CI and integration
 
-The current hosted workflows are [Fast checks](.github/workflows/fast.yml) and
+The following checks govern maintainer-led implementation and any applicable
+invited non-code changes. The current hosted workflows are [Fast checks](.github/workflows/fast.yml) and
 [Rust advisories](.github/workflows/advisories.yml). The fast aggregate runs the
 full fast baseline and, except for a narrowly reviewed kernel-only selection,
 the standalone storage probe and Silo smoke. Main always runs the storage
