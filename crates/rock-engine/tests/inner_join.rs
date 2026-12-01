@@ -547,3 +547,62 @@ fn renamed_join_inputs_preserve_source_identity_and_atomic_epochs() {
         &[(expected, 1)]
     );
 }
+
+#[test]
+fn narrow_integer_join_keys_match_signed_endpoints_and_exclude_nulls() {
+    for (ty, min, max) in [
+        (
+            LogicalType::SmallInt,
+            Value::SmallInt(i16::MIN),
+            Value::SmallInt(i16::MAX),
+        ),
+        (
+            LogicalType::Integer,
+            Value::Integer(i32::MIN),
+            Value::Integer(i32::MAX),
+        ),
+    ] {
+        let make_schema = |id| {
+            Schema::new(vec![Field {
+                id: FieldId(id),
+                name: "key".into(),
+                data_type: ty,
+                nullable: true,
+            }])
+            .unwrap()
+        };
+        let left = make_schema(1);
+        let right = make_schema(2);
+        let plan = Plan::inner_join(
+            Plan::source(RelationId(1), left.clone()),
+            Plan::source(RelationId(2), right.clone()),
+            vec![(FieldId(1), FieldId(2))],
+        )
+        .unwrap();
+        let lmin = Row::new(&left, vec![min.clone()]).unwrap();
+        let lmax = Row::new(&left, vec![max.clone()]).unwrap();
+        let lnull = Row::new(&left, vec![Value::Null]).unwrap();
+        let rmin = Row::new(&right, vec![min.clone()]).unwrap();
+        let rmax = Row::new(&right, vec![max.clone()]).unwrap();
+        let rnull = Row::new(&right, vec![Value::Null]).unwrap();
+        let out_min = Row::new(plan.schema(), vec![min.clone(), min]).unwrap();
+        let out_max = Row::new(plan.schema(), vec![max.clone(), max]).unwrap();
+        let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(lmin.clone(), 2), (lmax.clone(), 1), (lnull, 1)],
+                    &vec![(rmin.clone(), 3), (rnull, 1)]
+                )
+                .unwrap(),
+            &[(out_min.clone(), 6)]
+        );
+        assert_eq!(
+            engine
+                .apply(Epoch(1), &vec![(lmin, -1)], &vec![(rmin, -1), (rmax, 1)])
+                .unwrap(),
+            &[(out_min, -4), (out_max, 1)]
+        );
+    }
+}

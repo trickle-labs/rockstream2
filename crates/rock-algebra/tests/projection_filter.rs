@@ -296,3 +296,39 @@ fn narrow_integer_arithmetic_is_rejected_by_plan_validation() {
         );
     }
 }
+
+#[test]
+fn narrow_integer_equality_keeps_null_unknown() {
+    for (ty, value) in [
+        (LogicalType::SmallInt, Value::SmallInt(i16::MIN)),
+        (LogicalType::Integer, Value::Integer(i32::MAX)),
+    ] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: ty,
+            nullable: true,
+        }])
+        .unwrap();
+        let plan = Plan::filter(
+            Plan::source(RelationId(1), schema.clone()),
+            Expr::Equal(Box::new(col(1)), Box::new(col(1))),
+        )
+        .unwrap();
+        let present = Row::new(&schema, vec![value]).unwrap();
+        let null = Row::new(&schema, vec![Value::Null]).unwrap();
+        let sources = Sources::from([(RelationId(1), vec![(present.clone(), 2), (null, 1)])]);
+        assert_eq!(
+            rock_algebra::evaluate(
+                &plan,
+                &sources,
+                rock_algebra::ReferenceLimits {
+                    work: 100_000,
+                    rows: 100,
+                    bytes: 100_000
+                }
+            ),
+            Ok(BTreeMap::from([(present, 2)]))
+        );
+    }
+}
