@@ -21,6 +21,8 @@ pub enum PlanError {
     WrongExpressionType,
     InvalidLiteral,
     DuplicateOutput(FieldId),
+    EmptyJoinKeys,
+    ConflictingSource(RelationId),
 }
 
 impl Expr {
@@ -95,6 +97,11 @@ pub enum Node {
         input: Box<Plan>,
         expressions: Vec<Projection>,
     },
+    InnerJoin {
+        left: Box<Plan>,
+        right: Box<Plan>,
+        keys: Vec<(FieldId, FieldId)>,
+    },
 }
 
 impl Plan {
@@ -137,6 +144,59 @@ impl Plan {
             node: Node::Project {
                 input: Box::new(input),
                 expressions,
+            },
+        })
+    }
+
+    /// Equi-join fields belong to their respective inputs and have identical
+    /// logical types. Output preserves left then right field identity and order.
+    pub fn inner_join(
+        left: Self,
+        right: Self,
+        keys: Vec<(FieldId, FieldId)>,
+    ) -> Result<Self, PlanError> {
+        if keys.is_empty() {
+            return Err(PlanError::EmptyJoinKeys);
+        }
+        let mut schemas = BTreeMap::new();
+        let mut pending = vec![&left, &right];
+        while let Some(plan) = pending.pop() {
+            match &plan.node {
+                Node::Source(id) => {
+                    if let Some(existing) = schemas.insert(*id, &plan.schema)
+                        && existing != &plan.schema
+                    {
+                        return Err(PlanError::ConflictingSource(*id));
+                    }
+                }
+                Node::Filter { input, .. } | Node::Project { input, .. } => pending.push(input),
+                Node::InnerJoin { left, right, .. } => {
+                    pending.push(left);
+                    pending.push(right);
+                }
+            }
+        }
+        for (left_id, right_id) in &keys {
+            let left_type = Expr::Column(*left_id).descriptor(&left.schema)?.0;
+            let right_type = Expr::Column(*right_id).descriptor(&right.schema)?.0;
+            if left_type != right_type {
+                return Err(PlanError::WrongExpressionType);
+            }
+        }
+        let fields = left
+            .schema
+            .fields()
+            .iter()
+            .chain(right.schema.fields())
+            .cloned()
+            .collect();
+        let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
+        Ok(Self {
+            schema,
+            node: Node::InnerJoin {
+                left: Box::new(left),
+                right: Box::new(right),
+                keys,
             },
         })
     }
@@ -249,6 +309,56 @@ pub fn evaluate(plan: &Plan, sources: &Sources) -> Result<Bag, EvaluationError> 
                 result.push((row, count));
             }
             consolidate(result)
+        }
+        Node::InnerJoin { left, right, keys } => {
+            let left_rows = evaluate(left, sources)?;
+            let right_rows = evaluate(right, sources)?;
+            let indexes: Vec<_> = keys
+                .iter()
+                .map(|(left_id, right_id)| {
+                    let left_index = left
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|field| field.id == *left_id)
+                        .expect("validated left join field");
+                    let right_index = right
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|field| field.id == *right_id)
+                        .expect("validated right join field");
+                    (left_index, right_index)
+                })
+                .collect();
+            let mut output = BTreeMap::new();
+            for (left_row, left_count) in &left_rows {
+                for (right_row, right_count) in &right_rows {
+                    let matches = indexes.iter().all(|(l, r)| {
+                        let a = &left_row.values()[*l];
+                        let b = &right_row.values()[*r];
+                        *a != Value::Null && *b != Value::Null && a == b
+                    });
+                    if !matches {
+                        continue;
+                    }
+                    let count = i128::from(*left_count) * i128::from(*right_count);
+                    let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
+                    let values = left_row
+                        .values()
+                        .iter()
+                        .chain(right_row.values())
+                        .cloned()
+                        .collect();
+                    let row = Row::new(&plan.schema, values)
+                        .expect("validated join output must match its schema");
+                    assert!(
+                        output.insert(row, count).is_none(),
+                        "distinct input pairs yield distinct concatenated rows"
+                    );
+                }
+            }
+            Ok(output)
         }
     }
 }

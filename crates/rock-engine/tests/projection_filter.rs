@@ -364,3 +364,16 @@ fn oversized_input_vec_capacity_is_charged() {
         &[(result(3), 1)]
     );
 }
+
+#[test]
+fn unsupported_join_is_rejected_during_engine_construction() {
+    let left = Plan::source(RelationId(1), schema());
+    let right_schema =
+        rock_core::Schema::new(vec![field(3, "other", LogicalType::BigInt, true)]).unwrap();
+    let right = Plan::source(RelationId(2), right_schema);
+    let plan = Plan::inner_join(left, right, vec![(FieldId(2), FieldId(3))]).unwrap();
+    assert!(matches!(
+        Engine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

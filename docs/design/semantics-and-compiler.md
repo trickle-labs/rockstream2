@@ -76,6 +76,8 @@ PostgreSQL documents the empty-input and NULL behavior that the chosen aggregate
 
 Deterministic map, filter, projection, and flat-map distribute over weighted addition. A flat-map must emit exactly the same values when retracting a row as when inserting it. Its fanout is subject to a resource budget.
 
+The P1.2 inner equi-join contract requires at least one pair of input fields with identical logical types, including collation. Each pair compares its own left and right field; a NULL in any key component prevents a match. Output concatenates the left and right fields in order, retaining their types and nullability. Output FieldIds must be unique; source aliases can project to fresh output identities before a self-join. Repeated references to the same RelationId must use the same source schema. The independent snapshot interpreter multiplies nonnegative input weights with checked output conversion and rejects an unrepresentable bag. It validates both sources even if one is empty. This is an internal semantic contract; the incremental join and SQL path remain separately owned by P1.3/P1.4.
+
 For a bilinear inner join, with `L0` and `R0` the pre-epoch snapshots:
 
 ```text
