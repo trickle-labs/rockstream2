@@ -203,7 +203,7 @@ fn overflow_and_invalid_excluded_retraction_are_atomic() {
     );
 }
 #[test]
-fn expression_work_exhaustion_rejects_and_same_epoch_retry_succeeds() {
+fn count_expression_plan_work_limit_rejects_and_same_epoch_retry_succeeds() {
     let expression_plan = plan(false, false, Some(added()));
     let base = plan(false, false, None);
     let input = vec![(row(None, Some(1), None), 1)];
