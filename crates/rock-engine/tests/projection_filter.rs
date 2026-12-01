@@ -1,0 +1,319 @@
+use std::collections::BTreeMap;
+
+use rock_algebra::{Expr, Plan, Projection, Sources, evaluate};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Value};
+use rock_engine::{Engine, Error, Limits};
+
+fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
+    Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type,
+        nullable,
+    }
+}
+
+fn schema() -> rock_core::Schema {
+    rock_core::Schema::new(vec![
+        field(1, "id", LogicalType::BigInt, false),
+        field(2, "x", LogicalType::BigInt, true),
+    ])
+    .unwrap()
+}
+
+fn row(id: i64, x: Option<i64>) -> Row {
+    Row::new(
+        &schema(),
+        vec![Value::BigInt(id), x.map_or(Value::Null, Value::BigInt)],
+    )
+    .unwrap()
+}
+
+fn literal(n: i64) -> Expr {
+    Expr::Literal {
+        value: Value::BigInt(n),
+        data_type: LogicalType::BigInt,
+    }
+}
+
+fn plan() -> Plan {
+    let input = Plan::source(RelationId(1), schema());
+    let filtered = Plan::filter(
+        input,
+        Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(literal(1))),
+    )
+    .unwrap();
+    Plan::project(
+        filtered,
+        vec![Projection {
+            id: FieldId(3),
+            name: "y".into(),
+            expr: Expr::Add(Box::new(Expr::Column(FieldId(2))), Box::new(literal(1))),
+        }],
+    )
+    .unwrap()
+}
+
+fn limits() -> Limits {
+    Limits {
+        input_rows: 16,
+        state_rows: 16,
+        output_rows: 16,
+        bytes: 100_000,
+        work: 100_000,
+    }
+}
+
+fn result(n: i64) -> Row {
+    Row::new(&plan().schema().clone(), vec![Value::BigInt(n)]).unwrap()
+}
+
+fn apply_delta(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
+    for (row, weight) in delta {
+        let next = bag.get(row).copied().unwrap_or(0) + weight;
+        if next == 0 {
+            bag.remove(row);
+        } else {
+            bag.insert(row.clone(), next);
+        }
+    }
+}
+
+#[test]
+fn projection_filter_emits_complete_epoch_changes_and_retries_after_error() {
+    let plan = plan();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    let mut source = BTreeMap::new();
+    let first = vec![
+        (row(1, Some(2)), 2),
+        (row(2, Some(2)), 1),
+        (row(3, None), 1),
+        (row(4, Some(1)), 1),
+    ];
+    let delta = engine.apply(Epoch(0), RelationId(1), &first).unwrap();
+    assert_eq!(delta, &[(result(3), 3)]);
+    apply_delta(&mut observed, delta);
+    for (row, count) in first {
+        source.insert(row, count);
+    }
+    let sources = Sources::from([(
+        RelationId(1),
+        source.iter().map(|(r, n)| (r.clone(), *n)).collect(),
+    )]);
+    assert_eq!(observed, evaluate(&plan, &sources).unwrap());
+
+    let second = vec![(row(1, Some(2)), -1), (row(5, Some(5)), 1)];
+    let delta = engine.apply(Epoch(1), RelationId(1), &second).unwrap();
+    assert_eq!(delta, &[(result(3), -1), (result(6), 1)]);
+    apply_delta(&mut observed, delta);
+    source.insert(row(1, Some(2)), 1);
+    source.insert(row(5, Some(5)), 1);
+    let sources = Sources::from([(
+        RelationId(1),
+        source.iter().map(|(r, n)| (r.clone(), *n)).collect(),
+    )]);
+    assert_eq!(observed, evaluate(&plan, &sources).unwrap());
+
+    let bad = vec![(row(6, Some(6)), 1), (row(7, Some(i64::MAX)), 1)];
+    assert_eq!(
+        engine.apply(Epoch(2), RelationId(1), &bad),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    assert_eq!(
+        engine.apply(Epoch(2), RelationId(1), &[(row(99, Some(2)), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let delta = engine
+        .apply(Epoch(2), RelationId(1), &[(row(6, Some(6)), 1)])
+        .unwrap();
+    assert_eq!(delta, &[(result(7), 1)]);
+    apply_delta(&mut observed, delta);
+    source.insert(row(6, Some(6)), 1);
+    let sources = Sources::from([(
+        RelationId(1),
+        source.iter().map(|(r, n)| (r.clone(), *n)).collect(),
+    )]);
+    assert_eq!(observed, evaluate(&plan, &sources).unwrap());
+    assert!(
+        engine
+            .apply(Epoch(3), RelationId(1), &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(engine.epoch(), Epoch(4));
+}
+
+#[test]
+fn rejects_budgets_and_wrong_epoch_without_advancing() {
+    let plan = plan();
+    let mut tight = limits();
+    tight.output_rows = 0;
+    let mut engine = Engine::new(&plan, tight).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)]),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &[]),
+        Err(Error::WrongEpoch)
+    );
+    assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &[(row(1, None), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+}
+
+#[test]
+fn consolidated_input_and_output_overflow_rejection_are_atomic() {
+    let plan = plan();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let item = row(1, Some(2));
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &[
+                    (item.clone(), i64::MAX),
+                    (item.clone(), 1),
+                    (item.clone(), -1)
+                ]
+            )
+            .unwrap(),
+        &[(result(3), i64::MAX)]
+    );
+    let other = row(2, Some(2));
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &[(other.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &[(item, -1), (other, 1)])
+            .unwrap(),
+        &[]
+    );
+}
+
+#[test]
+fn state_and_work_exhaustion_leave_the_epoch_retryable() {
+    let plan = plan();
+    let mut bounds = limits();
+    bounds.state_rows = 1;
+    let mut engine = Engine::new(&plan, bounds).unwrap();
+    assert_eq!(
+        engine.apply(
+            Epoch(0),
+            RelationId(1),
+            &[(row(1, Some(2)), 1), (row(2, Some(2)), 1)]
+        ),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)])
+            .unwrap(),
+        &[(result(3), 1)]
+    );
+
+    bounds.work = 1;
+    let mut engine = Engine::new(&plan, bounds).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)]),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &[])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn oversized_text_is_rejected_before_state_change() {
+    let text_schema =
+        rock_core::Schema::new(vec![field(4, "text", LogicalType::BinaryUtf8V1, false)]).unwrap();
+    let plan = Plan::source(RelationId(2), text_schema.clone());
+    let mut bounds = limits();
+    bounds.bytes = 5_000;
+    let mut engine = Engine::new(&plan, bounds).unwrap();
+    let large = Row::new(&text_schema, vec![Value::Text("x".repeat(10_000))]).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(2), &[(large, 1)]),
+        Err(Error::ByteLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    let mut overallocated = String::with_capacity(10_000);
+    overallocated.push('x');
+    let large_backing = Row::new(&text_schema, vec![Value::Text(overallocated)]).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(2), &[(large_backing, 1)]),
+        Err(Error::ByteLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    let small = Row::new(&text_schema, vec![Value::Text("x".into())]).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(2), &[(small.clone(), 1)])
+            .unwrap(),
+        &[(small, 1)]
+    );
+}
+
+#[test]
+fn deep_expression_exhaustion_rejects_and_empty_epoch_can_retry() {
+    let input = Plan::source(RelationId(1), schema());
+    let mut expr = Expr::Column(FieldId(2));
+    for _ in 0..128 {
+        expr = Expr::Add(Box::new(expr), Box::new(literal(1)));
+    }
+    let plan = Plan::project(
+        input,
+        vec![Projection {
+            id: FieldId(3),
+            name: "y".into(),
+            expr,
+        }],
+    )
+    .unwrap();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)]),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &[])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_cancelled_overflowing_row_is_not_evaluated() {
+    let plan = plan();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let overflowing = row(8, Some(i64::MAX));
+    assert!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &[(overflowing.clone(), 1), (overflowing, -1)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+}
