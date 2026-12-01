@@ -63,4 +63,33 @@ impl Decimal {
     pub fn coefficient(self) -> i128 {
         self.coefficient
     }
+
+    /// Cast to a declared type, rounding halfway cases away from zero.
+    pub fn cast(self, target: DecimalType) -> Result<Self, DecimalOverflow> {
+        let shift = i32::from(target.scale) - i32::from(self.data_type.scale);
+        let coefficient = if self.coefficient == 0 {
+            0
+        } else if shift > 0 {
+            if shift >= i32::from(target.precision) {
+                return Err(DecimalOverflow);
+            }
+            self.coefficient
+                .checked_mul(10_i128.pow(shift as u32))
+                .ok_or(DecimalOverflow)?
+        } else if shift < -38 {
+            0
+        } else if shift < 0 {
+            let divisor = 10_i128.pow((-shift) as u32);
+            let quotient = self.coefficient / divisor;
+            let remainder = self.coefficient % divisor;
+            if remainder.unsigned_abs() >= (divisor / 2) as u128 {
+                quotient + self.coefficient.signum()
+            } else {
+                quotient
+            }
+        } else {
+            self.coefficient
+        };
+        Self::new(target, coefficient)
+    }
 }
