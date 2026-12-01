@@ -1,0 +1,324 @@
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_engine::{Error, JoinEngine, Limits};
+use std::collections::BTreeMap;
+
+fn schema(key: u64, value: u64) -> Schema {
+    Schema::new(vec![
+        Field {
+            id: FieldId(key),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(value),
+            name: "value".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap()
+}
+fn row(schema: &Schema, key: i64, value: Option<i64>) -> Row {
+    Row::new(
+        schema,
+        vec![Value::BigInt(key), value.map_or(Value::Null, Value::BigInt)],
+    )
+    .unwrap()
+}
+fn literal(value: i64) -> Expr {
+    Expr::Literal {
+        value: Value::BigInt(value),
+        data_type: LogicalType::BigInt,
+    }
+}
+fn plan(add: i64) -> Plan {
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1, 2)),
+        Plan::source(RelationId(2), schema(3, 4)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let filter = Plan::filter(
+        join,
+        Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(literal(0))),
+    )
+    .unwrap();
+    Plan::project(
+        filter,
+        vec![Projection {
+            id: FieldId(5),
+            name: "result".into(),
+            expr: Expr::Add(Box::new(Expr::Column(FieldId(4))), Box::new(literal(add))),
+        }],
+    )
+    .unwrap()
+}
+fn limits() -> Limits {
+    Limits {
+        input_rows: 16,
+        state_rows: 64,
+        output_rows: 32,
+        bytes: 2_000_000,
+        work: 50_000_000,
+    }
+}
+fn output(plan: &Plan, value: Option<i64>) -> Row {
+    Row::new(
+        plan.schema(),
+        vec![value.map_or(Value::Null, Value::BigInt)],
+    )
+    .unwrap()
+}
+fn apply_delta(observed: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
+    for (row, weight) in delta {
+        *observed.entry(row.clone()).or_default() += weight;
+    }
+    observed.retain(|_, value| *value != 0);
+}
+fn check(
+    plan: &Plan,
+    sources: Sources,
+    observed: &BTreeMap<Row, i64>,
+    expected: BTreeMap<Row, i64>,
+) {
+    assert_eq!(observed, &expected);
+    assert_eq!(
+        evaluate(
+            plan,
+            &sources,
+            ReferenceLimits {
+                work: 5_000_000,
+                rows: 10_000,
+                bytes: 5_000_000
+            }
+        )
+        .unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn composed_join_emits_complete_bags_for_simultaneous_changes() {
+    let p = plan(1);
+    let l1 = row(&schema(1, 2), 7, Some(2));
+    let l2 = row(&schema(1, 2), 7, Some(3));
+    let null = row(&schema(1, 2), 7, None);
+    let r1 = row(&schema(3, 4), 7, Some(10));
+    let rnull = row(&schema(3, 4), 7, None);
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    let delta = engine
+        .apply(
+            Epoch(0),
+            &vec![(l1.clone(), 1), (l2.clone(), 1), (null.clone(), 1)],
+            &vec![(r1.clone(), 2), (rnull.clone(), 1)],
+        )
+        .unwrap();
+    apply_delta(&mut observed, delta);
+    check(
+        &p,
+        Sources::from([
+            (
+                RelationId(1),
+                vec![(l1.clone(), 1), (l2.clone(), 1), (null.clone(), 1)],
+            ),
+            (RelationId(2), vec![(r1.clone(), 2), (rnull.clone(), 1)]),
+        ]),
+        &observed,
+        BTreeMap::from([(output(&p, Some(11)), 4), (output(&p, None), 2)]),
+    );
+    let delta = engine
+        .apply(Epoch(1), &vec![(l1.clone(), -1)], &vec![(r1.clone(), -1)])
+        .unwrap();
+    apply_delta(&mut observed, delta);
+    check(
+        &p,
+        Sources::from([
+            (RelationId(1), vec![(l2.clone(), 1), (null.clone(), 1)]),
+            (RelationId(2), vec![(r1.clone(), 1), (rnull.clone(), 1)]),
+        ]),
+        &observed,
+        BTreeMap::from([(output(&p, Some(11)), 1), (output(&p, None), 1)]),
+    );
+    let delta = engine
+        .apply(
+            Epoch(2),
+            &vec![(l2, -1), (null, -1)],
+            &vec![(r1, -1), (rnull, -1)],
+        )
+        .unwrap();
+    apply_delta(&mut observed, delta);
+    check(
+        &p,
+        Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+        &observed,
+        BTreeMap::new(),
+    );
+}
+
+#[test]
+fn downstream_overflow_rejects_both_inputs_then_retry_succeeds() {
+    let p = plan(1);
+    let l = row(&schema(1, 2), 1, Some(2));
+    let r = row(&schema(3, 4), 1, Some(i64::MAX));
+    let safe = row(&schema(3, 4), 1, Some(5));
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l, 1)], &vec![(safe, 1)])
+            .unwrap(),
+        &[(output(&p, Some(6)), 1)]
+    );
+}
+
+#[test]
+fn projection_collisions_check_retained_result_multiplicity() {
+    let p = plan(0);
+    let l1 = row(&schema(1, 2), 1, Some(2));
+    let l2 = row(&schema(1, 2), 1, Some(3));
+    let r = row(&schema(3, 4), 1, Some(9));
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l1.clone(), 1)], &vec![(r, i64::MAX)])
+            .unwrap(),
+        &[(output(&p, Some(9)), i64::MAX)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(l2.clone(), 1)], &vec![]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert!(
+        engine
+            .apply(Epoch(1), &vec![(l1, -1), (l2, 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn downstream_output_limit_and_invalid_retraction_leave_both_sides_retryable() {
+    let p = plan(0);
+    let l = row(&schema(1, 2), 1, Some(2));
+    let r1 = row(&schema(3, 4), 1, Some(5));
+    let r2 = row(&schema(3, 4), 1, Some(6));
+    let mut bounds = limits();
+    bounds.output_rows = 1;
+    let mut engine = JoinEngine::new(&p, bounds).unwrap();
+    assert_eq!(
+        engine.apply(
+            Epoch(0),
+            &vec![(l.clone(), 1)],
+            &vec![(r1.clone(), 1), (r2.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r1.clone(), 1)])
+            .unwrap(),
+        &[(output(&p, Some(5)), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(l.clone(), -2)], &vec![(r2, 1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .apply(Epoch(1), &vec![(l, -1)], &vec![(r1, -1)])
+            .unwrap(),
+        &[(output(&p, Some(5)), -1)]
+    );
+}
+
+#[test]
+fn zero_column_projection_consolidates_distinct_joined_rows() {
+    let joined = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1, 2)),
+        Plan::source(RelationId(2), schema(3, 4)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let p = Plan::project(joined, vec![]).unwrap();
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    let l1 = row(&schema(1, 2), 1, Some(2));
+    let l2 = row(&schema(1, 2), 1, Some(3));
+    let r = row(&schema(3, 4), 1, Some(5));
+    let empty = Row::new(p.schema(), vec![]).unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(l1.clone(), 2), (l2.clone(), 1)],
+                &vec![(r.clone(), 2)]
+            )
+            .unwrap(),
+        &[(empty.clone(), 6)]
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), &vec![(l1, -2), (l2, -1)], &vec![(r, -2)])
+            .unwrap(),
+        &[(empty, -6)]
+    );
+}
+
+#[test]
+fn retained_projected_result_is_included_in_state_admission() {
+    let p = plan(0);
+    let mut bounds = limits();
+    bounds.state_rows = 2;
+    let mut engine = JoinEngine::new(&p, bounds).unwrap();
+    let l = row(&schema(1, 2), 1, Some(2));
+    let filtered = row(&schema(1, 2), 1, None);
+    let r = row(&schema(3, 4), 1, Some(5));
+    assert_eq!(
+        engine.apply(Epoch(0), &vec![(l, 1)], &vec![(r.clone(), 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(
+        engine
+            .apply(Epoch(0), &vec![(filtered, 1)], &vec![(r, 1)])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn rejects_join_with_non_source_input() {
+    let left = Plan::filter(
+        Plan::source(RelationId(1), schema(1, 2)),
+        Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(literal(0))),
+    )
+    .unwrap();
+    let joined = Plan::inner_join(
+        left,
+        Plan::source(RelationId(2), schema(3, 4)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let projected = Plan::project(
+        joined,
+        vec![Projection {
+            id: FieldId(5),
+            name: "v".into(),
+            expr: Expr::Column(FieldId(4)),
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinEngine::new(&projected, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

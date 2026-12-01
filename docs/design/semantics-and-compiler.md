@@ -82,6 +82,8 @@ Join construction rejects excessive plan depth, node count, key storage and sche
 
 The initial incremental join admits two distinct direct sources and applies both batches as one complete epoch. It indexes full rows by join key, retains NULL-key rows for input validation without matching them, prepares all deltas and output before changing either arrangement, and bounds logical state, input, output, work and peak preparation. Other plan shapes and self-joins remain unsupported on this path. Fallible preparation and conservative logical accounting do not qualify physical allocator behavior.
 
+The P1.3 join engine also admits projection and filter above a join of two distinct direct sources. It prepares downstream changes and checks their retained projected multiplicities before committing either input or advancing the cut. This is an internal composition slice, not SQL join execution or join-aggregate qualification.
+
 For a bilinear inner join, with `L0` and `R0` the pre-epoch snapshots:
 
 ```text
