@@ -1,7 +1,7 @@
 //! Validated logical decimal descriptors and unscaled values.
 
 /// A declared decimal precision and scale.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DecimalType {
     precision: u8,
     scale: i16,
@@ -35,7 +35,7 @@ impl DecimalType {
 }
 
 /// A finite value represented as coefficient × 10^(-scale).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Decimal {
     data_type: DecimalType,
     coefficient: i128,

@@ -5,9 +5,47 @@
 //! Coverage is for the core contract. SQL/Arrow conversion, composed epoch
 //! rejection and accumulator finalization require their own boundary evidence.
 
+use rock_core::decimal::{Decimal, DecimalType};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, Row, RowError, Schema, Value, Weight, WeightOverflow,
 };
+
+#[test]
+fn decimal_rows_require_exact_declared_type_and_order_coefficients() {
+    let ty = DecimalType::new(3, -1000).unwrap();
+    let schema = Schema::new(vec![field(7, "amount", LogicalType::Decimal(ty), true)]).unwrap();
+    let make = |coefficient| Value::Decimal(Decimal::new(ty, coefficient).unwrap());
+    let mut rows = [999, -999, 0, -1, 1].map(|n| Row::new(&schema, vec![make(n)]).unwrap());
+    rows.sort();
+    assert_eq!(
+        rows.map(|row| row.values()[0].clone()),
+        [-999, -1, 0, 1, 999].map(make)
+    );
+    assert!(Row::new(&schema, vec![Value::Null]).is_ok());
+    for other in [
+        DecimalType::new(2, -1000).unwrap(),
+        DecimalType::new(3, 1000).unwrap(),
+    ] {
+        let value = Value::Decimal(Decimal::new(other, 1).unwrap());
+        assert_eq!(
+            Row::new(&schema, vec![value]),
+            Err(RowError::WrongType(FieldId(7)))
+        );
+        assert_ne!(
+            schema,
+            Schema::new(vec![field(7, "amount", LogicalType::Decimal(other), true)]).unwrap()
+        );
+    }
+    assert_eq!(
+        Row::new(&schema, vec![Value::BigInt(1)]),
+        Err(RowError::WrongType(FieldId(7)))
+    );
+    let required = Schema::new(vec![field(7, "amount", LogicalType::Decimal(ty), false)]).unwrap();
+    assert_eq!(
+        Row::new(&required, vec![Value::Null]),
+        Err(RowError::UnexpectedNull(FieldId(7)))
+    );
+}
 
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
     Field {
