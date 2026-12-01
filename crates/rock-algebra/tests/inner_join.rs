@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources, evaluate};
+use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
@@ -396,5 +396,116 @@ fn empty_input_does_not_hide_invalid_opposite_source() {
     assert_eq!(
         evaluate(&plan, &one),
         Ok(BTreeMap::from([(output(&plan, 1, 10, 100), i64::MAX)]))
+    );
+}
+
+fn evaluate(
+    plan: &rock_algebra::Plan,
+    sources: &rock_algebra::Sources,
+) -> Result<rock_algebra::Bag, rock_algebra::EvaluationError> {
+    rock_algebra::evaluate(
+        plan,
+        sources,
+        rock_algebra::ReferenceLimits {
+            work: 10_000_000,
+            rows: 100_000,
+            bytes: 100_000_000,
+        },
+    )
+}
+
+#[test]
+fn reference_limits_bound_the_complete_join_evaluation() {
+    use rock_algebra::ReferenceLimits;
+    use std::mem::size_of;
+
+    let plan = join();
+    let left_row = input(&left_schema(), Some(1), 10);
+    let right_row = input(&right_schema(), Some(1), 100);
+    let source = Sources::from([
+        (RelationId(1), vec![(left_row.clone(), 1)]),
+        (RelationId(2), vec![(right_row.clone(), 1)]),
+    ]);
+    let expected = BTreeMap::from([(output(&plan, 1, 10, 100), 1)]);
+    let left_bytes = left_row.allocated_bytes().unwrap();
+    let right_bytes = right_row.allocated_bytes().unwrap();
+    let joined_bytes = 4 * size_of::<Value>();
+    let node = 16 * size_of::<(Row, i128)>() + 16 * size_of::<usize>() + 256;
+    let bytes = left_bytes + right_bytes + 5 * node + size_of::<(usize, usize)>() + joined_bytes;
+    let work = 1
+        + (16 + 6 * (left_bytes + 1))
+        + (16 + 6 * (right_bytes + 1))
+        + 4
+        + 6
+        + (left_bytes + right_bytes) * 2
+        + 1
+        + 5
+        + 8
+        + 5
+        + 2 * (joined_bytes + 1);
+    let limits = ReferenceLimits {
+        work,
+        rows: 5,
+        bytes,
+    };
+    assert_eq!(rock_algebra::evaluate(&plan, &source, limits), Ok(expected));
+    assert_eq!(
+        rock_algebra::evaluate(
+            &plan,
+            &source,
+            ReferenceLimits {
+                work: work - 1,
+                ..limits
+            }
+        ),
+        Err(EvaluationError::WorkLimit)
+    );
+    assert_eq!(
+        rock_algebra::evaluate(&plan, &source, ReferenceLimits { rows: 4, ..limits }),
+        Err(EvaluationError::RowLimit)
+    );
+    assert_eq!(
+        rock_algebra::evaluate(
+            &plan,
+            &source,
+            ReferenceLimits {
+                bytes: bytes - 1,
+                ..limits
+            }
+        ),
+        Err(EvaluationError::ByteLimit)
+    );
+}
+
+#[test]
+fn join_constructor_rejects_excessive_keys_and_plan_depth() {
+    let keys = vec![(FieldId(1), FieldId(3)); 4097];
+    assert_eq!(
+        Plan::inner_join(left(), right(), keys),
+        Err(PlanError::ResourceLimit)
+    );
+
+    let mut overallocated =
+        Vec::with_capacity((16 * 1024 * 1024 / std::mem::size_of::<(FieldId, FieldId)>()) + 1);
+    overallocated.push((FieldId(1), FieldId(3)));
+    assert_eq!(
+        Plan::inner_join(left(), right(), overallocated),
+        Err(PlanError::ResourceLimit)
+    );
+
+    let mut deep = left();
+    for _ in 0..128 {
+        deep = Plan::filter(
+            deep,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                data_type: LogicalType::Boolean,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        Plan::inner_join(deep, right(), vec![(FieldId(1), FieldId(3))]),
+        Err(PlanError::ResourceLimit)
     );
 }

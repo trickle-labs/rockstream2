@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rock_algebra::{Expr, Plan, Projection, Sources, evaluate};
+use rock_algebra::{Expr, Plan, Projection, Sources};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Value};
 use rock_engine::{Engine, Error, Limits};
 
@@ -376,4 +376,19 @@ fn unsupported_join_is_rejected_during_engine_construction() {
         Engine::new(&plan, limits()),
         Err(Error::UnsupportedPlan)
     ));
+}
+
+fn evaluate(
+    plan: &rock_algebra::Plan,
+    sources: &rock_algebra::Sources,
+) -> Result<rock_algebra::Bag, rock_algebra::EvaluationError> {
+    rock_algebra::evaluate(
+        plan,
+        sources,
+        rock_algebra::ReferenceLimits {
+            work: 10_000_000,
+            rows: 100_000,
+            bytes: 100_000_000,
+        },
+    )
 }

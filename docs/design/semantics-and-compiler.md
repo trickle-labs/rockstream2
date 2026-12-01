@@ -78,6 +78,8 @@ Deterministic map, filter, projection, and flat-map distribute over weighted add
 
 The P1.2 inner equi-join contract requires at least one pair of input fields with identical logical types, including collation. Each pair compares its own left and right field; a NULL in any key component prevents a match. Output concatenates the left and right fields in order, retaining their types and nullability. Output FieldIds must be unique; source aliases can project to fresh output identities before a self-join. Repeated references to the same RelationId must use the same source schema. The independent snapshot interpreter multiplies nonnegative input weights with checked output conversion and rejects an unrepresentable bag. It validates both sources even if one is empty. This is an internal semantic contract; the incremental join and SQL path remain separately owned by P1.3/P1.4.
 
+Join construction rejects excessive plan depth, node count, key storage and schema storage before building the output. Reference evaluation requires caller-supplied cumulative work, row and logical-byte limits, including intermediate results and Cartesian comparisons; exhaustion returns a controlled error. The caller owns the input plan and source backing. Logical accounting does not qualify physical allocator behavior, which remains P2.5 work. Existing general expression construction depth is a separate limitation.
+
 For a bilinear inner join, with `L0` and `R0` the pre-epoch snapshots:
 
 ```text

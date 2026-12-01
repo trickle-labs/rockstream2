@@ -21,6 +21,7 @@ pub enum PlanError {
     WrongExpressionType,
     InvalidLiteral,
     DuplicateOutput(FieldId),
+    ResourceLimit,
     EmptyJoinKeys,
     ConflictingSource(RelationId),
 }
@@ -158,9 +159,36 @@ impl Plan {
         if keys.is_empty() {
             return Err(PlanError::EmptyJoinKeys);
         }
+        // Bound the join constructor's traversal, keys and cloned schema.
+        const MAX_NODES: usize = 4096;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let key_bytes = keys
+            .capacity()
+            .checked_mul(std::mem::size_of::<(FieldId, FieldId)>())
+            .ok_or(PlanError::ResourceLimit)?;
+        if keys.len() > MAX_NODES || key_bytes > MAX_BYTES {
+            return Err(PlanError::ResourceLimit);
+        }
         let mut schemas = BTreeMap::new();
-        let mut pending = vec![&left, &right];
-        while let Some(plan) = pending.pop() {
+        let mut pending = vec![(&left, 0usize), (&right, 0usize)];
+        let mut nodes = 0usize;
+        let mut schema_bytes = key_bytes;
+        while let Some((plan, depth)) = pending.pop() {
+            nodes = nodes.checked_add(1).ok_or(PlanError::ResourceLimit)?;
+            schema_bytes = schema_bytes
+                .checked_add(
+                    plan.schema
+                        .allocated_bytes()
+                        .ok_or(PlanError::ResourceLimit)?,
+                )
+                .ok_or(PlanError::ResourceLimit)?;
+            if nodes > MAX_NODES
+                || depth >= 128
+                || schema_bytes > MAX_BYTES
+                || plan.schema.fields().len() > MAX_NODES
+            {
+                return Err(PlanError::ResourceLimit);
+            }
             match &plan.node {
                 Node::Source(id) => {
                     if let Some(existing) = schemas.insert(*id, &plan.schema)
@@ -169,12 +197,23 @@ impl Plan {
                         return Err(PlanError::ConflictingSource(*id));
                     }
                 }
-                Node::Filter { input, .. } | Node::Project { input, .. } => pending.push(input),
+                Node::Filter { input, .. } | Node::Project { input, .. } => {
+                    pending.push((input, depth + 1))
+                }
                 Node::InnerJoin { left, right, .. } => {
-                    pending.push(left);
-                    pending.push(right);
+                    pending.push((left, depth + 1));
+                    pending.push((right, depth + 1));
                 }
             }
+        }
+        if left
+            .schema
+            .fields()
+            .len()
+            .checked_add(right.schema.fields().len())
+            .is_none_or(|n| n > MAX_NODES)
+        {
+            return Err(PlanError::ResourceLimit);
         }
         for (left_id, right_id) in &keys {
             let left_type = Expr::Column(*left_id).descriptor(&left.schema)?.0;
@@ -219,22 +258,153 @@ pub enum EvaluationError {
     InvalidRow(RowError),
     InvalidMultiplicity,
     Overflow,
+    WorkLimit,
+    RowLimit,
+    ByteLimit,
+    Allocation,
 }
 
-fn expression(expr: &Expr, schema: &Schema, row: &Row) -> Result<Value, EvaluationError> {
+/// Cumulative evaluation budgets for reference-owned work and allocations.
+/// Caller-owned plans and source buffers remain the caller's responsibility.
+/// Bytes are conservative logical charges, not a process allocator guarantee.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferenceLimits {
+    pub work: usize,
+    pub rows: usize,
+    pub bytes: usize,
+}
+
+struct Budget {
+    remaining: ReferenceLimits,
+}
+
+impl Budget {
+    fn work(&mut self, amount: usize) -> Result<(), EvaluationError> {
+        self.remaining.work = self
+            .remaining
+            .work
+            .checked_sub(amount)
+            .ok_or(EvaluationError::WorkLimit)?;
+        Ok(())
+    }
+
+    fn bytes(&mut self, amount: usize) -> Result<(), EvaluationError> {
+        self.remaining.bytes = self
+            .remaining
+            .bytes
+            .checked_sub(amount)
+            .ok_or(EvaluationError::ByteLimit)?;
+        Ok(())
+    }
+
+    fn entry(&mut self, existing: usize, row_bytes: usize) -> Result<(), EvaluationError> {
+        self.remaining.rows = self
+            .remaining
+            .rows
+            .checked_sub(1)
+            .ok_or(EvaluationError::RowLimit)?;
+        // Charge a whole tree node for every inserted row, even when nodes are shared.
+        let node = std::mem::size_of::<(Row, i128)>()
+            .checked_mul(16)
+            .and_then(|n| n.checked_add(16 * std::mem::size_of::<usize>() + 256))
+            .ok_or(EvaluationError::ByteLimit)?;
+        self.bytes(node)?;
+        // Include cleanup work if a later admission fails.
+        let comparisons = existing
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(row_bytes.checked_add(1)?))
+            .ok_or(EvaluationError::WorkLimit)?;
+        self.work(comparisons)
+    }
+
+    fn clone_value(&mut self, value: &Value) -> Result<Value, EvaluationError> {
+        if let Value::Text(text) = value {
+            self.bytes(text.capacity())?;
+            self.work(
+                text.len()
+                    .checked_add(1)
+                    .and_then(|n| n.checked_mul(2))
+                    .ok_or(EvaluationError::WorkLimit)?,
+            )?;
+            let copy = text.clone();
+            self.bytes(copy.capacity().saturating_sub(text.capacity()))?;
+            return Ok(Value::Text(copy));
+        }
+        self.work(2)?;
+        Ok(value.clone())
+    }
+
+    fn row_bytes(&mut self, row: &Row) -> Result<usize, EvaluationError> {
+        self.work(
+            row.values()
+                .len()
+                .checked_add(1)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        row.allocated_bytes().ok_or(EvaluationError::ByteLimit)
+    }
+
+    fn clone_row(&mut self, row: &Row) -> Result<Row, EvaluationError> {
+        let bytes = self.row_bytes(row)?;
+        self.bytes(bytes)?;
+        self.work(
+            bytes
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(2))
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        let copy = row.clone();
+        let actual = self.row_bytes(&copy)?;
+        self.bytes(actual.saturating_sub(bytes))?;
+        Ok(copy)
+    }
+
+    fn values(&mut self, count: usize) -> Result<Vec<Value>, EvaluationError> {
+        let bytes = count
+            .checked_mul(std::mem::size_of::<Value>())
+            .ok_or(EvaluationError::ByteLimit)?;
+        self.bytes(bytes)?;
+        self.work(count.checked_add(1).ok_or(EvaluationError::WorkLimit)?)?;
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(count)
+            .map_err(|_| EvaluationError::Allocation)?;
+        self.bytes(
+            values
+                .capacity()
+                .saturating_sub(count)
+                .checked_mul(std::mem::size_of::<Value>())
+                .ok_or(EvaluationError::ByteLimit)?,
+        )?;
+        Ok(values)
+    }
+}
+
+fn expression(
+    expr: &Expr,
+    schema: &Schema,
+    row: &Row,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Value, EvaluationError> {
+    if depth >= 128 {
+        return Err(EvaluationError::WorkLimit);
+    }
+    budget.work(1)?;
     match expr {
         Expr::Column(id) => {
+            budget.work(schema.fields().len())?;
             let index = schema
                 .fields()
                 .iter()
                 .position(|field| field.id == *id)
                 .expect("validated expression field must exist");
-            Ok(row.values()[index].clone())
+            budget.clone_value(&row.values()[index])
         }
-        Expr::Literal { value, .. } => Ok(value.clone()),
+        Expr::Literal { value, .. } => budget.clone_value(value),
         Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
-            let a = expression(left, schema, row)?;
-            let b = expression(right, schema, row)?;
+            let a = expression(left, schema, row, budget, depth + 1)?;
+            let b = expression(right, schema, row, budget, depth + 1)?;
             if a == Value::Null || b == Value::Null {
                 return Ok(Value::Null);
             }
@@ -255,85 +425,165 @@ fn expression(expr: &Expr, schema: &Schema, row: &Row) -> Result<Value, Evaluati
     }
 }
 
-fn consolidate(entries: impl IntoIterator<Item = (Row, i64)>) -> Result<Bag, EvaluationError> {
-    let mut wide: BTreeMap<Row, i128> = BTreeMap::new();
-    for (row, weight) in entries {
-        let count = wide.entry(row).or_default();
-        *count = count
-            .checked_add(i128::from(weight))
-            .ok_or(EvaluationError::Overflow)?;
-    }
-    wide.into_iter()
-        .filter(|(_, count)| *count != 0)
-        .map(|(row, count)| {
-            Ok((
-                row,
-                i64::try_from(count).map_err(|_| EvaluationError::Overflow)?,
-            ))
-        })
-        .collect()
+fn add(
+    wide: &mut BTreeMap<Row, i128>,
+    row: Row,
+    count: i128,
+    budget: &mut Budget,
+) -> Result<(), EvaluationError> {
+    let row_bytes = budget.row_bytes(&row)?;
+    budget.entry(wide.len(), row_bytes)?;
+    let value = wide.entry(row).or_default();
+    *value = value.checked_add(count).ok_or(EvaluationError::Overflow)?;
+    Ok(())
 }
 
-/// Evaluates validated relational meaning independently of incremental execution.
-pub fn evaluate(plan: &Plan, sources: &Sources) -> Result<Bag, EvaluationError> {
+fn finish(wide: BTreeMap<Row, i128>, budget: &mut Budget) -> Result<Bag, EvaluationError> {
+    let mut output = BTreeMap::new();
+    for (row, count) in wide {
+        if count != 0 {
+            let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
+            let row_bytes = budget.row_bytes(&row)?;
+            budget.entry(output.len(), row_bytes)?;
+            output.insert(row, count);
+        }
+    }
+    Ok(output)
+}
+
+/// Evaluate a complete snapshot with cumulative work, row, and byte budgets.
+pub fn evaluate(
+    plan: &Plan,
+    sources: &Sources,
+    limits: ReferenceLimits,
+) -> Result<Bag, EvaluationError> {
+    evaluate_node(plan, sources, &mut Budget { remaining: limits }, 0)
+}
+
+fn evaluate_node(
+    plan: &Plan,
+    sources: &Sources,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Bag, EvaluationError> {
+    if depth >= 128 {
+        return Err(EvaluationError::WorkLimit);
+    }
+    budget.work(1)?;
     match &plan.node {
         Node::Source(id) => {
             let rows = sources.get(id).ok_or(EvaluationError::MissingSource(*id))?;
             for (row, count) in rows {
+                budget.work(
+                    plan.schema
+                        .fields()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
                 row.validate(&plan.schema)
                     .map_err(EvaluationError::InvalidRow)?;
                 if *count < 0 {
                     return Err(EvaluationError::InvalidMultiplicity);
                 }
             }
-            consolidate(rows.iter().cloned())
-        }
-        Node::Filter { input, predicate } => {
-            let mut result = Vec::new();
-            for (row, count) in evaluate(input, sources)? {
-                if expression(predicate, &input.schema, &row)? == Value::Boolean(true) {
-                    result.push((row, count));
+            let mut wide = BTreeMap::new();
+            for (row, count) in rows {
+                if *count != 0 {
+                    let copy = budget.clone_row(row)?;
+                    add(&mut wide, copy, i128::from(*count), budget)?;
                 }
             }
-            consolidate(result)
+            finish(wide, budget)
+        }
+        Node::Filter { input, predicate } => {
+            let input = evaluate_node(input, sources, budget, depth + 1)?;
+            let mut output = BTreeMap::new();
+            for (row, count) in input {
+                if expression(predicate, &plan.schema, &row, budget, 0)? == Value::Boolean(true) {
+                    let row_bytes = budget.row_bytes(&row)?;
+                    budget.entry(output.len(), row_bytes)?;
+                    output.insert(row, count);
+                }
+            }
+            Ok(output)
         }
         Node::Project { input, expressions } => {
-            let mut result = Vec::new();
-            for (row, count) in evaluate(input, sources)? {
-                let values = expressions
-                    .iter()
-                    .map(|projection| expression(&projection.expr, &input.schema, &row))
-                    .collect::<Result<Vec<_>, _>>()?;
+            let rows = evaluate_node(input, sources, budget, depth + 1)?;
+            let mut wide = BTreeMap::new();
+            for (row, count) in rows {
+                let mut values = budget.values(expressions.len())?;
+                for projection in expressions {
+                    values.push(expression(
+                        &projection.expr,
+                        &input.schema,
+                        &row,
+                        budget,
+                        0,
+                    )?);
+                }
                 let row = Row::new(&plan.schema, values)
                     .expect("validated projection must match its schema");
-                result.push((row, count));
+                add(&mut wide, row, i128::from(count), budget)?;
             }
-            consolidate(result)
+            finish(wide, budget)
         }
         Node::InnerJoin { left, right, keys } => {
-            let left_rows = evaluate(left, sources)?;
-            let right_rows = evaluate(right, sources)?;
-            let indexes: Vec<_> = keys
-                .iter()
-                .map(|(left_id, right_id)| {
-                    let left_index = left
-                        .schema
-                        .fields()
-                        .iter()
-                        .position(|field| field.id == *left_id)
-                        .expect("validated left join field");
-                    let right_index = right
-                        .schema
-                        .fields()
-                        .iter()
-                        .position(|field| field.id == *right_id)
-                        .expect("validated right join field");
-                    (left_index, right_index)
-                })
-                .collect();
+            let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
+            let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
+            let mut indexes = Vec::new();
+            let index_bytes = keys
+                .len()
+                .checked_mul(std::mem::size_of::<(usize, usize)>())
+                .ok_or(EvaluationError::ByteLimit)?;
+            budget.bytes(index_bytes)?;
+            budget.work(
+                keys.len()
+                    .checked_mul(
+                        left.schema
+                            .fields()
+                            .len()
+                            .checked_add(right.schema.fields().len())
+                            .ok_or(EvaluationError::WorkLimit)?,
+                    )
+                    .ok_or(EvaluationError::WorkLimit)?,
+            )?;
+            indexes
+                .try_reserve_exact(keys.len())
+                .map_err(|_| EvaluationError::Allocation)?;
+            budget.bytes(
+                indexes
+                    .capacity()
+                    .saturating_sub(keys.len())
+                    .checked_mul(std::mem::size_of::<(usize, usize)>())
+                    .ok_or(EvaluationError::ByteLimit)?,
+            )?;
+            for (left_id, right_id) in keys {
+                let left_index = left
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|field| field.id == *left_id)
+                    .expect("validated left join field");
+                let right_index = right
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|field| field.id == *right_id)
+                    .expect("validated right join field");
+                indexes.push((left_index, right_index));
+            }
             let mut output = BTreeMap::new();
             for (left_row, left_count) in &left_rows {
                 for (right_row, right_count) in &right_rows {
+                    let left_bytes = budget.row_bytes(left_row)?;
+                    let right_bytes = budget.row_bytes(right_row)?;
+                    let pair_work = left_bytes
+                        .checked_add(right_bytes)
+                        .and_then(|n| n.checked_mul(keys.len().checked_add(1)?))
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(EvaluationError::WorkLimit)?;
+                    budget.work(pair_work)?;
                     let matches = indexes.iter().all(|(l, r)| {
                         let a = &left_row.values()[*l];
                         let b = &right_row.values()[*r];
@@ -342,16 +592,21 @@ pub fn evaluate(plan: &Plan, sources: &Sources) -> Result<Bag, EvaluationError> 
                     if !matches {
                         continue;
                     }
-                    let count = i128::from(*left_count) * i128::from(*right_count);
-                    let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
-                    let values = left_row
+                    let count = i64::try_from(i128::from(*left_count) * i128::from(*right_count))
+                        .map_err(|_| EvaluationError::Overflow)?;
+                    let count_values = left_row
                         .values()
-                        .iter()
-                        .chain(right_row.values())
-                        .cloned()
-                        .collect();
+                        .len()
+                        .checked_add(right_row.values().len())
+                        .ok_or(EvaluationError::ByteLimit)?;
+                    let mut values = budget.values(count_values)?;
+                    for value in left_row.values().iter().chain(right_row.values()) {
+                        values.push(budget.clone_value(value)?);
+                    }
                     let row = Row::new(&plan.schema, values)
                         .expect("validated join output must match its schema");
+                    let row_bytes = budget.row_bytes(&row)?;
+                    budget.entry(output.len(), row_bytes)?;
                     assert!(
                         output.insert(row, count).is_none(),
                         "distinct input pairs yield distinct concatenated rows"

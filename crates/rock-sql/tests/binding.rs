@@ -1,7 +1,7 @@
 //! P1.4 first SQL binding slice. Expectations use raw SQL and raw typed rows.
 //! SQL/engine integration and PostgreSQL parity remain follow-up evidence.
 
-use rock_algebra::{EvaluationError, evaluate};
+use rock_algebra::EvaluationError;
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_sql::{BindError, bind};
 use std::collections::BTreeMap;
@@ -205,4 +205,19 @@ fn overlength_identifiers_are_rejected() {
             "{sql}"
         );
     }
+}
+
+fn evaluate(
+    plan: &rock_algebra::Plan,
+    sources: &rock_algebra::Sources,
+) -> Result<rock_algebra::Bag, rock_algebra::EvaluationError> {
+    rock_algebra::evaluate(
+        plan,
+        sources,
+        rock_algebra::ReferenceLimits {
+            work: 10_000_000,
+            rows: 100_000,
+            bytes: 100_000_000,
+        },
+    )
 }
