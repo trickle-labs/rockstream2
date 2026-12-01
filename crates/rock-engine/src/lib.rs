@@ -145,7 +145,9 @@ impl<'a> Engine<'a> {
                         output_bytes: 0,
                     });
                 }
-                Node::InnerJoin { .. } | Node::Count { .. } => return Err(Error::UnsupportedPlan),
+                Node::InnerJoin { .. } | Node::Count { .. } | Node::SumBigInt { .. } => {
+                    return Err(Error::UnsupportedPlan);
+                }
                 Node::Filter { input, predicate } => {
                     inspect_expr(predicate, &mut plan_budget, 0)?;
                     source_plan = input;
@@ -430,7 +432,9 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
     budget.work(1)?;
     match plan.node() {
         Node::Source(_) | Node::InnerJoin { .. } => Ok(Some(budget.copy_row(source)?)),
-        Node::Count { .. } => unreachable!("COUNT plans are rejected during construction"),
+        Node::Count { .. } | Node::SumBigInt { .. } => {
+            unreachable!("COUNT plans are rejected during construction")
+        }
         Node::Filter { input, predicate } => {
             let Some(row) = transform(input, source, budget)? else {
                 return Ok(None);

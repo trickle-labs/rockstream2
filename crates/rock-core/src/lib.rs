@@ -3,6 +3,9 @@
 pub mod decimal;
 pub mod numeric;
 
+/// Exact scale-zero coefficient for derived NUMERIC results.
+pub use arrow_buffer::i256 as NumericInteger;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelationId(pub u64);
 
@@ -24,6 +27,8 @@ impl Epoch {
 pub enum LogicalType {
     Boolean,
     BigInt,
+    /// Scale-zero derived NUMERIC; general NUMERIC inputs are not supported.
+    Numeric,
     BinaryUtf8V1,
 }
 
@@ -72,6 +77,7 @@ pub enum Value {
     Null,
     Boolean(bool),
     BigInt(i64),
+    Numeric(NumericInteger),
     Text(String),
 }
 
@@ -109,6 +115,7 @@ impl Row {
                 Value::Null => return Err(RowError::UnexpectedNull(field.id)),
                 Value::Boolean(_) => LogicalType::Boolean,
                 Value::BigInt(_) => LogicalType::BigInt,
+                Value::Numeric(_) => LogicalType::Numeric,
                 Value::Text(_) => LogicalType::BinaryUtf8V1,
             };
             if field.data_type != actual {

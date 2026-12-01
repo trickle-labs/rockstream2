@@ -1,0 +1,223 @@
+//! Independent complete-cut expectations for direct BIGINT SUM.
+use rock_algebra::{EvaluationError, Expr, Plan, PlanError, ReferenceLimits, Sources, evaluate};
+use rock_core::{
+    Field, FieldId, LogicalType, NumericInteger, RelationId, Row, RowError, Schema, Value,
+};
+use std::collections::BTreeMap;
+
+fn schema() -> Schema {
+    Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap()
+}
+fn row(g: Option<&str>, v: Option<i64>) -> Row {
+    Row::new(
+        &schema(),
+        vec![
+            g.map_or(Value::Null, |s| Value::Text(s.into())),
+            v.map_or(Value::Null, Value::BigInt),
+        ],
+    )
+    .unwrap()
+}
+fn plan(grouped: bool) -> Plan {
+    Plan::sum_bigint(
+        Plan::source(RelationId(1), schema()),
+        if grouped { vec![FieldId(1)] } else { vec![] },
+        FieldId(2),
+        FieldId(3),
+        "sum".into(),
+    )
+    .unwrap()
+}
+fn limits() -> ReferenceLimits {
+    ReferenceLimits {
+        work: 1_000_000,
+        rows: 10_000,
+        bytes: 10_000_000,
+    }
+}
+fn result(p: &Plan, v: Vec<Value>) -> Row {
+    Row::new(p.schema(), v).unwrap()
+}
+fn n(v: i64) -> Value {
+    Value::Numeric(NumericInteger::from(v))
+}
+
+#[test]
+fn empty_null_and_weighted_cuts() {
+    let empty = Sources::from([(RelationId(1), vec![])]);
+    let plain = plan(false);
+    let grouped = plan(true);
+    assert_eq!(
+        evaluate(&plain, &empty, limits()),
+        Ok(BTreeMap::from([(result(&plain, vec![Value::Null]), 1)]))
+    );
+    assert_eq!(evaluate(&grouped, &empty, limits()), Ok(BTreeMap::new()));
+    let first = Sources::from([(
+        RelationId(1),
+        vec![
+            (row(Some("a"), Some(7)), 3),
+            (row(Some("a"), Some(-2)), 2),
+            (row(Some("a"), None), 4),
+            (row(None, None), 2),
+            (row(Some("z"), Some(0)), 1),
+        ],
+    )]);
+    assert_eq!(
+        evaluate(&grouped, &first, limits()),
+        Ok(BTreeMap::from([
+            (result(&grouped, vec![Value::Text("a".into()), n(17)]), 1),
+            (result(&grouped, vec![Value::Null, Value::Null]), 1),
+            (result(&grouped, vec![Value::Text("z".into()), n(0)]), 1),
+        ]))
+    );
+    // The next complete cut represents retracting all non-NULL values in a.
+    let after = Sources::from([(
+        RelationId(1),
+        vec![(row(Some("a"), None), 4), (row(None, None), 2)],
+    )]);
+    assert_eq!(
+        evaluate(&grouped, &after, limits()),
+        Ok(BTreeMap::from([
+            (
+                result(&grouped, vec![Value::Text("a".into()), Value::Null]),
+                1
+            ),
+            (result(&grouped, vec![Value::Null, Value::Null]), 1),
+        ]))
+    );
+    assert_eq!(
+        evaluate(&plain, &after, limits()),
+        Ok(BTreeMap::from([(result(&plain, vec![Value::Null]), 1)]))
+    );
+}
+
+#[test]
+fn exact_wide_finalization_and_cancellation() {
+    let p = plan(false);
+    let inputs = Sources::from([(
+        RelationId(1),
+        vec![
+            (row(Some("a"), Some(i64::MIN)), i64::MAX),
+            (row(Some("b"), Some(i64::MIN)), i64::MAX),
+            (row(Some("c"), Some(i64::MIN)), i64::MAX),
+        ],
+    )]);
+    let exact: NumericInteger = "-255211775190703847569860839463261831168".parse().unwrap();
+    assert_eq!(
+        evaluate(&p, &inputs, limits()),
+        Ok(BTreeMap::from([(
+            result(&p, vec![Value::Numeric(exact)]),
+            1
+        )]))
+    );
+    let cancellation = Sources::from([(
+        RelationId(1),
+        vec![
+            (row(Some("a"), Some(i64::MAX)), i64::MAX),
+            (row(Some("b"), Some(-i64::MAX)), i64::MAX),
+        ],
+    )]);
+    assert_eq!(
+        evaluate(&p, &cancellation, limits()),
+        Ok(BTreeMap::from([(result(&p, vec![n(0)]), 1)]))
+    );
+}
+
+#[test]
+fn admission_types_and_limits() {
+    let p = plan(false);
+    assert_eq!(p.schema().fields()[0].data_type, LogicalType::Numeric);
+    assert!(p.schema().fields()[0].nullable);
+    assert_eq!(
+        Row::new(p.schema(), vec![Value::BigInt(0)]),
+        Err(RowError::WrongType(FieldId(3)))
+    );
+    assert!(result(&p, vec![n(-1)]) < result(&p, vec![n(0)]));
+    assert_ne!(n(0), Value::BigInt(0));
+    let bad_compare = Expr::Equal(
+        Box::new(Expr::Column(FieldId(3))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(0),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    assert_eq!(
+        Plan::filter(p.clone(), bad_compare),
+        Err(PlanError::WrongExpressionType)
+    );
+
+    let source = || Plan::source(RelationId(1), schema());
+    assert_eq!(
+        Plan::sum_bigint(source(), vec![], FieldId(1), FieldId(3), "s".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert_eq!(
+        Plan::sum_bigint(source(), vec![], FieldId(99), FieldId(3), "s".into()),
+        Err(PlanError::UnknownField(FieldId(99)))
+    );
+    let filtered = Plan::filter(
+        source(),
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::sum_bigint(filtered, vec![], FieldId(2), FieldId(3), "s".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    let invalid = Sources::from([(RelationId(1), vec![(row(None, Some(1)), -1)])]);
+    assert_eq!(
+        evaluate(&p, &invalid, limits()),
+        Err(EvaluationError::InvalidMultiplicity)
+    );
+    let empty = Sources::from([(RelationId(1), vec![])]);
+    assert_eq!(
+        evaluate(
+            &p,
+            &empty,
+            ReferenceLimits {
+                work: 0,
+                ..limits()
+            }
+        ),
+        Err(EvaluationError::WorkLimit)
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &empty,
+            ReferenceLimits {
+                rows: 0,
+                ..limits()
+            }
+        ),
+        Err(EvaluationError::RowLimit)
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &empty,
+            ReferenceLimits {
+                bytes: 0,
+                ..limits()
+            }
+        ),
+        Err(EvaluationError::ByteLimit)
+    );
+}
