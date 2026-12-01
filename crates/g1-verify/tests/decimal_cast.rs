@@ -320,3 +320,77 @@ fn filter_excludes_overflow_before_cast_and_keeps_source_state() {
             .is_empty()
     );
 }
+
+#[test]
+fn sql_count_cast_expression_observes_null_overflow_and_retry() {
+    use rock_engine::CountEngine;
+    let ty = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "v".into(),
+        data_type: LogicalType::Decimal(ty),
+        nullable: true,
+    }])
+    .unwrap();
+    let row = |n: Option<i128>| {
+        Row::new(
+            &schema,
+            vec![n.map_or(Value::Null, |n| {
+                Value::Decimal(Decimal::new(ty, n).unwrap())
+            })],
+        )
+        .unwrap()
+    };
+    let plan = bind(
+        "SELECT COUNT(CAST(v AS NUMERIC(4,1))) FROM t",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    let input = vec![(row(Some(123)), 2), (row(None), 1)];
+    let output = |n| Row::new(plan.schema(), vec![Value::BigInt(n)]).unwrap();
+    let expected = BTreeMap::from([(output(2), 1)]);
+    let mut engine = CountEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 16,
+            output_rows: 16,
+            bytes: 1_000_000,
+            work: 10_000_000,
+        },
+    )
+    .unwrap();
+    let changes = engine
+        .apply(Epoch(0), RelationId(1), &input)
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    assert_eq!(changes, BTreeMap::from([(output(0), -1), (output(2), 1)]));
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), input)]),
+            ReferenceLimits {
+                work: 10_000_000,
+                rows: 100,
+                bytes: 1_000_000
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(row(Some(99995)), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}

@@ -48,3 +48,7 @@ test = true
 [[example]]
 name = "decimal_cast_postgres"
 test = true
+
+[[example]]
+name = "count_expression"
+test = true
