@@ -6,7 +6,7 @@ title: ""
 
 ## Outcome and scope
 
-Problem, owning contract/invariants, gate/work ID and actual dependencies. Name material risks or compatibility/resource/security impact.
+Problem, owning contract/invariants, applicable RockStyle constraints, gate/work ID and actual dependencies. Name material risks or compatibility/resource/security impact.
 
 ## Acceptance
 
