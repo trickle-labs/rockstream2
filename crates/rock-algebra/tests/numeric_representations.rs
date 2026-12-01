@@ -173,3 +173,79 @@ fn source_validation_limits_and_unsupported_shapes_fail_closed() {
         Err(EvaluationError::UnsupportedRepresentationPlan)
     );
 }
+
+#[test]
+fn paired_reference_fails_closed_on_ambiguous_numeric_source() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(8, 2).unwrap();
+    let left = Schema::new(vec![
+        Field {
+            id: FieldId(11),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(12),
+            name: "payload".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let right = Schema::new(vec![
+        Field {
+            id: FieldId(13),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(14),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(11), left.clone()),
+        Plan::source(RelationId(12), right.clone()),
+        vec![(FieldId(11), FieldId(13))],
+    )
+    .unwrap();
+    let paired = Plan::count_sum_decimal(
+        join,
+        vec![],
+        FieldId(14),
+        FieldId(15),
+        "n".into(),
+        FieldId(16),
+        "s".into(),
+    )
+    .unwrap();
+    let l = |value| Row::new(&left, vec![Value::BigInt(1), value]).unwrap();
+    let r = Row::new(
+        &right,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(ty, 100).unwrap()),
+        ],
+    )
+    .unwrap();
+    let sources = Sources::from([
+        (
+            RelationId(11),
+            vec![(l(numeric(10, 1)), 1), (l(numeric(100, 2)), 1)],
+        ),
+        (RelationId(12), vec![(r, 1)]),
+    ]);
+    assert_eq!(
+        evaluate(&paired, &sources, limits()),
+        Err(EvaluationError::RepresentationCollision)
+    );
+    assert_eq!(
+        evaluate_representations(&paired, &sources, limits()),
+        Err(EvaluationError::UnsupportedRepresentationPlan)
+    );
+}
