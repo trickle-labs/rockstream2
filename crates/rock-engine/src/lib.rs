@@ -707,6 +707,7 @@ mod tests {
             remaining_work: 0,
         };
         assert_eq!(budget.reserve(&mut data, available), Ok(()));
+        assert_eq!(budget.reserve(&mut data, usize::MAX), Err(Error::ByteLimit));
         assert_eq!(data, [7]);
     }
 
