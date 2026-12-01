@@ -141,7 +141,7 @@ impl<'a> Engine<'a> {
                         output_bytes: 0,
                     });
                 }
-                Node::InnerJoin { .. } | Node::UnionAll { .. } => {
+                Node::InnerJoin { .. } | Node::UnionAll { .. } | Node::Count { .. } => {
                     return Err(Error::UnsupportedPlan);
                 }
                 Node::Filter { input, predicate } => {
@@ -428,8 +428,8 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
     budget.work(1)?;
     match plan.node() {
         Node::Source(_) => Ok(Some(budget.copy_row(source)?)),
-        Node::InnerJoin { .. } | Node::UnionAll { .. } => {
-            unreachable!("join plans are rejected during construction")
+        Node::InnerJoin { .. } | Node::UnionAll { .. } | Node::Count { .. } => {
+            unreachable!("nonlinear plans are rejected during construction")
         }
         Node::Filter { input, predicate } => {
             let Some(row) = transform(input, source, budget)? else {

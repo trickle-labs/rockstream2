@@ -405,3 +405,19 @@ fn union_all_is_rejected_until_incremental_execution_exists() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn count_is_rejected_until_incremental_execution_exists() {
+    let plan = Plan::count(
+        Plan::source(RelationId(1), schema()),
+        vec![],
+        None,
+        FieldId(3),
+        "count".into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        Engine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

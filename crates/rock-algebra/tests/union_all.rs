@@ -250,3 +250,67 @@ fn both_branches_share_one_cumulative_budget() {
         Err(EvaluationError::RowLimit)
     );
 }
+
+#[test]
+fn count_and_union_compose_and_check_nested_source_identity() {
+    let a = schema(1, "a", false, LogicalType::BigInt);
+    let b = schema(2, "b", false, LogicalType::BigInt);
+    let union = Plan::union_all(
+        Plan::source(RelationId(1), a.clone()),
+        Plan::source(RelationId(2), b.clone()),
+    )
+    .unwrap();
+    let count = Plan::count(union, vec![], None, FieldId(3), "n".into()).unwrap();
+    let sources = Sources::from([
+        (RelationId(1), vec![(row(&a, Value::BigInt(4)), 2)]),
+        (RelationId(2), vec![(row(&b, Value::BigInt(4)), 1)]),
+    ]);
+    assert_eq!(
+        evaluate(&count, &sources, limits()),
+        Ok(BTreeMap::from([(row(count.schema(), Value::BigInt(3)), 1)]))
+    );
+    let count_a = Plan::count(
+        Plan::source(RelationId(1), a.clone()),
+        vec![],
+        None,
+        FieldId(3),
+        "n".into(),
+    )
+    .unwrap();
+    let count_b = Plan::count(
+        Plan::source(RelationId(2), b.clone()),
+        vec![],
+        None,
+        FieldId(3),
+        "n".into(),
+    )
+    .unwrap();
+    let both = Plan::union_all(count_a, count_b).unwrap();
+    assert_eq!(
+        evaluate(&both, &sources, limits()),
+        Ok(BTreeMap::from([
+            (row(both.schema(), Value::BigInt(2)), 1),
+            (row(both.schema(), Value::BigInt(1)), 1)
+        ]))
+    );
+    let left = Plan::count(
+        Plan::source(RelationId(1), a),
+        vec![],
+        None,
+        FieldId(3),
+        "n".into(),
+    )
+    .unwrap();
+    let right = Plan::count(
+        Plan::source(RelationId(1), b),
+        vec![],
+        None,
+        FieldId(3),
+        "n".into(),
+    )
+    .unwrap();
+    assert_eq!(
+        Plan::union_all(left, right),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}

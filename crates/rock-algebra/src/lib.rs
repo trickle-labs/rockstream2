@@ -154,6 +154,11 @@ pub enum Node {
         input: Box<Plan>,
         expressions: Vec<Projection>,
     },
+    Count {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        expr: Option<Expr>,
+    },
     InnerJoin {
         left: Box<Plan>,
         right: Box<Plan>,
@@ -214,6 +219,67 @@ impl Plan {
             node: Node::Project {
                 input: Box::new(input),
                 expressions,
+            },
+        })
+    }
+
+    /// Group by input fields and count rows or non-NULL expression values.
+    /// Empty groups means the ungrouped aggregate, which returns zero on empty input.
+    pub fn count(
+        input: Self,
+        groups: Vec<FieldId>,
+        expr: Option<Expr>,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
+        const MAX_ITEMS: usize = 4096;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        if input.depth >= 128
+            || groups.len() > MAX_ITEMS
+            || input.schema.fields().len() > MAX_ITEMS
+            || groups
+                .capacity()
+                .checked_mul(std::mem::size_of::<FieldId>())
+                .and_then(|n| n.checked_add(name.capacity()))
+                .and_then(|n| n.checked_add(input.schema.allocated_bytes()?))
+                .is_none_or(|n| n > MAX_BYTES)
+        {
+            return Err(PlanError::ResourceLimit);
+        }
+        if let Some(expr) = &expr {
+            expr.descriptor(&input.schema)?;
+        }
+        // Reject duplicate group IDs before cloning field names, so repeated
+        // keys cannot amplify a large caller-owned schema allocation.
+        for (index, group) in groups.iter().enumerate() {
+            if groups[..index].contains(group) || *group == id {
+                return Err(PlanError::DuplicateOutput(*group));
+            }
+        }
+        let mut fields = Vec::with_capacity(groups.len() + 1);
+        for group in &groups {
+            let field = input
+                .schema
+                .fields()
+                .iter()
+                .find(|field| field.id == *group)
+                .ok_or(PlanError::UnknownField(*group))?;
+            fields.push(field.clone());
+        }
+        fields.push(Field {
+            id,
+            name,
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        });
+        let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
+        Ok(Self {
+            schema,
+            depth: input.depth + 1,
+            node: Node::Count {
+                input: Box::new(input),
+                groups,
+                expr,
             },
         })
     }
@@ -359,9 +425,9 @@ fn validate_binary_inputs(
                     return Err(PlanError::ConflictingSource(*id));
                 }
             }
-            Node::Filter { input, .. } | Node::Project { input, .. } => {
-                pending.push((input, depth + 1))
-            }
+            Node::Filter { input, .. }
+            | Node::Project { input, .. }
+            | Node::Count { input, .. } => pending.push((input, depth + 1)),
             Node::InnerJoin { left, right, .. } | Node::UnionAll { left, right } => {
                 pending.push((left, depth + 1));
                 pending.push((right, depth + 1));
@@ -659,6 +725,63 @@ fn evaluate_node(
                 add(&mut output, row, i128::from(count), budget)?;
             }
             finish(output, budget)
+        }
+        Node::Count {
+            input,
+            groups,
+            expr,
+        } => {
+            let rows = evaluate_node(input, sources, budget, depth + 1)?;
+            let mut grouped = BTreeMap::new();
+            if groups.is_empty() {
+                let mut values = budget.values(1)?;
+                values.push(Value::BigInt(0));
+                let key = Row::new(&plan.schema, values).expect("validated count schema");
+                add(&mut grouped, key, 0, budget)?;
+            }
+            for (row, count) in rows {
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(1)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for id in groups {
+                    budget.work(input.schema.fields().len())?;
+                    let index = input
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|field| field.id == *id)
+                        .expect("validated group field");
+                    values.push(budget.clone_value(&row.values()[index])?);
+                }
+                values.push(Value::BigInt(0));
+                let key = Row::new(&plan.schema, values).expect("validated count group");
+                let contribution = match expr {
+                    Some(expr)
+                        if expression(expr, &input.schema, &row, budget, 0)? == Value::Null =>
+                    {
+                        0
+                    }
+                    _ => i128::from(count),
+                };
+                add(&mut grouped, key, contribution, budget)?;
+            }
+            let mut output = BTreeMap::new();
+            for (key, count) in grouped {
+                let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
+                let mut values = budget.values(key.values().len())?;
+                for value in &key.values()[..groups.len()] {
+                    values.push(budget.clone_value(value)?);
+                }
+                values.push(Value::BigInt(count));
+                let row = Row::new(&plan.schema, values).expect("validated count result");
+                let bytes = budget.row_bytes(&row)?;
+                budget.entry(output.len(), bytes)?;
+                output.insert(row, 1);
+            }
+            Ok(output)
         }
         Node::InnerJoin { left, right, keys } => {
             let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
