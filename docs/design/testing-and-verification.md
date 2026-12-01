@@ -69,6 +69,8 @@ G1 owning tests:
 - [P1.2 projection and filter semantics](../../crates/rock-algebra/tests/projection_filter.rs), owned by [#142](https://github.com/trickle-labs/rockstream2/issues/142). Expected complete bags and errors are specified directly. SQL binding and incremental execution remain unverified here. The pinned v1 [filter](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-ops/src/filter.rs) and [projection](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-ops/src/project.rs) tests supply weighted, empty and zero-column cases. Their Arrow execution and NULL-to-zero scalar evaluation do not satisfy this pure SQL contract.
 
 - [P1.4 SQL binding cases](../../crates/rock-sql/tests/binding.rs), owned by [#144](https://github.com/trickle-labs/rockstream2/issues/144). These cover the first internal projection/filter subset and unsupported-clause rejection. Engine composition and original-SQL PostgreSQL comparisons remain open.
+- [P1.1 logical decimal descriptors and values](../../crates/rock-core/tests/decimal.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). Raw boundary examples cover precision and declared-scale admission and structural identity. SQL numeric equality, arithmetic, rounding, result types and Arrow conversion remain open.
+
 - [P1.1 exact weighted coefficient preparation](../../crates/rock-core/tests/numeric.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). Coverage excludes output type/scale, composed-plan state and the complete numeric matrix.
 
 Illustrative allocation of regression evidence:
