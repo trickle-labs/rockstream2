@@ -96,8 +96,10 @@ impl<'a> AvgChanges<'a> {
 pub struct AvgEngine<'a>(CountEngine<'a>);
 impl<'a> AvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        if !matches!(plan.node(), Node::AvgBigInt { .. }) {
-            return Err(Error::UnsupportedPlan);
+        match plan.node() {
+            Node::AvgBigInt { .. } => (),
+            Node::Project { input, .. } if matches!(input.node(), Node::AvgBigInt { .. }) => (),
+            _ => return Err(Error::UnsupportedPlan),
         }
         Ok(Self(CountEngine::new_inner(plan, limits, false)?))
     }
