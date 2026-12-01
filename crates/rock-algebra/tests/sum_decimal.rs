@@ -143,7 +143,7 @@ fn full_precision_weighted_sum_and_display_scale() {
         panic!()
     };
     assert_eq!(
-        value.coefficient(),
+        value.try_coefficient().unwrap(),
         "1844674407370955161399999999999999999981553255926290448386"
             .parse()
             .unwrap()
