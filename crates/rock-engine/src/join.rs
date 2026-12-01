@@ -5,12 +5,12 @@ use rock_algebra::{Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
 use std::{collections::BTreeMap, mem::size_of};
 
-type Key = Vec<Value>;
-struct Stored {
+pub(super) type Key = Vec<Value>;
+pub(super) struct Stored {
     count: i64,
     charge: usize,
 }
-type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
+pub(super) type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
 
 // Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
 // pointers. Each nonempty tree has at most one node per entry. Charge two
@@ -23,12 +23,12 @@ const INNER_NODE: usize = NODE_FIXED + 11 * size_of::<(Row, Stored)>();
 const ENTRY_BYTES: usize = 2 * (OUTER_NODE + INNER_NODE);
 const PROBE_STEPS: usize = 32 * usize::BITS as usize;
 
-struct Prepared {
-    key: Key,
-    row: Row,
-    old: i64,
-    new: i64,
-    charge: usize,
+pub(super) struct Prepared {
+    pub(super) key: Key,
+    pub(super) row: Row,
+    pub(super) old: i64,
+    pub(super) new: i64,
+    pub(super) charge: usize,
 }
 
 /// A direct-source join. Both inputs and the returned delta belong to one cut.
@@ -297,7 +297,7 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
 fn has_null(key: &Key) -> bool {
     key.contains(&Value::Null)
 }
-fn key_bytes(key: &Key) -> Result<usize, Error> {
+pub(super) fn key_bytes(key: &Key) -> Result<usize, Error> {
     key.iter().try_fold(
         key.capacity()
             .checked_mul(size_of::<Value>())
@@ -326,7 +326,7 @@ fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error
             .ok_or(Error::WorkLimit)?,
     )
 }
-fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
+pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
     budget.work(
         key.len()
             .checked_add(row.values().len())
@@ -345,7 +345,7 @@ fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> 
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
-fn prepare(
+pub(super) fn prepare(
     batch: &[(Row, i64)],
     schema: &Schema,
     indices: &[usize],
@@ -494,7 +494,7 @@ fn emit(
     output.push(Change { row, weight: term });
     Ok(())
 }
-fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
+pub(super) fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
     for p in prepared {
         if p.new == 0 {
             let bucket = state.get_mut(&p.key).expect("prepared old key");

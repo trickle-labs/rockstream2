@@ -1,0 +1,395 @@
+//! Direct-source COUNT over complete single-source epochs.
+use crate::join::{Arrangement, Key, charge_probe, commit, key_bytes, prepare};
+use crate::{Budget, Error, Limits, clone_value};
+use rock_algebra::{Expr, Node, Plan};
+use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
+use std::{collections::BTreeMap, mem::size_of};
+
+// Same pinned Rust BTreeMap layout accounting as the direct join arrangement.
+const NODE_FIXED: usize = 15 * size_of::<usize>();
+const GROUP_NODE: usize = 2 * (NODE_FIXED + 11 * size_of::<(Key, Group)>());
+const PROBE_STEPS: usize = 32 * usize::BITS as usize;
+
+struct Group {
+    total: i128,
+    count: i128,
+    charge: usize,
+}
+struct GroupChange {
+    key: Key,
+    old_total: i128,
+    old_count: i128,
+    total: i128,
+    count: i128,
+    charge: usize,
+}
+
+/// A direct-source COUNT. Initial output is Q(empty); later output is one epoch's delta.
+pub struct CountEngine<'a> {
+    plan: &'a Plan,
+    source: RelationId,
+    schema: &'a Schema,
+    indices: Vec<usize>,
+    counted: Option<usize>,
+    limits: Limits,
+    epoch: Epoch,
+    input: Arrangement,
+    groups: BTreeMap<Key, Group>,
+    state_rows: usize,
+    state_bytes: usize,
+    plan_bytes: usize,
+    output: Vec<(Row, i64)>,
+    output_bytes: usize,
+}
+
+impl<'a> CountEngine<'a> {
+    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        let Node::Count {
+            input,
+            groups,
+            expr,
+        } = plan.node()
+        else {
+            return Err(Error::UnsupportedPlan);
+        };
+        let Node::Source(source) = input.node() else {
+            return Err(Error::UnsupportedPlan);
+        };
+        let mut budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let counted = match expr {
+            None => None,
+            Some(Expr::Column(id)) => {
+                budget.work(input.schema().fields().len())?;
+                Some(field_index(input.schema(), *id))
+            }
+            _ => return Err(Error::UnsupportedPlan),
+        };
+        let mut indices = Vec::new();
+        budget.reserve(&mut indices, groups.len())?;
+        for id in groups {
+            budget.work(input.schema().fields().len())?;
+            indices.push(field_index(input.schema(), *id));
+        }
+        for schema in [plan.schema(), input.schema()] {
+            budget.work(
+                schema
+                    .fields()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            budget.bytes(schema.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+        }
+        budget.bytes(size_of::<Plan>().checked_mul(2).ok_or(Error::ByteLimit)?)?;
+        budget.bytes(
+            groups
+                .capacity()
+                .checked_mul(size_of::<FieldId>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        let plan_bytes = limits.bytes - budget.remaining_bytes;
+        let mut output = Vec::new();
+        let mut output_bytes = 0;
+        if groups.is_empty() {
+            if limits.output_rows == 0 {
+                return Err(Error::OutputLimit);
+            }
+            budget.reserve(&mut output, 1)?;
+            let mut values = Vec::new();
+            budget.reserve(&mut values, 1)?;
+            values.push(Value::BigInt(0));
+            let row = Row::new(plan.schema(), values).expect("validated COUNT schema");
+            output_bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
+            output.push((row, 1));
+        }
+        Ok(Self {
+            plan,
+            source: *source,
+            schema: input.schema(),
+            indices,
+            counted,
+            limits,
+            epoch: Epoch(0),
+            input: Arrangement::new(),
+            groups: BTreeMap::new(),
+            state_rows: 0,
+            state_bytes: 0,
+            plan_bytes,
+            output,
+            output_bytes,
+        })
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+    /// The initial Q(empty) delta, then the most recently completed epoch delta.
+    pub fn output(&self) -> &[(Row, i64)] {
+        &self.output
+    }
+
+    /// Rejecting an epoch leaves both arrangements, the output and cut unchanged.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        source: RelationId,
+        changes: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        if source != self.source {
+            return Err(Error::WrongSource);
+        }
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        if changes.len() > self.limits.input_rows {
+            return Err(Error::InputLimit);
+        }
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        budget.bytes(self.plan_bytes)?;
+        budget.bytes(self.state_bytes)?;
+        budget.bytes(self.output_bytes)?;
+        let output_capacity = self
+            .output
+            .capacity()
+            .checked_mul(size_of::<(Row, i64)>())
+            .ok_or(Error::ByteLimit)?;
+        budget.bytes(output_capacity)?;
+        budget.work(
+            output_capacity
+                .checked_add(self.output_bytes)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        budget.bytes(
+            changes
+                .capacity()
+                .checked_mul(size_of::<(Row, i64)>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        for (row, _) in changes {
+            budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+        }
+        let prepared = prepare(
+            changes,
+            self.schema,
+            &self.indices,
+            &self.input,
+            &mut budget,
+        )?;
+        let mut state_rows = self.state_rows;
+        let mut peak_rows = self.state_rows;
+        let mut state_bytes = self.state_bytes;
+        for item in &prepared {
+            charge_probe(&mut budget, &item.key, &item.row)?;
+            if item.old == 0 && item.new != 0 {
+                state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                state_bytes = state_bytes
+                    .checked_add(item.charge)
+                    .ok_or(Error::ByteLimit)?;
+                budget.bytes(item.charge)?;
+            } else if item.old != 0 && item.new == 0 {
+                state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
+                state_bytes = state_bytes
+                    .checked_sub(item.charge)
+                    .ok_or(Error::ByteLimit)?;
+                budget.work(item.charge)?;
+            }
+        }
+        if peak_rows > self.limits.state_rows {
+            return Err(Error::StateLimit);
+        }
+        let mut groups: Vec<GroupChange> = Vec::new();
+        budget.reserve(&mut groups, prepared.len())?;
+        for item in &prepared {
+            let mut index = None;
+            for (i, group) in groups.iter().enumerate() {
+                charge_group(&mut budget, &item.key)?;
+                if group.key == item.key {
+                    index = Some(i);
+                    break;
+                }
+            }
+            let i = if let Some(i) = index {
+                i
+            } else {
+                charge_group(&mut budget, &item.key)?;
+                let prior = self.groups.get(&item.key);
+                let mut key = Vec::new();
+                budget.reserve(&mut key, item.key.len())?;
+                for value in &item.key {
+                    key.push(clone_value(value, &mut budget)?);
+                }
+                let total = prior.map_or(0, |g| g.total);
+                let count = prior.map_or(0, |g| g.count);
+                groups.push(GroupChange {
+                    key,
+                    old_total: total,
+                    old_count: count,
+                    total,
+                    count,
+                    charge: prior.map_or(0, |g| g.charge),
+                });
+                groups.len() - 1
+            };
+            let delta = i128::from(item.new) - i128::from(item.old);
+            groups[i].total = groups[i].total.checked_add(delta).ok_or(Error::Overflow)?;
+            if self
+                .counted
+                .is_none_or(|column| item.row.values()[column] != Value::Null)
+            {
+                groups[i].count = groups[i].count.checked_add(delta).ok_or(Error::Overflow)?;
+            }
+        }
+        let mut output_len = 0usize;
+        for group in &mut groups {
+            if group.total < 0 || group.count < 0 || group.count > group.total {
+                return Err(Error::InvalidMultiplicity);
+            }
+            let old_count = i64::try_from(group.old_count).map_err(|_| Error::Overflow)?;
+            let count = i64::try_from(group.count).map_err(|_| Error::Overflow)?;
+            let old_visible = self.indices.is_empty() || group.old_total != 0;
+            let new_visible = self.indices.is_empty() || group.total != 0;
+            if old_visible != new_visible || old_count != count {
+                output_len = output_len
+                    .checked_add(usize::from(old_visible))
+                    .and_then(|n| n.checked_add(usize::from(new_visible)))
+                    .ok_or(Error::OutputLimit)?;
+            }
+            charge_group(&mut budget, &group.key)?;
+            if group.old_total == 0 && group.total != 0 {
+                group.charge = GROUP_NODE
+                    .checked_add(key_bytes(&group.key)?)
+                    .ok_or(Error::ByteLimit)?;
+                budget.bytes(group.charge)?;
+                state_bytes = state_bytes
+                    .checked_add(group.charge)
+                    .ok_or(Error::ByteLimit)?;
+                state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
+            } else if group.old_total != 0 && group.total == 0 {
+                state_bytes = state_bytes
+                    .checked_sub(group.charge)
+                    .ok_or(Error::ByteLimit)?;
+                state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
+                budget.work(group.charge)?;
+            }
+        }
+        if output_len > self.limits.output_rows {
+            return Err(Error::OutputLimit);
+        }
+        if peak_rows > self.limits.state_rows {
+            return Err(Error::StateLimit);
+        }
+        let mut output = Vec::new();
+        budget.reserve(&mut output, output_len)?;
+        budget.work(groups.len())?;
+        let mut output_bytes = 0usize;
+        for group in &groups {
+            let old_count = i64::try_from(group.old_count).expect("prepared old count");
+            let count = i64::try_from(group.count).expect("prepared count");
+            let old_visible = self.indices.is_empty() || group.old_total != 0;
+            let new_visible = self.indices.is_empty() || group.total != 0;
+            if old_visible != new_visible || old_count != count {
+                if old_visible {
+                    push_output(
+                        self.plan.schema(),
+                        &group.key,
+                        old_count,
+                        -1,
+                        &mut output,
+                        &mut output_bytes,
+                        &mut budget,
+                    )?;
+                }
+                if new_visible {
+                    push_output(
+                        self.plan.schema(),
+                        &group.key,
+                        count,
+                        1,
+                        &mut output,
+                        &mut output_bytes,
+                        &mut budget,
+                    )?;
+                }
+            }
+        }
+        commit(&mut self.input, prepared);
+        for group in groups {
+            if group.total == 0 {
+                self.groups.remove(&group.key);
+            } else if group.old_total == 0 {
+                self.groups.insert(
+                    group.key,
+                    Group {
+                        total: group.total,
+                        count: group.count,
+                        charge: group.charge,
+                    },
+                );
+            } else {
+                let old = self.groups.get_mut(&group.key).expect("prepared group");
+                old.total = group.total;
+                old.count = group.count;
+            }
+        }
+        if self.groups.is_empty() {
+            self.groups = BTreeMap::new();
+        }
+        self.state_rows = state_rows;
+        self.state_bytes = state_bytes;
+        self.output = output;
+        self.output_bytes = output_bytes;
+        self.epoch = next;
+        Ok(&self.output)
+    }
+}
+
+fn field_index(schema: &Schema, id: FieldId) -> usize {
+    schema
+        .fields()
+        .iter()
+        .position(|field| field.id == id)
+        .expect("validated field")
+}
+fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
+    budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+    let bytes = key_bytes(key)?
+        .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
+        .ok_or(Error::WorkLimit)?;
+    budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+}
+fn push_output(
+    schema: &Schema,
+    key: &Key,
+    count: i64,
+    weight: i64,
+    output: &mut Vec<(Row, i64)>,
+    output_bytes: &mut usize,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    let mut values = Vec::new();
+    budget.reserve(
+        &mut values,
+        key.len().checked_add(1).ok_or(Error::ByteLimit)?,
+    )?;
+    for value in key {
+        values.push(clone_value(value, budget)?);
+    }
+    values.push(Value::BigInt(count));
+    let row = Row::new(schema, values).expect("validated COUNT output");
+    *output_bytes = output_bytes
+        .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+        .ok_or(Error::ByteLimit)?;
+    output.push((row, weight));
+    Ok(())
+}
