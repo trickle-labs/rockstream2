@@ -393,7 +393,7 @@ fn exhausted_input_work_and_bytes_are_retryable() {
 }
 
 #[test]
-fn projected_inputs_and_self_join_are_explicitly_unsupported() {
+fn complex_projected_inputs_and_self_join_are_explicitly_unsupported() {
     let project = |input: Plan, key: u64, payload: u64, old_key: u64, old_payload: u64| {
         Plan::project(
             input,
@@ -420,10 +420,189 @@ fn projected_inputs_and_self_join_are_explicitly_unsupported() {
         Err(Error::UnsupportedPlan)
     ));
     let left = Plan::source(RelationId(1), schema(1, 2));
-    let right = project(Plan::source(RelationId(2), schema(3, 4)), 5, 6, 3, 4);
+    let right = Plan::project(
+        Plan::source(RelationId(2), schema(3, 4)),
+        vec![Projection {
+            id: FieldId(5),
+            name: "key".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
     let join = Plan::inner_join(left, right, vec![(FieldId(1), FieldId(5))]).unwrap();
     assert!(matches!(
         JoinEngine::new(&join, limits()),
         Err(Error::UnsupportedPlan)
     ));
+    let reordered = Plan::project(
+        Plan::source(RelationId(2), schema(3, 4)),
+        vec![
+            Projection {
+                id: FieldId(5),
+                name: "payload".into(),
+                expr: Expr::Column(FieldId(4)),
+            },
+            Projection {
+                id: FieldId(6),
+                name: "key".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+        ],
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1, 2)),
+        reordered,
+        vec![(FieldId(2), FieldId(5))],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinEngine::new(&join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn renamed_projection_storage_is_admitted() {
+    let right = Plan::project(
+        Plan::source(RelationId(2), schema(3, 4)),
+        vec![
+            Projection {
+                id: FieldId(5),
+                name: "x".repeat(100_000),
+                expr: Expr::Column(FieldId(3)),
+            },
+            Projection {
+                id: FieldId(6),
+                name: "payload".into(),
+                expr: Expr::Column(FieldId(4)),
+            },
+        ],
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1, 2)),
+        right,
+        vec![(FieldId(1), FieldId(5))],
+    )
+    .unwrap();
+    let mut small = limits();
+    small.bytes = 100_000;
+    assert!(matches!(
+        JoinEngine::new(&join, small),
+        Err(Error::ByteLimit)
+    ));
+    assert!(JoinEngine::new(&join, limits()).is_ok());
+}
+
+#[test]
+fn renamed_join_inputs_preserve_source_identity_and_atomic_epochs() {
+    let input = schema(1, 2);
+    let rename = |id, key, payload| {
+        Plan::project(
+            Plan::source(RelationId(id), input.clone()),
+            vec![
+                Projection {
+                    id: FieldId(key),
+                    name: "renamed_key".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(payload),
+                    name: "renamed_payload".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let plan = Plan::inner_join(
+        rename(1, 11, 12),
+        rename(2, 21, 22),
+        vec![(FieldId(11), FieldId(21))],
+    )
+    .unwrap();
+    let left = row(&input, Some(7), 10);
+    let right = row(&input, Some(7), 20);
+    let output = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(10),
+            Value::BigInt(7),
+            Value::BigInt(20),
+        ],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    assert_eq!(engine.sources(), (RelationId(1), RelationId(2)));
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(left.clone(), 2)],
+                &vec![(right.clone(), 3)]
+            )
+            .unwrap(),
+        &[(output.clone(), 6)]
+    );
+    assert_eq!(
+        engine.apply(
+            Epoch(1),
+            &vec![(left.clone(), -3)],
+            &vec![(right.clone(), 1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .apply(Epoch(1), &vec![(left, -1)], &vec![(right, -1)])
+            .unwrap(),
+        &[(output, -4)]
+    );
+
+    let mut wrong_fields = input.fields().to_vec();
+    wrong_fields[1].nullable = true;
+    let wrong = Row::new(
+        &Schema::new(wrong_fields).unwrap(),
+        vec![Value::BigInt(7), Value::Null],
+    )
+    .unwrap();
+    assert_eq!(
+        engine.apply(Epoch(2), &vec![], &vec![(wrong, 1)]),
+        Err(Error::InvalidRow(rock_core::RowError::UnexpectedNull(
+            FieldId(2)
+        )))
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    assert!(engine.apply(Epoch(2), &vec![], &vec![]).unwrap().is_empty());
+
+    let single = Plan::inner_join(
+        Plan::source(RelationId(1), input.clone()),
+        rename(2, 21, 22),
+        vec![(FieldId(1), FieldId(21))],
+    )
+    .unwrap();
+    let expected = Row::new(
+        single.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(10),
+            Value::BigInt(7),
+            Value::BigInt(20),
+        ],
+    )
+    .unwrap();
+    let mut one_side = JoinEngine::new(&single, limits()).unwrap();
+    assert_eq!(
+        one_side
+            .apply(
+                Epoch(0),
+                &vec![(row(&input, Some(7), 10), 1)],
+                &vec![(row(&input, Some(7), 20), 1)]
+            )
+            .unwrap(),
+        &[(expected, 1)]
+    );
 }
