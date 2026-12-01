@@ -68,7 +68,7 @@ impl<'a> CountEngine<'a> {
         allow_join: bool,
     ) -> Result<Self, Error> {
         let (count_plan, output_plan) = match plan.node() {
-            Node::Project { input, .. } if !allow_join => (input.as_ref(), Some(plan)),
+            Node::Project { input, .. } => (input.as_ref(), Some(plan)),
             _ => (plan, None),
         };
         let Node::Count {
