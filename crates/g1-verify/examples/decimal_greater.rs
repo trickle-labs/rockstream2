@@ -147,6 +147,56 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn count_expression_counts_false_but_not_null() {
+        use super::*;
+        use rock_engine::CountEngine;
+        let plan = bind(
+            "SELECT COUNT(a > b) FROM items",
+            "items",
+            RelationId(1),
+            schema(2),
+        )
+        .unwrap();
+        let mut engine = CountEngine::new(
+            &plan,
+            Limits {
+                input_rows: 16,
+                state_rows: 32,
+                output_rows: 16,
+                bytes: 5_000_000,
+                work: 100_000_000,
+            },
+        )
+        .unwrap();
+        let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+        let two = Row::new(plan.schema(), vec![Value::BigInt(2)]).unwrap();
+        let input = vec![
+            (row(2, 1, Some(2), Some(1)), 1),
+            (row(2, 2, Some(1), Some(2)), 1),
+            (row(2, 3, None, Some(0)), 1),
+        ];
+        assert_eq!(
+            engine.apply(Epoch(0), RelationId(1), &input).unwrap(),
+            &[(zero, -1), (two, 1)]
+        );
+        let expected =
+            BTreeMap::from([(Row::new(plan.schema(), vec![Value::BigInt(2)]).unwrap(), 1)]);
+        assert_eq!(
+            evaluate(
+                &plan,
+                &Sources::from([(RelationId(1), input)]),
+                ReferenceLimits {
+                    rows: 1000,
+                    bytes: 10_000_000,
+                    work: 100_000_000
+                }
+            )
+            .unwrap(),
+            expected
+        );
+    }
+
+    #[test]
     fn raw_cuts() {
         for scale in [-1000, 2, 1000] {
             assert_eq!(
