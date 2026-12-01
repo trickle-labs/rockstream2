@@ -219,6 +219,7 @@ impl<'a> JoinEngine<'a> {
             &mut budget,
         )?;
         let mut state_rows = self.state_rows;
+        let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
         for p in l.iter().chain(&r) {
             // Precharge the tree searches and node shifts in commit.
@@ -226,6 +227,7 @@ impl<'a> JoinEngine<'a> {
             let charge = p.charge;
             if p.old == 0 && p.new != 0 {
                 state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
                 state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
                 budget.bytes(charge)?;
             } else if p.old != 0 && p.new == 0 {
@@ -234,7 +236,9 @@ impl<'a> JoinEngine<'a> {
                 budget.work(charge)?;
             }
         }
-        if state_rows > self.limits.state_rows {
+        // Commit applies left and right separately. Charge the union of old
+        // and newly inserted entries before either side changes.
+        if peak_rows > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
         let mut delta = Vec::new();
