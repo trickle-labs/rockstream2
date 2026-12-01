@@ -110,6 +110,13 @@ fn self_join_reuses_source_but_not_field_ids() {
         })
         .collect();
     assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+    assert_eq!(
+        bind_join(
+            "SELECT SUM(a.value) FROM items a JOIN items b ON a.id = b.id",
+            &relations
+        ),
+        Err(BindError::Unsupported)
+    );
 }
 
 #[test]
