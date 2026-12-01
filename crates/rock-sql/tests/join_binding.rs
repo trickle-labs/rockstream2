@@ -173,7 +173,23 @@ fn names_and_unsupported_join_shapes_fail_closed() {
             BindError::Unsupported,
         ),
         (
-            "SELECT COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id",
+            "SELECT COUNT(value) FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::AmbiguousField("value".into()),
+        ),
+        (
+            "SELECT id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY id",
+            BindError::AmbiguousField("id".into()),
+        ),
+        (
+            "SELECT COUNT(DISTINCT r.value) FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id, l.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.value, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
             BindError::Unsupported,
         ),
     ];
@@ -242,4 +258,35 @@ fn quoted_qualifiers_and_limits_are_preserved() {
         "+ 1".repeat(200)
     );
     assert_eq!(bind_join(&sql, &relations), Err(BindError::ResourceLimit));
+}
+
+#[test]
+fn ungrouped_join_count_empty_returns_zero() {
+    let s = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let plan = bind_join(
+        "SELECT COUNT(*) AS n FROM lefts l JOIN rights r ON l.id = r.id",
+        &relations,
+    )
+    .unwrap();
+    assert_eq!(plan.schema().fields()[0].name, "n");
+    let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap(),
+            1
+        )]))
+    );
 }

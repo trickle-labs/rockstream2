@@ -24,3 +24,7 @@ test = true
 [[example]]
 name = "join_incremental"
 test = true
+
+[[example]]
+name = "join_count_reference"
+test = true
