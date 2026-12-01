@@ -1,6 +1,7 @@
 //! Direct-source COUNT over complete single-source epochs.
-use crate::join::{Arrangement, Key, charge_probe, commit, key_bytes, prepare};
+use crate::join::{Arrangement, Key, Prepared, charge_probe, commit, key_bytes, prepare};
 use crate::{Budget, Error, Limits, clone_value};
+use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
 use std::{collections::BTreeMap, mem::size_of};
@@ -13,17 +14,28 @@ const PROBE_STEPS: usize = 32 * usize::BITS as usize;
 const _: () = assert!(usize::BITS <= 64);
 
 struct Group {
-    total: i128,
+    total: i256,
     count: i128,
     charge: usize,
 }
 struct GroupChange {
     key: Key,
-    old_total: i128,
+    old_total: i256,
     old_count: i128,
-    total: i128,
+    total: i256,
     count: i128,
     charge: usize,
+}
+
+pub(super) struct CountEpoch {
+    input: Option<Vec<Prepared>>,
+    groups: Vec<GroupChange>,
+    state_rows: usize,
+    pub(super) peak_rows: usize,
+    state_bytes: usize,
+    output: Vec<(Row, i64)>,
+    output_bytes: usize,
+    next: Epoch,
 }
 
 /// A direct-source COUNT. Initial output is Q(empty); later output is one epoch's delta.
@@ -46,6 +58,13 @@ pub struct CountEngine<'a> {
 
 impl<'a> CountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Self::new_inner(plan, limits, false)
+    }
+    pub(super) fn new_inner(
+        plan: &'a Plan,
+        limits: Limits,
+        allow_join: bool,
+    ) -> Result<Self, Error> {
         let Node::Count {
             input,
             groups,
@@ -54,8 +73,10 @@ impl<'a> CountEngine<'a> {
         else {
             return Err(Error::UnsupportedPlan);
         };
-        let Node::Source(source) = input.node() else {
-            return Err(Error::UnsupportedPlan);
+        let source = match input.node() {
+            Node::Source(source) => *source,
+            Node::InnerJoin { .. } if allow_join => RelationId(0),
+            _ => return Err(Error::UnsupportedPlan),
         };
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
@@ -109,7 +130,7 @@ impl<'a> CountEngine<'a> {
         }
         Ok(Self {
             plan,
-            source: *source,
+            source,
             schema: input.schema(),
             indices,
             counted,
@@ -141,6 +162,21 @@ impl<'a> CountEngine<'a> {
         source: RelationId,
         changes: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let prepared = self.prepare_epoch(epoch, source, changes, &mut budget)?;
+        self.commit_epoch(prepared);
+        Ok(&self.output)
+    }
+    pub(super) fn prepare_epoch(
+        &self,
+        epoch: Epoch,
+        source: RelationId,
+        changes: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<CountEpoch, Error> {
         if source != self.source {
             return Err(Error::WrongSource);
         }
@@ -151,10 +187,6 @@ impl<'a> CountEngine<'a> {
         if changes.len() > self.limits.input_rows {
             return Err(Error::InputLimit);
         }
-        let mut budget = Budget {
-            remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
-        };
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.state_bytes)?;
         budget.bytes(self.output_bytes)?;
@@ -179,18 +211,12 @@ impl<'a> CountEngine<'a> {
             budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
         }
-        let prepared = prepare(
-            changes,
-            self.schema,
-            &self.indices,
-            &self.input,
-            &mut budget,
-        )?;
+        let prepared = prepare(changes, self.schema, &self.indices, &self.input, budget)?;
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
         for item in &prepared {
-            charge_probe(&mut budget, &item.key, &item.row)?;
+            charge_probe(budget, &item.key, &item.row)?;
             if item.old == 0 && item.new != 0 {
                 state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
                 peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
@@ -220,7 +246,7 @@ impl<'a> CountEngine<'a> {
         for item in &prepared {
             let mut index = None;
             for (i, group) in groups.iter().enumerate() {
-                charge_group(&mut budget, &item.key)?;
+                charge_group(budget, &item.key)?;
                 if group.key == item.key {
                     index = Some(i);
                     break;
@@ -229,14 +255,14 @@ impl<'a> CountEngine<'a> {
             let i = if let Some(i) = index {
                 i
             } else {
-                charge_group(&mut budget, &item.key)?;
+                charge_group(budget, &item.key)?;
                 let prior = self.groups.get(&item.key);
                 let mut key = Vec::new();
                 budget.reserve(&mut key, item.key.len())?;
                 for value in &item.key {
-                    key.push(clone_value(value, &mut budget)?);
+                    key.push(clone_value(value, budget)?);
                 }
-                let total = prior.map_or(0, |g| g.total);
+                let total = prior.map_or(i256::ZERO, |g| g.total);
                 let count = prior.map_or(0, |g| g.count);
                 groups.push(GroupChange {
                     key,
@@ -249,7 +275,10 @@ impl<'a> CountEngine<'a> {
                 groups.len() - 1
             };
             let delta = i128::from(item.new) - i128::from(item.old);
-            groups[i].total = groups[i].total.checked_add(delta).ok_or(Error::Overflow)?;
+            groups[i].total = groups[i]
+                .total
+                .checked_add(i256::from(delta))
+                .ok_or(Error::Overflow)?;
             if self
                 .counted
                 .is_none_or(|column| item.row.values()[column] != Value::Null)
@@ -257,23 +286,132 @@ impl<'a> CountEngine<'a> {
                 groups[i].count = groups[i].count.checked_add(delta).ok_or(Error::Overflow)?;
             }
         }
+        self.finish_groups(
+            Some(prepared),
+            groups,
+            (state_rows, peak_rows, state_bytes),
+            next,
+            budget,
+        )
+    }
+    pub(super) fn prepare_join_epoch(
+        &self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<CountEpoch, Error> {
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        if changes.len() > self.limits.input_rows {
+            return Err(Error::InputLimit);
+        }
+        budget.bytes(self.plan_bytes)?;
+        budget.bytes(self.state_bytes)?;
+        budget.bytes(self.output_bytes)?;
+        let output_capacity = self
+            .output
+            .capacity()
+            .checked_mul(size_of::<(Row, i64)>())
+            .ok_or(Error::ByteLimit)?;
+        budget.bytes(output_capacity)?;
+        budget.work(
+            output_capacity
+                .checked_add(self.output_bytes)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+        // Join preparation owns and already charged this delta. Consolidate group
+        // deltas separately from prior support to avoid order-only overflow.
+        let mut groups: Vec<GroupChange> = Vec::new();
+        budget.reserve(&mut groups, changes.len())?;
+        for (row, weight) in changes {
+            let mut key = Vec::new();
+            budget.reserve(&mut key, self.indices.len())?;
+            for &index in &self.indices {
+                key.push(clone_value(&row.values()[index], budget)?);
+            }
+            let mut found = None;
+            for (i, group) in groups.iter().enumerate() {
+                charge_group(budget, &key)?;
+                if group.key == key {
+                    found = Some(i);
+                    break;
+                }
+            }
+            let i = if let Some(i) = found {
+                i
+            } else {
+                charge_group(budget, &key)?;
+                let prior = self.groups.get(&key);
+                groups.push(GroupChange {
+                    key,
+                    old_total: prior.map_or(i256::ZERO, |g| g.total),
+                    old_count: prior.map_or(0, |g| g.count),
+                    total: i256::ZERO,
+                    count: 0,
+                    charge: prior.map_or(0, |g| g.charge),
+                });
+                groups.len() - 1
+            };
+            groups[i].total = groups[i]
+                .total
+                .checked_add(i256::from(*weight))
+                .ok_or(Error::Overflow)?;
+            if self
+                .counted
+                .is_none_or(|column| row.values()[column] != Value::Null)
+            {
+                groups[i].count = groups[i]
+                    .count
+                    .checked_add(i128::from(*weight))
+                    .ok_or(Error::Overflow)?;
+            }
+        }
+        for group in &mut groups {
+            group.total = group
+                .old_total
+                .checked_add(group.total)
+                .ok_or(Error::Overflow)?;
+            group.count = group
+                .old_count
+                .checked_add(group.count)
+                .ok_or(Error::Overflow)?;
+        }
+        self.finish_groups(
+            None,
+            groups,
+            (self.state_rows, self.state_rows, self.state_bytes),
+            next,
+            budget,
+        )
+    }
+    fn finish_groups(
+        &self,
+        input: Option<Vec<Prepared>>,
+        mut groups: Vec<GroupChange>,
+        (mut state_rows, mut peak_rows, mut state_bytes): (usize, usize, usize),
+        next: Epoch,
+        budget: &mut Budget,
+    ) -> Result<CountEpoch, Error> {
         let mut output_len = 0usize;
         for group in &mut groups {
-            if group.total < 0 || group.count < 0 || group.count > group.total {
+            if group.total < i256::ZERO || group.count < 0 || i256::from(group.count) > group.total
+            {
                 return Err(Error::InvalidMultiplicity);
             }
             let old_count = i64::try_from(group.old_count).map_err(|_| Error::Overflow)?;
             let count = i64::try_from(group.count).map_err(|_| Error::Overflow)?;
-            let old_visible = self.indices.is_empty() || group.old_total != 0;
-            let new_visible = self.indices.is_empty() || group.total != 0;
+            let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
+            let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || old_count != count {
                 output_len = output_len
                     .checked_add(usize::from(old_visible))
                     .and_then(|n| n.checked_add(usize::from(new_visible)))
                     .ok_or(Error::OutputLimit)?;
             }
-            charge_group(&mut budget, &group.key)?;
-            if group.old_total == 0 && group.total != 0 {
+            charge_group(budget, &group.key)?;
+            if group.old_total == i256::ZERO && group.total != i256::ZERO {
                 group.charge = GROUP_NODE
                     .checked_add(key_bytes(&group.key)?)
                     .ok_or(Error::ByteLimit)?;
@@ -283,7 +421,7 @@ impl<'a> CountEngine<'a> {
                     .ok_or(Error::ByteLimit)?;
                 state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
                 peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
-            } else if group.old_total != 0 && group.total == 0 {
+            } else if group.old_total != i256::ZERO && group.total == i256::ZERO {
                 state_bytes = state_bytes
                     .checked_sub(group.charge)
                     .ok_or(Error::ByteLimit)?;
@@ -304,8 +442,8 @@ impl<'a> CountEngine<'a> {
         for group in &groups {
             let old_count = i64::try_from(group.old_count).expect("prepared old count");
             let count = i64::try_from(group.count).expect("prepared count");
-            let old_visible = self.indices.is_empty() || group.old_total != 0;
-            let new_visible = self.indices.is_empty() || group.total != 0;
+            let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
+            let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || old_count != count {
                 if old_visible {
                     push_output(
@@ -315,7 +453,7 @@ impl<'a> CountEngine<'a> {
                         -1,
                         &mut output,
                         &mut output_bytes,
-                        &mut budget,
+                        budget,
                     )?;
                 }
                 if new_visible {
@@ -326,16 +464,40 @@ impl<'a> CountEngine<'a> {
                         1,
                         &mut output,
                         &mut output_bytes,
-                        &mut budget,
+                        budget,
                     )?;
                 }
             }
         }
-        commit(&mut self.input, prepared);
+        Ok(CountEpoch {
+            input,
+            groups,
+            state_rows,
+            peak_rows,
+            state_bytes,
+            output,
+            output_bytes,
+            next,
+        })
+    }
+    pub(super) fn commit_epoch(&mut self, prepared: CountEpoch) {
+        let CountEpoch {
+            input: prepared,
+            groups,
+            state_rows,
+            state_bytes,
+            output,
+            output_bytes,
+            next,
+            ..
+        } = prepared;
+        if let Some(prepared) = prepared {
+            commit(&mut self.input, prepared);
+        }
         for group in groups {
-            if group.total == 0 {
+            if group.total == i256::ZERO {
                 self.groups.remove(&group.key);
-            } else if group.old_total == 0 {
+            } else if group.old_total == i256::ZERO {
                 self.groups.insert(
                     group.key,
                     Group {
@@ -358,7 +520,6 @@ impl<'a> CountEngine<'a> {
         self.output = output;
         self.output_bytes = output_bytes;
         self.epoch = next;
-        Ok(&self.output)
     }
 }
 
@@ -404,6 +565,91 @@ fn push_output(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn join_group_support_above_i128_retains_null_group() {
+        use super::*;
+        let left = Schema::new(vec![rock_core::Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: rock_core::LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let right = Schema::new(vec![
+            rock_core::Field {
+                id: FieldId(2),
+                name: "k".into(),
+                data_type: rock_core::LogicalType::BigInt,
+                nullable: false,
+            },
+            rock_core::Field {
+                id: FieldId(3),
+                name: "v".into(),
+                data_type: rock_core::LogicalType::BigInt,
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let join = Plan::inner_join(
+            Plan::source(RelationId(1), left),
+            Plan::source(RelationId(2), right),
+            vec![(FieldId(1), FieldId(2))],
+        )
+        .unwrap();
+        let plan = Plan::count(
+            join,
+            vec![FieldId(1)],
+            Some(Expr::Column(FieldId(3))),
+            FieldId(4),
+            "n".into(),
+        )
+        .unwrap();
+        let limits = Limits {
+            input_rows: 10,
+            state_rows: 10,
+            output_rows: 10,
+            bytes: 1_000_000,
+            work: 1_000_000,
+        };
+        let mut engine = CountEngine::new_inner(&plan, limits, true).unwrap();
+        let key = vec![Value::BigInt(1)];
+        let support: i256 = "170141183460469231731687303715884105728".parse().unwrap();
+        let charge = GROUP_NODE + key_bytes(&key).unwrap();
+        engine.groups.insert(
+            key.clone(),
+            Group {
+                total: support,
+                count: 0,
+                charge,
+            },
+        );
+        engine.state_rows = 1;
+        engine.state_bytes = charge;
+        let Node::Count { input, .. } = plan.node() else {
+            panic!()
+        };
+        let joined = Row::new(
+            input.schema(),
+            vec![Value::BigInt(1), Value::BigInt(1), Value::Null],
+        )
+        .unwrap();
+        let mut budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let prepared = engine
+            .prepare_join_epoch(Epoch(0), &vec![(joined, -1)], &mut budget)
+            .unwrap();
+        engine.commit_epoch(prepared);
+        assert!(engine.output().is_empty());
+        assert_eq!(
+            engine.groups[&key].total,
+            "170141183460469231731687303715884105727"
+                .parse::<i256>()
+                .unwrap()
+        );
+        assert_eq!(engine.epoch(), Epoch(1));
+    }
     #[test]
     fn maximum_supported_row_union_fits_widened_support() {
         let max_support = u128::from(u64::MAX) * u128::from(i64::MAX as u64);
