@@ -267,6 +267,9 @@ impl Plan {
                 .iter()
                 .find(|field| field.id == *group)
                 .ok_or(PlanError::UnknownField(*group))?;
+            if field.data_type == LogicalType::Numeric {
+                return Err(PlanError::WrongExpressionType);
+            }
             fields.push(field.clone());
         }
         fields.push(Field {

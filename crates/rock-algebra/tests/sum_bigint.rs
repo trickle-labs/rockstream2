@@ -1,5 +1,7 @@
 //! Independent complete-cut expectations for direct BIGINT SUM.
-use rock_algebra::{EvaluationError, Expr, Plan, PlanError, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{
+    EvaluationError, Expr, Plan, PlanError, Projection, ReferenceLimits, Sources, evaluate,
+};
 use rock_core::{
     Field, FieldId, LogicalType, NumericInteger, RelationId, Row, RowError, Schema, Value,
 };
@@ -160,6 +162,51 @@ fn admission_types_and_limits() {
         Err(PlanError::WrongExpressionType)
     );
 
+    assert_eq!(
+        Plan::count(p.clone(), vec![FieldId(3)], None, FieldId(5), "c".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    let projected = Plan::project(
+        p.clone(),
+        vec![Projection {
+            id: FieldId(6),
+            name: "s".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    assert_eq!(
+        projected.schema().fields()[0].data_type,
+        LogicalType::Numeric
+    );
+    let numeric_group_source = Plan::source(
+        RelationId(3),
+        Schema::new(vec![
+            Field {
+                id: FieldId(4),
+                name: "n".into(),
+                data_type: LogicalType::Numeric,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(5),
+                name: "v".into(),
+                data_type: LogicalType::BigInt,
+                nullable: true,
+            },
+        ])
+        .unwrap(),
+    );
+    assert_eq!(
+        Plan::sum_bigint(
+            numeric_group_source,
+            vec![FieldId(4)],
+            FieldId(5),
+            FieldId(6),
+            "s".into()
+        ),
+        Err(PlanError::WrongExpressionType)
+    );
     let numeric_eq = Expr::Equal(
         Box::new(Expr::Column(FieldId(3))),
         Box::new(Expr::Column(FieldId(3))),
