@@ -427,10 +427,8 @@ fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Err
 fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Row>, Error> {
     budget.work(1)?;
     match plan.node() {
-        Node::Source(_) => Ok(Some(budget.copy_row(source)?)),
-        Node::InnerJoin { .. } | Node::Count { .. } => {
-            unreachable!("nonlinear plans are rejected during construction")
-        }
+        Node::Source(_) | Node::InnerJoin { .. } => Ok(Some(budget.copy_row(source)?)),
+        Node::Count { .. } => unreachable!("COUNT plans are rejected during construction"),
         Node::Filter { input, predicate } => {
             let Some(row) = transform(input, source, budget)? else {
                 return Ok(None);
