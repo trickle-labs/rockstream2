@@ -65,6 +65,8 @@ For each migrated capability, replay one captured normalized transaction history
 
 G1 owning tests:
 
+- [Generated filtered COUNT histories](crates/rock-engine/tests/count_filter_histories.rs) derive valid retractions from shrinkable snapshots and compare key-dropping grouped results against raw bags and the reference at each cut. Cases include NULL, excluded rows, duplicate multiplicities, output collisions, invalid retraction and same-epoch retry; a dropped-delta control shrinks to a replayed valid case. SQL/PostgreSQL history replay and join aggregates remain open.
+
 - [P1.2 SUM over direct-source joins](crates/rock-algebra/tests/join_sum.rs) checks independently specified BIGINT and DECIMAL complete bags, NULL keys and values, duplicate weights, grouped/ungrouped empty input and retraction snapshots. It rejects an intermediate joined row weight outside `i64`, even when a final aggregate could fit; wider streamed join support, incremental and SQL join SUM remain unqualified. The pinned v1 aggregate uses i64 sum state and cannot cover the widened input range; the reference retains the existing independent i256 summation.
 
 - [P1.1 typed rows, epoch and weight contracts](crates/rock-core/tests/contracts.rs), owned by [#141](https://github.com/trickle-labs/rockstream2/issues/141). The binary UTF-8 ordering case adapts the pinned [v1 canonical type regression](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-types/tests/canonical_type_tests.rs). Logical structural equality and Rust UTF-8 order suffice at this boundary. The donor key codec and serialization dependencies are unnecessary here.
