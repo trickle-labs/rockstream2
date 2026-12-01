@@ -238,3 +238,9 @@ fn omitted_cross_term_fixed_replay() {
     assert!(run(&history, false).is_ok());
     assert!(run(&history, true).is_err());
 }
+
+#[test]
+fn production_cross_term_mutant_counterexample_replays() {
+    let history = vec![(vec![(Some(2), 0, 1)], vec![(Some(2), 0, 1)], false)];
+    assert!(run(&history, false).is_ok());
+}
