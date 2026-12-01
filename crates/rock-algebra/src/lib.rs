@@ -553,20 +553,21 @@ impl Budget {
             .and_then(|n| n.checked_add(16 * std::mem::size_of::<usize>() + 256))
             .ok_or(EvaluationError::ByteLimit)?;
         self.bytes(node)?;
-        // Include cleanup work if a later admission fails.
+        // Base byte-scan charge also covers inspecting the row for Numeric
+        // fields before admitting their additional fixed comparison cost.
+        let probes = existing.checked_add(2).ok_or(EvaluationError::WorkLimit)?;
         self.work(
-            row.values()
-                .len()
-                .checked_add(1)
+            probes
+                .checked_mul(row_bytes.checked_add(1).ok_or(EvaluationError::WorkLimit)?)
                 .ok_or(EvaluationError::WorkLimit)?,
         )?;
         let numeric =
             rock_core::numeric_comparison_work(row.values()).ok_or(EvaluationError::WorkLimit)?;
-        let comparisons = existing
-            .checked_add(2)
-            .and_then(|n| n.checked_mul(row_bytes.checked_add(1)?.checked_add(numeric)?))
-            .ok_or(EvaluationError::WorkLimit)?;
-        self.work(comparisons)
+        self.work(
+            probes
+                .checked_mul(numeric)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )
     }
 
     fn clone_value(&mut self, value: &Value) -> Result<Value, EvaluationError> {

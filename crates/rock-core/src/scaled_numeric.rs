@@ -13,18 +13,19 @@ pub const COMPARISON_WORK: usize = 8192;
 
 #[derive(Clone, Copy, Debug)]
 pub struct ScaledNumeric {
-    coefficient: i256,
+    coefficient: [u8; 32],
     scale: i16,
 }
 
 impl ScaledNumeric {
     pub fn new(coefficient: i256, scale: i16) -> Option<Self> {
-        (-1000..=1000)
-            .contains(&scale)
-            .then_some(Self { coefficient, scale })
+        (-1000..=1000).contains(&scale).then_some(Self {
+            coefficient: coefficient.to_le_bytes(),
+            scale,
+        })
     }
     pub fn coefficient(self) -> i256 {
-        self.coefficient
+        i256::from_le_bytes(self.coefficient)
     }
     pub fn scale(self) -> i16 {
         self.scale
@@ -72,7 +73,7 @@ impl ScaledNumeric {
 impl From<i256> for ScaledNumeric {
     fn from(coefficient: i256) -> Self {
         Self {
-            coefficient,
+            coefficient: coefficient.to_le_bytes(),
             scale: 0,
         }
     }
@@ -90,14 +91,20 @@ impl PartialOrd for ScaledNumeric {
 }
 impl Ord for ScaledNumeric {
     fn cmp(&self, other: &Self) -> Ordering {
-        Self::compare(self.coefficient, self.scale, other.coefficient, other.scale)
+        Self::compare(
+            self.coefficient(),
+            self.scale,
+            other.coefficient(),
+            other.scale,
+        )
     }
 }
 
 impl fmt::Display for ScaledNumeric {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let digits = Digits::from(self.coefficient);
-        if self.coefficient < i256::ZERO {
+        let coefficient = self.coefficient();
+        let digits = Digits::from(coefficient);
+        if coefficient < i256::ZERO {
             f.write_char('-')?;
         }
         let scale = self.scale;
@@ -105,7 +112,7 @@ impl fmt::Display for ScaledNumeric {
             for i in 0..digits.len {
                 f.write_char(char::from(digits.at(i)))?;
             }
-            if self.coefficient != i256::ZERO {
+            if coefficient != i256::ZERO {
                 for _ in 0..scale.unsigned_abs() {
                     f.write_char('0')?;
                 }
