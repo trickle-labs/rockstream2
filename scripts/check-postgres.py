@@ -195,3 +195,31 @@ if len(count_postgres) != 24 or count_reference != count_postgres:
 if count_postgres[7].split(':', 2)[2] == count_postgres[11].split(':', 2)[2]:
     raise AssertionError('COUNT wrong-column negative control was not distinguishable')
 print('PostgreSQL original-SQL COUNT cuts and wrong-column control passed')
+
+# Compare the original SQL directly, without deriving it from the bound plan.
+join_observed = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+join_query = 'SELECT l.value AS a, r.value AS b FROM lefts l JOIN rights r ON l.id = r.id'
+wrong_join = 'SELECT l.value AS a, r.value AS b FROM lefts l JOIN rights r ON l.value = r.id'
+def join_bag(query):
+    return ("SELECT COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a, b), '') "
+            f'FROM (SELECT a, b, count(*) AS n FROM ({query}) AS rows GROUP BY a, b) AS bag;')
+join_sql = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint NOT NULL);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint NOT NULL);',
+    'INSERT INTO lefts VALUES (5,11),(5,11),(NULL,77);',
+    'INSERT INTO rights VALUES (5,29),(5,29),(5,29),(NULL,88);',
+    join_bag(join_query), join_bag(wrong_join),
+]
+join_run = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(join_sql), text=True, capture_output=True, env=os.environ,
+)
+if join_run.returncode != 0:
+    raise RuntimeError(f'PostgreSQL join query failed: {join_run.stderr.strip()}')
+join_postgres = join_run.stdout.splitlines()
+if len(join_postgres) != 2 or join_observed != [join_postgres[0]] or join_postgres[0] == join_postgres[1]:
+    raise AssertionError(f'join binding mismatch or wrong-key control failed: reference={join_observed!r}, postgres={join_postgres!r}')
+print('PostgreSQL original-SQL join and wrong-key control passed')
