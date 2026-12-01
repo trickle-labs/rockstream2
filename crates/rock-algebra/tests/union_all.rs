@@ -330,7 +330,7 @@ fn sum_descendants_keep_source_identity_and_numeric_union_fails_closed() {
         )
         .unwrap()
     };
-    let first = sum(left);
+    let first = sum(left.clone());
     let second = sum(incompatible);
     // Derived NUMERIC equality/consolidation is not qualified for UNION yet.
     assert_eq!(
@@ -351,6 +351,15 @@ fn sum_descendants_keep_source_identity_and_numeric_union_fails_closed() {
         )
         .unwrap()
     };
+    let compatible = Plan::union_all(discard(first.clone()), discard(first.clone())).unwrap();
+    let input = Sources::from([(RelationId(1), vec![(row(&left, Value::BigInt(5)), 3)])]);
+    assert_eq!(
+        evaluate(&compatible, &input, limits()),
+        Ok(BTreeMap::from([(
+            row(compatible.schema(), Value::BigInt(1)),
+            2
+        )]))
+    );
     assert_eq!(
         Plan::union_all(discard(first), discard(second)),
         Err(PlanError::ConflictingSource(RelationId(1)))
