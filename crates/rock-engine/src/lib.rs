@@ -3,9 +3,11 @@
 mod count;
 mod join;
 mod join_count;
+mod sum;
 pub use count::CountEngine;
 pub use join::JoinEngine;
 pub use join_count::JoinCountEngine;
+pub use sum::SumEngine;
 
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, RowError, Schema, Value};
