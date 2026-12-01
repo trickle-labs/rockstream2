@@ -439,6 +439,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "rock-engine"
+version = "0.1.0"
+dependencies = [
+ "rock-algebra",
+ "rock-core",
+]
+
+[[package]]
 name = "rock-sql"
 version = "0.1.0"
 dependencies = [

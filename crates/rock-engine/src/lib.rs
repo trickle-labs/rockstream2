@@ -1,0 +1,711 @@
+//! Bounded in-memory incremental evaluation for the current linear plan slice.
+
+use rock_algebra::{Expr, Node, Plan};
+use rock_core::{Epoch, FieldId, RelationId, Row, RowError, Schema, Value};
+use std::mem::size_of;
+
+const MAX_DEPTH: usize = 128;
+
+/// Per-epoch limits include retained capacities and preparation allocations.
+/// Work conservatively bounds row and byte visits, comparisons, moves, and
+/// expression steps. Requested growth is charged before allocation, and any
+/// extra capacity is checked immediately. Transient allocator over-allocation
+/// before capacity is observable remains a physical-allocation qualification gap.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub input_rows: usize,
+    pub state_rows: usize,
+    pub output_rows: usize,
+    pub bytes: usize,
+    pub work: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    WrongSource,
+    WrongEpoch,
+    EpochOverflow,
+    InvalidRow(RowError),
+    InvalidMultiplicity,
+    Overflow,
+    InputLimit,
+    StateLimit,
+    OutputLimit,
+    ByteLimit,
+    WorkLimit,
+    Allocation,
+}
+
+#[derive(Clone, Debug)]
+struct Change {
+    row: Row,
+    weight: i128,
+}
+
+#[derive(Clone, Debug)]
+struct Entry {
+    row: Row,
+    count: i64,
+}
+
+/// The output borrows the executor. A caller clone owns its own backing.
+pub struct Engine<'a> {
+    plan: &'a Plan,
+    source: RelationId,
+    source_schema: &'a Schema,
+    plan_bytes: usize,
+    limits: Limits,
+    epoch: Epoch,
+    input: Vec<Entry>,
+    input_bytes: usize,
+    result: Vec<Entry>,
+    result_bytes: usize,
+    output: Vec<(Row, i64)>,
+    output_bytes: usize,
+}
+
+impl<'a> Engine<'a> {
+    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        let mut source_plan = plan;
+        let mut plan_budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let mut depth = 0usize;
+        loop {
+            if depth >= MAX_DEPTH {
+                return Err(Error::WorkLimit);
+            }
+            depth += 1;
+            plan_budget.work(
+                source_plan
+                    .schema()
+                    .fields()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            plan_budget.bytes(size_of::<Plan>())?;
+            plan_budget.bytes(
+                source_plan
+                    .schema()
+                    .allocated_bytes()
+                    .ok_or(Error::ByteLimit)?,
+            )?;
+            match source_plan.node() {
+                Node::Source(source) => {
+                    let slots = limits
+                        .state_rows
+                        .checked_add(limits.input_rows)
+                        .ok_or(Error::ByteLimit)?;
+                    let container_bytes = slots
+                        .checked_mul(size_of::<Entry>())
+                        .and_then(|bytes| bytes.checked_mul(2))
+                        .ok_or(Error::ByteLimit)?;
+                    let plan_bytes = limits.bytes - plan_budget.remaining_bytes;
+                    if container_bytes > plan_budget.remaining_bytes {
+                        return Err(Error::ByteLimit);
+                    }
+                    let mut input = Vec::new();
+                    let mut result = Vec::new();
+                    input
+                        .try_reserve_exact(slots)
+                        .map_err(|_| Error::Allocation)?;
+                    result
+                        .try_reserve_exact(slots)
+                        .map_err(|_| Error::Allocation)?;
+                    let allocated = input
+                        .capacity()
+                        .checked_add(result.capacity())
+                        .and_then(|count| count.checked_mul(size_of::<Entry>()))
+                        .ok_or(Error::ByteLimit)?;
+                    if allocated > plan_budget.remaining_bytes {
+                        return Err(Error::ByteLimit);
+                    }
+                    return Ok(Self {
+                        plan,
+                        source: *source,
+                        source_schema: source_plan.schema(),
+                        plan_bytes,
+                        limits,
+                        epoch: Epoch(0),
+                        input,
+                        input_bytes: 0,
+                        result,
+                        result_bytes: 0,
+                        output: Vec::new(),
+                        output_bytes: 0,
+                    });
+                }
+                Node::Filter { input, predicate } => {
+                    inspect_expr(predicate, &mut plan_budget, 0)?;
+                    source_plan = input;
+                }
+                Node::Project { input, expressions } => {
+                    plan_budget.work(expressions.len())?;
+                    plan_budget.bytes(
+                        expressions
+                            .capacity()
+                            .checked_mul(size_of::<rock_algebra::Projection>())
+                            .ok_or(Error::ByteLimit)?,
+                    )?;
+                    for projection in expressions {
+                        plan_budget.bytes(projection.name.capacity())?;
+                        inspect_expr(&projection.expr, &mut plan_budget, 0)?;
+                    }
+                    source_plan = input;
+                }
+            }
+        }
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Complete one source epoch. Rejection leaves input, result and epoch unchanged.
+    /// The full input Vec capacity is admitted, and the engine retains no input borrow.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        source: RelationId,
+        changes: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        if source != self.source {
+            return Err(Error::WrongSource);
+        }
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        if changes.len() > self.limits.input_rows {
+            return Err(Error::InputLimit);
+        }
+
+        let mut budget = Budget::new(self, changes)?;
+        let mut input_changes = Vec::new();
+        budget.reserve(&mut input_changes, changes.len())?;
+        for (row, weight) in changes {
+            budget.work(self.source_schema.fields().len().saturating_add(1))?;
+            row.validate(self.source_schema)
+                .map_err(Error::InvalidRow)?;
+            if *weight != 0 {
+                input_changes.push(Change {
+                    row: budget.copy_row(row)?,
+                    weight: i128::from(*weight),
+                });
+            }
+        }
+        consolidate(&mut input_changes, &mut budget)?;
+
+        budget.access(&self.input, &input_changes)?;
+        let mut result_changes = Vec::new();
+        budget.reserve(&mut result_changes, input_changes.len())?;
+        for change in &input_changes {
+            budget.work(1)?;
+            let existing = lookup(&self.input, &change.row);
+            let count = i128::from(existing) + change.weight;
+            if count < 0 {
+                return Err(Error::InvalidMultiplicity);
+            }
+            i64::try_from(count).map_err(|_| Error::Overflow)?;
+            if let Some(row) = transform(self.plan, &change.row, &mut budget)? {
+                result_changes.push(Change {
+                    row,
+                    weight: change.weight,
+                });
+            }
+        }
+        consolidate(&mut result_changes, &mut budget)?;
+
+        budget.access(&self.result, &result_changes)?;
+        let mut output = Vec::new();
+        if result_changes.len() > self.limits.output_rows {
+            return Err(Error::OutputLimit);
+        }
+        budget.reserve(&mut output, result_changes.len())?;
+        for change in &result_changes {
+            budget.work(1)?;
+            let count = i128::from(lookup(&self.result, &change.row)) + change.weight;
+            if count < 0 {
+                return Err(Error::InvalidMultiplicity);
+            }
+            i64::try_from(count).map_err(|_| Error::Overflow)?;
+            let weight = i64::try_from(change.weight).map_err(|_| Error::Overflow)?;
+            output.push((budget.copy_row(&change.row)?, weight));
+        }
+
+        let input_size = resulting_size(&self.input, &input_changes);
+        let result_size = resulting_size(&self.result, &result_changes);
+        if input_size > self.limits.state_rows || result_size > self.limits.state_rows {
+            return Err(Error::StateLimit);
+        }
+        let input_bytes =
+            resulting_bytes(&self.input, self.input_bytes, &input_changes, &mut budget)?;
+        let result_bytes = resulting_bytes(
+            &self.result,
+            self.result_bytes,
+            &result_changes,
+            &mut budget,
+        )?;
+        let output_bytes = output.iter().try_fold(0usize, |bytes, (row, _)| {
+            budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            bytes
+                .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                .ok_or(Error::ByteLimit)
+        })?;
+
+        commit(&mut self.input, input_changes);
+        commit(&mut self.result, result_changes);
+        self.input_bytes = input_bytes;
+        self.result_bytes = result_bytes;
+        self.output_bytes = output_bytes;
+        self.output = output;
+        self.epoch = next;
+        Ok(&self.output)
+    }
+}
+
+fn inspect_expr(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<(), Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
+    budget.work(1)?;
+    match expr {
+        Expr::Literal {
+            value: Value::Text(text),
+            ..
+        } => budget.bytes(text.capacity())?,
+        Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
+            budget.bytes(size_of::<Expr>().checked_mul(2).ok_or(Error::ByteLimit)?)?;
+            inspect_expr(left, budget, depth + 1)?;
+            inspect_expr(right, budget, depth + 1)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn lookup(entries: &[Entry], row: &Row) -> i64 {
+    entries
+        .binary_search_by(|entry| entry.row.cmp(row))
+        .map_or(0, |index| entries[index].count)
+}
+
+fn resulting_size(entries: &[Entry], changes: &[Change]) -> usize {
+    let mut size = entries.len();
+    for change in changes {
+        let old = lookup(entries, &change.row);
+        let new = i128::from(old) + change.weight;
+        if old == 0 && new != 0 {
+            size += 1;
+        } else if old != 0 && new == 0 {
+            size -= 1;
+        }
+    }
+    size
+}
+
+fn resulting_bytes(
+    entries: &[Entry],
+    bytes: usize,
+    changes: &[Change],
+    budget: &mut Budget,
+) -> Result<usize, Error> {
+    let mut total = bytes;
+    for change in changes {
+        match entries.binary_search_by(|entry| entry.row.cmp(&change.row)) {
+            Ok(index) if i128::from(entries[index].count) + change.weight == 0 => {
+                let row = &entries[index].row;
+                budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+                let removed_bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
+                budget.work(
+                    removed_bytes
+                        .checked_add(size_of::<Entry>())
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+                total = total.checked_sub(removed_bytes).ok_or(Error::ByteLimit)?;
+            }
+            Err(_) => {
+                total = total
+                    .checked_add(change.row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                    .ok_or(Error::ByteLimit)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(total)
+}
+
+fn commit(entries: &mut Vec<Entry>, changes: Vec<Change>) {
+    // All arithmetic, capacity and row validation has completed.
+    for change in changes {
+        match entries.binary_search_by(|entry| entry.row.cmp(&change.row)) {
+            Ok(index) => {
+                let count = i128::from(entries[index].count) + change.weight;
+                if count == 0 {
+                    entries.remove(index);
+                } else {
+                    entries[index].count = i64::try_from(count).expect("prepared count");
+                }
+            }
+            Err(index) => {
+                entries.insert(
+                    index,
+                    Entry {
+                        row: change.row,
+                        count: i64::try_from(change.weight).expect("prepared count"),
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Error> {
+    // Sort work is charged independently of values and unrelated retained state.
+    let n = changes.len();
+    let comparisons_and_shifts = n.checked_mul(n).ok_or(Error::WorkLimit)?;
+    for change in changes.iter() {
+        budget.work(
+            change
+                .row
+                .values()
+                .len()
+                .checked_add(1)
+                .ok_or(Error::WorkLimit)?,
+        )?;
+    }
+    let max_row = changes
+        .iter()
+        .try_fold(size_of::<Change>(), |max, change| {
+            let bytes = change
+                .row
+                .allocated_bytes()
+                .ok_or(Error::ByteLimit)?
+                .checked_add(size_of::<Change>())
+                .ok_or(Error::WorkLimit)?;
+            Ok::<_, Error>(max.max(bytes))
+        })?;
+    budget.work(
+        comparisons_and_shifts
+            .checked_mul(max_row)
+            .and_then(|work| work.checked_mul(4))
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    for index in 1..changes.len() {
+        let mut position = index;
+        while position > 0 && changes[position].row < changes[position - 1].row {
+            changes.swap(position, position - 1);
+            position -= 1;
+        }
+    }
+    let mut index = 0;
+    while index + 1 < changes.len() {
+        if changes[index].row == changes[index + 1].row {
+            let other = changes.remove(index + 1);
+            changes[index].weight = changes[index]
+                .weight
+                .checked_add(other.weight)
+                .ok_or(Error::Overflow)?;
+        } else {
+            index += 1;
+        }
+    }
+    changes.retain(|change| change.weight != 0);
+    Ok(())
+}
+
+fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Row>, Error> {
+    budget.work(1)?;
+    match plan.node() {
+        Node::Source(_) => Ok(Some(budget.copy_row(source)?)),
+        Node::Filter { input, predicate } => {
+            let Some(row) = transform(input, source, budget)? else {
+                return Ok(None);
+            };
+            if expression(predicate, input.schema(), &row, budget, 0)? == Value::Boolean(true) {
+                Ok(Some(row))
+            } else {
+                Ok(None)
+            }
+        }
+        Node::Project { input, expressions } => {
+            let Some(row) = transform(input, source, budget)? else {
+                return Ok(None);
+            };
+            let mut values = Vec::new();
+            budget.reserve(&mut values, expressions.len())?;
+            for item in expressions {
+                values.push(expression(&item.expr, input.schema(), &row, budget, 0)?);
+            }
+            budget.work(values.len())?;
+            Ok(Some(
+                Row::new(plan.schema(), values).expect("validated projection"),
+            ))
+        }
+    }
+}
+
+fn expression(
+    expr: &Expr,
+    schema: &Schema,
+    row: &Row,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<Value, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
+    budget.work(1)?;
+    match expr {
+        Expr::Column(id) => value(schema, row, *id, budget),
+        Expr::Literal { value, .. } => clone_value(value, budget),
+        Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
+            let left = expression(left, schema, row, budget, depth + 1)?;
+            let right = expression(right, schema, row, budget, depth + 1)?;
+            if left == Value::Null || right == Value::Null {
+                return Ok(Value::Null);
+            }
+            match (expr, left, right) {
+                (Expr::Add(..), Value::BigInt(a), Value::BigInt(b)) => {
+                    a.checked_add(b).map(Value::BigInt).ok_or(Error::Overflow)
+                }
+                (Expr::Greater(..), Value::BigInt(a), Value::BigInt(b)) => {
+                    Ok(Value::Boolean(a > b))
+                }
+                (Expr::Equal(..), a, b) => Ok(Value::Boolean(a == b)),
+                _ => unreachable!("validated expression types"),
+            }
+        }
+    }
+}
+
+fn value(schema: &Schema, row: &Row, id: FieldId, budget: &mut Budget) -> Result<Value, Error> {
+    budget.work(schema.fields().len())?;
+    let index = schema
+        .fields()
+        .iter()
+        .position(|field| field.id == id)
+        .expect("validated field");
+    clone_value(&row.values()[index], budget)
+}
+
+fn clone_value(value: &Value, budget: &mut Budget) -> Result<Value, Error> {
+    if let Value::Text(text) = value {
+        budget.bytes(text.capacity())?;
+        budget.work(text.capacity().checked_mul(2).ok_or(Error::WorkLimit)?)?;
+        let copied = text.clone();
+        let extra = copied.capacity().saturating_sub(text.capacity());
+        budget.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+        budget.bytes(extra)?;
+        return Ok(Value::Text(copied));
+    }
+    Ok(value.clone())
+}
+
+struct Budget {
+    remaining_bytes: usize,
+    remaining_work: usize,
+}
+
+impl Budget {
+    #[allow(clippy::ptr_arg)]
+    fn new(engine: &Engine<'_>, changes: &Vec<(Row, i64)>) -> Result<Self, Error> {
+        let mut budget = Self {
+            remaining_bytes: engine.limits.bytes,
+            remaining_work: engine.limits.work,
+        };
+        budget.bytes(
+            engine
+                .input
+                .capacity()
+                .checked_mul(size_of::<Entry>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        budget.bytes(
+            engine
+                .result
+                .capacity()
+                .checked_mul(size_of::<Entry>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        budget.bytes(
+            engine
+                .output
+                .capacity()
+                .checked_mul(size_of::<(Row, i64)>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        budget.bytes(
+            changes
+                .capacity()
+                .checked_mul(size_of::<(Row, i64)>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        budget.bytes(engine.plan_bytes)?;
+        budget.bytes(engine.input_bytes)?;
+        budget.bytes(engine.result_bytes)?;
+        budget.bytes(engine.output_bytes)?;
+        let output_drop_work = engine
+            .output
+            .capacity()
+            .checked_mul(size_of::<(Row, i64)>())
+            .and_then(|bytes| bytes.checked_add(engine.output_bytes))
+            .and_then(|bytes| bytes.checked_add(engine.output.len()))
+            .ok_or(Error::WorkLimit)?;
+        budget.work(output_drop_work)?;
+        for (row, _) in changes {
+            budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+        }
+        Ok(budget)
+    }
+
+    fn bytes(&mut self, bytes: usize) -> Result<(), Error> {
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(bytes)
+            .ok_or(Error::ByteLimit)?;
+        Ok(())
+    }
+
+    fn work(&mut self, work: usize) -> Result<(), Error> {
+        self.remaining_work = self
+            .remaining_work
+            .checked_sub(work)
+            .ok_or(Error::WorkLimit)?;
+        Ok(())
+    }
+
+    fn copy_row(&mut self, row: &Row) -> Result<Row, Error> {
+        self.work(row.values().len())?;
+        let bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
+        self.work(bytes.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+        self.bytes(bytes)?;
+        let copied = row.clone();
+        let actual = copied.allocated_bytes().ok_or(Error::ByteLimit)?;
+        let extra = actual.saturating_sub(bytes);
+        self.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+        self.bytes(extra)?;
+        Ok(copied)
+    }
+
+    fn access(&mut self, entries: &[Entry], changes: &[Change]) -> Result<(), Error> {
+        for change in changes {
+            self.work(
+                change
+                    .row
+                    .values()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+        }
+        let max_row = changes.iter().try_fold(size_of::<Entry>(), |max, change| {
+            let bytes = change
+                .row
+                .allocated_bytes()
+                .ok_or(Error::ByteLimit)?
+                .checked_add(size_of::<Entry>())
+                .ok_or(Error::WorkLimit)?;
+            Ok::<_, Error>(max.max(bytes))
+        })?;
+        let visits = entries
+            .len()
+            .checked_add(changes.len())
+            .and_then(|n| n.checked_mul(changes.len()))
+            .and_then(|n| n.checked_mul(max_row))
+            .and_then(|n| n.checked_mul(8))
+            .ok_or(Error::WorkLimit)?;
+        self.work(visits)
+    }
+
+    fn reserve<T>(&mut self, vector: &mut Vec<T>, count: usize) -> Result<(), Error> {
+        let requested = count.checked_mul(size_of::<T>()).ok_or(Error::ByteLimit)?;
+        self.work(requested.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+        self.bytes(requested)?;
+        vector
+            .try_reserve_exact(count)
+            .map_err(|_| Error::Allocation)?;
+        let extra = vector
+            .capacity()
+            .saturating_sub(count)
+            .checked_mul(size_of::<T>())
+            .ok_or(Error::ByteLimit)?;
+        self.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+        self.bytes(extra)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_previous_output_is_precharged_and_retryable() {
+        use rock_core::{Field, LogicalType};
+
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let plan = Plan::source(RelationId(1), schema.clone());
+        let limits = Limits {
+            input_rows: 4,
+            state_rows: 4,
+            output_rows: 4,
+            bytes: 10_000,
+            work: 100_000,
+        };
+        let row = Row::new(&schema, vec![Value::BigInt(2)]).unwrap();
+        let mut engine = Engine::new(&plan, limits).unwrap();
+        assert_eq!(
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![(row, 1)])
+                .unwrap()
+                .len(),
+            1
+        );
+        engine.limits.work = 1;
+        assert_eq!(
+            engine.apply(Epoch(1), RelationId(1), &vec![]),
+            Err(Error::WorkLimit)
+        );
+        assert_eq!(engine.epoch(), Epoch(1));
+        assert_eq!(engine.output.len(), 1);
+        engine.limits.work = limits.work;
+        assert!(
+            engine
+                .apply(Epoch(1), RelationId(1), &vec![])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn zero_column_changes_charge_entry_shifts() {
+        let schema = Schema::new(vec![]).unwrap();
+        let row = Row::new(&schema, vec![]).unwrap();
+        let entries = vec![Entry {
+            row: row.clone(),
+            count: 1,
+        }];
+        let changes = vec![Change { row, weight: -1 }];
+        let work = 16 * size_of::<Entry>() + 1;
+        let mut short = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: work - 1,
+        };
+        assert_eq!(short.access(&entries, &changes), Err(Error::WorkLimit));
+        let mut exact = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: work,
+        };
+        assert_eq!(exact.access(&entries, &changes), Ok(()));
+    }
+}
