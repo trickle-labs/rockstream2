@@ -160,5 +160,11 @@ fn joined_sum_complete_bags_cover_nulls_duplicates_and_retractions() {
             Plan::sum_bigint(count, vec![], FieldId(5), FieldId(6), "s".into()),
             Err(PlanError::WrongExpressionType)
         );
+        if ty == LogicalType::BigInt {
+            assert_eq!(
+                Plan::avg_bigint(join.clone(), vec![], FieldId(4), FieldId(5), "avg".into()),
+                Err(PlanError::WrongExpressionType)
+            );
+        }
     }
 }
