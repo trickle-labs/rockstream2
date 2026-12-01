@@ -563,3 +563,26 @@ fn sum_rejects_unsupported_forms_and_non_bigint() {
         ))
     );
 }
+
+#[test]
+fn sum_rejects_declared_decimal_input() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    assert_eq!(
+        bind(
+            "SELECT SUM(amount) FROM orders",
+            "orders",
+            RelationId(7),
+            input
+        ),
+        Err(BindError::InvalidPlan(
+            rock_algebra::PlanError::WrongExpressionType
+        ))
+    );
+}
