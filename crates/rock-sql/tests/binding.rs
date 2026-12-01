@@ -1,0 +1,164 @@
+//! P1.4 first SQL binding slice. Expectations use raw SQL and raw typed rows.
+//! SQL/engine integration and PostgreSQL parity remain follow-up evidence.
+
+use rock_algebra::{EvaluationError, evaluate};
+use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_sql::{BindError, bind};
+use std::collections::BTreeMap;
+
+fn schema() -> Schema {
+    Schema::new(vec![
+        Field {
+            id: FieldId(10),
+            name: "region".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(11),
+            name: "amount".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap()
+}
+
+#[test]
+fn sql_binds_to_expected_bag_with_nulls_and_duplicates() {
+    let input = schema();
+    let plan = bind(
+        "SELECT region, amount + 1 AS result FROM orders WHERE amount > 0",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    let source = [
+        (vec![Value::Text("A".into()), Value::BigInt(2)], 2),
+        (vec![Value::Text("A".into()), Value::BigInt(2)], 1),
+        (vec![Value::Text("B".into()), Value::Null], 1),
+        (vec![Value::Text("C".into()), Value::BigInt(-1)], 1),
+    ]
+    .into_iter()
+    .map(|(values, n)| (Row::new(&input, values).unwrap(), n))
+    .collect();
+    let expected = BTreeMap::from([(
+        Row::new(
+            plan.schema(),
+            vec![Value::Text("A".into()), Value::BigInt(3)],
+        )
+        .unwrap(),
+        3,
+    )]);
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), source)])),
+        Ok(expected)
+    );
+    assert_eq!(plan.schema().fields()[1].name, "result");
+}
+
+#[test]
+fn errors_and_unsupported_clauses_are_not_erased() {
+    for sql in [
+        "SELECT DISTINCT region FROM orders",
+        "SELECT region FROM orders LIMIT 1",
+        "SELECT region FROM orders FOR UPDATE",
+        "SELECT region FROM orders TABLESAMPLE SYSTEM (50)",
+        "SELECT region FROM orders; SELECT 1",
+        "SELECT region FROM orders GROUP BY region",
+        "SELECT * FROM orders",
+        "SELECT random() FROM orders",
+        "SELECT region FROM orders AS x",
+        "SELECT 1 FROM orders",
+        "SELECT 1 + 2 FROM orders",
+        "SELECT amount FROM orders WHERE 1 = 1",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        bind(
+            "SELECT missing FROM orders",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownField("missing".into()))
+    );
+    assert_eq!(
+        bind(
+            "SELECT region FROM other",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownRelation)
+    );
+}
+
+#[test]
+fn names_and_checked_numeric_expression_are_preserved() {
+    let input = schema();
+    let plan = bind(
+        "SELECT AMOUNT + 1 FROM orders WHERE amount > 0",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    let sources = BTreeMap::from([(
+        RelationId(7),
+        vec![(
+            Row::new(
+                &input,
+                vec![Value::Text("A".into()), Value::BigInt(i64::MAX)],
+            )
+            .unwrap(),
+            1,
+        )],
+    )]);
+    assert_eq!(evaluate(&plan, &sources), Err(EvaluationError::Overflow));
+    assert_eq!(
+        bind(
+            "SELECT \"AMOUNT\" FROM orders",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownField("AMOUNT".into()))
+    );
+}
+
+#[test]
+fn same_typed_fields_bind_by_name_not_position() {
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(5),
+            name: "first".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(6),
+            name: "second".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let plan = bind(
+        "SELECT second FROM orders",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    let row = Row::new(&input, vec![Value::BigInt(11), Value::BigInt(29)]).unwrap();
+    let sources = BTreeMap::from([(RelationId(7), vec![(row, 1)])]);
+    let expected = BTreeMap::from([(Row::new(plan.schema(), vec![Value::BigInt(29)]).unwrap(), 1)]);
+    assert_eq!(evaluate(&plan, &sources), Ok(expected));
+}

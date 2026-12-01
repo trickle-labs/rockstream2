@@ -1,0 +1,252 @@
+//! Explicit-schema SQL binding into the typed relational algebra.
+
+use rock_algebra::{Expr, Plan, PlanError, Projection};
+use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
+use sqlparser::ast::{
+    BinaryOperator, Expr as SqlExpr, GroupByExpr, Ident, ObjectNamePart, Query, Select,
+    SelectFlavor, SelectItem, SetExpr, Statement, TableFactor, Value as SqlValue,
+};
+use sqlparser::dialect::PostgreSqlDialect;
+use sqlparser::parser::Parser;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BindError {
+    InvalidSql,
+    Unsupported,
+    UnknownRelation,
+    UnknownField(String),
+    AmbiguousField(String),
+    InvalidPlan(PlanError),
+}
+
+/// Bind one query against a named input relation at a caller-supplied schema.
+pub fn bind(
+    sql: &str,
+    relation_name: &str,
+    id: RelationId,
+    schema: Schema,
+) -> Result<Plan, BindError> {
+    if sql.len() > 65_536 {
+        return Err(BindError::Unsupported);
+    }
+    let mut statements = Parser::new(&PostgreSqlDialect {})
+        .with_recursion_limit(64)
+        .try_with_sql(sql)
+        .map_err(|_| BindError::InvalidSql)?
+        .parse_statements()
+        .map_err(|_| BindError::InvalidSql)?;
+    if statements.len() != 1 {
+        return Err(BindError::Unsupported);
+    }
+    let Statement::Query(query) = statements.remove(0) else {
+        return Err(BindError::Unsupported);
+    };
+    let Query {
+        with,
+        body,
+        order_by,
+        limit_clause,
+        fetch,
+        locks,
+        for_clause,
+        settings,
+        format_clause,
+        pipe_operators,
+    } = *query;
+    if with.is_some()
+        || order_by.is_some()
+        || limit_clause.is_some()
+        || fetch.is_some()
+        || !locks.is_empty()
+        || for_clause.is_some()
+        || settings.is_some()
+        || format_clause.is_some()
+        || !pipe_operators.is_empty()
+    {
+        return Err(BindError::Unsupported);
+    }
+    let SetExpr::Select(select) = *body else {
+        return Err(BindError::Unsupported);
+    };
+    let Select {
+        select_token: _,
+        optimizer_hints,
+        distinct,
+        select_modifiers,
+        top,
+        top_before_distinct,
+        projection,
+        exclude,
+        into,
+        from,
+        lateral_views,
+        prewhere,
+        selection,
+        connect_by,
+        group_by,
+        cluster_by,
+        distribute_by,
+        sort_by,
+        having,
+        named_window,
+        qualify,
+        window_before_qualify,
+        value_table_mode,
+        flavor,
+    } = *select;
+    if !optimizer_hints.is_empty()
+        || distinct.is_some()
+        || select_modifiers.is_some()
+        || top.is_some()
+        || top_before_distinct
+        || exclude.is_some()
+        || into.is_some()
+        || from.len() != 1
+        || !lateral_views.is_empty()
+        || prewhere.is_some()
+        || !connect_by.is_empty()
+        || !matches!(group_by, GroupByExpr::Expressions(ref e, ref m) if e.is_empty() && m.is_empty())
+        || !cluster_by.is_empty()
+        || !distribute_by.is_empty()
+        || !sort_by.is_empty()
+        || having.is_some()
+        || !named_window.is_empty()
+        || qualify.is_some()
+        || window_before_qualify
+        || value_table_mode.is_some()
+        || flavor != SelectFlavor::Standard
+    {
+        return Err(BindError::Unsupported);
+    }
+    let table = &from[0];
+    if !table.joins.is_empty() {
+        return Err(BindError::Unsupported);
+    }
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_hints,
+    } = &table.relation
+    else {
+        return Err(BindError::Unsupported);
+    };
+    if alias.is_some()
+        || args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+        || sample.is_some()
+        || !index_hints.is_empty()
+    {
+        return Err(BindError::Unsupported);
+    }
+    let [ObjectNamePart::Identifier(table_name)] = name.0.as_slice() else {
+        return Err(BindError::Unsupported);
+    };
+    if ident(table_name) != relation_name {
+        return Err(BindError::UnknownRelation);
+    }
+
+    let mut plan = Plan::source(id, schema);
+    if let Some(predicate) = selection {
+        let (expr, _) = expression(&predicate, plan.schema())?;
+        plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
+    }
+    let mut expressions = Vec::with_capacity(projection.len());
+    for (index, item) in projection.iter().enumerate() {
+        let (expr, name) = match item {
+            SelectItem::UnnamedExpr(expr) => {
+                let name = match expr {
+                    SqlExpr::Identifier(name) => ident(name),
+                    _ => "?column?".to_owned(),
+                };
+                (expr, name)
+            }
+            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)),
+            _ => return Err(BindError::Unsupported),
+        };
+        let (bound, result_type) = expression(expr, plan.schema())?;
+        if result_type.is_none() {
+            return Err(BindError::Unsupported);
+        }
+        expressions.push(Projection {
+            id: FieldId(u64::try_from(index).map_err(|_| BindError::Unsupported)?),
+            name,
+            expr: bound,
+        });
+    }
+    Plan::project(plan, expressions).map_err(BindError::InvalidPlan)
+}
+
+fn ident(name: &Ident) -> String {
+    if name.quote_style.is_some() {
+        name.value.clone()
+    } else {
+        name.value.to_ascii_lowercase()
+    }
+}
+
+fn expression(expr: &SqlExpr, schema: &Schema) -> Result<(Expr, Option<LogicalType>), BindError> {
+    match expr {
+        SqlExpr::Identifier(name) => {
+            let name = ident(name);
+            let mut fields = schema.fields().iter().filter(|field| field.name == name);
+            let field = fields
+                .next()
+                .ok_or_else(|| BindError::UnknownField(name.clone()))?;
+            if fields.next().is_some() {
+                return Err(BindError::AmbiguousField(name));
+            }
+            Ok((Expr::Column(field.id), Some(field.data_type)))
+        }
+        SqlExpr::Value(value) => match &value.value {
+            SqlValue::Number(number, false) => {
+                let number = number.parse::<i64>().map_err(|_| BindError::Unsupported)?;
+                let result_type = (number > i64::from(i32::MAX)).then_some(LogicalType::BigInt);
+                Ok((
+                    Expr::Literal {
+                        value: Value::BigInt(number),
+                        data_type: LogicalType::BigInt,
+                    },
+                    result_type,
+                ))
+            }
+            SqlValue::Boolean(value) => Ok((
+                Expr::Literal {
+                    value: Value::Boolean(*value),
+                    data_type: LogicalType::Boolean,
+                },
+                Some(LogicalType::Boolean),
+            )),
+            _ => Err(BindError::Unsupported),
+        },
+        SqlExpr::Nested(inner) => expression(inner, schema),
+        SqlExpr::BinaryOp { left, op, right } => {
+            let (left, left_type) = expression(left, schema)?;
+            let (right, right_type) = expression(right, schema)?;
+            if (left_type.is_none() && right_type != Some(LogicalType::BigInt))
+                || (right_type.is_none() && left_type != Some(LogicalType::BigInt))
+            {
+                return Err(BindError::Unsupported);
+            }
+            let left = Box::new(left);
+            let right = Box::new(right);
+            match op {
+                BinaryOperator::Plus => Ok((Expr::Add(left, right), Some(LogicalType::BigInt))),
+                BinaryOperator::Eq => Ok((Expr::Equal(left, right), Some(LogicalType::Boolean))),
+                BinaryOperator::Gt => Ok((Expr::Greater(left, right), Some(LogicalType::Boolean))),
+                _ => Err(BindError::Unsupported),
+            }
+        }
+        _ => Err(BindError::Unsupported),
+    }
+}
