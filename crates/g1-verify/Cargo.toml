@@ -36,3 +36,7 @@ test = true
 [[example]]
 name = "self_join_count"
 test = true
+
+[[example]]
+name = "self_join_different"
+test = true
