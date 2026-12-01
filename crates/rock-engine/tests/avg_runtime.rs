@@ -518,22 +518,9 @@ fn projected_avg_preserves_keys_values_and_retry() {
 }
 
 #[test]
-fn projected_avg_rejects_key_dropping_and_preserves_display_scale() {
+fn projected_avg_rejects_computation_and_preserves_display_scale() {
     use rock_algebra::{Expr, Projection};
     let grouped = plan(true);
-    let dropped = Plan::project(
-        grouped.clone(),
-        vec![Projection {
-            id: FieldId(10),
-            name: "avg".into(),
-            expr: Expr::Column(FieldId(3)),
-        }],
-    )
-    .unwrap();
-    assert!(matches!(
-        AvgEngine::new(&dropped, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
     let computed = Plan::project(
         grouped,
         vec![
@@ -696,5 +683,190 @@ fn projected_avg_output_limit_rejects_and_retries_atomically() {
     assert_eq!(
         e.apply(Epoch(1), RelationId(1), &vec![(a, -1)]),
         Err(Error::InvalidMultiplicity)
+    );
+}
+
+#[test]
+fn dropped_avg_group_keys_keep_colliding_display_representations() {
+    use rock_algebra::{Expr, Projection};
+    let p = Plan::project(
+        plan(true),
+        vec![
+            Projection {
+                id: FieldId(10),
+                name: "avg".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+            Projection {
+                id: FieldId(11),
+                name: "again".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+        ],
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.work = 2_000_000_000;
+    let mut engine = AvgEngine::new(&p, bound).unwrap();
+    let mut bag = BTreeMap::new();
+    let a1 = row(Some(1), Some(1));
+    let a2 = row(Some(1), Some(2));
+    let b1 = row(Some(2), Some(1));
+    let b2 = row(Some(2), Some(2));
+    let k = 99_999_999i64;
+    add(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a1.clone(), 9999), (a2.clone(), 1), (b1, 9999 * k), (b2, k)],
+            )
+            .unwrap(),
+    );
+    let rows = |bag: &BTreeMap<AvgRow, i64>| {
+        bag.iter()
+            .map(|(r, w)| {
+                let [Value::Numeric(a), Value::Numeric(b)] = r.values() else {
+                    panic!("expected repeated AVG");
+                };
+                assert_eq!(a.scale(), b.scale());
+                assert_eq!(a.coefficient(), b.coefficient());
+                (a.to_string(), *w)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        rows(&bag),
+        BTreeMap::from([
+            ("1.00010000000000000000".into(), 1),
+            ("1.0001000000000000".into(), 1)
+        ])
+    );
+    add(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(1),
+                RelationId(1),
+                &vec![(a1.clone(), 9999 * (k - 1)), (a2.clone(), k - 1)],
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        rows(&bag),
+        BTreeMap::from([("1.0001000000000000".into(), 2)])
+    );
+    add(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(2),
+                RelationId(1),
+                &vec![(a1, -9999 * (k - 1)), (a2, -(k - 1))],
+            )
+            .unwrap(),
+    );
+    assert_eq!(
+        rows(&bag),
+        BTreeMap::from([
+            ("1.00010000000000000000".into(), 1),
+            ("1.0001000000000000".into(), 1)
+        ])
+    );
+}
+
+#[test]
+fn collapsed_avg_zero_columns_and_state_limit_retry() {
+    use rock_algebra::{Expr, Projection};
+    let ungrouped = Plan::project(plan(false), vec![]).unwrap();
+    let mut engine = AvgEngine::new(&ungrouped, limits()).unwrap();
+    assert_eq!(snapshot(engine.output())[0].0.values(), &[]);
+    assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(row(None, Some(5)), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    let grouped = Plan::project(
+        plan(true),
+        vec![Projection {
+            id: FieldId(10),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.work = 2_000_000_000;
+    bound.state_rows = 3;
+    let mut engine = AvgEngine::new(&grouped, bound).unwrap();
+    let a = row(Some(1), Some(1));
+    engine
+        .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+        .unwrap();
+    let before = snapshot(engine.output());
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row(Some(1), Some(2)), 1)])
+            .err(),
+        Some(Error::StateLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(snapshot(engine.output()), before);
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(row(Some(1), Some(2)), -1)])
+            .err(),
+        Some(Error::InvalidMultiplicity)
+    );
+}
+
+#[test]
+fn collapsed_avg_output_limit_rejects_and_retries() {
+    use rock_algebra::{Expr, Projection};
+    let p = Plan::project(
+        plan(true),
+        vec![Projection {
+            id: FieldId(10),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.work = 2_000_000_000;
+    bound.output_rows = 1;
+    let mut engine = AvgEngine::new(&p, bound).unwrap();
+    let a = row(Some(1), Some(1));
+    let b = row(Some(2), Some(2));
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 1)]
+            )
+            .err(),
+        Some(Error::OutputLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(engine.output().is_empty());
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(a, 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(b, -1)]).err(),
+        Some(Error::InvalidMultiplicity)
     );
 }
