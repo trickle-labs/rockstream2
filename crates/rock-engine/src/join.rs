@@ -1,16 +1,18 @@
 //! Direct-source inner joins over complete two-source epochs.
 
-use crate::{Budget, Change, Error, Limits, clone_value, consolidate};
+use crate::{
+    Budget, Change, Error, Limits, MAX_DEPTH, clone_value, consolidate, inspect_expr, transform,
+};
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
 use std::{collections::BTreeMap, mem::size_of};
 
-type Key = Vec<Value>;
-struct Stored {
-    count: i64,
-    charge: usize,
+pub(super) type Key = Vec<Value>;
+pub(super) struct Stored {
+    pub(super) count: i64,
+    pub(super) charge: usize,
 }
-type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
+pub(super) type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
 
 // Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
 // pointers. Each nonempty tree has at most one node per entry. Charge two
@@ -22,18 +24,40 @@ const OUTER_NODE: usize = NODE_FIXED + 11 * size_of::<(Key, BTreeMap<Row, Stored
 const INNER_NODE: usize = NODE_FIXED + 11 * size_of::<(Row, Stored)>();
 const ENTRY_BYTES: usize = 2 * (OUTER_NODE + INNER_NODE);
 const PROBE_STEPS: usize = 32 * usize::BITS as usize;
+pub(super) const RESULT_NODE: usize = 2 * (NODE_FIXED + 11 * size_of::<(Row, Stored)>());
 
-struct Prepared {
-    key: Key,
+pub(super) struct Prepared {
+    pub(super) key: Key,
+    pub(super) row: Row,
+    pub(super) old: i64,
+    pub(super) new: i64,
+    pub(super) charge: usize,
+}
+
+struct PreparedResult {
     row: Row,
     old: i64,
     new: i64,
     charge: usize,
 }
 
-/// A direct-source join. Both inputs and the returned delta belong to one cut.
+pub(super) struct JoinEpoch {
+    left: Vec<Prepared>,
+    right: Vec<Prepared>,
+    result: Vec<PreparedResult>,
+    state_rows: usize,
+    pub(super) peak_rows: usize,
+    state_bytes: usize,
+    pub(super) output: Vec<(Row, i64)>,
+    output_bytes: usize,
+    next: Epoch,
+}
+
+/// A direct-source join with optional projection/filter above it. Both inputs and the returned delta belong to one cut.
 pub struct JoinEngine<'a> {
     plan: &'a Plan,
+    join: &'a Plan,
+    result: BTreeMap<Row, Stored>,
     left_id: RelationId,
     right_id: RelationId,
     left_schema: &'a Schema,
@@ -46,25 +70,55 @@ pub struct JoinEngine<'a> {
     right: Arrangement,
     state_rows: usize,
     state_bytes: usize,
-    plan_bytes: usize,
+    pub(super) plan_bytes: usize,
+    pub(super) plan_work: usize,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
 
 impl<'a> JoinEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        let Node::InnerJoin { left, right, keys } = plan.node() else {
-            return Err(Error::UnsupportedPlan);
-        };
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
+        let mut join = plan;
+        let mut depth = 0usize;
+        loop {
+            if depth >= MAX_DEPTH {
+                return Err(Error::WorkLimit);
+            }
+            match join.node() {
+                Node::Filter { input, predicate } => {
+                    inspect_composed_plan(join, &mut budget)?;
+                    inspect_expr(predicate, &mut budget, 0)?;
+                    join = input;
+                }
+                Node::Project { input, expressions } => {
+                    inspect_composed_plan(join, &mut budget)?;
+                    budget.work(expressions.len())?;
+                    budget.bytes(
+                        expressions
+                            .capacity()
+                            .checked_mul(size_of::<rock_algebra::Projection>())
+                            .ok_or(Error::ByteLimit)?,
+                    )?;
+                    for projection in expressions {
+                        budget.bytes(projection.name.capacity())?;
+                        inspect_expr(&projection.expr, &mut budget, 0)?;
+                    }
+                    join = input;
+                }
+                Node::InnerJoin { .. } => break,
+                _ => return Err(Error::UnsupportedPlan),
+            }
+            depth += 1;
+        }
+        let Node::InnerJoin { left, right, keys } = join.node() else {
+            unreachable!()
+        };
         let (left_id, left_schema) = source(left, &mut budget)?;
         let (right_id, right_schema) = source(right, &mut budget)?;
-        if left_id == right_id {
-            return Err(Error::UnsupportedPlan);
-        }
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
         budget.reserve(&mut left_keys, keys.len())?;
@@ -80,7 +134,12 @@ impl<'a> JoinEngine<'a> {
             left_keys.push(field_index(left.schema(), l));
             right_keys.push(field_index(right.schema(), r));
         }
-        charge_plan(plan, &mut budget)?;
+        // Both aliases must observe the same source schema. Different key
+        // positions use two independently bounded arrangements.
+        if left_id == right_id && left_schema != right_schema {
+            return Err(Error::UnsupportedPlan);
+        }
+        inspect_composed_plan(join, &mut budget)?;
         budget.bytes(
             keys.capacity()
                 .checked_mul(size_of::<(FieldId, FieldId)>())
@@ -88,6 +147,8 @@ impl<'a> JoinEngine<'a> {
         )?;
         Ok(Self {
             plan,
+            join,
+            result: BTreeMap::new(),
             left_id,
             right_id,
             left_schema,
@@ -101,6 +162,7 @@ impl<'a> JoinEngine<'a> {
             state_rows: 0,
             state_bytes: 0,
             plan_bytes: limits.bytes - budget.remaining_bytes,
+            plan_work: limits.work - budget.remaining_work,
             output: Vec::new(),
             output_bytes: 0,
         })
@@ -117,21 +179,80 @@ impl<'a> JoinEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
-        if epoch != self.epoch {
-            return Err(Error::WrongEpoch);
-        }
-        let next_epoch = epoch.checked_next().ok_or(Error::EpochOverflow)?;
-        if left
-            .len()
-            .checked_add(right.len())
-            .is_none_or(|n| n > self.limits.input_rows)
-        {
-            return Err(Error::InputLimit);
-        }
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
+        let prepared = self.prepare_epoch(epoch, left, right, &mut budget)?;
+        self.commit_epoch(prepared);
+        Ok(&self.output)
+    }
+
+    /// Apply one source transaction to both aliases of a self-join.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply_self(
+        &mut self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let prepared = self.prepare_self_epoch(epoch, changes, &mut budget)?;
+        self.commit_epoch(prepared);
+        Ok(&self.output)
+    }
+
+    pub(super) fn prepare_self_epoch(
+        &self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
+        if self.left_id != self.right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        if self.left_keys == self.right_keys {
+            self.prepare_epoch_inner(epoch, changes, &Vec::new(), budget, true)
+        } else {
+            self.prepare_epoch_inner(epoch, changes, changes, budget, false)
+        }
+    }
+
+    pub(super) fn prepare_epoch(
+        &self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
+        if self.left_id == self.right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        self.prepare_epoch_inner(epoch, left, right, budget, false)
+    }
+
+    fn prepare_epoch_inner(
+        &self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+        self_join: bool,
+    ) -> Result<JoinEpoch, Error> {
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let next_epoch = epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        let same_source = self.left_id == self.right_id;
+        if left
+            .len()
+            .checked_add(if same_source { 0 } else { right.len() })
+            .is_none_or(|n| n > self.limits.input_rows)
+        {
+            return Err(Error::InputLimit);
+        }
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.state_bytes)?;
         budget.bytes(self.output_bytes)?;
@@ -146,7 +267,10 @@ impl<'a> JoinEngine<'a> {
                 .checked_add(self.output_bytes)
                 .ok_or(Error::WorkLimit)?,
         )?;
-        for batch in [left, right] {
+        for batch in [left, right]
+            .into_iter()
+            .take(if same_source { 1 } else { 2 })
+        {
             budget.bytes(
                 batch
                     .capacity()
@@ -158,28 +282,30 @@ impl<'a> JoinEngine<'a> {
                 budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
             }
         }
-        let l = prepare(
-            left,
-            self.left_schema,
-            &self.left_keys,
-            &self.left,
-            &mut budget,
-        )?;
-        let r = prepare(
-            right,
-            self.right_schema,
-            &self.right_keys,
-            &self.right,
-            &mut budget,
-        )?;
+        let l = prepare(left, self.left_schema, &self.left_keys, &self.left, budget)?;
+        let prepared_right = if self_join {
+            Vec::new()
+        } else {
+            prepare(
+                right,
+                self.right_schema,
+                &self.right_keys,
+                &self.right,
+                budget,
+            )?
+        };
+        let r = if self_join { &l } else { &prepared_right };
+        let right_state = if self_join { &self.left } else { &self.right };
         let mut state_rows = self.state_rows;
+        let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
-        for p in l.iter().chain(&r) {
+        for p in l.iter().chain(&prepared_right) {
             // Precharge the tree searches and node shifts in commit.
-            charge_probe(&mut budget, &p.key, &p.row)?;
+            charge_probe(budget, &p.key, &p.row)?;
             let charge = p.charge;
             if p.old == 0 && p.new != 0 {
                 state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
                 state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
                 budget.bytes(charge)?;
             } else if p.old != 0 && p.new == 0 {
@@ -188,7 +314,9 @@ impl<'a> JoinEngine<'a> {
                 budget.work(charge)?;
             }
         }
-        if state_rows > self.limits.state_rows {
+        // Commit applies left and right separately. Charge the union of old
+        // and newly inserted entries before either side changes.
+        if peak_rows > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
         let mut delta = Vec::new();
@@ -196,87 +324,197 @@ impl<'a> JoinEngine<'a> {
             if has_null(&p.key) {
                 continue;
             }
-            charge_probe(&mut budget, &p.key, &p.row)?;
-            if let Some(bucket) = self.right.get(&p.key) {
+            charge_probe(budget, &p.key, &p.row)?;
+            if let Some(bucket) = right_state.get(&p.key) {
                 for (row, stored) in bucket {
                     let old = stored.count;
-                    let new = prepared_count(&r, &p.key, row, old, &mut budget)?;
+                    let new = prepared_count(r, &p.key, row, old, budget)?;
                     emit(
-                        self.plan.schema(),
+                        self.join.schema(),
                         p,
                         row,
                         (old, new),
                         true,
                         &mut delta,
-                        &mut budget,
+                        budget,
                     )?;
                 }
             }
         }
-        for p in &r {
+        for p in r {
             if has_null(&p.key) {
                 continue;
             }
-            charge_probe(&mut budget, &p.key, &p.row)?;
+            charge_probe(budget, &p.key, &p.row)?;
             if let Some(bucket) = self.left.get(&p.key) {
                 for (row, stored) in bucket {
                     let old = stored.count;
-                    let new = prepared_count(&l, &p.key, row, old, &mut budget)?;
+                    let new = prepared_count(&l, &p.key, row, old, budget)?;
                     emit(
-                        self.plan.schema(),
+                        self.join.schema(),
                         p,
                         row,
                         (old, new),
                         false,
                         &mut delta,
-                        &mut budget,
+                        budget,
                     )?;
                 }
             }
             for left in &l {
-                charge_compare(&mut budget, &left.key, &left.row)?;
+                charge_compare(budget, &left.key, &left.row)?;
                 if left.old == 0 && left.new != 0 && left.key == p.key {
                     emit(
-                        self.plan.schema(),
+                        self.join.schema(),
                         p,
                         &left.row,
                         (0, left.new),
                         false,
                         &mut delta,
-                        &mut budget,
+                        budget,
                     )?;
                 }
             }
         }
-        consolidate(&mut delta, &mut budget)?;
+        consolidate(&mut delta, budget)?;
+        let composed = !std::ptr::eq(self.plan, self.join);
+        if composed {
+            let mut transformed = Vec::new();
+            budget.reserve(&mut transformed, delta.len())?;
+            for change in delta {
+                if let Some(row) = transform(self.plan, &change.row, budget)? {
+                    transformed.push(Change {
+                        row,
+                        weight: change.weight,
+                    });
+                }
+            }
+            consolidate(&mut transformed, budget)?;
+            delta = transformed;
+        }
         if delta.len() > self.limits.output_rows {
             return Err(Error::OutputLimit);
+        }
+        let mut prepared_result = Vec::new();
+        if composed {
+            budget.reserve(&mut prepared_result, delta.len())?;
         }
         let mut output = Vec::new();
         budget.reserve(&mut output, delta.len())?;
         let mut output_bytes = 0usize;
         for c in delta {
             let weight = i64::try_from(c.weight).map_err(|_| Error::Overflow)?;
-            output_bytes = output_bytes
-                .checked_add(c.row.allocated_bytes().ok_or(Error::ByteLimit)?)
-                .ok_or(Error::ByteLimit)?;
-            output.push((c.row, weight));
+            if composed {
+                charge_result_probe(budget, &c.row)?;
+                let stored = self.result.get(&c.row);
+                let old = stored.map_or(0, |item| item.count);
+                let new = i128::from(old)
+                    .checked_add(c.weight)
+                    .ok_or(Error::Overflow)?;
+                if new < 0 {
+                    return Err(Error::InvalidMultiplicity);
+                }
+                let new = i64::try_from(new).map_err(|_| Error::Overflow)?;
+                let charge = if old == 0 && new != 0 {
+                    let charge = RESULT_NODE
+                        .checked_add(c.row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                        .ok_or(Error::ByteLimit)?;
+                    budget.bytes(charge)?;
+                    state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
+                    state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                    peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
+                    charge
+                } else {
+                    let charge = stored.expect("existing result").charge;
+                    if new == 0 {
+                        state_bytes = state_bytes.checked_sub(charge).ok_or(Error::ByteLimit)?;
+                        state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
+                        budget.work(charge)?;
+                    }
+                    charge
+                };
+                charge_result_probe(budget, &c.row)?;
+                let output_row = budget.copy_row(&c.row)?;
+                output_bytes = output_bytes
+                    .checked_add(output_row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                    .ok_or(Error::ByteLimit)?;
+                output.push((output_row, weight));
+                prepared_result.push(PreparedResult {
+                    row: c.row,
+                    old,
+                    new,
+                    charge,
+                });
+            } else {
+                output_bytes = output_bytes
+                    .checked_add(c.row.allocated_bytes().ok_or(Error::ByteLimit)?)
+                    .ok_or(Error::ByteLimit)?;
+                output.push((c.row, weight));
+            }
         }
+        // Source and result commits can insert before their old entries are removed.
+        if peak_rows > self.limits.state_rows {
+            return Err(Error::StateLimit);
+        }
+        Ok(JoinEpoch {
+            left: l,
+            right: prepared_right,
+            result: prepared_result,
+            state_rows,
+            peak_rows,
+            state_bytes,
+            output,
+            output_bytes,
+            next: next_epoch,
+        })
+    }
+    pub(super) fn commit_epoch(&mut self, prepared: JoinEpoch) {
+        let JoinEpoch {
+            left: l,
+            right: r,
+            result: prepared_result,
+            state_rows,
+            state_bytes,
+            output,
+            output_bytes,
+            next: next_epoch,
+            ..
+        } = prepared;
         commit(&mut self.left, l);
         commit(&mut self.right, r);
+        for item in prepared_result {
+            if item.new == 0 {
+                self.result.remove(&item.row).expect("prepared result");
+            } else if item.old == 0 {
+                self.result.insert(
+                    item.row,
+                    Stored {
+                        count: item.new,
+                        charge: item.charge,
+                    },
+                );
+            } else {
+                self.result
+                    .get_mut(&item.row)
+                    .expect("prepared result")
+                    .count = item.new;
+            }
+        }
+        if self.result.is_empty() {
+            self.result = BTreeMap::new();
+        }
         self.state_rows = state_rows;
         self.state_bytes = state_bytes;
         self.output = output;
         self.output_bytes = output_bytes;
         self.epoch = next_epoch;
-        Ok(&self.output)
     }
     pub fn sources(&self) -> (RelationId, RelationId) {
         (self.left_id, self.right_id)
     }
 }
 
-fn charge_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {
+fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {
     budget.work(
         plan.schema()
             .fields()
@@ -291,14 +529,14 @@ fn charge_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {
 // A positional rename is a bijection on rows, so source admission and indexed
 // state can use the original values without a separate projected arrangement.
 fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Schema), Error> {
-    charge_plan(plan, budget)?;
+    inspect_composed_plan(plan, budget)?;
     match plan.node() {
         Node::Source(id) => Ok((*id, plan.schema())),
         Node::Project { input, expressions } => {
             let Node::Source(id) = input.node() else {
                 return Err(Error::UnsupportedPlan);
             };
-            charge_plan(input, budget)?;
+            inspect_composed_plan(input, budget)?;
             budget.bytes(
                 expressions
                     .capacity()
@@ -321,6 +559,17 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
     }
 }
 
+pub(super) fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), Error> {
+    budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+    let bytes = row
+        .allocated_bytes()
+        .ok_or(Error::ByteLimit)?
+        .checked_add(size_of::<(Row, Stored)>() + size_of::<usize>())
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(row.values())?))
+        .ok_or(Error::WorkLimit)?;
+    budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+}
+
 fn field_index(schema: &Schema, id: FieldId) -> usize {
     schema
         .fields()
@@ -331,7 +580,7 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
 fn has_null(key: &Key) -> bool {
     key.contains(&Value::Null)
 }
-fn key_bytes(key: &Key) -> Result<usize, Error> {
+pub(super) fn key_bytes(key: &Key) -> Result<usize, Error> {
     key.iter().try_fold(
         key.capacity()
             .checked_mul(size_of::<Value>())
@@ -356,11 +605,13 @@ fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error
     budget.work(
         key_bytes(key)?
             .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
+            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
             .and_then(|x| x.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )
 }
-fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
+pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
     budget.work(
         key.len()
             .checked_add(row.values().len())
@@ -369,6 +620,8 @@ fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> 
     )?;
     let bytes = key_bytes(key)?
         .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
+        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
         .and_then(|x| {
             x.checked_add(
                 size_of::<(Key, BTreeMap<Row, Stored>)>()
@@ -379,7 +632,7 @@ fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> 
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
-fn prepare(
+pub(super) fn prepare(
     batch: &[(Row, i64)],
     schema: &Schema,
     indices: &[usize],
@@ -528,7 +781,7 @@ fn emit(
     output.push(Change { row, weight: term });
     Ok(())
 }
-fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
+pub(super) fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
     for p in prepared {
         if p.new == 0 {
             let bucket = state.get_mut(&p.key).expect("prepared old key");
@@ -557,5 +810,78 @@ fn commit(state: &mut Arrangement, prepared: Vec<Prepared>) {
     // Drop that backing before state_bytes is allowed to reach zero.
     if state.is_empty() {
         *state = Arrangement::new();
+    }
+}
+
+#[cfg(test)]
+mod self_join_locality_tests {
+    use super::*;
+    use rock_core::{Field, LogicalType};
+
+    #[test]
+    fn different_key_self_join_charged_work_is_independent_of_unrelated_rows() {
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "a".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "b".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let source = Plan::source(RelationId(1), schema.clone());
+        let alias = Plan::project(
+            source.clone(),
+            vec![
+                rock_algebra::Projection {
+                    id: FieldId(3),
+                    name: "a".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                rock_algebra::Projection {
+                    id: FieldId(4),
+                    name: "b".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap();
+        let plan = Plan::inner_join(source, alias, vec![(FieldId(1), FieldId(4))]).unwrap();
+        let limits = Limits {
+            input_rows: 256,
+            state_rows: 1024,
+            output_rows: 256,
+            bytes: 20_000_000,
+            work: 100_000_000,
+        };
+        let row = |a, b| Row::new(&schema, vec![Value::BigInt(a), Value::BigInt(b)]).unwrap();
+        let mut used = Vec::new();
+        for unrelated in [0, 128] {
+            let mut e = JoinEngine::new(&plan, limits).unwrap();
+            for i in 0..unrelated {
+                e.apply_self(Epoch(i as u64), &vec![(row(10_000 + i, 20_000 + i), 1)])
+                    .unwrap();
+            }
+            let delta = vec![(row(1, 2), 1), (row(2, 1), 1)];
+            let mut budget = Budget {
+                remaining_bytes: limits.bytes,
+                remaining_work: limits.work,
+            };
+            let prepared = e
+                .prepare_self_epoch(Epoch(unrelated as u64), &delta, &mut budget)
+                .unwrap();
+            assert_eq!(prepared.output.len(), 2);
+            used.push(limits.work - budget.remaining_work);
+        }
+        assert_eq!(
+            used[0], used[1],
+            "unrelated rows must not increase logical work charge"
+        );
     }
 }

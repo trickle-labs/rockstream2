@@ -1,0 +1,402 @@
+//! P1.4 binding-only join cases with independently specified complete bags.
+use rock_algebra::{PlanError, ReferenceLimits, Sources, evaluate};
+use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_sql::{BindError, Relation, bind_join};
+use std::collections::BTreeMap;
+
+fn schema(id: u64) -> Schema {
+    Schema::new(vec![
+        Field {
+            id: FieldId(id),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(id + 1),
+            name: "value".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap()
+}
+fn row(schema: &Schema, id: Option<i64>, value: i64) -> Row {
+    Row::new(
+        schema,
+        vec![id.map_or(Value::Null, Value::BigInt), Value::BigInt(value)],
+    )
+    .unwrap()
+}
+fn limits() -> ReferenceLimits {
+    ReferenceLimits {
+        work: 1_000_000,
+        rows: 10_000,
+        bytes: 1_000_000,
+    }
+}
+
+#[test]
+fn qualified_join_and_where_match_independent_expected_bag() {
+    let left = schema(1);
+    let right = schema(1); // IDs intentionally collide across inputs.
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &right,
+        },
+    ];
+    let sources = Sources::from([
+        (
+            RelationId(1),
+            vec![(row(&left, Some(5), 11), 2), (row(&left, None, 77), 1)],
+        ),
+        (
+            RelationId(2),
+            vec![
+                (row(&right, Some(5), 29), 3),
+                (row(&right, None, 88), 1),
+                (row(&right, Some(9), 39), 1),
+            ],
+        ),
+    ]);
+    for sql in [
+        "SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id WHERE l.value > 0",
+        "SELECT l.value, r.value FROM lefts l INNER JOIN rights r ON r.id = l.id WHERE l.value > 0",
+    ] {
+        let plan = bind_join(sql, &relations).unwrap();
+        let expected = BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(11), Value::BigInt(29)]).unwrap(),
+            6,
+        )]);
+        assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected), "{sql}");
+    }
+}
+
+#[test]
+fn self_join_reuses_source_but_not_field_ids() {
+    let s = schema(1);
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(7),
+        schema: &s,
+    }];
+    let plan = bind_join(
+        "SELECT a.value, b.value FROM items a JOIN items b ON a.id = b.id",
+        &relations,
+    )
+    .unwrap();
+    let sources = Sources::from([(
+        RelationId(7),
+        vec![
+            (row(&s, Some(5), 11), 2),
+            (row(&s, Some(5), 29), 1),
+            (row(&s, None, 77), 1),
+        ],
+    )]);
+    let expected = [((11, 11), 4), ((11, 29), 2), ((29, 11), 2), ((29, 29), 1)]
+        .into_iter()
+        .map(|((a, b), n)| {
+            (
+                Row::new(plan.schema(), vec![Value::BigInt(a), Value::BigInt(b)]).unwrap(),
+                n,
+            )
+        })
+        .collect();
+    assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+    assert_eq!(
+        bind_join(
+            "SELECT SUM(a.value) FROM items a JOIN items b ON a.id = b.id",
+            &relations
+        ),
+        Err(BindError::Unsupported)
+    );
+    assert_eq!(
+        bind_join(
+            "SELECT SUM(a.value) FROM items a JOIN items b ON a.id = b.value",
+            &relations
+        ),
+        Err(BindError::Unsupported)
+    );
+}
+
+#[test]
+fn names_and_unsupported_join_shapes_fail_closed() {
+    let s = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let cases = [
+        (
+            "SELECT id FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::AmbiguousField("id".into()),
+        ),
+        (
+            "SELECT lefts.value FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::UnknownRelation,
+        ),
+        (
+            "SELECT l.missing FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::UnknownField("missing".into()),
+        ),
+        (
+            "SELECT x.value FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::UnknownRelation,
+        ),
+        (
+            "SELECT l.value FROM lefts l JOIN rights l ON l.id = l.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.value FROM lefts l LEFT JOIN rights r ON l.id = r.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.value FROM lefts l JOIN rights r USING (id)",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id AND l.value = r.value",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.value FROM lefts l JOIN rights r ON l.id = l.value",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT * FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.value",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT COUNT(value) FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::AmbiguousField("value".into()),
+        ),
+        (
+            "SELECT id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY id",
+            BindError::AmbiguousField("id".into()),
+        ),
+        (
+            "SELECT COUNT(DISTINCT r.value) FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT SUM(r.value) FROM lefts l JOIN rights r ON l.id = r.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id, l.id",
+            BindError::Unsupported,
+        ),
+        (
+            "SELECT l.value, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
+            BindError::Unsupported,
+        ),
+    ];
+    for (sql, error) in cases {
+        assert_eq!(bind_join(sql, &relations), Err(error), "{sql}");
+    }
+    let typed = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "id".into(),
+        data_type: LogicalType::BinaryUtf8V1,
+        nullable: true,
+    }])
+    .unwrap();
+    let bad = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &typed,
+        },
+    ];
+    assert_eq!(
+        bind_join(
+            "SELECT l.id FROM lefts l JOIN rights r ON l.id = r.id",
+            &bad
+        ),
+        Err(BindError::InvalidPlan(PlanError::WrongExpressionType))
+    );
+}
+
+#[test]
+fn quoted_qualifiers_and_limits_are_preserved() {
+    let s = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    assert!(
+        bind_join(
+            "SELECT \"L\".value FROM lefts AS \"L\" JOIN rights r ON \"L\".id = r.id",
+            &relations
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        bind_join(
+            "SELECT l.value FROM lefts AS \"L\" JOIN rights r ON \"L\".id = r.id",
+            &relations
+        ),
+        Err(BindError::UnknownRelation)
+    );
+    let sql = format!(
+        "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id {}",
+        "+ 1".repeat(200)
+    );
+    assert_eq!(bind_join(&sql, &relations), Err(BindError::ResourceLimit));
+}
+
+#[test]
+fn ungrouped_join_count_empty_returns_zero() {
+    let s = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let plan = bind_join(
+        "SELECT COUNT(*) AS n FROM lefts l JOIN rights r ON l.id = r.id",
+        &relations,
+    )
+    .unwrap();
+    assert_eq!(plan.schema().fields()[0].name, "n");
+    let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap(),
+            1
+        )]))
+    );
+}
+
+#[test]
+fn grouped_count_self_join_multiplies_weights_and_excludes_null_keys() {
+    let s = schema(1);
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(7),
+        schema: &s,
+    }];
+    let plan = bind_join(
+        "SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id",
+        &relations,
+    )
+    .unwrap();
+    let sources = Sources::from([(
+        RelationId(7),
+        vec![
+            (row(&s, Some(5), 11), 2),
+            (row(&s, Some(5), 29), 3),
+            (row(&s, None, 77), 4),
+        ],
+    )]);
+    let expected = Row::new(plan.schema(), vec![Value::BigInt(5), Value::BigInt(25)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([(expected, 1)]))
+    );
+}
+
+#[test]
+fn join_count_accepts_decimal_payload_and_counts_only_nonnull_values() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let decimal = DecimalType::new(3, 2).unwrap();
+    let left = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "id".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let right = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(decimal),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &right,
+        },
+    ];
+    let plan = bind_join(
+        "SELECT l.id, COUNT(r.amount) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id",
+        &relations,
+    )
+    .unwrap();
+    let left_row = Row::new(&left, vec![Value::BigInt(7)]).unwrap();
+    let value = Row::new(
+        &right,
+        vec![
+            Value::BigInt(7),
+            Value::Decimal(Decimal::new(decimal, 42).unwrap()),
+        ],
+    )
+    .unwrap();
+    let null = Row::new(&right, vec![Value::BigInt(7), Value::Null]).unwrap();
+    let sources = Sources::from([
+        (RelationId(1), vec![(left_row, 2)]),
+        (RelationId(2), vec![(value, 3), (null, 4)]),
+    ]);
+    let expected = Row::new(plan.schema(), vec![Value::BigInt(7), Value::BigInt(6)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([(expected, 1)]))
+    );
+}
