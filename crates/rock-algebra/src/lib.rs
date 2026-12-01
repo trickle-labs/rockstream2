@@ -28,6 +28,19 @@ pub enum PlanError {
 
 impl Expr {
     fn descriptor(&self, schema: &Schema) -> Result<(LogicalType, bool), PlanError> {
+        self.descriptor_at(schema, 0, &mut 0)
+    }
+
+    fn descriptor_at(
+        &self,
+        schema: &Schema,
+        depth: usize,
+        nodes: &mut usize,
+    ) -> Result<(LogicalType, bool), PlanError> {
+        *nodes += 1;
+        if depth >= 256 || *nodes > 4096 {
+            return Err(PlanError::ResourceLimit);
+        }
         match self {
             Self::Column(id) => schema
                 .fields()
@@ -50,8 +63,8 @@ impl Expr {
                 }
             }
             Self::Add(left, right) | Self::Greater(left, right) => {
-                let (left_type, left_null) = left.descriptor(schema)?;
-                let (right_type, right_null) = right.descriptor(schema)?;
+                let (left_type, left_null) = left.descriptor_at(schema, depth + 1, nodes)?;
+                let (right_type, right_null) = right.descriptor_at(schema, depth + 1, nodes)?;
                 if left_type != LogicalType::BigInt || right_type != LogicalType::BigInt {
                     return Err(PlanError::WrongExpressionType);
                 }
@@ -63,13 +76,38 @@ impl Expr {
                 Ok((result_type, left_null || right_null))
             }
             Self::Equal(left, right) => {
-                let (left_type, left_null) = left.descriptor(schema)?;
-                let (right_type, right_null) = right.descriptor(schema)?;
+                let (left_type, left_null) = left.descriptor_at(schema, depth + 1, nodes)?;
+                let (right_type, right_null) = right.descriptor_at(schema, depth + 1, nodes)?;
                 if left_type != right_type {
                     return Err(PlanError::WrongExpressionType);
                 }
                 Ok((LogicalType::Boolean, left_null || right_null))
             }
+        }
+    }
+}
+
+impl Drop for Expr {
+    fn drop(&mut self) {
+        // Public expressions can be arbitrarily deep, even when validation rejects
+        // them. Take child boxes iteratively so rejection does not recurse on drop.
+        let mut pending = Vec::new();
+        let take_children = |expr: &mut Expr, pending: &mut Vec<Box<Expr>>| {
+            if let Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) =
+                expr
+            {
+                let branch =
+                    |e: &Expr| matches!(e, Expr::Add(..) | Expr::Equal(..) | Expr::Greater(..));
+                if !branch(left) && !branch(right) {
+                    return;
+                }
+                pending.push(std::mem::replace(left, Box::new(Expr::Column(FieldId(0)))));
+                pending.push(std::mem::replace(right, Box::new(Expr::Column(FieldId(0)))));
+            }
+        };
+        take_children(self, &mut pending);
+        while let Some(mut child) = pending.pop() {
+            take_children(&mut child, &mut pending);
         }
     }
 }
@@ -85,6 +123,7 @@ pub struct Projection {
 pub struct Plan {
     schema: Schema,
     node: Node,
+    depth: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,15 +149,20 @@ impl Plan {
         Self {
             schema,
             node: Node::Source(id),
+            depth: 1,
         }
     }
 
     pub fn filter(input: Self, predicate: Expr) -> Result<Self, PlanError> {
+        if input.depth >= 128 {
+            return Err(PlanError::ResourceLimit);
+        }
         if predicate.descriptor(&input.schema)?.0 != LogicalType::Boolean {
             return Err(PlanError::WrongExpressionType);
         }
         Ok(Self {
             schema: input.schema.clone(),
+            depth: input.depth + 1,
             node: Node::Filter {
                 input: Box::new(input),
                 predicate,
@@ -127,6 +171,9 @@ impl Plan {
     }
 
     pub fn project(input: Self, expressions: Vec<Projection>) -> Result<Self, PlanError> {
+        if input.depth >= 128 {
+            return Err(PlanError::ResourceLimit);
+        }
         let fields = expressions
             .iter()
             .map(|projection| {
@@ -142,6 +189,7 @@ impl Plan {
         let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
         Ok(Self {
             schema,
+            depth: input.depth + 1,
             node: Node::Project {
                 input: Box::new(input),
                 expressions,
@@ -156,6 +204,9 @@ impl Plan {
         right: Self,
         keys: Vec<(FieldId, FieldId)>,
     ) -> Result<Self, PlanError> {
+        if left.depth >= 128 || right.depth >= 128 {
+            return Err(PlanError::ResourceLimit);
+        }
         if keys.is_empty() {
             return Err(PlanError::EmptyJoinKeys);
         }
@@ -232,6 +283,7 @@ impl Plan {
         let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
         Ok(Self {
             schema,
+            depth: 1 + left.depth.max(right.depth),
             node: Node::InnerJoin {
                 left: Box::new(left),
                 right: Box::new(right),

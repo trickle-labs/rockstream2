@@ -494,7 +494,7 @@ fn join_constructor_rejects_excessive_keys_and_plan_depth() {
     );
 
     let mut deep = left();
-    for _ in 0..128 {
+    for _ in 0..127 {
         deep = Plan::filter(
             deep,
             Expr::Literal {
@@ -508,4 +508,54 @@ fn join_constructor_rejects_excessive_keys_and_plan_depth() {
         Plan::inner_join(deep, right(), vec![(FieldId(1), FieldId(3))]),
         Err(PlanError::ResourceLimit)
     );
+}
+
+#[test]
+fn deep_inputs_reject_without_stack_overflow() {
+    const CHILD: &str = "ROCK_DEEP_INPUT_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        let mut plan = left();
+        for _ in 0..127 {
+            plan = Plan::filter(
+                plan,
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    data_type: LogicalType::Boolean,
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            Plan::filter(
+                plan,
+                Expr::Literal {
+                    value: Value::Boolean(true),
+                    data_type: LogicalType::Boolean
+                }
+            ),
+            Err(PlanError::ResourceLimit)
+        );
+        let mut expr = Expr::Column(FieldId(1));
+        for _ in 0..100_000 {
+            expr = Expr::Add(Box::new(expr), Box::new(Expr::Column(FieldId(1))));
+        }
+        assert_eq!(
+            Plan::project(
+                left(),
+                vec![Projection {
+                    id: FieldId(9),
+                    name: "deep".into(),
+                    expr
+                }]
+            ),
+            Err(PlanError::ResourceLimit)
+        );
+        return;
+    }
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "deep_inputs_reject_without_stack_overflow"])
+        .env(CHILD, "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "deep input subprocess failed: {status}");
 }
