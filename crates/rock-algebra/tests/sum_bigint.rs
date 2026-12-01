@@ -59,6 +59,29 @@ fn n(v: i64) -> Value {
 }
 
 #[test]
+fn sum_bigint_rejects_narrow_integer_inputs() {
+    for data_type in [LogicalType::SmallInt, LogicalType::Integer] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type,
+            nullable: true,
+        }])
+        .unwrap();
+        assert_eq!(
+            Plan::sum_bigint(
+                Plan::source(RelationId(1), schema),
+                vec![],
+                FieldId(1),
+                FieldId(2),
+                "sum".into()
+            ),
+            Err(PlanError::WrongExpressionType)
+        );
+    }
+}
+
+#[test]
 fn empty_null_and_weighted_cuts() {
     let empty = Sources::from([(RelationId(1), vec![])]);
     let plain = plan(false);
