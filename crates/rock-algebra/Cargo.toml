@@ -1,0 +1,14 @@
+[package]
+name = "rock-algebra"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rock-core = { path = "../rock-core" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
