@@ -1,6 +1,6 @@
 //! #141 logical decimal descriptor/value contract, INV-01.
 //! Raw coefficients and descriptors below are independent boundary expectations.
-//! SQL coercion, arithmetic, rounding and Arrow conversion are separate work.
+//! SQL coercion, arithmetic and Arrow conversion are separate work.
 
 use rock_core::decimal::{Decimal, DecimalOverflow, DecimalType, DecimalTypeError};
 
@@ -74,5 +74,87 @@ fn precision_boundaries_use_independent_raw_coefficients() {
         assert_eq!(Decimal::new(ty, -max).unwrap().coefficient(), -max);
         assert_eq!(Decimal::new(ty, too_large), Err(DecimalOverflow));
         assert_eq!(Decimal::new(ty, -too_large), Err(DecimalOverflow));
+    }
+}
+
+#[test]
+fn decimal_cast_rounds_ties_away_and_checks_the_rounded_result() {
+    // (source precision, source scale, coefficient, target precision, target scale, result)
+    let cases = [
+        (3, 2, 124, 2, 1, Some(12)),
+        (3, 2, 125, 2, 1, Some(13)),
+        (3, 2, -125, 2, 1, Some(-13)),
+        (3, 2, -124, 2, 1, Some(-12)),
+        (3, 2, 995, 2, 1, None),
+        (3, 2, -995, 2, 1, None),
+        (3, 2, 994, 2, 1, Some(99)),
+        (2, 0, 9, 3, 2, Some(900)),
+        (2, 0, -9, 2, 2, None),
+        (1, 1000, 1, 1, -1000, Some(0)),
+        (1, 1000, -1, 1, -1000, Some(0)),
+        (1, -1000, 1, 38, 1000, None),
+        (1, -1000, 0, 1, 1000, Some(0)),
+        (1, 1000, 0, 1, -1000, Some(0)),
+        (
+            38,
+            38,
+            50_000_000_000_000_000_000_000_000_000_000_000_000,
+            1,
+            0,
+            Some(1),
+        ),
+        (
+            38,
+            38,
+            -50_000_000_000_000_000_000_000_000_000_000_000_000,
+            1,
+            0,
+            Some(-1),
+        ),
+        (
+            38,
+            39,
+            99_999_999_999_999_999_999_999_999_999_999_999_999,
+            1,
+            0,
+            Some(0),
+        ),
+        (
+            38,
+            0,
+            1,
+            38,
+            37,
+            Some(10_000_000_000_000_000_000_000_000_000_000_000_000),
+        ),
+        (38, 0, 1, 38, 38, None),
+        (2, -1, 15, 2, -2, Some(2)),
+        (2, -1, -15, 2, -2, Some(-2)),
+        (2, 5, 10, 1, 4, Some(1)),
+    ];
+    for (p, s, coefficient, target_p, target_s, expected) in cases {
+        let source = Decimal::new(DecimalType::new(p, s).unwrap(), coefficient).unwrap();
+        let target = DecimalType::new(target_p, target_s).unwrap();
+        let observed = source.cast(target);
+        match expected {
+            Some(value) => {
+                let cast = observed.unwrap();
+                assert_eq!(
+                    cast.data_type(),
+                    target,
+                    "{p},{s},{coefficient} to {target_p},{target_s}"
+                );
+                assert_eq!(
+                    cast.coefficient(),
+                    value,
+                    "{p},{s},{coefficient} to {target_p},{target_s}"
+                );
+            }
+            None => assert_eq!(
+                observed,
+                Err(DecimalOverflow),
+                "{p},{s},{coefficient} to {target_p},{target_s}"
+            ),
+        }
     }
 }
