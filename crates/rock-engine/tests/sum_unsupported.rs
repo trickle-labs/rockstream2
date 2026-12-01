@@ -5,7 +5,7 @@ use rock_engine::{Engine, Error, Limits};
 #[test]
 fn join_sum_reference_is_not_admitted_by_incremental_sum_engine() {
     use rock_engine::SumEngine;
-    let schema = |key, value| {
+    let schema = |key, value, ty| {
         Schema::new(vec![
             Field {
                 id: FieldId(key),
@@ -16,19 +16,12 @@ fn join_sum_reference_is_not_admitted_by_incremental_sum_engine() {
             Field {
                 id: FieldId(value),
                 name: "v".into(),
-                data_type: LogicalType::BigInt,
+                data_type: ty,
                 nullable: true,
             },
         ])
         .unwrap()
     };
-    let join = Plan::inner_join(
-        Plan::source(RelationId(1), schema(1, 2)),
-        Plan::source(RelationId(2), schema(3, 4)),
-        vec![(FieldId(1), FieldId(3))],
-    )
-    .unwrap();
-    let plan = Plan::sum_bigint(join, vec![], FieldId(4), FieldId(5), "s".into()).unwrap();
     let limits = Limits {
         input_rows: 16,
         state_rows: 32,
@@ -36,10 +29,27 @@ fn join_sum_reference_is_not_admitted_by_incremental_sum_engine() {
         bytes: 1_000_000,
         work: 1_000_000,
     };
-    assert!(matches!(
-        SumEngine::new(&plan, limits),
-        Err(Error::UnsupportedPlan)
-    ));
+    for ty in [
+        LogicalType::BigInt,
+        LogicalType::Decimal(rock_core::decimal::DecimalType::new(8, 2).unwrap()),
+    ] {
+        let join = Plan::inner_join(
+            Plan::source(RelationId(1), schema(1, 2, LogicalType::BigInt)),
+            Plan::source(RelationId(2), schema(3, 4, ty)),
+            vec![(FieldId(1), FieldId(3))],
+        )
+        .unwrap();
+        let plan = if ty == LogicalType::BigInt {
+            Plan::sum_bigint(join, vec![], FieldId(4), FieldId(5), "s".into())
+        } else {
+            Plan::sum_decimal(join, vec![], FieldId(4), FieldId(5), "s".into())
+        }
+        .unwrap();
+        assert!(matches!(
+            SumEngine::new(&plan, limits),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
 }
 
 #[test]

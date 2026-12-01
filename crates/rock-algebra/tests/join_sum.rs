@@ -1,4 +1,4 @@
-use rock_algebra::{Plan, PlanError, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{EvaluationError, Plan, PlanError, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -111,6 +111,28 @@ fn joined_sum_complete_bags_cover_nulls_duplicates_and_retractions() {
         assert_eq!(
             evaluate(&all, &sources, limits()),
             Ok(BTreeMap::from([(out(&all, vec![n(738)]), 1)]))
+        );
+        let mut limited = limits();
+        limited.work = 0;
+        assert_eq!(
+            evaluate(&all, &sources, limited),
+            Err(EvaluationError::WorkLimit)
+        );
+        let zero = match ty {
+            LogicalType::BigInt => Value::BigInt(0),
+            LogicalType::Decimal(d) => Value::Decimal(Decimal::new(d, 0).unwrap()),
+            _ => unreachable!(),
+        };
+        let overflow = Sources::from([
+            (
+                RelationId(1),
+                vec![(l(Value::BigInt(1), Value::BigInt(7)), i64::MAX)],
+            ),
+            (RelationId(2), vec![(r(Value::BigInt(1), zero), 2)]),
+        ]);
+        assert_eq!(
+            evaluate(&all, &overflow, limits()),
+            Err(EvaluationError::Overflow)
         );
         let after = Sources::from([
             (RelationId(1), left_rows),
