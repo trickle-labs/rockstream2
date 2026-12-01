@@ -275,6 +275,10 @@ fn equal_averages_with_different_scales_cannot_be_projected_into_a_bag() {
         })
         .collect();
     assert_eq!(actual, ["1.00010000000000000000", "1.0001000000000000"]);
+    assert_eq!(
+        rock_algebra::evaluate_avg_representations(&aggregate, &src, limits()),
+        Err(EvaluationError::UnsupportedRepresentationPlan)
+    );
     let projected = Plan::project(
         aggregate,
         vec![Projection {
@@ -287,5 +291,9 @@ fn equal_averages_with_different_scales_cannot_be_projected_into_a_bag() {
     assert_eq!(
         evaluate(&projected, &src, limits()),
         Err(EvaluationError::UnsupportedPlan)
+    );
+    assert_eq!(
+        rock_algebra::evaluate_avg_representations(&projected, &src, limits()),
+        Err(EvaluationError::UnsupportedRepresentationPlan)
     );
 }
