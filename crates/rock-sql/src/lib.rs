@@ -44,15 +44,10 @@ pub fn bind(
         let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
-    let has_function = projection.iter().any(|item| {
-        let expr = match item {
-            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
-            _ => return false,
-        };
-        matches!(unnest(expr), SqlExpr::Function(_))
-    });
-    if has_function || !groups.is_empty() {
-        return bind_count(plan, &projection, &groups, &qualifier);
+    if has_function(&projection) || !groups.is_empty() {
+        return bind_count(plan, &projection, &groups, &|expr, schema| {
+            expression(expr, schema, &qualifier)
+        });
     }
     let mut expressions = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
@@ -213,15 +208,25 @@ fn is_count_name(function: &Function) -> Result<bool, BindError> {
     }
 }
 
+fn has_function(projection: &[SelectItem]) -> bool {
+    projection.iter().any(|item| {
+        let expr = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+            _ => return false,
+        };
+        matches!(unnest(expr), SqlExpr::Function(_))
+    })
+}
+
 fn bind_count(
     mut plan: Plan,
     projection: &[SelectItem],
     groups: &[SqlExpr],
-    qualifier: &str,
+    resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
 ) -> Result<Plan, BindError> {
     let mut group_ids = Vec::new();
     for group in groups {
-        let (expr, _) = expression(group, plan.schema(), qualifier)?;
+        let (expr, _) = resolve(group, plan.schema())?;
         let Expr::Column(id) = expr else {
             return Err(BindError::Unsupported);
         };
@@ -247,11 +252,11 @@ fn bind_count(
                 if count_arg.is_some() {
                     return Err(BindError::Unsupported);
                 }
-                count_arg = Some(count_argument(function, plan.schema(), qualifier)?);
+                count_arg = Some(count_argument(function, plan.schema(), resolve)?);
                 Expr::Column(count_id)
             }
             _ => {
-                let (expr, _) = expression(expr, plan.schema(), qualifier)?;
+                let (expr, _) = resolve(expr, plan.schema())?;
                 match expr {
                     Expr::Column(id) if group_ids.contains(&id) => Expr::Column(id),
                     _ => return Err(BindError::Unsupported),
@@ -273,7 +278,7 @@ fn bind_count(
 fn count_argument(
     function: &Function,
     schema: &Schema,
-    qualifier: &str,
+    resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
 ) -> Result<Option<Expr>, BindError> {
     if !is_count_name(function)?
         || function.uses_odbc_syntax
@@ -294,7 +299,7 @@ fn count_argument(
     match args.args.as_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Ok(None),
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))] => {
-            let (expr, _) = expression(expr, schema, qualifier)?;
+            let (expr, _) = resolve(expr, schema)?;
             if matches!(expr, Expr::Column(_)) {
                 Ok(Some(expr))
             } else {
@@ -502,9 +507,6 @@ fn join_expression(
 /// Bind exactly one inner equi-join, without claiming incremental execution.
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let (from, projection, selection, groups) = parse_select(sql)?;
-    if !groups.is_empty() {
-        return Err(BindError::Unsupported);
-    }
     if relations.is_empty() || relations.len() > 2 {
         return Err(BindError::Unsupported);
     }
@@ -594,6 +596,11 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, plan.schema())?;
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
+    }
+    if has_function(&projection) || !groups.is_empty() {
+        return bind_count(plan, &projection, &groups, &|expr, schema| {
+            join_expression(expr, &columns, schema)
+        });
     }
     let mut output = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {

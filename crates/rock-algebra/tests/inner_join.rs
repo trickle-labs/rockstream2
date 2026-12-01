@@ -7,6 +7,22 @@ use std::collections::BTreeMap;
 use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 
+#[test]
+fn decimal_join_keys_are_rejected_until_numeric_equality_is_qualified() {
+    use rock_core::decimal::DecimalType;
+    let ty = DecimalType::new(3, 2).unwrap();
+    let source = |relation, id| {
+        Plan::source(
+            RelationId(relation),
+            Schema::new(vec![field(id, "amount", LogicalType::Decimal(ty), true)]).unwrap(),
+        )
+    };
+    assert_eq!(
+        Plan::inner_join(source(1, 1), source(2, 2), vec![(FieldId(1), FieldId(2))]),
+        Err(PlanError::UnsupportedDecimalOperation)
+    );
+}
+
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
     Field {
         id: FieldId(id),
