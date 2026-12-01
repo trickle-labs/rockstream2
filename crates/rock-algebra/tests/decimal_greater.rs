@@ -66,6 +66,72 @@ fn same_descriptor_compares_raw_extrema_and_null_at_all_scale_ends() {
     }
 }
 #[test]
+fn donor_decimal_key_order_transfers_to_typed_greater() {
+    // Pinned v1 canonical_type_tests::test_decimal_key_ordering, p38/s10.
+    let ty = DecimalType::new(38, 10).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::Decimal(ty)),
+        field(2, LogicalType::Decimal(ty)),
+    ])
+    .unwrap();
+    let plan = Plan::project(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![Projection {
+            id: FieldId(3),
+            name: "gt".into(),
+            expr: Expr::Greater(
+                Box::new(Expr::Column(FieldId(1))),
+                Box::new(Expr::Column(FieldId(2))),
+            ),
+        }],
+    )
+    .unwrap();
+    let values = [
+        -1_000_000_000_000_000_000i128,
+        -100,
+        0,
+        100,
+        1_000_000_000_000_000_000,
+    ];
+    let expected = [
+        [false, false, false, false, false],
+        [true, false, false, false, false],
+        [true, true, false, false, false],
+        [true, true, true, false, false],
+        [true, true, true, true, false],
+    ];
+    for (i, left) in values.into_iter().enumerate() {
+        for (j, right) in values.into_iter().enumerate() {
+            let row = Row::new(
+                &schema,
+                vec![
+                    Value::Decimal(Decimal::new(ty, left).unwrap()),
+                    Value::Decimal(Decimal::new(ty, right).unwrap()),
+                ],
+            )
+            .unwrap();
+            let result = evaluate(
+                &plan,
+                &Sources::from([(RelationId(1), vec![(row, 1)])]),
+                ReferenceLimits {
+                    rows: 100,
+                    bytes: 1_000_000,
+                    work: 10_000_000,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                result,
+                BTreeMap::from([(
+                    Row::new(plan.schema(), vec![Value::Boolean(expected[i][j])]).unwrap(),
+                    1
+                )]),
+                "left={left}, right={right}"
+            );
+        }
+    }
+}
+#[test]
 fn mixed_descriptors_and_numeric_coercions_remain_rejected() {
     let a = DecimalType::new(8, 2).unwrap();
     let b = DecimalType::new(8, 1).unwrap();
