@@ -133,7 +133,7 @@ impl<'a> CountEngine<'a> {
             Node::Filter {
                 input: source,
                 predicate,
-            } if !allow_join && !sum_mode => {
+            } if !allow_join => {
                 let Node::Source(id) = source.node() else {
                     return Err(Error::UnsupportedPlan);
                 };
