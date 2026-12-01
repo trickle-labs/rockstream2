@@ -89,25 +89,41 @@ impl Expr {
 
 impl Drop for Expr {
     fn drop(&mut self) {
-        // Public expressions can be arbitrarily deep, even when validation rejects
-        // them. Take child boxes iteratively so rejection does not recurse on drop.
-        let mut pending = Vec::new();
-        let take_children = |expr: &mut Expr, pending: &mut Vec<Box<Expr>>| {
-            if let Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) =
-                expr
-            {
-                let branch =
-                    |e: &Expr| matches!(e, Expr::Add(..) | Expr::Equal(..) | Expr::Greater(..));
-                if !branch(left) && !branch(right) {
-                    return;
+        // Rotate the tree in place, reusing its boxes. Each iteration either
+        // moves a left branch to the root or destroys a node with a leaf left
+        // child. No recursion or allocation depends on caller-supplied depth.
+        fn children(expr: &mut Expr) -> Option<(&mut Box<Expr>, &mut Box<Expr>)> {
+            match expr {
+                Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
+                    Some((left, right))
                 }
-                pending.push(std::mem::replace(left, Box::new(Expr::Column(FieldId(0)))));
-                pending.push(std::mem::replace(right, Box::new(Expr::Column(FieldId(0)))));
+                _ => None,
             }
-        };
-        take_children(self, &mut pending);
-        while let Some(mut child) = pending.pop() {
-            take_children(&mut child, &mut pending);
+        }
+        fn branch(expr: &Expr) -> bool {
+            matches!(expr, Expr::Add(..) | Expr::Equal(..) | Expr::Greater(..))
+        }
+        loop {
+            let Some((left, right)) = children(self) else {
+                return;
+            };
+            let left_branch = branch(left);
+            if !left_branch && !branch(right) {
+                return;
+            }
+            let mut scratch = Expr::Column(FieldId(0));
+            if left_branch {
+                std::mem::swap(left.as_mut(), &mut scratch);
+                std::mem::swap(self, &mut scratch);
+                let (_, root_right) = children(self).expect("rotated branch");
+                let (old_left, _) = children(&mut scratch).expect("old branch");
+                std::mem::swap(root_right, old_left);
+                std::mem::swap(root_right.as_mut(), &mut scratch);
+            } else {
+                std::mem::swap(self, &mut scratch);
+                let (_, old_right) = children(&mut scratch).expect("old branch");
+                std::mem::swap(self, old_right.as_mut());
+            }
         }
     }
 }

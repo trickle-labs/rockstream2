@@ -550,6 +550,11 @@ fn deep_inputs_reject_without_stack_overflow() {
             ),
             Err(PlanError::ResourceLimit)
         );
+        let mut expr = Expr::Column(FieldId(1));
+        for _ in 0..100_000 {
+            expr = Expr::Add(Box::new(Expr::Column(FieldId(1))), Box::new(expr));
+        }
+        assert_eq!(Plan::filter(left(), expr), Err(PlanError::ResourceLimit));
         return;
     }
     let status = std::process::Command::new(std::env::current_exe().unwrap())
