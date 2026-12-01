@@ -359,6 +359,9 @@ dependencies = [
 [[package]]
 name = "rock-core"
 version = "0.1.0"
+dependencies = [
+ "arrow-buffer",
+]
 
 [[package]]
 name = "rock-engine"

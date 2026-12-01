@@ -1,5 +1,7 @@
 //! Shared logical values and identities for the in-memory semantic kernel.
 
+pub mod numeric;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelationId(pub u64);
 
