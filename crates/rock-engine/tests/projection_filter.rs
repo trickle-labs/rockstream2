@@ -392,3 +392,16 @@ fn evaluate(
         },
     )
 }
+
+#[test]
+fn union_all_is_rejected_until_incremental_execution_exists() {
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), schema()),
+        Plan::source(RelationId(2), schema()),
+    )
+    .unwrap();
+    assert!(matches!(
+        Engine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

@@ -1,0 +1,252 @@
+//! P1.2, #142: independent complete-bag UNION ALL cases; no execution or SQL.
+use rock_algebra::{EvaluationError, Plan, PlanError, ReferenceLimits, Sources, evaluate};
+use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use std::collections::BTreeMap;
+
+fn schema(id: u64, name: &str, nullable: bool, kind: LogicalType) -> Schema {
+    Schema::new(vec![Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: kind,
+        nullable,
+    }])
+    .unwrap()
+}
+fn limits() -> ReferenceLimits {
+    ReferenceLimits {
+        work: 1_000_000,
+        rows: 10_000,
+        bytes: 1_000_000,
+    }
+}
+fn row(schema: &Schema, value: Value) -> Row {
+    Row::new(schema, vec![value]).unwrap()
+}
+
+#[test]
+fn positional_types_nullability_and_field_identity_are_checked() {
+    let left = schema(1, "left", false, LogicalType::BigInt);
+    let right = schema(7, "right", true, LogicalType::BigInt);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), left.clone()),
+        Plan::source(RelationId(2), right),
+    )
+    .unwrap();
+    let field = &plan.schema().fields()[0];
+    assert_eq!(
+        (field.id, field.name.as_str(), field.nullable),
+        (FieldId(1), "left", true)
+    );
+    let text = schema(1, "left", false, LogicalType::BinaryUtf8V1);
+    assert_eq!(
+        Plan::union_all(
+            Plan::source(RelationId(1), left.clone()),
+            Plan::source(RelationId(2), text)
+        ),
+        Err(PlanError::IncompatibleUnion)
+    );
+    let empty = Schema::new(vec![]).unwrap();
+    assert_eq!(
+        Plan::union_all(
+            Plan::source(RelationId(1), left.clone()),
+            Plan::source(RelationId(2), empty)
+        ),
+        Err(PlanError::IncompatibleUnion)
+    );
+    let conflicting = schema(1, "other", false, LogicalType::BigInt);
+    assert_eq!(
+        Plan::union_all(
+            Plan::source(RelationId(1), left),
+            Plan::source(RelationId(1), conflicting)
+        ),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}
+
+#[test]
+fn independent_snapshots_preserve_duplicates_null_and_retractions() {
+    let left = schema(1, "a", false, LogicalType::BigInt);
+    let right = schema(2, "b", true, LogicalType::BigInt);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), left.clone()),
+        Plan::source(RelationId(2), right.clone()),
+    )
+    .unwrap();
+    let a = row(&left, Value::BigInt(3));
+    let b = row(&right, Value::BigInt(3));
+    let null = row(&right, Value::Null);
+    let snapshots = [
+        (
+            vec![(a.clone(), 2)],
+            vec![(b.clone(), 1), (null.clone(), 2)],
+            vec![(Value::BigInt(3), 3), (Value::Null, 2)],
+        ),
+        (
+            vec![(a, 1)],
+            vec![(null, 1)],
+            vec![(Value::BigInt(3), 1), (Value::Null, 1)],
+        ),
+        (vec![], vec![], vec![]),
+    ];
+    for (l, r, expected) in snapshots {
+        let sources = Sources::from([(RelationId(1), l), (RelationId(2), r)]);
+        let bag = expected
+            .into_iter()
+            .map(|(value, count)| (row(plan.schema(), value), count))
+            .collect();
+        assert_eq!(evaluate(&plan, &sources, limits()), Ok(bag));
+    }
+}
+
+#[test]
+fn self_union_doubles_and_zero_column_rows_are_counted() {
+    let schema = Schema::new(vec![]).unwrap();
+    let plan = Plan::union_all(
+        Plan::source(RelationId(9), schema.clone()),
+        Plan::source(RelationId(9), schema.clone()),
+    )
+    .unwrap();
+    let row = Row::new(&schema, vec![]).unwrap();
+    let sources = Sources::from([(RelationId(9), vec![(row.clone(), 3)])]);
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([(row, 6)]))
+    );
+}
+
+#[test]
+fn rejects_bad_sources_overflow_and_bounded_exhaustion() {
+    let s = schema(1, "a", true, LogicalType::BigInt);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), s.clone()),
+        Plan::source(RelationId(2), s.clone()),
+    )
+    .unwrap();
+    let a = row(&s, Value::BigInt(3));
+    let missing = Sources::from([(RelationId(1), vec![])]);
+    assert_eq!(
+        evaluate(&plan, &missing, limits()),
+        Err(EvaluationError::MissingSource(RelationId(2)))
+    );
+    let invalid = Sources::from([
+        (RelationId(1), vec![]),
+        (RelationId(2), vec![(a.clone(), -1)]),
+    ]);
+    assert_eq!(
+        evaluate(&plan, &invalid, limits()),
+        Err(EvaluationError::InvalidMultiplicity)
+    );
+    let overflow = Sources::from([
+        (RelationId(1), vec![(a.clone(), i64::MAX)]),
+        (RelationId(2), vec![(a.clone(), 1)]),
+    ]);
+    assert_eq!(
+        evaluate(&plan, &overflow, limits()),
+        Err(EvaluationError::Overflow)
+    );
+    let good = Sources::from([
+        (RelationId(1), vec![(a.clone(), 1)]),
+        (RelationId(2), vec![(a, 1)]),
+    ]);
+    assert_eq!(
+        evaluate(
+            &plan,
+            &good,
+            ReferenceLimits {
+                work: 0,
+                ..limits()
+            }
+        ),
+        Err(EvaluationError::WorkLimit)
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &good,
+            ReferenceLimits {
+                rows: 0,
+                ..limits()
+            }
+        ),
+        Err(EvaluationError::RowLimit)
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &good,
+            ReferenceLimits {
+                bytes: 0,
+                ..limits()
+            }
+        ),
+        Err(EvaluationError::ByteLimit)
+    );
+    assert_eq!(
+        evaluate(&plan, &good, limits())
+            .unwrap()
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+}
+
+#[test]
+fn binary_plan_depth_and_nested_source_identity_are_checked() {
+    let s = schema(1, "a", true, LogicalType::BigInt);
+    let mut nested = Plan::source(RelationId(1), s.clone());
+    for _ in 0..127 {
+        nested = Plan::union_all(nested, Plan::source(RelationId(1), s.clone())).unwrap();
+    }
+    assert_eq!(
+        Plan::union_all(nested, Plan::source(RelationId(1), s.clone())),
+        Err(PlanError::ResourceLimit)
+    );
+    let inner = Plan::union_all(
+        Plan::source(RelationId(1), s.clone()),
+        Plan::source(RelationId(2), s.clone()),
+    )
+    .unwrap();
+    let conflicting = schema(1, "other", true, LogicalType::BigInt);
+    assert_eq!(
+        Plan::union_all(inner, Plan::source(RelationId(2), conflicting)),
+        Err(PlanError::ConflictingSource(RelationId(2)))
+    );
+}
+
+#[test]
+fn both_branches_share_one_cumulative_budget() {
+    let s = schema(1, "a", true, LogicalType::BigInt);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), s.clone()),
+        Plan::source(RelationId(2), s.clone()),
+    )
+    .unwrap();
+    let item = row(&s, Value::BigInt(4));
+    let empty = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    let populated = Sources::from([
+        (RelationId(1), vec![]),
+        (RelationId(2), vec![(item.clone(), 1)]),
+    ]);
+    let low_rows = ReferenceLimits {
+        rows: 0,
+        ..limits()
+    };
+    assert_eq!(evaluate(&plan, &empty, low_rows), Ok(BTreeMap::new()));
+    assert_eq!(
+        evaluate(&plan, &populated, low_rows),
+        Err(EvaluationError::RowLimit)
+    );
+    let both = Sources::from([
+        (RelationId(1), vec![(item.clone(), 1)]),
+        (RelationId(2), vec![(item, 1)]),
+    ]);
+    let two_rows = ReferenceLimits {
+        rows: 2,
+        ..limits()
+    };
+    assert_eq!(
+        evaluate(&plan, &both, two_rows),
+        Err(EvaluationError::RowLimit)
+    );
+}
