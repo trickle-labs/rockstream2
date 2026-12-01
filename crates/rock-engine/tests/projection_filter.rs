@@ -224,7 +224,7 @@ fn state_and_work_exhaustion_leave_the_epoch_retryable() {
         &[(result(3), 1)]
     );
 
-    bounds.work = 1;
+    bounds.work = 20;
     let mut engine = Engine::new(&plan, bounds).unwrap();
     assert_eq!(
         engine.apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)]),
@@ -286,18 +286,10 @@ fn deep_expression_exhaustion_rejects_and_empty_epoch_can_retry() {
         }],
     )
     .unwrap();
-    let mut engine = Engine::new(&plan, limits()).unwrap();
-    assert_eq!(
-        engine.apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)]),
+    assert!(matches!(
+        Engine::new(&plan, limits()),
         Err(Error::WorkLimit)
-    );
-    assert_eq!(engine.epoch(), Epoch(0));
-    assert!(
-        engine
-            .apply(Epoch(0), RelationId(1), &[])
-            .unwrap()
-            .is_empty()
-    );
+    ));
 }
 
 #[test]
@@ -316,4 +308,38 @@ fn a_cancelled_overflowing_row_is_not_evaluated() {
             .is_empty()
     );
     assert_eq!(engine.epoch(), Epoch(1));
+}
+
+#[test]
+fn retained_plan_allocations_are_admitted() {
+    let mut large_name = String::with_capacity(10_000);
+    large_name.push('x');
+    let large_schema = rock_core::Schema::new(vec![Field {
+        id: FieldId(1),
+        name: large_name,
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let plan = Plan::source(RelationId(1), large_schema);
+    let mut bounds = limits();
+    bounds.bytes = 5_000;
+    assert!(matches!(Engine::new(&plan, bounds), Err(Error::ByteLimit)));
+
+    let mut large_literal = String::with_capacity(10_000);
+    large_literal.push('x');
+    let input = Plan::source(RelationId(1), schema());
+    let plan = Plan::project(
+        input,
+        vec![Projection {
+            id: FieldId(3),
+            name: "value".into(),
+            expr: Expr::Literal {
+                value: Value::Text(large_literal),
+                data_type: LogicalType::BinaryUtf8V1,
+            },
+        }],
+    )
+    .unwrap();
+    assert!(matches!(Engine::new(&plan, bounds), Err(Error::ByteLimit)));
 }
