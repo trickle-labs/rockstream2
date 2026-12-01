@@ -192,14 +192,6 @@ pub enum Node {
     },
 }
 
-fn source_or_filtered_source(plan: &Plan) -> bool {
-    match plan.node() {
-        Node::Source(_) => true,
-        Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
-        _ => false,
-    }
-}
-
 impl Plan {
     pub fn source(id: RelationId, schema: Schema) -> Self {
         Self {
@@ -317,7 +309,7 @@ impl Plan {
         })
     }
 
-    /// Direct-source BIGINT SUM. Empty and all-NULL groups produce NULL.
+    /// BIGINT SUM over a source, filtered source, or direct-source join.
     pub fn sum_bigint(
         input: Self,
         groups: Vec<FieldId>,
@@ -328,7 +320,7 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !source_or_filtered_source(&input) {
+        if !sum_input(&input) {
             return Err(PlanError::WrongExpressionType);
         }
         if Expr::Column(field).descriptor(&input.schema)?.0 != LogicalType::BigInt {
@@ -388,7 +380,7 @@ impl Plan {
         })
     }
 
-    /// Direct-source homogeneous DECIMAL SUM with an exact scaled result.
+    /// Homogeneous DECIMAL SUM over a source, filtered source, or direct-source join.
     pub fn sum_decimal(
         input: Self,
         groups: Vec<FieldId>,
@@ -399,7 +391,7 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !source_or_filtered_source(&input) {
+        if !sum_input(&input) {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(
@@ -533,6 +525,17 @@ impl Plan {
     }
     pub fn node(&self) -> &Node {
         &self.node
+    }
+}
+
+fn sum_input(input: &Plan) -> bool {
+    match input.node() {
+        Node::Source(_) => true,
+        Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+        Node::InnerJoin { left, right, .. } => {
+            matches!(left.node(), Node::Source(_)) && matches!(right.node(), Node::Source(_))
+        }
+        _ => false,
     }
 }
 
