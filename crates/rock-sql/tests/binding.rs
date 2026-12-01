@@ -333,6 +333,40 @@ fn narrow_integer_sql_binding_is_explicitly_unsupported() {
         ])
         .unwrap();
         assert!(bind("SELECT SUM(v) FROM t", "t", RelationId(1), with_bigint).is_ok());
+        let decimal_type = rock_core::decimal::DecimalType::new(8, 2).unwrap();
+        let with_decimal = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::Decimal(decimal_type),
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let plan = bind(
+            "SELECT SUM(v) FROM t",
+            "t",
+            RelationId(1),
+            with_decimal.clone(),
+        )
+        .unwrap();
+        let value = rock_core::decimal::Decimal::new(decimal_type, 123).unwrap();
+        let input = Row::new(&with_decimal, vec![Value::Null, Value::Decimal(value)]).unwrap();
+        let bag = evaluate(&plan, &BTreeMap::from([(RelationId(1), vec![(input, 2)])])).unwrap();
+        assert_eq!(bag.len(), 1);
+        let (result, weight) = bag.iter().next().unwrap();
+        assert_eq!(*weight, 1);
+        let [Value::Numeric(value)] = result.values() else {
+            panic!("expected NUMERIC")
+        };
+        assert_eq!(value.to_string(), "2.46");
+        assert_eq!(value.scale(), 2);
     }
 }
 
