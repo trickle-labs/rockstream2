@@ -486,6 +486,12 @@ fn join_column<'a>(expr: &SqlExpr, columns: &'a [JoinColumn]) -> Result<&'a Join
     if matches.next().is_some() {
         return Err(BindError::AmbiguousField(name));
     }
+    if matches!(
+        result.data_type,
+        LogicalType::SmallInt | LogicalType::Integer
+    ) {
+        return Err(BindError::Unsupported);
+    }
     Ok(result)
 }
 
