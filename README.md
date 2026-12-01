@@ -69,9 +69,11 @@ Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 001
 | **G3a** | First public single-node preview | `LEFT OUTER JOIN`, `DISTINCT`, semi/anti joins, delete-safe `MIN`/`MAX`, online view lifecycle, PostgreSQL CDC and resumable subscriptions; Kafka source/sink independently qualifies when selected |
 | **G3b-S/F/I/P** | Independently qualified IVM capabilities | Same-group/cadence sharing; eligible factorization; independent schedules with arbitrary-cut MVCC and online isolation; evidence-triggered depth-one pipelining. Measure each selected capability and combination |
 | **G4** | Distributed preview | Multi-node execution, reader leases and grace-window GC, independent serving pools, cross-domain imports, distributed suspension/wake, optional Embedded OpenRaft |
-| **G5** | Independent | `FULL OUTER JOIN`, Top-K, windows, temporal SQL, bounded recursion, broader F-IVM and cost advisory graduate individually |
+| **G5** | Independent | `FULL OUTER JOIN`, Top-K, windows, temporal SQL, full recursive SQL (P5.5a–f), broader F-IVM and cost advisory graduate individually |
 | **G6-S** | Single-node Object-Native production on Kubernetes | After G3a plus selected capabilities; full applicable security, resource, backup/restore, upgrade/rollback, eligible suspension, 72-hour soak and two-partner economic evidence; no mandatory G4 |
 | **G6-D** | Distributed production on Kubernetes | After G4 plus selected capabilities; the same production contract applied to the distributed topology and advertised guarantees |
+
+**Committed future capability:** [full PostgreSQL-compatible read-only recursive SQL](docs/adr/0017-full-recursive-sql.md), including durable recursive materialized views under inserts, updates and deletes. G1 and the initial G2/G3a path remain unchanged; restricted recursive subsets are intermediate gates, and initial production profiles may qualify without claiming full recursion.
 
 **Interface direction:** prioritize SQL/pgwire, the single-binary CLI and core diagnostics in G2, then PostgreSQL CDC and resumable subscriptions in G3a. Qualify native Arrow Flight SQL with upstream ADBC drivers independently after G2, without requiring distribution or a proprietary driver. See the [interface priorities](docs/reference/sql-and-apis.md#interface-priorities) and [adapter work item](docs/planning/implementation-plan.md#independently-qualified-client-adapters). All remain planned.
 
