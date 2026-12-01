@@ -251,6 +251,14 @@ fn unsupported_shapes_remain_closed() {
         },
     )
     .unwrap();
+    let filtered = Plan::filter(
+        filtered,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
     assert_eq!(
         Plan::avg_bigint(filtered, vec![], FieldId(2), FieldId(3), "avg".into()),
         Err(PlanError::WrongExpressionType)
