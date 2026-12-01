@@ -181,6 +181,11 @@ fn grouped_reordered_repeated_keys_preserve_nulls_and_retractions() {
 }
 #[test]
 fn rejects_key_dropping_computation_filter_and_wrong_engine() {
+    let p = Plan::project(sum(false), vec![]).unwrap();
+    assert!(matches!(
+        SumEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
     let p = projection(sum(true), &[3]);
     assert!(matches!(
         SumEngine::new(&p, limits()),
