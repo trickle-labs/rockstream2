@@ -92,7 +92,7 @@ fn projection_filter_emits_complete_epoch_changes_and_retries_after_error() {
         (row(4, Some(1)), 1),
     ];
     let delta = engine.apply(Epoch(0), RelationId(1), &first).unwrap();
-    assert_eq!(delta, &[(result(3), 3)]);
+    assert_eq!(delta, &vec![(result(3), 3)]);
     apply_delta(&mut observed, delta);
     for (row, count) in first {
         source.insert(row, count);
@@ -105,7 +105,7 @@ fn projection_filter_emits_complete_epoch_changes_and_retries_after_error() {
 
     let second = vec![(row(1, Some(2)), -1), (row(5, Some(5)), 1)];
     let delta = engine.apply(Epoch(1), RelationId(1), &second).unwrap();
-    assert_eq!(delta, &[(result(3), -1), (result(6), 1)]);
+    assert_eq!(delta, &vec![(result(3), -1), (result(6), 1)]);
     apply_delta(&mut observed, delta);
     source.insert(row(1, Some(2)), 1);
     source.insert(row(5, Some(5)), 1);
@@ -122,13 +122,13 @@ fn projection_filter_emits_complete_epoch_changes_and_retries_after_error() {
     );
     assert_eq!(engine.epoch(), Epoch(2));
     assert_eq!(
-        engine.apply(Epoch(2), RelationId(1), &[(row(99, Some(2)), -1)]),
+        engine.apply(Epoch(2), RelationId(1), &vec![(row(99, Some(2)), -1)]),
         Err(Error::InvalidMultiplicity)
     );
     let delta = engine
-        .apply(Epoch(2), RelationId(1), &[(row(6, Some(6)), 1)])
+        .apply(Epoch(2), RelationId(1), &vec![(row(6, Some(6)), 1)])
         .unwrap();
-    assert_eq!(delta, &[(result(7), 1)]);
+    assert_eq!(delta, &vec![(result(7), 1)]);
     apply_delta(&mut observed, delta);
     source.insert(row(6, Some(6)), 1);
     let sources = Sources::from([(
@@ -138,7 +138,7 @@ fn projection_filter_emits_complete_epoch_changes_and_retries_after_error() {
     assert_eq!(observed, evaluate(&plan, &sources).unwrap());
     assert!(
         engine
-            .apply(Epoch(3), RelationId(1), &[])
+            .apply(Epoch(3), RelationId(1), &vec![])
             .unwrap()
             .is_empty()
     );
@@ -152,17 +152,17 @@ fn rejects_budgets_and_wrong_epoch_without_advancing() {
     tight.output_rows = 0;
     let mut engine = Engine::new(&plan, tight).unwrap();
     assert_eq!(
-        engine.apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)]),
+        engine.apply(Epoch(0), RelationId(1), &vec![(row(1, Some(2)), 1)]),
         Err(Error::OutputLimit)
     );
     assert_eq!(engine.epoch(), Epoch(0));
     assert_eq!(
-        engine.apply(Epoch(1), RelationId(1), &[]),
+        engine.apply(Epoch(1), RelationId(1), &vec![]),
         Err(Error::WrongEpoch)
     );
     assert!(
         engine
-            .apply(Epoch(0), RelationId(1), &[(row(1, None), 1)])
+            .apply(Epoch(0), RelationId(1), &vec![(row(1, None), 1)])
             .unwrap()
             .is_empty()
     );
@@ -179,26 +179,26 @@ fn consolidated_input_and_output_overflow_rejection_are_atomic() {
             .apply(
                 Epoch(0),
                 RelationId(1),
-                &[
+                &vec![
                     (item.clone(), i64::MAX),
                     (item.clone(), 1),
                     (item.clone(), -1)
                 ]
             )
             .unwrap(),
-        &[(result(3), i64::MAX)]
+        &vec![(result(3), i64::MAX)]
     );
     let other = row(2, Some(2));
     assert_eq!(
-        engine.apply(Epoch(1), RelationId(1), &[(other.clone(), 1)]),
+        engine.apply(Epoch(1), RelationId(1), &vec![(other.clone(), 1)]),
         Err(Error::Overflow)
     );
     assert_eq!(engine.epoch(), Epoch(1));
     assert_eq!(
         engine
-            .apply(Epoch(1), RelationId(1), &[(item, -1), (other, 1)])
+            .apply(Epoch(1), RelationId(1), &vec![(item, -1), (other, 1)])
             .unwrap(),
-        &[]
+        &vec![]
     );
 }
 
@@ -212,28 +212,28 @@ fn state_and_work_exhaustion_leave_the_epoch_retryable() {
         engine.apply(
             Epoch(0),
             RelationId(1),
-            &[(row(1, Some(2)), 1), (row(2, Some(2)), 1)]
+            &vec![(row(1, Some(2)), 1), (row(2, Some(2)), 1)]
         ),
         Err(Error::StateLimit)
     );
     assert_eq!(engine.epoch(), Epoch(0));
     assert_eq!(
         engine
-            .apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)])
+            .apply(Epoch(0), RelationId(1), &vec![(row(1, Some(2)), 1)])
             .unwrap(),
-        &[(result(3), 1)]
+        &vec![(result(3), 1)]
     );
 
     bounds.work = 20;
     let mut engine = Engine::new(&plan, bounds).unwrap();
     assert_eq!(
-        engine.apply(Epoch(0), RelationId(1), &[(row(1, Some(2)), 1)]),
+        engine.apply(Epoch(0), RelationId(1), &vec![(row(1, Some(2)), 1)]),
         Err(Error::WorkLimit)
     );
     assert_eq!(engine.epoch(), Epoch(0));
     assert!(
         engine
-            .apply(Epoch(0), RelationId(1), &[])
+            .apply(Epoch(0), RelationId(1), &vec![])
             .unwrap()
             .is_empty()
     );
@@ -249,7 +249,7 @@ fn oversized_text_is_rejected_before_state_change() {
     let mut engine = Engine::new(&plan, bounds).unwrap();
     let large = Row::new(&text_schema, vec![Value::Text("x".repeat(10_000))]).unwrap();
     assert_eq!(
-        engine.apply(Epoch(0), RelationId(2), &[(large, 1)]),
+        engine.apply(Epoch(0), RelationId(2), &vec![(large, 1)]),
         Err(Error::ByteLimit)
     );
     assert_eq!(engine.epoch(), Epoch(0));
@@ -257,16 +257,16 @@ fn oversized_text_is_rejected_before_state_change() {
     overallocated.push('x');
     let large_backing = Row::new(&text_schema, vec![Value::Text(overallocated)]).unwrap();
     assert_eq!(
-        engine.apply(Epoch(0), RelationId(2), &[(large_backing, 1)]),
+        engine.apply(Epoch(0), RelationId(2), &vec![(large_backing, 1)]),
         Err(Error::ByteLimit)
     );
     assert_eq!(engine.epoch(), Epoch(0));
     let small = Row::new(&text_schema, vec![Value::Text("x".into())]).unwrap();
     assert_eq!(
         engine
-            .apply(Epoch(0), RelationId(2), &[(small.clone(), 1)])
+            .apply(Epoch(0), RelationId(2), &vec![(small.clone(), 1)])
             .unwrap(),
-        &[(small, 1)]
+        &vec![(small, 1)]
     );
 }
 
@@ -302,7 +302,7 @@ fn a_cancelled_overflowing_row_is_not_evaluated() {
             .apply(
                 Epoch(0),
                 RelationId(1),
-                &[(overflowing.clone(), 1), (overflowing, -1)]
+                &vec![(overflowing.clone(), 1), (overflowing, -1)]
             )
             .unwrap()
             .is_empty()
@@ -342,4 +342,25 @@ fn retained_plan_allocations_are_admitted() {
     )
     .unwrap();
     assert!(matches!(Engine::new(&plan, bounds), Err(Error::ByteLimit)));
+}
+
+#[test]
+fn oversized_input_vec_capacity_is_charged() {
+    let plan = plan();
+    let mut bounds = limits();
+    bounds.bytes = 5_000;
+    let mut engine = Engine::new(&plan, bounds).unwrap();
+    let mut input = Vec::with_capacity(10_000);
+    input.push((row(1, Some(2)), 1));
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &input),
+        Err(Error::ByteLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(row(1, Some(2)), 1)])
+            .unwrap(),
+        &[(result(3), 1)]
+    );
 }

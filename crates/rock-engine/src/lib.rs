@@ -164,11 +164,13 @@ impl<'a> Engine<'a> {
     }
 
     /// Complete one source epoch. Rejection leaves input, result and epoch unchanged.
+    /// The full input Vec capacity is admitted, and the engine retains no input borrow.
+    #[allow(clippy::ptr_arg)]
     pub fn apply(
         &mut self,
         epoch: Epoch,
         source: RelationId,
-        changes: &[(Row, i64)],
+        changes: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
         if source != self.source {
             return Err(Error::WrongSource);
@@ -509,7 +511,8 @@ struct Budget {
 }
 
 impl Budget {
-    fn new(engine: &Engine<'_>, changes: &[(Row, i64)]) -> Result<Self, Error> {
+    #[allow(clippy::ptr_arg)]
+    fn new(engine: &Engine<'_>, changes: &Vec<(Row, i64)>) -> Result<Self, Error> {
         let mut budget = Self {
             remaining_bytes: engine.limits.bytes,
             remaining_work: engine.limits.work,
@@ -537,7 +540,7 @@ impl Budget {
         )?;
         budget.bytes(
             changes
-                .len()
+                .capacity()
                 .checked_mul(size_of::<(Row, i64)>())
                 .ok_or(Error::ByteLimit)?,
         )?;
@@ -663,14 +666,14 @@ mod tests {
         let mut engine = Engine::new(&plan, limits).unwrap();
         assert_eq!(
             engine
-                .apply(Epoch(0), RelationId(1), &[(row, 1)])
+                .apply(Epoch(0), RelationId(1), &vec![(row, 1)])
                 .unwrap()
                 .len(),
             1
         );
         engine.limits.work = 1;
         assert_eq!(
-            engine.apply(Epoch(1), RelationId(1), &[]),
+            engine.apply(Epoch(1), RelationId(1), &vec![]),
             Err(Error::WorkLimit)
         );
         assert_eq!(engine.epoch(), Epoch(1));
@@ -678,7 +681,7 @@ mod tests {
         engine.limits.work = limits.work;
         assert!(
             engine
-                .apply(Epoch(1), RelationId(1), &[])
+                .apply(Epoch(1), RelationId(1), &vec![])
                 .unwrap()
                 .is_empty()
         );
