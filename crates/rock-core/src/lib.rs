@@ -3,6 +3,8 @@
 pub mod decimal;
 pub mod numeric;
 
+use decimal::{Decimal, DecimalType};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct RelationId(pub u64);
 
@@ -24,6 +26,7 @@ impl Epoch {
 pub enum LogicalType {
     Boolean,
     BigInt,
+    Decimal(DecimalType),
     BinaryUtf8V1,
 }
 
@@ -72,6 +75,7 @@ pub enum Value {
     Null,
     Boolean(bool),
     BigInt(i64),
+    Decimal(Decimal),
     Text(String),
 }
 
@@ -109,6 +113,7 @@ impl Row {
                 Value::Null => return Err(RowError::UnexpectedNull(field.id)),
                 Value::Boolean(_) => LogicalType::Boolean,
                 Value::BigInt(_) => LogicalType::BigInt,
+                Value::Decimal(value) => LogicalType::Decimal(value.data_type()),
                 Value::Text(_) => LogicalType::BinaryUtf8V1,
             };
             if field.data_type != actual {

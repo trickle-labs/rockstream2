@@ -52,6 +52,53 @@ fn expected(plan: &Plan, values: Vec<Value>) -> Row {
 }
 
 #[test]
+fn decimal_groups_and_counted_values_preserve_nulls_and_weights() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(3, 5).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "x".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let decimal = |coefficient| Value::Decimal(Decimal::new(ty, coefficient).unwrap());
+    let row = |group, value| Row::new(&schema, vec![group, value]).unwrap();
+    let plan = Plan::count(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![FieldId(1)],
+        Some(Expr::Column(FieldId(2))),
+        FieldId(3),
+        "n".into(),
+    )
+    .unwrap();
+    let sources = Sources::from([(
+        RelationId(1),
+        vec![
+            (row(decimal(12), decimal(-3)), 2),
+            (row(decimal(12), Value::Null), 3),
+            (row(Value::Null, Value::Null), 4),
+            (row(Value::Null, decimal(7)), 1),
+        ],
+    )]);
+    assert_eq!(
+        evaluate(&plan, &sources, limits()),
+        Ok(BTreeMap::from([
+            (expected(&plan, vec![decimal(12), Value::BigInt(2)]), 1),
+            (expected(&plan, vec![Value::Null, Value::BigInt(1)]), 1),
+        ]))
+    );
+}
+
+#[test]
 fn empty_and_all_null_have_distinct_grouped_and_ungrouped_results() {
     let empty = Sources::from([(RelationId(1), vec![])]);
     for expr in [None, Some(Expr::Column(FieldId(2)))] {
