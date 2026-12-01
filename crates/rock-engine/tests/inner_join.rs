@@ -606,3 +606,30 @@ fn renamed_join_inputs_preserve_source_identity_and_atomic_epochs() {
         &[(expected, 1)]
     );
 }
+
+#[test]
+fn row_limit_covers_left_insert_before_right_removal() {
+    let plan = plan();
+    let left = row(&schema(1, 2), Some(7), 10);
+    let right = row(&schema(3, 4), Some(7), 20);
+    let mut bounds = limits();
+    bounds.state_rows = 1;
+    let mut engine = JoinEngine::new(&plan, bounds).unwrap();
+    assert!(
+        engine
+            .apply(Epoch(0), &vec![], &vec![(right.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(left, 1)], &vec![(right.clone(), -1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert!(
+        engine
+            .apply(Epoch(1), &vec![], &vec![(right, -1)])
+            .unwrap()
+            .is_empty()
+    );
+}
