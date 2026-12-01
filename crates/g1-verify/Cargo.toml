@@ -1,0 +1,21 @@
+[package]
+name = "g1-verify"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dev-dependencies]
+rock-core = { path = "../rock-core" }
+rock-algebra = { path = "../rock-algebra" }
+rock-engine = { path = "../rock-engine" }
+rock-sql = { path = "../rock-sql" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+
+[[example]]
+name = "projection"
+test = true
