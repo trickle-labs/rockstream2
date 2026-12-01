@@ -242,7 +242,7 @@ fn count_expression_plan_work_limit_rejects_and_same_epoch_retry_succeeds() {
     );
 }
 #[test]
-fn join_count_expressions_remain_explicitly_unsupported() {
+fn join_count_expressions_are_admitted() {
     let right_schema = Schema::new(vec![Field {
         id: FieldId(5),
         name: "id".into(),
@@ -257,8 +257,9 @@ fn join_count_expressions_remain_explicitly_unsupported() {
     )
     .unwrap();
     let p = Plan::count(join, vec![], Some(added()), FieldId(6), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let engine = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        engine.output(),
+        &[(Row::new(p.schema(), vec![Value::BigInt(0)]).unwrap(), 1)]
+    );
 }

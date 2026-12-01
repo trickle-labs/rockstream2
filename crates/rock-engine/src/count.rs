@@ -217,11 +217,10 @@ impl<'a> CountEngine<'a> {
                 budget.work(input.schema().fields().len())?;
                 (Some(field_index(input.schema(), *id)), None)
             }
-            (None, Some(expr)) if !allow_join => {
+            (None, Some(expr)) => {
                 inspect_expr(expr, &mut budget, 0)?;
                 (None, Some(expr))
             }
-            _ => return Err(Error::UnsupportedPlan),
         };
         let sum_scale = if sum_mode {
             match input.schema().fields()[counted.expect("sum field")].data_type {
@@ -570,10 +569,13 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(*weight))
                 .ok_or(Error::Overflow)?;
-            if self
-                .counted
-                .is_none_or(|column| row.values()[column] != Value::Null)
-            {
+            let non_null = if let Some(expr) = self.count_expr {
+                expression(expr, self.schema, row, budget, 0)? != Value::Null
+            } else {
+                self.counted
+                    .is_none_or(|column| row.values()[column] != Value::Null)
+            };
+            if non_null {
                 groups[i].count = groups[i]
                     .count
                     .checked_add(i128::from(*weight))
