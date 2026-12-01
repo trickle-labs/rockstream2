@@ -105,6 +105,11 @@ fn transcript() -> Vec<String> {
                 Err(Error::Overflow)
             );
             assert_eq!(engine.epoch(), Epoch(2));
+            assert_eq!(
+                engine.apply(Epoch(2), RelationId(1), &vec![(row("X", Some(9)), -1)]),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert_eq!(engine.epoch(), Epoch(2));
         }
         for (row, weight) in engine
             .apply(Epoch(epoch as u64), RelationId(1), change)
@@ -185,6 +190,40 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejected_epoch_does_not_leave_result_state() {
+        let plan = bind(QUERY, "orders", RelationId(1), schema()).unwrap();
+        let mut engine = Engine::new(
+            &plan,
+            Limits {
+                input_rows: 4,
+                state_rows: 4,
+                output_rows: 4,
+                bytes: 100_000,
+                work: 100_000,
+            },
+        )
+        .unwrap();
+        let a = row("A", Some(2));
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), i64::MAX - 1)])
+            .unwrap();
+        let bad = vec![(a.clone(), 1), (row("Y", Some(i64::MAX)), 1)];
+        assert_eq!(
+            engine.apply(Epoch(1), RelationId(1), &bad),
+            Err(Error::Overflow)
+        );
+        let delta = engine
+            .apply(Epoch(1), RelationId(1), &vec![(a, 1)])
+            .unwrap();
+        let expected = Row::new(
+            plan.schema(),
+            vec![Value::Text("A".into()), Value::BigInt(3)],
+        )
+        .unwrap();
+        assert_eq!(delta, &[(expected, 1)]);
+    }
 
     #[test]
     fn sql_to_engine_transcript() {

@@ -64,7 +64,7 @@ print('PostgreSQL W1-G complete-cut comparisons passed')
 # Run the bound SQL through the engine and compare its emitted changes at each
 # complete cut with the original SQL independently replayed in PostgreSQL.
 observed = subprocess.run(
-    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify'],
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'projection'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
 if len(observed) != 6:
