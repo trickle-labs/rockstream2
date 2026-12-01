@@ -154,6 +154,7 @@ impl<'a> Engine<'a> {
                 | Node::Count { .. }
                 | Node::SumBigInt { .. }
                 | Node::SumDecimal { .. }
+                | Node::CountSumDecimal { .. }
                 | Node::AvgBigInt { .. } => {
                     return Err(Error::UnsupportedPlan);
                 }
@@ -384,6 +385,14 @@ fn commit(entries: &mut Vec<Entry>, changes: Vec<Change>) {
 }
 
 fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Error> {
+    consolidate_with_representation(changes, budget, false)
+}
+
+fn consolidate_with_representation(
+    changes: &mut Vec<Change>,
+    budget: &mut Budget,
+    representation: bool,
+) -> Result<(), Error> {
     // Sort work is charged independently of values and unrelated retained state.
     let n = changes.len();
     let comparisons_and_shifts = n.checked_mul(n).ok_or(Error::WorkLimit)?;
@@ -417,16 +426,40 @@ fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Err
             .and_then(|work| work.checked_mul(4))
             .ok_or(Error::WorkLimit)?,
     )?;
+    if representation {
+        let max_fields = changes
+            .iter()
+            .map(|c| c.row.values().len())
+            .max()
+            .unwrap_or(0);
+        let extra = max_fields
+            .checked_mul(2 * size_of::<Value>())
+            .and_then(|v| v.checked_add(1))
+            .ok_or(Error::WorkLimit)?;
+        budget.work(
+            comparisons_and_shifts
+                .checked_mul(extra)
+                .and_then(|v| v.checked_mul(4))
+                .ok_or(Error::WorkLimit)?,
+        )?;
+    }
+    let compare = |a: &Row, b: &Row| {
+        if representation {
+            avg::representation_cmp(a, b)
+        } else {
+            a.cmp(b)
+        }
+    };
     for index in 1..changes.len() {
         let mut position = index;
-        while position > 0 && changes[position].row < changes[position - 1].row {
+        while position > 0 && compare(&changes[position].row, &changes[position - 1].row).is_lt() {
             changes.swap(position, position - 1);
             position -= 1;
         }
     }
     let mut index = 0;
     while index + 1 < changes.len() {
-        if changes[index].row == changes[index + 1].row {
+        if compare(&changes[index].row, &changes[index + 1].row).is_eq() {
             let other = changes.remove(index + 1);
             changes[index].weight = changes[index]
                 .weight
@@ -448,6 +481,7 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
         | Node::Count { .. }
         | Node::SumBigInt { .. }
         | Node::SumDecimal { .. }
+        | Node::CountSumDecimal { .. }
         | Node::AvgBigInt { .. } => {
             unreachable!("aggregate and UNION ALL plans are rejected during construction")
         }
@@ -523,16 +557,17 @@ fn value(schema: &Schema, row: &Row, id: FieldId, budget: &mut Budget) -> Result
 }
 
 fn clone_value(value: &Value, budget: &mut Budget) -> Result<Value, Error> {
-    if let Value::Text(text) = value {
-        budget.bytes(text.capacity())?;
-        budget.work(text.capacity().checked_mul(2).ok_or(Error::WorkLimit)?)?;
-        let copied = text.clone();
-        let extra = copied.capacity().saturating_sub(text.capacity());
-        budget.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
-        budget.bytes(extra)?;
-        return Ok(Value::Text(copied));
-    }
-    Ok(value.clone())
+    let bytes = value.allocated_bytes().ok_or(Error::ByteLimit)?;
+    budget.bytes(bytes)?;
+    budget.work(bytes.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+    let copied = value.try_clone().map_err(|_| Error::Allocation)?;
+    let extra = copied
+        .allocated_bytes()
+        .ok_or(Error::ByteLimit)?
+        .saturating_sub(bytes);
+    budget.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
+    budget.bytes(extra)?;
+    Ok(copied)
 }
 
 struct Budget {
@@ -614,7 +649,7 @@ impl Budget {
         let bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
         self.work(bytes.checked_mul(2).ok_or(Error::WorkLimit)?)?;
         self.bytes(bytes)?;
-        let copied = row.clone();
+        let copied = row.try_clone().map_err(|_| Error::Allocation)?;
         let actual = copied.allocated_bytes().ok_or(Error::ByteLimit)?;
         let extra = actual.saturating_sub(bytes);
         self.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
@@ -684,6 +719,75 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_value_and_row_copy_admit_backing_before_clone() {
+        use rock_core::{Field, LogicalType, scaled_numeric::ScaledNumeric};
+        let mut limbs = vec![0; 112];
+        limbs[0] = 1;
+        limbs[111] = 1;
+        let value = Value::Numeric(ScaledNumeric::try_from_limbs(&limbs, false, 999).unwrap());
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = Row::new(&schema, vec![value.try_clone().unwrap()]).unwrap();
+        let value_bytes = value.allocated_bytes().unwrap();
+        let row_bytes = row.allocated_bytes().unwrap();
+        let mut limited = Budget {
+            remaining_bytes: value_bytes - 1,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(clone_value(&value, &mut limited), Err(Error::ByteLimit));
+        let mut limited = Budget {
+            remaining_bytes: row_bytes - 1,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(limited.copy_row(&row), Err(Error::ByteLimit));
+        let mut sufficient = Budget {
+            remaining_bytes: value_bytes + row_bytes + 8192,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(clone_value(&value, &mut sufficient).unwrap(), value);
+        assert_eq!(sufficient.copy_row(&row).unwrap(), row);
+    }
+
+    #[test]
+    fn representation_consolidation_requires_tie_break_work() {
+        use rock_core::{Field, LogicalType, NumericInteger, scaled_numeric::ScaledNumeric};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "a".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = Row::new(
+            &schema,
+            vec![Value::Numeric(
+                ScaledNumeric::new(NumericInteger::from(1), 0).unwrap(),
+            )],
+        )
+        .unwrap();
+        let changes = vec![Change { row, weight: 1 }];
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        consolidate(&mut changes.clone(), &mut budget).unwrap();
+        let ordinary = usize::MAX - budget.remaining_work;
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: ordinary,
+        };
+        assert_eq!(
+            consolidate_with_representation(&mut changes.clone(), &mut budget, true),
+            Err(Error::WorkLimit)
+        );
+    }
 
     #[test]
     fn vector_growth_is_admitted_before_allocation() {

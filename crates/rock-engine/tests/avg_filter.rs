@@ -77,7 +77,7 @@ fn filtered_avg_retains_excluded_rows_and_retries() {
     let value = changes
         .iter()
         .find_map(|(row, weight)| match row.values() {
-            [Value::Numeric(value)] if weight == 1 => Some(*value),
+            [Value::Numeric(value)] if weight == 1 => Some(value.clone()),
             _ => None,
         })
         .unwrap();
@@ -182,7 +182,7 @@ fn filter_error_does_not_publish_an_avg_epoch() {
     let value = changes
         .iter()
         .find_map(|(row, weight)| match row.values() {
-            [Value::Numeric(value)] if weight == 1 => Some(*value),
+            [Value::Numeric(value)] if weight == 1 => Some(value.clone()),
             _ => None,
         })
         .unwrap();
@@ -300,4 +300,105 @@ fn filtered_avg_preserves_scale_only_changes_after_failed_predicate() {
         [Value::Numeric(value)] => weight == -1 && value.to_string() == "1.0001000000000000",
         _ => false,
     }));
+}
+
+#[test]
+fn filtered_collapsed_avg_validates_excluded_rows_and_consolidates() {
+    use rock_algebra::Projection;
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let row = |g: Option<i64>, v: Option<i64>| {
+        Row::new(
+            &schema,
+            vec![
+                g.map_or(Value::Null, Value::BigInt),
+                v.map_or(Value::Null, Value::BigInt),
+            ],
+        )
+        .unwrap()
+    };
+    let source = Plan::source(RelationId(1), schema.clone());
+    let filter = Plan::filter(
+        source,
+        Expr::Greater(
+            Box::new(Expr::Column(FieldId(1))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        ),
+    )
+    .unwrap();
+    let avg = Plan::avg_bigint(
+        filter,
+        vec![FieldId(1)],
+        FieldId(2),
+        FieldId(3),
+        "avg".into(),
+    )
+    .unwrap();
+    let plan = Plan::project(
+        avg,
+        vec![Projection {
+            id: FieldId(4),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    let mut engine = AvgEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 32,
+            output_rows: 16,
+            bytes: 1_000_000,
+            work: 2_000_000_000,
+        },
+    )
+    .unwrap();
+    let a = row(Some(1), Some(4));
+    let b = row(Some(2), Some(4));
+    let excluded = row(Some(0), Some(99));
+    let output = engine
+        .apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 1), (b, 1), (excluded.clone(), 1)],
+        )
+        .unwrap();
+    let (r, weight) = output.iter().next().unwrap();
+    let [Value::Numeric(value)] = r.values() else {
+        panic!("numeric average");
+    };
+    assert_eq!(value.to_string(), "4.0000000000000000");
+    assert_eq!(weight, 2);
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(excluded.clone(), -2)])
+            .err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    let output = engine
+        .apply(Epoch(1), RelationId(1), &vec![(a, -1), (excluded, -1)])
+        .unwrap();
+    let (r, weight) = output.iter().next().unwrap();
+    let [Value::Numeric(value)] = r.values() else {
+        panic!("numeric average");
+    };
+    assert_eq!(value.to_string(), "4.0000000000000000");
+    assert_eq!(weight, -1);
 }

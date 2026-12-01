@@ -586,12 +586,8 @@ pub(super) fn key_bytes(key: &Key) -> Result<usize, Error> {
             .checked_mul(size_of::<Value>())
             .ok_or(Error::ByteLimit)?,
         |sum, v| {
-            sum.checked_add(if let Value::Text(s) = v {
-                s.capacity()
-            } else {
-                0
-            })
-            .ok_or(Error::ByteLimit)
+            sum.checked_add(v.allocated_bytes().ok_or(Error::ByteLimit)?)
+                .ok_or(Error::ByteLimit)
         },
     )
 }

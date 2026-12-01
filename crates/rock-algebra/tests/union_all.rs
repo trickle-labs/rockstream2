@@ -465,3 +465,68 @@ fn binary_validation_traverses_avg_descendants() {
         Err(PlanError::ConflictingSource(RelationId(1)))
     );
 }
+
+#[test]
+fn union_traverses_paired_aggregate_and_checks_source_identity() {
+    use rock_algebra::{Expr, Projection};
+    use rock_core::decimal::DecimalType;
+    let left = schema(1, "key", false, LogicalType::BigInt);
+    let right = Schema::new(vec![
+        Field {
+            id: FieldId(2),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), left),
+        Plan::source(RelationId(2), right),
+        vec![(FieldId(1), FieldId(2))],
+    )
+    .unwrap();
+    let paired = Plan::count_sum_decimal(
+        join,
+        vec![],
+        FieldId(3),
+        FieldId(4),
+        "n".into(),
+        FieldId(5),
+        "s".into(),
+    )
+    .unwrap();
+    let projected = Plan::project(
+        paired,
+        vec![Projection {
+            id: FieldId(6),
+            name: "constant".into(),
+            expr: Expr::Literal {
+                value: Value::BigInt(1),
+                data_type: LogicalType::BigInt,
+            },
+        }],
+    )
+    .unwrap();
+    let union = Plan::union_all(projected.clone(), projected.clone()).unwrap();
+    let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    let expected = Row::new(union.schema(), vec![Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        evaluate(&union, &sources, limits()).unwrap(),
+        BTreeMap::from([(expected, 2)])
+    );
+    let incompatible = Plan::source(
+        RelationId(1),
+        schema(6, "different", false, LogicalType::BigInt),
+    );
+    assert_eq!(
+        Plan::union_all(projected, incompatible),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}
