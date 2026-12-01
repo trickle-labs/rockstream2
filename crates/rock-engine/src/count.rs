@@ -94,6 +94,14 @@ impl<'a> CountEngine<'a> {
                 unreachable!()
             };
             budget.bytes(size_of::<Plan>())?;
+            budget.work(
+                outer
+                    .schema()
+                    .fields()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
             budget.bytes(outer.schema().allocated_bytes().ok_or(Error::ByteLimit)?)?;
             budget.bytes(
                 expressions
@@ -642,6 +650,44 @@ fn push_output(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn projection_schema_scan_is_admitted_before_visiting_fields() {
+        use super::*;
+        let schema = Schema::new(vec![rock_core::Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: rock_core::LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let count = Plan::count(
+            Plan::source(RelationId(1), schema),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let projections = (0..64)
+            .map(|i| rock_algebra::Projection {
+                id: FieldId(i),
+                name: "wide".into(),
+                expr: Expr::Column(if i % 2 == 0 { FieldId(1) } else { FieldId(2) }),
+            })
+            .collect();
+        let plan = Plan::project(count, projections).unwrap();
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 8,
+            output_rows: 8,
+            bytes: size_of::<Plan>(),
+            work: 0,
+        };
+        assert!(matches!(
+            CountEngine::new(&plan, limits),
+            Err(Error::WorkLimit)
+        ));
+    }
     #[test]
     fn join_group_support_above_i128_retains_null_group() {
         use super::*;
