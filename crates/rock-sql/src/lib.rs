@@ -148,8 +148,7 @@ pub fn bind(
     else {
         return Err(BindError::Unsupported);
     };
-    if alias.is_some()
-        || args.is_some()
+    if args.is_some()
         || !with_hints.is_empty()
         || version.is_some()
         || *with_ordinality
@@ -166,10 +165,18 @@ pub fn bind(
     if ident(table_name)? != relation_name {
         return Err(BindError::UnknownRelation);
     }
+    let qualifier = if let Some(alias) = alias {
+        if !alias.columns.is_empty() || alias.at.is_some() {
+            return Err(BindError::Unsupported);
+        }
+        ident(&alias.name)?
+    } else {
+        ident(table_name)?
+    };
 
     let mut plan = Plan::source(id, schema);
     if let Some(predicate) = selection {
-        let (expr, _) = expression(&predicate, plan.schema())?;
+        let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     let mut expressions = Vec::with_capacity(projection.len());
@@ -179,7 +186,7 @@ pub fn bind(
             SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
             _ => return Err(BindError::Unsupported),
         };
-        let (bound, result_type) = expression(expr, plan.schema())?;
+        let (bound, result_type) = expression(expr, plan.schema(), &qualifier)?;
         if result_type.is_none() {
             return Err(BindError::Unsupported);
         }
@@ -195,6 +202,7 @@ pub fn bind(
 fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
     match expr {
         SqlExpr::Identifier(name) => ident(name),
+        SqlExpr::CompoundIdentifier(names) if names.len() == 2 => ident(&names[1]),
         SqlExpr::Nested(inner) => output_name(inner),
         _ => Ok("?column?".to_owned()),
     }
@@ -211,18 +219,18 @@ fn ident(name: &Ident) -> Result<String, BindError> {
     })
 }
 
-fn expression(expr: &SqlExpr, schema: &Schema) -> Result<(Expr, Option<LogicalType>), BindError> {
+fn expression(
+    expr: &SqlExpr,
+    schema: &Schema,
+    qualifier: &str,
+) -> Result<(Expr, Option<LogicalType>), BindError> {
     match expr {
-        SqlExpr::Identifier(name) => {
-            let name = ident(name)?;
-            let mut fields = schema.fields().iter().filter(|field| field.name == name);
-            let field = fields
-                .next()
-                .ok_or_else(|| BindError::UnknownField(name.clone()))?;
-            if fields.next().is_some() {
-                return Err(BindError::AmbiguousField(name));
+        SqlExpr::Identifier(name) => column(name, schema),
+        SqlExpr::CompoundIdentifier(names) if names.len() == 2 => {
+            if ident(&names[0])? != qualifier {
+                return Err(BindError::UnknownRelation);
             }
-            Ok((Expr::Column(field.id), Some(field.data_type)))
+            column(&names[1], schema)
         }
         SqlExpr::Value(value) => match &value.value {
             SqlValue::Number(number, false) => {
@@ -245,10 +253,10 @@ fn expression(expr: &SqlExpr, schema: &Schema) -> Result<(Expr, Option<LogicalTy
             )),
             _ => Err(BindError::Unsupported),
         },
-        SqlExpr::Nested(inner) => expression(inner, schema),
+        SqlExpr::Nested(inner) => expression(inner, schema, qualifier),
         SqlExpr::BinaryOp { left, op, right } => {
-            let (left, left_type) = expression(left, schema)?;
-            let (right, right_type) = expression(right, schema)?;
+            let (left, left_type) = expression(left, schema, qualifier)?;
+            let (right, right_type) = expression(right, schema, qualifier)?;
             if (left_type.is_none() && right_type != Some(LogicalType::BigInt))
                 || (right_type.is_none() && left_type != Some(LogicalType::BigInt))
             {
@@ -265,4 +273,16 @@ fn expression(expr: &SqlExpr, schema: &Schema) -> Result<(Expr, Option<LogicalTy
         }
         _ => Err(BindError::Unsupported),
     }
+}
+
+fn column(name: &Ident, schema: &Schema) -> Result<(Expr, Option<LogicalType>), BindError> {
+    let name = ident(name)?;
+    let mut fields = schema.fields().iter().filter(|field| field.name == name);
+    let field = fields
+        .next()
+        .ok_or_else(|| BindError::UnknownField(name.clone()))?;
+    if fields.next().is_some() {
+        return Err(BindError::AmbiguousField(name));
+    }
+    Ok((Expr::Column(field.id), Some(field.data_type)))
 }

@@ -69,7 +69,6 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
-        "SELECT region FROM orders AS x",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -205,6 +204,79 @@ fn overlength_identifiers_are_rejected() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn qualified_names_resolve_only_to_the_visible_relation() {
+    let input = schema();
+    let input_rows = vec![
+        (
+            Row::new(&input, vec![Value::Text("A".into()), Value::BigInt(2)]).unwrap(),
+            2,
+        ),
+        (
+            Row::new(&input, vec![Value::Text("B".into()), Value::Null]).unwrap(),
+            1,
+        ),
+    ];
+    let cases = [
+        "SELECT orders.region, (orders.amount) FROM orders WHERE orders.amount > 0",
+        "SELECT o.region, (o.amount) FROM orders AS o WHERE o.amount > 0",
+        "SELECT O.region, (O.amount) FROM orders o WHERE o.amount > 0",
+        "SELECT \"O\".region, (\"O\".amount) FROM orders AS \"O\" WHERE \"O\".amount > 0",
+    ];
+    for sql in cases {
+        let plan = bind(sql, "orders", RelationId(7), input.clone()).unwrap();
+        assert_eq!(plan.schema().fields()[0].name, "region");
+        assert_eq!(plan.schema().fields()[1].name, "amount");
+        let expected = BTreeMap::from([(
+            Row::new(
+                plan.schema(),
+                vec![Value::Text("A".into()), Value::BigInt(2)],
+            )
+            .unwrap(),
+            2,
+        )]);
+        assert_eq!(
+            evaluate(
+                &plan,
+                &BTreeMap::from([(RelationId(7), input_rows.clone())])
+            ),
+            Ok(expected),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT orders.amount FROM orders AS o",
+        "SELECT x.amount FROM orders AS o",
+        "SELECT o.amount FROM orders AS \"O\"",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), input.clone()),
+            Err(BindError::UnknownRelation),
+            "{sql}"
+        );
+    }
+    for sql in [
+        "SELECT orders.o.amount FROM orders AS o",
+        "SELECT o.amount FROM orders AS o(x)",
+        "SELECT o.amount FROM orders AS 'o'",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), input.clone()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        bind(
+            "SELECT o.missing FROM orders AS o",
+            "orders",
+            RelationId(7),
+            input
+        ),
+        Err(BindError::UnknownField("missing".into()))
+    );
 }
 
 fn evaluate(
