@@ -293,6 +293,9 @@ impl Plan {
             if left_type != right_type {
                 return Err(PlanError::WrongExpressionType);
             }
+            if matches!(left_type, LogicalType::Decimal(_)) {
+                return Err(PlanError::UnsupportedDecimalOperation);
+            }
         }
         let fields = left
             .schema
