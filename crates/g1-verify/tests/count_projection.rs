@@ -221,3 +221,29 @@ fn bound_count_projection_preserves_decimal_groups_and_nulls() {
         std::collections::BTreeMap::from([(out(0), 1), (out(2), -1)])
     );
 }
+
+#[test]
+fn sql_bound_sum_remains_unsupported_by_incremental_engines() {
+    use rock_engine::{Engine, JoinCountEngine, SumEngine};
+    let plan = bind("SELECT SUM(v) FROM t", "t", RelationId(1), schema()).unwrap();
+    assert!(matches!(
+        Engine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        CountEngine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        JoinCountEngine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        SumEngine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let rock_algebra::Node::Project { input, .. } = plan.node() else {
+        panic!()
+    };
+    assert!(SumEngine::new(input, limits()).is_ok());
+}
