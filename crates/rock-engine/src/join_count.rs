@@ -12,17 +12,28 @@ pub struct JoinCountEngine<'a> {
 
 impl<'a> JoinCountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Self::new_inner(plan, limits, false)
+    }
+    fn new_inner(plan: &'a Plan, limits: Limits, paired: bool) -> Result<Self, Error> {
+        if paired && matches!(plan.node(), Node::Project { .. }) {
+            return Err(Error::UnsupportedPlan);
+        }
         let count_plan = match plan.node() {
             Node::Project { input, .. } => input.as_ref(),
             _ => plan,
         };
-        let Node::Count { input, .. } = count_plan.node() else {
-            return Err(Error::UnsupportedPlan);
+        let input = match count_plan.node() {
+            Node::Count { input, .. } if !paired => input,
+            Node::CountSumDecimal { input, .. } if paired => input,
+            _ => return Err(Error::UnsupportedPlan),
         };
         if !matches!(input.node(), Node::InnerJoin { .. }) {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
+        if paired && join.sources().0 == join.sources().1 {
+            return Err(Error::UnsupportedPlan);
+        }
         // Join plan backing remains resident while COUNT is constructed.
         let count_limits = Limits {
             bytes: limits
@@ -98,6 +109,32 @@ impl<'a> JoinCountEngine<'a> {
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
         Ok(self.count.output())
+    }
+}
+
+/// COUNT(*) and DECIMAL SUM over a direct join of distinct sources.
+pub struct JoinCountSumEngine<'a>(JoinCountEngine<'a>);
+impl<'a> JoinCountSumEngine<'a> {
+    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Ok(Self(JoinCountEngine::new_inner(plan, limits, true)?))
+    }
+    pub fn epoch(&self) -> Epoch {
+        self.0.epoch()
+    }
+    pub fn output(&self) -> &[(Row, i64)] {
+        self.0.output()
+    }
+    pub fn sources(&self) -> (RelationId, RelationId) {
+        self.0.sources()
+    }
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        self.0.apply(epoch, left, right)
     }
 }
 

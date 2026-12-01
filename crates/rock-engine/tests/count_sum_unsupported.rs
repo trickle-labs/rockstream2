@@ -1,11 +1,12 @@
 use rock_algebra::{Expr, Plan, Projection};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
 use rock_engine::{
-    AvgEngine, CountEngine, Engine, Error, JoinCountEngine, JoinEngine, Limits, SumEngine,
+    AvgEngine, CountEngine, Engine, Error, JoinCountEngine, JoinCountSumEngine, JoinEngine, Limits,
+    SumEngine,
 };
 
 #[test]
-fn paired_reference_plan_is_not_an_incremental_engine() {
+fn only_paired_join_engine_admits_the_direct_plan() {
     let schema = |id, ty| {
         Schema::new(vec![Field {
             id: FieldId(id),
@@ -61,6 +62,11 @@ fn paired_reference_plan_is_not_an_incremental_engine() {
         }],
     )
     .unwrap();
+    assert!(JoinCountSumEngine::new(&p, limits).is_ok());
+    assert!(matches!(
+        JoinCountSumEngine::new(&projected, limits),
+        Err(Error::UnsupportedPlan)
+    ));
     for plan in [&p, &projected] {
         assert!(matches!(
             Engine::new(plan, limits),
