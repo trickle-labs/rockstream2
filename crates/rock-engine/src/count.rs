@@ -793,6 +793,7 @@ fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let bytes = key_bytes(key)?
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(key)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
@@ -801,7 +802,7 @@ fn aggregate_value(sum_mode: bool, count: i128, sum: i256) -> Result<Value, Erro
         Ok(if count == 0 {
             Value::Null
         } else {
-            Value::Numeric(sum)
+            Value::Numeric(sum.into())
         })
     } else {
         Ok(Value::BigInt(

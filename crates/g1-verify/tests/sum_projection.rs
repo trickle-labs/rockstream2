@@ -42,7 +42,7 @@ fn limits() -> Limits {
     }
 }
 fn numeric(n: i64) -> Value {
-    Value::Numeric(NumericInteger::from(n))
+    Value::Numeric(NumericInteger::from(n).into())
 }
 
 #[test]

@@ -1,0 +1,127 @@
+use rock_algebra::{Expr, Plan, PlanError, Projection};
+use rock_core::{
+    Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
+    scaled_numeric::ScaledNumeric,
+};
+use rock_engine::{CountEngine, Engine, Error, Limits};
+#[test]
+fn numeric_comparison_work_exhaustion_is_atomic() {
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "n".into(),
+        data_type: LogicalType::Numeric,
+        nullable: false,
+    }])
+    .unwrap();
+    let plan = Plan::source(RelationId(1), schema.clone());
+    let row = Row::new(
+        &schema,
+        vec![Value::Numeric(
+            ScaledNumeric::new(NumericInteger::from(1), 1).unwrap(),
+        )],
+    )
+    .unwrap();
+    let limits = Limits {
+        input_rows: 8,
+        state_rows: 16,
+        output_rows: 8,
+        bytes: 1_000_000,
+        work: 20_000,
+    };
+    let mut engine = Engine::new(&plan, limits).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &vec![(row, 1)]),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn collapsed_count_accepts_cross_scale_source_values_but_rejects_numeric_group_keys() {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let source = || Plan::source(RelationId(1), schema.clone());
+    assert_eq!(
+        Plan::count(source(), vec![FieldId(2)], None, FieldId(3), "count".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    let count = Plan::count(
+        source(),
+        vec![FieldId(1)],
+        Some(Expr::Column(FieldId(2))),
+        FieldId(3),
+        "count".into(),
+    )
+    .unwrap();
+    let plan = Plan::project(
+        count,
+        vec![Projection {
+            id: FieldId(4),
+            name: "count".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    let row = |g, coefficient, scale| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(g),
+                Value::Numeric(
+                    ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    let limits = Limits {
+        input_rows: 8,
+        state_rows: 16,
+        output_rows: 8,
+        bytes: 1_000_000,
+        work: usize::MAX / 4,
+    };
+    let mut engine = CountEngine::new(&plan, limits).unwrap();
+    let out = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(row(1, 1, 0), 1), (row(2, 10, 1), 1)]
+            )
+            .unwrap(),
+        &[(out.clone(), 2)]
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row(1, 100, 2), -1)])
+            .unwrap(),
+        &[(out.clone(), -1)]
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(row(2, 1, 0), -1)])
+            .unwrap(),
+        &[(out, -1)]
+    );
+}
