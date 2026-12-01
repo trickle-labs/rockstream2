@@ -1,5 +1,8 @@
 //! Typed relational meaning for complete, in-memory snapshots.
 
+pub mod wide_integer;
+
+use crate::wide_integer::WideInteger;
 use rock_core::scaled_numeric::ScaledNumeric;
 use rock_core::{
     Field, FieldId, LogicalType, NumericInteger, RelationId, Row, RowError, Schema, Value,
@@ -553,6 +556,7 @@ pub enum EvaluationError {
     RowLimit,
     ByteLimit,
     Allocation,
+    UnsupportedWidePlan,
 }
 
 /// Cumulative evaluation budgets for reference-owned work and allocations.
@@ -813,6 +817,172 @@ pub fn evaluate(
     evaluate_node(plan, sources, &mut Budget { remaining: limits }, 0)
 }
 
+/// A joined SUM result keyed by its group row; the final field of each key is NULL.
+/// The Boolean says whether the SUM has any non-NULL inputs.
+pub type WideJoinSum = (BTreeMap<Row, (wide_integer::WideInteger, bool)>, i16);
+
+/// Evaluate only a root SUM over a direct-source join with a 384-bit coefficient.
+pub fn evaluate_wide_join_sum(
+    plan: &Plan,
+    sources: &Sources,
+    limits: ReferenceLimits,
+) -> Result<WideJoinSum, EvaluationError> {
+    let (input, groups, field) = match plan.node() {
+        Node::SumBigInt {
+            input,
+            groups,
+            field,
+        }
+        | Node::SumDecimal {
+            input,
+            groups,
+            field,
+        } if matches!(input.node(), Node::InnerJoin { .. }) => (input, groups, *field),
+        _ => return Err(EvaluationError::UnsupportedWidePlan),
+    };
+    evaluate_join_sum(
+        plan,
+        input,
+        groups,
+        field,
+        sources,
+        &mut Budget { remaining: limits },
+        0,
+    )
+}
+
+// A joined SUM consumes complete source bags directly: intermediate join row
+// multiplicity may exceed i64 even when the final aggregate is representable.
+fn evaluate_join_sum(
+    plan: &Plan,
+    input: &Plan,
+    groups: &[FieldId],
+    field: FieldId,
+    sources: &Sources,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<WideJoinSum, EvaluationError> {
+    const _: () = assert!(usize::BITS <= 64);
+    if depth >= 128 {
+        return Err(EvaluationError::WorkLimit);
+    }
+    budget.work(1)?;
+    let Node::InnerJoin { left, right, keys } = input.node() else {
+        unreachable!()
+    };
+    let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
+    let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
+    let mut grouped: BTreeMap<Row, (WideInteger, bool)> = BTreeMap::new();
+    if groups.is_empty() {
+        let mut values = budget.values(1)?;
+        values.push(Value::Null);
+        let key = Row::new(&plan.schema, values).expect("validated sum schema");
+        let bytes = budget.row_bytes(&key)?;
+        budget.entry(grouped.len(), bytes, &key)?;
+        budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
+        grouped.insert(key, (WideInteger::ZERO, false));
+    }
+    budget.work(
+        input
+            .schema
+            .fields()
+            .len()
+            .checked_add(1)
+            .ok_or(EvaluationError::WorkLimit)?,
+    )?;
+    let field_index = input
+        .schema
+        .fields()
+        .iter()
+        .position(|f| f.id == field)
+        .expect("validated sum field");
+    let scale = match input.schema.fields()[field_index].data_type {
+        LogicalType::BigInt => 0,
+        LogicalType::Decimal(ty) => ty.scale(),
+        _ => unreachable!("validated sum type"),
+    };
+    for (left_row, left_weight) in &left_rows {
+        for (right_row, right_weight) in &right_rows {
+            let left_bytes = budget.row_bytes(left_row)?;
+            let right_bytes = budget.row_bytes(right_row)?;
+            let pair_work = left_bytes
+                .checked_add(right_bytes)
+                .and_then(|n| n.checked_add(left.schema.fields().len()))
+                .and_then(|n| n.checked_add(right.schema.fields().len()))
+                .and_then(|n| n.checked_mul(keys.len().checked_add(1)?))
+                .and_then(|n| n.checked_add(1))
+                .ok_or(EvaluationError::WorkLimit)?;
+            budget.work(pair_work)?;
+            let matches = keys.iter().all(|(left_id, right_id)| {
+                let li = left
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *left_id)
+                    .expect("validated join field");
+                let ri = right
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *right_id)
+                    .expect("validated join field");
+                let a = &left_row.values()[li];
+                let b = &right_row.values()[ri];
+                *a != Value::Null && *b != Value::Null && a == b
+            });
+            if !matches {
+                continue;
+            }
+            let joined_value = |index: usize| {
+                if index < left_row.values().len() {
+                    &left_row.values()[index]
+                } else {
+                    &right_row.values()[index - left_row.values().len()]
+                }
+            };
+            let mut values = budget.values(
+                groups
+                    .len()
+                    .checked_add(1)
+                    .ok_or(EvaluationError::WorkLimit)?,
+            )?;
+            for id in groups {
+                budget.work(input.schema.fields().len())?;
+                let i = input
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *id)
+                    .expect("validated group field");
+                values.push(budget.clone_value(joined_value(i))?);
+            }
+            values.push(Value::Null);
+            let key = Row::new(&plan.schema, values).expect("validated sum group");
+            let bytes = budget.row_bytes(&key)?;
+            budget.entry(grouped.len(), bytes, &key)?;
+            budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
+            let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
+            let coefficient = match joined_value(field_index) {
+                Value::Null => continue,
+                Value::BigInt(v) => i128::from(*v),
+                Value::Decimal(v) => v.coefficient(),
+                _ => unreachable!("validated sum argument"),
+            };
+            // At most 12 by 4 fixed-width limb products on 32-bit targets.
+            budget.work(2048)?;
+            let weight = i128::from(*left_weight)
+                .checked_mul(i128::from(*right_weight))
+                .ok_or(EvaluationError::Overflow)?;
+            let term = WideInteger::from_i128(coefficient)
+                .checked_mul_i128(weight)
+                .ok_or(EvaluationError::Overflow)?;
+            state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
+            state.1 = true;
+        }
+    }
+    Ok((grouped, scale))
+}
+
 fn evaluate_node(
     plan: &Plan,
     sources: &Sources,
@@ -953,6 +1123,35 @@ fn evaluate_node(
             groups,
             field,
         } => {
+            if !matches!(plan.node(), Node::AvgBigInt { .. })
+                && matches!(input.node(), Node::InnerJoin { .. })
+            {
+                let (groups_out, scale) =
+                    evaluate_join_sum(plan, input, groups, *field, sources, budget, depth + 1)?;
+                let mut output = BTreeMap::new();
+                for (key, (sum, seen)) in groups_out {
+                    let mut values = budget.values(key.values().len())?;
+                    for value in &key.values()[..groups.len()] {
+                        values.push(budget.clone_value(value)?);
+                    }
+                    values.push(if seen {
+                        Value::Numeric(
+                            ScaledNumeric::new(
+                                sum.to_i256().ok_or(EvaluationError::Overflow)?,
+                                scale,
+                            )
+                            .expect("validated scale"),
+                        )
+                    } else {
+                        Value::Null
+                    });
+                    let row = Row::new(&plan.schema, values).expect("validated sum result");
+                    let bytes = budget.row_bytes(&row)?;
+                    budget.entry(output.len(), bytes, &row)?;
+                    output.insert(row, 1);
+                }
+                return Ok(output);
+            }
             // With at most U distinct rows, each multiplicity <= i64::MAX,
             // every prefix has magnitude <= U * i64::MAX * (10^38-1)
             // < 2^254 on <=64-bit targets, even before cancellation.
