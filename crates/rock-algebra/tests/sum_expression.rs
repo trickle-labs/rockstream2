@@ -298,3 +298,48 @@ fn bounded_expression_work_rejects_and_retries() {
         Some(3)
     );
 }
+
+#[test]
+fn numeric_source_collision_is_rejected_before_sum_expression() {
+    use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let plan = Plan::sum_bigint_expr(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![],
+        Expr::Column(FieldId(1)),
+        FieldId(3),
+        "sum".into(),
+    )
+    .unwrap();
+    let row = |coefficient, scale| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(2),
+                Value::Numeric(
+                    ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap(),
+                ),
+            ],
+        )
+        .unwrap()
+    };
+    let input = Sources::from([(RelationId(1), vec![(row(10, 1), 1), (row(100, 2), 1)])]);
+    assert_eq!(
+        evaluate(&plan, &input, limits()),
+        Err(EvaluationError::RepresentationCollision)
+    );
+}
