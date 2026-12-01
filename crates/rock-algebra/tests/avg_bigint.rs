@@ -241,3 +241,50 @@ fn avg_finalization_work_is_precharged() {
     assert_eq!(evaluate(&avg, &src, bound), Err(EvaluationError::WorkLimit));
     assert!(evaluate(&sum, &src, bound).is_ok());
 }
+
+#[test]
+fn decimal_groups_preserve_bigint_avg_and_nulls() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let p = Plan::avg_bigint(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![FieldId(1)],
+        FieldId(2),
+        FieldId(3),
+        "avg".into(),
+    )
+    .unwrap();
+    let group = Value::Decimal(Decimal::new(ty, 123).unwrap());
+    let row = |g, v| Row::new(&schema, vec![g, v]).unwrap();
+    let input = Sources::from([(
+        RelationId(1),
+        vec![
+            (row(group.clone(), Value::BigInt(1)), 1),
+            (row(group.clone(), Value::BigInt(2)), 2),
+            (row(Value::Null, Value::Null), 1),
+        ],
+    )]);
+    let actual = evaluate(&p, &input, limits()).unwrap();
+    assert_eq!(
+        actual,
+        BTreeMap::from([
+            (out(&p, vec![group, numeric(16_666_666_666_666_667, 16)]), 1),
+            (out(&p, vec![Value::Null, Value::Null]), 1),
+        ])
+    );
+}

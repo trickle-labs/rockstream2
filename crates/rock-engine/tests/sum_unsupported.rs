@@ -33,7 +33,7 @@ fn reference_sum_is_not_admitted_by_incremental_engine() {
 }
 
 #[test]
-fn decimal_reference_sum_is_rejected_by_incremental_engines() {
+fn decimal_reference_sum_is_admitted_only_by_sum_engine() {
     use rock_core::decimal::DecimalType;
     use rock_engine::{CountEngine, JoinCountEngine, SumEngine};
     let schema = Schema::new(vec![Field {
@@ -70,10 +70,7 @@ fn decimal_reference_sum_is_rejected_by_incremental_engines() {
         JoinCountEngine::new(&plan, limits),
         Err(Error::UnsupportedPlan)
     ));
-    assert!(matches!(
-        SumEngine::new(&plan, limits),
-        Err(Error::UnsupportedPlan)
-    ));
+    assert!(SumEngine::new(&plan, limits).is_ok());
 }
 
 #[test]

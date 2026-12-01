@@ -4,6 +4,7 @@ use crate::{Budget, Error, Limits, clone_value, expression, inspect_expr};
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::numeric::checked_weighted_sum;
+use rock_core::scaled_numeric::ScaledNumeric;
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
 use std::{collections::BTreeMap, mem::size_of};
 
@@ -53,6 +54,7 @@ pub struct CountEngine<'a> {
     indices: Vec<usize>,
     counted: Option<usize>,
     sum_mode: bool,
+    sum_scale: i16,
     limits: Limits,
     epoch: Epoch,
     input: Arrangement,
@@ -93,6 +95,11 @@ impl<'a> CountEngine<'a> {
                 groups,
                 field,
             } if !allow_join => (input, groups, None, Some(*field)),
+            Node::SumDecimal {
+                input,
+                groups,
+                field,
+            } if !allow_join && output_plan.is_none() => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
@@ -183,6 +190,15 @@ impl<'a> CountEngine<'a> {
             }
             _ => return Err(Error::UnsupportedPlan),
         };
+        let sum_scale = if sum_mode {
+            match input.schema().fields()[counted.expect("sum field")].data_type {
+                rock_core::LogicalType::BigInt => 0,
+                rock_core::LogicalType::Decimal(ty) => ty.scale(),
+                _ => unreachable!("validated SUM type"),
+            }
+        } else {
+            0
+        };
         let mut indices = Vec::new();
         budget.reserve(&mut indices, groups.len())?;
         for id in groups {
@@ -238,6 +254,7 @@ impl<'a> CountEngine<'a> {
             indices,
             counted,
             sum_mode,
+            sum_scale,
             limits,
             epoch: Epoch(0),
             input: Arrangement::new(),
@@ -396,9 +413,10 @@ impl<'a> CountEngine<'a> {
                 .is_none_or(|column| item.row.values()[column] != Value::Null)
             {
                 if self.sum_mode {
-                    let Value::BigInt(value) = item.row.values()[self.counted.expect("SUM column")]
-                    else {
-                        unreachable!("validated BIGINT")
+                    let coefficient = match item.row.values()[self.counted.expect("SUM column")] {
+                        Value::BigInt(value) => i128::from(value),
+                        Value::Decimal(value) => value.coefficient(),
+                        _ => unreachable!("validated SUM argument"),
                     };
                     let previous_count =
                         u128::try_from(groups[i].count).map_err(|_| Error::InvalidMultiplicity)?;
@@ -406,7 +424,7 @@ impl<'a> CountEngine<'a> {
                     groups[i].sum = checked_weighted_sum(
                         groups[i].sum,
                         previous_count,
-                        &[(i128::from(value), weight)],
+                        &[(coefficient, weight)],
                         1,
                     )
                     .map_err(|_| Error::Overflow)?;
@@ -530,8 +548,13 @@ impl<'a> CountEngine<'a> {
             {
                 return Err(Error::InvalidMultiplicity);
             }
-            let old_value = aggregate_value(self.sum_mode, group.old_count, group.old_sum)?;
-            let value = aggregate_value(self.sum_mode, group.count, group.sum)?;
+            let old_value = aggregate_value(
+                self.sum_mode,
+                self.sum_scale,
+                group.old_count,
+                group.old_sum,
+            )?;
+            let value = aggregate_value(self.sum_mode, self.sum_scale, group.count, group.sum)?;
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || old_value != value {
@@ -570,10 +593,15 @@ impl<'a> CountEngine<'a> {
         budget.work(groups.len())?;
         let mut output_bytes = 0usize;
         for group in &groups {
-            let old_value = aggregate_value(self.sum_mode, group.old_count, group.old_sum)
-                .expect("prepared old aggregate");
-            let value =
-                aggregate_value(self.sum_mode, group.count, group.sum).expect("prepared aggregate");
+            let old_value = aggregate_value(
+                self.sum_mode,
+                self.sum_scale,
+                group.old_count,
+                group.old_sum,
+            )
+            .expect("prepared old aggregate");
+            let value = aggregate_value(self.sum_mode, self.sum_scale, group.count, group.sum)
+                .expect("prepared aggregate");
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || old_value != value {
@@ -700,12 +728,12 @@ fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
-fn aggregate_value(sum_mode: bool, count: i128, sum: i256) -> Result<Value, Error> {
+fn aggregate_value(sum_mode: bool, scale: i16, count: i128, sum: i256) -> Result<Value, Error> {
     if sum_mode {
         Ok(if count == 0 {
             Value::Null
         } else {
-            Value::Numeric(sum.into())
+            Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated SUM scale"))
         })
     } else {
         Ok(Value::BigInt(
