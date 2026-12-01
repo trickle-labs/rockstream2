@@ -1,7 +1,7 @@
 //! Direct-source inner joins over complete two-source epochs.
 
 use crate::{Budget, Change, Error, Limits, clone_value, consolidate};
-use rock_algebra::{Node, Plan};
+use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
 use std::{collections::BTreeMap, mem::size_of};
 
@@ -56,16 +56,15 @@ impl<'a> JoinEngine<'a> {
         let Node::InnerJoin { left, right, keys } = plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        let (Node::Source(left_id), Node::Source(right_id)) = (left.node(), right.node()) else {
-            return Err(Error::UnsupportedPlan);
-        };
-        if left_id == right_id {
-            return Err(Error::UnsupportedPlan);
-        }
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
+        let (left_id, left_schema) = source(left, &mut budget)?;
+        let (right_id, right_schema) = source(right, &mut budget)?;
+        if left_id == right_id {
+            return Err(Error::UnsupportedPlan);
+        }
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
         budget.reserve(&mut left_keys, keys.len())?;
@@ -81,17 +80,7 @@ impl<'a> JoinEngine<'a> {
             left_keys.push(field_index(left.schema(), l));
             right_keys.push(field_index(right.schema(), r));
         }
-        for schema in [plan.schema(), left.schema(), right.schema()] {
-            budget.work(
-                schema
-                    .fields()
-                    .len()
-                    .checked_add(1)
-                    .ok_or(Error::WorkLimit)?,
-            )?;
-            budget.bytes(schema.allocated_bytes().ok_or(Error::ByteLimit)?)?;
-        }
-        budget.bytes(size_of::<Plan>().checked_mul(3).ok_or(Error::ByteLimit)?)?;
+        charge_plan(plan, &mut budget)?;
         budget.bytes(
             keys.capacity()
                 .checked_mul(size_of::<(FieldId, FieldId)>())
@@ -99,10 +88,10 @@ impl<'a> JoinEngine<'a> {
         )?;
         Ok(Self {
             plan,
-            left_id: *left_id,
-            right_id: *right_id,
-            left_schema: left.schema(),
-            right_schema: right.schema(),
+            left_id,
+            right_id,
+            left_schema,
+            right_schema,
             left_keys,
             right_keys,
             limits,
@@ -284,6 +273,51 @@ impl<'a> JoinEngine<'a> {
     }
     pub fn sources(&self) -> (RelationId, RelationId) {
         (self.left_id, self.right_id)
+    }
+}
+
+fn charge_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {
+    budget.work(
+        plan.schema()
+            .fields()
+            .len()
+            .checked_add(1)
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    budget.bytes(size_of::<Plan>())?;
+    budget.bytes(plan.schema().allocated_bytes().ok_or(Error::ByteLimit)?)
+}
+
+// A positional rename is a bijection on rows, so source admission and indexed
+// state can use the original values without a separate projected arrangement.
+fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Schema), Error> {
+    charge_plan(plan, budget)?;
+    match plan.node() {
+        Node::Source(id) => Ok((*id, plan.schema())),
+        Node::Project { input, expressions } => {
+            let Node::Source(id) = input.node() else {
+                return Err(Error::UnsupportedPlan);
+            };
+            charge_plan(input, budget)?;
+            budget.bytes(
+                expressions
+                    .capacity()
+                    .checked_mul(size_of::<rock_algebra::Projection>())
+                    .ok_or(Error::ByteLimit)?,
+            )?;
+            budget.work(expressions.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            if expressions.len() != input.schema().fields().len() {
+                return Err(Error::UnsupportedPlan);
+            }
+            for (projection, field) in expressions.iter().zip(input.schema().fields()) {
+                budget.bytes(projection.name.capacity())?;
+                if !matches!(&projection.expr, Expr::Column(id) if *id == field.id) {
+                    return Err(Error::UnsupportedPlan);
+                }
+            }
+            Ok((*id, input.schema()))
+        }
+        _ => Err(Error::UnsupportedPlan),
     }
 }
 
