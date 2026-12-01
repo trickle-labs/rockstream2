@@ -307,3 +307,31 @@ if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_
         or join_count_pg[1] == join_count_pg[2]):
     raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, incremental={join_count_incremental!r}, postgres={join_count_pg!r}')
 print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
+
+# Same source is replayed once; the original SQL reads both aliases.
+self_join_query = 'SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id'
+wrong_self_join = 'SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id AND a.v <> b.v GROUP BY a.id'
+def self_join_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(id::text || ':' || n::text || ':' || w::text, ',' ORDER BY id,n), '') "
+            f'FROM (SELECT id,n,count(*) AS w FROM ({query}) AS result(id,n) GROUP BY id,n) AS bag;')
+self_join_sql = [
+    'CREATE TEMP TABLE items (id bigint, v bigint);',
+    self_join_cut(0, self_join_query),
+    'INSERT INTO items VALUES (5,11),(5,11),(5,29),(5,29),(5,29),(NULL,88),(NULL,88),(NULL,88),(NULL,88);',
+    self_join_cut(1, self_join_query), self_join_cut(1, wrong_self_join),
+    'DELETE FROM items WHERE id=5 AND v=11;',
+    self_join_cut(2, self_join_query),
+    'INSERT INTO items VALUES (5,11);',
+    self_join_cut(3, self_join_query),
+]
+self_join_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(self_join_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+self_join_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'self_join_count'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(self_join_pg) != 5 or self_join_engine != self_join_pg[:2] + self_join_pg[3:] or self_join_pg[1] == self_join_pg[2]:
+    raise AssertionError(f'self-join cuts or wrong-pair control failed: engine={self_join_engine!r}, postgres={self_join_pg!r}')
+print('PostgreSQL original-SQL self-join COUNT cuts and wrong-pair control passed')
