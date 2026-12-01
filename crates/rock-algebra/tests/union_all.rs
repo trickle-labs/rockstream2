@@ -64,6 +64,47 @@ fn positional_types_nullability_and_field_identity_are_checked() {
 }
 
 #[test]
+fn join_validation_traverses_decimal_sum_inputs() {
+    use rock_core::decimal::DecimalType;
+    let decimal = LogicalType::Decimal(DecimalType::new(8, 2).unwrap());
+    let input = |name: &str| {
+        Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: name.into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: decimal,
+                nullable: true,
+            },
+        ])
+        .unwrap()
+    };
+    let aggregate = |name: &str| {
+        Plan::sum_decimal(
+            Plan::source(RelationId(1), input(name)),
+            vec![FieldId(1)],
+            FieldId(2),
+            FieldId(3),
+            "s".into(),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        Plan::inner_join(
+            aggregate("a"),
+            aggregate("b"),
+            vec![(FieldId(1), FieldId(1))]
+        ),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}
+
+#[test]
 fn independent_snapshots_preserve_duplicates_null_and_retractions() {
     let left = schema(1, "a", false, LogicalType::BigInt);
     let right = schema(2, "b", true, LogicalType::BigInt);

@@ -401,3 +401,37 @@ different_self_engine = subprocess.run(
 if len(different_self_pg) != 5 or different_self_engine != different_self_pg[:2] + different_self_pg[3:] or different_self_pg[1] == different_self_pg[2]:
     raise AssertionError(f'different-key self-join mismatch or wrong-key control failed: engine={different_self_engine!r}, postgres={different_self_pg!r}')
 print('PostgreSQL original-SQL different-key self-join COUNT cuts and wrong-key control passed')
+
+# Original Decimal SUM SQL across declared positive and negative extreme scales.
+decimal_sum_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'sum_decimal', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_decimal_sum_query = 'SELECT SUM(other) FROM items'
+def decimal_sum_cut(index, cut, query):
+    return f"SELECT '{index}:{cut}:' || COALESCE('I' || total::text, 'N') FROM ({query}) AS result(total);"
+decimal_sum_commands = []
+for index, (precision, scale, amount, other) in enumerate([
+    (8, 2, '1.23', '4.56'),
+    (1, -1000, '1e1000', '2e1000'),
+    (1, 1000, '1e-1000', '2e-1000'),
+]):
+    decimal_sum_commands.extend([
+        f'CREATE TEMP TABLE items (amount numeric({precision},{scale}), other numeric({precision},{scale}));',
+        decimal_sum_cut(index, 0, decimal_sum_query),
+        f'INSERT INTO items VALUES ({amount},{other}),({amount},{other});',
+        decimal_sum_cut(index, 1, decimal_sum_query),
+        decimal_sum_cut(index, 1, wrong_decimal_sum_query),
+        'DROP TABLE items;',
+    ])
+decimal_sum_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(decimal_sum_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+decimal_sum_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'sum_decimal'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(decimal_sum_pg) != 9 or decimal_sum_reference != [line for i, line in enumerate(decimal_sum_pg) if i % 3 != 2] or any(decimal_sum_pg[i] == decimal_sum_pg[i + 1] for i in [1, 4, 7]):
+    raise AssertionError(f'DECIMAL SUM cuts or wrong-column control failed: reference={decimal_sum_reference!r}, postgres={decimal_sum_pg!r}')
+print('PostgreSQL original-SQL DECIMAL SUM cuts and wrong-column controls passed')

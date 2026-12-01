@@ -150,7 +150,8 @@ impl<'a> Engine<'a> {
                 Node::InnerJoin { .. }
                 | Node::UnionAll { .. }
                 | Node::Count { .. }
-                | Node::SumBigInt { .. } => {
+                | Node::SumBigInt { .. }
+                | Node::SumDecimal { .. } => {
                     return Err(Error::UnsupportedPlan);
                 }
                 Node::Filter { input, predicate } => {
@@ -401,6 +402,9 @@ fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Err
                 .allocated_bytes()
                 .ok_or(Error::ByteLimit)?
                 .checked_add(size_of::<Change>())
+                .and_then(|n| {
+                    n.checked_add(rock_core::numeric_comparison_work(change.row.values())?)
+                })
                 .ok_or(Error::WorkLimit)?;
             Ok::<_, Error>(max.max(bytes))
         })?;
@@ -437,7 +441,10 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
     budget.work(1)?;
     match plan.node() {
         Node::Source(_) | Node::InnerJoin { .. } => Ok(Some(budget.copy_row(source)?)),
-        Node::UnionAll { .. } | Node::Count { .. } | Node::SumBigInt { .. } => {
+        Node::UnionAll { .. }
+        | Node::Count { .. }
+        | Node::SumBigInt { .. }
+        | Node::SumDecimal { .. } => {
             unreachable!("UNION ALL, COUNT and SUM plans are rejected during construction")
         }
         Node::Filter { input, predicate } => {
@@ -628,6 +635,9 @@ impl Budget {
                 .allocated_bytes()
                 .ok_or(Error::ByteLimit)?
                 .checked_add(size_of::<Entry>())
+                .and_then(|n| {
+                    n.checked_add(rock_core::numeric_comparison_work(change.row.values())?)
+                })
                 .ok_or(Error::WorkLimit)?;
             Ok::<_, Error>(max.max(bytes))
         })?;

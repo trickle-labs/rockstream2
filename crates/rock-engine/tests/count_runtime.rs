@@ -86,6 +86,101 @@ fn check(
 }
 
 #[test]
+fn zero_column_projection_counts_groups_and_initial_ungrouped_row() {
+    let grouped = Plan::project(plan(true, true), vec![]).unwrap();
+    let empty = Row::new(grouped.schema(), vec![]).unwrap();
+    let mut e = CountEngine::new(&grouped, limits()).unwrap();
+    let a = row(Some("a"), None);
+    let b = row(None, Some(1));
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 1), (b.clone(), 1)]
+        )
+        .unwrap(),
+        &[(empty.clone(), 2)]
+    );
+    assert!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(a, -2), (b, -1)])
+            .unwrap(),
+        &[(empty.clone(), -2)]
+    );
+    let ungrouped = Plan::project(plan(false, false), vec![]).unwrap();
+    let mut u = CountEngine::new(&ungrouped, limits()).unwrap();
+    assert_eq!(
+        u.output(),
+        &[(Row::new(ungrouped.schema(), vec![]).unwrap(), 1)]
+    );
+    assert!(
+        u.apply(Epoch(0), RelationId(1), &vec![(row(None, None), 1)])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn collapsed_projection_peak_limit_rejects_and_retries_atomically() {
+    let p = Plan::project(plan(true, true), vec![]).unwrap();
+    let mut bound = limits();
+    bound.state_rows = 4;
+    let mut e = CountEngine::new(&p, bound).unwrap();
+    let a = row(Some("a"), None);
+    let b = row(Some("b"), None);
+    let empty = Row::new(p.schema(), vec![]).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(a, 1)]).unwrap(),
+        &[(empty.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(b, 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(empty, 1)]);
+    assert!(
+        e.apply(Epoch(1), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn collapsed_projection_fixed_delta_ignores_unrelated_groups() {
+    for background in [1, 10, 100] {
+        let p = Plan::project(plan(true, true), vec![]).unwrap();
+        let mut bound = limits();
+        bound.state_rows = 512;
+        bound.work = 5_000_000;
+        let mut e = CountEngine::new(&p, bound).unwrap();
+        for i in 0..background {
+            let key = format!("background-{i}");
+            e.apply(
+                Epoch(i),
+                RelationId(1),
+                &vec![(row(Some(&key), Some(1)), 1)],
+            )
+            .unwrap();
+        }
+        let empty = Row::new(p.schema(), vec![]).unwrap();
+        assert_eq!(
+            e.apply(
+                Epoch(background),
+                RelationId(1),
+                &vec![(row(Some("target"), Some(1)), 1)]
+            )
+            .unwrap(),
+            &[(empty, 1)]
+        );
+    }
+}
+
+#[test]
 fn ungrouped_initial_zero_and_epoch_transitions() {
     let p = plan(false, false);
     let mut engine = CountEngine::new(&p, limits()).unwrap();
@@ -501,4 +596,185 @@ fn high_presence_replacement_is_order_independent() {
             .is_empty()
     );
     assert_eq!(engine.epoch(), Epoch(3));
+}
+
+#[test]
+fn filtered_count_matches_raw_and_reference_at_each_cut() {
+    let predicate = Expr::Greater(
+        Box::new(Expr::Column(FieldId(2))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let filtered = Plan::filter(Plan::source(RelationId(1), schema()), predicate).unwrap();
+    let p = Plan::count(
+        filtered,
+        vec![FieldId(1)],
+        Some(Expr::Column(FieldId(2))),
+        FieldId(3),
+        "count".into(),
+    )
+    .unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    let yes = row(Some("A"), Some(2));
+    let no = row(Some("A"), Some(0));
+    let null = row(None, None);
+    accumulate(
+        &mut bag,
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(yes.clone(), 2), (no.clone(), 1), (null.clone(), 1)],
+        )
+        .unwrap(),
+    );
+    check(
+        &p,
+        vec![(yes.clone(), 2), (no.clone(), 1), (null.clone(), 1)],
+        &bag,
+        BTreeMap::from([(result(&p, Some(Some("A")), 2), 1)]),
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(no.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    accumulate(
+        &mut bag,
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(yes.clone(), -1), (no, -1), (null, -1)],
+        )
+        .unwrap(),
+    );
+    check(
+        &p,
+        vec![(yes, 1)],
+        &bag,
+        BTreeMap::from([(result(&p, Some(Some("A")), 1), 1)]),
+    );
+}
+
+#[test]
+fn filter_expression_overflow_rejects_without_committing_source() {
+    let predicate = Expr::Greater(
+        Box::new(Expr::Add(
+            Box::new(Expr::Column(FieldId(2))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(1),
+                data_type: LogicalType::BigInt,
+            }),
+        )),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(0),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let filtered = Plan::filter(Plan::source(RelationId(1), schema()), predicate).unwrap();
+    let p = Plan::count(filtered, vec![], None, FieldId(3), "count".into()).unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let before = e.output().to_vec();
+    let bad = row(Some("A"), Some(i64::MAX));
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(bad.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(bad, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert!(
+        e.apply(Epoch(0), RelationId(1), &vec![(row(Some("A"), None), 1)])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn excluded_rows_consume_state_and_remain_key_local() {
+    let predicate = Expr::Greater(
+        Box::new(Expr::Column(FieldId(2))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let p = Plan::count(
+        Plan::filter(Plan::source(RelationId(1), schema()), predicate).unwrap(),
+        vec![],
+        None,
+        FieldId(3),
+        "count".into(),
+    )
+    .unwrap();
+    let mut limited = limits();
+    limited.state_rows = 1;
+    let mut e = CountEngine::new(&p, limited).unwrap();
+    let no = row(Some("a"), Some(0));
+    assert!(
+        e.apply(Epoch(0), RelationId(1), &vec![(no.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(row(Some("b"), None), 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(
+        e.apply(Epoch(1), RelationId(1), &vec![(no, -1)])
+            .unwrap()
+            .is_empty()
+    );
+    for background in [1, 10, 100] {
+        let mut bound = limits();
+        bound.state_rows = 512;
+        bound.work = 5_000_000;
+        let mut engine = CountEngine::new(&p, bound).unwrap();
+        for i in 0..background {
+            let key = format!("background-{i}");
+            engine
+                .apply(
+                    Epoch(i),
+                    RelationId(1),
+                    &vec![(row(Some(&key), Some(0)), 1)],
+                )
+                .unwrap();
+        }
+        assert!(
+            engine
+                .apply(
+                    Epoch(background),
+                    RelationId(1),
+                    &vec![(row(Some("target"), None), 1)]
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn nested_filters_and_filtered_sum_remain_unsupported() {
+    let predicate = || Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    let source = || Plan::source(RelationId(1), schema());
+    let nested = Plan::filter(Plan::filter(source(), predicate()).unwrap(), predicate()).unwrap();
+    let count = Plan::count(nested, vec![], None, FieldId(3), "n".into()).unwrap();
+    assert!(matches!(
+        CountEngine::new(&count, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let filtered = Plan::filter(source(), predicate()).unwrap();
+    assert_eq!(
+        Plan::sum_bigint(filtered, vec![], FieldId(2), FieldId(3), "s".into()),
+        Err(rock_algebra::PlanError::WrongExpressionType)
+    );
 }
