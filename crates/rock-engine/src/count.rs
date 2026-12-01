@@ -68,6 +68,7 @@ pub struct CountEngine<'a> {
     predicate: Option<&'a Expr>,
     indices: Vec<usize>,
     counted: Option<usize>,
+    count_expr: Option<&'a Expr>,
     sum_mode: bool,
     avg_mode: bool,
     sum_scale: i16,
@@ -206,15 +207,19 @@ impl<'a> CountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         let plan = count_plan;
-        let counted = match (sum_field, expr) {
+        let (counted, count_expr) = match (sum_field, expr) {
             (Some(id), _) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), id))
+                (Some(field_index(input.schema(), id)), None)
             }
-            (None, None) => None,
+            (None, None) => (None, None),
             (None, Some(Expr::Column(id))) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), *id))
+                (Some(field_index(input.schema(), *id)), None)
+            }
+            (None, Some(expr)) if !allow_join => {
+                inspect_expr(expr, &mut budget, 0)?;
+                (None, Some(expr))
             }
             _ => return Err(Error::UnsupportedPlan),
         };
@@ -305,6 +310,7 @@ impl<'a> CountEngine<'a> {
             predicate,
             indices,
             counted,
+            count_expr,
             sum_mode,
             avg_mode,
             sum_scale,
@@ -463,10 +469,13 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(delta))
                 .ok_or(Error::Overflow)?;
-            if self
-                .counted
-                .is_none_or(|column| item.row.values()[column] != Value::Null)
-            {
+            let non_null = if let Some(expr) = self.count_expr {
+                expression(expr, self.schema, &item.row, budget, 0)? != Value::Null
+            } else {
+                self.counted
+                    .is_none_or(|column| item.row.values()[column] != Value::Null)
+            };
+            if non_null {
                 if self.sum_mode {
                     let coefficient = match item.row.values()[self.counted.expect("SUM column")] {
                         Value::BigInt(value) => i128::from(value),
