@@ -173,6 +173,12 @@ pub enum Node {
         groups: Vec<FieldId>,
         field: FieldId,
     },
+    /// Direct-source SUM of a BIGINT expression.
+    SumBigIntExpr {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        expr: Expr,
+    },
     /// Direct-source AVG of a BIGINT column.
     AvgBigInt {
         input: Box<Plan>,
@@ -346,6 +352,47 @@ impl Plan {
         })
     }
 
+    /// BIGINT expression SUM over a source or filtered source.
+    pub fn sum_bigint_expr(
+        input: Self,
+        groups: Vec<FieldId>,
+        expr: Expr,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
+        let supported = match input.node() {
+            Node::Source(_) => true,
+            Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+            _ => false,
+        };
+        if !supported || expr.descriptor(&input.schema)?.0 != LogicalType::BigInt {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let count = Self::count(input, groups, Some(expr), id, name)?;
+        let mut fields = count.schema.fields().to_vec();
+        let result = fields.last_mut().expect("aggregate result field");
+        result.data_type = LogicalType::Numeric;
+        result.nullable = true;
+        let schema = Schema::new(fields).expect("count schema has unique fields");
+        let Node::Count {
+            input,
+            groups,
+            expr: Some(expr),
+        } = count.node
+        else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema,
+            depth: count.depth,
+            node: Node::SumBigIntExpr {
+                input,
+                groups,
+                expr,
+            },
+        })
+    }
+
     /// Direct-source BIGINT AVG, with PostgreSQL division scale and rounding.
     pub fn avg_bigint(
         input: Self,
@@ -479,6 +526,7 @@ impl Plan {
                 | Node::Project { input, .. }
                 | Node::Count { input, .. }
                 | Node::SumBigInt { input, .. }
+                | Node::SumBigIntExpr { input, .. }
                 | Node::SumDecimal { input, .. }
                 | Node::AvgBigInt { input, .. } => pending.push((input, depth + 1)),
                 Node::InnerJoin { left, right, .. } => {
@@ -943,21 +991,33 @@ fn evaluate_node(
             }
             Ok(output)
         }
-        Node::SumBigInt {
-            input,
-            groups,
-            field,
-        }
-        | Node::SumDecimal {
-            input,
-            groups,
-            field,
-        }
-        | Node::AvgBigInt {
-            input,
-            groups,
-            field,
-        } => {
+        Node::SumBigInt { .. }
+        | Node::SumDecimal { .. }
+        | Node::AvgBigInt { .. }
+        | Node::SumBigIntExpr { .. } => {
+            let (input, groups, field, expr) = match &plan.node {
+                Node::SumBigInt {
+                    input,
+                    groups,
+                    field,
+                }
+                | Node::SumDecimal {
+                    input,
+                    groups,
+                    field,
+                }
+                | Node::AvgBigInt {
+                    input,
+                    groups,
+                    field,
+                } => (input, groups, Some(field), None),
+                Node::SumBigIntExpr {
+                    input,
+                    groups,
+                    expr,
+                } => (input, groups, None, Some(expr)),
+                _ => unreachable!(),
+            };
             // With at most U distinct rows, each multiplicity <= i64::MAX,
             // every prefix has magnitude <= U * i64::MAX * (10^38-1)
             // < 2^254 on <=64-bit targets, even before cancellation.
@@ -974,15 +1034,17 @@ fn evaluate_node(
                 grouped.insert(key, (NumericInteger::ZERO, 0));
             }
             budget.work(input.schema.fields().len())?;
-            let index = input
-                .schema
-                .fields()
-                .iter()
-                .position(|f| f.id == *field)
-                .expect("validated sum field");
-            let scale = match input.schema.fields()[index].data_type {
-                LogicalType::BigInt => 0,
-                LogicalType::Decimal(ty) => ty.scale(),
+            let index = field.map(|field| {
+                input
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *field)
+                    .expect("validated sum field")
+            });
+            let scale = match index.map(|i| input.schema.fields()[i].data_type) {
+                None | Some(LogicalType::BigInt) => 0,
+                Some(LogicalType::Decimal(ty)) => ty.scale(),
                 _ => unreachable!("validated sum type"),
             };
             for (row, count) in rows {
@@ -1008,10 +1070,23 @@ fn evaluate_node(
                 budget.entry(grouped.len(), bytes, &key)?;
                 budget.bytes(16 * std::mem::size_of::<(NumericInteger, i128)>())?;
                 let state = grouped.entry(key).or_insert((NumericInteger::ZERO, 0));
-                match row.values()[index] {
+                if expr.is_some() {
+                    // Four-word multiply/add and i128 support update; expression
+                    // traversal is charged separately by `expression`.
+                    budget.work(512)?;
+                }
+                let evaluated = expr
+                    .map(|expr| expression(expr, &input.schema, &row, budget, 0))
+                    .transpose()?;
+                let value = match (index, evaluated.as_ref()) {
+                    (Some(index), None) => &row.values()[index],
+                    (None, Some(value)) => value,
+                    _ => unreachable!("validated sum argument"),
+                };
+                match value {
                     Value::Null => (),
                     Value::BigInt(value) => {
-                        let term = NumericInteger::from(value)
+                        let term = NumericInteger::from(*value)
                             .checked_mul(NumericInteger::from(count))
                             .ok_or(EvaluationError::Overflow)?;
                         state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;

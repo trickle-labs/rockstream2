@@ -716,3 +716,16 @@ fn count_expressions_bind_but_unsupported_forms_remain_closed() {
         );
     }
 }
+
+#[test]
+fn sum_expression_reference_does_not_expand_sql_admission() {
+    assert_eq!(
+        bind(
+            "SELECT SUM(amount + 1) FROM orders",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::Unsupported)
+    );
+}

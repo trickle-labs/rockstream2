@@ -218,3 +218,62 @@ fn key_dropping_avg_projection_is_not_a_count_or_sum_plan() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn expression_sum_reference_is_not_admitted_by_incremental_engines() {
+    use rock_algebra::Expr;
+    use rock_engine::{AvgEngine, CountEngine, JoinCountEngine, JoinEngine, SumEngine};
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "v".into(),
+        data_type: LogicalType::BigInt,
+        nullable: true,
+    }])
+    .unwrap();
+    let expr = Expr::Add(
+        Box::new(Expr::Column(FieldId(1))),
+        Box::new(Expr::Literal {
+            value: rock_core::Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let plan = Plan::sum_bigint_expr(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        expr,
+        FieldId(2),
+        "s".into(),
+    )
+    .unwrap();
+    let limits = Limits {
+        input_rows: 8,
+        state_rows: 16,
+        output_rows: 8,
+        bytes: 1_000_000,
+        work: 10_000_000,
+    };
+    assert!(matches!(
+        Engine::new(&plan, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        CountEngine::new(&plan, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        JoinCountEngine::new(&plan, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        JoinEngine::new(&plan, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        SumEngine::new(&plan, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        AvgEngine::new(&plan, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+}

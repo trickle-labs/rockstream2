@@ -152,6 +152,7 @@ impl<'a> Engine<'a> {
                 Node::InnerJoin { .. }
                 | Node::Count { .. }
                 | Node::SumBigInt { .. }
+                | Node::SumBigIntExpr { .. }
                 | Node::SumDecimal { .. }
                 | Node::AvgBigInt { .. } => {
                     return Err(Error::UnsupportedPlan);
@@ -477,6 +478,7 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
         Node::Source(_) | Node::InnerJoin { .. } => Ok(Some(budget.copy_row(source)?)),
         Node::Count { .. }
         | Node::SumBigInt { .. }
+        | Node::SumBigIntExpr { .. }
         | Node::SumDecimal { .. }
         | Node::AvgBigInt { .. } => {
             unreachable!("COUNT plans are rejected during construction")
