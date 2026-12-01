@@ -426,3 +426,56 @@ fn sql_join_count_preserves_decimal_groups_and_null_counted_values() {
         std::collections::BTreeMap::from([(output(6), -1), (output(2), 1)])
     );
 }
+
+#[test]
+fn self_join_count_supports_decimal_payload_but_rejects_decimal_keys() {
+    use rock_algebra::PlanError;
+    use rock_core::decimal::{Decimal, DecimalType};
+    use rock_sql::BindError;
+    let ty = DecimalType::new(3, 2).unwrap();
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    assert_eq!(
+        bind_join(
+            "SELECT COUNT(*) FROM items a JOIN items b ON a.amount = b.amount",
+            &relations
+        ),
+        Err(BindError::InvalidPlan(
+            PlanError::UnsupportedDecimalOperation
+        ))
+    );
+    let p = bind_join("SELECT a.amount, COUNT(b.amount) FROM items a JOIN items b ON a.id = b.id GROUP BY a.amount", &relations).unwrap();
+    let value = Value::Decimal(Decimal::new(ty, 42).unwrap());
+    let a = Row::new(&s, vec![Value::BigInt(5), value.clone()]).unwrap();
+    let n = Row::new(&s, vec![Value::BigInt(5), Value::Null]).unwrap();
+    let expected = Row::new(p.schema(), vec![value, Value::BigInt(4)]).unwrap();
+    let null_group = Row::new(p.schema(), vec![Value::Null, Value::BigInt(2)]).unwrap();
+    let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
+    let changes = engine.apply_self(Epoch(0), &vec![(a, 2), (n, 1)]).unwrap();
+    assert_eq!(changes.len(), 2);
+    assert_eq!(
+        changes
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        std::collections::BTreeMap::from([(expected, 1), (null_group, 1)])
+    );
+}
