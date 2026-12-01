@@ -3,6 +3,46 @@ use rock_core::{Field, FieldId, LogicalType, RelationId, Schema};
 use rock_engine::{Engine, Error, Limits};
 
 #[test]
+fn join_sum_reference_is_not_admitted_by_incremental_sum_engine() {
+    use rock_engine::SumEngine;
+    let schema = |key, value| {
+        Schema::new(vec![
+            Field {
+                id: FieldId(key),
+                name: "k".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(value),
+                name: "v".into(),
+                data_type: LogicalType::BigInt,
+                nullable: true,
+            },
+        ])
+        .unwrap()
+    };
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1, 2)),
+        Plan::source(RelationId(2), schema(3, 4)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let plan = Plan::sum_bigint(join, vec![], FieldId(4), FieldId(5), "s".into()).unwrap();
+    let limits = Limits {
+        input_rows: 16,
+        state_rows: 32,
+        output_rows: 16,
+        bytes: 1_000_000,
+        work: 1_000_000,
+    };
+    assert!(matches!(
+        SumEngine::new(&plan, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
 fn reference_sum_is_not_admitted_by_incremental_engine() {
     let schema = Schema::new(vec![Field {
         id: FieldId(1),
