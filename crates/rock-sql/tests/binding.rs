@@ -69,6 +69,7 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
+        "SELECT SUM(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -315,4 +316,194 @@ fn narrow_integer_sql_binding_is_explicitly_unsupported() {
             ));
         }
     }
+}
+
+#[test]
+fn count_queries_bind_grouping_nulls_and_projection_order() {
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(0),
+            name: "region".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(1),
+            name: "amount".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "other".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let source = vec![
+        (
+            Row::new(
+                &input,
+                vec![Value::Text("A".into()), Value::BigInt(1), Value::Null],
+            )
+            .unwrap(),
+            2,
+        ),
+        (
+            Row::new(
+                &input,
+                vec![Value::Text("A".into()), Value::Null, Value::BigInt(9)],
+            )
+            .unwrap(),
+            1,
+        ),
+        (
+            Row::new(&input, vec![Value::Null, Value::Null, Value::BigInt(8)]).unwrap(),
+            1,
+        ),
+    ];
+    let cases = [
+        (
+            "SELECT COUNT(*) FROM orders",
+            vec![(vec![Value::BigInt(4)], 1)],
+        ),
+        (
+            "SELECT COUNT(o.amount) AS n, o.region FROM orders o GROUP BY o.region",
+            vec![
+                (vec![Value::BigInt(2), Value::Text("A".into())], 1),
+                (vec![Value::BigInt(0), Value::Null], 1),
+            ],
+        ),
+        (
+            "SELECT COUNT(*) FROM orders GROUP BY region",
+            vec![(vec![Value::BigInt(3)], 1), (vec![Value::BigInt(1)], 1)],
+        ),
+        (
+            "SELECT COUNT(*) FROM orders WHERE amount > 0",
+            vec![(vec![Value::BigInt(2)], 1)],
+        ),
+    ];
+    for (sql, raw) in cases {
+        let plan = bind(sql, "orders", RelationId(7), input.clone()).unwrap();
+        let expected = raw
+            .into_iter()
+            .map(|(values, weight)| (Row::new(plan.schema(), values).unwrap(), weight))
+            .collect();
+        assert_eq!(
+            evaluate(&plan, &BTreeMap::from([(RelationId(7), source.clone())])),
+            Ok(expected),
+            "{sql}"
+        );
+    }
+    let plan = bind(
+        "SELECT COUNT(*) FROM orders",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    assert_eq!(plan.schema().fields()[0].name, "count");
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), vec![])])),
+        Ok(BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap(),
+            1
+        )]))
+    );
+    let plan = bind(
+        "SELECT COUNT(*) FROM orders GROUP BY region",
+        "orders",
+        RelationId(7),
+        input.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), vec![])])),
+        Ok(BTreeMap::new())
+    );
+    let ties = vec![(source[0].0.clone(), 1), (source[2].0.clone(), 1)];
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), ties)])),
+        Ok(BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap(),
+            2
+        )]))
+    );
+}
+
+#[test]
+fn count_rejects_unsupported_forms_before_lowering() {
+    for sql in [
+        "SELECT COUNT(DISTINCT amount) FROM orders",
+        "SELECT COUNT(ALL amount) FROM orders",
+        "SELECT COUNT(amount + 1) FROM orders",
+        "SELECT COUNT() FROM orders",
+        "SELECT COUNT(region, amount) FROM orders",
+        "SELECT COUNT(*) FILTER (WHERE amount > 0) FROM orders",
+        "SELECT COUNT(*) OVER () FROM orders",
+        "SELECT COUNT(*) FROM orders GROUP BY 1",
+        "SELECT COUNT(*) FROM orders GROUP BY region, region",
+        "SELECT COUNT(*) FROM orders GROUP BY ROLLUP(region)",
+        "SELECT region FROM orders GROUP BY ()",
+        "SELECT COUNT(*) FROM orders GROUP BY GROUPING SETS (())",
+        "SELECT COUNT(*), COUNT(amount) FROM orders",
+        "SELECT region, COUNT(*) FROM orders",
+        "SELECT amount, COUNT(*) FROM orders GROUP BY region",
+        "SELECT COUNT(*) FROM orders HAVING COUNT(*) > 0",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        bind(
+            "SELECT COUNT(orders.amount) FROM orders AS o",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownRelation)
+    );
+}
+
+#[test]
+fn derived_numeric_input_is_not_sql_bindable() {
+    let numeric = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "v".into(),
+        data_type: LogicalType::Numeric,
+        nullable: true,
+    }])
+    .unwrap();
+    assert_eq!(
+        bind(
+            "SELECT v FROM orders",
+            "orders",
+            RelationId(7),
+            numeric.clone()
+        ),
+        Err(BindError::Unsupported)
+    );
+    let relations = [
+        rock_sql::Relation {
+            name: "orders",
+            id: RelationId(7),
+            schema: &numeric,
+        },
+        rock_sql::Relation {
+            name: "other",
+            id: RelationId(8),
+            schema: &numeric,
+        },
+    ];
+    assert_eq!(
+        rock_sql::bind_join(
+            "SELECT o.v FROM orders o JOIN other x ON o.v = x.v",
+            &relations
+        ),
+        Err(BindError::Unsupported)
+    );
 }

@@ -6,6 +6,37 @@ use rock_algebra::{EvaluationError, Expr, Plan, PlanError, Projection, Sources};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
 use std::collections::BTreeMap;
 
+#[test]
+fn decimal_literals_require_matching_descriptor_and_decimal_equality_is_unsupported() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let ty = DecimalType::new(3, 2).unwrap();
+    let other = DecimalType::new(3, 1).unwrap();
+    let input = Plan::source(RelationId(1), rock_core::Schema::new(vec![]).unwrap());
+    let literal = |data_type| Expr::Literal {
+        value: Value::Decimal(Decimal::new(ty, 12).unwrap()),
+        data_type: LogicalType::Decimal(data_type),
+    };
+    let projection = |expr| {
+        vec![Projection {
+            id: FieldId(9),
+            name: "d".into(),
+            expr,
+        }]
+    };
+    assert!(Plan::project(input.clone(), projection(literal(ty))).is_ok());
+    assert_eq!(
+        Plan::project(input.clone(), projection(literal(other))),
+        Err(PlanError::InvalidLiteral)
+    );
+    assert_eq!(
+        Plan::filter(
+            input,
+            Expr::Equal(Box::new(literal(ty)), Box::new(literal(ty)))
+        ),
+        Err(PlanError::UnsupportedDecimalOperation)
+    );
+}
+
 fn source_schema() -> Schema {
     Schema::new(vec![
         Field {

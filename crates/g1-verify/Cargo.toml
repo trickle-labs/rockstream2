@@ -20,3 +20,23 @@ all = "deny"
 [[example]]
 name = "projection"
 test = true
+
+[[example]]
+name = "join_incremental"
+test = true
+
+[[example]]
+name = "join_count_reference"
+test = true
+
+[[example]]
+name = "join_count_incremental"
+test = true
+
+[[example]]
+name = "self_join_count"
+test = true
+
+[[example]]
+name = "self_join_different"
+test = true

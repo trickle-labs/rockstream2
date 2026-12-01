@@ -1,7 +1,13 @@
 //! Bounded in-memory incremental evaluation for the current linear plan slice.
 
+mod count;
 mod join;
+mod join_count;
+mod sum;
+pub use count::CountEngine;
 pub use join::JoinEngine;
+pub use join_count::JoinCountEngine;
+pub use sum::SumEngine;
 
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, RowError, Schema, Value};
@@ -141,7 +147,9 @@ impl<'a> Engine<'a> {
                         output_bytes: 0,
                     });
                 }
-                Node::InnerJoin { .. } | Node::Count { .. } => return Err(Error::UnsupportedPlan),
+                Node::InnerJoin { .. } | Node::Count { .. } | Node::SumBigInt { .. } => {
+                    return Err(Error::UnsupportedPlan);
+                }
                 Node::Filter { input, predicate } => {
                     inspect_expr(predicate, &mut plan_budget, 0)?;
                     source_plan = input;
@@ -425,9 +433,9 @@ fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Err
 fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Row>, Error> {
     budget.work(1)?;
     match plan.node() {
-        Node::Source(_) => Ok(Some(budget.copy_row(source)?)),
-        Node::InnerJoin { .. } | Node::Count { .. } => {
-            unreachable!("nonlinear plans are rejected during construction")
+        Node::Source(_) | Node::InnerJoin { .. } => Ok(Some(budget.copy_row(source)?)),
+        Node::Count { .. } | Node::SumBigInt { .. } => {
+            unreachable!("COUNT plans are rejected during construction")
         }
         Node::Filter { input, predicate } => {
             let Some(row) = transform(input, source, budget)? else {
@@ -630,16 +638,25 @@ impl Budget {
         self.work(visits)
     }
 
-    fn reserve<T>(&mut self, vector: &mut Vec<T>, count: usize) -> Result<(), Error> {
-        let requested = count.checked_mul(size_of::<T>()).ok_or(Error::ByteLimit)?;
+    fn reserve<T>(&mut self, vector: &mut Vec<T>, additional: usize) -> Result<(), Error> {
+        let target = vector
+            .len()
+            .checked_add(additional)
+            .ok_or(Error::ByteLimit)?;
+        if target <= vector.capacity() {
+            return Ok(());
+        }
+        // The previous backing is already charged. A reallocation may retain it
+        // while allocating the entire new backing, not just the added elements.
+        let requested = target.checked_mul(size_of::<T>()).ok_or(Error::ByteLimit)?;
         self.work(requested.checked_mul(2).ok_or(Error::WorkLimit)?)?;
         self.bytes(requested)?;
         vector
-            .try_reserve_exact(count)
+            .try_reserve_exact(additional)
             .map_err(|_| Error::Allocation)?;
         let extra = vector
             .capacity()
-            .saturating_sub(count)
+            .saturating_sub(target)
             .checked_mul(size_of::<T>())
             .ok_or(Error::ByteLimit)?;
         self.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
@@ -650,6 +667,57 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vector_growth_is_admitted_before_allocation() {
+        for byte_limited in [true, false] {
+            let mut data = Vec::with_capacity(4);
+            let original_capacity = data.capacity();
+            data.resize(original_capacity, 0u8);
+            let target = original_capacity + 5;
+            let mut budget = Budget {
+                remaining_bytes: if byte_limited { target - 1 } else { target },
+                remaining_work: if byte_limited {
+                    usize::MAX
+                } else {
+                    2 * target - 1
+                },
+            };
+            let error = if byte_limited {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            };
+            assert_eq!(budget.reserve(&mut data, 5), Err(error));
+            assert_eq!(data.capacity(), original_capacity);
+            assert_eq!(data.len(), original_capacity);
+        }
+        let mut data = Vec::with_capacity(4);
+        let original_capacity = data.capacity();
+        data.resize(original_capacity, 0u8);
+        let target = original_capacity + 5;
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(budget.reserve(&mut data, 5), Ok(()));
+        assert!(data.capacity() >= target);
+        assert_eq!(data.len(), original_capacity);
+    }
+
+    #[test]
+    fn existing_vector_capacity_is_not_charged_twice() {
+        let mut data = Vec::with_capacity(4);
+        data.push(7u8);
+        let available = data.capacity() - data.len();
+        let mut budget = Budget {
+            remaining_bytes: 0,
+            remaining_work: 0,
+        };
+        assert_eq!(budget.reserve(&mut data, available), Ok(()));
+        assert_eq!(budget.reserve(&mut data, usize::MAX), Err(Error::ByteLimit));
+        assert_eq!(data, [7]);
+    }
 
     #[test]
     fn dropping_previous_output_is_precharged_and_retryable() {
