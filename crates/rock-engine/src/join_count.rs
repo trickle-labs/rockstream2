@@ -51,7 +51,7 @@ impl<'a> JoinCountEngine<'a> {
     pub fn sources(&self) -> (RelationId, RelationId) {
         self.join.sources()
     }
-    /// Apply a single transaction to both aliases of a same-key self-join.
+    /// Apply a single transaction to both aliases of a self-join.
     #[allow(clippy::ptr_arg)]
     pub fn apply_self(
         &mut self,

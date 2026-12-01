@@ -134,8 +134,9 @@ impl<'a> JoinEngine<'a> {
             left_keys.push(field_index(left.schema(), l));
             right_keys.push(field_index(right.schema(), r));
         }
-        // A self-join shares one arrangement only for the same source positions.
-        if left_id == right_id && (left_schema != right_schema || left_keys != right_keys) {
+        // Both aliases must observe the same source schema. Different key
+        // positions use two independently bounded arrangements.
+        if left_id == right_id && left_schema != right_schema {
             return Err(Error::UnsupportedPlan);
         }
         inspect_composed_plan(join, &mut budget)?;
@@ -187,7 +188,7 @@ impl<'a> JoinEngine<'a> {
         Ok(&self.output)
     }
 
-    /// Apply one source transaction to both aliases of a same-key self-join.
+    /// Apply one source transaction to both aliases of a self-join.
     #[allow(clippy::ptr_arg)]
     pub fn apply_self(
         &mut self,
@@ -212,7 +213,11 @@ impl<'a> JoinEngine<'a> {
         if self.left_id != self.right_id {
             return Err(Error::UnsupportedPlan);
         }
-        self.prepare_epoch_inner(epoch, changes, &Vec::new(), budget, true)
+        if self.left_keys == self.right_keys {
+            self.prepare_epoch_inner(epoch, changes, &Vec::new(), budget, true)
+        } else {
+            self.prepare_epoch_inner(epoch, changes, changes, budget, false)
+        }
     }
 
     pub(super) fn prepare_epoch(
@@ -240,9 +245,10 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::WrongEpoch);
         }
         let next_epoch = epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        let same_source = self.left_id == self.right_id;
         if left
             .len()
-            .checked_add(right.len())
+            .checked_add(if same_source { 0 } else { right.len() })
             .is_none_or(|n| n > self.limits.input_rows)
         {
             return Err(Error::InputLimit);
@@ -261,7 +267,10 @@ impl<'a> JoinEngine<'a> {
                 .checked_add(self.output_bytes)
                 .ok_or(Error::WorkLimit)?,
         )?;
-        for batch in [left, right] {
+        for batch in [left, right]
+            .into_iter()
+            .take(if same_source { 1 } else { 2 })
+        {
             budget.bytes(
                 batch
                     .capacity()
