@@ -424,3 +424,44 @@ fn sum_descendants_keep_source_identity_and_numeric_union_fails_closed() {
         Err(PlanError::ConflictingSource(RelationId(1)))
     );
 }
+
+#[test]
+fn binary_validation_traverses_avg_descendants() {
+    use rock_algebra::{Expr, Projection};
+    let a = schema(1, "v", true, LogicalType::BigInt);
+    let conflicting = schema(1, "other", true, LogicalType::BigInt);
+    let projected_avg = |s| {
+        let avg = Plan::avg_bigint(
+            Plan::source(RelationId(1), s),
+            vec![],
+            FieldId(1),
+            FieldId(2),
+            "avg".into(),
+        )
+        .unwrap();
+        Plan::project(
+            avg,
+            vec![Projection {
+                id: FieldId(3),
+                name: "v".into(),
+                expr: Expr::Literal {
+                    value: Value::BigInt(1),
+                    data_type: LogicalType::BigInt,
+                },
+            }],
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        Plan::union_all(projected_avg(a.clone()), projected_avg(conflicting.clone())),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+    assert_eq!(
+        Plan::inner_join(
+            projected_avg(a),
+            projected_avg(conflicting),
+            vec![(FieldId(3), FieldId(3))]
+        ),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}

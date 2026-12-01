@@ -66,6 +66,7 @@ pub struct CountEngine<'a> {
     indices: Vec<usize>,
     counted: Option<usize>,
     sum_mode: bool,
+    avg_mode: bool,
     sum_scale: i16,
     limits: Limits,
     epoch: Epoch,
@@ -113,9 +114,15 @@ impl<'a> CountEngine<'a> {
                 groups,
                 field,
             } if !allow_join => (input, groups, None, Some(*field)),
+            Node::AvgBigInt {
+                input,
+                groups,
+                field,
+            } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
+        let avg_mode = matches!(count_plan.node(), Node::AvgBigInt { .. });
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
@@ -126,7 +133,7 @@ impl<'a> CountEngine<'a> {
             Node::Filter {
                 input: source,
                 predicate,
-            } if !allow_join && !sum_mode => {
+            } if !allow_join => {
                 let Node::Source(id) = source.node() else {
                     return Err(Error::UnsupportedPlan);
                 };
@@ -289,6 +296,7 @@ impl<'a> CountEngine<'a> {
             indices,
             counted,
             sum_mode,
+            avg_mode,
             sum_scale,
             limits,
             epoch: Epoch(0),
@@ -584,16 +592,28 @@ impl<'a> CountEngine<'a> {
             {
                 return Err(Error::InvalidMultiplicity);
             }
+            if self.avg_mode {
+                // Two passes each finalize the old and new value. Charge all four
+                // bounded finalizations before doing any of them.
+                budget.work(4 * crate::avg::FINALIZE_WORK)?;
+            }
             let old_value = aggregate_value(
                 self.sum_mode,
+                self.avg_mode,
                 self.sum_scale,
                 group.old_count,
                 group.old_sum,
             )?;
-            let value = aggregate_value(self.sum_mode, self.sum_scale, group.count, group.sum)?;
+            let value = aggregate_value(
+                self.sum_mode,
+                self.avg_mode,
+                self.sum_scale,
+                group.count,
+                group.sum,
+            )?;
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
-            if old_visible != new_visible || old_value != value {
+            if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
                 output_len = output_len
                     .checked_add(usize::from(old_visible))
                     .and_then(|n| n.checked_add(usize::from(new_visible)))
@@ -631,16 +651,23 @@ impl<'a> CountEngine<'a> {
         for group in &groups {
             let old_value = aggregate_value(
                 self.sum_mode,
+                self.avg_mode,
                 self.sum_scale,
                 group.old_count,
                 group.old_sum,
             )
             .expect("prepared old aggregate");
-            let value = aggregate_value(self.sum_mode, self.sum_scale, group.count, group.sum)
-                .expect("prepared aggregate");
+            let value = aggregate_value(
+                self.sum_mode,
+                self.avg_mode,
+                self.sum_scale,
+                group.count,
+                group.sum,
+            )
+            .expect("prepared aggregate");
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
-            if old_visible != new_visible || old_value != value {
+            if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
                 if old_visible {
                     push_output(
                         self.plan.schema(),
@@ -852,10 +879,18 @@ fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
-fn aggregate_value(sum_mode: bool, scale: i16, count: i128, sum: i256) -> Result<Value, Error> {
+fn aggregate_value(
+    sum_mode: bool,
+    avg_mode: bool,
+    scale: i16,
+    count: i128,
+    sum: i256,
+) -> Result<Value, Error> {
     if sum_mode {
         Ok(if count == 0 {
             Value::Null
+        } else if avg_mode {
+            Value::Numeric(crate::avg::finalize(sum, count)?)
         } else {
             Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated SUM scale"))
         })
@@ -863,6 +898,14 @@ fn aggregate_value(sum_mode: bool, scale: i16, count: i128, sum: i256) -> Result
         Ok(Value::BigInt(
             i64::try_from(count).map_err(|_| Error::Overflow)?,
         ))
+    }
+}
+// AVG display scale is observable even when two numeric values compare equal.
+fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
+    if let (true, Value::Numeric(a), Value::Numeric(b)) = (avg_mode, old, new) {
+        a.scale() != b.scale() || a.coefficient() != b.coefficient()
+    } else {
+        old != new
     }
 }
 fn push_output(

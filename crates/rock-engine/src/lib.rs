@@ -1,9 +1,11 @@
 //! Bounded in-memory incremental evaluation for the current linear plan slice.
 
+mod avg;
 mod count;
 mod join;
 mod join_count;
 mod sum;
+pub use avg::{AvgChanges, AvgEngine, AvgRow, AvgRowRef};
 pub use count::CountEngine;
 pub use join::JoinEngine;
 pub use join_count::JoinCountEngine;
@@ -151,7 +153,8 @@ impl<'a> Engine<'a> {
                 | Node::UnionAll { .. }
                 | Node::Count { .. }
                 | Node::SumBigInt { .. }
-                | Node::SumDecimal { .. } => {
+                | Node::SumDecimal { .. }
+                | Node::AvgBigInt { .. } => {
                     return Err(Error::UnsupportedPlan);
                 }
                 Node::Filter { input, predicate } => {
@@ -444,8 +447,9 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
         Node::UnionAll { .. }
         | Node::Count { .. }
         | Node::SumBigInt { .. }
-        | Node::SumDecimal { .. } => {
-            unreachable!("UNION ALL, COUNT and SUM plans are rejected during construction")
+        | Node::SumDecimal { .. }
+        | Node::AvgBigInt { .. } => {
+            unreachable!("aggregate and UNION ALL plans are rejected during construction")
         }
         Node::Filter { input, predicate } => {
             let Some(row) = transform(input, source, budget)? else {

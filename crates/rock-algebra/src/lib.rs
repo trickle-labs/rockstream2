@@ -174,6 +174,12 @@ pub enum Node {
         groups: Vec<FieldId>,
         field: FieldId,
     },
+    /// Direct-source AVG of a BIGINT column.
+    AvgBigInt {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        field: FieldId,
+    },
     /// Direct-source SUM of a homogeneous declared DECIMAL column.
     SumDecimal {
         input: Box<Plan>,
@@ -308,7 +314,7 @@ impl Plan {
         })
     }
 
-    /// Direct-source BIGINT SUM. Empty and all-NULL groups produce NULL.
+    /// BIGINT SUM over a source, filtered source, or direct-source join.
     pub fn sum_bigint(
         input: Self,
         groups: Vec<FieldId>,
@@ -319,7 +325,7 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !matches!(input.node, Node::Source(_)) {
+        if !sum_input(&input) {
             return Err(PlanError::WrongExpressionType);
         }
         if Expr::Column(field).descriptor(&input.schema)?.0 != LogicalType::BigInt {
@@ -345,7 +351,41 @@ impl Plan {
         })
     }
 
-    /// Direct-source homogeneous DECIMAL SUM with an exact scaled result.
+    /// Direct-source BIGINT AVG, with PostgreSQL division scale and rounding.
+    pub fn avg_bigint(
+        input: Self,
+        groups: Vec<FieldId>,
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
+        if input.schema.fields().len() > 4096 {
+            return Err(PlanError::ResourceLimit);
+        }
+        if !matches!(input.node(), Node::Source(_)) {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let sum = Self::sum_bigint(input, groups, field, id, name)?;
+        let Node::SumBigInt {
+            input,
+            groups,
+            field,
+        } = sum.node
+        else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema: sum.schema,
+            depth: sum.depth,
+            node: Node::AvgBigInt {
+                input,
+                groups,
+                field,
+            },
+        })
+    }
+
+    /// Homogeneous DECIMAL SUM over a source, filtered source, or direct-source join.
     pub fn sum_decimal(
         input: Self,
         groups: Vec<FieldId>,
@@ -356,7 +396,7 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !matches!(input.node, Node::Source(_)) {
+        if !sum_input(&input) {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(
@@ -533,7 +573,8 @@ fn validate_binary_inputs(
             | Node::Project { input, .. }
             | Node::Count { input, .. }
             | Node::SumBigInt { input, .. }
-            | Node::SumDecimal { input, .. } => pending.push((input, depth + 1)),
+            | Node::SumDecimal { input, .. }
+            | Node::AvgBigInt { input, .. } => pending.push((input, depth + 1)),
             Node::InnerJoin { left, right, .. } | Node::UnionAll { left, right } => {
                 pending.push((left, depth + 1));
                 pending.push((right, depth + 1));
@@ -541,6 +582,17 @@ fn validate_binary_inputs(
         }
     }
     Ok(())
+}
+
+fn sum_input(input: &Plan) -> bool {
+    match input.node() {
+        Node::Source(_) => true,
+        Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+        Node::InnerJoin { left, right, .. } => {
+            matches!(left.node(), Node::Source(_)) && matches!(right.node(), Node::Source(_))
+        }
+        _ => false,
+    }
 }
 
 /// Each source is a complete SQL bag at one caller-selected complete cut.
@@ -747,6 +799,54 @@ fn add(
     Ok(())
 }
 
+// PostgreSQL's base-10000 normalized leading digit and weight for nonnegative
+// scale-zero integers. A zero has weight and first digit zero.
+fn avg_leading(mut value: NumericInteger) -> Result<(i32, i128), EvaluationError> {
+    let base = NumericInteger::from(10_000);
+    let mut weight = 0i32;
+    while value >= base {
+        value = value.checked_div(base).ok_or(EvaluationError::Overflow)?;
+        weight += 1;
+    }
+    Ok((weight, value.as_i128()))
+}
+
+fn avg_bigint_value(sum: NumericInteger, count: i128) -> Result<ScaledNumeric, EvaluationError> {
+    if count <= 0 {
+        return Err(EvaluationError::InvalidMultiplicity);
+    }
+    let negative = sum < NumericInteger::ZERO;
+    let magnitude = sum.checked_abs().ok_or(EvaluationError::Overflow)?;
+    let denominator = NumericInteger::from(count);
+    let (w1, d1) = avg_leading(magnitude)?;
+    let (w2, d2) = avg_leading(denominator)?;
+    let quotient_weight = w1 - w2 - i32::from(d1 <= d2);
+    let scale = (16 - 4 * quotient_weight).clamp(0, 1000);
+    let factor = NumericInteger::from(10)
+        .checked_pow(scale as u32)
+        .ok_or(EvaluationError::Overflow)?;
+    let numerator = magnitude
+        .checked_mul(factor)
+        .ok_or(EvaluationError::Overflow)?;
+    let (mut quotient, remainder) = numerator
+        .checked_div_rem(denominator)
+        .ok_or(EvaluationError::Overflow)?;
+    // Divide a nonnegative numerator by positive count, ties away from zero.
+    if remainder
+        .checked_mul(NumericInteger::from(2))
+        .ok_or(EvaluationError::Overflow)?
+        >= denominator
+    {
+        quotient = quotient
+            .checked_add(NumericInteger::from(1))
+            .ok_or(EvaluationError::Overflow)?;
+    }
+    if negative {
+        quotient = quotient.checked_neg().ok_or(EvaluationError::Overflow)?;
+    }
+    ScaledNumeric::new(quotient, scale as i16).ok_or(EvaluationError::Overflow)
+}
+
 fn finish(wide: BTreeMap<Row, i128>, budget: &mut Budget) -> Result<Bag, EvaluationError> {
     let mut output = BTreeMap::new();
     for (row, count) in wide {
@@ -912,21 +1012,26 @@ fn evaluate_node(
             input,
             groups,
             field,
+        }
+        | Node::AvgBigInt {
+            input,
+            groups,
+            field,
         } => {
             // With at most U distinct rows, each multiplicity <= i64::MAX,
             // every prefix has magnitude <= U * i64::MAX * (10^38-1)
             // < 2^254 on <=64-bit targets, even before cancellation.
             const _: () = assert!(usize::BITS <= 64);
             let rows = evaluate_node(input, sources, budget, depth + 1)?;
-            let mut grouped: BTreeMap<Row, (NumericInteger, bool)> = BTreeMap::new();
+            let mut grouped: BTreeMap<Row, (NumericInteger, i128)> = BTreeMap::new();
             if groups.is_empty() {
                 let mut values = budget.values(1)?;
                 values.push(Value::Null);
                 let key = Row::new(&plan.schema, values).expect("validated sum schema");
                 let bytes = budget.row_bytes(&key)?;
                 budget.entry(grouped.len(), bytes, &key)?;
-                budget.bytes(16 * std::mem::size_of::<(NumericInteger, bool)>())?;
-                grouped.insert(key, (NumericInteger::ZERO, false));
+                budget.bytes(16 * std::mem::size_of::<(NumericInteger, i128)>())?;
+                grouped.insert(key, (NumericInteger::ZERO, 0));
             }
             budget.work(input.schema.fields().len())?;
             let index = input
@@ -961,8 +1066,8 @@ fn evaluate_node(
                 let key = Row::new(&plan.schema, values).expect("validated sum group");
                 let bytes = budget.row_bytes(&key)?;
                 budget.entry(grouped.len(), bytes, &key)?;
-                budget.bytes(16 * std::mem::size_of::<(NumericInteger, bool)>())?;
-                let state = grouped.entry(key).or_insert((NumericInteger::ZERO, false));
+                budget.bytes(16 * std::mem::size_of::<(NumericInteger, i128)>())?;
+                let state = grouped.entry(key).or_insert((NumericInteger::ZERO, 0));
                 match row.values()[index] {
                     Value::Null => (),
                     Value::BigInt(value) => {
@@ -970,26 +1075,39 @@ fn evaluate_node(
                             .checked_mul(NumericInteger::from(count))
                             .ok_or(EvaluationError::Overflow)?;
                         state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
-                        state.1 = true;
+                        state.1 = state
+                            .1
+                            .checked_add(i128::from(count))
+                            .ok_or(EvaluationError::Overflow)?;
                     }
                     Value::Decimal(value) => {
                         let term = NumericInteger::from(value.coefficient())
                             .checked_mul(NumericInteger::from(count))
                             .ok_or(EvaluationError::Overflow)?;
                         state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
-                        state.1 = true;
+                        state.1 = state
+                            .1
+                            .checked_add(i128::from(count))
+                            .ok_or(EvaluationError::Overflow)?;
                     }
                     _ => unreachable!("validated sum argument"),
                 }
             }
             let mut output = BTreeMap::new();
-            for (key, (sum, seen)) in grouped {
+            for (key, (sum, count)) in grouped {
                 let mut values = budget.values(key.values().len())?;
                 for value in &key.values()[..groups.len()] {
                     values.push(budget.clone_value(value)?);
                 }
-                values.push(if seen {
-                    Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated scale"))
+                values.push(if count != 0 {
+                    if matches!(plan.node, Node::AvgBigInt { .. }) {
+                        // Fixed-width operations and base-10000 digit scans are
+                        // charged before finalization, even for zero sums.
+                        budget.work(4096)?;
+                        Value::Numeric(avg_bigint_value(sum, count)?)
+                    } else {
+                        Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated scale"))
+                    }
                 } else {
                     Value::Null
                 });
@@ -1087,5 +1205,24 @@ fn evaluate_node(
             }
             Ok(output)
         }
+    }
+}
+
+#[cfg(test)]
+mod avg_bound_tests {
+    use super::*;
+    #[test]
+    fn maximum_admitted_count_uses_scale_56_without_narrowing() {
+        let count = (u64::MAX as u128) * (i64::MAX as u128);
+        let count = i128::try_from(count).unwrap();
+        let value = avg_bigint_value(NumericInteger::from(1), count).unwrap();
+        assert_eq!(value.scale(), 56);
+        assert_eq!(
+            value.to_string(),
+            "0.00000000000000000000000000000000000000587747175411143754"
+        );
+        let zero = avg_bigint_value(NumericInteger::ZERO, count).unwrap();
+        assert_eq!(zero.scale(), 56);
+        assert_eq!(zero.to_string(), format!("0.{}", "0".repeat(56)));
     }
 }
