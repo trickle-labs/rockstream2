@@ -565,6 +565,7 @@ fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), Error> {
         .allocated_bytes()
         .ok_or(Error::ByteLimit)?
         .checked_add(size_of::<(Row, Stored)>() + size_of::<usize>())
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(row.values())?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
@@ -604,6 +605,8 @@ fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error
     budget.work(
         key_bytes(key)?
             .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
+            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
             .and_then(|x| x.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )
@@ -617,6 +620,8 @@ pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<
     )?;
     let bytes = key_bytes(key)?
         .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
+        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
+        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
         .and_then(|x| {
             x.checked_add(
                 size_of::<(Key, BTreeMap<Row, Stored>)>()

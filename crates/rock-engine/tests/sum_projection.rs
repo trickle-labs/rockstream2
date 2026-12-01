@@ -67,7 +67,7 @@ fn limits() -> Limits {
     }
 }
 fn num(v: i64) -> Value {
-    Value::Numeric(NumericInteger::from(v))
+    Value::Numeric(NumericInteger::from(v).into())
 }
 fn out(p: &Plan, v: Vec<Value>) -> Row {
     Row::new(p.schema(), v).unwrap()
