@@ -179,6 +179,11 @@ fn admission_types_and_limits() {
         projected.schema().fields()[0].data_type,
         LogicalType::Numeric
     );
+    let projected_input = Sources::from([(RelationId(1), vec![(row(Some("x"), Some(7)), 2)])]);
+    assert_eq!(
+        evaluate(&projected, &projected_input, limits()),
+        Ok(BTreeMap::from([(result(&projected, vec![n(14)]), 1)]))
+    );
     let numeric_group_source = Plan::source(
         RelationId(3),
         Schema::new(vec![
