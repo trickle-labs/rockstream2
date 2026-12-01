@@ -455,3 +455,40 @@ avg_reference = subprocess.run(
 if avg_reference != avg_pg:
     raise AssertionError(f'BIGINT AVG mismatch: reference={avg_reference!r}, postgres={avg_pg!r}')
 print('PostgreSQL BIGINT AVG reference scale and rounding comparisons passed')
+
+# Execute the exact SQL bound by the filtered SUM engine at every cut.
+filtered_sum_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_filter_incremental', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_filtered_sum = 'SELECT g, SUM(v) FROM t WHERE flag >= 0 GROUP BY g'
+def filtered_sum_cut(index, cut, query):
+    return (f"SELECT '{index}:{cut}:' || COALESCE(string_agg(g::text || ':' || COALESCE('I' || total::text, 'N') || ':' || w::text, ',' ORDER BY g), '') "
+            f'FROM (SELECT g,total,count(*) AS w FROM ({query}) AS result(g,total) GROUP BY g,total) AS bag;')
+filtered_sum_commands = []
+for index, (kind, value, excluded, unknown) in enumerate([
+    ('bigint', '123', '99', '88'), ('numeric(8,2)', '1.23', '0.99', '0.88'),
+]):
+    filtered_sum_commands.extend([
+        f'CREATE TEMP TABLE t (g bigint, flag bigint, v {kind});',
+        filtered_sum_cut(index, 0, filtered_sum_query),
+        f'INSERT INTO t VALUES (1,1,{value}),(1,1,{value}),(1,2,NULL),(1,0,{excluded}),(1,NULL,{unknown});',
+        filtered_sum_cut(index, 1, filtered_sum_query),
+        filtered_sum_cut(index, 1, wrong_filtered_sum),
+        'DELETE FROM t WHERE flag=1 OR flag=0 OR flag IS NULL;',
+        filtered_sum_cut(index, 2, filtered_sum_query),
+        'DELETE FROM t WHERE flag=2;',
+        filtered_sum_cut(index, 3, filtered_sum_query),
+        'DROP TABLE t;',
+    ])
+filtered_sum_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_sum_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+filtered_sum_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_filter_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(filtered_sum_pg) != 10 or filtered_sum_engine != [line for i, line in enumerate(filtered_sum_pg) if i % 5 != 2] or any(filtered_sum_pg[i] == filtered_sum_pg[i + 1] for i in [1, 6]):
+    raise AssertionError(f'filtered SUM mismatch or wrong-filter control: engine={filtered_sum_engine!r}, postgres={filtered_sum_pg!r}')
+print('PostgreSQL original-SQL filtered SUM cuts and wrong-filter controls passed')
