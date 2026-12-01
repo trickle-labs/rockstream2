@@ -70,6 +70,8 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
         "SELECT region FROM orders AS x",
+        "SELECT amount FROM orders WHERE amount == 1",
+        "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
         "SELECT 1 + 2 FROM orders",
         "SELECT amount FROM orders WHERE 1 = 1",
@@ -161,4 +163,46 @@ fn same_typed_fields_bind_by_name_not_position() {
     let sources = BTreeMap::from([(RelationId(7), vec![(row, 1)])]);
     let expected = BTreeMap::from([(Row::new(plan.schema(), vec![Value::BigInt(29)]).unwrap(), 1)]);
     assert_eq!(evaluate(&plan, &sources), Ok(expected));
+}
+
+#[test]
+fn parenthesized_column_keeps_its_name() {
+    let plan = bind(
+        "SELECT ((region)) FROM orders",
+        "orders",
+        RelationId(7),
+        schema(),
+    )
+    .unwrap();
+    assert_eq!(plan.schema().fields()[0].name, "region");
+}
+
+#[test]
+fn deeply_nested_input_is_rejected_before_parsing() {
+    let sql = format!("SELECT amount{} FROM orders", " + 1".repeat(5000));
+    let result = std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || bind(&sql, "orders", RelationId(7), schema()))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(result, Err(BindError::ResourceLimit));
+}
+
+#[test]
+fn overlength_identifiers_are_rejected() {
+    let long = "a".repeat(64);
+    for sql in [
+        format!("SELECT {long} FROM orders"),
+        format!("SELECT \"{long}\" FROM orders"),
+        format!("SELECT amount AS {long} FROM orders"),
+        format!("SELECT amount AS \"{long}\" FROM orders"),
+        format!("SELECT amount FROM {long}"),
+    ] {
+        assert_eq!(
+            bind(&sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
 }

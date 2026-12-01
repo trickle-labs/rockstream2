@@ -8,10 +8,12 @@ use sqlparser::ast::{
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
+use sqlparser::tokenizer::{Token, Tokenizer};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum BindError {
     InvalidSql,
+    ResourceLimit,
     Unsupported,
     UnknownRelation,
     UnknownField(String),
@@ -27,12 +29,21 @@ pub fn bind(
     schema: Schema,
 ) -> Result<Plan, BindError> {
     if sql.len() > 65_536 {
+        return Err(BindError::ResourceLimit);
+    }
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .tokenize_with_location()
+        .map_err(|_| BindError::InvalidSql)?;
+    if tokens.len() > 128 {
+        return Err(BindError::ResourceLimit);
+    }
+    if tokens.iter().any(|token| token.token == Token::DoubleEq) {
         return Err(BindError::Unsupported);
     }
-    let mut statements = Parser::new(&PostgreSqlDialect {})
+    let mut statements = Parser::new(&dialect)
         .with_recursion_limit(64)
-        .try_with_sql(sql)
-        .map_err(|_| BindError::InvalidSql)?
+        .with_tokens_with_locations(tokens)
         .parse_statements()
         .map_err(|_| BindError::InvalidSql)?;
     if statements.len() != 1 {
@@ -152,7 +163,7 @@ pub fn bind(
     let [ObjectNamePart::Identifier(table_name)] = name.0.as_slice() else {
         return Err(BindError::Unsupported);
     };
-    if ident(table_name) != relation_name {
+    if ident(table_name)? != relation_name {
         return Err(BindError::UnknownRelation);
     }
 
@@ -164,14 +175,8 @@ pub fn bind(
     let mut expressions = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
         let (expr, name) = match item {
-            SelectItem::UnnamedExpr(expr) => {
-                let name = match expr {
-                    SqlExpr::Identifier(name) => ident(name),
-                    _ => "?column?".to_owned(),
-                };
-                (expr, name)
-            }
-            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)),
+            SelectItem::UnnamedExpr(expr) => (expr, output_name(expr)?),
+            SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
             _ => return Err(BindError::Unsupported),
         };
         let (bound, result_type) = expression(expr, plan.schema())?;
@@ -187,18 +192,29 @@ pub fn bind(
     Plan::project(plan, expressions).map_err(BindError::InvalidPlan)
 }
 
-fn ident(name: &Ident) -> String {
-    if name.quote_style.is_some() {
+fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
+    match expr {
+        SqlExpr::Identifier(name) => ident(name),
+        SqlExpr::Nested(inner) => output_name(inner),
+        _ => Ok("?column?".to_owned()),
+    }
+}
+
+fn ident(name: &Ident) -> Result<String, BindError> {
+    if name.value.len() > 63 || !matches!(name.quote_style, None | Some('"')) {
+        return Err(BindError::Unsupported);
+    }
+    Ok(if name.quote_style.is_some() {
         name.value.clone()
     } else {
         name.value.to_ascii_lowercase()
-    }
+    })
 }
 
 fn expression(expr: &SqlExpr, schema: &Schema) -> Result<(Expr, Option<LogicalType>), BindError> {
     match expr {
         SqlExpr::Identifier(name) => {
-            let name = ident(name);
+            let name = ident(name)?;
             let mut fields = schema.fields().iter().filter(|field| field.name == name);
             let field = fields
                 .next()
