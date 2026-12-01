@@ -188,3 +188,116 @@ fn filter_error_does_not_publish_an_avg_epoch() {
         .unwrap();
     assert_eq!(value.to_string(), "2.0000000000000000");
 }
+
+#[test]
+fn filtered_avg_preserves_scale_only_changes_after_failed_predicate() {
+    use rock_engine::AvgRow;
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "flag".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let row = |flag, v| Row::new(&schema, vec![Value::BigInt(flag), Value::BigInt(v)]).unwrap();
+    let one = || Expr::Literal {
+        value: Value::BigInt(1),
+        data_type: LogicalType::BigInt,
+    };
+    let predicate = Expr::Greater(
+        Box::new(Expr::Add(
+            Box::new(Expr::Column(FieldId(1))),
+            Box::new(one()),
+        )),
+        Box::new(one()),
+    );
+    let plan = Plan::avg_bigint(
+        Plan::filter(Plan::source(RelationId(1), schema.clone()), predicate).unwrap(),
+        vec![],
+        FieldId(2),
+        FieldId(3),
+        "avg".into(),
+    )
+    .unwrap();
+    let mut engine = AvgEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 16,
+            output_rows: 16,
+            bytes: 1_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let mut bag = BTreeMap::<AvgRow, i64>::new();
+    for (row, weight) in engine.output().iter() {
+        *bag.entry(row.to_owned()).or_default() += weight;
+    }
+    let a = row(1, 1);
+    let b = row(1, 2);
+    let multiplier = 99_999_999i64;
+    for (epoch, delta, expected) in [
+        (
+            0,
+            vec![(a.clone(), 9999), (b.clone(), 1)],
+            "1.00010000000000000000",
+        ),
+        (
+            1,
+            vec![(a, 9999 * (multiplier - 1)), (b, multiplier - 1)],
+            "1.0001000000000000",
+        ),
+    ] {
+        for (row, weight) in engine
+            .apply(Epoch(epoch), RelationId(1), &delta)
+            .unwrap()
+            .iter()
+        {
+            *bag.entry(row.to_owned()).or_default() += weight;
+        }
+        bag.retain(|_, weight| *weight != 0);
+        assert_eq!(bag.len(), 1);
+        let (row, weight) = bag.first_key_value().unwrap();
+        assert_eq!(*weight, 1);
+        let [Value::Numeric(value)] = row.values() else {
+            panic!("expected numeric AVG");
+        };
+        assert_eq!(value.to_string(), expected);
+    }
+    let before = engine
+        .output()
+        .iter()
+        .map(|(row, weight)| (row.to_owned(), weight))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(row(i64::MAX, 5), 1)])
+            .err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    assert_eq!(
+        engine
+            .output()
+            .iter()
+            .map(|(row, weight)| (row.to_owned(), weight))
+            .collect::<Vec<_>>(),
+        before
+    );
+    let retry = engine
+        .apply(Epoch(2), RelationId(1), &vec![(row(1, 1), -1)])
+        .unwrap();
+    assert!(retry.iter().any(|(row, weight)| match row.values() {
+        [Value::Numeric(value)] => weight == -1 && value.to_string() == "1.0001000000000000",
+        _ => false,
+    }));
+}
