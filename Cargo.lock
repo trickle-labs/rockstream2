@@ -452,6 +452,7 @@ dependencies = [
 name = "rock-engine"
 version = "0.1.0"
 dependencies = [
+ "proptest",
  "rock-algebra",
  "rock-core",
 ]
