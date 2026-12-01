@@ -166,7 +166,7 @@ Customer data lifecycle distinguishes row deletion, history expiry, object/tenan
 
 ### Engineering quality and feedback objectives
 
-The [testing and verification architecture](../design/testing-and-verification.md) and [development workflow](../design/development-workflow.md) govern these proposed, unmeasured targets from G0. Measure and refine budgets using actual build, queue and test telemetry; never trade a known correctness violation or necessary evidence for speed.
+The [testing and verification architecture](../../VERIFICATION.md) and [development workflow](../../DEVELOPMENT.md) govern these proposed, unmeasured targets from G0. Measure and refine budgets using actual build, queue and test telemetry; never trade a known correctness violation or necessary evidence for speed.
 
 | Objective | Initial target |
 | --- | --- |
