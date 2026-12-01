@@ -224,7 +224,7 @@ fn bound_count_projection_preserves_decimal_groups_and_nulls() {
 
 #[test]
 fn sql_bound_sum_remains_unsupported_by_incremental_engines() {
-    use rock_engine::{Engine, JoinCountEngine};
+    use rock_engine::{Engine, JoinCountEngine, SumEngine};
     let plan = bind("SELECT SUM(v) FROM t", "t", RelationId(1), schema()).unwrap();
     assert!(matches!(
         Engine::new(&plan, limits()),
@@ -238,4 +238,12 @@ fn sql_bound_sum_remains_unsupported_by_incremental_engines() {
         JoinCountEngine::new(&plan, limits()),
         Err(Error::UnsupportedPlan)
     ));
+    assert!(matches!(
+        SumEngine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let rock_algebra::Node::Project { input, .. } = plan.node() else {
+        panic!()
+    };
+    assert!(SumEngine::new(input, limits()).is_ok());
 }
