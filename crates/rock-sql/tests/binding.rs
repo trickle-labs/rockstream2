@@ -308,12 +308,29 @@ fn narrow_integer_sql_binding_is_explicitly_unsupported() {
             "SELECT n FROM t",
             "SELECT n + 1 FROM t",
             "SELECT n FROM t WHERE n = n",
+            "SELECT SUM(n) FROM t",
         ] {
             assert!(matches!(
                 bind(sql, "t", RelationId(1), schema.clone()),
                 Err(BindError::Unsupported)
             ));
         }
+        let with_bigint = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::BigInt,
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        assert!(bind("SELECT SUM(v) FROM t", "t", RelationId(1), with_bigint).is_ok());
     }
 }
 
