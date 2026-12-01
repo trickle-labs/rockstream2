@@ -144,7 +144,7 @@ fn ungrouped_join_count_starts_at_zero_and_rolls_back_late_overflow() {
     );
 }
 #[test]
-fn key_dropping_and_self_join_stay_unsupported() {
+fn key_dropping_and_different_key_self_join_stay_unsupported() {
     let s = schema();
     let relations = [
         Relation {
@@ -173,7 +173,7 @@ fn key_dropping_and_self_join_stay_unsupported() {
         schema: &s,
     }];
     let p = bind_join(
-        "SELECT COUNT(*) FROM lefts l JOIN lefts r ON l.id = r.id",
+        "SELECT COUNT(*) FROM lefts l JOIN lefts r ON l.id = r.v",
         &single,
     )
     .unwrap();
@@ -276,4 +276,93 @@ fn repeated_reordered_projection_budget_failures_preserve_epoch() {
             lo - 1
         );
     }
+}
+
+#[test]
+fn self_join_count_applies_one_source_epoch_and_retries_atomically() {
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id",
+        &relations,
+    )
+    .unwrap();
+    let output = |n| Row::new(p.schema(), vec![Value::BigInt(5), Value::BigInt(n)]).unwrap();
+    let a = row(&s, Some(5), Some(11));
+    let b = row(&s, Some(5), Some(29));
+    let null = row(&s, None, Some(88));
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    // Supplying two independently chosen batches is not a self-join transaction.
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 2)], &vec![]),
+        Err(Error::UnsupportedPlan)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 2), (b.clone(), 3), (null, 4)])
+            .unwrap(),
+        &[(output(25), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -3)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -2)]).unwrap(),
+        &[(output(25), -1), (output(9), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(2), &vec![(a, 1)]).unwrap(),
+        &[(output(9), -1), (output(16), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(3), &vec![(b, i64::MAX - 3)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(3));
+    assert!(e.apply_self(Epoch(3), &vec![]).unwrap().is_empty());
+}
+
+#[test]
+fn self_join_uses_one_source_arrangement_and_counts_cross_term() {
+    use rock_engine::JoinEngine;
+    let s = schema();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    let p = bind_join(
+        "SELECT a.v, b.v FROM items a JOIN items b ON a.id = b.id",
+        &relations,
+    )
+    .unwrap();
+    let mut bound = limits();
+    // One source row and one projected result; two stored copies would exceed this.
+    bound.state_rows = 2;
+    let a = row(&s, Some(5), Some(11));
+    let mut exhausted = bound;
+    exhausted.input_rows = 0;
+    let mut rejected = JoinEngine::new(&p, exhausted).unwrap();
+    assert_eq!(
+        rejected.apply_self(Epoch(0), &vec![(a.clone(), 1)]),
+        Err(Error::InputLimit)
+    );
+    assert_eq!(rejected.epoch(), Epoch(0));
+    assert!(rejected.apply_self(Epoch(0), &vec![]).unwrap().is_empty());
+    let mut e = JoinEngine::new(&p, bound).unwrap();
+    let expected = Row::new(p.schema(), vec![Value::BigInt(11), Value::BigInt(11)]).unwrap();
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 2)]).unwrap(),
+        &[(expected.clone(), 4)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(a, -1)]).unwrap(),
+        &[(expected, -3)]
+    );
 }

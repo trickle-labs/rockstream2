@@ -119,9 +119,6 @@ impl<'a> JoinEngine<'a> {
         };
         let (left_id, left_schema) = source(left, &mut budget)?;
         let (right_id, right_schema) = source(right, &mut budget)?;
-        if left_id == right_id {
-            return Err(Error::UnsupportedPlan);
-        }
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
         budget.reserve(&mut left_keys, keys.len())?;
@@ -136,6 +133,10 @@ impl<'a> JoinEngine<'a> {
             )?;
             left_keys.push(field_index(left.schema(), l));
             right_keys.push(field_index(right.schema(), r));
+        }
+        // A self-join shares one arrangement only for the same source positions.
+        if left_id == right_id && (left_schema != right_schema || left_keys != right_keys) {
+            return Err(Error::UnsupportedPlan);
         }
         inspect_composed_plan(join, &mut budget)?;
         budget.bytes(
@@ -186,12 +187,54 @@ impl<'a> JoinEngine<'a> {
         Ok(&self.output)
     }
 
+    /// Apply one source transaction to both aliases of a same-key self-join.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply_self(
+        &mut self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let prepared = self.prepare_self_epoch(epoch, changes, &mut budget)?;
+        self.commit_epoch(prepared);
+        Ok(&self.output)
+    }
+
+    pub(super) fn prepare_self_epoch(
+        &self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
+        if self.left_id != self.right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        self.prepare_epoch_inner(epoch, changes, &Vec::new(), budget, true)
+    }
+
     pub(super) fn prepare_epoch(
         &self,
         epoch: Epoch,
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
         budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
+        if self.left_id == self.right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        self.prepare_epoch_inner(epoch, left, right, budget, false)
+    }
+
+    fn prepare_epoch_inner(
+        &self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+        self_join: bool,
     ) -> Result<JoinEpoch, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
@@ -231,17 +274,23 @@ impl<'a> JoinEngine<'a> {
             }
         }
         let l = prepare(left, self.left_schema, &self.left_keys, &self.left, budget)?;
-        let r = prepare(
-            right,
-            self.right_schema,
-            &self.right_keys,
-            &self.right,
-            budget,
-        )?;
+        let prepared_right = if self_join {
+            Vec::new()
+        } else {
+            prepare(
+                right,
+                self.right_schema,
+                &self.right_keys,
+                &self.right,
+                budget,
+            )?
+        };
+        let r = if self_join { &l } else { &prepared_right };
+        let right_state = if self_join { &self.left } else { &self.right };
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
-        for p in l.iter().chain(&r) {
+        for p in l.iter().chain(&prepared_right) {
             // Precharge the tree searches and node shifts in commit.
             charge_probe(budget, &p.key, &p.row)?;
             let charge = p.charge;
@@ -267,10 +316,10 @@ impl<'a> JoinEngine<'a> {
                 continue;
             }
             charge_probe(budget, &p.key, &p.row)?;
-            if let Some(bucket) = self.right.get(&p.key) {
+            if let Some(bucket) = right_state.get(&p.key) {
                 for (row, stored) in bucket {
                     let old = stored.count;
-                    let new = prepared_count(&r, &p.key, row, old, budget)?;
+                    let new = prepared_count(r, &p.key, row, old, budget)?;
                     emit(
                         self.join.schema(),
                         p,
@@ -283,7 +332,7 @@ impl<'a> JoinEngine<'a> {
                 }
             }
         }
-        for p in &r {
+        for p in r {
             if has_null(&p.key) {
                 continue;
             }
@@ -400,7 +449,7 @@ impl<'a> JoinEngine<'a> {
         }
         Ok(JoinEpoch {
             left: l,
-            right: r,
+            right: prepared_right,
             result: prepared_result,
             state_rows,
             peak_rows,
