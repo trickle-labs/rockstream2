@@ -95,17 +95,63 @@ fn bound_grouped_count_reorders_columns_and_preserves_null_groups() {
     );
 }
 #[test]
-fn key_dropping_projection_and_filter_are_explicitly_unsupported() {
-    for sql in [
+fn key_dropping_projection_is_explicitly_unsupported() {
+    let p = bind(
         "SELECT COUNT(*) FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    assert!(matches!(
+        CountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn bound_filtered_count_validates_excluded_source_rows_and_retries() {
+    let p = bind(
         "SELECT g, COUNT(*) FROM t WHERE v > 1 GROUP BY g",
-    ] {
-        let p = bind(sql, "t", RelationId(1), schema()).unwrap();
-        assert!(matches!(
-            CountEngine::new(&p, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
-    }
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let pass = row(Some(1), Some(2));
+    let no = row(Some(1), Some(0));
+    let null = row(None, None);
+    let out = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(pass.clone(), 2), (no.clone(), 1), (null.clone(), 1)]
+        )
+        .unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no.clone(), -2), (pass.clone(), -1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out.clone(), 1)]);
+    let new = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(no, -1), (null, -1), (pass, -1)]
+        )
+        .unwrap(),
+        &[(out, -1), (new, 1)]
+    );
 }
 
 #[test]
@@ -223,7 +269,7 @@ fn bound_count_projection_preserves_decimal_groups_and_nulls() {
 }
 
 #[test]
-fn sql_bound_sum_remains_unsupported_by_incremental_engines() {
+fn sql_bound_sum_is_only_admitted_by_sum_engine() {
     use rock_engine::{Engine, JoinCountEngine, SumEngine};
     let plan = bind("SELECT SUM(v) FROM t", "t", RelationId(1), schema()).unwrap();
     assert!(matches!(
@@ -238,10 +284,7 @@ fn sql_bound_sum_remains_unsupported_by_incremental_engines() {
         JoinCountEngine::new(&plan, limits()),
         Err(Error::UnsupportedPlan)
     ));
-    assert!(matches!(
-        SumEngine::new(&plan, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    assert!(SumEngine::new(&plan, limits()).is_ok());
     let rock_algebra::Node::Project { input, .. } = plan.node() else {
         panic!()
     };

@@ -55,7 +55,7 @@ fn result(p: &Plan, v: Vec<Value>) -> Row {
     Row::new(p.schema(), v).unwrap()
 }
 fn n(v: i64) -> Value {
-    Value::Numeric(NumericInteger::from(v))
+    Value::Numeric(NumericInteger::from(v).into())
 }
 
 #[test]
@@ -145,7 +145,7 @@ fn exact_wide_finalization_and_cancellation() {
     assert_eq!(
         evaluate(&p, &inputs, limits()),
         Ok(BTreeMap::from([(
-            result(&p, vec![Value::Numeric(exact)]),
+            result(&p, vec![Value::Numeric(exact.into())]),
             1
         )]))
     );

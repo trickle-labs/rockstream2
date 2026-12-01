@@ -1,6 +1,6 @@
 //! Direct-source COUNT over complete single-source epochs.
 use crate::join::{Arrangement, Key, Prepared, charge_probe, commit, key_bytes, prepare};
-use crate::{Budget, Error, Limits, clone_value};
+use crate::{Budget, Error, Limits, clone_value, expression, inspect_expr};
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::numeric::checked_weighted_sum;
@@ -49,6 +49,7 @@ pub struct CountEngine<'a> {
     projection: Vec<usize>,
     source: RelationId,
     schema: &'a Schema,
+    predicate: Option<&'a Expr>,
     indices: Vec<usize>,
     counted: Option<usize>,
     sum_mode: bool,
@@ -65,8 +66,10 @@ pub struct CountEngine<'a> {
 
 impl<'a> CountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        if !matches!(plan.node(), Node::Count { .. } | Node::Project { .. }) {
-            return Err(Error::UnsupportedPlan);
+        match plan.node() {
+            Node::Count { .. } => (),
+            Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }) => (),
+            _ => return Err(Error::UnsupportedPlan),
         }
         Self::new_inner(plan, limits, false)
     }
@@ -89,18 +92,38 @@ impl<'a> CountEngine<'a> {
                 input,
                 groups,
                 field,
-            } if !allow_join && output_plan.is_none() => (input, groups, None, Some(*field)),
+            } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
-        let source = match input.node() {
-            Node::Source(source) => *source,
-            Node::InnerJoin { .. } if allow_join => RelationId(0),
-            _ => return Err(Error::UnsupportedPlan),
-        };
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
+        };
+        let (source, predicate) = match input.node() {
+            Node::Source(source) => (*source, None),
+            Node::InnerJoin { .. } if allow_join => (RelationId(0), None),
+            Node::Filter {
+                input: source,
+                predicate,
+            } if !allow_join && !sum_mode => {
+                let Node::Source(id) = source.node() else {
+                    return Err(Error::UnsupportedPlan);
+                };
+                budget.bytes(size_of::<Plan>())?;
+                budget.work(
+                    source
+                        .schema()
+                        .fields()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+                budget.bytes(source.schema().allocated_bytes().ok_or(Error::ByteLimit)?)?;
+                inspect_expr(predicate, &mut budget, 0)?;
+                (*id, Some(predicate))
+            }
+            _ => return Err(Error::UnsupportedPlan),
         };
         let mut projection = Vec::new();
         if let Some(outer) = output_plan {
@@ -139,7 +162,7 @@ impl<'a> CountEngine<'a> {
                 };
                 projection.push(field_index(count_plan.schema(), id));
             }
-            // Retaining every COUNT output field makes the projection injective.
+            // Retaining every aggregate output field makes the projection injective.
             for index in 0..count_plan.schema().fields().len() {
                 budget.work(projection.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                 if !projection.contains(&index) {
@@ -211,6 +234,7 @@ impl<'a> CountEngine<'a> {
             projection,
             source,
             schema: input.schema(),
+            predicate,
             indices,
             counted,
             sum_mode,
@@ -324,6 +348,11 @@ impl<'a> CountEngine<'a> {
         let mut groups: Vec<GroupChange> = Vec::new();
         budget.reserve(&mut groups, prepared.len())?;
         for item in &prepared {
+            if let Some(predicate) = self.predicate
+                && expression(predicate, self.schema, &item.row, budget, 0)? != Value::Boolean(true)
+            {
+                continue;
+            }
             let mut index = None;
             for (i, group) in groups.iter().enumerate() {
                 charge_group(budget, &item.key)?;
@@ -667,6 +696,7 @@ fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let bytes = key_bytes(key)?
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(key)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
@@ -675,7 +705,7 @@ fn aggregate_value(sum_mode: bool, count: i128, sum: i256) -> Result<Value, Erro
         Ok(if count == 0 {
             Value::Null
         } else {
-            Value::Numeric(sum)
+            Value::Numeric(sum.into())
         })
     } else {
         Ok(Value::BigInt(
