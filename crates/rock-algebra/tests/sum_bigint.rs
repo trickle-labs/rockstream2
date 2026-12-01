@@ -160,6 +160,29 @@ fn admission_types_and_limits() {
         Err(PlanError::WrongExpressionType)
     );
 
+    let numeric_eq = Expr::Equal(
+        Box::new(Expr::Column(FieldId(3))),
+        Box::new(Expr::Column(FieldId(3))),
+    );
+    assert_eq!(
+        Plan::filter(p.clone(), numeric_eq),
+        Err(PlanError::WrongExpressionType)
+    );
+    let numeric_schema = Schema::new(vec![Field {
+        id: FieldId(4),
+        name: "n".into(),
+        data_type: LogicalType::Numeric,
+        nullable: true,
+    }])
+    .unwrap();
+    assert_eq!(
+        Plan::inner_join(
+            p.clone(),
+            Plan::source(RelationId(2), numeric_schema),
+            vec![(FieldId(3), FieldId(4))]
+        ),
+        Err(PlanError::WrongExpressionType)
+    );
     let source = || Plan::source(RelationId(1), schema());
     assert_eq!(
         Plan::sum_bigint(source(), vec![], FieldId(1), FieldId(3), "s".into()),

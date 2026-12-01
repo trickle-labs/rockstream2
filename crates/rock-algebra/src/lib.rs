@@ -80,7 +80,7 @@ impl Expr {
             Self::Equal(left, right) => {
                 let (left_type, left_null) = left.descriptor_at(schema, depth + 1, nodes)?;
                 let (right_type, right_null) = right.descriptor_at(schema, depth + 1, nodes)?;
-                if left_type != right_type {
+                if left_type != right_type || left_type == LogicalType::Numeric {
                     return Err(PlanError::WrongExpressionType);
                 }
                 Ok((LogicalType::Boolean, left_null || right_null))
@@ -396,7 +396,7 @@ impl Plan {
         for (left_id, right_id) in &keys {
             let left_type = Expr::Column(*left_id).descriptor(&left.schema)?.0;
             let right_type = Expr::Column(*right_id).descriptor(&right.schema)?.0;
-            if left_type != right_type {
+            if left_type != right_type || left_type == LogicalType::Numeric {
                 return Err(PlanError::WrongExpressionType);
             }
         }
