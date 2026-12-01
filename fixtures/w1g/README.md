@@ -4,7 +4,8 @@
 normalized preimages (`-1`); ids/customer ids are signed BIGINT values, and
 amounts are integer cents corresponding to DECIMAL(18,2). `expected.csv` lists
 the complete grouped result at each nonempty cut; cuts 0 and 4 have no rows.
-Regions are non-null binary-collated text. See the canonical workload in
+Regions are non-null binary-collated text. [query.sql](query.sql) is the original
+SQL submitted to both the G1 binder and PostgreSQL. See the canonical workload in
 [implementation start](../../docs/planning/implementation-start.md#2-canonical-golden-workload-w1-g).
 
 For this fixture, sums use exact integer cents and SQL `numeric` aggregation;
