@@ -145,3 +145,35 @@ fn projection_byte_rejection_keeps_the_epoch_retryable() {
         "expected bounded projected output to require extra memory"
     );
 }
+
+#[test]
+fn bound_join_count_remains_unsupported_by_direct_count_runtime() {
+    use rock_engine::JoinCountEngine;
+    use rock_sql::{Relation, bind_join};
+    let schema = schema();
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &schema,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &schema,
+        },
+    ];
+    let p = bind_join(
+        "SELECT l.g, COUNT(r.v) FROM lefts l JOIN rights r ON l.g = r.g GROUP BY l.g",
+        &relations,
+    )
+    .unwrap();
+    assert!(matches!(
+        CountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    assert!(matches!(
+        JoinCountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
