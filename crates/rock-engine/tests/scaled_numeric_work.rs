@@ -114,6 +114,23 @@ fn collapsed_count_accepts_cross_scale_source_values_but_rejects_numeric_group_k
             .unwrap()
             .is_empty()
     );
+    let mut no_state = limits;
+    no_state.state_rows = 0;
+    let mut limited = CountEngine::new(&plan, no_state).unwrap();
+    assert_eq!(
+        limited.apply(Epoch(0), RelationId(1), &vec![(row(1, 1, 0), 1)]),
+        Err(Error::StateLimit)
+    );
+    assert!(
+        limited
+            .apply(Epoch(0), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        limited.apply(Epoch(1), RelationId(1), &vec![(row(1, 1, 0), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
     let mut engine = CountEngine::new(&plan, limits).unwrap();
     let out = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
     assert_eq!(

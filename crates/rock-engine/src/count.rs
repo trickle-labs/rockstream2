@@ -839,6 +839,76 @@ fn push_output(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn numeric_work_rejection_leaves_source_unchanged() {
+        use super::*;
+        use rock_algebra::Projection;
+        use rock_core::{Field, LogicalType, NumericInteger, scaled_numeric::ScaledNumeric};
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "g".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "n".into(),
+                data_type: LogicalType::Numeric,
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let count = Plan::count(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![FieldId(1)],
+            Some(Expr::Column(FieldId(2))),
+            FieldId(3),
+            "n".into(),
+        )
+        .unwrap();
+        let plan = Plan::project(
+            count,
+            vec![Projection {
+                id: FieldId(4),
+                name: "n".into(),
+                expr: Expr::Column(FieldId(3)),
+            }],
+        )
+        .unwrap();
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 16,
+            output_rows: 8,
+            bytes: 1_000_000,
+            work: 10_000_000,
+        };
+        let mut engine = CountEngine::new(&plan, limits).unwrap();
+        let row = Row::new(
+            &schema,
+            vec![
+                Value::BigInt(1),
+                Value::Numeric(ScaledNumeric::new(NumericInteger::from(1), 0).unwrap()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            engine.apply(Epoch(0), RelationId(1), &vec![(row.clone(), 1)]),
+            Err(Error::WorkLimit)
+        );
+        assert_eq!(engine.epoch(), Epoch(0));
+        engine.limits.work = usize::MAX / 4;
+        assert!(
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine.apply(Epoch(1), RelationId(1), &vec![(row, -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
+    #[test]
     fn projected_multiplicity_overflow_does_not_commit() {
         use super::*;
         use rock_algebra::Projection;
