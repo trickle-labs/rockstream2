@@ -49,6 +49,17 @@ impl Schema {
         Ok(Self(fields))
     }
 
+    /// Heap capacity owned by this schema, excluding the Schema value itself.
+    pub fn allocated_bytes(&self) -> Option<usize> {
+        let fields = self
+            .0
+            .capacity()
+            .checked_mul(std::mem::size_of::<Field>())?;
+        self.0.iter().try_fold(fields, |bytes, field| {
+            bytes.checked_add(field.name.capacity())
+        })
+    }
+
     pub fn fields(&self) -> &[Field] {
         &self.0
     }
@@ -104,6 +115,21 @@ impl Row {
             }
         }
         Ok(())
+    }
+
+    /// Heap capacity owned by this row, excluding the Row value itself.
+    pub fn allocated_bytes(&self) -> Option<usize> {
+        let values = self
+            .0
+            .capacity()
+            .checked_mul(std::mem::size_of::<Value>())?;
+        self.0.iter().try_fold(values, |bytes, value| {
+            let text = match value {
+                Value::Text(text) => text.capacity(),
+                _ => 0,
+            };
+            bytes.checked_add(text)
+        })
     }
 
     pub fn values(&self) -> &[Value] {

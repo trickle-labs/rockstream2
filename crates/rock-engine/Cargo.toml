@@ -1,0 +1,15 @@
+[package]
+name = "rock-engine"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rock-core = { path = "../rock-core" }
+rock-algebra = { path = "../rock-algebra" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
