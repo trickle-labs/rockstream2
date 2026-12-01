@@ -522,7 +522,7 @@ fn projected_avg_rejects_key_dropping_and_preserves_display_scale() {
     use rock_algebra::{Expr, Projection};
     let grouped = plan(true);
     let dropped = Plan::project(
-        grouped,
+        grouped.clone(),
         vec![Projection {
             id: FieldId(10),
             name: "avg".into(),
@@ -532,6 +532,34 @@ fn projected_avg_rejects_key_dropping_and_preserves_display_scale() {
     .unwrap();
     assert!(matches!(
         AvgEngine::new(&dropped, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let computed = Plan::project(
+        grouped,
+        vec![
+            Projection {
+                id: FieldId(10),
+                name: "g".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(11),
+                name: "avg".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+            Projection {
+                id: FieldId(12),
+                name: "constant".into(),
+                expr: Expr::Literal {
+                    value: Value::BigInt(1),
+                    data_type: LogicalType::BigInt,
+                },
+            },
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        AvgEngine::new(&computed, limits()),
         Err(Error::UnsupportedPlan)
     ));
     let projected = Plan::project(
