@@ -41,6 +41,18 @@ struct PreparedResult {
     charge: usize,
 }
 
+pub(super) struct JoinEpoch {
+    left: Vec<Prepared>,
+    right: Vec<Prepared>,
+    result: Vec<PreparedResult>,
+    state_rows: usize,
+    pub(super) peak_rows: usize,
+    state_bytes: usize,
+    pub(super) output: Vec<(Row, i64)>,
+    output_bytes: usize,
+    next: Epoch,
+}
+
 /// A direct-source join with optional projection/filter above it. Both inputs and the returned delta belong to one cut.
 pub struct JoinEngine<'a> {
     plan: &'a Plan,
@@ -58,7 +70,7 @@ pub struct JoinEngine<'a> {
     right: Arrangement,
     state_rows: usize,
     state_bytes: usize,
-    plan_bytes: usize,
+    pub(super) plan_bytes: usize,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
@@ -163,6 +175,22 @@ impl<'a> JoinEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let prepared = self.prepare_epoch(epoch, left, right, &mut budget)?;
+        self.commit_epoch(prepared);
+        Ok(&self.output)
+    }
+
+    pub(super) fn prepare_epoch(
+        &self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
@@ -174,10 +202,6 @@ impl<'a> JoinEngine<'a> {
         {
             return Err(Error::InputLimit);
         }
-        let mut budget = Budget {
-            remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
-        };
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.state_bytes)?;
         budget.bytes(self.output_bytes)?;
@@ -204,26 +228,20 @@ impl<'a> JoinEngine<'a> {
                 budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
             }
         }
-        let l = prepare(
-            left,
-            self.left_schema,
-            &self.left_keys,
-            &self.left,
-            &mut budget,
-        )?;
+        let l = prepare(left, self.left_schema, &self.left_keys, &self.left, budget)?;
         let r = prepare(
             right,
             self.right_schema,
             &self.right_keys,
             &self.right,
-            &mut budget,
+            budget,
         )?;
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
         for p in l.iter().chain(&r) {
             // Precharge the tree searches and node shifts in commit.
-            charge_probe(&mut budget, &p.key, &p.row)?;
+            charge_probe(budget, &p.key, &p.row)?;
             let charge = p.charge;
             if p.old == 0 && p.new != 0 {
                 state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
@@ -246,11 +264,11 @@ impl<'a> JoinEngine<'a> {
             if has_null(&p.key) {
                 continue;
             }
-            charge_probe(&mut budget, &p.key, &p.row)?;
+            charge_probe(budget, &p.key, &p.row)?;
             if let Some(bucket) = self.right.get(&p.key) {
                 for (row, stored) in bucket {
                     let old = stored.count;
-                    let new = prepared_count(&r, &p.key, row, old, &mut budget)?;
+                    let new = prepared_count(&r, &p.key, row, old, budget)?;
                     emit(
                         self.join.schema(),
                         p,
@@ -258,7 +276,7 @@ impl<'a> JoinEngine<'a> {
                         (old, new),
                         true,
                         &mut delta,
-                        &mut budget,
+                        budget,
                     )?;
                 }
             }
@@ -267,11 +285,11 @@ impl<'a> JoinEngine<'a> {
             if has_null(&p.key) {
                 continue;
             }
-            charge_probe(&mut budget, &p.key, &p.row)?;
+            charge_probe(budget, &p.key, &p.row)?;
             if let Some(bucket) = self.left.get(&p.key) {
                 for (row, stored) in bucket {
                     let old = stored.count;
-                    let new = prepared_count(&l, &p.key, row, old, &mut budget)?;
+                    let new = prepared_count(&l, &p.key, row, old, budget)?;
                     emit(
                         self.join.schema(),
                         p,
@@ -279,12 +297,12 @@ impl<'a> JoinEngine<'a> {
                         (old, new),
                         false,
                         &mut delta,
-                        &mut budget,
+                        budget,
                     )?;
                 }
             }
             for left in &l {
-                charge_compare(&mut budget, &left.key, &left.row)?;
+                charge_compare(budget, &left.key, &left.row)?;
                 if left.old == 0 && left.new != 0 && left.key == p.key {
                     emit(
                         self.join.schema(),
@@ -293,25 +311,25 @@ impl<'a> JoinEngine<'a> {
                         (0, left.new),
                         false,
                         &mut delta,
-                        &mut budget,
+                        budget,
                     )?;
                 }
             }
         }
-        consolidate(&mut delta, &mut budget)?;
+        consolidate(&mut delta, budget)?;
         let composed = !std::ptr::eq(self.plan, self.join);
         if composed {
             let mut transformed = Vec::new();
             budget.reserve(&mut transformed, delta.len())?;
             for change in delta {
-                if let Some(row) = transform(self.plan, &change.row, &mut budget)? {
+                if let Some(row) = transform(self.plan, &change.row, budget)? {
                     transformed.push(Change {
                         row,
                         weight: change.weight,
                     });
                 }
             }
-            consolidate(&mut transformed, &mut budget)?;
+            consolidate(&mut transformed, budget)?;
             delta = transformed;
         }
         if delta.len() > self.limits.output_rows {
@@ -327,7 +345,7 @@ impl<'a> JoinEngine<'a> {
         for c in delta {
             let weight = i64::try_from(c.weight).map_err(|_| Error::Overflow)?;
             if composed {
-                charge_result_probe(&mut budget, &c.row)?;
+                charge_result_probe(budget, &c.row)?;
                 let stored = self.result.get(&c.row);
                 let old = stored.map_or(0, |item| item.count);
                 let new = i128::from(old)
@@ -355,7 +373,7 @@ impl<'a> JoinEngine<'a> {
                     }
                     charge
                 };
-                charge_result_probe(&mut budget, &c.row)?;
+                charge_result_probe(budget, &c.row)?;
                 let output_row = budget.copy_row(&c.row)?;
                 output_bytes = output_bytes
                     .checked_add(output_row.allocated_bytes().ok_or(Error::ByteLimit)?)
@@ -378,6 +396,30 @@ impl<'a> JoinEngine<'a> {
         if peak_rows > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
+        Ok(JoinEpoch {
+            left: l,
+            right: r,
+            result: prepared_result,
+            state_rows,
+            peak_rows,
+            state_bytes,
+            output,
+            output_bytes,
+            next: next_epoch,
+        })
+    }
+    pub(super) fn commit_epoch(&mut self, prepared: JoinEpoch) {
+        let JoinEpoch {
+            left: l,
+            right: r,
+            result: prepared_result,
+            state_rows,
+            state_bytes,
+            output,
+            output_bytes,
+            next: next_epoch,
+            ..
+        } = prepared;
         commit(&mut self.left, l);
         commit(&mut self.right, r);
         for item in prepared_result {
@@ -406,7 +448,6 @@ impl<'a> JoinEngine<'a> {
         self.output = output;
         self.output_bytes = output_bytes;
         self.epoch = next_epoch;
-        Ok(&self.output)
     }
     pub fn sources(&self) -> (RelationId, RelationId) {
         (self.left_id, self.right_id)
