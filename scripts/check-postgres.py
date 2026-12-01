@@ -124,3 +124,68 @@ binding = observed[10].split('|')
 if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[10] or binding[2] == postgres[10]:
     raise AssertionError(f'SQL wrong-binding control failed: engine={observed[10]!r}, postgres={postgres[10]!r}')
 print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
+
+# Fixed-seed raw snapshots generate bounded, valid complete transactions.
+# PostgreSQL executes the original SQL independently at every cut.
+import random
+from collections import Counter
+
+history_query = 'SELECT region, amount + 1 AS result FROM orders WHERE amount > 0'
+history_seed = 0x14500005
+rng = random.Random(history_seed)
+for history_number in range(3):
+    snapshots = [Counter({('A', 2): 2, ('B', None): 1, ('C', -1): 1}),
+                 Counter({('A', 2): 1, ('B', 3): 2}), Counter(), Counter()]
+    for _ in range(6):
+        values = [(rng.choice(('A', 'B', 'C')), rng.choice((None, -1, 0, 1, 2, 3)))
+                  for _ in range(rng.randrange(0, 9))]
+        snapshots.append(Counter(values))
+    previous = Counter()
+    encoded = []
+    expected_history = ['0|']
+    history_sql = ['CREATE TEMP TABLE orders (region text COLLATE "C" NOT NULL, amount bigint);',
+                   projection_cut(0, history_query)]
+    for epoch, snapshot in enumerate(snapshots):
+        delta = Counter(snapshot)
+        delta.subtract(previous)
+        changes = sorted(((region, amount, weight) for (region, amount), weight in delta.items() if weight),
+                         key=lambda change: (change[0], -99 if change[1] is None else change[1]))
+        encoded.append(';'.join(f'{region}:{"null" if amount is None else amount}:{weight}'
+                                for region, amount, weight in changes) or '-')
+        history_sql.append('BEGIN;')
+        for region, amount, weight in changes:
+            sql_amount = 'NULL' if amount is None else str(amount)
+            if weight > 0:
+                history_sql.append(f"INSERT INTO orders SELECT '{region}', {sql_amount} FROM generate_series(1,{weight});")
+            else:
+                history_sql.append(
+                    "DO $$ DECLARE removed bigint; BEGIN "
+                    f"DELETE FROM orders WHERE ctid IN (SELECT ctid FROM orders WHERE region='{region}' "
+                    f"AND amount IS NOT DISTINCT FROM {sql_amount} LIMIT {-weight}); "
+                    f"GET DIAGNOSTICS removed = ROW_COUNT; IF removed <> {-weight} THEN "
+                    "RAISE EXCEPTION 'generated missing preimage'; END IF; END $$;"
+                )
+        history_sql.extend(('COMMIT;', projection_cut(epoch + 1, history_query)))
+        bag = Counter()
+        for (region, amount), weight in snapshot.items():
+            if amount is not None and amount > 0:
+                bag[(region, amount + 1)] += weight
+        expected_history.append(f'{epoch + 1}|' + ','.join(f'{region}:{value}:{weight}'
+                                 for (region, value), weight in sorted(bag.items())))
+        previous = snapshot
+    history_input = '\n'.join(encoded) + '\n'
+    command = ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'projection_history']
+    actual_history = subprocess.run(command, cwd=root, input=history_input, text=True,
+                                    capture_output=True, check=True, env=os.environ).stdout.splitlines()
+    wrong_history = subprocess.run(command + ['--', '--wrong-filter'], cwd=root, input=history_input,
+                                   text=True, capture_output=True, check=True, env=os.environ).stdout.splitlines()
+    history_run = subprocess.run(['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+                                 input='\n'.join(history_sql), text=True, capture_output=True, env=os.environ)
+    if history_run.returncode != 0:
+        raise RuntimeError(f'generated PostgreSQL replay failed: seed={history_seed} history={history_number} changes={encoded!r}: {history_run.stderr}')
+    postgres_history = history_run.stdout.splitlines()
+    if actual_history != expected_history or postgres_history != expected_history:
+        raise AssertionError(f'generated history mismatch: seed={history_seed} history={history_number} changes={encoded!r} expected={expected_history!r} engine={actual_history!r} postgres={postgres_history!r}')
+    if wrong_history == postgres_history:
+        raise AssertionError(f'wrong-filter control survived: seed={history_seed} history={history_number} changes={encoded!r}')
+print(f'PostgreSQL generated histories and wrong-filter controls passed (seed={history_seed})')
