@@ -548,3 +548,45 @@ fn filtered_key_dropping_consolidates_and_rolls_back() {
         &[(out(1), -1)]
     );
 }
+
+#[test]
+fn filtered_key_dropping_state_limit_counts_excluded_rows_and_results() {
+    let p = bind(
+        "SELECT COUNT(v) FROM t WHERE v > 1 GROUP BY g",
+        "t",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.state_rows = 5;
+    let mut e = CountEngine::new(&p, bound).unwrap();
+    let a = row(Some(1), Some(2));
+    let b = row(Some(2), Some(2));
+    let excluded = row(Some(1), Some(0));
+    let out = Row::new(p.schema(), vec![Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a, 1), (excluded.clone(), 1)]
+        )
+        .unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(b.clone(), 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(out.clone(), 1)]);
+    assert!(
+        e.apply(Epoch(1), RelationId(1), &vec![(excluded, -1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(b, 1)]).unwrap(),
+        &[(out, 1)]
+    );
+}
