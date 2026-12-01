@@ -171,13 +171,23 @@ impl Row {
 
     /// Heap capacity owned by this row, excluding the Row value itself.
     pub fn allocated_bytes(&self) -> Option<usize> {
+        self.allocated_bytes_and_numeric().map(|(bytes, _)| bytes)
+    }
+
+    /// Return owned heap capacity and whether the row contains a NUMERIC value.
+    pub fn allocated_bytes_and_numeric(&self) -> Option<(usize, bool)> {
         let values = self
             .0
             .capacity()
             .checked_mul(std::mem::size_of::<Value>())?;
-        self.0.iter().try_fold(values, |bytes, value| {
-            bytes.checked_add(value.allocated_bytes()?)
-        })
+        self.0
+            .iter()
+            .try_fold((values, false), |(bytes, numeric), value| {
+                Some((
+                    bytes.checked_add(value.allocated_bytes()?)?,
+                    numeric || matches!(value, Value::Numeric(_)),
+                ))
+            })
     }
 
     pub fn values(&self) -> &[Value] {

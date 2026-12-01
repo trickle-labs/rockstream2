@@ -240,3 +240,77 @@ fn joined_sum_preserves_extreme_scale_and_null_sum() {
         }
     }
 }
+
+#[test]
+fn joined_sum_rejects_ambiguous_numeric_source_rows() {
+    use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+    let left = Schema::new(vec![
+        Field {
+            id: FieldId(21),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(22),
+            name: "payload".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let ty = DecimalType::new(10, 2).unwrap();
+    let right = Schema::new(vec![
+        Field {
+            id: FieldId(23),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(24),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(21), left.clone()),
+        Plan::source(RelationId(22), right.clone()),
+        vec![(FieldId(21), FieldId(23))],
+    )
+    .unwrap();
+    let plan = Plan::sum_decimal(join, vec![], FieldId(24), FieldId(25), "sum".into()).unwrap();
+    let numeric = |coefficient, scale| {
+        Value::Numeric(ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap())
+    };
+    let row = |value| Row::new(&left, vec![Value::BigInt(1), value]).unwrap();
+    let right_row = Row::new(
+        &right,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(ty, 100).unwrap()),
+        ],
+    )
+    .unwrap();
+    let sources = Sources::from([
+        (
+            RelationId(21),
+            vec![(row(numeric(10, 1)), 1), (row(numeric(100, 2)), 1)],
+        ),
+        (RelationId(22), vec![(right_row, 1)]),
+    ]);
+    assert_eq!(
+        evaluate(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                work: 100_000_000,
+                rows: 1000,
+                bytes: 10_000_000
+            }
+        ),
+        Err(EvaluationError::RepresentationCollision)
+    );
+}
