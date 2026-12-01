@@ -19,7 +19,9 @@ pub enum SumError {
 ///
 /// All coefficients must have the same declared scale. The caller validates the
 /// narrower logical precision, maintains counts and admits the final group.
-/// The result is an exact unscaled coefficient, not yet an output cast.
+/// Previous support is bounded by at most `usize::MAX` distinct aggregate input
+/// rows. Streamed join results need a separate fanout bound and cannot assume
+/// this limit. The result is an exact unscaled coefficient, not an output cast.
 pub fn checked_weighted_sum(
     previous_sum: i256,
     previous_count: u128,
