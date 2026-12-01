@@ -118,6 +118,38 @@ fn joined_sum_complete_bags_cover_nulls_duplicates_and_retractions() {
             evaluate(&all, &sources, limited),
             Err(EvaluationError::WorkLimit)
         );
+        for (which, error) in [
+            (0, EvaluationError::WorkLimit),
+            (1, EvaluationError::RowLimit),
+            (2, EvaluationError::ByteLimit),
+        ] {
+            let budget = |n| {
+                let mut bound = limits();
+                match which {
+                    0 => bound.work = n,
+                    1 => bound.rows = n,
+                    _ => bound.bytes = n,
+                }
+                bound
+            };
+            let mut low = 0;
+            let mut high = match which {
+                0 => limits().work,
+                1 => limits().rows,
+                _ => limits().bytes,
+            };
+            assert!(evaluate(&join, &sources, budget(high)).is_ok());
+            while low < high {
+                let middle = low + (high - low) / 2;
+                if evaluate(&join, &sources, budget(middle)).is_ok() {
+                    high = middle;
+                } else {
+                    low = middle + 1;
+                }
+            }
+            assert!(evaluate(&join, &sources, budget(low)).is_ok());
+            assert_eq!(evaluate(&all, &sources, budget(low)), Err(error));
+        }
         let zero = match ty {
             LogicalType::BigInt => Value::BigInt(0),
             LogicalType::Decimal(d) => Value::Decimal(Decimal::new(d, 0).unwrap()),
