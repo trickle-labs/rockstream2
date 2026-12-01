@@ -198,7 +198,8 @@ impl<'a> CountEngine<'a> {
                 }
             }
         }
-        if sum_mode && collapsing {
+        // AVG exposes scale-sensitive result identity; SUM has one fixed input scale.
+        if avg_mode && collapsing {
             return Err(Error::UnsupportedPlan);
         }
         let plan = count_plan;
