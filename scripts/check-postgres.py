@@ -500,3 +500,23 @@ decimal_sum_reference = subprocess.run(
 if len(decimal_sum_pg) != 9 or decimal_sum_reference != [line for i, line in enumerate(decimal_sum_pg) if i % 3 != 2] or any(decimal_sum_pg[i] == decimal_sum_pg[i + 1] for i in [1, 4, 7]):
     raise AssertionError(f'DECIMAL SUM cuts or wrong-column control failed: reference={decimal_sum_reference!r}, postgres={decimal_sum_pg!r}')
 print('PostgreSQL original-SQL DECIMAL SUM cuts and wrong-column controls passed')
+
+# BIGINT AVG reference scale and rounding, independently evaluated in PostgreSQL.
+avg_commands = ['CREATE TEMP TABLE avg_input (v bigint);']
+avg_inserts = [[], ['NULL'], ['1', '2', '2'], ['0'], ['999999999999999999', '999999999999999998'], ['-999999999999999999', '-999999999999999998']]
+for index, values in enumerate(avg_inserts):
+    avg_commands.append('DELETE FROM avg_input;')
+    if values:
+        avg_commands.append('INSERT INTO avg_input VALUES ' + ','.join(f'({value})' for value in values) + ';')
+    avg_commands.append(f"SELECT '{index}:' || COALESCE('I' || avg(v)::text, 'N') FROM avg_input;")
+avg_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_bigint_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if avg_reference != avg_pg:
+    raise AssertionError(f'BIGINT AVG mismatch: reference={avg_reference!r}, postgres={avg_pg!r}')
+print('PostgreSQL BIGINT AVG reference scale and rounding comparisons passed')
