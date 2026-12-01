@@ -3,6 +3,7 @@ use crate::join::{Arrangement, Key, Prepared, charge_probe, commit, key_bytes, p
 use crate::{Budget, Error, Limits, clone_value};
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
+use rock_core::numeric::checked_weighted_sum;
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
 use std::{collections::BTreeMap, mem::size_of};
 
@@ -16,12 +17,15 @@ const _: () = assert!(usize::BITS <= 64);
 struct Group {
     total: i256,
     count: i128,
+    sum: i256,
     charge: usize,
 }
 struct GroupChange {
     key: Key,
     old_total: i256,
     old_count: i128,
+    old_sum: i256,
+    sum: i256,
     total: i256,
     count: i128,
     charge: usize,
@@ -47,6 +51,7 @@ pub struct CountEngine<'a> {
     schema: &'a Schema,
     indices: Vec<usize>,
     counted: Option<usize>,
+    sum_mode: bool,
     limits: Limits,
     epoch: Epoch,
     input: Arrangement,
@@ -60,6 +65,9 @@ pub struct CountEngine<'a> {
 
 impl<'a> CountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        if !matches!(plan.node(), Node::Count { .. } | Node::Project { .. }) {
+            return Err(Error::UnsupportedPlan);
+        }
         Self::new_inner(plan, limits, false)
     }
     pub(super) fn new_inner(
@@ -71,14 +79,20 @@ impl<'a> CountEngine<'a> {
             Node::Project { input, .. } => (input.as_ref(), Some(plan)),
             _ => (plan, None),
         };
-        let Node::Count {
-            input,
-            groups,
-            expr,
-        } = count_plan.node()
-        else {
-            return Err(Error::UnsupportedPlan);
+        let (input, groups, expr, sum_field) = match count_plan.node() {
+            Node::Count {
+                input,
+                groups,
+                expr,
+            } => (input, groups, expr.as_ref(), None),
+            Node::SumBigInt {
+                input,
+                groups,
+                field,
+            } if !allow_join && output_plan.is_none() => (input, groups, None, Some(*field)),
+            _ => return Err(Error::UnsupportedPlan),
         };
+        let sum_mode = sum_field.is_some();
         let source = match input.node() {
             Node::Source(source) => *source,
             Node::InnerJoin { .. } if allow_join => RelationId(0),
@@ -134,9 +148,13 @@ impl<'a> CountEngine<'a> {
             }
         }
         let plan = count_plan;
-        let counted = match expr {
-            None => None,
-            Some(Expr::Column(id)) => {
+        let counted = match (sum_field, expr) {
+            (Some(id), _) => {
+                budget.work(input.schema().fields().len())?;
+                Some(field_index(input.schema(), id))
+            }
+            (None, None) => None,
+            (None, Some(Expr::Column(id))) => {
                 budget.work(input.schema().fields().len())?;
                 Some(field_index(input.schema(), *id))
             }
@@ -175,7 +193,11 @@ impl<'a> CountEngine<'a> {
             budget.reserve(&mut output, 1)?;
             let mut values = Vec::new();
             budget.reserve(&mut values, 1)?;
-            values.push(Value::BigInt(0));
+            values.push(if sum_mode {
+                Value::Null
+            } else {
+                Value::BigInt(0)
+            });
             let row = Row::new(plan.schema(), values).expect("validated COUNT schema");
             output_bytes = row.allocated_bytes().ok_or(Error::ByteLimit)?;
             output.push((row, 1));
@@ -191,6 +213,7 @@ impl<'a> CountEngine<'a> {
             schema: input.schema(),
             indices,
             counted,
+            sum_mode,
             limits,
             epoch: Epoch(0),
             input: Arrangement::new(),
@@ -321,10 +344,13 @@ impl<'a> CountEngine<'a> {
                 }
                 let total = prior.map_or(i256::ZERO, |g| g.total);
                 let count = prior.map_or(0, |g| g.count);
+                let sum = prior.map_or(i256::ZERO, |g| g.sum);
                 groups.push(GroupChange {
                     key,
                     old_total: total,
                     old_count: count,
+                    old_sum: sum,
+                    sum,
                     total,
                     count,
                     charge: prior.map_or(0, |g| g.charge),
@@ -340,6 +366,22 @@ impl<'a> CountEngine<'a> {
                 .counted
                 .is_none_or(|column| item.row.values()[column] != Value::Null)
             {
+                if self.sum_mode {
+                    let Value::BigInt(value) = item.row.values()[self.counted.expect("SUM column")]
+                    else {
+                        unreachable!("validated BIGINT")
+                    };
+                    let previous_count =
+                        u128::try_from(groups[i].count).map_err(|_| Error::InvalidMultiplicity)?;
+                    let weight = i64::try_from(delta).map_err(|_| Error::Overflow)?;
+                    groups[i].sum = checked_weighted_sum(
+                        groups[i].sum,
+                        previous_count,
+                        &[(i128::from(value), weight)],
+                        1,
+                    )
+                    .map_err(|_| Error::Overflow)?;
+                }
                 groups[i].count = groups[i].count.checked_add(delta).ok_or(Error::Overflow)?;
             }
         }
@@ -405,6 +447,8 @@ impl<'a> CountEngine<'a> {
                     key,
                     old_total: prior.map_or(i256::ZERO, |g| g.total),
                     old_count: prior.map_or(0, |g| g.count),
+                    old_sum: i256::ZERO,
+                    sum: i256::ZERO,
                     total: i256::ZERO,
                     count: 0,
                     charge: prior.map_or(0, |g| g.charge),
@@ -457,11 +501,11 @@ impl<'a> CountEngine<'a> {
             {
                 return Err(Error::InvalidMultiplicity);
             }
-            let old_count = i64::try_from(group.old_count).map_err(|_| Error::Overflow)?;
-            let count = i64::try_from(group.count).map_err(|_| Error::Overflow)?;
+            let old_value = aggregate_value(self.sum_mode, group.old_count, group.old_sum)?;
+            let value = aggregate_value(self.sum_mode, group.count, group.sum)?;
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
-            if old_visible != new_visible || old_count != count {
+            if old_visible != new_visible || old_value != value {
                 output_len = output_len
                     .checked_add(usize::from(old_visible))
                     .and_then(|n| n.checked_add(usize::from(new_visible)))
@@ -497,16 +541,18 @@ impl<'a> CountEngine<'a> {
         budget.work(groups.len())?;
         let mut output_bytes = 0usize;
         for group in &groups {
-            let old_count = i64::try_from(group.old_count).expect("prepared old count");
-            let count = i64::try_from(group.count).expect("prepared count");
+            let old_value = aggregate_value(self.sum_mode, group.old_count, group.old_sum)
+                .expect("prepared old aggregate");
+            let value =
+                aggregate_value(self.sum_mode, group.count, group.sum).expect("prepared aggregate");
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
-            if old_visible != new_visible || old_count != count {
+            if old_visible != new_visible || old_value != value {
                 if old_visible {
                     push_output(
                         self.plan.schema(),
                         &group.key,
-                        old_count,
+                        old_value,
                         -1,
                         &mut output,
                         &mut output_bytes,
@@ -517,7 +563,7 @@ impl<'a> CountEngine<'a> {
                     push_output(
                         self.plan.schema(),
                         &group.key,
-                        count,
+                        value,
                         1,
                         &mut output,
                         &mut output_bytes,
@@ -563,6 +609,7 @@ impl<'a> CountEngine<'a> {
                     Group {
                         total: group.total,
                         count: group.count,
+                        sum: group.sum,
                         charge: group.charge,
                     },
                 );
@@ -570,6 +617,7 @@ impl<'a> CountEngine<'a> {
                 let old = self.groups.get_mut(&group.key).expect("prepared group");
                 old.total = group.total;
                 old.count = group.count;
+                old.sum = group.sum;
             }
         }
         if self.groups.is_empty() {
@@ -622,10 +670,23 @@ fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
+fn aggregate_value(sum_mode: bool, count: i128, sum: i256) -> Result<Value, Error> {
+    if sum_mode {
+        Ok(if count == 0 {
+            Value::Null
+        } else {
+            Value::Numeric(sum)
+        })
+    } else {
+        Ok(Value::BigInt(
+            i64::try_from(count).map_err(|_| Error::Overflow)?,
+        ))
+    }
+}
 fn push_output(
     schema: &Schema,
     key: &Key,
-    count: i64,
+    value: Value,
     weight: i64,
     output: &mut Vec<(Row, i64)>,
     output_bytes: &mut usize,
@@ -639,7 +700,7 @@ fn push_output(
     for value in key {
         values.push(clone_value(value, budget)?);
     }
-    values.push(Value::BigInt(count));
+    values.push(value);
     let row = Row::new(schema, values).expect("validated COUNT output");
     *output_bytes = output_bytes
         .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
@@ -743,6 +804,7 @@ mod tests {
             Group {
                 total: support,
                 count: 0,
+                sum: i256::ZERO,
                 charge,
             },
         );
