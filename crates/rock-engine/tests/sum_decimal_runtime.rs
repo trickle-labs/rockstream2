@@ -273,7 +273,7 @@ fn all_null_support_remains_wide_and_live() {
 }
 
 #[test]
-fn decimal_sum_projection_remains_unsupported() {
+fn decimal_sum_injective_projection_is_supported() {
     use rock_algebra::{Expr, Projection};
     let t = DecimalType::new(5, 2).unwrap();
     let direct = plan(t, false);
@@ -286,10 +286,7 @@ fn decimal_sum_projection_remains_unsupported() {
         }],
     )
     .unwrap();
-    assert!(matches!(
-        SumEngine::new(&projected, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    assert!(SumEngine::new(&projected, limits()).is_ok());
 }
 
 #[test]
