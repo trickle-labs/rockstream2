@@ -77,7 +77,7 @@ fn filtered_avg_retains_excluded_rows_and_retries() {
     let value = changes
         .iter()
         .find_map(|(row, weight)| match row.values() {
-            [Value::Numeric(value)] if weight == 1 => Some(*value),
+            [Value::Numeric(value)] if weight == 1 => Some(value.clone()),
             _ => None,
         })
         .unwrap();
@@ -182,7 +182,7 @@ fn filter_error_does_not_publish_an_avg_epoch() {
     let value = changes
         .iter()
         .find_map(|(row, weight)| match row.values() {
-            [Value::Numeric(value)] if weight == 1 => Some(*value),
+            [Value::Numeric(value)] if weight == 1 => Some(value.clone()),
             _ => None,
         })
         .unwrap();

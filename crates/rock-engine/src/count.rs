@@ -631,6 +631,12 @@ impl<'a> CountEngine<'a> {
                 group.count,
                 group.sum,
             )?;
+            if let (Value::Numeric(old), Value::Numeric(new)) = (&old_value, &value)
+                && (old.wide_coefficient().is_some() || new.wide_coefficient().is_some())
+            {
+                // Both passes may compare these old and new NUMERIC values.
+                budget.work(2 * rock_core::scaled_numeric::COMPARISON_WORK)?;
+            }
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
@@ -971,7 +977,7 @@ fn charge_projected_result_probe(budget: &mut Budget, row: &Row, avg: bool) -> R
 
 fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
     if let (true, Value::Numeric(a), Value::Numeric(b)) = (avg_mode, old, new) {
-        a.scale() != b.scale() || a.coefficient() != b.coefficient()
+        a.scale() != b.scale() || a != b
     } else {
         old != new
     }
