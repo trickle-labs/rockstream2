@@ -292,7 +292,7 @@ fn sql_bound_sum_is_only_admitted_by_sum_engine() {
 }
 
 #[test]
-fn sql_bound_decimal_sum_remains_unsupported_by_incremental_sum_engine() {
+fn sql_bound_decimal_sum_is_admitted_by_incremental_sum_engine() {
     use rock_core::decimal::DecimalType;
     use rock_engine::SumEngine;
     let input = Schema::new(vec![Field {
@@ -303,8 +303,5 @@ fn sql_bound_decimal_sum_remains_unsupported_by_incremental_sum_engine() {
     }])
     .unwrap();
     let plan = bind("SELECT SUM(v) FROM t", "t", RelationId(1), input).unwrap();
-    assert!(matches!(
-        SumEngine::new(&plan, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    assert!(SumEngine::new(&plan, limits()).is_ok());
 }
