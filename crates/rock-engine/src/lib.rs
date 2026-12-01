@@ -1,5 +1,8 @@
 //! Bounded in-memory incremental evaluation for the current linear plan slice.
 
+mod join;
+pub use join::JoinEngine;
+
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, RowError, Schema, Value};
 use std::mem::size_of;
