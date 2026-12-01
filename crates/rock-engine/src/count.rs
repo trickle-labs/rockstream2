@@ -112,7 +112,7 @@ impl<'a> CountEngine<'a> {
                 input,
                 groups,
                 field,
-            } if !allow_join && output_plan.is_none() => (input, groups, None, Some(*field)),
+            } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
