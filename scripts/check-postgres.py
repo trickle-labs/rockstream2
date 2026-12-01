@@ -105,10 +105,13 @@ projection_sql = [
     'INSERT INTO names VALUES (11,29);',
     'SELECT second FROM names;',
 ]
-postgres = subprocess.run(
+postgres_run = subprocess.run(
     ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
-    input='\n'.join(projection_sql), text=True, capture_output=True, check=True, env=os.environ,
-).stdout.splitlines()
+    input='\n'.join(projection_sql), text=True, capture_output=True, env=os.environ,
+)
+if postgres_run.returncode != 0:
+    raise RuntimeError(f'PostgreSQL projection query failed: {postgres_run.stderr.strip()}')
+postgres = postgres_run.stdout.splitlines()
 if len(postgres) != 6 or observed[:5] != postgres[:5]:
     raise AssertionError(f'SQL projection cuts differ: engine={observed[:5]!r}, postgres={postgres[:5]!r}')
 binding = observed[5].split('|')
