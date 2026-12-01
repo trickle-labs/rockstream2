@@ -130,7 +130,7 @@ fn paired_reference_matches_handwritten_and_pinned_donor_cuts() {
                 panic!("unexpected W1-G result")
             };
             assert_eq!(sum.scale(), 2);
-            let cents = sum.coefficient().to_i128().unwrap();
+            let cents = sum.try_coefficient().unwrap().to_i128().unwrap();
             assert!(actual.insert(region.clone(), (*count, cents)).is_none());
             let region_code = match region.as_str() {
                 "North" => 1,
