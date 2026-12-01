@@ -390,6 +390,12 @@ fn decimal_equality_filters_decimal_sum_and_validates_excluded_rows() {
     )
     .unwrap();
     assert_eq!(bag, BTreeMap::from([(expected, 1)]));
+    let (row, _) = bag.first_key_value().unwrap();
+    let [Value::Numeric(value)] = row.values() else {
+        panic!("expected numeric SUM");
+    };
+    assert_eq!(value.scale(), 2);
+    assert_eq!(value.to_string(), "2.46");
     assert_eq!(
         evaluate(
             &plan,
