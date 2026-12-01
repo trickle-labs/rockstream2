@@ -1,6 +1,8 @@
 //! Bounded in-memory incremental evaluation for the current linear plan slice.
 
+mod count;
 mod join;
+pub use count::CountEngine;
 pub use join::JoinEngine;
 
 use rock_algebra::{Expr, Node, Plan};
