@@ -591,13 +591,11 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
     match plan.node() {
         Node::Source(id) => Ok((*id, plan.schema())),
         Node::Filter { input, predicate } => {
-            if !matches!(input.node(), Node::Source(_) | Node::Project { .. }) {
-                return Err(Error::UnsupportedPlan);
-            }
-            if let Node::Project { input: source, .. } = input.node()
-                && !matches!(source.node(), Node::Source(_))
-            {
-                return Err(Error::UnsupportedPlan);
+            match input.node() {
+                Node::Source(_) => {}
+                Node::Project { input: source, .. } | Node::Filter { input: source, .. }
+                    if matches!(source.node(), Node::Source(_)) => {}
+                _ => return Err(Error::UnsupportedPlan),
             }
             inspect_expr(predicate, budget, 0)?;
             source(input, budget)
@@ -665,6 +663,16 @@ pub(super) fn input_filter(plan: &Plan) -> Option<(&Plan, &Expr)> {
 fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
     if let Some((input, predicate)) = input_filter(plan) {
         budget.work(1)?;
+        if let Node::Filter {
+            input: source,
+            predicate: inner,
+        } = input.node()
+        {
+            budget.work(1)?;
+            if expression(inner, source.schema(), row, budget, 0)? != Value::Boolean(true) {
+                return Ok(false);
+            }
+        }
         Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
     } else {
         Ok(true)

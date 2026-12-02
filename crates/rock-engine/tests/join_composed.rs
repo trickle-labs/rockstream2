@@ -296,7 +296,7 @@ fn retained_projected_result_is_included_in_state_admission() {
 }
 
 #[test]
-fn rejects_join_with_nested_input_filter() {
+fn joins_nested_input_filter_with_output_projection() {
     let left = Plan::filter(
         Plan::source(RelationId(1), schema(1, 2)),
         Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(literal(0))),
@@ -322,10 +322,16 @@ fn rejects_join_with_nested_input_filter() {
         }],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&projected, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinEngine::new(&projected, limits()).unwrap();
+    let l = row(&schema(1, 2), 1, Some(2));
+    let r = row(&schema(3, 4), 1, Some(4));
+    let expected = Row::new(projected.schema(), vec![Value::BigInt(4)]).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l, 2)], &vec![(r, 3)])
+            .unwrap(),
+        &[(expected, 6)]
+    );
 }
 
 #[test]
