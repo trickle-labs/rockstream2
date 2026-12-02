@@ -221,6 +221,62 @@ fn generated_histories_match_every_cut_and_retry_invalid_epochs() {
     assert_eq!(coverage.get(), (true, true, true, true, true));
 }
 
+fn donor_cancellation(id: u8, x: i8, w: i64) -> Result<(), TestCaseError> {
+    let plan = Plan::source(RelationId(1), schema());
+    let limits = Limits {
+        input_rows: 4,
+        state_rows: 4,
+        output_rows: 4,
+        bytes: 1_000_000,
+        work: 10_000_000,
+    };
+    let row = row((id, Some(x)));
+    let mut engine = Engine::new(&plan, limits).unwrap();
+    let cancelled = vec![(row.clone(), w), (row.clone(), -w)];
+    prop_assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &cancelled)
+            .unwrap()
+            .is_empty()
+    );
+    prop_assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(row.clone(), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    prop_assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row.clone(), w)])
+            .unwrap(),
+        &[(row.clone(), w)]
+    );
+    prop_assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(row.clone(), -w)])
+            .unwrap(),
+        &[(row.clone(), -w)]
+    );
+    prop_assert_eq!(
+        engine.apply(Epoch(3), RelationId(1), &vec![(row, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    prop_assert_eq!(engine.epoch(), Epoch(3));
+    Ok(())
+}
+
+#[test]
+fn donor_insert_delete_cancels_at_and_across_epochs() {
+    TestRunner::new(config(0x1450_0008))
+        .run(&(any::<u8>(), any::<i8>(), 1i64..10_000), |(id, x, w)| {
+            donor_cancellation(id, x, w)
+        })
+        .unwrap();
+}
+
+#[test]
+fn donor_cancellation_minimized_dropped_retraction_replays() {
+    donor_cancellation(0, 0, 1).unwrap();
+}
+
 #[test]
 fn dropped_delta_is_detected_and_shrunk_to_a_valid_history() {
     let first = RefCell::new(None);
