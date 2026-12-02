@@ -30,6 +30,7 @@ pub enum PlanError {
     DuplicateOutput(FieldId),
     ResourceLimit,
     EmptyJoinKeys,
+    IncompatibleUnion,
     ConflictingSource(RelationId),
 }
 
@@ -204,6 +205,10 @@ pub enum Node {
         left: Box<Plan>,
         right: Box<Plan>,
         keys: Vec<(FieldId, FieldId)>,
+    },
+    UnionAll {
+        left: Box<Plan>,
+        right: Box<Plan>,
     },
 }
 
@@ -593,47 +598,7 @@ impl Plan {
         if keys.len() > MAX_NODES || key_bytes > MAX_BYTES {
             return Err(PlanError::ResourceLimit);
         }
-        let mut schemas = BTreeMap::new();
-        let mut pending = vec![(&left, 0usize), (&right, 0usize)];
-        let mut nodes = 0usize;
-        let mut schema_bytes = key_bytes;
-        while let Some((plan, depth)) = pending.pop() {
-            nodes = nodes.checked_add(1).ok_or(PlanError::ResourceLimit)?;
-            if nodes > MAX_NODES || depth >= 128 || plan.schema.fields().len() > MAX_NODES {
-                return Err(PlanError::ResourceLimit);
-            }
-            schema_bytes = schema_bytes
-                .checked_add(
-                    plan.schema
-                        .allocated_bytes()
-                        .ok_or(PlanError::ResourceLimit)?,
-                )
-                .ok_or(PlanError::ResourceLimit)?;
-            if schema_bytes > MAX_BYTES {
-                return Err(PlanError::ResourceLimit);
-            }
-            match &plan.node {
-                Node::Source(id) => {
-                    if let Some(existing) = schemas.insert(*id, &plan.schema)
-                        && existing != &plan.schema
-                    {
-                        return Err(PlanError::ConflictingSource(*id));
-                    }
-                }
-                Node::Filter { input, .. }
-                | Node::Project { input, .. }
-                | Node::Count { input, .. }
-                | Node::SumBigInt { input, .. }
-                | Node::SumDecimal { input, .. }
-                | Node::CountSumDecimal { input, .. }
-                | Node::AvgBigInt { input, .. }
-                | Node::AvgDecimal { input, .. } => pending.push((input, depth + 1)),
-                Node::InnerJoin { left, right, .. } => {
-                    pending.push((left, depth + 1));
-                    pending.push((right, depth + 1));
-                }
-            }
-        }
+        validate_binary_inputs(&left, &right, key_bytes)?;
         if left
             .schema
             .fields()
@@ -672,12 +637,103 @@ impl Plan {
         })
     }
 
+    /// Positional bag union. Names and IDs come from the left input; the
+    /// output permits NULL when either corresponding input does.
+    pub fn union_all(left: Self, right: Self) -> Result<Self, PlanError> {
+        if left.depth >= 128 || right.depth >= 128 {
+            return Err(PlanError::ResourceLimit);
+        }
+        validate_binary_inputs(&left, &right, 0)?;
+        if left.schema.fields().len() != right.schema.fields().len()
+            || left
+                .schema
+                .fields()
+                .iter()
+                .zip(right.schema.fields())
+                .any(|(a, b)| a.data_type != b.data_type || a.data_type == LogicalType::Numeric)
+        {
+            return Err(PlanError::IncompatibleUnion);
+        }
+        let fields = left
+            .schema
+            .fields()
+            .iter()
+            .zip(right.schema.fields())
+            .map(|(a, b)| {
+                let mut field = a.clone();
+                field.nullable |= b.nullable;
+                field
+            })
+            .collect();
+        let schema = Schema::new(fields).expect("left schema already validated");
+        Ok(Self {
+            schema,
+            depth: 1 + left.depth.max(right.depth),
+            node: Node::UnionAll {
+                left: Box::new(left),
+                right: Box::new(right),
+            },
+        })
+    }
+
     pub fn schema(&self) -> &Schema {
         &self.schema
     }
     pub fn node(&self) -> &Node {
         &self.node
     }
+}
+
+// Bound binary plan inspection and require one schema per source identity.
+fn validate_binary_inputs(
+    left: &Plan,
+    right: &Plan,
+    initial_bytes: usize,
+) -> Result<(), PlanError> {
+    const MAX_NODES: usize = 4096;
+    const MAX_BYTES: usize = 16 * 1024 * 1024;
+    let mut schemas = BTreeMap::new();
+    let mut pending = vec![(left, 0usize), (right, 0usize)];
+    let mut nodes = 0usize;
+    let mut schema_bytes = initial_bytes;
+    while let Some((plan, depth)) = pending.pop() {
+        nodes = nodes.checked_add(1).ok_or(PlanError::ResourceLimit)?;
+        if nodes > MAX_NODES || depth >= 128 || plan.schema.fields().len() > MAX_NODES {
+            return Err(PlanError::ResourceLimit);
+        }
+        schema_bytes = schema_bytes
+            .checked_add(
+                plan.schema
+                    .allocated_bytes()
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        if schema_bytes > MAX_BYTES {
+            return Err(PlanError::ResourceLimit);
+        }
+        match &plan.node {
+            Node::Source(id) => {
+                if let Some(existing) = schemas.insert(*id, &plan.schema)
+                    && existing != &plan.schema
+                {
+                    return Err(PlanError::ConflictingSource(*id));
+                }
+            }
+            Node::Filter { input, .. }
+            | Node::Project { input, .. }
+            | Node::Count { input, .. }
+            | Node::SumBigInt { input, .. }
+            | Node::SumDecimal { input, .. }
+            | Node::CountSumDecimal { input, .. }
+            | Node::AvgBigInt { input, .. }
+            | Node::AvgDecimal { input, .. } => pending.push((input, depth + 1)),
+            Node::InnerJoin { left, right, .. } | Node::UnionAll { left, right } => {
+                pending.push((left, depth + 1));
+                pending.push((right, depth + 1));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn sum_input(input: &Plan) -> bool {
@@ -1584,6 +1640,15 @@ fn evaluate_node(
                 add_checked(&mut wide, row, i128::from(count), budget)?;
             }
             finish(wide, budget)
+        }
+        Node::UnionAll { left, right } => {
+            let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
+            let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
+            let mut output = BTreeMap::new();
+            for (row, count) in left_rows.into_iter().chain(right_rows) {
+                add(&mut output, row, i128::from(count), budget)?;
+            }
+            finish(output, budget)
         }
         Node::Count {
             input,

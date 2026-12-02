@@ -72,6 +72,10 @@ name = "negative_literal_sql"
 test = true
 
 [[example]]
+name = "union_all_reference"
+test = true
+
+[[example]]
 name = "join_sum_reference"
 test = true
 

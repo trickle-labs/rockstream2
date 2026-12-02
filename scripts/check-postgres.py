@@ -101,6 +101,31 @@ if len(w1_postgres) != 5 or w1_general != w1_postgres:
     raise AssertionError(f'W1-G complete cuts differ: G1={w1_general!r}, PostgreSQL={w1_postgres!r}')
 print('PostgreSQL original W1-G SQL matches all five G1 and frozen cuts')
 
+# Same-source typed UNION ALL reference compared with original SQL.
+union_query = 'SELECT a AS v FROM union_items UNION ALL SELECT b AS v FROM union_items'
+union_wrong = 'SELECT a AS v FROM union_items UNION ALL SELECT a AS v FROM union_items'
+def union_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(COALESCE(v::text, 'NULL') || ':' || n::text, ',' ORDER BY v NULLS FIRST), '') FROM (SELECT v, count(*) AS n FROM ({query}) AS u GROUP BY v) AS bag;"
+union_commands = [
+    'CREATE TEMP TABLE union_items (a bigint, b bigint);', union_cut('0', union_query),
+    'INSERT INTO union_items VALUES (1,NULL),(1,NULL),(2,5);',
+    union_cut('1', union_query), union_cut('wrong', union_wrong),
+    'DELETE FROM union_items WHERE ctid IN (SELECT ctid FROM union_items WHERE a=1 LIMIT 1);',
+    'DELETE FROM union_items WHERE a=2; INSERT INTO union_items VALUES (3,7);',
+    union_cut('2', union_query), 'DELETE FROM union_items;', union_cut('3', union_query),
+]
+union_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(union_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+union_ref = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'union_all_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(union_pg) != 5 or union_ref != union_pg[:2] + union_pg[3:]
+        or union_pg[1][2:] == union_pg[2][6:]):
+    raise AssertionError(f'UNION ALL cuts or wrong-branch control failed: reference={union_ref!r}, postgres={union_pg!r}')
+print('PostgreSQL same-source UNION ALL reference cuts and wrong-branch control passed')
 # Typed joined DECIMAL SUM reference compared with independently evaluated SQL.
 join_sum_query = 'SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
 join_sum_wrong = 'SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
