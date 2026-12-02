@@ -1,7 +1,8 @@
 //! Direct-source inner joins over complete two-source epochs.
 
 use crate::{
-    Budget, Change, Error, Limits, MAX_DEPTH, clone_value, consolidate, inspect_expr, transform,
+    Budget, Change, Error, Limits, MAX_DEPTH, clone_value, consolidate, expression, inspect_expr,
+    transform,
 };
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
@@ -64,6 +65,8 @@ pub struct JoinEngine<'a> {
     right_schema: &'a Schema,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
+    left_derived: bool,
+    right_derived: bool,
     limits: Limits,
     epoch: Epoch,
     left: Arrangement,
@@ -72,6 +75,7 @@ pub struct JoinEngine<'a> {
     state_bytes: usize,
     pub(super) plan_bytes: usize,
     pub(super) plan_work: usize,
+    pub(super) has_computed_key: bool,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
@@ -121,6 +125,11 @@ impl<'a> JoinEngine<'a> {
         let (right_id, right_schema) = source(right, &mut budget)?;
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
+        let mut computed_key = false;
+        let mut left_derived = false;
+        let mut right_derived = false;
+        let mut left_computed = false;
+        let mut right_computed = false;
         budget.reserve(&mut left_keys, keys.len())?;
         budget.reserve(&mut right_keys, keys.len())?;
         for &(l, r) in keys {
@@ -131,12 +140,47 @@ impl<'a> JoinEngine<'a> {
                     .checked_add(right.schema().fields().len())
                     .ok_or(Error::WorkLimit)?,
             )?;
-            left_keys.push(field_index(left.schema(), l));
-            right_keys.push(field_index(right.schema(), r));
+            let left_key = field_index(left.schema(), l);
+            let right_key = field_index(right.schema(), r);
+            let left_total = key_is_total(left, left_key, left_schema, &mut budget)?;
+            let right_total = key_is_total(right, right_key, right_schema, &mut budget)?;
+            let lc = left_key >= left_schema.fields().len();
+            let rc = right_key >= right_schema.fields().len();
+            left_derived |= lc && !left_total;
+            right_derived |= rc && !right_total;
+            left_computed |= lc;
+            right_computed |= rc;
+            computed_key |= lc || rc;
+            left_keys.push(left_key);
+            right_keys.push(right_key);
+        }
+        if computed_key {
+            budget.work(2)?;
+            left_derived |= left_computed && input_filter(left).is_some();
+            right_derived |= right_computed && input_filter(right).is_some();
+            budget.work(
+                left.schema()
+                    .fields()
+                    .len()
+                    .checked_add(right.schema().fields().len())
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            if left
+                .schema()
+                .fields()
+                .iter()
+                .chain(right.schema().fields())
+                .any(|field| field.data_type == rock_core::LogicalType::Numeric)
+            {
+                return Err(Error::UnsupportedPlan);
+            }
         }
         // Both aliases must observe the same source schema. Different key
         // positions use two independently bounded arrangements.
         if left_id == right_id && left_schema != right_schema {
+            return Err(Error::UnsupportedPlan);
+        }
+        if left_id == right_id && (input_has_appended(left) || input_has_appended(right)) {
             return Err(Error::UnsupportedPlan);
         }
         inspect_composed_plan(join, &mut budget)?;
@@ -155,6 +199,8 @@ impl<'a> JoinEngine<'a> {
             right_schema,
             left_keys,
             right_keys,
+            left_derived,
+            right_derived,
             limits,
             epoch: Epoch(0),
             left: Arrangement::new(),
@@ -163,6 +209,7 @@ impl<'a> JoinEngine<'a> {
             state_bytes: 0,
             plan_bytes: limits.bytes - budget.remaining_bytes,
             plan_work: limits.work - budget.remaining_work,
+            has_computed_key: computed_key,
             output: Vec::new(),
             output_bytes: 0,
         })
@@ -282,19 +329,61 @@ impl<'a> JoinEngine<'a> {
                 budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
             }
         }
-        let l = prepare(left, self.left_schema, &self.left_keys, &self.left, budget)?;
+        let Node::InnerJoin {
+            left: left_plan,
+            right: right_plan,
+            ..
+        } = self.join.node()
+        else {
+            unreachable!()
+        };
+        let mut deferred_overflow = false;
+        let l = prepare_impl(
+            left,
+            self.left_schema,
+            &self.left_keys,
+            Some(left_plan),
+            &self.left,
+            budget,
+            self.left_derived.then_some(&mut deferred_overflow),
+        )?;
         let prepared_right = if self_join {
             Vec::new()
         } else {
-            prepare(
+            prepare_impl(
                 right,
                 self.right_schema,
                 &self.right_keys,
+                Some(right_plan),
                 &self.right,
                 budget,
+                self.right_derived.then_some(&mut deferred_overflow),
             )?
         };
+        if deferred_overflow {
+            return Err(Error::Overflow);
+        }
         let r = if self_join { &l } else { &prepared_right };
+        let Node::InnerJoin {
+            left: left_plan,
+            right: right_plan,
+            ..
+        } = self.join.node()
+        else {
+            unreachable!()
+        };
+        // Validate predicates even when a row has no matching opposite key.
+        for (prepared, plan) in [(&l, left_plan.as_ref()), (r, right_plan.as_ref())] {
+            if input_has_appended(plan) {
+                for item in prepared {
+                    transform(plan, &item.row, budget)?;
+                }
+            } else if input_filter(plan).is_some() {
+                for item in prepared {
+                    input_passes(plan, &item.row, budget)?;
+                }
+            }
+        }
         let right_state = if self_join { &self.left } else { &self.right };
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
@@ -329,15 +418,7 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.count;
                     let new = prepared_count(r, &p.key, row, old, budget)?;
-                    emit(
-                        self.join.schema(),
-                        p,
-                        row,
-                        (old, new),
-                        true,
-                        &mut delta,
-                        budget,
-                    )?;
+                    emit(self.join, p, row, (old, new), true, &mut delta, budget)?;
                 }
             }
         }
@@ -350,22 +431,14 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.count;
                     let new = prepared_count(&l, &p.key, row, old, budget)?;
-                    emit(
-                        self.join.schema(),
-                        p,
-                        row,
-                        (old, new),
-                        false,
-                        &mut delta,
-                        budget,
-                    )?;
+                    emit(self.join, p, row, (old, new), false, &mut delta, budget)?;
                 }
             }
             for left in &l {
                 charge_compare(budget, &left.key, &left.row)?;
                 if left.old == 0 && left.new != 0 && left.key == p.key {
                     emit(
-                        self.join.schema(),
+                        self.join,
                         p,
                         &left.row,
                         (0, left.new),
@@ -532,11 +605,27 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
     inspect_composed_plan(plan, budget)?;
     match plan.node() {
         Node::Source(id) => Ok((*id, plan.schema())),
-        Node::Project { input, expressions } => {
-            let Node::Source(id) = input.node() else {
+        Node::Filter { input, predicate } => {
+            if !matches!(input.node(), Node::Source(_) | Node::Project { .. }) {
                 return Err(Error::UnsupportedPlan);
-            };
-            inspect_composed_plan(input, budget)?;
+            }
+            if let Node::Project { input: source, .. } = input.node()
+                && !matches!(source.node(), Node::Source(_))
+            {
+                return Err(Error::UnsupportedPlan);
+            }
+            inspect_expr(predicate, budget, 0)?;
+            source(input, budget)
+        }
+        Node::Project { input, expressions } => {
+            if !matches!(input.node(), Node::Source(_) | Node::Filter { .. }) {
+                return Err(Error::UnsupportedPlan);
+            }
+            if let Node::Filter { input: source, .. } = input.node()
+                && !matches!(source.node(), Node::Source(_))
+            {
+                return Err(Error::UnsupportedPlan);
+            }
             budget.bytes(
                 expressions
                     .capacity()
@@ -544,28 +633,67 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
                     .ok_or(Error::ByteLimit)?,
             )?;
             budget.work(expressions.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            if expressions.len() != input.schema().fields().len() {
+            let original_len = input.schema().fields().len();
+            if expressions.len() < original_len {
                 return Err(Error::UnsupportedPlan);
             }
-            for (projection, field) in expressions.iter().zip(input.schema().fields()) {
+            for (index, projection) in expressions.iter().enumerate() {
                 budget.bytes(projection.name.capacity())?;
-                if !matches!(&projection.expr, Expr::Column(id) if *id == field.id) {
-                    return Err(Error::UnsupportedPlan);
+                if let Some(field) = input.schema().fields().get(index) {
+                    if !matches!(&projection.expr, Expr::Column(id) if *id == field.id) {
+                        return Err(Error::UnsupportedPlan);
+                    }
+                } else {
+                    inspect_expr(&projection.expr, budget, 0)?;
                 }
             }
-            Ok((*id, input.schema()))
+            source(input, budget)
         }
         _ => Err(Error::UnsupportedPlan),
     }
 }
 
+pub(super) fn input_has_appended(plan: &Plan) -> bool {
+    let plan = match plan.node() {
+        Node::Filter { input, .. } => input.as_ref(),
+        _ => plan,
+    };
+    if let Node::Project { input, expressions } = plan.node() {
+        expressions.len() > input.schema().fields().len()
+    } else {
+        false
+    }
+}
+
+pub(super) fn input_filter(plan: &Plan) -> Option<(&Plan, &Expr)> {
+    let plan = match plan.node() {
+        Node::Project { input, .. } => input.as_ref(),
+        _ => plan,
+    };
+    if let Node::Filter { input, predicate } = plan.node() {
+        Some((input, predicate))
+    } else {
+        None
+    }
+}
+
+fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
+    if let Some((input, predicate)) = input_filter(plan) {
+        budget.work(1)?;
+        Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
+    } else {
+        Ok(true)
+    }
+}
+
 pub(super) fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), Error> {
     budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-    let bytes = row
-        .allocated_bytes()
-        .ok_or(Error::ByteLimit)?
+    let (allocated, numeric_count) = row
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
+    let bytes = allocated
         .checked_add(size_of::<(Row, Stored)>() + size_of::<usize>())
-        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(row.values())?))
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
@@ -576,6 +704,44 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .iter()
         .position(|f| f.id == id)
         .expect("validated key")
+}
+
+// Expressions without Add are semantically total for validated inputs.
+// All other validated computed expressions use source-identity preparation.
+fn key_is_total(
+    plan: &Plan,
+    index: usize,
+    source: &Schema,
+    budget: &mut Budget,
+) -> Result<bool, Error> {
+    if index < source.fields().len() {
+        return Ok(true);
+    }
+    let projection = match plan.node() {
+        Node::Filter { input, .. } => input.as_ref(),
+        _ => plan,
+    };
+    let Node::Project { expressions, .. } = projection.node() else {
+        unreachable!("validated appended key")
+    };
+    match expressions.get(index) {
+        Some(projection) => total_key(&projection.expr, budget, 0),
+        None => unreachable!("validated key index"),
+    }
+}
+
+fn total_key(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<bool, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
+    budget.work(1)?;
+    match expr {
+        Expr::Column(_) | Expr::Literal { .. } => Ok(true),
+        Expr::Equal(left, right) | Expr::Greater(left, right) => {
+            Ok(total_key(left, budget, depth + 1)? && total_key(right, budget, depth + 1)?)
+        }
+        Expr::Add(..) => Ok(false),
+    }
 }
 fn has_null(key: &Key) -> bool {
     key.contains(&Value::Null)
@@ -591,6 +757,20 @@ pub(super) fn key_bytes(key: &Key) -> Result<usize, Error> {
         },
     )
 }
+// Measure value backing and numeric comparisons in the same charged slice visit.
+pub(super) fn key_accounting(key: &Key) -> Result<(usize, usize), Error> {
+    let capacity = key
+        .capacity()
+        .checked_mul(size_of::<Value>())
+        .ok_or(Error::ByteLimit)?;
+    let (backing, count) =
+        rock_core::values_allocated_bytes_and_numeric_count(key).ok_or(Error::ByteLimit)?;
+    Ok((
+        capacity.checked_add(backing).ok_or(Error::ByteLimit)?,
+        count,
+    ))
+}
+
 fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
     budget.work(
         key.len()
@@ -598,15 +778,20 @@ fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )?;
+    let (key_bytes, key_numeric) = key_accounting(key)?;
+    let (row_bytes, row_numeric) = row
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
     budget.work(
-        key_bytes(key)?
-            .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
-            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
-            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
-            .and_then(|x| x.checked_add(1))
+        key_bytes
+            .checked_add(row_bytes)
+            .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(key_numeric)?))
+            .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(row_numeric)?))
+            .and_then(|n| n.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )
 }
+
 pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
     budget.work(
         key.len()
@@ -614,12 +799,16 @@ pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )?;
-    let bytes = key_bytes(key)?
-        .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
-        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
-        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
-        .and_then(|x| {
-            x.checked_add(
+    let (key_bytes, key_numeric) = key_accounting(key)?;
+    let (row_bytes, row_numeric) = row
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
+    let bytes = key_bytes
+        .checked_add(row_bytes)
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(key_numeric)?))
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(row_numeric)?))
+        .and_then(|n| {
+            n.checked_add(
                 size_of::<(Key, BTreeMap<Row, Stored>)>()
                     + size_of::<(Row, Stored)>()
                     + size_of::<usize>(),
@@ -632,8 +821,22 @@ pub(super) fn prepare(
     batch: &[(Row, i64)],
     schema: &Schema,
     indices: &[usize],
+    key_plan: Option<&Plan>,
     state: &Arrangement,
     budget: &mut Budget,
+) -> Result<Vec<Prepared>, Error> {
+    prepare_impl(batch, schema, indices, key_plan, state, budget, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_impl(
+    batch: &[(Row, i64)],
+    schema: &Schema,
+    indices: &[usize],
+    key_plan: Option<&Plan>,
+    state: &Arrangement,
+    budget: &mut Budget,
+    mut deferred: Option<&mut bool>,
 ) -> Result<Vec<Prepared>, Error> {
     let mut changes = Vec::new();
     budget.reserve(&mut changes, batch.len())?;
@@ -658,9 +861,52 @@ pub(super) fn prepare(
     budget.reserve(&mut prepared, changes.len())?;
     for c in changes {
         let mut key = Vec::new();
-        budget.reserve(&mut key, indices.len())?;
-        for &index in indices {
-            key.push(clone_value(&c.row.values()[index], budget)?);
+        if let Some(flag) = deferred.as_deref_mut() {
+            match transform(key_plan.expect("derived input plan"), &c.row, budget) {
+                Ok(Some(row)) => {
+                    budget.reserve(&mut key, indices.len())?;
+                    for &index in indices {
+                        key.push(clone_value(&row.values()[index], budget)?);
+                    }
+                }
+                // NULL keys never match. A filtered raw row can share this
+                // bucket with genuine NULL-key rows because full rows identify entries.
+                Ok(None) => {
+                    budget.reserve(&mut key, 1)?;
+                    key.push(Value::Null);
+                }
+                // A deterministic transform that overflows cannot have admitted this
+                // raw row: filter-masked rows return None and use the NULL key.
+                // Resource failures do not imply absence and propagate immediately.
+                Err(Error::Overflow) => {
+                    if c.weight < 0 {
+                        return Err(Error::InvalidMultiplicity);
+                    }
+                    i64::try_from(c.weight).map_err(|_| Error::Overflow)?;
+                    *flag = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            budget.reserve(&mut key, indices.len())?;
+            for &index in indices {
+                if let Some(value) = c.row.values().get(index) {
+                    key.push(clone_value(value, budget)?);
+                } else {
+                    let plan = key_plan.expect("validated key plan");
+                    let Node::Project { input, expressions } = plan.node() else {
+                        unreachable!("validated computed key")
+                    };
+                    key.push(expression(
+                        &expressions[index].expr,
+                        input.schema(),
+                        &c.row,
+                        budget,
+                        0,
+                    )?);
+                }
+            }
         }
         charge_probe(budget, &key, &c.row)?;
         let stored = state.get(&key).and_then(|b| b.get(&c.row));
@@ -729,7 +975,7 @@ fn prepared_count(
     Ok(old)
 }
 fn emit(
-    schema: &Schema,
+    join: &Plan,
     change: &Prepared,
     other: &Row,
     (other_old, other_new): (i64, i64),
@@ -738,6 +984,41 @@ fn emit(
     budget: &mut Budget,
 ) -> Result<(), Error> {
     charge_compare(budget, &change.key, other)?;
+    let (left, right) = if left_change {
+        (&change.row, other)
+    } else {
+        (other, &change.row)
+    };
+    let Node::InnerJoin {
+        left: left_plan,
+        right: right_plan,
+        ..
+    } = join.node()
+    else {
+        unreachable!()
+    };
+    let left_projected = if input_has_appended(left_plan) {
+        let Some(row) = transform(left_plan, left, budget)? else {
+            return Ok(());
+        };
+        Some(row)
+    } else {
+        if !input_passes(left_plan, left, budget)? {
+            return Ok(());
+        }
+        None
+    };
+    let right_projected = if input_has_appended(right_plan) {
+        let Some(row) = transform(right_plan, right, budget)? else {
+            return Ok(());
+        };
+        Some(row)
+    } else {
+        if !input_passes(right_plan, right, budget)? {
+            return Ok(());
+        }
+        None
+    };
     let (left_old, left_new, right_old, right_new) = if left_change {
         (change.old, change.new, other_old, other_new)
     } else {
@@ -755,11 +1036,8 @@ fn emit(
     if term == 0 {
         return Ok(());
     }
-    let (left, right) = if left_change {
-        (&change.row, other)
-    } else {
-        (other, &change.row)
-    };
+    let left = left_projected.as_ref().unwrap_or(left);
+    let right = right_projected.as_ref().unwrap_or(right);
     let n = left
         .values()
         .len()
@@ -770,7 +1048,7 @@ fn emit(
     for v in left.values().iter().chain(right.values()) {
         values.push(clone_value(v, budget)?);
     }
-    let row = Row::new(schema, values).expect("validated join output");
+    let row = Row::new(join.schema(), values).expect("validated join output");
     if output.len() == output.capacity() {
         budget.reserve(output, output.len().checked_add(1).ok_or(Error::ByteLimit)?)?;
     }

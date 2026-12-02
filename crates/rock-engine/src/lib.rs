@@ -409,13 +409,14 @@ fn consolidate_with_representation(
     let max_row = changes
         .iter()
         .try_fold(size_of::<Change>(), |max, change| {
-            let bytes = change
+            let (allocated, numeric_count) = change
                 .row
-                .allocated_bytes()
-                .ok_or(Error::ByteLimit)?
+                .allocated_bytes_and_numeric_count()
+                .ok_or(Error::ByteLimit)?;
+            let bytes = allocated
                 .checked_add(size_of::<Change>())
                 .and_then(|n| {
-                    n.checked_add(rock_core::numeric_comparison_work(change.row.values())?)
+                    n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?)
                 })
                 .ok_or(Error::WorkLimit)?;
             Ok::<_, Error>(max.max(bytes))
@@ -669,13 +670,14 @@ impl Budget {
             )?;
         }
         let max_row = changes.iter().try_fold(size_of::<Entry>(), |max, change| {
-            let bytes = change
+            let (allocated, numeric_count) = change
                 .row
-                .allocated_bytes()
-                .ok_or(Error::ByteLimit)?
+                .allocated_bytes_and_numeric_count()
+                .ok_or(Error::ByteLimit)?;
+            let bytes = allocated
                 .checked_add(size_of::<Entry>())
                 .and_then(|n| {
-                    n.checked_add(rock_core::numeric_comparison_work(change.row.values())?)
+                    n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?)
                 })
                 .ok_or(Error::WorkLimit)?;
             Ok::<_, Error>(max.max(bytes))

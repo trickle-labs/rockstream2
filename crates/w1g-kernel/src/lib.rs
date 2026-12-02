@@ -1086,6 +1086,34 @@ mod tests {
     }
 
     #[test]
+    fn arrow_offset_overflow_is_reported() {
+        let offsets = OffsetBuffer::<i32>::try_from_lengths([2, 3]).unwrap();
+        assert_eq!(offsets.as_ref(), &[0, 2, 5]);
+        assert!(OffsetBuffer::<i32>::try_from_lengths([i32::MAX as usize, 1]).is_err());
+        assert!(OffsetBuffer::<i32>::try_from_lengths([usize::MAX, 1]).is_err());
+    }
+
+    #[test]
+    fn arrow_fallible_growth_failure_preserves_buffer() {
+        use arrow_buffer::{MutableBuffer, MutableBufferError};
+        let mut buffer = MutableBuffer::try_with_capacity(8).unwrap();
+        buffer.try_extend_from_slice(&[1_u8, 2, 3]).unwrap();
+        let old_capacity = buffer.capacity();
+        assert_eq!(
+            buffer.try_reserve(usize::MAX),
+            Err(MutableBufferError::LengthOverflow)
+        );
+        assert_eq!(
+            buffer.try_reserve(usize::MAX - 3),
+            Err(MutableBufferError::LayoutError)
+        );
+        assert_eq!(buffer.as_slice(), &[1, 2, 3]);
+        assert_eq!(buffer.capacity(), old_capacity);
+        buffer.try_extend_from_slice(&[4_u8]).unwrap();
+        assert_eq!(buffer.as_slice(), &[1, 2, 3, 4]);
+    }
+
+    #[test]
     fn output_scratch_reservation_failure_is_reported() {
         let mut rows = Vec::<i64>::new();
         assert_eq!(reserve(&mut rows, usize::MAX), Err("allocation failed"));

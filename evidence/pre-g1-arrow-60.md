@@ -29,3 +29,9 @@ Arrow array memory-size reporting and the probe's logical budget do not prove
 physical allocation accounting for shared backing storage, temporary and wrapper
 allocations, allocator failure, or process headroom. Those existing gaps remain
 for P2.5; this upgrade does not qualify a runtime resource profile.
+
+The W1 spike tests now exercise `try_from_lengths` offset and arithmetic
+overflow, and `MutableBuffer::try_reserve` length/layout errors with unchanged
+content and capacity followed by a successful append. These deterministic
+dependency checks do not inject an allocator failure or exercise a production
+G1 Arrow boundary; retained-slice and scratch-rejection tests remain separate.
