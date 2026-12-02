@@ -180,6 +180,7 @@ impl<'a> Engine<'a> {
                     });
                 }
                 Node::InnerJoin { .. }
+                | Node::UnionAll { .. }
                 | Node::Count { .. }
                 | Node::SumBigInt { .. }
                 | Node::SumDecimal { .. }
@@ -698,13 +699,14 @@ fn transform(plan: &Plan, source: &Row, budget: &mut Budget) -> Result<Option<Ro
     budget.work(1)?;
     match plan.node() {
         Node::Source(_) | Node::InnerJoin { .. } => Ok(Some(budget.copy_row(source)?)),
-        Node::Count { .. }
+        Node::UnionAll { .. }
+        | Node::Count { .. }
         | Node::SumBigInt { .. }
         | Node::SumDecimal { .. }
         | Node::CountSumDecimal { .. }
         | Node::AvgBigInt { .. }
         | Node::AvgDecimal { .. } => {
-            unreachable!("COUNT plans are rejected during construction")
+            unreachable!("aggregate and UNION ALL plans are rejected during construction")
         }
         Node::Filter { input, predicate } => {
             let Some(row) = transform(input, source, budget)? else {
