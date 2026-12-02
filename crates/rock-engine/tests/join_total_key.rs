@@ -258,3 +258,35 @@ fn bigint_literal_keys_and_null_literal_keys_follow_sql_null_rules() {
         assert_eq!(out.iter().cloned().collect::<BTreeMap<_, _>>(), expected);
     }
 }
+
+#[test]
+fn text_key_validates_malformed_zero_weight_before_opposite_commit() {
+    let p = Plan::inner_join(
+        project(1, 1, 11, Expr::Column(FieldId(2))),
+        project(2, 3, 21, Expr::Column(FieldId(4))),
+        vec![(FieldId(13), FieldId(23))],
+    )
+    .unwrap();
+    let mut fields = schema(1).fields().to_vec();
+    fields[1].data_type = LogicalType::Boolean;
+    let invalid_schema = Schema::new(fields).unwrap();
+    let wrong = Row::new(
+        &invalid_schema,
+        vec![Value::BigInt(1), Value::Boolean(true)],
+    )
+    .unwrap();
+    let a = row(&schema(1), Some(1), Some("x"));
+    let b = row(&schema(3), Some(2), Some("x"));
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    assert!(matches!(
+        e.apply(Epoch(0), &vec![(wrong, 0)], &vec![(b.clone(), 1)]),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a, 1)], &vec![(b, 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+}
