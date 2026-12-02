@@ -28,12 +28,6 @@ impl<'a> JoinCountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
-        if join.sources().0 == join.sources().1
-            && (crate::join::input_filter(left).is_some()
-                || crate::join::input_filter(right).is_some())
-        {
-            return Err(Error::UnsupportedPlan);
-        }
         // Join plan backing remains resident while COUNT is constructed.
         let count_limits = Limits {
             bytes: limits
