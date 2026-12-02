@@ -466,6 +466,11 @@ impl<'a> Engine<'a> {
         self.epoch
     }
 
+    /// The initial Q(empty) delta, then the most recently completed epoch delta.
+    pub fn output(&self) -> &[(Row, i64)] {
+        &self.output
+    }
+
     /// Complete one physical-source epoch. The full input Vec capacity is charged.
     #[allow(clippy::ptr_arg)]
     pub fn apply(

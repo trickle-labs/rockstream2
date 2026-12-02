@@ -118,3 +118,7 @@ test = true
 [[example]]
 name = "narrow_sql"
 test = true
+
+[[example]]
+name = "union_all_sql"
+test = true
