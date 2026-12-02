@@ -134,7 +134,9 @@ impl<'a> JoinEngine<'a> {
             )?;
             let left_key = field_index(left.schema(), l);
             let right_key = field_index(right.schema(), r);
-            if left_key >= left_schema.fields().len() || right_key >= right_schema.fields().len() {
+            if !key_admitted(left, left_key, left_schema)
+                || !key_admitted(right, right_key, right_schema)
+            {
                 return Err(Error::UnsupportedPlan);
             }
             left_keys.push(left_key);
@@ -291,7 +293,22 @@ impl<'a> JoinEngine<'a> {
                 budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
             }
         }
-        let l = prepare(left, self.left_schema, &self.left_keys, &self.left, budget)?;
+        let Node::InnerJoin {
+            left: left_plan,
+            right: right_plan,
+            ..
+        } = self.join.node()
+        else {
+            unreachable!()
+        };
+        let l = prepare(
+            left,
+            self.left_schema,
+            &self.left_keys,
+            Some(left_plan),
+            &self.left,
+            budget,
+        )?;
         let prepared_right = if self_join {
             Vec::new()
         } else {
@@ -299,6 +316,7 @@ impl<'a> JoinEngine<'a> {
                 right,
                 self.right_schema,
                 &self.right_keys,
+                Some(right_plan),
                 &self.right,
                 budget,
             )?
@@ -646,6 +664,22 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .position(|f| f.id == id)
         .expect("validated key")
 }
+
+// Column > BIGINT literal is total for a validated row, including NULL.
+// Fallible computed keys need an independent source-identity validation path.
+fn key_admitted(plan: &Plan, index: usize, source: &Schema) -> bool {
+    if index < source.fields().len() {
+        return true;
+    }
+    let Node::Project { input, expressions } = plan.node() else {
+        return false;
+    };
+    matches!(input.node(), Node::Source(_))
+        && matches!(expressions.get(index).map(|p| &p.expr),
+            Some(Expr::Greater(left, right))
+                if matches!(left.as_ref(), Expr::Column(_))
+                    && matches!(right.as_ref(), Expr::Literal { value: Value::BigInt(_), data_type: rock_core::LogicalType::BigInt }))
+}
 fn has_null(key: &Key) -> bool {
     key.contains(&Value::Null)
 }
@@ -701,6 +735,7 @@ pub(super) fn prepare(
     batch: &[(Row, i64)],
     schema: &Schema,
     indices: &[usize],
+    key_plan: Option<&Plan>,
     state: &Arrangement,
     budget: &mut Budget,
 ) -> Result<Vec<Prepared>, Error> {
@@ -729,7 +764,21 @@ pub(super) fn prepare(
         let mut key = Vec::new();
         budget.reserve(&mut key, indices.len())?;
         for &index in indices {
-            key.push(clone_value(&c.row.values()[index], budget)?);
+            if let Some(value) = c.row.values().get(index) {
+                key.push(clone_value(value, budget)?);
+            } else {
+                let plan = key_plan.expect("validated key plan");
+                let Node::Project { input, expressions } = plan.node() else {
+                    unreachable!("validated computed key")
+                };
+                key.push(expression(
+                    &expressions[index].expr,
+                    input.schema(),
+                    &c.row,
+                    budget,
+                    0,
+                )?);
+            }
         }
         charge_probe(budget, &key, &c.row)?;
         let stored = state.get(&key).and_then(|b| b.get(&c.row));
