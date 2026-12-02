@@ -30,31 +30,68 @@ pub fn bind(
     id: RelationId,
     schema: Schema,
 ) -> Result<Plan, BindError> {
+    bind_relations(
+        sql,
+        &[Relation {
+            name: relation_name,
+            id,
+            schema: &schema,
+        }],
+    )
+}
+
+/// Bind an admitted single-relation or two-branch UNION query against a bounded catalog.
+pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let body = parse_query(sql)?;
-    if schema.fields().len() > 4096 {
-        return Err(BindError::ResourceLimit);
+    if relations.is_empty() || relations.len() > 2 {
+        return Err(BindError::Unsupported);
     }
-    if schema
-        .fields()
-        .iter()
-        .any(|field| field.data_type == LogicalType::Numeric)
+    if relations.len() == 2
+        && (relations[0].name == relations[1].name || relations[0].id == relations[1].id)
     {
         return Err(BindError::Unsupported);
     }
-    match body {
-        SetExpr::Select(select) => {
-            bind_select(select_parts(*select)?, relation_name, id, &schema, true)
+    let mut schema_bytes = 0usize;
+    let mut largest_schema = 0usize;
+    for relation in relations {
+        if relation.schema.fields().len() > 4096 {
+            return Err(BindError::ResourceLimit);
         }
-        set => bind_union(set, relation_name, id, &schema),
+        let bytes = relation
+            .schema
+            .allocated_bytes()
+            .ok_or(BindError::ResourceLimit)?;
+        if bytes > 65_536 {
+            return Err(BindError::ResourceLimit);
+        }
+        schema_bytes = schema_bytes
+            .checked_add(bytes)
+            .ok_or(BindError::ResourceLimit)?;
+        largest_schema = largest_schema.max(bytes);
+        if relation
+            .schema
+            .fields()
+            .iter()
+            .any(|field| field.data_type == LogicalType::Numeric)
+        {
+            return Err(BindError::Unsupported);
+        }
+    }
+    // Two branches can clone either two different schemas or the same schema twice.
+    if schema_bytes > 131_072
+        || largest_schema
+            .checked_mul(2)
+            .is_none_or(|bytes| bytes > 131_072)
+    {
+        return Err(BindError::ResourceLimit);
+    }
+    match body {
+        SetExpr::Select(select) => bind_select(select_parts(*select)?, relations, true),
+        set => bind_union(set, relations),
     }
 }
 
-fn bind_union(
-    body: SetExpr,
-    relation_name: &str,
-    id: RelationId,
-    schema: &Schema,
-) -> Result<Plan, BindError> {
+fn bind_union(body: SetExpr, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let SetExpr::SetOperation {
         left,
         op: SetOperator::Union,
@@ -72,16 +109,14 @@ fn bind_union(
         if has_function(&parts.1) || !parts.3.is_empty() {
             return Err(BindError::Unsupported);
         }
-        bind_select(parts, relation_name, id, schema, false)
+        bind_select(parts, relations, false)
     };
     Plan::union_all(bind_branch(*left)?, bind_branch(*right)?).map_err(BindError::InvalidPlan)
 }
 
 fn bind_select(
     parts: ParsedSelect,
-    relation_name: &str,
-    id: RelationId,
-    schema: &Schema,
+    relations: &[Relation<'_>],
     allow_derived: bool,
 ) -> Result<Plan, BindError> {
     let (from, projection, selection, groups) = parts;
@@ -105,18 +140,19 @@ fn bind_select(
             }
             let qualifier = ident(&alias.name)?;
             let body = query_body(*subquery)?;
-            (
-                bind_union(body, relation_name, id, schema)?,
-                qualifier,
-                true,
-            )
+            (bind_union(body, relations)?, qualifier, true)
         }
         relation => {
             let (name, qualifier) = table_reference(&relation)?;
-            if name != relation_name {
-                return Err(BindError::UnknownRelation);
-            }
-            (Plan::source(id, schema.clone()), qualifier, false)
+            let source = relations
+                .iter()
+                .find(|source| source.name == name)
+                .ok_or(BindError::UnknownRelation)?;
+            (
+                Plan::source(source.id, source.schema.clone()),
+                qualifier,
+                false,
+            )
         }
     };
     if let Some(predicate) = selection {
