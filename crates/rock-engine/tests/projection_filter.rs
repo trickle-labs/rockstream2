@@ -394,16 +394,21 @@ fn evaluate(
 }
 
 #[test]
-fn union_all_is_rejected_until_incremental_execution_exists() {
+fn union_all_accepts_sources_and_sum_still_rejects_it() {
     let plan = Plan::union_all(
         Plan::source(RelationId(1), schema()),
         Plan::source(RelationId(2), schema()),
     )
     .unwrap();
-    assert!(matches!(
-        Engine::new(&plan, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let left = vec![(row(1, Some(2)), 1)];
+    let right = vec![(row(2, Some(3)), 1)];
+    assert_eq!(
+        engine
+            .apply_sources(Epoch(0), &[(RelationId(1), &left), (RelationId(2), &right)])
+            .unwrap(),
+        &[(row(1, Some(2)), 1), (row(2, Some(3)), 1)]
+    );
     assert!(matches!(
         SumEngine::new(&plan, limits()),
         Err(Error::UnsupportedPlan)
