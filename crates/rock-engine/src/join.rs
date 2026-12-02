@@ -132,12 +132,20 @@ impl<'a> JoinEngine<'a> {
                     .checked_add(right.schema().fields().len())
                     .ok_or(Error::WorkLimit)?,
             )?;
-            left_keys.push(field_index(left.schema(), l));
-            right_keys.push(field_index(right.schema(), r));
+            let left_key = field_index(left.schema(), l);
+            let right_key = field_index(right.schema(), r);
+            if left_key >= left_schema.fields().len() || right_key >= right_schema.fields().len() {
+                return Err(Error::UnsupportedPlan);
+            }
+            left_keys.push(left_key);
+            right_keys.push(right_key);
         }
         // Both aliases must observe the same source schema. Different key
         // positions use two independently bounded arrangements.
         if left_id == right_id && left_schema != right_schema {
+            return Err(Error::UnsupportedPlan);
+        }
+        if left_id == right_id && (input_has_appended(left) || input_has_appended(right)) {
             return Err(Error::UnsupportedPlan);
         }
         inspect_composed_plan(join, &mut budget)?;
@@ -309,6 +317,11 @@ impl<'a> JoinEngine<'a> {
             if input_filter(plan).is_some() {
                 for item in prepared {
                     input_passes(plan, &item.row, budget)?;
+                }
+            }
+            if input_has_appended(plan) {
+                for item in prepared {
+                    transform(plan, &item.row, budget)?.expect("validated appended projection");
                 }
             }
         }
@@ -542,6 +555,9 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
             {
                 return Err(Error::UnsupportedPlan);
             }
+            if input_has_appended(input) {
+                return Err(Error::UnsupportedPlan);
+            }
             inspect_expr(predicate, budget, 0)?;
             source(input, budget)
         }
@@ -561,18 +577,33 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
                     .ok_or(Error::ByteLimit)?,
             )?;
             budget.work(expressions.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            if expressions.len() != input.schema().fields().len() {
+            let original_len = input.schema().fields().len();
+            if expressions.len() < original_len
+                || (expressions.len() > original_len && !matches!(input.node(), Node::Source(_)))
+            {
                 return Err(Error::UnsupportedPlan);
             }
-            for (projection, field) in expressions.iter().zip(input.schema().fields()) {
+            for (index, projection) in expressions.iter().enumerate() {
                 budget.bytes(projection.name.capacity())?;
-                if !matches!(&projection.expr, Expr::Column(id) if *id == field.id) {
-                    return Err(Error::UnsupportedPlan);
+                if let Some(field) = input.schema().fields().get(index) {
+                    if !matches!(&projection.expr, Expr::Column(id) if *id == field.id) {
+                        return Err(Error::UnsupportedPlan);
+                    }
+                } else {
+                    inspect_expr(&projection.expr, budget, 0)?;
                 }
             }
             source(input, budget)
         }
         _ => Err(Error::UnsupportedPlan),
+    }
+}
+
+pub(super) fn input_has_appended(plan: &Plan) -> bool {
+    if let Node::Project { input, expressions } = plan.node() {
+        expressions.len() > input.schema().fields().len()
+    } else {
+        false
     }
 }
 
@@ -809,6 +840,18 @@ fn emit(
     if term == 0 {
         return Ok(());
     }
+    let left_projected = if input_has_appended(left_plan) {
+        Some(transform(left_plan, left, budget)?.expect("validated appended projection"))
+    } else {
+        None
+    };
+    let right_projected = if input_has_appended(right_plan) {
+        Some(transform(right_plan, right, budget)?.expect("validated appended projection"))
+    } else {
+        None
+    };
+    let left = left_projected.as_ref().unwrap_or(left);
+    let right = right_projected.as_ref().unwrap_or(right);
     let n = left
         .values()
         .len()
