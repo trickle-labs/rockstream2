@@ -756,7 +756,7 @@ fn count_expressions_bind_but_unsupported_forms_remain_closed() {
 }
 
 #[test]
-fn decimal_avg_reference_does_not_expand_sql_admission() {
+fn decimal_avg_sql_binding_preserves_projection_and_alias() {
     use rock_core::decimal::DecimalType;
     let input = Schema::new(vec![Field {
         id: FieldId(11),
@@ -765,14 +765,16 @@ fn decimal_avg_reference_does_not_expand_sql_admission() {
         nullable: true,
     }])
     .unwrap();
-    assert_eq!(
-        bind(
-            "SELECT AVG(amount) FROM orders",
-            "orders",
-            RelationId(7),
-            input
-        ),
-        Err(BindError::Unsupported)
+    let p = bind(
+        "SELECT AVG(amount) AS mean FROM orders",
+        "orders",
+        RelationId(7),
+        input,
+    )
+    .unwrap();
+    assert_eq!(p.schema().fields()[0].name, "mean");
+    assert!(
+        matches!(p.node(), rock_algebra::Node::Project { input, .. } if matches!(input.node(), rock_algebra::Node::AvgDecimal { .. }))
     );
 }
 

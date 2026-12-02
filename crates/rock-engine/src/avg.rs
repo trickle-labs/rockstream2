@@ -97,13 +97,17 @@ impl<'a> AvgChanges<'a> {
     }
 }
 
-/// Direct-source BIGINT AVG; the initial output is Q(empty).
+/// Direct-source BIGINT or DECIMAL AVG; the initial output is Q(empty).
 pub struct AvgEngine<'a>(CountEngine<'a>);
 impl<'a> AvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         match plan.node() {
             Node::AvgBigInt { .. } | Node::AvgDecimal { .. } => (),
-            Node::Project { input, .. } if matches!(input.node(), Node::AvgBigInt { .. }) => (),
+            Node::Project { input, .. }
+                if matches!(
+                    input.node(),
+                    Node::AvgBigInt { .. } | Node::AvgDecimal { .. }
+                ) => {}
             _ => return Err(Error::UnsupportedPlan),
         }
         Ok(Self(CountEngine::new_inner(plan, limits, false)?))

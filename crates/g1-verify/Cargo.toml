@@ -106,3 +106,7 @@ test = true
 [[example]]
 name = "decimal_greater"
 test = true
+
+[[example]]
+name = "avg_decimal_sql"
+test = true

@@ -604,13 +604,17 @@ if avg_reference != avg_pg:
     raise AssertionError(f'BIGINT AVG mismatch: reference={avg_reference!r}, postgres={avg_pg!r}')
 print('PostgreSQL BIGINT AVG reference scale and rounding comparisons passed')
 
-# Submit the exact DECIMAL AVG SQL used by the typed reference transcript.
+# Submit the exact DECIMAL AVG SQL used by the incremental transcript.
 avg_decimal_sql = subprocess.run(
-    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_reference', '--', '--sql'],
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_sql', '--', '--sql'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.strip()
 avg_decimal_reference = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_decimal_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_sql'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
 def avg_decimal_cut(cut, query):
@@ -619,7 +623,7 @@ avg_decimal_commands = [
     'CREATE TEMP TABLE items (v numeric(22,20), other numeric(22,20));',
     avg_decimal_cut(0, avg_decimal_sql),
     'BEGIN;',
-    'INSERT INTO items VALUES (1.00000000000000000001,4),(0,4),(NULL,4);',
+    'INSERT INTO items VALUES (1.00000000000000000001,4),(0,4),(NULL,4),(NULL,4);',
     'COMMIT;',
     avg_decimal_cut(1, avg_decimal_sql),
     avg_decimal_cut(1, 'SELECT AVG(other) FROM items'),
@@ -638,9 +642,10 @@ avg_decimal_pg = subprocess.run(
     input='\n'.join(avg_decimal_commands), text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
 if (len(avg_decimal_pg) != 6 or avg_decimal_reference != avg_decimal_pg[:2] + avg_decimal_pg[3:] or
+        avg_decimal_engine != avg_decimal_pg[:2] + avg_decimal_pg[3:] or
         avg_decimal_pg[1] == avg_decimal_pg[2]):
     raise AssertionError(f'DECIMAL AVG SQL or wrong-column control failed: reference={avg_decimal_reference!r}, postgres={avg_decimal_pg!r}')
-print('PostgreSQL original-SQL DECIMAL AVG cuts, ties and wrong-column control passed')
+print('PostgreSQL original-SQL DECIMAL AVG reference and incremental cuts, ties and wrong-column control passed')
 
 # BIGINT AVG finalization: small real AVG and weighted scale-boundary division.
 # The latter avoids expanding nearly a trillion identical input rows.
