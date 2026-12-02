@@ -62,6 +62,8 @@ fn sql_binds_to_expected_bag_with_nulls_and_duplicates() {
 fn errors_and_unsupported_clauses_are_not_erased() {
     for sql in [
         "SELECT DISTINCT region FROM orders",
+        "SELECT region FROM orders UNION ALL SELECT region FROM orders",
+        "SELECT SUM(amount) FROM orders UNION ALL SELECT SUM(amount) FROM orders",
         "SELECT region FROM orders LIMIT 1",
         "SELECT region FROM orders FOR UPDATE",
         "SELECT region FROM orders TABLESAMPLE SYSTEM (50)",
@@ -69,7 +71,6 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
-        "SELECT AVG(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -766,16 +767,14 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
             _ => panic!("unexpected decimal SUM group"),
         }
     }
-    assert_eq!(
+    assert!(
         bind(
             "SELECT SUM(v) FROM orders WHERE v = v",
             "orders",
             RelationId(7),
             input.clone()
-        ),
-        Err(BindError::InvalidPlan(
-            rock_algebra::PlanError::UnsupportedDecimalOperation
-        ))
+        )
+        .is_ok()
     );
     for sql in [
         "SELECT SUM(v + 1) FROM orders",
@@ -827,6 +826,50 @@ fn count_expressions_bind_but_unsupported_forms_remain_closed() {
         assert_eq!(
             bind(sql, "orders", RelationId(7), schema()),
             Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn decimal_avg_sql_binding_preserves_projection_and_alias() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(11),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    let p = bind(
+        "SELECT AVG(amount) AS mean FROM orders",
+        "orders",
+        RelationId(7),
+        input,
+    )
+    .unwrap();
+    assert_eq!(p.schema().fields()[0].name, "mean");
+    assert!(
+        matches!(p.node(), rock_algebra::Node::Project { input, .. } if matches!(input.node(), rock_algebra::Node::AvgDecimal { .. }))
+    );
+}
+
+#[test]
+fn decimal_ordering_with_sql_literals_stays_unsupported() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    for sql in [
+        "SELECT amount FROM items WHERE amount > 1",
+        "SELECT amount FROM items WHERE amount > 1.20",
+    ] {
+        assert!(
+            bind(sql, "items", RelationId(1), input.clone()).is_err(),
             "{sql}"
         );
     }

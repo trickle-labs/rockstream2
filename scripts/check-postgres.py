@@ -24,11 +24,17 @@ for row in expected:
 sql = ['CREATE TEMP TABLE customers (customer_id bigint primary key, region text COLLATE "C" NOT NULL);',
        'CREATE TEMP TABLE orders (order_id bigint primary key, customer_id bigint NOT NULL, amount numeric(18,2) NOT NULL);']
 query = (root / 'fixtures' / 'w1g' / 'query.sql').read_text().strip().removesuffix(';')
+# Retain #275's W1-specific wrong-key control on the original SQL.
+wrong_key = query.replace('c.customer_id = o.customer_id', 'c.customer_id = o.order_id')
+if wrong_key == query:
+    raise ValueError('W1-G wrong-key control did not change the query')
 
 def check(cut):
     values = [f"('{r[1]}', {int(r[2])}::bigint, {int(r[3])}::numeric / 100)" for r in expected if int(r[0]) == cut]
     want = 'VALUES ' + ','.join(values) if values else 'SELECT NULL::text, NULL::bigint, NULL::numeric WHERE false'
     sql.append(f"DO $$ BEGIN IF EXISTS (({query}) EXCEPT ALL ({want})) OR EXISTS (({want}) EXCEPT ALL ({query})) THEN RAISE EXCEPTION 'W1-G cut {cut} mismatch'; END IF; END $$;")
+    if cut == 1:
+        sql.append(f"DO $$ BEGIN IF NOT EXISTS (({query}) EXCEPT ALL ({wrong_key})) AND NOT EXISTS (({wrong_key}) EXCEPT ALL ({query})) THEN RAISE EXCEPTION 'W1-G wrong-key control did not differ'; END IF; END $$;")
 
     sql.append(f"""SELECT '{cut}|' || COALESCE(string_agg(
         region || ':' || order_count::text || ':' || (revenue * 100)::bigint::text,
@@ -101,6 +107,61 @@ if len(w1_postgres) != 5 or w1_general != w1_postgres:
     raise AssertionError(f'W1-G complete cuts differ: G1={w1_general!r}, PostgreSQL={w1_postgres!r}')
 print('PostgreSQL original W1-G SQL matches all five G1 and frozen cuts')
 
+# Same-source typed UNION ALL reference compared with original SQL.
+union_query = 'SELECT a AS v FROM union_items UNION ALL SELECT b AS v FROM union_items'
+union_wrong = 'SELECT a AS v FROM union_items UNION ALL SELECT a AS v FROM union_items'
+def union_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(COALESCE(v::text, 'NULL') || ':' || n::text, ',' ORDER BY v NULLS FIRST), '') FROM (SELECT v, count(*) AS n FROM ({query}) AS u GROUP BY v) AS bag;"
+union_commands = [
+    'CREATE TEMP TABLE union_items (a bigint, b bigint);', union_cut('0', union_query),
+    'INSERT INTO union_items VALUES (1,NULL),(1,NULL),(2,5);',
+    union_cut('1', union_query), union_cut('wrong', union_wrong),
+    'DELETE FROM union_items WHERE ctid IN (SELECT ctid FROM union_items WHERE a=1 LIMIT 1);',
+    'DELETE FROM union_items WHERE a=2; INSERT INTO union_items VALUES (3,7);',
+    union_cut('2', union_query), 'DELETE FROM union_items;', union_cut('3', union_query),
+]
+union_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(union_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+union_ref = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'union_all_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(union_pg) != 5 or union_ref != union_pg[:2] + union_pg[3:]
+        or union_pg[1][2:] == union_pg[2][6:]):
+    raise AssertionError(f'UNION ALL cuts or wrong-branch control failed: reference={union_ref!r}, postgres={union_pg!r}')
+print('PostgreSQL same-source UNION ALL reference cuts and wrong-branch control passed')
+# Typed joined DECIMAL SUM reference compared with independently evaluated SQL.
+join_sum_query = 'SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
+join_sum_wrong = 'SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
+def join_sum_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(g::text || ':' || COALESCE((total * 100)::bigint::text, 'NULL'), ',' ORDER BY g), '') FROM ({query}) AS q;"
+join_sum_commands = [
+    'CREATE TEMP TABLE left_items (k bigint, g bigint);',
+    'CREATE TEMP TABLE right_items (k bigint, amount numeric(18,2), other numeric(18,2));',
+    join_sum_cut('0', join_sum_query),
+    'INSERT INTO left_items VALUES (1,10),(1,10),(2,20),(3,40);',
+    'INSERT INTO right_items VALUES (1,2.50,9.00),(1,NULL,8.00),(2,5.00,7.00),(3,NULL,6.00);',
+    join_sum_cut('1', join_sum_query), join_sum_cut('wrong', join_sum_wrong),
+    'UPDATE left_items SET g=30 WHERE k=1;',
+    'UPDATE right_items SET amount=-1.25 WHERE k=1 AND amount IS NOT NULL;',
+    join_sum_cut('2', join_sum_query),
+    'DELETE FROM left_items; DELETE FROM right_items;', join_sum_cut('3', join_sum_query),
+]
+join_sum_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(join_sum_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+join_sum_ref = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_sum_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(join_sum_pg) != 5 or join_sum_ref != join_sum_pg[:2] + join_sum_pg[3:]
+        or join_sum_pg[1][2:] == join_sum_pg[2][6:]):
+    raise AssertionError(f'joined SUM cuts or wrong-column control failed: reference={join_sum_ref!r}, postgres={join_sum_pg!r}')
+print('PostgreSQL original joined DECIMAL SUM reference cuts and wrong-column control passed')
+
 # Run the bound SQL through the engine and compare its emitted changes at each
 # complete cut with the original SQL independently replayed in PostgreSQL.
 observed = subprocess.run(
@@ -164,6 +225,47 @@ binding = observed[10].split('|')
 if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[10] or binding[2] == postgres[10]:
     raise AssertionError(f'SQL wrong-binding control failed: engine={observed[10]!r}, postgres={postgres[10]!r}')
 print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
+
+# Same-descriptor DECIMAL ordering, using the exact original SQL for every scale.
+decimal_greater_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_greater', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+decimal_greater_wrong = 'SELECT id FROM items WHERE b > a'
+def decimal_greater_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(id::text || ':' || n::text, ',' ORDER BY id), '') "
+            f'FROM (SELECT id, count(*) AS n FROM ({query}) AS rows(id) GROUP BY id) AS bag;')
+for scale in (-1000, 2, 1000):
+    def d(coefficient):
+        return f'{coefficient}e{-scale}'
+    decimal_greater_commands = [
+        f'CREATE TEMP TABLE items (id bigint NOT NULL, a numeric(38,{scale}), b numeric(38,{scale}));',
+        decimal_greater_cut(0, decimal_greater_sql),
+        'BEGIN;',
+        f'INSERT INTO items VALUES (1,{d(2)},{d(1)}),(1,{d(2)},{d(1)}),(2,{d(-2)},{d(-1)}),(3,NULL,{d(0)}),(4,{d(1)},{d(1)}),(5,{d(-1)},{d(-2)});',
+        'COMMIT;',
+        decimal_greater_cut(1, decimal_greater_sql), decimal_greater_cut(1, decimal_greater_wrong),
+        'BEGIN;',
+        'DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 LIMIT 1);',
+        'DELETE FROM items WHERE id=2;',
+        f'INSERT INTO items VALUES (2,{d(2)},{d(-1)});',
+        'COMMIT;',
+        decimal_greater_cut(2, decimal_greater_sql),
+        'DELETE FROM items;',
+        decimal_greater_cut(3, decimal_greater_sql),
+    ]
+    decimal_greater_pg = subprocess.run(
+        ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+        input='\n'.join(decimal_greater_commands), text=True, capture_output=True, check=True, env=os.environ,
+    ).stdout.splitlines()
+    decimal_greater_engine = subprocess.run(
+        ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_greater', '--', str(scale)],
+        cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+    ).stdout.splitlines()
+    if (len(decimal_greater_pg) != 5 or decimal_greater_engine != decimal_greater_pg[:2] + decimal_greater_pg[3:] or
+            decimal_greater_pg[1] == decimal_greater_pg[2]):
+        raise AssertionError(f'DECIMAL ordering SQL or wrong-column control failed at scale {scale}: engine={decimal_greater_engine!r}, postgres={decimal_greater_pg!r}')
+print('PostgreSQL original-SQL same-descriptor DECIMAL ordering cuts and wrong-column controls passed')
 
 # These are the original SQL texts used by the SQL-to-reference transcript,
 # evaluated directly by PostgreSQL against the independent input history.
@@ -321,6 +423,45 @@ if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_
     raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, incremental={join_count_incremental!r}, postgres={join_count_pg!r}')
 print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
 
+# Exercise the original filtered join SQL, including a wrong-side filter control.
+filtered_join_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_join_count_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+filtered_join_sql = 'SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id WHERE r.value > 1 GROUP BY l.id'
+wrong_filter_sql = 'SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id WHERE l.value > 1 GROUP BY l.id'
+filtered_join_commands = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint);',
+    join_count_cut(0, filtered_join_sql),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (5,0),(5,0),(NULL,77);',
+    'INSERT INTO rights VALUES (5,2),(5,2),(5,2),(5,NULL);',
+    'COMMIT;',
+    join_count_cut(1, filtered_join_sql), join_count_cut(1, wrong_filter_sql),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE ctid=(SELECT ctid FROM lefts WHERE id=5 LIMIT 1);',
+    'DELETE FROM lefts WHERE id IS NULL;',
+    'INSERT INTO lefts VALUES (6,3);',
+    'DELETE FROM rights WHERE ctid IN (SELECT ctid FROM rights WHERE id=5 AND value=2 LIMIT 2);',
+    'INSERT INTO rights VALUES (6,2);',
+    'COMMIT;',
+    join_count_cut(2, filtered_join_sql),
+]
+filtered_join_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_join_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_join_cuts_match(pg, engine):
+    return len(pg) == 4 and engine == pg[:2] + pg[3:] and pg[1] != pg[2]
+if not filtered_join_cuts_match(filtered_join_pg, filtered_join_engine):
+    raise AssertionError(f'filtered join COUNT mismatch or wrong-filter control failed: engine={filtered_join_engine!r}, postgres={filtered_join_pg!r}')
+filtered_join_bad_initial = filtered_join_engine.copy()
+filtered_join_bad_initial[0] = '0|unexpected:1'
+if filtered_join_cuts_match(filtered_join_pg, filtered_join_bad_initial):
+    raise AssertionError('filtered join COUNT checker failed to detect incorrect initial output')
+print('PostgreSQL original-SQL filtered join COUNT cuts and wrong-filter control passed')
+
 # Direct-source BIGINT SUM: submit original SQL and compare complete bags.
 sum_queries = [
     'SELECT SUM(amount) AS total FROM orders',
@@ -469,6 +610,49 @@ if avg_reference != avg_pg:
     raise AssertionError(f'BIGINT AVG mismatch: reference={avg_reference!r}, postgres={avg_pg!r}')
 print('PostgreSQL BIGINT AVG reference scale and rounding comparisons passed')
 
+# Submit the exact DECIMAL AVG SQL used by the incremental transcript.
+avg_decimal_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_sql', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+avg_decimal_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_decimal_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def avg_decimal_cut(cut, query):
+    return f"SELECT '{cut}|' || COALESCE('I' || value::text, 'N') FROM ({query}) AS result(value);"
+avg_decimal_commands = [
+    'CREATE TEMP TABLE items (v numeric(22,20), other numeric(22,20));',
+    avg_decimal_cut(0, avg_decimal_sql),
+    'BEGIN;',
+    'INSERT INTO items VALUES (1.00000000000000000001,4),(0,4),(NULL,4),(NULL,4);',
+    'COMMIT;',
+    avg_decimal_cut(1, avg_decimal_sql),
+    avg_decimal_cut(1, 'SELECT AVG(other) FROM items'),
+    'BEGIN;',
+    "DO $$ BEGIN DELETE FROM items WHERE v=1.00000000000000000001; IF NOT FOUND THEN RAISE EXCEPTION 'missing decimal AVG preimage'; END IF; END $$;",
+    'INSERT INTO items VALUES (-1.00000000000000000001,4);',
+    'COMMIT;',
+    avg_decimal_cut(2, avg_decimal_sql),
+    'DELETE FROM items WHERE v IS NOT NULL;',
+    avg_decimal_cut(3, avg_decimal_sql),
+    'DELETE FROM items;',
+    avg_decimal_cut(4, avg_decimal_sql),
+]
+avg_decimal_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_decimal_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(avg_decimal_pg) != 6 or avg_decimal_reference != avg_decimal_pg[:2] + avg_decimal_pg[3:] or
+        avg_decimal_engine != avg_decimal_pg[:2] + avg_decimal_pg[3:] or
+        avg_decimal_pg[1] == avg_decimal_pg[2]):
+    raise AssertionError(f'DECIMAL AVG SQL or wrong-column control failed: reference={avg_decimal_reference!r}, postgres={avg_decimal_pg!r}')
+print('PostgreSQL original-SQL DECIMAL AVG reference and incremental cuts, ties and wrong-column control passed')
+
 # BIGINT AVG finalization: small real AVG and weighted scale-boundary division.
 # The latter avoids expanding nearly a trillion identical input rows.
 avg_runtime_sql = """
@@ -483,6 +667,74 @@ avg_runtime_pg = subprocess.run(
 if avg_runtime_pg != ['1.6666666666666667', '1.00010000000000000000', '1.0001000000000000']:
     raise AssertionError(f'BIGINT AVG runtime raw expectations differ from PostgreSQL: {avg_runtime_pg!r}')
 print('PostgreSQL BIGINT AVG and weighted scale-boundary expectations passed')
+
+# Same-descriptor DECIMAL column equality: original bound SQL at complete cuts.
+decimal_eq_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_equality', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+def decimal_eq_cut(index, cut, query):
+    return (f"SELECT '{index}:{cut}:' || COALESCE(string_agg(id::text || ':' || n::text, ',' ORDER BY id), '') "
+            f'FROM (SELECT id,count(*) AS n FROM ({query}) AS selected GROUP BY id) AS bag;')
+decimal_eq_commands = []
+for index, (precision, scale, negative, positive) in enumerate([
+    (38, 2, '-' + '9' * 36 + '.99', '9' * 36 + '.99'), (1, -1000, '-1e1000', '1e1000'), (1, 1000, '-1e-1000', '1e-1000'),
+]):
+    decimal_eq_commands.extend([
+        f'CREATE TEMP TABLE items (id bigint, a numeric({precision},{scale}), b numeric({precision},{scale}));',
+        decimal_eq_cut(index, 0, decimal_eq_query),
+        f'INSERT INTO items VALUES (1,{negative},{negative}),(1,{negative},{negative}),(2,{negative},{positive}),(3,NULL,{positive}),(4,0,0);',
+        decimal_eq_cut(index, 1, decimal_eq_query),
+        decimal_eq_cut(index, 1, 'SELECT id FROM items WHERE a <> b'),
+        "DO $$ BEGIN DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing decimal equality preimage'; END IF; DELETE FROM items WHERE id=2; IF NOT FOUND THEN RAISE EXCEPTION 'missing excluded preimage'; END IF; END $$;",
+        decimal_eq_cut(index, 2, decimal_eq_query),
+        "DO $$ BEGIN DELETE FROM items WHERE id=1; IF NOT FOUND THEN RAISE EXCEPTION 'missing equality preimage'; END IF; DELETE FROM items WHERE id=3; IF NOT FOUND THEN RAISE EXCEPTION 'missing null preimage'; END IF; END $$;",
+        decimal_eq_cut(index, 3, decimal_eq_query),
+        'DROP TABLE items;',
+    ])
+decimal_eq_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(decimal_eq_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+decimal_eq_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_equality'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(decimal_eq_pg) != 15 or decimal_eq_engine != [line for i, line in enumerate(decimal_eq_pg) if i % 5 != 2] or any(decimal_eq_pg[i] == decimal_eq_pg[i+1] for i in [1,6,11]):
+    raise AssertionError(f'DECIMAL equality mismatch or wrong-filter control: engine={decimal_eq_engine!r}, postgres={decimal_eq_pg!r}')
+print('PostgreSQL original-SQL same-descriptor DECIMAL equality and wrong-filter controls passed')
+
+# Bind and submit the same original BIGINT AVG SQL at each complete snapshot.
+avg_sql_queries = [subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_sql_reference', '--', f'--sql-{index}'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip() for index in range(2)]
+def avg_sql_cut(cut, index, query):
+    if index == 0:
+        return f"SELECT '{cut}:0:' || COALESCE('I' || value::text, 'N') FROM ({query}) AS result(value);"
+    return (f"SELECT '{cut}:1:' || COALESCE(string_agg('G' || g::text || '|' || COALESCE('I' || value::text, 'N'), ',' ORDER BY g), '') "
+            f'FROM ({query}) AS result(g,value);')
+avg_sql_commands = ['CREATE TEMP TABLE items (g bigint, v bigint, other bigint);']
+for cut in range(3):
+    if cut == 1:
+        avg_sql_commands.append('INSERT INTO items VALUES (1,1,9),(1,2,9),(1,2,9),(2,NULL,4);')
+    elif cut == 2:
+        avg_sql_commands.append("DO $$ BEGIN DELETE FROM items WHERE v=1; IF NOT FOUND THEN RAISE EXCEPTION 'missing AVG preimage'; END IF; END $$;")
+    for index, query in enumerate(avg_sql_queries):
+        avg_sql_commands.append(avg_sql_cut(cut, index, query))
+    if cut == 1:
+        avg_sql_commands.append(avg_sql_cut(cut, 0, 'SELECT AVG(other) FROM items'))
+avg_sql_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_sql_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_sql_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_sql_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(avg_sql_pg) != 7 or avg_sql_reference != avg_sql_pg[:4] + avg_sql_pg[5:] or avg_sql_pg[2] == avg_sql_pg[4]:
+    raise AssertionError(f'bound BIGINT AVG SQL mismatch or wrong-column control: reference={avg_sql_reference!r}, postgres={avg_sql_pg!r}')
+print('PostgreSQL original-SQL BIGINT AVG reference cuts and wrong-column control passed')
 
 # Direct COUNT(expression): submit the exact SQL bound by the Rust transcript.
 count_expr_sql = subprocess.run(
@@ -523,6 +775,87 @@ count_expr_engine = subprocess.run(
 if len(count_expr_pg) != 5 or count_expr_engine != count_expr_pg[:2] + count_expr_pg[3:] or count_expr_pg[1] == count_expr_pg[2]:
     raise AssertionError(f'COUNT expression cuts or wrong-column control failed: engine={count_expr_engine!r}, postgres={count_expr_pg!r}')
 print('PostgreSQL original-SQL COUNT(expression) cuts and wrong-column control passed')
+
+# Original filtered join COUNT(expression), including a distinguishable wrong argument.
+filtered_count_query = 'SELECT c.region, COUNT(o.score + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
+filtered_count_wrong = 'SELECT c.region, COUNT(o.customer_id + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
+def filtered_count_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(region || ':' || n::text, ',' ORDER BY region), '') FROM ({query}) AS q;"
+filtered_count_commands = [
+    'CREATE TEMP TABLE customers (customer_id bigint, region text);',
+    'CREATE TEMP TABLE orders (customer_id bigint, enabled boolean, score bigint);',
+    filtered_count_cut('0', filtered_count_query),
+    'BEGIN;',
+    "INSERT INTO customers VALUES (7,'North');",
+    'INSERT INTO orders VALUES (7,true,NULL),(7,true,NULL),(7,false,9223372036854775807);',
+    'COMMIT;',
+    filtered_count_cut('1', filtered_count_query),
+    filtered_count_cut('wrong', filtered_count_wrong),
+    'BEGIN;',
+    "UPDATE customers SET region='South' WHERE customer_id=7;",
+    'UPDATE orders SET score=4 WHERE enabled AND score IS NULL;',
+    'COMMIT;',
+    filtered_count_cut('2', filtered_count_query),
+    'BEGIN;',
+    "UPDATE customers SET region='East' WHERE customer_id=7;",
+    'UPDATE orders SET enabled=true, score=6 WHERE NOT enabled;',
+    'COMMIT;',
+    filtered_count_cut('3', filtered_count_query),
+    'BEGIN;',
+    'DELETE FROM customers;',
+    'DELETE FROM orders;',
+    'COMMIT;',
+    filtered_count_cut('4', filtered_count_query),
+]
+filtered_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_count_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+filtered_count_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_join_count_expr'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_count_cuts_match(pg, engine):
+    return len(pg) == 6 and pg == engine and pg[1][2:] != pg[2][6:]
+if not filtered_count_cuts_match(filtered_count_pg, filtered_count_engine):
+    raise AssertionError(f'original filtered join COUNT(expression) or wrong-argument control failed: engine={filtered_count_engine!r}, postgres={filtered_count_pg!r}')
+filtered_count_bad_initial = filtered_count_engine.copy()
+filtered_count_bad_initial[0] = '0|unexpected:0'
+if filtered_count_cuts_match(filtered_count_pg, filtered_count_bad_initial):
+    raise AssertionError('filtered COUNT checker failed to detect incorrect initial output')
+print('PostgreSQL original filtered join COUNT(expression) cuts and wrong-argument control passed')
+
+# Filtered self-join with distinct alias keys and a wrong-key control.
+self_expr_query = 'SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.right_key WHERE b.enabled GROUP BY a.left_key'
+self_expr_wrong = 'SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.left_key WHERE b.enabled GROUP BY a.left_key'
+def self_expr_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(left_key::text || ':' || n::text, ',' ORDER BY left_key), '') FROM ({query}) AS q;"
+self_expr_commands = [
+    'CREATE TEMP TABLE items (left_key bigint, right_key bigint, enabled boolean, score bigint);',
+    self_expr_cut('0', self_expr_query),
+    'INSERT INTO items VALUES (1,2,true,4),(2,1,false,9223372036854775807);',
+    self_expr_cut('1', self_expr_query), self_expr_cut('wrong', self_expr_wrong),
+    'UPDATE items SET enabled=true, score=6 WHERE left_key=2;',
+    self_expr_cut('2', self_expr_query),
+    'DELETE FROM items;', self_expr_cut('3', self_expr_query),
+]
+self_expr_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(self_expr_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+self_expr_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_self_join_expression'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def self_expr_cuts_match(pg, engine):
+    return len(pg) == 5 and engine == pg[:2] + pg[3:] and pg[1][2:] != pg[2][6:]
+if not self_expr_cuts_match(self_expr_pg, self_expr_engine):
+    raise AssertionError(f'filtered self-join cuts or wrong-key control failed: engine={self_expr_engine!r}, postgres={self_expr_pg!r}')
+self_expr_bad_initial = self_expr_engine.copy()
+self_expr_bad_initial[0] = '0|unexpected:1'
+if self_expr_cuts_match(self_expr_pg, self_expr_bad_initial):
+    raise AssertionError('filtered self-join checker failed to detect incorrect initial output')
+print('PostgreSQL original filtered different-key self-join COUNT(expression) and wrong-key control passed')
 
 # Typed grouped BIGINT AVG followed by a key-dropping projection. This checks
 # the engine and reference; SQL binding of AVG is not exercised here.

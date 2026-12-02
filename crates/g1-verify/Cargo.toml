@@ -6,6 +6,7 @@ edition = "2024"
 publish = false
 
 [dev-dependencies]
+allocation-counter = "=0.8.1"
 rock-core = { path = "../rock-core" }
 rock-algebra = { path = "../rock-algebra" }
 rock-engine = { path = "../rock-engine" }
@@ -13,6 +14,7 @@ rock-sql = { path = "../rock-sql" }
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rockstream_w1_ladder)'] }
 
 [lints.clippy]
 all = "deny"
@@ -46,6 +48,14 @@ name = "avg_bigint_reference"
 test = true
 
 [[example]]
+name = "decimal_equality"
+test = true
+
+[[example]]
+name = "avg_sql_reference"
+test = true
+
+[[example]]
 name = "count_expression"
 test = true
 
@@ -66,5 +76,37 @@ name = "negative_literal_sql"
 test = true
 
 [[example]]
+name = "union_all_reference"
+test = true
+
+[[example]]
+name = "join_sum_reference"
+test = true
+
+[[example]]
 name = "w1g"
+test = true
+
+[[example]]
+name = "filtered_join_count_expr"
+test = true
+
+[[example]]
+name = "filtered_self_join_expression"
+test = true
+
+[[example]]
+name = "filtered_join_count_postgres"
+test = true
+
+[[example]]
+name = "avg_decimal_reference"
+test = true
+
+[[example]]
+name = "decimal_greater"
+test = true
+
+[[example]]
+name = "avg_decimal_sql"
 test = true
