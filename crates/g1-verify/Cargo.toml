@@ -68,3 +68,7 @@ test = true
 [[example]]
 name = "w1g"
 test = true
+
+[[example]]
+name = "filtered_join_count_expr"
+test = true

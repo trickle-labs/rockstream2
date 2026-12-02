@@ -11,6 +11,7 @@ use rock_core::{Epoch, RelationId, Row};
 pub struct JoinCountEngine<'a> {
     join: JoinEngine<'a>,
     count: CountEngine<'a>,
+    input: &'a Plan,
     limits: Limits,
 }
 
@@ -24,7 +25,9 @@ impl<'a> JoinCountEngine<'a> {
             Node::Count { input, .. } | Node::CountSumDecimal { input, .. } => input,
             _ => return Err(Error::UnsupportedPlan),
         };
-        if !matches!(input.node(), Node::InnerJoin { .. }) {
+        if matches!(count_plan.node(), Node::CountSumDecimal { .. })
+            && !matches!(input.node(), Node::InnerJoin { .. })
+        {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
@@ -34,22 +37,33 @@ impl<'a> JoinCountEngine<'a> {
         {
             return Err(Error::UnsupportedPlan);
         }
-        // Join plan backing remains resident while COUNT is constructed.
+        // Charge the shape scan; projects require separate intermediate state.
+        let mut remaining_work = limits
+            .work
+            .checked_sub(join.plan_work)
+            .ok_or(Error::WorkLimit)?;
+        let mut underlying = input.as_ref();
+        loop {
+            remaining_work = remaining_work.checked_sub(1).ok_or(Error::WorkLimit)?;
+            match underlying.node() {
+                Node::Filter { input, .. } => underlying = input,
+                Node::InnerJoin { .. } => break,
+                _ => return Err(Error::UnsupportedPlan),
+            }
+        }
         let count_limits = Limits {
             bytes: limits
                 .bytes
                 .checked_sub(join.plan_bytes)
                 .ok_or(Error::ByteLimit)?,
-            work: limits
-                .work
-                .checked_sub(join.plan_work)
-                .ok_or(Error::WorkLimit)?,
+            work: remaining_work,
             ..limits
         };
         let count = CountEngine::new_inner(plan, count_limits, true)?;
         Ok(Self {
             join,
             count,
+            input,
             limits,
         })
     }
@@ -100,9 +114,9 @@ impl<'a> JoinCountEngine<'a> {
         joined: crate::join::JoinEpoch,
         budget: &mut Budget,
     ) -> Result<&[(Row, i64)], Error> {
-        let counted = self
-            .count
-            .prepare_join_epoch(epoch, &joined.reducer_delta, budget)?;
+        let counted =
+            self.count
+                .prepare_join_epoch(epoch, &joined.reducer_delta, self.input, budget)?;
         if joined
             .peak_rows
             .checked_add(counted.peak_rows)

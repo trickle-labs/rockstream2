@@ -139,7 +139,7 @@ impl<'a> CountEngine<'a> {
         };
         let (source, predicate) = match input.node() {
             Node::Source(source) => (*source, None),
-            Node::InnerJoin { .. } if allow_join => (RelationId(0), None),
+            Node::InnerJoin { .. } | Node::Filter { .. } if allow_join => (RelationId(0), None),
             Node::Filter {
                 input: source,
                 predicate,
@@ -222,11 +222,10 @@ impl<'a> CountEngine<'a> {
                 budget.work(input.schema().fields().len())?;
                 (Some(field_index(input.schema(), *id)), None)
             }
-            (None, Some(expr)) if !allow_join => {
+            (None, Some(expr)) => {
                 inspect_expr(expr, &mut budget, 0)?;
                 (None, Some(expr))
             }
-            _ => return Err(Error::UnsupportedPlan),
         };
         let sum_scale = if sum_mode {
             match input.schema().fields()[counted.expect("sum field")].data_type {
@@ -524,6 +523,7 @@ impl<'a> CountEngine<'a> {
         &self,
         epoch: Epoch,
         changes: &[Change],
+        input_plan: &Plan,
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
         if epoch != self.epoch {
@@ -556,6 +556,9 @@ impl<'a> CountEngine<'a> {
         }
         for change in changes {
             let row = &change.row;
+            if !join_filters_pass(input_plan, row, budget)? {
+                continue;
+            }
             let weight = change.weight;
             let mut key = Vec::new();
             budget.reserve(&mut key, self.indices.len())?;
@@ -594,10 +597,13 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(weight))
                 .ok_or(Error::Overflow)?;
-            if self
-                .counted
-                .is_none_or(|column| row.values()[column] != Value::Null)
-            {
+            let non_null = if let Some(expr) = self.count_expr {
+                expression(expr, self.schema, row, budget, 0)? != Value::Null
+            } else {
+                self.counted
+                    .is_none_or(|column| row.values()[column] != Value::Null)
+            };
+            if non_null {
                 count_deltas[i] = count_deltas[i]
                     .checked_add(i256::from(weight))
                     .ok_or(Error::Overflow)?;
@@ -975,6 +981,20 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .position(|field| field.id == id)
         .expect("validated field")
 }
+fn join_filters_pass(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
+    match plan.node() {
+        Node::InnerJoin { .. } => Ok(true),
+        Node::Filter { input, predicate } => {
+            budget.work(1)?;
+            if !join_filters_pass(input, row, budget)? {
+                return Ok(false);
+            }
+            Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
+        }
+        _ => unreachable!("validated join input"),
+    }
+}
+
 fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let (allocated, numeric_count) = key_accounting(key)?;
@@ -1353,6 +1373,7 @@ mod tests {
                     row: joined,
                     weight: -1,
                 }],
+                input,
                 &mut budget,
             )
             .unwrap();

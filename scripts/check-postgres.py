@@ -524,6 +524,55 @@ if len(count_expr_pg) != 5 or count_expr_engine != count_expr_pg[:2] + count_exp
     raise AssertionError(f'COUNT expression cuts or wrong-column control failed: engine={count_expr_engine!r}, postgres={count_expr_pg!r}')
 print('PostgreSQL original-SQL COUNT(expression) cuts and wrong-column control passed')
 
+# Original filtered join COUNT(expression), including a distinguishable wrong argument.
+filtered_count_query = 'SELECT c.region, COUNT(o.score + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
+filtered_count_wrong = 'SELECT c.region, COUNT(o.customer_id + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
+def filtered_count_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(region || ':' || n::text, ',' ORDER BY region), '') FROM ({query}) AS q;"
+filtered_count_commands = [
+    'CREATE TEMP TABLE customers (customer_id bigint, region text);',
+    'CREATE TEMP TABLE orders (customer_id bigint, enabled boolean, score bigint);',
+    filtered_count_cut('0', filtered_count_query),
+    'BEGIN;',
+    "INSERT INTO customers VALUES (7,'North');",
+    'INSERT INTO orders VALUES (7,true,NULL),(7,true,NULL),(7,false,9223372036854775807);',
+    'COMMIT;',
+    filtered_count_cut('1', filtered_count_query),
+    filtered_count_cut('wrong', filtered_count_wrong),
+    'BEGIN;',
+    "UPDATE customers SET region='South' WHERE customer_id=7;",
+    'UPDATE orders SET score=4 WHERE enabled AND score IS NULL;',
+    'COMMIT;',
+    filtered_count_cut('2', filtered_count_query),
+    'BEGIN;',
+    "UPDATE customers SET region='East' WHERE customer_id=7;",
+    'UPDATE orders SET enabled=true, score=6 WHERE NOT enabled;',
+    'COMMIT;',
+    filtered_count_cut('3', filtered_count_query),
+    'BEGIN;',
+    'DELETE FROM customers;',
+    'DELETE FROM orders;',
+    'COMMIT;',
+    filtered_count_cut('4', filtered_count_query),
+]
+filtered_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_count_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+filtered_count_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_join_count_expr'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_count_cuts_match(pg, engine):
+    return len(pg) == 6 and pg == engine and pg[1][2:] != pg[2][6:]
+if not filtered_count_cuts_match(filtered_count_pg, filtered_count_engine):
+    raise AssertionError(f'original filtered join COUNT(expression) or wrong-argument control failed: engine={filtered_count_engine!r}, postgres={filtered_count_pg!r}')
+filtered_count_bad_initial = filtered_count_engine.copy()
+filtered_count_bad_initial[0] = '0|unexpected:0'
+if filtered_count_cuts_match(filtered_count_pg, filtered_count_bad_initial):
+    raise AssertionError('filtered COUNT checker failed to detect incorrect initial output')
+print('PostgreSQL original filtered join COUNT(expression) cuts and wrong-argument control passed')
+
 # Typed grouped BIGINT AVG followed by a key-dropping projection. This checks
 # the engine and reference; SQL binding of AVG is not exercised here.
 avg_projection_query = 'SELECT AVG(v) FROM avg_projection_items GROUP BY g'

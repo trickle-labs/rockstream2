@@ -242,7 +242,7 @@ fn count_expression_plan_work_limit_rejects_and_same_epoch_retry_succeeds() {
     );
 }
 #[test]
-fn join_count_expressions_remain_explicitly_unsupported() {
+fn join_count_expression_counts_only_non_null_results() {
     let right_schema = Schema::new(vec![Field {
         id: FieldId(5),
         name: "id".into(),
@@ -252,13 +252,26 @@ fn join_count_expressions_remain_explicitly_unsupported() {
     .unwrap();
     let join = Plan::inner_join(
         Plan::source(RelationId(1), schema()),
-        Plan::source(RelationId(2), right_schema),
+        Plan::source(RelationId(2), right_schema.clone()),
         vec![(FieldId(1), FieldId(5))],
     )
     .unwrap();
     let p = Plan::count(join, vec![], Some(added()), FieldId(6), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let right = Row::new(&right_schema, vec![Value::BigInt(1)]).unwrap();
+    let zero = output(&p, None, 0);
+    let two = output(&p, None, 2);
+    assert_eq!(e.output(), &[(zero.clone(), 1)]);
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![
+                (row(Some(1), Some(2), None), 2),
+                (row(Some(1), None, None), 1)
+            ],
+            &vec![(right, 1)]
+        )
+        .unwrap(),
+        &[(zero, -1), (two, 1)]
+    );
 }

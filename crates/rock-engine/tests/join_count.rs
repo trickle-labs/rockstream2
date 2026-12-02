@@ -60,26 +60,52 @@ fn output(plan: &Plan, values: Vec<Value>) -> Row {
 }
 
 #[test]
-fn count_over_filtered_join_remains_unsupported() {
+fn ordered_post_join_filters_preserve_error_masking() {
     let join = Plan::inner_join(
         Plan::source(RelationId(1), schema(1)),
         Plan::source(RelationId(2), schema(3)),
         vec![(FieldId(1), FieldId(3))],
     )
     .unwrap();
-    let filtered = Plan::filter(
-        join,
-        Expr::Literal {
-            value: Value::Boolean(true),
-            data_type: LogicalType::Boolean,
-        },
-    )
-    .unwrap();
-    let p = Plan::count(filtered, vec![], None, FieldId(5), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let false_predicate = || Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let overflowing = || {
+        Expr::Greater(
+            Box::new(Expr::Add(
+                Box::new(Expr::Column(FieldId(4))),
+                Box::new(Expr::Literal {
+                    value: Value::BigInt(1),
+                    data_type: LogicalType::BigInt,
+                }),
+            )),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        )
+    };
+    let make = |inner, outer| {
+        let input = Plan::filter(Plan::filter(join.clone(), inner).unwrap(), outer).unwrap();
+        Plan::count(input, vec![], None, FieldId(5), "n".into()).unwrap()
+    };
+    let l = row(&schema(1), Some(1), Some(1));
+    let r = row(&schema(3), Some(1), Some(i64::MAX));
+    let masked = make(false_predicate(), overflowing());
+    let mut e = JoinCountEngine::new(&masked, limits()).unwrap();
+    assert!(
+        e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    let unmasked = make(overflowing(), false_predicate());
+    let mut e = JoinCountEngine::new(&unmasked, limits()).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(l, 1)], &vec![(r, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
 }
 #[test]
 fn grouped_counts_simultaneous_changes_null_and_retractions() {
