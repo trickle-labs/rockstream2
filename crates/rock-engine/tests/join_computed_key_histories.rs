@@ -257,3 +257,10 @@ fn generated_computed_key_join_histories() {
     assert!(collision.get());
     assert!(nonempty.get());
 }
+
+#[test]
+fn minimized_constant_key_mutant_replays() {
+    // The computed-key replacement mutant shrank to this NULL-key cut.
+    let history = vec![(vec![((None, None), 1)], vec![((None, None), 1)], false)];
+    run(&plan(), &history, &Cell::new([false; 9])).unwrap();
+}
