@@ -662,6 +662,9 @@ pub(super) fn input_filter(plan: &Plan) -> Option<(&Plan, &Expr)> {
 
 fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
     if let Some((input, predicate)) = input_filter(plan) {
+        // One work unit covers the outer filter dispatch, including the
+        // bounded child-node tag inspection. Expression steps are charged
+        // separately; an inner filter gets its own dispatch charge below.
         budget.work(1)?;
         if let Node::Filter {
             input: source,
