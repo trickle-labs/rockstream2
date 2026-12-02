@@ -282,6 +282,40 @@ fn rejects_nondirect_inputs_wrong_field_and_duplicate_output() {
 }
 
 #[test]
+fn paired_join_rejects_a_reordered_source_projection() {
+    let (left, right) = schemas();
+    // Both source fields are BIGINT, so the swap is type-correct but moves the join key.
+    let renamed = [FieldId(2), FieldId(1)]
+        .into_iter()
+        .zip(left.fields())
+        .map(|(source_id, output)| rock_algebra::Projection {
+            id: output.id,
+            name: output.name.clone(),
+            expr: Expr::Column(source_id),
+        })
+        .collect();
+    let left = Plan::project(Plan::source(RelationId(1), left), renamed).unwrap();
+    let join = Plan::inner_join(
+        left,
+        Plan::source(RelationId(2), right),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    assert!(matches!(
+        Plan::count_sum_decimal(
+            join,
+            vec![FieldId(2)],
+            FieldId(4),
+            FieldId(5),
+            "n".into(),
+            FieldId(6),
+            "s".into()
+        ),
+        Err(PlanError::WrongExpressionType)
+    ));
+}
+
+#[test]
 fn reference_budgets_reject_without_result() {
     let p = plan(vec![FieldId(2)]);
     let input = join();
