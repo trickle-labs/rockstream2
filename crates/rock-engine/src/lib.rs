@@ -1,5 +1,13 @@
 //! Bounded in-memory incremental evaluation for the current linear plan slice.
 
+// The W1 regression observes existing operations without instrumenting production builds.
+macro_rules! observe {
+    ($counter:ident, $n:expr) => {
+        #[cfg(test)]
+        crate::join_count::w1_work::record(|counts| counts.$counter += $n);
+    };
+}
+
 mod avg;
 mod count;
 mod join;
@@ -560,6 +568,7 @@ fn clone_value(value: &Value, budget: &mut Budget) -> Result<Value, Error> {
     budget.bytes(bytes)?;
     budget.work(bytes.checked_mul(2).ok_or(Error::WorkLimit)?)?;
     let copied = value.try_clone().map_err(|_| Error::Allocation)?;
+    observe!(copied_bytes, size_of::<Value>() + bytes);
     let extra = copied
         .allocated_bytes()
         .ok_or(Error::ByteLimit)?
@@ -650,6 +659,7 @@ impl Budget {
         self.bytes(bytes)?;
         let copied = row.try_clone().map_err(|_| Error::Allocation)?;
         let actual = copied.allocated_bytes().ok_or(Error::ByteLimit)?;
+        observe!(copied_bytes, actual);
         let extra = actual.saturating_sub(bytes);
         self.work(extra.checked_mul(2).ok_or(Error::WorkLimit)?)?;
         self.bytes(extra)?;
@@ -703,6 +713,7 @@ impl Budget {
         let requested = target.checked_mul(size_of::<T>()).ok_or(Error::ByteLimit)?;
         self.work(requested.checked_mul(2).ok_or(Error::WorkLimit)?)?;
         self.bytes(requested)?;
+        observe!(possible_move_bytes, vector.len() * size_of::<T>());
         vector
             .try_reserve_exact(additional)
             .map_err(|_| Error::Allocation)?;
