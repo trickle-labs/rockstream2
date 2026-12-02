@@ -289,3 +289,71 @@ fn appended_literal_backing_is_admitted_before_engine_construction() {
     ));
     assert!(JoinEngine::new(&join, limits()).is_ok());
 }
+
+#[test]
+fn appended_work_and_bytes_are_bounded_and_retryable() {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let p = plan();
+        let base = Plan::inner_join(
+            Plan::source(RelationId(1), schema(1)),
+            Plan::source(RelationId(2), schema(3)),
+            vec![(FieldId(1), FieldId(3))],
+        )
+        .unwrap();
+        let a = row(&schema(1), 1, Some(2));
+        let b = row(&schema(3), 1, Some(3));
+        for bytes in [false, true] {
+            let mut bound = limits();
+            if bytes {
+                bound.bytes = 10_000;
+            } else {
+                bound.work = 3_938_000;
+            }
+            let mut direct = JoinEngine::new(&base, bound).unwrap();
+            assert_eq!(
+                direct
+                    .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let mut appended = JoinEngine::new(&p, bound).unwrap();
+            let error = if bytes {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            };
+            assert_eq!(
+                appended.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)]),
+                Err(error)
+            );
+            assert_eq!(appended.epoch(), Epoch(0));
+            assert!(
+                appended
+                    .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn unmatched_right_expression_error_rejects_both_inputs() {
+    let p = plan();
+    let a = row(&schema(1), 1, Some(2));
+    let bad = row(&schema(3), 99, Some(i64::MAX));
+    let b = row(&schema(3), 1, Some(3));
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(bad, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a, 1)], &vec![(b, 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+}
