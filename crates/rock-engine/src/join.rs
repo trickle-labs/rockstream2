@@ -314,14 +314,13 @@ impl<'a> JoinEngine<'a> {
         };
         // Validate predicates even when a row has no matching opposite key.
         for (prepared, plan) in [(&l, left_plan.as_ref()), (r, right_plan.as_ref())] {
-            if input_filter(plan).is_some() {
-                for item in prepared {
-                    input_passes(plan, &item.row, budget)?;
-                }
-            }
             if input_has_appended(plan) {
                 for item in prepared {
-                    transform(plan, &item.row, budget)?.expect("validated appended projection");
+                    transform(plan, &item.row, budget)?;
+                }
+            } else if input_filter(plan).is_some() {
+                for item in prepared {
+                    input_passes(plan, &item.row, budget)?;
                 }
             }
         }
@@ -555,9 +554,6 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
             {
                 return Err(Error::UnsupportedPlan);
             }
-            if input_has_appended(input) {
-                return Err(Error::UnsupportedPlan);
-            }
             inspect_expr(predicate, budget, 0)?;
             source(input, budget)
         }
@@ -578,9 +574,7 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
             )?;
             budget.work(expressions.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             let original_len = input.schema().fields().len();
-            if expressions.len() < original_len
-                || (expressions.len() > original_len && !matches!(input.node(), Node::Source(_)))
-            {
+            if expressions.len() < original_len {
                 return Err(Error::UnsupportedPlan);
             }
             for (index, projection) in expressions.iter().enumerate() {
@@ -600,6 +594,10 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
 }
 
 pub(super) fn input_has_appended(plan: &Plan) -> bool {
+    let plan = match plan.node() {
+        Node::Filter { input, .. } => input.as_ref(),
+        _ => plan,
+    };
     if let Node::Project { input, expressions } = plan.node() {
         expressions.len() > input.schema().fields().len()
     } else {
@@ -820,9 +818,28 @@ fn emit(
     else {
         unreachable!()
     };
-    if !input_passes(left_plan, left, budget)? || !input_passes(right_plan, right, budget)? {
-        return Ok(());
-    }
+    let left_projected = if input_has_appended(left_plan) {
+        let Some(row) = transform(left_plan, left, budget)? else {
+            return Ok(());
+        };
+        Some(row)
+    } else {
+        if !input_passes(left_plan, left, budget)? {
+            return Ok(());
+        }
+        None
+    };
+    let right_projected = if input_has_appended(right_plan) {
+        let Some(row) = transform(right_plan, right, budget)? else {
+            return Ok(());
+        };
+        Some(row)
+    } else {
+        if !input_passes(right_plan, right, budget)? {
+            return Ok(());
+        }
+        None
+    };
     let (left_old, left_new, right_old, right_new) = if left_change {
         (change.old, change.new, other_old, other_new)
     } else {
@@ -840,16 +857,6 @@ fn emit(
     if term == 0 {
         return Ok(());
     }
-    let left_projected = if input_has_appended(left_plan) {
-        Some(transform(left_plan, left, budget)?.expect("validated appended projection"))
-    } else {
-        None
-    };
-    let right_projected = if input_has_appended(right_plan) {
-        Some(transform(right_plan, right, budget)?.expect("validated appended projection"))
-    } else {
-        None
-    };
     let left = left_projected.as_ref().unwrap_or(left);
     let right = right_projected.as_ref().unwrap_or(right);
     let n = left

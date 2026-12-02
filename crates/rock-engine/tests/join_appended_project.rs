@@ -211,7 +211,7 @@ fn unmatched_expression_error_and_state_exhaustion_are_atomic() {
     );
 }
 #[test]
-fn computed_keys_filters_self_joins_and_count_remain_unsupported() {
+fn computed_keys_nested_filters_self_joins_and_count_remain_unsupported() {
     let left = projected(1, 1, 11);
     let right = projected(2, 3, 21);
     let key = Plan::inner_join(
@@ -226,6 +226,11 @@ fn computed_keys_filters_self_joins_and_count_remain_unsupported() {
     ));
     let filter = Plan::filter(
         left.clone(),
+        Expr::Greater(Box::new(Expr::Column(FieldId(13))), Box::new(lit(0))),
+    )
+    .unwrap();
+    let filter = Plan::filter(
+        filter,
         Expr::Greater(Box::new(Expr::Column(FieldId(13))), Box::new(lit(0))),
     )
     .unwrap();
