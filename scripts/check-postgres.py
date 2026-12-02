@@ -595,3 +595,45 @@ composite_sql_negative = composite_sql_pg.pop(2)
 if composite_sql_pg != composite_sql_engine or composite_sql_negative.removeprefix('wrong|') == composite_sql_pg[1].removeprefix('1|'):
     raise AssertionError(f'composite SQL mismatch or missing-key control failed: engine={composite_sql_engine!r}, postgres={composite_sql_pg!r}, wrong={composite_sql_negative!r}')
 print('PostgreSQL original composite-key SQL cuts and missing-key control passed')
+# Independent typed composite-key join transcript.
+composite_query = 'SELECT l.v AS a, r.v AS b FROM composite_left l JOIN composite_right r ON l.k1 = r.k1 AND l.k2 = r.k2'
+composite_wrong = 'SELECT l.v AS a, r.v AS b FROM composite_left l JOIN composite_right r ON l.k1 = r.k1'
+def composite_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a, b), '') FROM (SELECT a, b, count(*) AS n FROM ({query}) AS q GROUP BY a,b) AS bag;"
+composite_commands = [
+    'CREATE TEMP TABLE composite_left (k1 bigint, k2 bigint, v bigint);',
+    'CREATE TEMP TABLE composite_right (k1 bigint, k2 bigint, v bigint);',
+    composite_cut('0', composite_query),
+    'BEGIN;',
+    'INSERT INTO composite_left VALUES (1,1,10),(1,1,10),(1,2,11),(1,NULL,12);',
+    'INSERT INTO composite_right VALUES (1,1,20),(1,1,20),(1,2,21),(1,NULL,22);',
+    'COMMIT;',
+    composite_cut('1', composite_query),
+    composite_cut('wrong', composite_wrong),
+    'BEGIN;',
+    'DELETE FROM composite_left WHERE ctid IN (SELECT ctid FROM composite_left WHERE k1=1 AND k2=1 AND v=10 LIMIT 1);',
+    'INSERT INTO composite_left VALUES (1,2,10);',
+    'DELETE FROM composite_right WHERE ctid IN (SELECT ctid FROM composite_right WHERE k1=1 AND k2=1 AND v=20 LIMIT 1);',
+    'INSERT INTO composite_right VALUES (1,2,20);',
+    'COMMIT;',
+    composite_cut('2', composite_query),
+    'BEGIN;',
+    'DELETE FROM composite_left;',
+    'DELETE FROM composite_right;',
+    'COMMIT;',
+    composite_cut('3', composite_query),
+]
+composite_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(composite_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+composite_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_composite_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(composite_pg) != 5:
+    raise AssertionError(f'unexpected composite join PostgreSQL output: {composite_pg!r}')
+composite_negative = composite_pg.pop(2)
+if composite_pg != composite_engine or composite_negative.removeprefix('wrong|') == composite_pg[1].removeprefix('1|'):
+    raise AssertionError(f'composite join mismatch or missing-key control failed: engine={composite_engine!r}, postgres={composite_pg!r}, wrong={composite_negative!r}')
+print('PostgreSQL typed composite join cuts and missing-key control passed')
