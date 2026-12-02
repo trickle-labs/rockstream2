@@ -428,3 +428,37 @@ fn excluded_and_genuine_null_key_rows_share_nonmatching_bucket_safely() {
             .is_empty()
     );
 }
+
+#[test]
+fn excluded_and_composite_null_keys_are_nonmatching_and_retractable() {
+    let p = Plan::inner_join(
+        input(1, 1, 11, false),
+        input(4, 2, 21, false),
+        vec![(FieldId(14), FieldId(24)), (FieldId(11), FieldId(21))],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    let excluded = row(&schema(1), 1, Some(i64::MAX), Some(0));
+    let null_key = row(&schema(1), 1, None, Some(1));
+    let opposite = row(&schema(4), 1, None, Some(1));
+    assert!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(excluded.clone(), 1), (null_key.clone(), 2)],
+                &vec![(opposite.clone(), 1)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        engine
+            .apply(
+                Epoch(1),
+                &vec![(excluded, -1), (null_key, -2)],
+                &vec![(opposite, -1)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+}
