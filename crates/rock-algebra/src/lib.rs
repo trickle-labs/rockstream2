@@ -1,6 +1,9 @@
 //! Typed relational meaning for complete, in-memory snapshots.
 
-use rock_core::scaled_numeric::ScaledNumeric;
+mod wide_integer;
+
+use crate::wide_integer::WideInteger;
+use rock_core::scaled_numeric::{NumericError, ScaledNumeric};
 use rock_core::{
     Field, FieldId, LogicalType, NumericInteger, RelationId, Row, RowError, Schema, Value,
 };
@@ -179,6 +182,12 @@ pub enum Node {
         groups: Vec<FieldId>,
         field: FieldId,
     },
+    /// Direct-source AVG of a homogeneous declared DECIMAL column.
+    AvgDecimal {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        field: FieldId,
+    },
     /// Direct-source SUM of a homogeneous declared DECIMAL column.
     SumDecimal {
         input: Box<Plan>,
@@ -328,7 +337,19 @@ impl Plan {
         let Node::InnerJoin { left, right, .. } = input.node() else {
             return Err(PlanError::WrongExpressionType);
         };
-        if !matches!(left.node(), Node::Source(_)) || !matches!(right.node(), Node::Source(_)) {
+        // SQL joins give every source column a fresh ID while preserving its position.
+        let direct_source = |side: &Plan| match side.node() {
+            Node::Source(_) => true,
+            Node::Project { input, expressions } => {
+                matches!(input.node(), Node::Source(_))
+                    && expressions.len() == input.schema.fields().len()
+                    && expressions.iter().zip(input.schema.fields()).all(
+                        |(item, field)| matches!(item.expr, Expr::Column(id) if id == field.id),
+                    )
+            }
+            _ => false,
+        };
+        if !direct_source(left) || !direct_source(right) {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(
@@ -513,6 +534,42 @@ impl Plan {
         })
     }
 
+    /// Homogeneous DECIMAL AVG over a source or filtered source.
+    pub fn avg_decimal(
+        input: Self,
+        groups: Vec<FieldId>,
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
+        let supported = match input.node() {
+            Node::Source(_) => true,
+            Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+            _ => false,
+        };
+        if !supported {
+            return Err(PlanError::WrongExpressionType);
+        }
+        let sum = Self::sum_decimal(input, groups, field, id, name)?;
+        let Node::SumDecimal {
+            input,
+            groups,
+            field,
+        } = sum.node
+        else {
+            unreachable!()
+        };
+        Ok(Self {
+            schema: sum.schema,
+            depth: sum.depth,
+            node: Node::AvgDecimal {
+                input,
+                groups,
+                field,
+            },
+        })
+    }
+
     /// Equi-join fields belong to their respective inputs and have identical
     /// logical types. Output preserves left then right field identity and order.
     pub fn inner_join(
@@ -569,7 +626,8 @@ impl Plan {
                 | Node::SumBigInt { input, .. }
                 | Node::SumDecimal { input, .. }
                 | Node::CountSumDecimal { input, .. }
-                | Node::AvgBigInt { input, .. } => pending.push((input, depth + 1)),
+                | Node::AvgBigInt { input, .. }
+                | Node::AvgDecimal { input, .. } => pending.push((input, depth + 1)),
                 Node::InnerJoin { left, right, .. } => {
                     pending.push((left, depth + 1));
                     pending.push((right, depth + 1));
@@ -642,6 +700,7 @@ pub enum EvaluationError {
     MissingSource(RelationId),
     InvalidRow(RowError),
     InvalidMultiplicity,
+    UnsupportedPlan,
     Overflow,
     WorkLimit,
     RowLimit,
@@ -976,6 +1035,156 @@ fn avg_bigint_value(sum: NumericInteger, count: i128) -> Result<ScaledNumeric, E
     ScaledNumeric::new(quotient, scale as i16).ok_or(EvaluationError::Overflow)
 }
 
+// The fixed arrays hold at most 2078 decimal digits. The exact sum has at most
+// 77 digits and the output shift is at most 2000. Long division uses fixed
+// four-word i256 operations, with at most 231 iterations. This is a logical
+// work bound, not a physical CPU qualification (including on 32-bit targets).
+fn avg_decimal_value(
+    sum: NumericInteger,
+    count: i128,
+    input_scale: i16,
+    budget: &mut Budget,
+) -> Result<ScaledNumeric, EvaluationError> {
+    const LIMBS: usize = 231;
+    const BASE: u64 = 1_000_000_000;
+    // Cover digit/limb buffers and the fixed-width division temporaries before use.
+    budget.bytes(16 * 1024)?;
+    // At most 231 long divisions, nine coefficient conversions and ten
+    // denominator leading-digit divisions. Pinned Arrow 60.2.0 divides four
+    // u64 words using at most four quotient positions and two estimate
+    // corrections per position. At 4096 logical units per division, 250
+    // divisions cost 1,024,000; the remaining 976,000 cover fixed scans,
+    // shifts, carries, construction and copies, each bounded by 231 limbs.
+    budget.work(2_000_000)?;
+    if count <= 0 {
+        return Err(EvaluationError::InvalidMultiplicity);
+    }
+    let negative = sum < NumericInteger::ZERO;
+    let mut magnitude = sum.checked_abs().ok_or(EvaluationError::Overflow)?;
+    let denominator = NumericInteger::from(count);
+    let base = NumericInteger::from(BASE as i64);
+    let mut limbs = [0u32; LIMBS];
+    let mut len = 0usize;
+    while magnitude != NumericInteger::ZERO {
+        let (quotient, remainder) = magnitude
+            .checked_div_rem(base)
+            .ok_or(EvaluationError::Overflow)?;
+        limbs[len] = u32::try_from(remainder.as_i128()).map_err(|_| EvaluationError::Overflow)?;
+        len += 1;
+        magnitude = quotient;
+    }
+    let (w1, d1) = if len == 0 {
+        (0, 0)
+    } else {
+        let top = limbs[len - 1];
+        let top_digits = top.ilog10() as usize + 1;
+        let digits = (len - 1) * 9 + top_digits;
+        let exponent = i32::try_from(digits - 1).map_err(|_| EvaluationError::Overflow)?
+            - i32::from(input_scale);
+        let leading = (exponent.rem_euclid(4) + 1) as usize;
+        // Extract the leading one to four decimal digits, adding zeros when
+        // the declared negative scale extends beyond the coefficient.
+        let mut first = top as u64;
+        let mut available = top_digits;
+        if available < leading && len > 1 {
+            first = first * BASE + u64::from(limbs[len - 2]);
+            available += 9;
+        }
+        if available >= leading {
+            first /= 10u64.pow((available - leading) as u32);
+        } else {
+            first *= 10u64.pow((leading - available) as u32);
+        }
+        (exponent.div_euclid(4), first as i128)
+    };
+    let (w2, d2) = avg_leading(denominator)?;
+    let quotient_weight = w1 - w2 - i32::from(d1 <= d2);
+    let result_scale = (16 - 4 * quotient_weight)
+        .max(i32::from(input_scale))
+        .clamp(0, 1000);
+    let shift = usize::try_from(result_scale - i32::from(input_scale))
+        .map_err(|_| EvaluationError::Overflow)?;
+    if len != 0 {
+        let words = shift / 9;
+        if len + words > LIMBS {
+            return Err(EvaluationError::Overflow);
+        }
+        limbs.copy_within(..len, words);
+        limbs[..words].fill(0);
+        len += words;
+        let multiplier = 10u64.pow((shift % 9) as u32);
+        let mut carry = 0u64;
+        for limb in &mut limbs[..len] {
+            let product = u64::from(*limb) * multiplier + carry;
+            *limb = (product % BASE) as u32;
+            carry = product / BASE;
+        }
+        if carry != 0 {
+            if len == LIMBS {
+                return Err(EvaluationError::Overflow);
+            }
+            limbs[len] = carry as u32;
+            len += 1;
+        }
+    }
+    let mut remainder = NumericInteger::ZERO;
+    for limb in limbs[..len].iter_mut().rev() {
+        let partial = remainder
+            .checked_mul(base)
+            .and_then(|n| n.checked_add(NumericInteger::from(i64::from(*limb))))
+            .ok_or(EvaluationError::Overflow)?;
+        let (digit, rem) = partial
+            .checked_div_rem(denominator)
+            .ok_or(EvaluationError::Overflow)?;
+        *limb = u32::try_from(digit.as_i128()).map_err(|_| EvaluationError::Overflow)?;
+        remainder = rem;
+    }
+    if remainder
+        .checked_mul(NumericInteger::from(2))
+        .ok_or(EvaluationError::Overflow)?
+        >= denominator
+    {
+        let mut index = 0;
+        loop {
+            if index == LIMBS {
+                return Err(EvaluationError::Overflow);
+            }
+            if index == len {
+                len += 1;
+            }
+            if limbs[index] + 1 < BASE as u32 {
+                limbs[index] += 1;
+                break;
+            }
+            limbs[index] = 0;
+            index += 1;
+        }
+    }
+    while len != 0 && limbs[len - 1] == 0 {
+        len -= 1;
+    }
+    let requested = len
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or(EvaluationError::ByteLimit)?;
+    budget.bytes(requested)?;
+    let numeric = ScaledNumeric::try_from_limbs(&limbs[..len], negative, result_scale as i16)
+        .map_err(|e| match e {
+            NumericError::Allocation => EvaluationError::Allocation,
+            _ => EvaluationError::Overflow,
+        })?;
+    let actual = numeric
+        .allocated_bytes()
+        .ok_or(EvaluationError::ByteLimit)?;
+    budget.bytes(actual.saturating_sub(requested))?;
+    budget.work(
+        actual
+            .saturating_sub(requested)
+            .checked_mul(2)
+            .ok_or(EvaluationError::WorkLimit)?,
+    )?;
+    Ok(numeric)
+}
+
 fn finish(wide: BTreeMap<Row, i128>, budget: &mut Budget) -> Result<Bag, EvaluationError> {
     let mut output = BTreeMap::new();
     for (row, count) in wide {
@@ -996,6 +1205,217 @@ pub fn evaluate(
     limits: ReferenceLimits,
 ) -> Result<Bag, EvaluationError> {
     evaluate_node(plan, sources, &mut Budget { remaining: limits }, 0)
+}
+
+// The final field of each group key is NULL until the SUM is materialized.
+type WideJoinSum = (BTreeMap<Row, (WideInteger, bool)>, i16);
+
+fn materialize_wide_sum(
+    sum: WideInteger,
+    scale: i16,
+    budget: &mut Budget,
+) -> Result<ScaledNumeric, EvaluationError> {
+    if let Some(value) = sum.to_i256() {
+        return Ok(ScaledNumeric::new(value, scale).expect("validated scale"));
+    }
+    // At most 13 divisions of 12 32-bit limbs, then 13 fixed-width i256
+    // multiply/add checks. 8192 logical units cover both and fixed handling.
+    // Admit the largest possible 13-limb backing before allocation.
+    budget.work(8192)?;
+    let bytes = 13 * std::mem::size_of::<u32>();
+    budget.bytes(bytes)?;
+    let (limbs, len) = sum.decimal_limbs();
+    let value = ScaledNumeric::try_from_limbs(&limbs[..len], sum.is_negative(), scale).map_err(
+        |error| match error {
+            rock_core::scaled_numeric::NumericError::Allocation => EvaluationError::Allocation,
+            _ => unreachable!("384-bit sum and validated scale fit NUMERIC"),
+        },
+    )?;
+    budget.bytes(
+        value
+            .allocated_bytes()
+            .ok_or(EvaluationError::ByteLimit)?
+            .saturating_sub(bytes),
+    )?;
+    Ok(value)
+}
+
+#[cfg(test)]
+mod wide_sum_materialization_tests {
+    use super::*;
+
+    #[test]
+    fn wide_allocation_and_conversion_require_admission() {
+        let sum = WideInteger::from_i128(i128::MAX)
+            .checked_mul_i128(i128::MAX)
+            .unwrap()
+            .checked_mul_i128(4)
+            .unwrap();
+        let mut budget = Budget {
+            remaining: ReferenceLimits {
+                work: 8191,
+                rows: 1,
+                bytes: 52,
+            },
+        };
+        assert_eq!(
+            materialize_wide_sum(sum, 0, &mut budget),
+            Err(EvaluationError::WorkLimit)
+        );
+        let mut budget = Budget {
+            remaining: ReferenceLimits {
+                work: 8192,
+                rows: 1,
+                bytes: 51,
+            },
+        };
+        assert_eq!(
+            materialize_wide_sum(sum, 0, &mut budget),
+            Err(EvaluationError::ByteLimit)
+        );
+        let mut budget = Budget {
+            remaining: ReferenceLimits {
+                work: 8192,
+                rows: 1,
+                bytes: 1024,
+            },
+        };
+        let value = materialize_wide_sum(sum, -2, &mut budget).unwrap();
+        assert!(value.try_coefficient().is_none());
+        assert_eq!(value.scale(), -2);
+    }
+}
+
+// A joined SUM consumes complete source bags directly: intermediate join row
+// multiplicity may exceed i64 even when the final aggregate is representable.
+fn evaluate_join_sum(
+    plan: &Plan,
+    input: &Plan,
+    groups: &[FieldId],
+    field: FieldId,
+    sources: &Sources,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<WideJoinSum, EvaluationError> {
+    const _: () = assert!(usize::BITS <= 64);
+    if depth >= 128 {
+        return Err(EvaluationError::WorkLimit);
+    }
+    budget.work(1)?;
+    let Node::InnerJoin { left, right, keys } = input.node() else {
+        unreachable!()
+    };
+    let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
+    let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
+    let mut grouped: BTreeMap<Row, (WideInteger, bool)> = BTreeMap::new();
+    if groups.is_empty() {
+        let mut values = budget.values(1)?;
+        values.push(Value::Null);
+        let key = Row::new(&plan.schema, values).expect("validated sum schema");
+        let bytes = budget.row_bytes(&key)?;
+        budget.entry(grouped.len(), bytes, &key)?;
+        budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
+        grouped.insert(key, (WideInteger::ZERO, false));
+    }
+    budget.work(
+        input
+            .schema
+            .fields()
+            .len()
+            .checked_add(1)
+            .ok_or(EvaluationError::WorkLimit)?,
+    )?;
+    let field_index = input
+        .schema
+        .fields()
+        .iter()
+        .position(|f| f.id == field)
+        .expect("validated sum field");
+    let scale = match input.schema.fields()[field_index].data_type {
+        LogicalType::BigInt => 0,
+        LogicalType::Decimal(ty) => ty.scale(),
+        _ => unreachable!("validated sum type"),
+    };
+    for (left_row, left_weight) in &left_rows {
+        for (right_row, right_weight) in &right_rows {
+            let left_bytes = budget.row_bytes(left_row)?;
+            let right_bytes = budget.row_bytes(right_row)?;
+            let pair_work = left_bytes
+                .checked_add(right_bytes)
+                .and_then(|n| n.checked_add(left.schema.fields().len()))
+                .and_then(|n| n.checked_add(right.schema.fields().len()))
+                .and_then(|n| n.checked_mul(keys.len().checked_add(1)?))
+                .and_then(|n| n.checked_add(1))
+                .ok_or(EvaluationError::WorkLimit)?;
+            budget.work(pair_work)?;
+            let matches = keys.iter().all(|(left_id, right_id)| {
+                let li = left
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *left_id)
+                    .expect("validated join field");
+                let ri = right
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *right_id)
+                    .expect("validated join field");
+                let a = &left_row.values()[li];
+                let b = &right_row.values()[ri];
+                *a != Value::Null && *b != Value::Null && a == b
+            });
+            if !matches {
+                continue;
+            }
+            let joined_value = |index: usize| {
+                if index < left_row.values().len() {
+                    &left_row.values()[index]
+                } else {
+                    &right_row.values()[index - left_row.values().len()]
+                }
+            };
+            let mut values = budget.values(
+                groups
+                    .len()
+                    .checked_add(1)
+                    .ok_or(EvaluationError::WorkLimit)?,
+            )?;
+            for id in groups {
+                budget.work(input.schema.fields().len())?;
+                let i = input
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *id)
+                    .expect("validated group field");
+                values.push(budget.clone_value(joined_value(i))?);
+            }
+            values.push(Value::Null);
+            let key = Row::new(&plan.schema, values).expect("validated sum group");
+            let bytes = budget.row_bytes(&key)?;
+            budget.entry(grouped.len(), bytes, &key)?;
+            budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
+            let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
+            let coefficient = match joined_value(field_index) {
+                Value::Null => continue,
+                Value::BigInt(v) => i128::from(*v),
+                Value::Decimal(v) => v.coefficient(),
+                _ => unreachable!("validated sum argument"),
+            };
+            // At most 12 by 4 fixed-width limb products on 32-bit targets.
+            budget.work(2048)?;
+            let weight = i128::from(*left_weight)
+                .checked_mul(i128::from(*right_weight))
+                .ok_or(EvaluationError::Overflow)?;
+            let term = WideInteger::from_i128(coefficient)
+                .checked_mul_i128(weight)
+                .ok_or(EvaluationError::Overflow)?;
+            state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
+            state.1 = true;
+        }
+    }
+    Ok((grouped, scale))
 }
 
 /// Evaluate direct BIGINT AVG and column-only projection chains without losing
@@ -1102,6 +1522,11 @@ fn evaluate_node(
         return Err(EvaluationError::WorkLimit);
     }
     budget.work(1)?;
+    // A Bag compares NUMERIC by value, so an outer operation can collapse
+    // equal AVG values whose display scales differ.
+    if depth != 0 && matches!(plan.node, Node::AvgDecimal { .. }) {
+        return Err(EvaluationError::UnsupportedPlan);
+    }
     match &plan.node {
         Node::Source(id) => {
             let rows = sources.get(id).ok_or(EvaluationError::MissingSource(*id))?;
@@ -1325,7 +1750,37 @@ fn evaluate_node(
             input,
             groups,
             field,
+        }
+        | Node::AvgDecimal {
+            input,
+            groups,
+            field,
         } => {
+            if matches!(
+                plan.node(),
+                Node::SumBigInt { .. } | Node::SumDecimal { .. }
+            ) && matches!(input.node(), Node::InnerJoin { .. })
+            {
+                let (groups_out, scale) =
+                    evaluate_join_sum(plan, input, groups, *field, sources, budget, depth + 1)?;
+                let mut output = BTreeMap::new();
+                for (key, (sum, seen)) in groups_out {
+                    let mut values = budget.values(key.values().len())?;
+                    for value in &key.values()[..groups.len()] {
+                        values.push(budget.clone_value(value)?);
+                    }
+                    values.push(if seen {
+                        Value::Numeric(materialize_wide_sum(sum, scale, budget)?)
+                    } else {
+                        Value::Null
+                    });
+                    let row = Row::new(&plan.schema, values).expect("validated sum result");
+                    let bytes = budget.row_bytes(&row)?;
+                    budget.entry(output.len(), bytes, &row)?;
+                    output.insert(row, 1);
+                }
+                return Ok(output);
+            }
             // With at most U distinct rows, each multiplicity <= i64::MAX,
             // every prefix has magnitude <= U * i64::MAX * (10^38-1)
             // < 2^254 on <=64-bit targets, even before cancellation.
@@ -1413,6 +1868,8 @@ fn evaluate_node(
                         // charged before finalization, even for zero sums.
                         budget.work(4096)?;
                         Value::Numeric(avg_bigint_value(sum, count)?)
+                    } else if matches!(plan.node, Node::AvgDecimal { .. }) {
+                        Value::Numeric(avg_decimal_value(sum, count, scale, budget)?)
                     } else {
                         Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated scale"))
                     }
@@ -1519,6 +1976,29 @@ fn evaluate_node(
 #[cfg(test)]
 mod avg_bound_tests {
     use super::*;
+    #[test]
+    fn decimal_wide_result_admits_its_backing_before_construction() {
+        let bound = |bytes| Budget {
+            remaining: ReferenceLimits {
+                work: usize::MAX,
+                rows: usize::MAX,
+                bytes,
+            },
+        };
+        assert_eq!(
+            avg_decimal_value(NumericInteger::from(1), 3, -1000, &mut bound(16 * 1024)),
+            Err(EvaluationError::ByteLimit)
+        );
+        let value = avg_decimal_value(
+            NumericInteger::from(1),
+            3,
+            -1000,
+            &mut bound(16 * 1024 + 4096),
+        )
+        .unwrap();
+        assert!(value.wide_coefficient().is_some());
+        assert_eq!(value.to_string(), "3".repeat(1000));
+    }
     #[test]
     fn maximum_admitted_count_uses_scale_56_without_narrowing() {
         let count = (u64::MAX as u128) * (i64::MAX as u128);

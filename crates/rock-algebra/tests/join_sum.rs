@@ -164,7 +164,7 @@ fn joined_sum_complete_bags_cover_nulls_duplicates_and_retractions() {
         ]);
         assert_eq!(
             evaluate(&all, &overflow, limits()),
-            Err(EvaluationError::Overflow)
+            Ok(BTreeMap::from([(out(&all, vec![n(0)]), 1)]))
         );
         let after = Sources::from([
             (RelationId(1), left_rows),

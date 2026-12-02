@@ -102,6 +102,45 @@ fn errors_and_unsupported_clauses_are_not_erased() {
 }
 
 #[test]
+fn negative_integer_literals_keep_postgres_type_boundaries() {
+    for sql in [
+        "SELECT -1 FROM orders",
+        "SELECT -2147483648 FROM orders",
+        "SELECT amount FROM orders WHERE -1 = -1",
+        "SELECT amount FROM orders WHERE amount > -9223372036854775809",
+        "SELECT amount FROM orders WHERE amount > -(-1)",
+        "SELECT amount FROM orders WHERE amount > -amount",
+        "SELECT amount FROM orders WHERE amount > -1.5",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    let input = schema();
+    for (sql, expected) in [
+        ("SELECT -2147483649 FROM orders", -2_147_483_649),
+        ("SELECT -(9223372036854775808) FROM orders", i64::MIN),
+        ("SELECT amount + (-5) FROM orders", -3),
+    ] {
+        let plan = bind(sql, "orders", RelationId(7), input.clone()).unwrap();
+        let sources = BTreeMap::from([(
+            RelationId(7),
+            vec![(
+                Row::new(&input, vec![Value::Text("A".into()), Value::BigInt(2)]).unwrap(),
+                1,
+            )],
+        )]);
+        let want = BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(expected)]).unwrap(),
+            1,
+        )]);
+        assert_eq!(evaluate(&plan, &sources), Ok(want), "{sql}");
+    }
+}
+
+#[test]
 fn names_and_checked_numeric_expression_are_preserved() {
     let input = schema();
     let plan = bind(
@@ -714,4 +753,25 @@ fn count_expressions_bind_but_unsupported_forms_remain_closed() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn decimal_avg_reference_does_not_expand_sql_admission() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(11),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    assert_eq!(
+        bind(
+            "SELECT AVG(amount) FROM orders",
+            "orders",
+            RelationId(7),
+            input
+        ),
+        Err(BindError::Unsupported)
+    );
 }

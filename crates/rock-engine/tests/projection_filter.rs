@@ -408,3 +408,80 @@ fn linear_engine_rejects_count_plans() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn zero_weight_rows_are_validated_before_atomic_commit() {
+    let plan = plan();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let valid = row(1, Some(2));
+    let invalid_schema = rock_core::Schema::new(vec![
+        field(1, "id", LogicalType::BigInt, false),
+        field(2, "x", LogicalType::Boolean, false),
+    ])
+    .unwrap();
+    let invalid = Row::new(
+        &invalid_schema,
+        vec![Value::BigInt(2), Value::Boolean(true)],
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(valid.clone(), 1), (invalid, 0)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(valid.clone(), 1)])
+            .unwrap(),
+        &vec![(result(3), 1)]
+    );
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row(3, Some(4)), 0)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine.apply(Epoch(2), RelationId(1), &vec![(row(3, Some(4)), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(valid, -1)])
+            .unwrap(),
+        &vec![(result(3), -1)]
+    );
+}
+
+#[test]
+fn invalid_source_retraction_precedes_other_row_expression_overflow() {
+    let plan = Plan::project(
+        Plan::source(RelationId(1), schema()),
+        vec![Projection {
+            id: FieldId(3),
+            name: "incremented".into(),
+            expr: Expr::Add(Box::new(Expr::Column(FieldId(2))), Box::new(literal(1))),
+        }],
+    )
+    .unwrap();
+    let changes = vec![(row(1, Some(i64::MAX)), 1), (row(2, Some(0)), -1)];
+    let sources = Sources::from([(RelationId(1), changes.clone())]);
+    assert_eq!(
+        evaluate(&plan, &sources),
+        Err(rock_algebra::EvaluationError::InvalidMultiplicity)
+    );
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &changes),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &vec![(row(3, Some(0)), 1)]),
+        Ok(&[(Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap(), 1)][..])
+    );
+}
