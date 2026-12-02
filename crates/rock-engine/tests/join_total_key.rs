@@ -337,3 +337,144 @@ fn numeric_computed_keys_are_rejected_by_the_typed_join_contract() {
         ));
     }
 }
+
+#[test]
+fn computed_key_rejects_numeric_payloads_on_either_input_only_for_new_shape() {
+    let source = |relation: u64, id: u64, numeric_source: bool, numeric_append: bool| {
+        let mut fields = vec![Field {
+            id: FieldId(id),
+            name: "n".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        }];
+        if numeric_source {
+            fields.push(Field {
+                id: FieldId(id + 1),
+                name: "numeric".into(),
+                data_type: LogicalType::Numeric,
+                nullable: true,
+            });
+        }
+        let s = Schema::new(fields).unwrap();
+        let mut items: Vec<_> = s
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(n, f)| Projection {
+                id: FieldId(id + 100 + n as u64),
+                name: format!("p{n}"),
+                expr: Expr::Column(f.id),
+            })
+            .collect();
+        let key = FieldId(id + 110);
+        items.push(Projection {
+            id: key,
+            name: "flag".into(),
+            expr: Expr::Greater(Box::new(Expr::Column(FieldId(id))), Box::new(lit(0))),
+        });
+        if numeric_append {
+            items.push(Projection {
+                id: FieldId(id + 111),
+                name: "numeric-extra".into(),
+                expr: Expr::Literal {
+                    value: Value::Null,
+                    data_type: LogicalType::Numeric,
+                },
+            });
+        }
+        (
+            Plan::project(Plan::source(RelationId(relation), s), items).unwrap(),
+            key,
+        )
+    };
+    for numeric_left in [false, true] {
+        for numeric_source in [false, true] {
+            let (l, lk) = source(
+                1,
+                1,
+                numeric_left && numeric_source,
+                numeric_left && !numeric_source,
+            );
+            let (r, rk) = source(
+                2,
+                20,
+                !numeric_left && numeric_source,
+                !numeric_left && !numeric_source,
+            );
+            let p = Plan::inner_join(l, r, vec![(lk, rk)]).unwrap();
+            assert!(matches!(
+                JoinEngine::new(&p, limits()),
+                Err(Error::UnsupportedPlan)
+            ));
+        }
+    }
+    let numeric_schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "numeric".into(),
+            data_type: LogicalType::Numeric,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let right = Plan::source(RelationId(2), schema(3));
+    let direct = Plan::inner_join(
+        Plan::source(RelationId(1), numeric_schema.clone()),
+        right.clone(),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    assert!(JoinEngine::new(&direct, limits()).is_ok());
+    let renamed = Plan::project(
+        Plan::source(RelationId(1), numeric_schema),
+        vec![
+            Projection {
+                id: FieldId(11),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(12),
+                name: "numeric".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let positional = Plan::inner_join(renamed, right, vec![(FieldId(11), FieldId(3))]).unwrap();
+    assert!(JoinEngine::new(&positional, limits()).is_ok());
+}
+
+#[test]
+fn computed_text_key_budget_rejection_keeps_epoch_retryable() {
+    let p = Plan::inner_join(
+        project(1, 1, 11, Expr::Column(FieldId(2))),
+        project(2, 3, 21, Expr::Column(FieldId(4))),
+        vec![(FieldId(13), FieldId(23))],
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.bytes = 20_000;
+    let mut e = JoinEngine::new(&p, bound).unwrap();
+    let large = "x".repeat(50_000);
+    let a = row(&schema(1), Some(1), Some(&large));
+    let b = row(&schema(3), Some(2), Some("x"));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a, 1)], &vec![(b.clone(), 1)]),
+        Err(Error::ByteLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    let small = row(&schema(1), Some(1), Some("x"));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(small, 1)], &vec![(b, 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+}

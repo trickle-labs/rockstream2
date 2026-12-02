@@ -122,6 +122,7 @@ impl<'a> JoinEngine<'a> {
         let (right_id, right_schema) = source(right, &mut budget)?;
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
+        let mut computed_key = false;
         budget.reserve(&mut left_keys, keys.len())?;
         budget.reserve(&mut right_keys, keys.len())?;
         for &(l, r) in keys {
@@ -139,8 +140,28 @@ impl<'a> JoinEngine<'a> {
             {
                 return Err(Error::UnsupportedPlan);
             }
+            computed_key |=
+                left_key >= left_schema.fields().len() || right_key >= right_schema.fields().len();
             left_keys.push(left_key);
             right_keys.push(right_key);
+        }
+        if computed_key {
+            budget.work(
+                left.schema()
+                    .fields()
+                    .len()
+                    .checked_add(right.schema().fields().len())
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            if left
+                .schema()
+                .fields()
+                .iter()
+                .chain(right.schema().fields())
+                .any(|field| field.data_type == rock_core::LogicalType::Numeric)
+            {
+                return Err(Error::UnsupportedPlan);
+            }
         }
         // Both aliases must observe the same source schema. Different key
         // positions use two independently bounded arrangements.
