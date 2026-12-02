@@ -593,3 +593,51 @@ composite_negative = composite_pg.pop(2)
 if composite_pg != composite_engine or composite_negative.removeprefix('wrong|') == composite_pg[1].removeprefix('1|'):
     raise AssertionError(f'composite join mismatch or missing-key control failed: engine={composite_engine!r}, postgres={composite_pg!r}, wrong={composite_negative!r}')
 print('PostgreSQL typed composite join cuts and missing-key control passed')
+
+# The exact SQL is supplied to both the binder and PostgreSQL independently.
+negative_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'negative_literal_sql', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+negative_wrong = 'SELECT other + (-5) FROM items WHERE other > -(2147483648)'
+def negative_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(x::text || ':' || n::text, ',' ORDER BY x), '') FROM (SELECT x, count(*) AS n FROM ({query}) AS q(x) GROUP BY x) AS bag;"
+negative_commands = [
+    'CREATE TEMP TABLE items (v bigint, other bigint);',
+    negative_cut('0', negative_sql),
+    'BEGIN;',
+    'INSERT INTO items VALUES (-2,7),(-2,7),(6,7),(NULL,7),(-2147483648,7);',
+    'COMMIT;',
+    negative_cut('1', negative_sql),
+    negative_cut('wrong', negative_wrong),
+    'BEGIN;',
+    'DELETE FROM items WHERE ctid IN (SELECT ctid FROM items WHERE v=-2 AND other=7 LIMIT 1);',
+    'INSERT INTO items VALUES (3,9);',
+    'COMMIT;',
+    negative_cut('2', negative_sql),
+    'BEGIN;',
+    'DELETE FROM items;',
+    'COMMIT;',
+    negative_cut('3', negative_sql),
+    "SELECT pg_typeof(-2147483648)::text || '|' || pg_typeof(-2147483649)::text || '|' || pg_typeof(-(9223372036854775808))::text || '|' || pg_typeof(-9223372036854775809)::text;",
+]
+negative_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(negative_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+negative_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'negative_literal_sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(negative_pg) != 6 or negative_pg.pop() != 'integer|bigint|bigint|numeric':
+    raise AssertionError(f'negative literal PostgreSQL type boundary mismatch: {negative_pg!r}')
+negative_control = negative_pg.pop(2)
+if negative_pg != negative_engine or negative_control.removeprefix('wrong|') == negative_pg[1].removeprefix('1|'):
+    raise AssertionError(f'negative literal cuts or wrong-column control failed: engine={negative_engine!r}, postgres={negative_pg!r}, wrong={negative_control!r}')
+negative_overflow = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-q', '-A', '-t', '-d', 'postgres'],
+    input='SELECT (-9223372036854775804)::bigint + (-5);', text=True, capture_output=True, env=os.environ,
+)
+if negative_overflow.returncode == 0 or '22003' not in negative_overflow.stderr:
+    raise AssertionError(f'PostgreSQL BIGINT underflow was not reported: {negative_overflow!r}')
+print('PostgreSQL original negative literal SQL cuts, types, underflow and wrong-column control passed')

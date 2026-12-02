@@ -5,7 +5,7 @@ use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
     BinaryOperator, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectFlavor,
-    SelectItem, SetExpr, Statement, TableFactor, Value as SqlValue,
+    SelectItem, SetExpr, Statement, TableFactor, UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -414,6 +414,30 @@ fn expression(
             )),
             _ => Err(BindError::Unsupported),
         },
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => {
+            let SqlExpr::Value(value) = unnest(expr) else {
+                return Err(BindError::Unsupported);
+            };
+            let SqlValue::Number(number, false) = &value.value else {
+                return Err(BindError::Unsupported);
+            };
+            let magnitude = number.parse::<i128>().map_err(|_| BindError::Unsupported)?;
+            let number = magnitude
+                .checked_neg()
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or(BindError::Unsupported)?;
+            let result_type = (number < i64::from(i32::MIN)).then_some(LogicalType::BigInt);
+            Ok((
+                Expr::Literal {
+                    value: Value::BigInt(number),
+                    data_type: LogicalType::BigInt,
+                },
+                result_type,
+            ))
+        }
         SqlExpr::Nested(inner) => expression(inner, schema, qualifier),
         SqlExpr::BinaryOp { left, op, right } => {
             let (left, left_type) = expression(left, schema, qualifier)?;

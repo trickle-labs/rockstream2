@@ -56,3 +56,7 @@ test = true
 [[example]]
 name = "join_composite_postgres"
 test = true
+
+[[example]]
+name = "negative_literal_sql"
+test = true
