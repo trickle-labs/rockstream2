@@ -211,7 +211,7 @@ fn unmatched_expression_error_and_state_exhaustion_are_atomic() {
     );
 }
 #[test]
-fn computed_keys_nested_filters_and_self_joins_remain_unsupported() {
+fn computed_keys_are_admitted_but_nested_filters_and_self_joins_are_not() {
     let left = projected(1, 1, 11);
     let right = projected(2, 3, 21);
     let key = Plan::inner_join(
@@ -220,10 +220,29 @@ fn computed_keys_nested_filters_and_self_joins_remain_unsupported() {
         vec![(FieldId(13), FieldId(23))],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&key, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let l = row(&schema(1), 7, Some(4));
+    let r = row(&schema(3), 8, Some(4));
+    let expected = Row::new(
+        key.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(4),
+            Value::BigInt(5),
+            Value::Boolean(true),
+            Value::BigInt(8),
+            Value::BigInt(4),
+            Value::BigInt(5),
+            Value::Boolean(true),
+        ],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(&key, limits()).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l, 2)], &vec![(r, 3)])
+            .unwrap(),
+        &[(expected, 6)]
+    );
     let filter = Plan::filter(
         left.clone(),
         Expr::Greater(Box::new(Expr::Column(FieldId(13))), Box::new(lit(0))),

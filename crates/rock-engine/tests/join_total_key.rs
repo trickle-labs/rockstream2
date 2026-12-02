@@ -189,7 +189,7 @@ fn nested_equality_and_literal_keys_are_total_with_nulls() {
     );
 }
 #[test]
-fn arithmetic_nested_in_a_key_remains_unsupported() {
+fn arithmetic_nested_in_a_key_is_admitted() {
     let expr = Expr::Equal(
         Box::new(Expr::Add(
             Box::new(Expr::Column(FieldId(1))),
@@ -211,10 +211,27 @@ fn arithmetic_nested_in_a_key_remains_unsupported() {
         vec![(FieldId(13), FieldId(23))],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let l = row(&schema(1), Some(-1), None);
+    let r = row(&schema(3), Some(3), None);
+    let expected = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(-1),
+            Value::Null,
+            Value::Boolean(true),
+            Value::BigInt(3),
+            Value::Null,
+            Value::Boolean(true),
+        ],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l, 2)], &vec![(r, 3)])
+            .unwrap(),
+        &[(expected, 6)]
+    );
 }
 
 #[test]
