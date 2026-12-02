@@ -1,4 +1,4 @@
-//! Reference observations only; composed UNION width is not a settled contract.
+//! Observes the current eager-narrowing reference, not exact invisible UNION semantics.
 use rock_algebra::{EvaluationError, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use std::collections::BTreeMap;
