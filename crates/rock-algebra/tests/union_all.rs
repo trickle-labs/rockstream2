@@ -467,6 +467,50 @@ fn binary_validation_traverses_avg_descendants() {
 }
 
 #[test]
+fn binary_validation_traverses_decimal_avg_descendants() {
+    use rock_algebra::{Expr, Projection};
+    use rock_core::decimal::DecimalType;
+    let ty = LogicalType::Decimal(DecimalType::new(3, 2).unwrap());
+    let a = schema(1, "v", true, ty);
+    let conflicting = schema(1, "other", true, ty);
+    let projected_avg = |s| {
+        let avg = Plan::avg_decimal(
+            Plan::source(RelationId(1), s),
+            vec![],
+            FieldId(1),
+            FieldId(2),
+            "avg".into(),
+        )
+        .unwrap();
+        Plan::project(
+            avg,
+            vec![Projection {
+                id: FieldId(3),
+                name: "v".into(),
+                expr: Expr::Literal {
+                    value: Value::BigInt(1),
+                    data_type: LogicalType::BigInt,
+                },
+            }],
+        )
+        .unwrap()
+    };
+    assert!(Plan::union_all(projected_avg(a.clone()), projected_avg(a.clone())).is_ok());
+    assert_eq!(
+        Plan::union_all(projected_avg(a.clone()), projected_avg(conflicting.clone())),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+    assert_eq!(
+        Plan::inner_join(
+            projected_avg(a),
+            projected_avg(conflicting),
+            vec![(FieldId(3), FieldId(3))]
+        ),
+        Err(PlanError::ConflictingSource(RelationId(1)))
+    );
+}
+
+#[test]
 fn union_traverses_paired_aggregate_and_checks_source_identity() {
     use rock_algebra::{Expr, Projection};
     use rock_core::decimal::DecimalType;
