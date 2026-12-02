@@ -80,6 +80,53 @@ fn qualified_join_and_where_match_independent_expected_bag() {
 }
 
 #[test]
+fn joined_filter_and_projection_accept_negative_literals() {
+    let schema = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &schema,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &schema,
+        },
+    ];
+    let plan = bind_join(
+        "SELECT l.value + (-5) FROM lefts l JOIN rights r ON l.id = r.id WHERE r.value > -(5)",
+        &relations,
+    )
+    .unwrap();
+    let sources = Sources::from([
+        (RelationId(1), vec![(row(&schema, Some(5), 3), 2)]),
+        (
+            RelationId(2),
+            vec![
+                (row(&schema, Some(5), -4), 3),
+                (row(&schema, Some(5), -5), 1),
+            ],
+        ),
+    ]);
+    let expected = BTreeMap::from([(Row::new(plan.schema(), vec![Value::BigInt(-2)]).unwrap(), 6)]);
+    assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+    let composite = bind_join(
+        "SELECT l.value + (-5) FROM lefts l JOIN rights r ON l.id = r.id AND l.value = r.value WHERE r.value > -(5)",
+        &relations,
+    ).unwrap();
+    assert_eq!(
+        evaluate(&composite, &sources, limits()),
+        Ok(BTreeMap::new())
+    );
+    for predicate in ["r.value > -9223372036854775809", "r.value > -(-5)"] {
+        let sql =
+            format!("SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id WHERE {predicate}");
+        assert_eq!(bind_join(&sql, &relations), Err(BindError::Unsupported));
+    }
+}
+
+#[test]
 fn self_join_reuses_source_but_not_field_ids() {
     let s = schema(1);
     let relations = [Relation {
@@ -171,7 +218,7 @@ fn names_and_unsupported_join_shapes_fail_closed() {
             BindError::Unsupported,
         ),
         (
-            "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id AND l.value = r.value",
+            "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id OR l.value = r.value",
             BindError::Unsupported,
         ),
         (
@@ -199,7 +246,7 @@ fn names_and_unsupported_join_shapes_fail_closed() {
             BindError::Unsupported,
         ),
         (
-            "SELECT COUNT(r.value + 1) FROM lefts l JOIN rights r ON l.id = r.id",
+            "SELECT COUNT(r.value - 1) FROM lefts l JOIN rights r ON l.id = r.id",
             BindError::Unsupported,
         ),
         (
@@ -244,6 +291,67 @@ fn names_and_unsupported_join_shapes_fail_closed() {
         ),
         Err(BindError::InvalidPlan(PlanError::WrongExpressionType))
     );
+}
+
+#[test]
+fn composite_join_conjunction_binds_each_key_and_rejects_residuals() {
+    let s = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let sql = "SELECT l.value, r.value FROM lefts l JOIN rights r ON (r.id = l.id) AND (l.value = r.value)";
+    let plan = bind_join(sql, &relations).unwrap();
+    let sources = Sources::from([
+        (
+            RelationId(1),
+            vec![
+                (row(&s, Some(5), 10), 2),
+                (row(&s, Some(5), 20), 1),
+                (row(&s, None, 10), 1),
+            ],
+        ),
+        (
+            RelationId(2),
+            vec![
+                (row(&s, Some(5), 10), 3),
+                (row(&s, Some(5), 20), 1),
+                (row(&s, None, 10), 1),
+            ],
+        ),
+    ]);
+    let expected = BTreeMap::from([
+        (
+            Row::new(plan.schema(), vec![Value::BigInt(10), Value::BigInt(10)]).unwrap(),
+            6,
+        ),
+        (
+            Row::new(plan.schema(), vec![Value::BigInt(20), Value::BigInt(20)]).unwrap(),
+            1,
+        ),
+    ]);
+    assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+    for condition in [
+        "l.id = r.id AND l.value > r.value",
+        "l.id = r.id AND l.value = l.id",
+        "l.id = r.id AND (l.value = r.value OR l.id = r.id)",
+        "l.id = r.id AND l.value + 1 = r.value",
+    ] {
+        let sql = format!("SELECT l.value FROM lefts l JOIN rights r ON {condition}");
+        assert_eq!(
+            bind_join(&sql, &relations),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -403,4 +511,62 @@ fn join_count_accepts_decimal_payload_and_counts_only_nonnull_values() {
         evaluate(&plan, &sources, limits()),
         Ok(BTreeMap::from([(expected, 1)]))
     );
+}
+
+#[test]
+fn paired_join_aggregates_preserve_projection_order_and_argument_restrictions() {
+    use rock_core::decimal::{Decimal, DecimalType};
+
+    let decimal = DecimalType::new(8, 2).unwrap();
+    let mut fields = schema(1).fields().to_vec();
+    fields[1].data_type = LogicalType::Decimal(decimal);
+    fields[1].nullable = true;
+    let s = Schema::new(fields).unwrap();
+    let relations = [Relation {
+        id: RelationId(7),
+        name: "items",
+        schema: &s,
+    }];
+    let bind = |columns: &str| {
+        bind_join(
+            &format!("SELECT {columns} FROM items a JOIN items b ON a.id = b.id GROUP BY a.id"),
+            &relations,
+        )
+    };
+    let plan = bind("SUM(b.value) AS total, a.id, COUNT(*) AS n").unwrap();
+    let make_row = |v| Row::new(&s, vec![Value::BigInt(4), v]).unwrap();
+    let sources = Sources::from([(
+        RelationId(7),
+        vec![
+            (
+                make_row(Value::Decimal(Decimal::new(decimal, 120).unwrap())),
+                2,
+            ),
+            (make_row(Value::Null), 1),
+        ],
+    )]);
+    let result = evaluate(&plan, &sources, limits()).unwrap();
+    assert_eq!(result.len(), 1);
+    let (row, weight) = result.first_key_value().unwrap();
+    let [Value::Numeric(sum), Value::BigInt(4), Value::BigInt(9)] = row.values() else {
+        panic!("unexpected aggregate projection: {row:?}")
+    };
+    assert_eq!(*weight, 1);
+    assert_eq!(sum.scale(), 2);
+    assert_eq!(sum.try_coefficient().unwrap().to_i128(), Some(720));
+    for unsupported in [
+        "COUNT(b.value), SUM(b.value)",
+        "COUNT(*), SUM(b.id)",
+        "COUNT(*), SUM(*)",
+        "COUNT(*), SUM(DISTINCT b.value)",
+        "COUNT(*), COUNT(*)",
+        "SUM(b.value), SUM(b.value)",
+        "COUNT(*), SUM(b.value), COUNT(*)",
+    ] {
+        assert_eq!(
+            bind(unsupported),
+            Err(BindError::Unsupported),
+            "{unsupported}"
+        );
+    }
 }
