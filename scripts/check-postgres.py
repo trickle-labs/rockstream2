@@ -351,6 +351,45 @@ if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_
     raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, incremental={join_count_incremental!r}, postgres={join_count_pg!r}')
 print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
 
+# Exercise the original filtered join SQL, including a wrong-side filter control.
+filtered_join_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_join_count_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+filtered_join_sql = 'SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id WHERE r.value > 1 GROUP BY l.id'
+wrong_filter_sql = 'SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id WHERE l.value > 1 GROUP BY l.id'
+filtered_join_commands = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint);',
+    join_count_cut(0, filtered_join_sql),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (5,0),(5,0),(NULL,77);',
+    'INSERT INTO rights VALUES (5,2),(5,2),(5,2),(5,NULL);',
+    'COMMIT;',
+    join_count_cut(1, filtered_join_sql), join_count_cut(1, wrong_filter_sql),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE ctid=(SELECT ctid FROM lefts WHERE id=5 LIMIT 1);',
+    'DELETE FROM lefts WHERE id IS NULL;',
+    'INSERT INTO lefts VALUES (6,3);',
+    'DELETE FROM rights WHERE ctid IN (SELECT ctid FROM rights WHERE id=5 AND value=2 LIMIT 2);',
+    'INSERT INTO rights VALUES (6,2);',
+    'COMMIT;',
+    join_count_cut(2, filtered_join_sql),
+]
+filtered_join_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_join_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_join_cuts_match(pg, engine):
+    return len(pg) == 4 and engine == pg[:2] + pg[3:] and pg[1] != pg[2]
+if not filtered_join_cuts_match(filtered_join_pg, filtered_join_engine):
+    raise AssertionError(f'filtered join COUNT mismatch or wrong-filter control failed: engine={filtered_join_engine!r}, postgres={filtered_join_pg!r}')
+filtered_join_bad_initial = filtered_join_engine.copy()
+filtered_join_bad_initial[0] = '0|unexpected:1'
+if filtered_join_cuts_match(filtered_join_pg, filtered_join_bad_initial):
+    raise AssertionError('filtered join COUNT checker failed to detect incorrect initial output')
+print('PostgreSQL original-SQL filtered join COUNT cuts and wrong-filter control passed')
+
 # Direct-source BIGINT SUM: submit original SQL and compare complete bags.
 sum_queries = [
     'SELECT SUM(amount) AS total FROM orders',
@@ -553,6 +592,87 @@ count_expr_engine = subprocess.run(
 if len(count_expr_pg) != 5 or count_expr_engine != count_expr_pg[:2] + count_expr_pg[3:] or count_expr_pg[1] == count_expr_pg[2]:
     raise AssertionError(f'COUNT expression cuts or wrong-column control failed: engine={count_expr_engine!r}, postgres={count_expr_pg!r}')
 print('PostgreSQL original-SQL COUNT(expression) cuts and wrong-column control passed')
+
+# Original filtered join COUNT(expression), including a distinguishable wrong argument.
+filtered_count_query = 'SELECT c.region, COUNT(o.score + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
+filtered_count_wrong = 'SELECT c.region, COUNT(o.customer_id + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
+def filtered_count_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(region || ':' || n::text, ',' ORDER BY region), '') FROM ({query}) AS q;"
+filtered_count_commands = [
+    'CREATE TEMP TABLE customers (customer_id bigint, region text);',
+    'CREATE TEMP TABLE orders (customer_id bigint, enabled boolean, score bigint);',
+    filtered_count_cut('0', filtered_count_query),
+    'BEGIN;',
+    "INSERT INTO customers VALUES (7,'North');",
+    'INSERT INTO orders VALUES (7,true,NULL),(7,true,NULL),(7,false,9223372036854775807);',
+    'COMMIT;',
+    filtered_count_cut('1', filtered_count_query),
+    filtered_count_cut('wrong', filtered_count_wrong),
+    'BEGIN;',
+    "UPDATE customers SET region='South' WHERE customer_id=7;",
+    'UPDATE orders SET score=4 WHERE enabled AND score IS NULL;',
+    'COMMIT;',
+    filtered_count_cut('2', filtered_count_query),
+    'BEGIN;',
+    "UPDATE customers SET region='East' WHERE customer_id=7;",
+    'UPDATE orders SET enabled=true, score=6 WHERE NOT enabled;',
+    'COMMIT;',
+    filtered_count_cut('3', filtered_count_query),
+    'BEGIN;',
+    'DELETE FROM customers;',
+    'DELETE FROM orders;',
+    'COMMIT;',
+    filtered_count_cut('4', filtered_count_query),
+]
+filtered_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_count_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+filtered_count_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_join_count_expr'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_count_cuts_match(pg, engine):
+    return len(pg) == 6 and pg == engine and pg[1][2:] != pg[2][6:]
+if not filtered_count_cuts_match(filtered_count_pg, filtered_count_engine):
+    raise AssertionError(f'original filtered join COUNT(expression) or wrong-argument control failed: engine={filtered_count_engine!r}, postgres={filtered_count_pg!r}')
+filtered_count_bad_initial = filtered_count_engine.copy()
+filtered_count_bad_initial[0] = '0|unexpected:0'
+if filtered_count_cuts_match(filtered_count_pg, filtered_count_bad_initial):
+    raise AssertionError('filtered COUNT checker failed to detect incorrect initial output')
+print('PostgreSQL original filtered join COUNT(expression) cuts and wrong-argument control passed')
+
+# Filtered self-join with distinct alias keys and a wrong-key control.
+self_expr_query = 'SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.right_key WHERE b.enabled GROUP BY a.left_key'
+self_expr_wrong = 'SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.left_key WHERE b.enabled GROUP BY a.left_key'
+def self_expr_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(left_key::text || ':' || n::text, ',' ORDER BY left_key), '') FROM ({query}) AS q;"
+self_expr_commands = [
+    'CREATE TEMP TABLE items (left_key bigint, right_key bigint, enabled boolean, score bigint);',
+    self_expr_cut('0', self_expr_query),
+    'INSERT INTO items VALUES (1,2,true,4),(2,1,false,9223372036854775807);',
+    self_expr_cut('1', self_expr_query), self_expr_cut('wrong', self_expr_wrong),
+    'UPDATE items SET enabled=true, score=6 WHERE left_key=2;',
+    self_expr_cut('2', self_expr_query),
+    'DELETE FROM items;', self_expr_cut('3', self_expr_query),
+]
+self_expr_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(self_expr_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+self_expr_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_self_join_expression'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def self_expr_cuts_match(pg, engine):
+    return len(pg) == 5 and engine == pg[:2] + pg[3:] and pg[1][2:] != pg[2][6:]
+if not self_expr_cuts_match(self_expr_pg, self_expr_engine):
+    raise AssertionError(f'filtered self-join cuts or wrong-key control failed: engine={self_expr_engine!r}, postgres={self_expr_pg!r}')
+self_expr_bad_initial = self_expr_engine.copy()
+self_expr_bad_initial[0] = '0|unexpected:1'
+if self_expr_cuts_match(self_expr_pg, self_expr_bad_initial):
+    raise AssertionError('filtered self-join checker failed to detect incorrect initial output')
+print('PostgreSQL original filtered different-key self-join COUNT(expression) and wrong-key control passed')
 
 # Typed grouped BIGINT AVG followed by a key-dropping projection. This checks
 # the engine and reference; SQL binding of AVG is not exercised here.

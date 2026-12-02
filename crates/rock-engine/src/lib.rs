@@ -3,10 +3,14 @@
 // The W1 regression observes existing operations without instrumenting production builds.
 macro_rules! observe {
     ($counter:ident, $n:expr) => {
-        #[cfg(test)]
-        crate::join_count::w1_work::record(|counts| counts.$counter += $n);
+        #[cfg(any(test, rockstream_w1_ladder))]
+        crate::w1_observe::record(|counts| counts.$counter += $n);
     };
 }
+
+#[cfg(any(test, rockstream_w1_ladder))]
+#[doc(hidden)]
+pub mod w1_observe;
 
 mod avg;
 mod count;

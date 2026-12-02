@@ -229,6 +229,7 @@ dependencies = [
 name = "g1-verify"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "rock-algebra",
  "rock-core",
  "rock-engine",

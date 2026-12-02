@@ -282,12 +282,7 @@ fn bind_aggregate(
                     return Err(BindError::Unsupported);
                 }
                 if is_count_name(function)? && count_arg.is_none() {
-                    count_arg = Some(aggregate_argument(
-                        function,
-                        plan.schema(),
-                        resolve,
-                        direct_source,
-                    )?);
+                    count_arg = Some(aggregate_argument(function, plan.schema(), resolve, true)?);
                     Expr::Column(count_id)
                 } else if is_sum_name(function)? && sum_field.is_none() {
                     let Some(Expr::Column(id)) =
