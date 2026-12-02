@@ -210,7 +210,7 @@ fn names_and_unsupported_join_shapes_fail_closed() {
             BindError::Unsupported,
         ),
         (
-            "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id AND l.value = r.value",
+            "SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id OR l.value = r.value",
             BindError::Unsupported,
         ),
         (
@@ -283,6 +283,67 @@ fn names_and_unsupported_join_shapes_fail_closed() {
         ),
         Err(BindError::InvalidPlan(PlanError::WrongExpressionType))
     );
+}
+
+#[test]
+fn composite_join_conjunction_binds_each_key_and_rejects_residuals() {
+    let s = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let sql = "SELECT l.value, r.value FROM lefts l JOIN rights r ON (r.id = l.id) AND (l.value = r.value)";
+    let plan = bind_join(sql, &relations).unwrap();
+    let sources = Sources::from([
+        (
+            RelationId(1),
+            vec![
+                (row(&s, Some(5), 10), 2),
+                (row(&s, Some(5), 20), 1),
+                (row(&s, None, 10), 1),
+            ],
+        ),
+        (
+            RelationId(2),
+            vec![
+                (row(&s, Some(5), 10), 3),
+                (row(&s, Some(5), 20), 1),
+                (row(&s, None, 10), 1),
+            ],
+        ),
+    ]);
+    let expected = BTreeMap::from([
+        (
+            Row::new(plan.schema(), vec![Value::BigInt(10), Value::BigInt(10)]).unwrap(),
+            6,
+        ),
+        (
+            Row::new(plan.schema(), vec![Value::BigInt(20), Value::BigInt(20)]).unwrap(),
+            1,
+        ),
+    ]);
+    assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+    for condition in [
+        "l.id = r.id AND l.value > r.value",
+        "l.id = r.id AND l.value = l.id",
+        "l.id = r.id AND (l.value = r.value OR l.id = r.id)",
+        "l.id = r.id AND l.value + 1 = r.value",
+    ] {
+        let sql = format!("SELECT l.value FROM lefts l JOIN rights r ON {condition}");
+        assert_eq!(
+            bind_join(&sql, &relations),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
 }
 
 #[test]

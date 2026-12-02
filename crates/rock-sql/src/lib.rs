@@ -587,6 +587,40 @@ fn join_expression(
     }
 }
 
+fn join_keys(
+    condition: &SqlExpr,
+    columns: &[JoinColumn],
+) -> Result<Vec<(FieldId, FieldId)>, BindError> {
+    let mut pending = vec![condition];
+    let mut keys = Vec::new();
+    while let Some(term) = pending.pop() {
+        match unnest(term) {
+            SqlExpr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            SqlExpr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } => {
+                let (a, b) = (join_column(left, columns)?, join_column(right, columns)?);
+                keys.push(match (a.side, b.side) {
+                    (0, 1) => (a.id, b.id),
+                    (1, 0) => (b.id, a.id),
+                    _ => return Err(BindError::Unsupported),
+                });
+            }
+            _ => return Err(BindError::Unsupported),
+        }
+    }
+    Ok(keys)
+}
+
 /// Bind exactly one inner equi-join, without claiming incremental execution.
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let (from, projection, selection, groups) = parse_select(sql)?;
@@ -667,20 +701,7 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
             .map_err(BindError::InvalidPlan)?,
         );
     }
-    let SqlExpr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = condition
-    else {
-        return Err(BindError::Unsupported);
-    };
-    let (a, b) = (join_column(left, &columns)?, join_column(right, &columns)?);
-    let keys = match (a.side, b.side) {
-        (0, 1) => vec![(a.id, b.id)],
-        (1, 0) => vec![(b.id, a.id)],
-        _ => return Err(BindError::Unsupported),
-    };
+    let keys = join_keys(condition, &columns)?;
     let right = plans.pop().expect("two inputs");
     let left = plans.pop().expect("two inputs");
     let mut plan = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;

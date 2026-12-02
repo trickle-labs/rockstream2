@@ -551,7 +551,51 @@ if avg_projection_pg != avg_projection_engine or avg_projection_negative.removep
     raise AssertionError(f'projected AVG mismatch or wrong-column control failed: engine={avg_projection_engine!r}, postgres={avg_projection_pg!r}, wrong={avg_projection_negative!r}')
 print('PostgreSQL grouped projected BIGINT AVG cuts and wrong-column control passed')
 
-# The typed runtime admits composite keys; the current SQL binder does not.
+# Submit the original composite-key SQL, independently of the binder's plan.
+composite_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'composite_join_sql', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+composite_wrong_sql = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id'
+def composite_sql_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a,b), '') FROM (SELECT a,b,count(*) n FROM ({query}) AS q(a,b) GROUP BY a,b) AS bag;"
+composite_sql_commands = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint);',
+    composite_sql_cut('0', composite_sql),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (5,10),(5,10),(5,20),(NULL,10);',
+    'INSERT INTO rights VALUES (5,10),(5,10),(5,10),(5,20),(NULL,10);',
+    'COMMIT;',
+    composite_sql_cut('1', composite_sql),
+    composite_sql_cut('wrong', composite_wrong_sql),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE ctid IN (SELECT ctid FROM lefts WHERE id=5 AND value=10 LIMIT 1);',
+    'INSERT INTO rights VALUES (5,10);',
+    'DELETE FROM rights WHERE id=5 AND value=20;',
+    'COMMIT;',
+    composite_sql_cut('2', composite_sql),
+    'BEGIN;',
+    'DELETE FROM lefts;',
+    'DELETE FROM rights;',
+    'COMMIT;',
+    composite_sql_cut('3', composite_sql),
+]
+composite_sql_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(composite_sql_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+composite_sql_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'composite_join_sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(composite_sql_pg) != 5:
+    raise AssertionError(f'unexpected composite SQL PostgreSQL output: {composite_sql_pg!r}')
+composite_sql_negative = composite_sql_pg.pop(2)
+if composite_sql_pg != composite_sql_engine or composite_sql_negative.removeprefix('wrong|') == composite_sql_pg[1].removeprefix('1|'):
+    raise AssertionError(f'composite SQL mismatch or missing-key control failed: engine={composite_sql_engine!r}, postgres={composite_sql_pg!r}, wrong={composite_sql_negative!r}')
+print('PostgreSQL original composite-key SQL cuts and missing-key control passed')
+# Independent typed composite-key join transcript.
 composite_query = 'SELECT l.v AS a, r.v AS b FROM composite_left l JOIN composite_right r ON l.k1 = r.k1 AND l.k2 = r.k2'
 composite_wrong = 'SELECT l.v AS a, r.v AS b FROM composite_left l JOIN composite_right r ON l.k1 = r.k1'
 def composite_cut(label, query):
