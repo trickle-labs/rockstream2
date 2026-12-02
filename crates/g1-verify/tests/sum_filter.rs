@@ -370,7 +370,7 @@ fn filtered_bigint_sum_preserves_narrow_group_and_rejects_narrow_sql() {
         Err(PlanError::WrongExpressionType)
     );
     assert_eq!(
-        Plan::avg_bigint(filtered(), vec![], FieldId(3), FieldId(5), "avg".into()),
+        Plan::avg_bigint(filtered(), vec![], FieldId(4), FieldId(5), "avg".into()),
         Err(PlanError::WrongExpressionType)
     );
     assert_eq!(
