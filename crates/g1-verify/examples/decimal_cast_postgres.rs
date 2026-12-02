@@ -151,7 +151,7 @@ fn predicate_transcript() -> Vec<String> {
         )
         .unwrap()
     };
-    let plan = bind(PREDICATE_SQL, "t", RelationId(1), input).unwrap();
+    let plan = bind(PREDICATE_SQL, "t", RelationId(1), input.clone()).unwrap();
     let mut engine = Engine::new(
         &plan,
         Limits {
