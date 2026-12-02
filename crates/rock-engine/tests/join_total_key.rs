@@ -290,3 +290,50 @@ fn text_key_validates_malformed_zero_weight_before_opposite_commit() {
         1
     );
 }
+
+#[test]
+fn numeric_computed_keys_are_rejected_by_the_typed_join_contract() {
+    let make = |relation, original, alias, use_null| {
+        let s = Schema::new(vec![Field {
+            id: FieldId(original),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: true,
+        }])
+        .unwrap();
+        let expr = if use_null {
+            Expr::Literal {
+                value: Value::Null,
+                data_type: LogicalType::Numeric,
+            }
+        } else {
+            Expr::Column(FieldId(original))
+        };
+        Plan::project(
+            Plan::source(RelationId(relation), s),
+            vec![
+                Projection {
+                    id: FieldId(alias),
+                    name: "n".into(),
+                    expr: Expr::Column(FieldId(original)),
+                },
+                Projection {
+                    id: FieldId(alias + 1),
+                    name: "key".into(),
+                    expr,
+                },
+            ],
+        )
+        .unwrap()
+    };
+    for use_null in [false, true] {
+        assert!(matches!(
+            Plan::inner_join(
+                make(1, 1, 11, use_null),
+                make(2, 2, 21, use_null),
+                vec![(FieldId(12), FieldId(22))]
+            ),
+            Err(rock_algebra::PlanError::WrongExpressionType)
+        ));
+    }
+}
