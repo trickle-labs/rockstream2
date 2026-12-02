@@ -208,7 +208,7 @@ fn exclusive_upper_does_not_wrap() {
 fn combined_value_metadata_counts_each_numeric_and_actual_backing() {
     use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
     let mut text = String::with_capacity(257);
-    text.push_str("x");
+    text.push('x');
     let text_capacity = text.capacity();
     let small = ScaledNumeric::new(NumericInteger::from(12), 2).unwrap();
     let mut limbs = vec![0; 112];
