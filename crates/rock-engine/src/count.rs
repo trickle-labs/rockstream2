@@ -523,16 +523,13 @@ impl<'a> CountEngine<'a> {
     pub(super) fn prepare_join_epoch(
         &self,
         epoch: Epoch,
-        changes: &Vec<(Row, i64)>,
+        changes: &[Change],
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
         let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
-        if changes.len() > self.limits.input_rows {
-            return Err(Error::InputLimit);
-        }
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.state_bytes)?;
         budget.bytes(self.output_bytes)?;
@@ -551,7 +548,15 @@ impl<'a> CountEngine<'a> {
         // deltas separately from prior support to avoid order-only overflow.
         let mut groups: Vec<GroupChange> = Vec::new();
         budget.reserve(&mut groups, changes.len())?;
-        for (row, weight) in changes {
+        let mut count_deltas = Vec::new();
+        budget.reserve(&mut count_deltas, changes.len())?;
+        let mut sum_terms = Vec::new();
+        if self.sum_mode {
+            budget.reserve(&mut sum_terms, changes.len())?;
+        }
+        for change in changes {
+            let row = &change.row;
+            let weight = change.weight;
             let mut key = Vec::new();
             budget.reserve(&mut key, self.indices.len())?;
             for &index in &self.indices {
@@ -582,49 +587,54 @@ impl<'a> CountEngine<'a> {
                     count: 0,
                     charge: prior.map_or(0, |g| g.charge),
                 });
+                count_deltas.push(i256::ZERO);
                 groups.len() - 1
             };
             groups[i].total = groups[i]
                 .total
-                .checked_add(i256::from(*weight))
+                .checked_add(i256::from(weight))
                 .ok_or(Error::Overflow)?;
             if self
                 .counted
                 .is_none_or(|column| row.values()[column] != Value::Null)
             {
+                count_deltas[i] = count_deltas[i]
+                    .checked_add(i256::from(weight))
+                    .ok_or(Error::Overflow)?;
                 if self.sum_mode {
-                    budget.work(32)?; // Bounded four-limb multiply and addition.
                     let Value::Decimal(amount) =
                         &row.values()[self.counted.expect("paired SUM field")]
                     else {
                         unreachable!("validated decimal argument")
                     };
-                    // Each delta has at most usize::MAX terms of magnitude < 2^190.
-                    // Their sum plus an admitted prior group remains inside signed i256.
-                    let term = i256::from(amount.coefficient())
-                        .checked_mul(i256::from(*weight))
-                        .ok_or(Error::Overflow)?;
-                    groups[i].sum = groups[i].sum.checked_add(term).ok_or(Error::Overflow)?;
+                    sum_terms.push((i, amount.coefficient(), weight));
                 }
-                groups[i].count = groups[i]
-                    .count
-                    .checked_add(i128::from(*weight))
-                    .ok_or(Error::Overflow)?;
             }
         }
-        for group in &mut groups {
-            group.sum = group
-                .old_sum
-                .checked_add(group.sum)
-                .ok_or(Error::Overflow)?;
+        for (group, delta) in groups.iter_mut().zip(count_deltas) {
             group.total = group
                 .old_total
                 .checked_add(group.total)
                 .ok_or(Error::Overflow)?;
-            group.count = group
-                .old_count
-                .checked_add(group.count)
+            let count = i256::from(group.old_count)
+                .checked_add(delta)
                 .ok_or(Error::Overflow)?;
+            if group.total < i256::ZERO || count < i256::ZERO || count > group.total {
+                return Err(Error::InvalidMultiplicity);
+            }
+            if self.sum_mode && group.total > i256::from(i64::MAX) {
+                return Err(Error::Overflow);
+            }
+            group.count = count.to_i128().ok_or(Error::Overflow)?;
+            group.sum = group.old_sum;
+        }
+        for (index, coefficient, weight) in sum_terms {
+            let weight = i64::try_from(weight).map_err(|_| Error::Overflow)?;
+            budget.work(32)?;
+            let term = i256::from(coefficient)
+                .checked_mul(i256::from(weight))
+                .ok_or(Error::Overflow)?;
+            groups[index].sum = groups[index].sum.checked_add(term).ok_or(Error::Overflow)?;
         }
         self.finish_groups(
             None,
@@ -1337,7 +1347,14 @@ mod tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_join_epoch(Epoch(0), &vec![(joined, -1)], &mut budget)
+            .prepare_join_epoch(
+                Epoch(0),
+                &[Change {
+                    row: joined,
+                    weight: -1,
+                }],
+                &mut budget,
+            )
             .unwrap();
         engine.commit_epoch(prepared);
         assert!(engine.output().is_empty());

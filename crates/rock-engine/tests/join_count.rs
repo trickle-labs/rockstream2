@@ -278,3 +278,151 @@ fn emitted_deltas_match_reference_at_each_complete_cut() {
         assert_eq!(result, reference);
     }
 }
+
+#[test]
+fn private_wide_join_null_count_and_atomic_retry() {
+    let p = plan(false, true);
+    let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
+    let zero = output(&p, vec![Value::BigInt(0)]);
+    let max = output(&p, vec![Value::BigInt(i64::MAX)]);
+    let l = row(&schema(1), Some(1), Some(1));
+    let null = row(&schema(3), Some(1), None);
+    let nonnull = row(&schema(3), Some(1), Some(7));
+    assert_eq!(engine.output(), &[(zero.clone(), 1)]);
+    assert!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(l.clone(), i64::MAX)],
+                &vec![(null.clone(), 2)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), &vec![], &vec![(nonnull.clone(), 1)])
+            .unwrap(),
+        &[(zero.clone(), -1), (max.clone(), 1)]
+    );
+    let prior = engine.output().to_vec();
+    assert_eq!(
+        engine.apply(Epoch(2), &vec![], &vec![(nonnull.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    assert_eq!(engine.output(), prior);
+    assert_eq!(
+        engine
+            .apply(Epoch(2), &vec![], &vec![(nonnull, -1)])
+            .unwrap(),
+        &[(max, -1), (zero, 1)]
+    );
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1)),
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let mut public = rock_engine::JoinEngine::new(&join, limits()).unwrap();
+    assert_eq!(
+        public.apply(Epoch(0), &vec![(l, i64::MAX)], &vec![(null, 2)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(public.epoch(), Epoch(0));
+}
+
+#[test]
+fn wide_distinct_key_self_join_counts_only_non_null_values() {
+    use rock_algebra::Projection;
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "a".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "b".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let src = Plan::source(RelationId(9), schema.clone());
+    let alias = Plan::project(
+        src.clone(),
+        (1..=3)
+            .map(|id| Projection {
+                id: FieldId(id + 3),
+                name: format!("r{id}"),
+                expr: Expr::Column(FieldId(id)),
+            })
+            .collect(),
+    )
+    .unwrap();
+    let j = Plan::inner_join(src, alias, vec![(FieldId(1), FieldId(5))]).unwrap();
+    let p = Plan::count(
+        j.clone(),
+        vec![],
+        Some(Expr::Column(FieldId(3))),
+        FieldId(7),
+        "n".into(),
+    )
+    .unwrap();
+    let mk = |a, b| {
+        Row::new(
+            &schema,
+            vec![Value::BigInt(a), Value::BigInt(b), Value::Null],
+        )
+        .unwrap()
+    };
+    let a = mk(1, 2);
+    let b = mk(2, 3);
+    let c = mk(3, 1);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let zero = Row::new(p.schema(), vec![Value::BigInt(0)]).unwrap();
+    assert_eq!(e.output(), &[(zero, 1)]);
+    assert!(
+        e.apply_self(
+            Epoch(0),
+            &vec![
+                (a.clone(), i64::MAX),
+                (b.clone(), i64::MAX),
+                (c.clone(), i64::MAX)
+            ]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        e.apply_self(
+            Epoch(1),
+            &vec![
+                (a.clone(), -i64::MAX),
+                (b.clone(), -i64::MAX),
+                (c.clone(), -i64::MAX)
+            ]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        e.apply_self(Epoch(2), &vec![(a.clone(), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(2));
+    assert!(e.apply_self(Epoch(2), &vec![]).unwrap().is_empty());
+    let mut public = rock_engine::JoinEngine::new(&j, limits()).unwrap();
+    assert_eq!(
+        public.apply_self(Epoch(0), &vec![(a, i64::MAX), (b, i64::MAX), (c, i64::MAX)]),
+        Err(Error::Overflow)
+    );
+}

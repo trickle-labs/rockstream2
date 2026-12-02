@@ -357,3 +357,58 @@ fn extreme_decimal_scales_preserve_coefficient_and_display() {
         assert_eq!(empty.values(), &[Value::BigInt(0), Value::Null]);
     }
 }
+
+#[test]
+fn paired_signed_maximal_replacement_is_consolidated_before_sum() {
+    let p = plan(false);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let d = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+    let left = left(1, 1);
+    let negative = right(1, Some(-d), 0);
+    let positive = right(1, Some(d), 1);
+    let first = e
+        .apply(
+            Epoch(0),
+            &vec![(left, 1)],
+            &vec![(negative.clone(), i64::MAX)],
+        )
+        .unwrap();
+    let [(_, -1), (old, 1)] = first else {
+        panic!("expected old sum")
+    };
+    let [Value::BigInt(count), Value::Numeric(sum)] = old.values() else {
+        panic!("expected count and sum")
+    };
+    assert_eq!(*count, i64::MAX);
+    assert_eq!(sum.scale(), 2);
+    assert_eq!(
+        sum.try_coefficient().unwrap().to_string(),
+        "-922337203685477580699999999999999999990776627963145224193"
+    );
+    let delta = e
+        .apply(
+            Epoch(1),
+            &vec![],
+            &vec![(negative, -i64::MAX), (positive, i64::MAX)],
+        )
+        .unwrap();
+    let [(old, -1), (new, 1)] = delta else {
+        panic!("expected signed replacement")
+    };
+    let [Value::BigInt(old_count), Value::Numeric(old_sum)] = old.values() else {
+        panic!("old")
+    };
+    let [Value::BigInt(new_count), Value::Numeric(new_sum)] = new.values() else {
+        panic!("new")
+    };
+    assert_eq!((*old_count, *new_count), (i64::MAX, i64::MAX));
+    assert_eq!((old_sum.scale(), new_sum.scale()), (2, 2));
+    assert_eq!(
+        old_sum.try_coefficient().unwrap().to_string(),
+        "-922337203685477580699999999999999999990776627963145224193"
+    );
+    assert_eq!(
+        new_sum.try_coefficient().unwrap().to_string(),
+        "922337203685477580699999999999999999990776627963145224193"
+    );
+}
