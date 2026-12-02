@@ -360,3 +360,74 @@ fn filter_and_projection_work_and_bytes_are_retryable() {
         }
     }
 }
+
+#[test]
+fn excluded_products_are_filtered_before_join_weight_overflow() {
+    let (ls, rs) = (schema(1), schema(4));
+    for right_role in [false, true] {
+        for above in [false, true] {
+            let p = if right_role {
+                plan(false, above)
+            } else {
+                plan(above, false)
+            };
+            let excluded = if right_role {
+                row(&rs, 1, Some(2), Some(0))
+            } else {
+                row(&ls, 1, Some(2), Some(0))
+            };
+            let passing = if right_role {
+                row(&rs, 1, Some(2), Some(1))
+            } else {
+                row(&ls, 1, Some(2), Some(1))
+            };
+            let other = if right_role {
+                row(&ls, 1, Some(3), Some(1))
+            } else {
+                row(&rs, 1, Some(3), Some(1))
+            };
+            let (lc, rc) = if right_role {
+                (
+                    vec![(other.clone(), i64::MAX)],
+                    vec![(excluded.clone(), i64::MAX)],
+                )
+            } else {
+                (
+                    vec![(excluded.clone(), i64::MAX)],
+                    vec![(other.clone(), i64::MAX)],
+                )
+            };
+            let mut e = JoinEngine::new(&p, limits()).unwrap();
+            assert!(e.apply(Epoch(0), &lc, &rc).unwrap().is_empty());
+            let sources = Sources::from([(RelationId(1), lc), (RelationId(2), rc)]);
+            assert!(
+                evaluate(
+                    &p,
+                    &sources,
+                    ReferenceLimits {
+                        rows: 10_000,
+                        bytes: 20_000_000,
+                        work: 100_000_000
+                    }
+                )
+                .unwrap()
+                .is_empty()
+            );
+            let (lc, rc) = if right_role {
+                (vec![], vec![(passing.clone(), 2)])
+            } else {
+                (vec![(passing.clone(), 2)], vec![])
+            };
+            assert_eq!(e.apply(Epoch(1), &lc, &rc), Err(Error::Overflow));
+            assert_eq!(e.epoch(), Epoch(1));
+            let (lc, rc) = if right_role {
+                (vec![], vec![(passing, 1)])
+            } else {
+                (vec![(passing, 1)], vec![])
+            };
+            let output = e.apply(Epoch(1), &lc, &rc).unwrap();
+            assert_eq!(output.len(), 1);
+            assert_eq!(output[0].1, i64::MAX);
+        }
+    }
+}
