@@ -62,6 +62,8 @@ fn sql_binds_to_expected_bag_with_nulls_and_duplicates() {
 fn errors_and_unsupported_clauses_are_not_erased() {
     for sql in [
         "SELECT DISTINCT region FROM orders",
+        "SELECT region FROM orders UNION ALL SELECT region FROM orders",
+        "SELECT SUM(amount) FROM orders UNION ALL SELECT SUM(amount) FROM orders",
         "SELECT region FROM orders LIMIT 1",
         "SELECT region FROM orders FOR UPDATE",
         "SELECT region FROM orders TABLESAMPLE SYSTEM (50)",
@@ -69,7 +71,6 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
-        "SELECT AVG(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -100,6 +101,45 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         ),
         Err(BindError::UnknownRelation)
     );
+}
+
+#[test]
+fn negative_integer_literals_keep_postgres_type_boundaries() {
+    for sql in [
+        "SELECT -1 FROM orders",
+        "SELECT -2147483648 FROM orders",
+        "SELECT amount FROM orders WHERE -1 = -1",
+        "SELECT amount FROM orders WHERE amount > -9223372036854775809",
+        "SELECT amount FROM orders WHERE amount > -(-1)",
+        "SELECT amount FROM orders WHERE amount > -amount",
+        "SELECT amount FROM orders WHERE amount > -1.5",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    let input = schema();
+    for (sql, expected) in [
+        ("SELECT -2147483649 FROM orders", -2_147_483_649),
+        ("SELECT -(9223372036854775808) FROM orders", i64::MIN),
+        ("SELECT amount + (-5) FROM orders", -3),
+    ] {
+        let plan = bind(sql, "orders", RelationId(7), input.clone()).unwrap();
+        let sources = BTreeMap::from([(
+            RelationId(7),
+            vec![(
+                Row::new(&input, vec![Value::Text("A".into()), Value::BigInt(2)]).unwrap(),
+                1,
+            )],
+        )]);
+        let want = BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(expected)]).unwrap(),
+            1,
+        )]);
+        assert_eq!(evaluate(&plan, &sources), Ok(want), "{sql}");
+    }
 }
 
 #[test]
@@ -414,7 +454,6 @@ fn count_rejects_unsupported_forms_before_lowering() {
     for sql in [
         "SELECT COUNT(DISTINCT amount) FROM orders",
         "SELECT COUNT(ALL amount) FROM orders",
-        "SELECT COUNT(amount + 1) FROM orders",
         "SELECT COUNT() FROM orders",
         "SELECT COUNT(region, amount) FROM orders",
         "SELECT COUNT(*) FILTER (WHERE amount > 0) FROM orders",
@@ -671,4 +710,68 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
             "{sql}"
         );
     }
+}
+
+#[test]
+fn count_expressions_bind_but_unsupported_forms_remain_closed() {
+    for sql in [
+        "SELECT COUNT(amount + 1) FROM orders",
+        "SELECT region, COUNT(amount > 0) FROM orders WHERE amount > 0 GROUP BY region",
+        "SELECT COUNT(1) FROM orders",
+    ] {
+        assert!(
+            bind(sql, "orders", RelationId(7), schema()).is_ok(),
+            "{sql}"
+        );
+    }
+    assert!(matches!(
+        bind(
+            "SELECT COUNT(missing + 1) FROM orders",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownField(_))
+    ));
+    assert_eq!(
+        bind(
+            "SELECT COUNT(orders.amount + 1) FROM orders AS o",
+            "orders",
+            RelationId(7),
+            schema()
+        ),
+        Err(BindError::UnknownRelation)
+    );
+    for sql in [
+        "SELECT SUM(amount + 1) FROM orders",
+        "SELECT COUNT(DISTINCT amount + 1) FROM orders",
+        "SELECT COUNT(amount + 1) FILTER (WHERE amount > 0) FROM orders",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn decimal_avg_reference_does_not_expand_sql_admission() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(11),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    assert_eq!(
+        bind(
+            "SELECT AVG(amount) FROM orders",
+            "orders",
+            RelationId(7),
+            input
+        ),
+        Err(BindError::Unsupported)
+    );
 }

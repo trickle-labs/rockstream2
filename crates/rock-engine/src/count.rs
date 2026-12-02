@@ -1,9 +1,12 @@
 //! Direct-source COUNT over complete single-source epochs.
 use crate::join::{
     Arrangement, Key, Prepared, RESULT_NODE, Stored, charge_probe, charge_result_probe, commit,
-    key_bytes, prepare,
+    key_accounting, key_bytes, prepare,
 };
-use crate::{Budget, Change, Error, Limits, clone_value, consolidate, expression, inspect_expr};
+use crate::{
+    AvgRow, Budget, Change, Error, Limits, clone_value, consolidate_with_representation,
+    expression, inspect_expr,
+};
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::numeric::checked_weighted_sum;
@@ -17,6 +20,8 @@ const GROUP_NODE: usize = 2 * (NODE_FIXED + 11 * size_of::<(Key, Group)>());
 const PROBE_STEPS: usize = 32 * usize::BITS as usize;
 // The checked i128 support proof below assumes at most 64-bit row counts.
 const _: () = assert!(usize::BITS <= 64);
+
+type AggregateOutput = (Option<i64>, Value);
 
 struct Group {
     total: i256,
@@ -65,6 +70,7 @@ pub struct CountEngine<'a> {
     predicate: Option<&'a Expr>,
     indices: Vec<usize>,
     counted: Option<usize>,
+    count_expr: Option<&'a Expr>,
     sum_mode: bool,
     avg_mode: bool,
     sum_scale: i16,
@@ -73,6 +79,7 @@ pub struct CountEngine<'a> {
     input: Arrangement,
     groups: BTreeMap<Key, Group>,
     results: BTreeMap<Row, Stored>,
+    avg_results: BTreeMap<AvgRow, Stored>,
     state_rows: usize,
     state_bytes: usize,
     plan_bytes: usize,
@@ -104,6 +111,11 @@ impl<'a> CountEngine<'a> {
                 groups,
                 expr,
             } => (input, groups, expr.as_ref(), None),
+            Node::CountSumDecimal {
+                input,
+                groups,
+                field,
+            } if allow_join => (input, groups, None, Some(*field)),
             Node::SumBigInt {
                 input,
                 groups,
@@ -119,17 +131,25 @@ impl<'a> CountEngine<'a> {
                 groups,
                 field,
             } if !allow_join => (input, groups, None, Some(*field)),
+            Node::AvgDecimal {
+                input,
+                groups,
+                field,
+            } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
-        let avg_mode = matches!(count_plan.node(), Node::AvgBigInt { .. });
+        let avg_mode = matches!(
+            count_plan.node(),
+            Node::AvgBigInt { .. } | Node::AvgDecimal { .. }
+        );
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
         let (source, predicate) = match input.node() {
             Node::Source(source) => (*source, None),
-            Node::InnerJoin { .. } if allow_join => (RelationId(0), None),
+            Node::InnerJoin { .. } | Node::Filter { .. } if allow_join => (RelationId(0), None),
             Node::Filter {
                 input: source,
                 predicate,
@@ -198,21 +218,24 @@ impl<'a> CountEngine<'a> {
                 }
             }
         }
-        if sum_mode && collapsing {
+        if sum_mode && !avg_mode && collapsing {
             return Err(Error::UnsupportedPlan);
         }
         let plan = count_plan;
-        let counted = match (sum_field, expr) {
+        let (counted, count_expr) = match (sum_field, expr) {
             (Some(id), _) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), id))
+                (Some(field_index(input.schema(), id)), None)
             }
-            (None, None) => None,
+            (None, None) => (None, None),
             (None, Some(Expr::Column(id))) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), *id))
+                (Some(field_index(input.schema(), *id)), None)
             }
-            _ => return Err(Error::UnsupportedPlan),
+            (None, Some(expr)) => {
+                inspect_expr(expr, &mut budget, 0)?;
+                (None, Some(expr))
+            }
         };
         let sum_scale = if sum_mode {
             match input.schema().fields()[counted.expect("sum field")].data_type {
@@ -255,7 +278,11 @@ impl<'a> CountEngine<'a> {
             }
             budget.reserve(&mut output, 1)?;
             let mut values = Vec::new();
-            budget.reserve(&mut values, 1)?;
+            let paired = matches!(plan.node(), Node::CountSumDecimal { .. });
+            budget.reserve(&mut values, 1 + usize::from(paired))?;
+            if paired {
+                values.push(Value::BigInt(0));
+            }
             values.push(if sum_mode {
                 Value::Null
             } else {
@@ -269,6 +296,7 @@ impl<'a> CountEngine<'a> {
             (output, output_bytes) = project_output(outer, &projection, output, &mut budget)?;
         }
         let mut results = BTreeMap::new();
+        let mut avg_results = BTreeMap::new();
         let mut state_rows = 0;
         let mut state_bytes = 0;
         if collapsing && !output.is_empty() {
@@ -276,12 +304,17 @@ impl<'a> CountEngine<'a> {
                 return Err(Error::StateLimit);
             }
             let row = &output[0].0;
-            charge_result_probe(&mut budget, row)?;
+            charge_projected_result_probe(&mut budget, row, avg_mode)?;
             let charge = RESULT_NODE
                 .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
                 .ok_or(Error::ByteLimit)?;
             budget.bytes(charge)?;
-            results.insert(budget.copy_row(row)?, Stored { count: 1, charge });
+            let key = budget.copy_row(row)?;
+            if avg_mode {
+                avg_results.insert(AvgRow(key), Stored { count: 1, charge });
+            } else {
+                results.insert(key, Stored { count: 1, charge });
+            }
             state_rows = 1;
             state_bytes = charge;
         }
@@ -295,6 +328,7 @@ impl<'a> CountEngine<'a> {
             predicate,
             indices,
             counted,
+            count_expr,
             sum_mode,
             avg_mode,
             sum_scale,
@@ -303,6 +337,7 @@ impl<'a> CountEngine<'a> {
             input: Arrangement::new(),
             groups: BTreeMap::new(),
             results,
+            avg_results,
             state_rows,
             state_bytes,
             plan_bytes,
@@ -376,7 +411,14 @@ impl<'a> CountEngine<'a> {
             budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
         }
-        let prepared = prepare(changes, self.schema, &self.indices, &self.input, budget)?;
+        let prepared = prepare(
+            changes,
+            self.schema,
+            &self.indices,
+            None,
+            &self.input,
+            budget,
+        )?;
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
@@ -452,10 +494,13 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(delta))
                 .ok_or(Error::Overflow)?;
-            if self
-                .counted
-                .is_none_or(|column| item.row.values()[column] != Value::Null)
-            {
+            let non_null = if let Some(expr) = self.count_expr {
+                expression(expr, self.schema, &item.row, budget, 0)? != Value::Null
+            } else {
+                self.counted
+                    .is_none_or(|column| item.row.values()[column] != Value::Null)
+            };
+            if non_null {
                 if self.sum_mode {
                     let coefficient = match item.row.values()[self.counted.expect("SUM column")] {
                         Value::BigInt(value) => i128::from(value),
@@ -487,16 +532,14 @@ impl<'a> CountEngine<'a> {
     pub(super) fn prepare_join_epoch(
         &self,
         epoch: Epoch,
-        changes: &Vec<(Row, i64)>,
+        changes: &[Change],
+        input_plan: &Plan,
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
         let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
-        if changes.len() > self.limits.input_rows {
-            return Err(Error::InputLimit);
-        }
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.state_bytes)?;
         budget.bytes(self.output_bytes)?;
@@ -515,7 +558,18 @@ impl<'a> CountEngine<'a> {
         // deltas separately from prior support to avoid order-only overflow.
         let mut groups: Vec<GroupChange> = Vec::new();
         budget.reserve(&mut groups, changes.len())?;
-        for (row, weight) in changes {
+        let mut count_deltas = Vec::new();
+        budget.reserve(&mut count_deltas, changes.len())?;
+        let mut sum_terms = Vec::new();
+        if self.sum_mode {
+            budget.reserve(&mut sum_terms, changes.len())?;
+        }
+        for change in changes {
+            let row = &change.row;
+            if !join_filters_pass(input_plan, row, budget)? {
+                continue;
+            }
+            let weight = change.weight;
             let mut key = Vec::new();
             budget.reserve(&mut key, self.indices.len())?;
             for &index in &self.indices {
@@ -533,42 +587,70 @@ impl<'a> CountEngine<'a> {
                 i
             } else {
                 charge_group(budget, &key)?;
+                observe!(probes, 1);
                 let prior = self.groups.get(&key);
+                observe!(visits, usize::from(prior.is_some()));
                 groups.push(GroupChange {
                     key,
                     old_total: prior.map_or(i256::ZERO, |g| g.total),
                     old_count: prior.map_or(0, |g| g.count),
-                    old_sum: i256::ZERO,
+                    old_sum: prior.map_or(i256::ZERO, |g| g.sum),
                     sum: i256::ZERO,
                     total: i256::ZERO,
                     count: 0,
                     charge: prior.map_or(0, |g| g.charge),
                 });
+                count_deltas.push(i256::ZERO);
                 groups.len() - 1
             };
             groups[i].total = groups[i]
                 .total
-                .checked_add(i256::from(*weight))
+                .checked_add(i256::from(weight))
                 .ok_or(Error::Overflow)?;
-            if self
-                .counted
-                .is_none_or(|column| row.values()[column] != Value::Null)
-            {
-                groups[i].count = groups[i]
-                    .count
-                    .checked_add(i128::from(*weight))
+            let non_null = if let Some(expr) = self.count_expr {
+                expression(expr, self.schema, row, budget, 0)? != Value::Null
+            } else {
+                self.counted
+                    .is_none_or(|column| row.values()[column] != Value::Null)
+            };
+            if non_null {
+                count_deltas[i] = count_deltas[i]
+                    .checked_add(i256::from(weight))
                     .ok_or(Error::Overflow)?;
+                if self.sum_mode {
+                    let Value::Decimal(amount) =
+                        &row.values()[self.counted.expect("paired SUM field")]
+                    else {
+                        unreachable!("validated decimal argument")
+                    };
+                    sum_terms.push((i, amount.coefficient(), weight));
+                }
             }
         }
-        for group in &mut groups {
+        for (group, delta) in groups.iter_mut().zip(count_deltas) {
             group.total = group
                 .old_total
                 .checked_add(group.total)
                 .ok_or(Error::Overflow)?;
-            group.count = group
-                .old_count
-                .checked_add(group.count)
+            let count = i256::from(group.old_count)
+                .checked_add(delta)
                 .ok_or(Error::Overflow)?;
+            if group.total < i256::ZERO || count < i256::ZERO || count > group.total {
+                return Err(Error::InvalidMultiplicity);
+            }
+            if self.sum_mode && group.total > i256::from(i64::MAX) {
+                return Err(Error::Overflow);
+            }
+            group.count = count.to_i128().ok_or(Error::Overflow)?;
+            group.sum = group.old_sum;
+        }
+        for (index, coefficient, weight) in sum_terms {
+            let weight = i64::try_from(weight).map_err(|_| Error::Overflow)?;
+            budget.work(32)?;
+            let term = i256::from(coefficient)
+                .checked_mul(i256::from(weight))
+                .ok_or(Error::Overflow)?;
+            groups[index].sum = groups[index].sum.checked_add(term).ok_or(Error::Overflow)?;
         }
         self.finish_groups(
             None,
@@ -578,6 +660,26 @@ impl<'a> CountEngine<'a> {
             budget,
         )
     }
+    fn output_values(
+        &self,
+        total: i256,
+        count: i128,
+        sum: i256,
+    ) -> Result<(Option<i64>, Value), Error> {
+        let paired_count = if matches!(self.plan.node(), Node::CountSumDecimal { .. }) {
+            Some(
+                total
+                    .to_i128()
+                    .and_then(|n| i64::try_from(n).ok())
+                    .ok_or(Error::Overflow)?,
+            )
+        } else {
+            None
+        };
+        let value = aggregate_value(self.sum_mode, self.avg_mode, self.sum_scale, count, sum)?;
+        Ok((paired_count, value))
+    }
+
     fn finish_groups(
         &self,
         input: Option<Vec<Prepared>>,
@@ -586,31 +688,45 @@ impl<'a> CountEngine<'a> {
         next: Epoch,
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
+        let decimal_mode = matches!(self.plan.node(), Node::AvgDecimal { .. });
+        let mut decimal_values: Vec<(AggregateOutput, AggregateOutput)> = Vec::new();
+        if decimal_mode {
+            budget.reserve(&mut decimal_values, groups.len())?;
+        }
         let mut output_len = 0usize;
         for group in &mut groups {
             if group.total < i256::ZERO || group.count < 0 || i256::from(group.count) > group.total
             {
                 return Err(Error::InvalidMultiplicity);
             }
-            if self.avg_mode {
+            if self.avg_mode && !decimal_mode {
                 // Two passes each finalize the old and new value. Charge all four
                 // bounded finalizations before doing any of them.
                 budget.work(4 * crate::avg::FINALIZE_WORK)?;
             }
-            let old_value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.old_count,
-                group.old_sum,
-            )?;
-            let value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.count,
-                group.sum,
-            )?;
+            let (old_value, value) = if decimal_mode {
+                (
+                    (
+                        None,
+                        decimal_value(self.sum_scale, group.old_count, group.old_sum, budget)?,
+                    ),
+                    (
+                        None,
+                        decimal_value(self.sum_scale, group.count, group.sum, budget)?,
+                    ),
+                )
+            } else {
+                (
+                    self.output_values(group.old_total, group.old_count, group.old_sum)?,
+                    self.output_values(group.total, group.count, group.sum)?,
+                )
+            };
+            if let (Value::Numeric(old), Value::Numeric(new)) = (&old_value.1, &value.1)
+                && (old.wide_coefficient().is_some() || new.wide_coefficient().is_some())
+            {
+                // Both passes may compare these old and new NUMERIC values.
+                budget.work(2 * rock_core::scaled_numeric::COMPARISON_WORK)?;
+            }
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
@@ -618,6 +734,9 @@ impl<'a> CountEngine<'a> {
                     .checked_add(usize::from(old_visible))
                     .and_then(|n| n.checked_add(usize::from(new_visible)))
                     .ok_or(Error::OutputLimit)?;
+            }
+            if decimal_mode {
+                decimal_values.push((old_value, value));
             }
             charge_group(budget, &group.key)?;
             if group.old_total == i256::ZERO && group.total != i256::ZERO {
@@ -648,23 +767,18 @@ impl<'a> CountEngine<'a> {
         budget.reserve(&mut output, output_len)?;
         budget.work(groups.len())?;
         let mut output_bytes = 0usize;
+        let mut prepared_decimal = decimal_values.into_iter();
         for group in &groups {
-            let old_value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.old_count,
-                group.old_sum,
-            )
-            .expect("prepared old aggregate");
-            let value = aggregate_value(
-                self.sum_mode,
-                self.avg_mode,
-                self.sum_scale,
-                group.count,
-                group.sum,
-            )
-            .expect("prepared aggregate");
+            let (old_value, value) = if decimal_mode {
+                prepared_decimal.next().expect("prepared decimal aggregate")
+            } else {
+                (
+                    self.output_values(group.old_total, group.old_count, group.old_sum)
+                        .expect("prepared old aggregate"),
+                    self.output_values(group.total, group.count, group.sum)
+                        .expect("prepared aggregate"),
+                )
+            };
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
@@ -705,7 +819,7 @@ impl<'a> CountEngine<'a> {
                     weight: i128::from(weight),
                 });
             }
-            consolidate(&mut changes, budget)?;
+            consolidate_with_representation(&mut changes, budget, self.avg_mode)?;
             if changes.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
             }
@@ -714,8 +828,17 @@ impl<'a> CountEngine<'a> {
             budget.reserve(&mut output, changes.len())?;
             output_bytes = 0;
             for change in changes {
-                charge_result_probe(budget, &change.row)?;
-                let stored = self.results.get(&change.row);
+                charge_projected_result_probe(budget, &change.row, self.avg_mode)?;
+                let avg_key = if self.avg_mode {
+                    Some(AvgRow(budget.copy_row(&change.row)?))
+                } else {
+                    None
+                };
+                let stored = if let Some(key) = &avg_key {
+                    self.avg_results.get(key)
+                } else {
+                    self.results.get(&change.row)
+                };
                 let old = stored.map_or(0, |entry| entry.count);
                 let new = i128::from(old)
                     .checked_add(change.weight)
@@ -743,7 +866,7 @@ impl<'a> CountEngine<'a> {
                     }
                     charge
                 };
-                charge_result_probe(budget, &change.row)?;
+                charge_projected_result_probe(budget, &change.row, self.avg_mode)?;
                 let row = budget.copy_row(&change.row)?;
                 output_bytes = output_bytes
                     .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
@@ -788,6 +911,8 @@ impl<'a> CountEngine<'a> {
             commit(&mut self.input, prepared);
         }
         for group in groups {
+            observe!(probes, 1);
+            observe!(visits, usize::from(group.old_total != i256::ZERO));
             if group.total == i256::ZERO {
                 self.groups.remove(&group.key);
             } else if group.old_total == i256::ZERO {
@@ -811,6 +936,26 @@ impl<'a> CountEngine<'a> {
             self.groups = BTreeMap::new();
         }
         for item in results {
+            if self.avg_mode {
+                let key = AvgRow(item.row);
+                if item.new == 0 {
+                    self.avg_results.remove(&key).expect("prepared AVG result");
+                } else if item.old == 0 {
+                    self.avg_results.insert(
+                        key,
+                        Stored {
+                            count: item.new,
+                            charge: item.charge,
+                        },
+                    );
+                } else {
+                    self.avg_results
+                        .get_mut(&key)
+                        .expect("prepared AVG result")
+                        .count = item.new;
+                }
+                continue;
+            }
             if item.new == 0 {
                 self.results.remove(&item.row).expect("prepared result");
             } else if item.old == 0 {
@@ -830,6 +975,9 @@ impl<'a> CountEngine<'a> {
         }
         if self.results.is_empty() {
             self.results = BTreeMap::new();
+        }
+        if self.avg_results.is_empty() {
+            self.avg_results = BTreeMap::new();
         }
         self.state_rows = state_rows;
         self.state_bytes = state_bytes;
@@ -871,13 +1019,37 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .position(|field| field.id == id)
         .expect("validated field")
 }
+fn join_filters_pass(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
+    match plan.node() {
+        Node::InnerJoin { .. } => Ok(true),
+        Node::Filter { input, predicate } => {
+            budget.work(1)?;
+            if !join_filters_pass(input, row, budget)? {
+                return Ok(false);
+            }
+            Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
+        }
+        _ => unreachable!("validated join input"),
+    }
+}
+
 fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-    let bytes = key_bytes(key)?
+    let (allocated, numeric_count) = key_accounting(key)?;
+    let bytes = allocated
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
-        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(key)?))
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+}
+fn decimal_value(scale: i16, count: i128, sum: i256, budget: &mut Budget) -> Result<Value, Error> {
+    if count == 0 {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Numeric(crate::avg_decimal::finalize(
+            sum, count, scale, budget,
+        )?))
+    }
 }
 fn aggregate_value(
     sum_mode: bool,
@@ -901,9 +1073,29 @@ fn aggregate_value(
     }
 }
 // AVG display scale is observable even when two numeric values compare equal.
-fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
+fn charge_projected_result_probe(budget: &mut Budget, row: &Row, avg: bool) -> Result<(), Error> {
+    charge_result_probe(budget, row)?;
+    if avg {
+        // A value-equal AVG key performs a second bounded scan of both rows,
+        // including each projected coefficient and scale.
+        let extra = row
+            .values()
+            .len()
+            .checked_mul(2 * size_of::<Value>())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::WorkLimit)?;
+        budget.work(extra.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)?;
+    }
+    Ok(())
+}
+
+fn output_changed(avg_mode: bool, old: &(Option<i64>, Value), new: &(Option<i64>, Value)) -> bool {
+    if old.0 != new.0 {
+        return true;
+    }
+    let (old, new) = (&old.1, &new.1);
     if let (true, Value::Numeric(a), Value::Numeric(b)) = (avg_mode, old, new) {
-        a.scale() != b.scale() || a.coefficient() != b.coefficient()
+        a.scale() != b.scale() || a != b
     } else {
         old != new
     }
@@ -911,7 +1103,7 @@ fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
 fn push_output(
     schema: &Schema,
     key: &Key,
-    value: Value,
+    (paired_count, value): (Option<i64>, Value),
     weight: i64,
     output: &mut Vec<(Row, i64)>,
     output_bytes: &mut usize,
@@ -920,10 +1112,15 @@ fn push_output(
     let mut values = Vec::new();
     budget.reserve(
         &mut values,
-        key.len().checked_add(1).ok_or(Error::ByteLimit)?,
+        key.len()
+            .checked_add(1 + usize::from(paired_count.is_some()))
+            .ok_or(Error::ByteLimit)?,
     )?;
     for value in key {
         values.push(clone_value(value, budget)?);
+    }
+    if let Some(count) = paired_count {
+        values.push(Value::BigInt(count));
     }
     values.push(value);
     let row = Row::new(schema, values).expect("validated COUNT output");
@@ -936,6 +1133,43 @@ fn push_output(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn avg_representation_probe_requires_additional_work() {
+        use super::*;
+        use rock_core::{Field, LogicalType, NumericInteger};
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "a".into(),
+                data_type: LogicalType::Numeric,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "b".into(),
+                data_type: LogicalType::Numeric,
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let value = Value::Numeric(ScaledNumeric::new(NumericInteger::from(123), 2).unwrap());
+        let row = Row::new(&schema, vec![value.clone(), value]).unwrap();
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        charge_result_probe(&mut budget, &row).unwrap();
+        let ordinary = usize::MAX - budget.remaining_work;
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: ordinary,
+        };
+        assert_eq!(
+            charge_projected_result_probe(&mut budget, &row, true),
+            Err(Error::WorkLimit)
+        );
+    }
+
     #[test]
     fn numeric_work_rejection_leaves_source_unchanged() {
         use super::*;
@@ -1180,7 +1414,15 @@ mod tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_join_epoch(Epoch(0), &vec![(joined, -1)], &mut budget)
+            .prepare_join_epoch(
+                Epoch(0),
+                &[Change {
+                    row: joined,
+                    weight: -1,
+                }],
+                input,
+                &mut budget,
+            )
             .unwrap();
         engine.commit_epoch(prepared);
         assert!(engine.output().is_empty());
