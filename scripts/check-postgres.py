@@ -538,6 +538,44 @@ if avg_reference != avg_pg:
     raise AssertionError(f'BIGINT AVG mismatch: reference={avg_reference!r}, postgres={avg_pg!r}')
 print('PostgreSQL BIGINT AVG reference scale and rounding comparisons passed')
 
+# Submit the exact DECIMAL AVG SQL used by the typed reference transcript.
+avg_decimal_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_reference', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+avg_decimal_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def avg_decimal_cut(cut, query):
+    return f"SELECT '{cut}|' || COALESCE('I' || value::text, 'N') FROM ({query}) AS result(value);"
+avg_decimal_commands = [
+    'CREATE TEMP TABLE items (v numeric(22,20), other numeric(22,20));',
+    avg_decimal_cut(0, avg_decimal_sql),
+    'BEGIN;',
+    'INSERT INTO items VALUES (1.00000000000000000001,4),(0,4),(NULL,4);',
+    'COMMIT;',
+    avg_decimal_cut(1, avg_decimal_sql),
+    avg_decimal_cut(1, 'SELECT AVG(other) FROM items'),
+    'BEGIN;',
+    "DO $$ BEGIN DELETE FROM items WHERE v=1.00000000000000000001; IF NOT FOUND THEN RAISE EXCEPTION 'missing decimal AVG preimage'; END IF; END $$;",
+    'INSERT INTO items VALUES (-1.00000000000000000001,4);',
+    'COMMIT;',
+    avg_decimal_cut(2, avg_decimal_sql),
+    'DELETE FROM items WHERE v IS NOT NULL;',
+    avg_decimal_cut(3, avg_decimal_sql),
+    'DELETE FROM items;',
+    avg_decimal_cut(4, avg_decimal_sql),
+]
+avg_decimal_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_decimal_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(avg_decimal_pg) != 6 or avg_decimal_reference != avg_decimal_pg[:2] + avg_decimal_pg[3:] or
+        avg_decimal_pg[1] == avg_decimal_pg[2]):
+    raise AssertionError(f'DECIMAL AVG SQL or wrong-column control failed: reference={avg_decimal_reference!r}, postgres={avg_decimal_pg!r}')
+print('PostgreSQL original-SQL DECIMAL AVG cuts, ties and wrong-column control passed')
+
 # BIGINT AVG finalization: small real AVG and weighted scale-boundary division.
 # The latter avoids expanding nearly a trillion identical input rows.
 avg_runtime_sql = """
