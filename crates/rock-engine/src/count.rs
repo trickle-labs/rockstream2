@@ -393,7 +393,14 @@ impl<'a> CountEngine<'a> {
             budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
         }
-        let prepared = prepare(changes, self.schema, &self.indices, &self.input, budget)?;
+        let prepared = prepare(
+            changes,
+            self.schema,
+            &self.indices,
+            None,
+            &self.input,
+            budget,
+        )?;
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
