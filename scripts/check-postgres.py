@@ -24,11 +24,17 @@ for row in expected:
 sql = ['CREATE TEMP TABLE customers (customer_id bigint primary key, region text COLLATE "C" NOT NULL);',
        'CREATE TEMP TABLE orders (order_id bigint primary key, customer_id bigint NOT NULL, amount numeric(18,2) NOT NULL);']
 query = (root / 'fixtures' / 'w1g' / 'query.sql').read_text().strip().removesuffix(';')
+# Retain #275's W1-specific wrong-key control on the original SQL.
+wrong_key = query.replace('c.customer_id = o.customer_id', 'c.customer_id = o.order_id')
+if wrong_key == query:
+    raise ValueError('W1-G wrong-key control did not change the query')
 
 def check(cut):
     values = [f"('{r[1]}', {int(r[2])}::bigint, {int(r[3])}::numeric / 100)" for r in expected if int(r[0]) == cut]
     want = 'VALUES ' + ','.join(values) if values else 'SELECT NULL::text, NULL::bigint, NULL::numeric WHERE false'
     sql.append(f"DO $$ BEGIN IF EXISTS (({query}) EXCEPT ALL ({want})) OR EXISTS (({want}) EXCEPT ALL ({query})) THEN RAISE EXCEPTION 'W1-G cut {cut} mismatch'; END IF; END $$;")
+    if cut == 1:
+        sql.append(f"DO $$ BEGIN IF NOT EXISTS (({query}) EXCEPT ALL ({wrong_key})) AND NOT EXISTS (({wrong_key}) EXCEPT ALL ({query})) THEN RAISE EXCEPTION 'W1-G wrong-key control did not differ'; END IF; END $$;")
 
     sql.append(f"""SELECT '{cut}|' || COALESCE(string_agg(
         region || ':' || order_count::text || ':' || (revenue * 100)::bigint::text,
