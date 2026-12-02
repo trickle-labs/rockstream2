@@ -371,3 +371,82 @@ fn fallible_count_expression_respects_source_filter_and_retries() {
         BTreeMap::from([(two, -1), (four, 1)])
     );
 }
+
+#[test]
+fn count_cast_over_union_handles_null_rounding_and_overflow_retry() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let source_type = DecimalType::new(8, 2).unwrap();
+    let target_type = DecimalType::new(4, 1).unwrap();
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "v".into(),
+        data_type: LogicalType::Decimal(source_type),
+        nullable: true,
+    }])
+    .unwrap();
+    let row = |coefficient: Option<i128>| {
+        Row::new(
+            &schema,
+            vec![coefficient.map_or(Value::Null, |n| {
+                Value::Decimal(Decimal::new(source_type, n).unwrap())
+            })],
+        )
+        .unwrap()
+    };
+    let source = Plan::source(RelationId(1), schema.clone());
+    let union = Plan::union_all(source.clone(), source).unwrap();
+    let plan = Plan::count(
+        union,
+        vec![],
+        Some(Expr::CastDecimal {
+            field: FieldId(1),
+            target: target_type,
+        }),
+        FieldId(2),
+        "n".into(),
+    )
+    .unwrap();
+    let mut e = UnionCountEngine::new(&plan, limits()).unwrap();
+    let output = |n| Row::new(plan.schema(), vec![Value::BigInt(n)]).unwrap();
+    assert_eq!(bag(e.output()), BTreeMap::from([(output(0), 1)]));
+    // 1.25 and -1.25 exercise successful tie rounding; NULL is not counted.
+    let initial = vec![(row(Some(125)), 1), (row(Some(-125)), 1), (row(None), 1)];
+    assert_eq!(
+        bag(e
+            .apply_sources(Epoch(0), &[(RelationId(1), &initial)])
+            .unwrap()),
+        BTreeMap::from([(output(0), -1), (output(4), 1)])
+    );
+    let expected = BTreeMap::from([(output(4), 1)]);
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), initial)]),
+            ReferenceLimits {
+                rows: 1000,
+                bytes: 4_000_000,
+                work: 100_000_000
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    // 999.95 rounds beyond NUMERIC(4,1)'s maximum 999.9.
+    let overflow = vec![(row(Some(99995)), 1)];
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &overflow)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        bag(e.output()),
+        BTreeMap::from([(output(0), -1), (output(4), 1)])
+    );
+    let retry = vec![(row(Some(99994)), 1)];
+    assert_eq!(
+        bag(e
+            .apply_sources(Epoch(1), &[(RelationId(1), &retry)])
+            .unwrap()),
+        BTreeMap::from([(output(4), -1), (output(6), 1)])
+    );
+}
