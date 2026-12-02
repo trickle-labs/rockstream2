@@ -1,7 +1,7 @@
 //! Direct-source COUNT over complete single-source epochs.
 use crate::join::{
     Arrangement, Key, Prepared, RESULT_NODE, Stored, charge_probe, charge_result_probe, commit,
-    key_bytes, prepare,
+    key_accounting, key_bytes, prepare,
 };
 use crate::{
     AvgRow, Budget, Change, Error, Limits, clone_value, consolidate_with_representation,
@@ -938,9 +938,10 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
 }
 fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-    let bytes = key_bytes(key)?
+    let (allocated, numeric_count) = key_accounting(key)?;
+    let bytes = allocated
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
-        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(key)?))
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }

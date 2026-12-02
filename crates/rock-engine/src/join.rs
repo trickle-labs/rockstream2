@@ -688,11 +688,12 @@ fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Err
 
 pub(super) fn charge_result_probe(budget: &mut Budget, row: &Row) -> Result<(), Error> {
     budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-    let bytes = row
-        .allocated_bytes()
-        .ok_or(Error::ByteLimit)?
+    let (allocated, numeric_count) = row
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
+    let bytes = allocated
         .checked_add(size_of::<(Row, Stored)>() + size_of::<usize>())
-        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(row.values())?))
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
@@ -756,6 +757,20 @@ pub(super) fn key_bytes(key: &Key) -> Result<usize, Error> {
         },
     )
 }
+// Measure value backing and numeric comparisons in the same charged slice visit.
+pub(super) fn key_accounting(key: &Key) -> Result<(usize, usize), Error> {
+    let capacity = key
+        .capacity()
+        .checked_mul(size_of::<Value>())
+        .ok_or(Error::ByteLimit)?;
+    let (backing, count) =
+        rock_core::values_allocated_bytes_and_numeric_count(key).ok_or(Error::ByteLimit)?;
+    Ok((
+        capacity.checked_add(backing).ok_or(Error::ByteLimit)?,
+        count,
+    ))
+}
+
 fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
     budget.work(
         key.len()
@@ -763,15 +778,20 @@ fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )?;
+    let (key_bytes, key_numeric) = key_accounting(key)?;
+    let (row_bytes, row_numeric) = row
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
     budget.work(
-        key_bytes(key)?
-            .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
-            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
-            .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
-            .and_then(|x| x.checked_add(1))
+        key_bytes
+            .checked_add(row_bytes)
+            .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(key_numeric)?))
+            .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(row_numeric)?))
+            .and_then(|n| n.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )
 }
+
 pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
     budget.work(
         key.len()
@@ -779,12 +799,16 @@ pub(super) fn charge_probe(budget: &mut Budget, key: &Key, row: &Row) -> Result<
             .and_then(|n| n.checked_add(1))
             .ok_or(Error::WorkLimit)?,
     )?;
-    let bytes = key_bytes(key)?
-        .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
-        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(key)?))
-        .and_then(|x| x.checked_add(rock_core::numeric_comparison_work(row.values())?))
-        .and_then(|x| {
-            x.checked_add(
+    let (key_bytes, key_numeric) = key_accounting(key)?;
+    let (row_bytes, row_numeric) = row
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
+    let bytes = key_bytes
+        .checked_add(row_bytes)
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(key_numeric)?))
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(row_numeric)?))
+        .and_then(|n| {
+            n.checked_add(
                 size_of::<(Key, BTreeMap<Row, Stored>)>()
                     + size_of::<(Row, Stored)>()
                     + size_of::<usize>(),
