@@ -297,3 +297,93 @@ fn combined_state_admission_rejects_after_join_and_keeps_excluded_rows() {
         }
     }
 }
+
+#[test]
+fn projected_group_collisions_remain_correct_for_filtered_self_count() {
+    for right_filtered in [false, true] {
+        for different_keys in [false, true] {
+            let base = plan(right_filtered, different_keys, true, false);
+            let p = Plan::project(
+                base,
+                vec![Projection {
+                    id: FieldId(6),
+                    name: "n".into(),
+                    expr: Expr::Column(FieldId(5)),
+                }],
+            )
+            .unwrap();
+            let (a, b) = if different_keys {
+                ((Some(1), Some(2)), (Some(2), Some(1)))
+            } else {
+                ((Some(1), Some(1)), (Some(2), Some(1)))
+            };
+            let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+            assert!(e.output().is_empty());
+            let one = Row::new(p.schema(), vec![Value::BigInt(1)]).unwrap();
+            assert_eq!(
+                e.apply_self(Epoch(0), &vec![(row(a), 1), (row(b), 1)])
+                    .unwrap(),
+                &[(one.clone(), 2)]
+            );
+            let sources = Sources::from([(RelationId(1), vec![(row(a), 1), (row(b), 1)])]);
+            assert_eq!(
+                evaluate(
+                    &p,
+                    &sources,
+                    ReferenceLimits {
+                        rows: 10_000,
+                        bytes: 10_000_000,
+                        work: 100_000_000
+                    }
+                )
+                .unwrap(),
+                BTreeMap::from([(one, 2)])
+            );
+        }
+    }
+}
+
+#[test]
+fn filtered_self_count_rejects_nested_filter_projection_in_both_orders() {
+    let source = Plan::source(RelationId(1), schema());
+    let rename = |input| {
+        Plan::project(
+            input,
+            vec![
+                Projection {
+                    id: FieldId(3),
+                    name: "key".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(4),
+                    name: "value".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let predicate = |id| {
+        Expr::Greater(
+            Box::new(Expr::Column(FieldId(id))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        )
+    };
+    let inputs = [
+        Plan::filter(rename(source.clone()), predicate(4)).unwrap(),
+        rename(Plan::filter(source.clone(), predicate(2)).unwrap()),
+    ];
+    for input in inputs {
+        let joined =
+            Plan::inner_join(source.clone(), input, vec![(FieldId(1), FieldId(3))]).unwrap();
+        let p = Plan::count(joined, vec![], None, FieldId(5), "n".into()).unwrap();
+        assert!(matches!(
+            JoinCountEngine::new(&p, limits()),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
+}
