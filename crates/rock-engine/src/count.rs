@@ -129,10 +129,18 @@ impl<'a> CountEngine<'a> {
                 groups,
                 field,
             } if !allow_join => (input, groups, None, Some(*field)),
+            Node::AvgDecimal {
+                input,
+                groups,
+                field,
+            } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some();
-        let avg_mode = matches!(count_plan.node(), Node::AvgBigInt { .. });
+        let avg_mode = matches!(
+            count_plan.node(),
+            Node::AvgBigInt { .. } | Node::AvgDecimal { .. }
+        );
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
@@ -678,19 +686,39 @@ impl<'a> CountEngine<'a> {
         next: Epoch,
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
+        let decimal_mode = matches!(self.plan.node(), Node::AvgDecimal { .. });
+        let mut decimal_values: Vec<((Option<i64>, Value), (Option<i64>, Value))> = Vec::new();
+        if decimal_mode {
+            budget.reserve(&mut decimal_values, groups.len())?;
+        }
         let mut output_len = 0usize;
         for group in &mut groups {
             if group.total < i256::ZERO || group.count < 0 || i256::from(group.count) > group.total
             {
                 return Err(Error::InvalidMultiplicity);
             }
-            if self.avg_mode {
+            if self.avg_mode && !decimal_mode {
                 // Two passes each finalize the old and new value. Charge all four
                 // bounded finalizations before doing any of them.
                 budget.work(4 * crate::avg::FINALIZE_WORK)?;
             }
-            let old_value = self.output_values(group.old_total, group.old_count, group.old_sum)?;
-            let value = self.output_values(group.total, group.count, group.sum)?;
+            let (old_value, value) = if decimal_mode {
+                (
+                    (
+                        None,
+                        decimal_value(self.sum_scale, group.old_count, group.old_sum, budget)?,
+                    ),
+                    (
+                        None,
+                        decimal_value(self.sum_scale, group.count, group.sum, budget)?,
+                    ),
+                )
+            } else {
+                (
+                    self.output_values(group.old_total, group.old_count, group.old_sum)?,
+                    self.output_values(group.total, group.count, group.sum)?,
+                )
+            };
             if let (Value::Numeric(old), Value::Numeric(new)) = (&old_value.1, &value.1)
                 && (old.wide_coefficient().is_some() || new.wide_coefficient().is_some())
             {
@@ -704,6 +732,9 @@ impl<'a> CountEngine<'a> {
                     .checked_add(usize::from(old_visible))
                     .and_then(|n| n.checked_add(usize::from(new_visible)))
                     .ok_or(Error::OutputLimit)?;
+            }
+            if decimal_mode {
+                decimal_values.push((old_value, value));
             }
             charge_group(budget, &group.key)?;
             if group.old_total == i256::ZERO && group.total != i256::ZERO {
@@ -734,13 +765,18 @@ impl<'a> CountEngine<'a> {
         budget.reserve(&mut output, output_len)?;
         budget.work(groups.len())?;
         let mut output_bytes = 0usize;
+        let mut prepared_decimal = decimal_values.into_iter();
         for group in &groups {
-            let old_value = self
-                .output_values(group.old_total, group.old_count, group.old_sum)
-                .expect("prepared old aggregate");
-            let value = self
-                .output_values(group.total, group.count, group.sum)
-                .expect("prepared aggregate");
+            let (old_value, value) = if decimal_mode {
+                prepared_decimal.next().expect("prepared decimal aggregate")
+            } else {
+                (
+                    self.output_values(group.old_total, group.old_count, group.old_sum)
+                        .expect("prepared old aggregate"),
+                    self.output_values(group.total, group.count, group.sum)
+                        .expect("prepared aggregate"),
+                )
+            };
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
@@ -1003,6 +1039,15 @@ fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
         .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+}
+fn decimal_value(scale: i16, count: i128, sum: i256, budget: &mut Budget) -> Result<Value, Error> {
+    if count == 0 {
+        Ok(Value::Null)
+    } else {
+        Ok(Value::Numeric(crate::avg_decimal::finalize(
+            sum, count, scale, budget,
+        )?))
+    }
 }
 fn aggregate_value(
     sum_mode: bool,
