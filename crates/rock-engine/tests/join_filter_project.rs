@@ -1,6 +1,6 @@
 use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{Error, JoinCountEngine, JoinEngine, Limits};
+use rock_engine::{Error, JoinEngine, Limits};
 use std::collections::BTreeMap;
 
 fn schema(first: u64) -> Schema {
@@ -190,13 +190,7 @@ fn predicate_and_downstream_errors_are_atomic() {
     );
 }
 #[test]
-fn unsupported_shapes_and_count_composition_stay_rejected() {
-    let joined = plan();
-    let count = Plan::count(joined, vec![], None, FieldId(19), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&count, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+fn unsupported_projection_shape_is_rejected() {
     let original = Plan::source(RelationId(1), schema(1));
     let bad_project = Plan::project(
         filter(original, 2, 0),
@@ -215,6 +209,11 @@ fn unsupported_shapes_and_count_composition_stay_rejected() {
     .unwrap();
     assert!(matches!(
         JoinEngine::new(&join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let count = Plan::count(join, vec![], None, FieldId(19), "n".into()).unwrap();
+    assert!(matches!(
+        rock_engine::JoinCountEngine::new(&count, limits()),
         Err(Error::UnsupportedPlan)
     ));
 }
@@ -249,29 +248,130 @@ fn composed_input_limits_and_rejections_are_atomic() {
 }
 
 #[test]
-fn nested_input_filter_is_rejected_for_count() {
-    let renamed = rename(filter(Plan::source(RelationId(2), schema(3)), 4, 0), 3, 13);
-    let join = Plan::inner_join(
-        Plan::source(RelationId(1), schema(1)),
-        renamed,
-        vec![(FieldId(1), FieldId(13))],
+fn count_composed_distinct_inputs_emits_projected_group_bags() {
+    let join = plan();
+    let count = Plan::count(join, vec![FieldId(11)], None, FieldId(19), "n".into()).unwrap();
+    let p = Plan::project(
+        count,
+        vec![Projection {
+            id: FieldId(20),
+            name: "count".into(),
+            expr: Expr::Column(FieldId(19)),
+        }],
     )
     .unwrap();
-    let count = Plan::count(join, vec![], None, FieldId(19), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&count, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
-    let filtered = filter(rename(Plan::source(RelationId(1), schema(1)), 1, 11), 12, 0);
-    let join = Plan::inner_join(
-        filtered,
-        Plan::source(RelationId(2), schema(3)),
-        vec![(FieldId(11), FieldId(3))],
-    )
-    .unwrap();
-    let count = Plan::count(join, vec![], None, FieldId(19), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&count, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let (ls, rs) = (schema(1), schema(3));
+    let (a, b, excluded) = (
+        row(&ls, 1, Some(2)),
+        row(&ls, 2, Some(2)),
+        row(&ls, 1, Some(-2)),
+    );
+    let (x, y) = (row(&rs, 1, Some(3)), row(&rs, 2, Some(3)));
+    let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+    let cuts = [
+        (
+            vec![(a.clone(), 1), (b.clone(), 1), (excluded.clone(), 1)],
+            vec![(x.clone(), 2), (y.clone(), 2)],
+            vec![(out(2), 2)],
+        ),
+        (
+            vec![(excluded.clone(), -1)],
+            vec![(x.clone(), -1)],
+            vec![(out(1), 1), (out(2), 1)],
+        ),
+        (vec![(a, -1), (b, -1)], vec![(x, -1), (y, -2)], vec![]),
+    ];
+    let mut e = rock_engine::JoinCountEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty());
+    let (mut left, mut right, mut actual) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    for (epoch, (lc, rc, expected)) in cuts.into_iter().enumerate() {
+        add(&mut actual, e.apply(Epoch(epoch as u64), &lc, &rc).unwrap());
+        add(&mut left, &lc);
+        add(&mut right, &rc);
+        let sources = Sources::from([
+            (
+                RelationId(1),
+                left.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+            ),
+            (
+                RelationId(2),
+                right.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+            ),
+        ]);
+        assert_eq!(actual, expected.into_iter().collect());
+        assert_eq!(
+            evaluate(
+                &p,
+                &sources,
+                ReferenceLimits {
+                    rows: 10_000,
+                    bytes: 10_000_000,
+                    work: 100_000_000
+                }
+            )
+            .unwrap(),
+            actual
+        );
+    }
+    assert_eq!(
+        e.apply(Epoch(3), &vec![(excluded, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(3));
+    assert!(e.apply(Epoch(3), &vec![], &vec![]).unwrap().is_empty());
+}
+
+#[test]
+fn count_composed_distinct_state_limit_rolls_back_and_retries() {
+    let p = Plan::count(plan(), vec![FieldId(11)], None, FieldId(19), "n".into()).unwrap();
+    let mut bound = limits();
+    bound.state_rows = 2;
+    let mut e = rock_engine::JoinCountEngine::new(&p, bound).unwrap();
+    let a = row(&schema(1), 1, Some(2));
+    let b = row(&schema(3), 1, Some(3));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b, 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert!(e.output().is_empty());
+    assert!(
+        e.apply(Epoch(0), &vec![(a, 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn count_composed_distinct_work_and_byte_limits_retry() {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let p = Plan::count(plan(), vec![FieldId(11)], None, FieldId(19), "n".into()).unwrap();
+        let a = row(&schema(1), 1, Some(2));
+        let b = row(&schema(3), 1, Some(3));
+        for bytes_limit in [false, true] {
+            let mut bound = limits();
+            if bytes_limit {
+                bound.bytes = 10_000;
+            } else {
+                bound.work = 4_000_000;
+            }
+            let mut e = rock_engine::JoinCountEngine::new(&p, bound).unwrap();
+            let expected = if bytes_limit {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            };
+            assert_eq!(
+                e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)]),
+                Err(expected)
+            );
+            assert_eq!(e.epoch(), Epoch(0));
+            assert!(e.output().is_empty());
+            assert!(
+                e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
 }
