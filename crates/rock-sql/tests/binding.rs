@@ -62,6 +62,8 @@ fn sql_binds_to_expected_bag_with_nulls_and_duplicates() {
 fn errors_and_unsupported_clauses_are_not_erased() {
     for sql in [
         "SELECT DISTINCT region FROM orders",
+        "SELECT region FROM orders UNION ALL SELECT region FROM orders",
+        "SELECT SUM(amount) FROM orders UNION ALL SELECT SUM(amount) FROM orders",
         "SELECT region FROM orders LIMIT 1",
         "SELECT region FROM orders FOR UPDATE",
         "SELECT region FROM orders TABLESAMPLE SYSTEM (50)",
