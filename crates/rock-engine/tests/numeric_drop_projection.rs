@@ -94,6 +94,44 @@ fn scale_replacement_is_unobservable_after_numeric_column_is_dropped() {
 }
 
 #[test]
+fn unobservable_mixed_representations_survive_partial_retractions() {
+    let schema = schema(false);
+    let plan = dropped_plan(&schema);
+    let output = Row::new(plan.schema(), vec![Value::BigInt(7)]).unwrap();
+    let mut engine = Engine::new(&plan, limits(usize::MAX / 4)).unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(source(&schema, 10, 1), 2), (source(&schema, 100, 2), 3)]
+            )
+            .unwrap(),
+        &[(output.clone(), 5)]
+    );
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(1),
+                RelationId(1),
+                &vec![(source(&schema, 1_000, 3), -2)]
+            )
+            .unwrap(),
+        &[(output.clone(), -2)]
+    );
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(2),
+                RelationId(1),
+                &vec![(source(&schema, 100, 2), -2), (source(&schema, 10, 1), -1)]
+            )
+            .unwrap(),
+        &[(output, -3)]
+    );
+}
+
+#[test]
 fn scale_replacement_of_dropped_numeric_is_unobservable_with_other_numeric_output() {
     let schema = schema(true);
     let plan = Plan::project(
@@ -302,6 +340,40 @@ fn numeric_observation_work_rejection_preserves_epoch_and_state() {
             &vec![(source(&schema, 10, 1), -1), (source(&schema, 100, 2), 1)]
         ),
         Err(Error::WorkLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(source(&schema, 10, 1), -1)])
+            .unwrap(),
+        &[(output, -1)]
+    );
+}
+
+#[test]
+fn numeric_observation_byte_rejection_preserves_epoch_and_state() {
+    if !cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        return;
+    }
+    let schema = schema(false);
+    let plan = dropped_plan(&schema);
+    let output = Row::new(plan.schema(), vec![Value::BigInt(7)]).unwrap();
+    let mut bounded = limits(usize::MAX / 4);
+    bounded.bytes = 3_300;
+    let mut engine = Engine::new(&plan, bounded).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(source(&schema, 10, 1), 1)])
+            .unwrap(),
+        &[(output.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(source(&schema, 10, 1), -1), (source(&schema, 100, 2), 1)]
+        ),
+        Err(Error::ByteLimit)
     );
     assert_eq!(engine.epoch(), Epoch(1));
     assert_eq!(
