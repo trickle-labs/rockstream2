@@ -273,3 +273,97 @@ fn invalid_source_multiplicity_precedes_other_class_collision() {
         ("3.0".into(), 1)
     );
 }
+
+#[test]
+fn finite_value_classes_match_enumerated_survivors() {
+    use rock_engine::Error;
+    let schema = schema();
+    let plan = Plan::source(RelationId(1), schema.clone());
+    let variant = |repr| match repr {
+        0 => row(&schema, 10, 1),
+        _ => row(&schema, 100, 2),
+    };
+    let label = |repr| if repr == 0 { "1.0" } else { "1.00" };
+    for old_repr in 0..2 {
+        for old in 0i64..=2 {
+            for p0 in 0i64..=2 {
+                for p1 in 0i64..=2 {
+                    for n0 in 0i64..=2 {
+                        for n1 in 0i64..=2 {
+                            let mut engine = Engine::new(&plan, limits()).unwrap();
+                            let initial = if old == 0 {
+                                vec![]
+                            } else {
+                                vec![(variant(old_repr), old)]
+                            };
+                            engine.apply(Epoch(0), RelationId(1), &initial).unwrap();
+                            let mut available = [p0, p1];
+                            available[old_repr] += old;
+                            let total = available[0] + available[1] - n0 - n1;
+                            // Negative representations do not select which equal value is removed.
+                            let mut survivors = Vec::new();
+                            if total >= 0 {
+                                for a in 0..=available[0] {
+                                    for b in 0..=available[1] {
+                                        if a + b == total {
+                                            survivors.push((a, b));
+                                        }
+                                    }
+                                }
+                            }
+                            let expected = if total < 0 {
+                                Err(Error::InvalidMultiplicity)
+                            } else if survivors.len() != 1
+                                || (survivors[0].0 > 0 && survivors[0].1 > 0)
+                            {
+                                Err(Error::RepresentationCollision)
+                            } else {
+                                Ok(survivors[0])
+                            };
+                            let mut changes = Vec::new();
+                            for (repr, weight) in [(0, p0), (1, p1), (0, -n0), (1, -n1)] {
+                                if weight != 0 {
+                                    changes.push((variant(repr), weight));
+                                }
+                            }
+                            let actual = engine.apply(Epoch(1), RelationId(1), &changes);
+                            match expected {
+                                Err(error) => assert_eq!(
+                                    actual.unwrap_err(),
+                                    error,
+                                    "old={old_repr}:{old} p={p0},{p1} n={n0},{n1}"
+                                ),
+                                Ok((a, b)) => {
+                                    let final_count = a + b;
+                                    let want = if final_count == 0 {
+                                        if old > 0 {
+                                            vec![(label(old_repr).to_string(), -old)]
+                                        } else {
+                                            vec![]
+                                        }
+                                    } else if final_count == old {
+                                        vec![]
+                                    } else {
+                                        vec![(
+                                            label(usize::from(a == 0)).to_string(),
+                                            final_count - old,
+                                        )]
+                                    };
+                                    let got: Vec<_> = actual
+                                        .unwrap()
+                                        .iter()
+                                        .map(|(row, weight)| (representation(row), *weight))
+                                        .collect();
+                                    assert_eq!(
+                                        got, want,
+                                        "old={old_repr}:{old} p={p0},{p1} n={n0},{n1}"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
