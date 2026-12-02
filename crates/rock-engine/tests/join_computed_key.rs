@@ -385,6 +385,11 @@ fn computed_keys_with_filtered_inputs_stay_rejected_in_both_roles_and_orders() {
                 matches!(JoinEngine::new(&p, limits()), Err(Error::UnsupportedPlan)),
                 "computed_left={computed_left} kind={kind}"
             );
+            let count = Plan::count(p, vec![], None, FieldId(30), "n".into()).unwrap();
+            assert!(matches!(
+                JoinCountEngine::new(&count, limits()),
+                Err(Error::UnsupportedPlan)
+            ));
         }
     }
 }
