@@ -131,7 +131,7 @@ fn cuts() -> Vec<String> {
         .unwrap();
         assert_eq!(observed, rows, "incremental mismatch at cut {cut}");
         let mut output = Vec::new();
-        for (row, weight) in rows {
+        for (row, weight) in &observed {
             let [
                 Value::Text(region),
                 Value::BigInt(count),
@@ -140,7 +140,7 @@ fn cuts() -> Vec<String> {
             else {
                 panic!("unexpected W1-G output")
             };
-            assert_eq!(weight, 1);
+            assert_eq!(*weight, 1);
             assert_eq!(sum.scale(), 2);
             output.push(format!(
                 "{region}:{count}:{}",
