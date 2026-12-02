@@ -330,3 +330,45 @@ fn later_matching_input_does_not_revive_excluded_row() {
             .is_empty()
     );
 }
+
+#[test]
+fn excluded_matches_do_not_overflow_the_filtered_join() {
+    let ls = schema(1, 2);
+    let rs = schema(3, 4);
+    let plan = Plan::inner_join(
+        filter(ls.clone(), 1, 2, 0),
+        Plan::source(RelationId(2), rs.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let excluded = row(&ls, 1, Some(-1));
+    let right = row(&rs, 1, Some(1));
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    assert!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(excluded.clone(), i64::MAX)],
+                &vec![(right.clone(), i64::MAX)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    let sources = Sources::from([
+        (RelationId(1), vec![(excluded, i64::MAX)]),
+        (RelationId(2), vec![(right, i64::MAX)]),
+    ]);
+    assert!(
+        evaluate(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                rows: 10000,
+                bytes: 10_000_000,
+                work: 100_000_000
+            }
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
