@@ -98,3 +98,7 @@ test = true
 [[example]]
 name = "avg_decimal_reference"
 test = true
+
+[[example]]
+name = "avg_decimal_sql"
+test = true

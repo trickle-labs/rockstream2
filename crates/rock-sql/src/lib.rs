@@ -339,15 +339,21 @@ fn bind_aggregate(
     plan = match (count_arg, sum_field, avg_field, sum_type) {
         (Some(arg), None, None, _) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
         (None, None, Some(id), _) if direct_source && matches!(plan.node(), Node::Source(_)) => {
-            if !plan
+            match plan
                 .schema()
                 .fields()
                 .iter()
-                .any(|field| field.id == id && field.data_type == LogicalType::BigInt)
+                .find(|field| field.id == id)
+                .map(|field| field.data_type)
             {
-                return Err(BindError::Unsupported);
+                Some(LogicalType::BigInt) => {
+                    Plan::avg_bigint(plan, group_ids, id, count_id, "avg".into())
+                }
+                Some(LogicalType::Decimal(_)) => {
+                    Plan::avg_decimal(plan, group_ids, id, count_id, "avg".into())
+                }
+                _ => return Err(BindError::Unsupported),
             }
-            Plan::avg_bigint(plan, group_ids, id, count_id, "avg".into())
         }
         (None, Some(id), None, Some(LogicalType::Decimal(_))) if direct_source => {
             Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
