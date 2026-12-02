@@ -624,3 +624,112 @@ fn filtered_self_join_count_expression_masks_overflow_and_retries_one_epoch() {
         &[(group(6), -1)]
     );
 }
+
+#[test]
+fn filtered_self_join_expression_uses_distinct_key_arrangements() {
+    use rock_algebra::Projection;
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "left_key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "right_key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "enabled".into(),
+            data_type: LogicalType::Boolean,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(4),
+            name: "score".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let source = Plan::source(RelationId(9), input.clone());
+    let alias = Plan::project(
+        source.clone(),
+        (1..=4)
+            .map(|id| Projection {
+                id: FieldId(id + 4),
+                name: format!("r{id}"),
+                expr: Expr::Column(FieldId(id)),
+            })
+            .collect(),
+    )
+    .unwrap();
+    let join = Plan::inner_join(source, alias, vec![(FieldId(1), FieldId(6))]).unwrap();
+    let filtered = Plan::filter(join, Expr::Column(FieldId(7))).unwrap();
+    let plan = Plan::count(
+        filtered,
+        vec![FieldId(1)],
+        Some(Expr::Add(
+            Box::new(Expr::Column(FieldId(8))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(1),
+                data_type: LogicalType::BigInt,
+            }),
+        )),
+        FieldId(9),
+        "n".into(),
+    )
+    .unwrap();
+    let row = |a, b, enabled, score| {
+        Row::new(
+            &input,
+            vec![
+                Value::BigInt(a),
+                Value::BigInt(b),
+                Value::Boolean(enabled),
+                Value::BigInt(score),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, disabled_max, enabled_max, enabled_six) = (
+        row(1, 2, true, 4),
+        row(2, 1, false, i64::MAX),
+        row(2, 1, true, i64::MAX),
+        row(2, 1, true, 6),
+    );
+    let group = |key| Row::new(plan.schema(), vec![Value::BigInt(key), Value::BigInt(1)]).unwrap();
+    let mut e = JoinCountEngine::new(&plan, limits()).unwrap();
+    assert!(e.output().is_empty());
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), 1), (disabled_max.clone(), 1)])
+            .unwrap(),
+        &[(group(2), 1)]
+    );
+    let previous = e.output().to_vec();
+    assert_eq!(
+        e.apply_self(
+            Epoch(1),
+            &vec![(disabled_max.clone(), -1), (enabled_max, 1)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), previous);
+    assert_eq!(
+        e.apply_self(
+            Epoch(1),
+            &vec![(disabled_max, -1), (enabled_six.clone(), 1)]
+        )
+        .unwrap(),
+        &[(group(1), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(2), &vec![(a, -1), (enabled_six, -1)])
+            .unwrap(),
+        &[(group(1), -1), (group(2), -1)]
+    );
+}
