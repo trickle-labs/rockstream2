@@ -3,9 +3,10 @@
 use rock_algebra::{Expr, Node, Plan, PlanError, Projection};
 use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
-    BinaryOperator, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
-    GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectFlavor,
-    SelectItem, SetExpr, Statement, TableFactor, UnaryOperator, Value as SqlValue,
+    BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr as SqlExpr, Function, FunctionArg,
+    FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
+    ObjectNamePart, Query, Select, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor,
+    UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -203,6 +204,7 @@ fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
         SqlExpr::Identifier(name) => ident(name),
         SqlExpr::CompoundIdentifier(names) if names.len() == 2 => ident(&names[1]),
         SqlExpr::Nested(inner) => output_name(inner),
+        SqlExpr::Cast { expr, .. } => output_name(expr),
         SqlExpr::Function(function) if is_count_name(function)? => Ok("count".into()),
         SqlExpr::Function(function) if is_sum_name(function)? => Ok("sum".into()),
         SqlExpr::Function(function) if is_avg_name(function)? => Ok("avg".into()),
@@ -490,6 +492,39 @@ fn expression(
             ))
         }
         SqlExpr::Nested(inner) => expression(inner, schema, qualifier),
+        SqlExpr::Cast {
+            kind,
+            expr,
+            data_type,
+            format,
+        } => {
+            if !matches!(kind, CastKind::Cast | CastKind::DoubleColon) || format.is_some() {
+                return Err(BindError::Unsupported);
+            }
+            let info = match data_type {
+                DataType::Decimal(info) | DataType::Numeric(info) => info,
+                _ => return Err(BindError::Unsupported),
+            };
+            let ExactNumberInfo::PrecisionAndScale(precision, scale) = info else {
+                return Err(BindError::Unsupported);
+            };
+            let target = rock_core::decimal::DecimalType::new(
+                u8::try_from(*precision).map_err(|_| BindError::Unsupported)?,
+                i16::try_from(*scale).map_err(|_| BindError::Unsupported)?,
+            )
+            .map_err(|_| BindError::Unsupported)?;
+            let (source, source_type) = expression(expr, schema, qualifier)?;
+            let Expr::Column(field) = source else {
+                return Err(BindError::Unsupported);
+            };
+            if !matches!(source_type, Some(LogicalType::Decimal(_))) {
+                return Err(BindError::Unsupported);
+            }
+            Ok((
+                Expr::CastDecimal { field, target },
+                Some(LogicalType::Decimal(target)),
+            ))
+        }
         SqlExpr::BinaryOp { left, op, right } => {
             let (left, left_type) = expression(left, schema, qualifier)?;
             let (right, right_type) = expression(right, schema, qualifier)?;
@@ -619,6 +654,7 @@ fn join_expression(
     schema: &Schema,
 ) -> Result<(Expr, Option<LogicalType>), BindError> {
     match expr {
+        SqlExpr::Cast { .. } => Err(BindError::Unsupported),
         SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
             let column = join_column(expr, columns)?;
             Ok((Expr::Column(column.id), Some(column.data_type)))

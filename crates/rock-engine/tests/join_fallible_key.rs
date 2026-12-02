@@ -482,3 +482,148 @@ fn resource_exhaustion_may_precede_invalid_source_and_is_atomic() {
         assert!(engine.apply(Epoch(0), &vec![], &vec![]).unwrap().is_empty());
     }
 }
+
+#[test]
+fn cast_greater_computed_key_is_fallible_and_obeys_filter_order() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let source_ty = DecimalType::new(8, 2).unwrap();
+    let target_ty = DecimalType::new(4, 1).unwrap();
+    let left_schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(source_ty),
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "threshold".into(),
+            data_type: LogicalType::Decimal(target_ty),
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "flag".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let right_schema = Schema::new(vec![Field {
+        id: FieldId(10),
+        name: "k".into(),
+        data_type: LogicalType::Boolean,
+        nullable: false,
+    }])
+    .unwrap();
+    let left_row = |v, flag| {
+        Row::new(
+            &left_schema,
+            vec![
+                Value::Decimal(Decimal::new(source_ty, v).unwrap()),
+                Value::Decimal(Decimal::new(target_ty, 12).unwrap()),
+                Value::BigInt(flag),
+            ],
+        )
+        .unwrap()
+    };
+    let right_row = Row::new(&right_schema, vec![Value::Boolean(true)]).unwrap();
+    let predicate = || Expr::Greater(Box::new(Expr::Column(FieldId(3))), Box::new(lit(0)));
+    let project = |input| {
+        Plan::project(
+            input,
+            vec![
+                Projection {
+                    id: FieldId(1),
+                    name: "v".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(2),
+                    name: "threshold".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+                Projection {
+                    id: FieldId(3),
+                    name: "flag".into(),
+                    expr: Expr::Column(FieldId(3)),
+                },
+                Projection {
+                    id: FieldId(4),
+                    name: "k".into(),
+                    expr: Expr::Greater(
+                        Box::new(Expr::CastDecimal {
+                            field: FieldId(1),
+                            target: target_ty,
+                        }),
+                        Box::new(Expr::Column(FieldId(2))),
+                    ),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    for filter_first in [true, false] {
+        let src = Plan::source(RelationId(1), left_schema.clone());
+        let left = if filter_first {
+            project(Plan::filter(src, predicate()).unwrap())
+        } else {
+            Plan::filter(project(src), predicate()).unwrap()
+        };
+        let plan = Plan::inner_join(
+            left,
+            Plan::source(RelationId(2), right_schema.clone()),
+            vec![(FieldId(4), FieldId(10))],
+        )
+        .unwrap();
+        let mut e = JoinEngine::new(&plan, limits()).unwrap();
+        let bad = left_row(99995, 1);
+        assert_eq!(
+            e.apply(
+                Epoch(0),
+                &vec![(bad.clone(), 1)],
+                &vec![(right_row.clone(), -1)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(e.epoch(), Epoch(0));
+        assert_eq!(
+            e.apply(Epoch(0), &vec![(bad, 1)], &vec![]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(e.epoch(), Epoch(0));
+        let masked = left_row(99995, 0);
+        if filter_first {
+            assert!(
+                e.apply(Epoch(0), &vec![(masked.clone(), 1)], &vec![])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                e.apply(Epoch(1), &vec![(masked.clone(), -2)], &vec![]),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert!(
+                e.apply(Epoch(1), &vec![(masked, -1)], &vec![])
+                    .unwrap()
+                    .is_empty()
+            );
+        } else {
+            assert_eq!(
+                e.apply(Epoch(0), &vec![(masked, 1)], &vec![]),
+                Err(Error::Overflow)
+            );
+        }
+        let epoch = e.epoch();
+        assert_eq!(
+            e.apply(
+                epoch,
+                &vec![(left_row(125, 1), 1)],
+                &vec![(right_row.clone(), 1)]
+            )
+            .unwrap()
+            .len(),
+            1
+        );
+    }
+}

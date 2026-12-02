@@ -48,6 +48,10 @@ name = "avg_bigint_reference"
 test = true
 
 [[example]]
+name = "decimal_cast_postgres"
+test = true
+
+[[example]]
 name = "decimal_equality"
 test = true
 
