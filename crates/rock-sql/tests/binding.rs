@@ -1000,3 +1000,80 @@ fn distinct_union_catalog_reuses_aliases_and_widens_nullability() {
         .is_err()
     );
 }
+
+#[test]
+fn two_relation_catalog_prechecks_schema_backing_before_cloning() {
+    use rock_sql::{Relation, bind_relations};
+    let mut oversized_name = String::with_capacity(70_000);
+    oversized_name.push('b');
+    let oversized = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: oversized_name,
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    assert!(oversized.allocated_bytes().unwrap() > 65_536);
+    let normal = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "a".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let catalog = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &normal,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &oversized,
+        },
+    ];
+    // Admission checks the complete supplied catalog, even an unused schema.
+    assert_eq!(
+        bind_relations("SELECT a FROM l", &catalog),
+        Err(BindError::ResourceLimit)
+    );
+    assert_eq!(
+        bind_relations("SELECT a FROM l UNION ALL SELECT b FROM r", &catalog),
+        Err(BindError::ResourceLimit)
+    );
+    // Single-source binding also rejects oversized backing before its source clone.
+    assert_eq!(
+        bind("SELECT b FROM r", "r", RelationId(2), oversized),
+        Err(BindError::ResourceLimit)
+    );
+    let mut bounded_name = String::with_capacity(64_000);
+    bounded_name.push('b');
+    let bounded = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: bounded_name,
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    assert!(bounded.allocated_bytes().unwrap() <= 65_536);
+    let bounded_catalog = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &normal,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &bounded,
+        },
+    ];
+    assert!(
+        bind_relations(
+            "SELECT a FROM l UNION ALL SELECT b FROM r",
+            &bounded_catalog
+        )
+        .is_ok()
+    );
+}

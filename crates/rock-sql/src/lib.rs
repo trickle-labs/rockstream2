@@ -51,10 +51,23 @@ pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, Bin
     {
         return Err(BindError::Unsupported);
     }
+    let mut schema_bytes = 0usize;
+    let mut largest_schema = 0usize;
     for relation in relations {
         if relation.schema.fields().len() > 4096 {
             return Err(BindError::ResourceLimit);
         }
+        let bytes = relation
+            .schema
+            .allocated_bytes()
+            .ok_or(BindError::ResourceLimit)?;
+        if bytes > 65_536 {
+            return Err(BindError::ResourceLimit);
+        }
+        schema_bytes = schema_bytes
+            .checked_add(bytes)
+            .ok_or(BindError::ResourceLimit)?;
+        largest_schema = largest_schema.max(bytes);
         if relation
             .schema
             .fields()
@@ -63,6 +76,14 @@ pub fn bind_relations(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, Bin
         {
             return Err(BindError::Unsupported);
         }
+    }
+    // Two branches can clone either two different schemas or the same schema twice.
+    if schema_bytes > 131_072
+        || largest_schema
+            .checked_mul(2)
+            .is_none_or(|bytes| bytes > 131_072)
+    {
+        return Err(BindError::ResourceLimit);
     }
     match body {
         SetExpr::Select(select) => bind_select(select_parts(*select)?, relations, true),
