@@ -134,8 +134,8 @@ impl<'a> JoinEngine<'a> {
             )?;
             let left_key = field_index(left.schema(), l);
             let right_key = field_index(right.schema(), r);
-            if !key_admitted(left, left_key, left_schema)
-                || !key_admitted(right, right_key, right_schema)
+            if !key_admitted(left, left_key, left_schema, &mut budget)?
+                || !key_admitted(right, right_key, right_schema, &mut budget)?
             {
                 return Err(Error::UnsupportedPlan);
             }
@@ -665,20 +665,41 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .expect("validated key")
 }
 
-// Column > BIGINT literal is total for a validated row, including NULL.
+// Expressions without Add are semantically total for validated inputs.
 // Fallible computed keys need an independent source-identity validation path.
-fn key_admitted(plan: &Plan, index: usize, source: &Schema) -> bool {
+fn key_admitted(
+    plan: &Plan,
+    index: usize,
+    source: &Schema,
+    budget: &mut Budget,
+) -> Result<bool, Error> {
     if index < source.fields().len() {
-        return true;
+        return Ok(true);
     }
     let Node::Project { input, expressions } = plan.node() else {
-        return false;
+        return Ok(false);
     };
-    matches!(input.node(), Node::Source(_))
-        && matches!(expressions.get(index).map(|p| &p.expr),
-            Some(Expr::Greater(left, right))
-                if matches!(left.as_ref(), Expr::Column(_))
-                    && matches!(right.as_ref(), Expr::Literal { value: Value::BigInt(_), data_type: rock_core::LogicalType::BigInt }))
+    if !matches!(input.node(), Node::Source(_)) {
+        return Ok(false);
+    }
+    match expressions.get(index) {
+        Some(projection) => total_key(&projection.expr, budget, 0),
+        None => Ok(false),
+    }
+}
+
+fn total_key(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<bool, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
+    budget.work(1)?;
+    match expr {
+        Expr::Column(_) | Expr::Literal { .. } => Ok(true),
+        Expr::Equal(left, right) | Expr::Greater(left, right) => {
+            Ok(total_key(left, budget, depth + 1)? && total_key(right, budget, depth + 1)?)
+        }
+        Expr::Add(..) => Ok(false),
+    }
 }
 fn has_null(key: &Key) -> bool {
     key.contains(&Value::Null)

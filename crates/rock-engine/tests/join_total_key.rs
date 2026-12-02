@@ -1,0 +1,260 @@
+//! Total appended scalar expressions as typed join keys.
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_engine::{Error, JoinEngine, Limits};
+use std::collections::BTreeMap;
+fn schema(id: u64) -> Schema {
+    Schema::new(vec![
+        Field {
+            id: FieldId(id),
+            name: "n".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(id + 1),
+            name: "text".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: true,
+        },
+    ])
+    .unwrap()
+}
+fn row(s: &Schema, n: Option<i64>, t: Option<&str>) -> Row {
+    Row::new(
+        s,
+        vec![
+            n.map_or(Value::Null, Value::BigInt),
+            t.map_or(Value::Null, |v| Value::Text(v.into())),
+        ],
+    )
+    .unwrap()
+}
+fn lit(n: i64) -> Expr {
+    Expr::Literal {
+        value: Value::BigInt(n),
+        data_type: LogicalType::BigInt,
+    }
+}
+fn project(relation: u64, id: u64, out: u64, expr: Expr) -> Plan {
+    Plan::project(
+        Plan::source(RelationId(relation), schema(id)),
+        vec![
+            Projection {
+                id: FieldId(out),
+                name: "n".into(),
+                expr: Expr::Column(FieldId(id)),
+            },
+            Projection {
+                id: FieldId(out + 1),
+                name: "t".into(),
+                expr: Expr::Column(FieldId(id + 1)),
+            },
+            Projection {
+                id: FieldId(out + 2),
+                name: "k".into(),
+                expr,
+            },
+        ],
+    )
+    .unwrap()
+}
+fn limits() -> Limits {
+    Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 64,
+        bytes: 10_000_000,
+        work: 100_000_000,
+    }
+}
+#[test]
+fn appended_text_columns_preserve_backing_and_raw_identity() {
+    let (ls, rs) = (schema(1), schema(3));
+    let left = project(1, 1, 11, Expr::Column(FieldId(2)));
+    let right = project(2, 3, 21, Expr::Column(FieldId(4)));
+    let p = Plan::inner_join(left, right, vec![(FieldId(13), FieldId(23))]).unwrap();
+    let (a, b, n, r) = (
+        row(&ls, Some(1), Some("shared")),
+        row(&ls, Some(2), Some("shared")),
+        row(&ls, Some(3), None),
+        row(&rs, Some(4), Some("shared")),
+    );
+    let joined = |l: &Row| {
+        let mut v = l.values().to_vec();
+        v.push(Value::Text("shared".into()));
+        v.extend_from_slice(r.values());
+        v.push(Value::Text("shared".into()));
+        Row::new(p.schema(), v).unwrap()
+    };
+    let expected = BTreeMap::from([(joined(&a), 6), (joined(&b), 3)]);
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    let lc = vec![(a.clone(), 2), (b.clone(), 1), (n, 1)];
+    let rc = vec![(r, 3)];
+    let actual: BTreeMap<_, _> = e
+        .apply(Epoch(0), &lc, &rc)
+        .unwrap()
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), lc), (RelationId(2), rc)]),
+            ReferenceLimits {
+                rows: 10_000,
+                bytes: 10_000_000,
+                work: 100_000_000
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    let absent = row(&ls, Some(99), Some("shared"));
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(absent, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(e.apply(Epoch(1), &vec![], &vec![]).unwrap().is_empty());
+}
+#[test]
+fn nested_equality_and_literal_keys_are_total_with_nulls() {
+    let expression = |id| {
+        Expr::Equal(
+            Box::new(Expr::Greater(
+                Box::new(Expr::Column(FieldId(id))),
+                Box::new(lit(0)),
+            )),
+            Box::new(Expr::Equal(
+                Box::new(Expr::Column(FieldId(id + 1))),
+                Box::new(Expr::Literal {
+                    value: Value::Text("yes".into()),
+                    data_type: LogicalType::BinaryUtf8V1,
+                }),
+            )),
+        )
+    };
+    let p = Plan::inner_join(
+        project(1, 1, 11, expression(1)),
+        project(
+            2,
+            3,
+            21,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                data_type: LogicalType::Boolean,
+            },
+        ),
+        vec![(FieldId(13), FieldId(23))],
+    )
+    .unwrap();
+    let (ls, rs) = (schema(1), schema(3));
+    let a = row(&ls, Some(1), Some("yes"));
+    let no = row(&ls, Some(1), Some("no"));
+    let null = row(&ls, None, Some("yes"));
+    let r = row(&rs, Some(4), Some("other"));
+    let expected = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::Text("yes".into()),
+            Value::Boolean(true),
+            Value::BigInt(4),
+            Value::Text("other".into()),
+            Value::Boolean(true),
+        ],
+    )
+    .unwrap();
+    let lc = vec![(a, 2), (no, 1), (null, 1)];
+    let rc = vec![(r, 3)];
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &lc, &rc).unwrap(),
+        &[(expected.clone(), 6)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), lc), (RelationId(2), rc)]),
+            ReferenceLimits {
+                rows: 10_000,
+                bytes: 10_000_000,
+                work: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected, 6)])
+    );
+}
+#[test]
+fn arithmetic_nested_in_a_key_remains_unsupported() {
+    let expr = Expr::Equal(
+        Box::new(Expr::Add(
+            Box::new(Expr::Column(FieldId(1))),
+            Box::new(lit(1)),
+        )),
+        Box::new(lit(0)),
+    );
+    let p = Plan::inner_join(
+        project(1, 1, 11, expr),
+        project(
+            2,
+            3,
+            21,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                data_type: LogicalType::Boolean,
+            },
+        ),
+        vec![(FieldId(13), FieldId(23))],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn bigint_literal_keys_and_null_literal_keys_follow_sql_null_rules() {
+    let right = || Plan::source(RelationId(2), schema(3));
+    let make = |value| {
+        Plan::inner_join(
+            project(
+                1,
+                1,
+                11,
+                Expr::Literal {
+                    value,
+                    data_type: LogicalType::BigInt,
+                },
+            ),
+            right(),
+            vec![(FieldId(13), FieldId(3))],
+        )
+        .unwrap()
+    };
+    let a = row(&schema(1), Some(9), None);
+    let b = row(&schema(3), Some(7), Some("x"));
+    for (value, expected_weight) in [(Value::BigInt(7), 6), (Value::Null, 0)] {
+        let p = make(value);
+        let mut e = JoinEngine::new(&p, limits()).unwrap();
+        let lc = vec![(a.clone(), 2)];
+        let rc = vec![(b.clone(), 3)];
+        let out = e.apply(Epoch(0), &lc, &rc).unwrap();
+        assert_eq!(out.iter().map(|(_, w)| w).sum::<i64>(), expected_weight);
+        let expected = evaluate(
+            &p,
+            &Sources::from([(RelationId(1), lc), (RelationId(2), rc)]),
+            ReferenceLimits {
+                rows: 10_000,
+                bytes: 10_000_000,
+                work: 100_000_000,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.iter().cloned().collect::<BTreeMap<_, _>>(), expected);
+    }
+}
