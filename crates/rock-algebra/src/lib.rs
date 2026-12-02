@@ -75,7 +75,17 @@ impl Expr {
             Self::Add(left, right) | Self::Greater(left, right) => {
                 let (left_type, left_null) = left.descriptor_at(schema, depth + 1, nodes)?;
                 let (right_type, right_null) = right.descriptor_at(schema, depth + 1, nodes)?;
-                if left_type != LogicalType::BigInt || right_type != LogicalType::BigInt {
+                let supported = match self {
+                    Self::Add(..) => {
+                        left_type == LogicalType::BigInt && right_type == LogicalType::BigInt
+                    }
+                    Self::Greater(..) => {
+                        left_type == right_type
+                            && matches!(left_type, LogicalType::BigInt | LogicalType::Decimal(_))
+                    }
+                    _ => unreachable!(),
+                };
+                if !supported {
                     return Err(PlanError::WrongExpressionType);
                 }
                 let result_type = if matches!(self, Self::Add(..)) {
@@ -941,6 +951,9 @@ fn expression(
                 }
                 (Expr::Greater(..), Value::BigInt(a), Value::BigInt(b)) => {
                     Ok(Value::Boolean(a > b))
+                }
+                (Expr::Greater(..), Value::Decimal(a), Value::Decimal(b)) => {
+                    Ok(Value::Boolean(a.coefficient() > b.coefficient()))
                 }
                 (Expr::Equal(..), a, b) => Ok(Value::Boolean(a == b)),
                 _ => unreachable!("validated expression types must match"),

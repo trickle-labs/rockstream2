@@ -618,7 +618,7 @@ fn join_expression(
             let (left, right) = (Box::new(left), Box::new(right));
             match op {
                 BinaryOperator::Plus => Ok((Expr::Add(left, right), Some(LogicalType::BigInt))),
-                BinaryOperator::Eq
+                BinaryOperator::Eq | BinaryOperator::Gt
                     if matches!(left_type, Some(LogicalType::Decimal(_)))
                         || matches!(right_type, Some(LogicalType::Decimal(_))) =>
                 {

@@ -5,7 +5,7 @@ use rock_engine::{Engine, Limits};
 use rock_sql::{BindError, bind};
 
 #[test]
-fn decimal_projection_retains_declared_identity_and_rejects_operators() {
+fn decimal_projection_preserves_identity_and_rejects_unqualified_operations() {
     let ty = DecimalType::new(3, 5).unwrap();
     let schema = Schema::new(vec![Field {
         id: FieldId(1),
@@ -60,13 +60,22 @@ fn decimal_projection_retains_declared_identity_and_rejects_operators() {
         )
         .is_ok()
     );
-    for sql in [
-        "SELECT amount + amount FROM orders",
-        "SELECT amount FROM orders WHERE amount > amount",
-    ] {
-        assert_eq!(
-            bind(sql, "orders", source, schema.clone()),
-            Err(BindError::InvalidPlan(PlanError::WrongExpressionType))
-        );
-    }
+    assert_eq!(
+        bind(
+            "SELECT amount + amount FROM orders",
+            "orders",
+            source,
+            schema.clone()
+        ),
+        Err(BindError::InvalidPlan(PlanError::WrongExpressionType))
+    );
+    assert!(
+        bind(
+            "SELECT amount FROM orders WHERE amount > amount",
+            "orders",
+            source,
+            schema
+        )
+        .is_ok()
+    );
 }
