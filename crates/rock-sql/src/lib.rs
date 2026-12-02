@@ -515,6 +515,12 @@ fn column(name: &Ident, schema: &Schema) -> Result<(Expr, Option<LogicalType>), 
     if fields.next().is_some() {
         return Err(BindError::AmbiguousField(name));
     }
+    if matches!(
+        field.data_type,
+        LogicalType::SmallInt | LogicalType::Integer
+    ) {
+        return Err(BindError::Unsupported);
+    }
     Ok((Expr::Column(field.id), Some(field.data_type)))
 }
 
@@ -598,6 +604,12 @@ fn join_column<'a>(expr: &SqlExpr, columns: &'a [JoinColumn]) -> Result<&'a Join
         .ok_or_else(|| BindError::UnknownField(name.clone()))?;
     if matches.next().is_some() {
         return Err(BindError::AmbiguousField(name));
+    }
+    if matches!(
+        result.data_type,
+        LogicalType::SmallInt | LogicalType::Integer
+    ) {
+        return Err(BindError::Unsupported);
     }
     Ok(result)
 }

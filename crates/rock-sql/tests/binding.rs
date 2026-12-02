@@ -336,6 +336,82 @@ fn evaluate(
 }
 
 #[test]
+fn narrow_integer_sql_binding_is_explicitly_unsupported() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: ty,
+            nullable: false,
+        }])
+        .unwrap();
+        for sql in [
+            "SELECT n FROM t",
+            "SELECT n + 1 FROM t",
+            "SELECT n FROM t WHERE n = n",
+            "SELECT SUM(n) FROM t",
+            "SELECT COUNT(*) FROM t WHERE n = n",
+            "SELECT n, COUNT(*) FROM t GROUP BY n",
+        ] {
+            assert!(matches!(
+                bind(sql, "t", RelationId(1), schema.clone()),
+                Err(BindError::Unsupported)
+            ));
+        }
+        let with_bigint = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::BigInt,
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        assert!(bind("SELECT SUM(v) FROM t", "t", RelationId(1), with_bigint).is_ok());
+        let decimal_type = rock_core::decimal::DecimalType::new(8, 2).unwrap();
+        let with_decimal = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::Decimal(decimal_type),
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let plan = bind(
+            "SELECT SUM(v) FROM t",
+            "t",
+            RelationId(1),
+            with_decimal.clone(),
+        )
+        .unwrap();
+        let value = rock_core::decimal::Decimal::new(decimal_type, 123).unwrap();
+        let input = Row::new(&with_decimal, vec![Value::Null, Value::Decimal(value)]).unwrap();
+        let bag = evaluate(&plan, &BTreeMap::from([(RelationId(1), vec![(input, 2)])])).unwrap();
+        assert_eq!(bag.len(), 1);
+        let (result, weight) = bag.iter().next().unwrap();
+        assert_eq!(*weight, 1);
+        let [Value::Numeric(value)] = result.values() else {
+            panic!("expected NUMERIC")
+        };
+        assert_eq!(value.to_string(), "2.46");
+        assert_eq!(value.scale(), 2);
+    }
+}
+
+#[test]
 fn count_queries_bind_grouping_nulls_and_projection_order() {
     let input = Schema::new(vec![
         Field {

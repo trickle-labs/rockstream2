@@ -305,3 +305,50 @@ fn count_over_join_preserves_bag_weights_and_checks_nested_sources() {
         Err(PlanError::ConflictingSource(RelationId(1)))
     );
 }
+
+#[test]
+fn narrow_integer_groups_keep_signed_values_and_null_distinct() {
+    for (ty, min, max) in [
+        (
+            LogicalType::SmallInt,
+            Value::SmallInt(i16::MIN),
+            Value::SmallInt(i16::MAX),
+        ),
+        (
+            LogicalType::Integer,
+            Value::Integer(i32::MIN),
+            Value::Integer(i32::MAX),
+        ),
+    ] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: ty,
+            nullable: true,
+        }])
+        .unwrap();
+        let plan = Plan::count(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let input = [(&min, 2), (&max, 3), (&Value::Null, 4)]
+            .map(|(v, weight)| (Row::new(&schema, vec![v.clone()]).unwrap(), weight));
+        let result = BTreeMap::from([
+            (expected(&plan, vec![min, Value::BigInt(2)]), 1),
+            (expected(&plan, vec![max, Value::BigInt(3)]), 1),
+            (expected(&plan, vec![Value::Null, Value::BigInt(4)]), 1),
+        ]);
+        assert_eq!(
+            evaluate(
+                &plan,
+                &Sources::from([(RelationId(1), input.to_vec())]),
+                limits()
+            ),
+            Ok(result)
+        );
+    }
+}

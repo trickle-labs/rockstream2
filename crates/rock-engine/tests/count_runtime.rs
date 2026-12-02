@@ -786,3 +786,82 @@ fn nested_filters_remain_unsupported() {
         Err(rock_algebra::PlanError::WrongExpressionType)
     );
 }
+
+#[test]
+fn filtered_count_preserves_narrow_group_and_numeric_payload() {
+    use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+    for (ty, group) in [
+        (LogicalType::SmallInt, Value::SmallInt(i16::MIN)),
+        (LogicalType::Integer, Value::Integer(i32::MIN)),
+    ] {
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "g".into(),
+                data_type: ty,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::BigInt,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(3),
+                name: "n".into(),
+                data_type: LogicalType::Numeric,
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let predicate = Expr::Greater(
+            Box::new(Expr::Column(FieldId(2))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        );
+        let filter = Plan::filter(Plan::source(RelationId(1), schema.clone()), predicate).unwrap();
+        let p = Plan::count(
+            filter,
+            vec![FieldId(1)],
+            Some(Expr::Column(FieldId(3))),
+            FieldId(4),
+            "n".into(),
+        )
+        .unwrap();
+        let numeric = Value::Numeric(ScaledNumeric::new(NumericInteger::from(10), 1).unwrap());
+        let yes = Row::new(
+            &schema,
+            vec![group.clone(), Value::BigInt(1), numeric.clone()],
+        )
+        .unwrap();
+        let no = Row::new(&schema, vec![group.clone(), Value::BigInt(-1), numeric]).unwrap();
+        let out = Row::new(p.schema(), vec![group, Value::BigInt(2)]).unwrap();
+        let mut bound = limits();
+        bound.work = usize::MAX / 4;
+        let mut e = CountEngine::new(&p, bound).unwrap();
+        assert_eq!(
+            e.apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(yes.clone(), 2), (no.clone(), 1)]
+            )
+            .unwrap(),
+            &[(out.clone(), 1)]
+        );
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(no.clone(), -2)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), &[(out.clone(), 1)]);
+        let one = Row::new(p.schema(), vec![yes.values()[0].clone(), Value::BigInt(1)]).unwrap();
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(yes, -1), (no, -1)])
+                .unwrap(),
+            &[(out, -1), (one, 1)]
+        );
+    }
+}

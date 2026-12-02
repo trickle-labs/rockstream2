@@ -29,6 +29,8 @@ impl Epoch {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LogicalType {
     Boolean,
+    SmallInt,
+    Integer,
     BigInt,
     /// Derived NUMERIC for bounded direct integer/decimal SUM; general inputs are unsupported.
     Numeric,
@@ -80,6 +82,8 @@ impl Schema {
 pub enum Value {
     Null,
     Boolean(bool),
+    SmallInt(i16),
+    Integer(i32),
     BigInt(i64),
     Numeric(ScaledNumeric),
     Decimal(Decimal),
@@ -92,6 +96,8 @@ impl Value {
         Ok(match self {
             Self::Null => Self::Null,
             Self::Boolean(v) => Self::Boolean(*v),
+            Self::SmallInt(v) => Self::SmallInt(*v),
+            Self::Integer(v) => Self::Integer(*v),
             Self::BigInt(v) => Self::BigInt(*v),
             Self::Numeric(v) => Self::Numeric(v.try_clone()?),
             Self::Decimal(v) => Self::Decimal(*v),
@@ -187,6 +193,8 @@ impl Row {
                 Value::Null if field.nullable => continue,
                 Value::Null => return Err(RowError::UnexpectedNull(field.id)),
                 Value::Boolean(_) => LogicalType::Boolean,
+                Value::SmallInt(_) => LogicalType::SmallInt,
+                Value::Integer(_) => LogicalType::Integer,
                 Value::BigInt(_) => LogicalType::BigInt,
                 Value::Numeric(_) => LogicalType::Numeric,
                 Value::Decimal(value) => LogicalType::Decimal(value.data_type()),

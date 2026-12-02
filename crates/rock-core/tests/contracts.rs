@@ -205,6 +205,72 @@ fn exclusive_upper_does_not_wrap() {
 }
 
 #[test]
+fn signed_integer_widths_are_distinct_and_ordered_within_schema() {
+    let types = [
+        LogicalType::SmallInt,
+        LogicalType::Integer,
+        LogicalType::BigInt,
+    ];
+    let values = [Value::SmallInt(1), Value::Integer(1), Value::BigInt(1)];
+    for (i, data_type) in types.into_iter().enumerate() {
+        let schema = Schema::new(vec![field(9, "n", data_type, true)]).unwrap();
+        assert_eq!(
+            Row::new(&schema, vec![Value::Null]).unwrap().values(),
+            &[Value::Null]
+        );
+        for (j, value) in values.iter().enumerate() {
+            let actual = Row::new(&schema, vec![value.clone()]);
+            if i == j {
+                assert_eq!(actual.unwrap().values(), std::slice::from_ref(value));
+            } else {
+                assert_eq!(actual, Err(RowError::WrongType(FieldId(9))));
+            }
+        }
+        for other in types {
+            if data_type != other {
+                assert_ne!(
+                    schema,
+                    Schema::new(vec![field(9, "n", other, true)]).unwrap()
+                );
+            }
+        }
+    }
+    for value in [
+        Value::SmallInt(i16::MIN),
+        Value::SmallInt(i16::MAX),
+        Value::Integer(i32::MIN),
+        Value::Integer(i32::MAX),
+    ] {
+        assert_eq!(value.try_clone().unwrap(), value);
+    }
+    let small = Schema::new(vec![field(1, "n", LogicalType::SmallInt, false)]).unwrap();
+    let integer = Schema::new(vec![field(1, "n", LogicalType::Integer, false)]).unwrap();
+    let small_row = Row::new(&small, vec![Value::SmallInt(1)]).unwrap();
+    assert_eq!(
+        small_row.validate(&integer),
+        Err(RowError::WrongType(FieldId(1)))
+    );
+    let mut small_rows =
+        [i16::MAX, 0, i16::MIN, -1, 1].map(|n| Row::new(&small, vec![Value::SmallInt(n)]).unwrap());
+    small_rows.sort();
+    assert_eq!(
+        small_rows.map(|r| r.values()[0].clone()),
+        [i16::MIN, -1, 0, 1, i16::MAX].map(Value::SmallInt)
+    );
+    let mut int_rows = [i32::MAX, 0, i32::MIN, -1, 1]
+        .map(|n| Row::new(&integer, vec![Value::Integer(n)]).unwrap());
+    int_rows.sort();
+    assert_eq!(
+        int_rows.map(|r| r.values()[0].clone()),
+        [i32::MIN, -1, 0, 1, i32::MAX].map(Value::Integer)
+    );
+    assert_eq!(
+        Row::new(&small, vec![Value::Null]),
+        Err(RowError::UnexpectedNull(FieldId(1)))
+    );
+}
+
+#[test]
 fn combined_value_metadata_counts_each_numeric_and_actual_backing() {
     use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
     let mut text = String::with_capacity(257);

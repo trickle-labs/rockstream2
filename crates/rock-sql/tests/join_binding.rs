@@ -514,6 +514,51 @@ fn join_count_accepts_decimal_payload_and_counts_only_nonnull_values() {
 }
 
 #[test]
+fn narrow_integer_join_references_are_rejected() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let s = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "id".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "n".into(),
+                data_type: ty,
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let relations = [Relation {
+            name: "items",
+            id: RelationId(7),
+            schema: &s,
+        }];
+        for sql in [
+            "SELECT a.id FROM items a JOIN items b ON a.n = b.n",
+            "SELECT a.n FROM items a JOIN items b ON a.id = b.id",
+            "SELECT COUNT(a.n) FROM items a JOIN items b ON a.id = b.id",
+            "SELECT a.n, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.n",
+        ] {
+            assert_eq!(
+                bind_join(sql, &relations),
+                Err(BindError::Unsupported),
+                "{sql}"
+            );
+        }
+        assert!(
+            bind_join(
+                "SELECT COUNT(*) FROM items a JOIN items b ON a.id = b.id",
+                &relations
+            )
+            .is_ok()
+        );
+    }
+}
+
+#[test]
 fn paired_join_aggregates_preserve_projection_order_and_argument_restrictions() {
     use rock_core::decimal::{Decimal, DecimalType};
 

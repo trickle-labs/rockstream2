@@ -430,3 +430,110 @@ fn decimal_equality_filters_decimal_sum_and_validates_excluded_rows() {
         BTreeMap::from([(Row::new(plan.schema(), vec![Value::Null]).unwrap(), 1)])
     );
 }
+#[test]
+fn filtered_bigint_sum_preserves_narrow_group_and_rejects_narrow_sql() {
+    use rock_algebra::{Expr, Plan, PlanError};
+    use rock_sql::BindError;
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::SmallInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "flag".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(4),
+            name: "narrow".into(),
+            data_type: LogicalType::Integer,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let predicate = || {
+        Expr::Greater(
+            Box::new(Expr::Column(FieldId(2))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        )
+    };
+    let filtered =
+        || Plan::filter(Plan::source(RelationId(1), schema.clone()), predicate()).unwrap();
+    assert_eq!(
+        Plan::sum_bigint(filtered(), vec![], FieldId(4), FieldId(5), "sum".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert_eq!(
+        Plan::avg_bigint(filtered(), vec![], FieldId(4), FieldId(5), "avg".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert_eq!(
+        bind(
+            "SELECT g, SUM(v) FROM t WHERE flag > 0 GROUP BY g",
+            "t",
+            RelationId(1),
+            schema.clone()
+        ),
+        Err(BindError::Unsupported)
+    );
+    let plan = Plan::sum_bigint(
+        filtered(),
+        vec![FieldId(1)],
+        FieldId(3),
+        FieldId(5),
+        "sum".into(),
+    )
+    .unwrap();
+    let row = |flag| {
+        Row::new(
+            &schema,
+            vec![
+                Value::SmallInt(-2),
+                Value::BigInt(flag),
+                Value::BigInt(7),
+                Value::Integer(i32::MIN),
+            ],
+        )
+        .unwrap()
+    };
+    let mut engine = SumEngine::new(&plan, limits()).unwrap();
+    let expected = Row::new(
+        plan.schema(),
+        vec![
+            Value::SmallInt(-2),
+            Value::Numeric(ScaledNumeric::new(NumericInteger::from(14), 0).unwrap()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(row(1), 2), (row(0), 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(row(0), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), &[(expected.clone(), 1)]);
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row(0), -1), (row(1), -2)])
+            .unwrap(),
+        &[(expected, -1)]
+    );
+}
