@@ -172,4 +172,143 @@ mod tests {
             Err(Error::WorkLimit)
         ));
     }
+    #[test]
+    fn private_fanout_resource_exhaustion_retries_atomically() {
+        use rock_core::Value;
+        let schema = |id| {
+            Schema::new(vec![
+                Field {
+                    id: FieldId(id),
+                    name: "key".into(),
+                    data_type: LogicalType::BigInt,
+                    nullable: false,
+                },
+                Field {
+                    id: FieldId(id + 1),
+                    name: "value".into(),
+                    data_type: LogicalType::BigInt,
+                    nullable: false,
+                },
+            ])
+            .unwrap()
+        };
+        let left_schema = schema(1);
+        let right_schema = schema(3);
+        let join = Plan::inner_join(
+            Plan::source(RelationId(1), left_schema.clone()),
+            Plan::source(RelationId(2), right_schema.clone()),
+            vec![(FieldId(1), FieldId(3))],
+        )
+        .unwrap();
+        let plan = Plan::count(join, vec![], None, FieldId(5), "n".into()).unwrap();
+        let high = Limits {
+            input_rows: 32,
+            state_rows: 64,
+            output_rows: 2,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        };
+        let rows = |schema: &Schema| {
+            (0..8)
+                .map(|n| {
+                    (
+                        Row::new(schema, vec![Value::BigInt(1), Value::BigInt(n)]).unwrap(),
+                        1,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let (left, right) = (rows(&left_schema), rows(&right_schema));
+        let unmatched_right = (0..8)
+            .map(|n| {
+                (
+                    Row::new(&right_schema, vec![Value::BigInt(2), Value::BigInt(n)]).unwrap(),
+                    1,
+                )
+            })
+            .collect::<Vec<_>>();
+        let (small_left, small_right) = (vec![left[0].clone()], vec![right[0].clone()]);
+        let probe = JoinCountEngine::new(&plan, high).unwrap();
+        let mut budget = Budget {
+            remaining_bytes: high.bytes,
+            remaining_work: high.work,
+        };
+        let joined = probe
+            .join
+            .prepare_for_reducer(Epoch(0), &small_left, &small_right, &mut budget)
+            .unwrap();
+        probe
+            .count
+            .prepare_join_epoch(Epoch(0), &joined.reducer_delta, &mut budget)
+            .unwrap();
+        let (small_bytes, small_work) = (
+            high.bytes - budget.remaining_bytes,
+            high.work - budget.remaining_work,
+        );
+        let mut sparse_budget = Budget {
+            remaining_bytes: high.bytes,
+            remaining_work: high.work,
+        };
+        let sparse = probe
+            .join
+            .prepare_for_reducer(Epoch(0), &left, &unmatched_right, &mut sparse_budget)
+            .unwrap();
+        assert!(sparse.reducer_delta.is_empty());
+        let sparse_bytes = high.bytes - sparse_budget.remaining_bytes;
+        let sparse_work = high.work - sparse_budget.remaining_work;
+        for byte_limit in [true, false] {
+            let mut bounded = high;
+            if byte_limit {
+                bounded.bytes = small_bytes.max(sparse_bytes);
+            } else {
+                bounded.work = small_work.max(sparse_work);
+            }
+            let mut engine = JoinCountEngine::new(&plan, bounded).unwrap();
+            let mut replay = JoinCountEngine::new(&plan, bounded).unwrap();
+            let expected_error = if byte_limit {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            };
+            let mut private_budget = Budget {
+                remaining_bytes: bounded.bytes,
+                remaining_work: bounded.work,
+            };
+            assert!(
+                engine
+                    .join
+                    .prepare_for_reducer(Epoch(0), &left, &unmatched_right, &mut private_budget)
+                    .is_ok()
+            );
+            let mut private_budget = Budget {
+                remaining_bytes: bounded.bytes,
+                remaining_work: bounded.work,
+            };
+            assert!(
+                matches!(engine.join.prepare_for_reducer(Epoch(0), &left, &right, &mut private_budget), Err(e) if e == expected_error)
+            );
+            let initial = engine.output().to_vec();
+            assert_eq!(engine.apply(Epoch(0), &left, &right), Err(expected_error));
+            assert_eq!(engine.epoch(), Epoch(0));
+            assert_eq!(engine.output(), initial);
+            let retried = engine
+                .apply(Epoch(0), &small_left, &small_right)
+                .unwrap()
+                .to_vec();
+            let clean = replay
+                .apply(Epoch(0), &small_left, &small_right)
+                .unwrap()
+                .to_vec();
+            let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+            let one = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
+            assert_eq!(retried, vec![(zero.clone(), -1), (one.clone(), 1)]);
+            assert_eq!(retried, clean);
+            let negative = vec![(small_left[0].0.clone(), -1)];
+            let retracted = engine.apply(Epoch(1), &negative, &vec![]).unwrap().to_vec();
+            let clean_retracted = replay.apply(Epoch(1), &negative, &vec![]).unwrap().to_vec();
+            assert_eq!(retracted, vec![(one, -1), (zero, 1)]);
+            assert_eq!(retracted, clean_retracted);
+            assert_eq!(engine.epoch(), Epoch(2));
+        }
+    }
 }
