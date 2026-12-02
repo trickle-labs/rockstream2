@@ -149,7 +149,9 @@ impl<'a> CountEngine<'a> {
         };
         let (source, predicate) = match input.node() {
             Node::Source(source) => (*source, None),
-            Node::InnerJoin { .. } | Node::Filter { .. } if allow_join => (RelationId(0), None),
+            Node::InnerJoin { .. } | Node::Filter { .. } | Node::UnionAll { .. } if allow_join => {
+                (RelationId(0), None)
+            }
             Node::Filter {
                 input: source,
                 predicate,
@@ -529,7 +531,7 @@ impl<'a> CountEngine<'a> {
             budget,
         )
     }
-    pub(super) fn prepare_join_epoch(
+    pub(super) fn prepare_contribution_epoch(
         &self,
         epoch: Epoch,
         changes: &[Change],
@@ -554,7 +556,7 @@ impl<'a> CountEngine<'a> {
                 .checked_add(self.output_bytes)
                 .ok_or(Error::WorkLimit)?,
         )?;
-        // Join preparation owns and already charged this delta. Consolidate group
+        // The producer owns and already charged this delta. Consolidate group
         // deltas separately from prior support to avoid order-only overflow.
         let mut groups: Vec<GroupChange> = Vec::new();
         budget.reserve(&mut groups, changes.len())?;
@@ -566,7 +568,7 @@ impl<'a> CountEngine<'a> {
         }
         for change in changes {
             let row = &change.row;
-            if !join_filters_pass(input_plan, row, budget)? {
+            if !input_filters_pass(input_plan, row, budget)? {
                 continue;
             }
             let weight = change.weight;
@@ -1019,17 +1021,17 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .position(|field| field.id == id)
         .expect("validated field")
 }
-fn join_filters_pass(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
+fn input_filters_pass(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
     match plan.node() {
-        Node::InnerJoin { .. } => Ok(true),
+        Node::InnerJoin { .. } | Node::UnionAll { .. } => Ok(true),
         Node::Filter { input, predicate } => {
             budget.work(1)?;
-            if !join_filters_pass(input, row, budget)? {
+            if !input_filters_pass(input, row, budget)? {
                 return Ok(false);
             }
             Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
         }
-        _ => unreachable!("validated join input"),
+        _ => unreachable!("validated producer input"),
     }
 }
 
@@ -1414,7 +1416,7 @@ mod tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_join_epoch(
+            .prepare_contribution_epoch(
                 Epoch(0),
                 &[Change {
                     row: joined,
