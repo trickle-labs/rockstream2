@@ -32,6 +32,14 @@ fn schema() -> Schema {
     ])
     .unwrap()
 }
+fn initial_bag(changes: impl IntoIterator<Item = (AvgRow, i64)>) -> BTreeMap<AvgRow, i64> {
+    let mut bag = BTreeMap::new();
+    for (row, weight) in changes {
+        *bag.entry(row).or_default() += weight;
+    }
+    bag.retain(|_, weight| *weight != 0);
+    bag
+}
 fn cuts() -> Vec<String> {
     let s = schema();
     let row = |g: Option<i64>, v: Option<i64>, other| {
@@ -68,17 +76,21 @@ fn cuts() -> Vec<String> {
             },
         )
         .unwrap();
-        let mut materialized = BTreeMap::<AvgRow, i64>::new();
-        for (row, weight) in engine.output().iter() {
-            *materialized.entry(row.to_owned()).or_default() += weight;
-        }
-        for (cut, (rows, delta)) in snapshots.iter().zip(changes.iter()).enumerate() {
-            for (row, weight) in engine
-                .apply(Epoch(cut as u64), RelationId(1), delta)
-                .unwrap()
+        let mut materialized = initial_bag(
+            engine
+                .output()
                 .iter()
-            {
-                *materialized.entry(row.to_owned()).or_default() += weight;
+                .map(|(row, weight)| (row.to_owned(), weight)),
+        );
+        for (cut, (rows, delta)) in snapshots.iter().zip(changes.iter()).enumerate() {
+            if cut != 0 {
+                for (row, weight) in engine
+                    .apply(Epoch(cut as u64), RelationId(1), delta)
+                    .unwrap()
+                    .iter()
+                {
+                    *materialized.entry(row.to_owned()).or_default() += weight;
+                }
             }
             materialized.retain(|_, weight| *weight != 0);
             let bag = evaluate(
@@ -125,6 +137,14 @@ fn cuts() -> Vec<String> {
             );
             assert_eq!(actual, expected);
             output.push(format!("{cut}:{index}:{}", actual.join(",")));
+            if cut == 0 {
+                assert!(
+                    engine
+                        .apply(Epoch(0), RelationId(1), delta)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
         }
         assert_eq!(
             engine
@@ -176,6 +196,30 @@ mod tests {
                 "2:1:G1|I2.0000000000000000,G2|N"
             ]
         );
+    }
+    #[test]
+    fn duplicate_initial_output_is_detected() {
+        let plan = bind(SQL[0], "items", RelationId(1), schema()).unwrap();
+        let engine = AvgEngine::new(
+            &plan,
+            Limits {
+                input_rows: 16,
+                state_rows: 32,
+                output_rows: 16,
+                bytes: 2_000_000,
+                work: 10_000_000,
+            },
+        )
+        .unwrap();
+        let initial: Vec<_> = engine
+            .output()
+            .iter()
+            .map(|(row, weight)| (row.to_owned(), weight))
+            .collect();
+        assert_eq!(initial.len(), 1);
+        let expected = initial_bag(initial.clone());
+        let duplicated = initial_bag(initial.iter().cloned().chain(initial.iter().cloned()));
+        assert_ne!(duplicated, expected);
     }
     #[test]
     fn bound_avg_preserves_scale_only_replacement() {
