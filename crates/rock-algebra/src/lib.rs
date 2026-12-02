@@ -333,7 +333,19 @@ impl Plan {
         let Node::InnerJoin { left, right, .. } = input.node() else {
             return Err(PlanError::WrongExpressionType);
         };
-        if !matches!(left.node(), Node::Source(_)) || !matches!(right.node(), Node::Source(_)) {
+        // SQL joins give every source column a fresh ID while preserving its position.
+        let direct_source = |side: &Plan| match side.node() {
+            Node::Source(_) => true,
+            Node::Project { input, expressions } => {
+                matches!(input.node(), Node::Source(_))
+                    && expressions.len() == input.schema.fields().len()
+                    && expressions.iter().zip(input.schema.fields()).all(
+                        |(item, field)| matches!(item.expr, Expr::Column(id) if id == field.id),
+                    )
+            }
+            _ => false,
+        };
+        if !direct_source(left) || !direct_source(right) {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(
