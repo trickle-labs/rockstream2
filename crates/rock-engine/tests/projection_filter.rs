@@ -408,3 +408,51 @@ fn linear_engine_rejects_count_plans() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn zero_weight_rows_are_validated_before_atomic_commit() {
+    let plan = plan();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let valid = row(1, Some(2));
+    let invalid_schema = rock_core::Schema::new(vec![
+        field(1, "id", LogicalType::BigInt, false),
+        field(2, "x", LogicalType::Boolean, false),
+    ])
+    .unwrap();
+    let invalid = Row::new(
+        &invalid_schema,
+        vec![Value::BigInt(2), Value::Boolean(true)],
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(valid.clone(), 1), (invalid, 0)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(valid.clone(), 1)])
+            .unwrap(),
+        &vec![(result(3), 1)]
+    );
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row(3, Some(4)), 0)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine.apply(Epoch(2), RelationId(1), &vec![(row(3, Some(4)), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(valid, -1)])
+            .unwrap(),
+        &vec![(result(3), -1)]
+    );
+}
