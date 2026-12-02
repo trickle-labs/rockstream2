@@ -80,6 +80,62 @@ fn plan(right_filtered: bool, different_keys: bool, grouped: bool, count_column:
     )
     .unwrap()
 }
+// Exercise the two #304 filter/positional-rename orders on either alias.
+fn composed_plan(
+    right_filtered: bool,
+    different_keys: bool,
+    grouped: bool,
+    count_column: bool,
+    filter_above: bool,
+) -> Plan {
+    let src = Plan::source(RelationId(1), schema());
+    let predicate = |id| {
+        Expr::Greater(
+            Box::new(Expr::Column(FieldId(id))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        )
+    };
+    let rename = |p| {
+        Plan::project(
+            p,
+            vec![
+                Projection {
+                    id: FieldId(3),
+                    name: "key".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(4),
+                    name: "value".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let filtered = if filter_above {
+        Plan::filter(rename(src.clone()), predicate(4)).unwrap()
+    } else {
+        rename(Plan::filter(src.clone(), predicate(2)).unwrap())
+    };
+    let (left, right, lk, rk, rv) = if right_filtered {
+        (src, filtered, 1, if different_keys { 4 } else { 3 }, 4)
+    } else {
+        (filtered, src, 3, if different_keys { 2 } else { 1 }, 2)
+    };
+    let join = Plan::inner_join(left, right, vec![(FieldId(lk), FieldId(rk))]).unwrap();
+    Plan::count(
+        join,
+        if grouped { vec![FieldId(lk)] } else { vec![] },
+        count_column.then(|| Expr::Column(FieldId(rv))),
+        FieldId(5),
+        "n".into(),
+    )
+    .unwrap()
+}
 fn limits() -> Limits {
     Limits {
         input_rows: 64,
@@ -150,12 +206,24 @@ fn run(
     coverage: &Cell<[bool; 8]>,
 ) -> Result<(), TestCaseError> {
     let p = plan(right, different, grouped, column);
-    let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
+    run_plan(&p, history, right, different, grouped, column, coverage)
+}
+
+fn run_plan(
+    p: &Plan,
+    history: &History,
+    right: bool,
+    different: bool,
+    grouped: bool,
+    column: bool,
+    coverage: &Cell<[bool; 8]>,
+) -> Result<(), TestCaseError> {
+    let mut engine = JoinCountEngine::new(p, limits()).unwrap();
     let mut input = BTreeMap::<Raw, i64>::new();
     let mut output: BTreeMap<Row, i64> = engine.output().iter().cloned().collect();
     prop_assert_eq!(
         &output,
-        &expected(&p, &input, right, different, grouped, column)
+        &expected(p, &input, right, different, grouped, column)
     );
     for (i, rows) in history.iter().enumerate() {
         let next = snapshot(rows);
@@ -175,7 +243,7 @@ fn run(
         seen[3] |= rows.iter().any(|(_, n)| *n > 1);
         seen[4] |= input.iter().any(|(r, n)| next.get(r).unwrap_or(&0) < n);
         seen[5] |= delta.len() > 1;
-        seen[6] |= grouped && !expected(&p, &next, right, different, grouped, column).is_empty();
+        seen[6] |= grouped && !expected(p, &next, right, different, grouped, column).is_empty();
         seen[7] |= rows.is_empty();
         coverage.set(seen);
         let epoch = Epoch(i as u64);
@@ -193,7 +261,7 @@ fn run(
         }
         output.retain(|_, w| *w != 0);
         input = next;
-        let wanted = expected(&p, &input, right, different, grouped, column);
+        let wanted = expected(p, &input, right, different, grouped, column);
         prop_assert_eq!(&output, &wanted);
 
         let sources = Sources::from([(
@@ -202,7 +270,7 @@ fn run(
         )]);
         prop_assert_eq!(
             evaluate(
-                &p,
+                p,
                 &sources,
                 ReferenceLimits {
                     rows: 10_000,
@@ -248,6 +316,77 @@ fn generated_filtered_self_count_histories_match_every_cut() {
         })
         .unwrap();
     assert_eq!(coverage.get(), [true; 8]);
+}
+
+#[test]
+fn generated_filter_rename_self_count_histories_match_every_cut() {
+    let raw = (
+        proptest::option::of(0i64..3),
+        proptest::option::of(-1i64..4),
+    );
+    let strategy = proptest::collection::vec(proptest::collection::vec((raw, 1u8..4), 0..6), 0..7);
+    let coverage = Cell::new([false; 8]);
+    let config = Config {
+        cases: 96,
+        rng_seed: RngSeed::Fixed(0x3040_0515),
+        rng_algorithm: RngAlgorithm::ChaCha,
+        failure_persistence: None,
+        max_shrink_iters: 2048,
+        ..Config::default()
+    };
+    TestRunner::new(config)
+        .run(&strategy, |history| {
+            for right in [false, true] {
+                for different in [false, true] {
+                    for grouped in [false, true] {
+                        for column in [false, true] {
+                            for filter_above in [false, true] {
+                                let p =
+                                    composed_plan(right, different, grouped, column, filter_above);
+                                run_plan(
+                                    &p, &history, right, different, grouped, column, &coverage,
+                                )?;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(coverage.get(), [true; 8]);
+}
+
+#[test]
+fn composed_filter_role_replays() {
+    // The filter-discovery mutant shrank to a single excluded NULL row.
+    let minimized = vec![vec![((Some(0), None), 1)]];
+    let p = composed_plan(false, false, false, false, false);
+    run_plan(
+        &p,
+        &minimized,
+        false,
+        false,
+        false,
+        false,
+        &Cell::new([false; 8]),
+    )
+    .unwrap();
+    let history = vec![vec![((Some(2), None), 1), ((Some(2), Some(1)), 1)]];
+    for right in [false, true] {
+        let column = !right;
+        let p = composed_plan(right, false, false, column, false);
+        run_plan(
+            &p,
+            &history,
+            right,
+            false,
+            false,
+            column,
+            &Cell::new([false; 8]),
+        )
+        .unwrap();
+    }
 }
 
 #[test]
