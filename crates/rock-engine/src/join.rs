@@ -461,67 +461,25 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::StateLimit);
         }
         let mut delta = Vec::new();
-        for p in &l {
-            if has_null(&p.key) {
-                continue;
-            }
-            charge_probe(budget, &p.key, &p.row)?;
-            observe!(probes, 1);
-            if let Some(bucket) = right_state.get(&p.key) {
-                for (row, stored) in bucket {
-                    let old = stored.multiplicity();
-                    let new = prepared_count(r, &p.key, row, old, budget)?;
-                    emit(
-                        self.join,
-                        p,
-                        row,
-                        (old, new),
-                        true,
-                        &mut delta,
-                        budget,
-                        for_reducer,
-                    )?;
-                }
-            }
-        }
-        for p in r {
-            if has_null(&p.key) {
-                continue;
-            }
-            charge_probe(budget, &p.key, &p.row)?;
-            observe!(probes, 1);
-            if let Some(bucket) = self.left.get(&p.key) {
-                for (row, stored) in bucket {
-                    let old = stored.multiplicity();
-                    let new = prepared_count(&l, &p.key, row, old, budget)?;
-                    emit(
-                        self.join,
-                        p,
-                        row,
-                        (old, new),
-                        false,
-                        &mut delta,
-                        budget,
-                        for_reducer,
-                    )?;
-                }
-            }
-            for left in &l {
-                charge_compare(budget, &left.key, &left.row)?;
-                if left.old == 0 && left.new != 0 && left.key == p.key {
-                    emit(
-                        self.join,
-                        p,
-                        &left.row,
-                        (0, left.new),
-                        false,
-                        &mut delta,
-                        budget,
-                        for_reducer,
-                    )?;
-                }
-            }
-        }
+        visit_changed_pairs(
+            &l,
+            r,
+            &self.left,
+            right_state,
+            budget,
+            |p, row, counts, left_change, budget| {
+                emit(
+                    self.join,
+                    p,
+                    row,
+                    counts,
+                    left_change,
+                    &mut delta,
+                    budget,
+                    for_reducer,
+                )
+            },
+        )?;
         consolidate(&mut delta, budget)?;
         if for_reducer {
             budget.work(
@@ -1064,6 +1022,53 @@ fn prepare_impl(
     }
     Ok(prepared)
 }
+// Traverse only changed rows and matching opposite-key buckets; retain the
+// old/new cross term for rows inserted on both sides of the same epoch.
+pub(super) fn visit_changed_pairs(
+    l: &[Prepared],
+    r: &[Prepared],
+    left_state: &Arrangement,
+    right_state: &Arrangement,
+    budget: &mut Budget,
+    mut visit: impl FnMut(&Prepared, &Row, (i64, i64), bool, &mut Budget) -> Result<(), Error>,
+) -> Result<(), Error> {
+    for p in l {
+        if has_null(&p.key) {
+            continue;
+        }
+        charge_probe(budget, &p.key, &p.row)?;
+        observe!(probes, 1);
+        if let Some(bucket) = right_state.get(&p.key) {
+            for (row, stored) in bucket {
+                let old = stored.multiplicity();
+                let new = prepared_count(r, &p.key, row, old, budget)?;
+                visit(p, row, (old, new), true, budget)?;
+            }
+        }
+    }
+    for p in r {
+        if has_null(&p.key) {
+            continue;
+        }
+        charge_probe(budget, &p.key, &p.row)?;
+        observe!(probes, 1);
+        if let Some(bucket) = left_state.get(&p.key) {
+            for (row, stored) in bucket {
+                let old = stored.multiplicity();
+                let new = prepared_count(l, &p.key, row, old, budget)?;
+                visit(p, row, (old, new), false, budget)?;
+            }
+        }
+        for left in l {
+            charge_compare(budget, &left.key, &left.row)?;
+            if left.old == 0 && left.new != 0 && left.key == p.key {
+                visit(p, &left.row, (0, left.new), false, budget)?;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn prepared_count(
     items: &[Prepared],
     key: &Key,
@@ -1079,6 +1084,31 @@ fn prepared_count(
     }
     Ok(old)
 }
+pub(super) fn pair_term(
+    change: &Prepared,
+    (other_old, other_new): (i64, i64),
+    left_change: bool,
+    check_visible_pair: bool,
+) -> Result<i128, Error> {
+    let (left_old, left_new, right_old, right_new) = if left_change {
+        (change.old, change.new, other_old, other_new)
+    } else {
+        (other_old, other_new, change.old, change.new)
+    };
+    observe!(matches, 1);
+    let old_product = i128::from(left_old) * i128::from(right_old);
+    let new_product = i128::from(left_new) * i128::from(right_new);
+    if check_visible_pair {
+        i64::try_from(old_product).map_err(|_| Error::Overflow)?;
+        i64::try_from(new_product).map_err(|_| Error::Overflow)?;
+    }
+    Ok(if left_change {
+        (i128::from(change.new) - i128::from(change.old)) * i128::from(other_old)
+    } else {
+        i128::from(other_new) * (i128::from(change.new) - i128::from(change.old))
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit(
     join: &Plan,
@@ -1126,23 +1156,7 @@ fn emit(
         }
         None
     };
-    let (left_old, left_new, right_old, right_new) = if left_change {
-        (change.old, change.new, other_old, other_new)
-    } else {
-        (other_old, other_new, change.old, change.new)
-    };
-    observe!(matches, 1);
-    let old_product = i128::from(left_old) * i128::from(right_old);
-    let new_product = i128::from(left_new) * i128::from(right_new);
-    if !for_reducer {
-        i64::try_from(old_product).map_err(|_| Error::Overflow)?;
-        i64::try_from(new_product).map_err(|_| Error::Overflow)?;
-    }
-    let term = if left_change {
-        (i128::from(change.new) - i128::from(change.old)) * i128::from(other_old)
-    } else {
-        i128::from(other_new) * (i128::from(change.new) - i128::from(change.old))
-    };
+    let term = pair_term(change, (other_old, other_new), left_change, !for_reducer)?;
     if term == 0 {
         return Ok(());
     }
