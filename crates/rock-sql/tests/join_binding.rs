@@ -80,6 +80,45 @@ fn qualified_join_and_where_match_independent_expected_bag() {
 }
 
 #[test]
+fn joined_filter_and_projection_accept_negative_literals() {
+    let schema = schema(1);
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &schema,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &schema,
+        },
+    ];
+    let plan = bind_join(
+        "SELECT l.value + (-5) FROM lefts l JOIN rights r ON l.id = r.id WHERE r.value > -(5)",
+        &relations,
+    )
+    .unwrap();
+    let sources = Sources::from([
+        (RelationId(1), vec![(row(&schema, Some(5), 3), 2)]),
+        (
+            RelationId(2),
+            vec![
+                (row(&schema, Some(5), -4), 3),
+                (row(&schema, Some(5), -5), 1),
+            ],
+        ),
+    ]);
+    let expected = BTreeMap::from([(Row::new(plan.schema(), vec![Value::BigInt(-2)]).unwrap(), 6)]);
+    assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+    for predicate in ["r.value > -9223372036854775809", "r.value > -(-5)"] {
+        let sql =
+            format!("SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id WHERE {predicate}");
+        assert_eq!(bind_join(&sql, &relations), Err(BindError::Unsupported));
+    }
+}
+
+#[test]
 fn self_join_reuses_source_but_not_field_ids() {
     let s = schema(1);
     let relations = [Relation {
