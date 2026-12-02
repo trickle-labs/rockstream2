@@ -1173,10 +1173,13 @@ fn add_weight(
         }
     }
     budget.snapshot_entry(rows.len(), bytes, &row)?;
-    if let Some(existing) = rows.get_mut(&row) {
-        *existing = existing.add(&weight, budget)?;
-    } else {
-        rows.insert(row, weight);
+    match rows.entry(row) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            *entry.get_mut() = entry.get().add(&weight, budget)?;
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(weight);
+        }
     }
     Ok(())
 }
@@ -1432,6 +1435,7 @@ pub fn evaluate(
     let mut budget = Budget { remaining: limits };
     let result = evaluate_node(plan, sources, &mut budget, 0)?;
     let mut output = Bag::new();
+    budget.work(result.len())?;
     for (row, weight) in result {
         let count = weight.to_i64().ok_or(EvaluationError::Overflow)?;
         let bytes = budget.row_bytes(&row)?;
@@ -1838,6 +1842,7 @@ fn evaluate_node(
                     add_weight(&mut wide, copy, weight, budget, true)?;
                 }
             }
+            budget.work(wide.len())?;
             for weight in wide.values() {
                 if weight.to_i64().is_none() {
                     return Err(EvaluationError::Overflow);
@@ -1940,6 +1945,7 @@ fn evaluate_node(
                 add_weight(&mut grouped, key, contribution, budget, false)?;
             }
             let mut output = BTreeMap::new();
+            budget.work(grouped.len())?;
             for (key, count) in grouped {
                 let count = count.to_i64().ok_or(EvaluationError::Overflow)?;
                 let mut values = budget.values(key.values().len())?;
@@ -1984,6 +1990,7 @@ fn evaluate_node(
                 budget.bytes(16 * std::mem::size_of::<(i64, NumericInteger, bool)>())?;
                 grouped.insert(key, (0, NumericInteger::ZERO, false));
             }
+            budget.work(rows.len())?;
             for (row, weight) in rows {
                 let weight = weight.to_i64().ok_or(EvaluationError::Overflow)?;
                 let mut values = budget.values(
@@ -2121,6 +2128,7 @@ fn evaluate_node(
                 LogicalType::Decimal(ty) => ty.scale(),
                 _ => unreachable!("validated sum type"),
             };
+            budget.work(rows.len())?;
             for (row, count) in rows {
                 // These aggregate constructors admit only direct sources here;
                 // source validation has already checked each row's support.

@@ -470,9 +470,9 @@ fn reference_limits_bound_the_complete_join_evaluation() {
     );
     // Two source finishes are replaced by one public finish. Two one-limb
     // weights and one two-limb product add 16 bytes and ten work units;
-    // the changed finish locations contribute a net minus three work units.
+    // finish relocation nets minus three, and three weight checks add three.
     let limits = ReferenceLimits {
-        work: work + 7,
+        work: work + 10,
         rows: 4,
         bytes: bytes - node + 16,
     };

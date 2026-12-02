@@ -274,6 +274,7 @@ fn seven_source_occurrences_keep_null_count_zero() {
         let pair = Plan::inner_join(joined, right, vec![(FieldId(1), FieldId(3))]).unwrap();
         joined = Plan::project(pair, vec![projection(1, "k", 1), projection(2, "v", 2)]).unwrap();
     }
+    let count_all = Plan::count(joined.clone(), vec![], None, FieldId(5), "n".into()).unwrap();
     let count = Plan::count(
         joined,
         vec![],
@@ -293,5 +294,9 @@ fn seven_source_occurrences_keep_null_count_zero() {
     assert_eq!(
         evaluate(&count, &sources, limits),
         Ok(BTreeMap::from([(result, 1)]))
+    );
+    assert_eq!(
+        evaluate(&count_all, &sources, limits),
+        Err(EvaluationError::Overflow)
     );
 }

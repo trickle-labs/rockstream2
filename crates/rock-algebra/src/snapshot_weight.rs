@@ -197,3 +197,38 @@ fn zero_carry_normalization_and_limits() {
         Err(EvaluationError::WorkLimit)
     );
 }
+
+#[test]
+fn source_weight_validation_scan_is_precharged_for_each_distinct_row() {
+    use super::{
+        Field, FieldId, LogicalType, Plan, RelationId, Row, Schema, Sources, Value, evaluate_node,
+    };
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "k".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let plan = Plan::source(RelationId(1), schema.clone());
+    for n in [1usize, 3] {
+        let rows: Vec<_> = (0..n)
+            .map(|i| (Row::new(&schema, vec![Value::BigInt(i as i64)]).unwrap(), 1))
+            .collect();
+        let bytes = rows[0].0.allocated_bytes().unwrap();
+        // Per row: validation, two row metadata scans, copy, limb reserve,
+        // row metadata before insert, then source-weight validation scan.
+        let expected = 1 + n * (10 + 2 * (bytes + 1)) + (bytes + 1) * (n * (n - 1) / 2 + 2 * n);
+        let sources = Sources::from([(RelationId(1), rows)]);
+        let mut exact = budget(10_000_000, expected);
+        assert_eq!(
+            evaluate_node(&plan, &sources, &mut exact, 0).unwrap().len(),
+            n
+        );
+        assert_eq!(exact.remaining.work, 0);
+        assert_eq!(
+            evaluate_node(&plan, &sources, &mut budget(10_000_000, expected - 1), 0),
+            Err(EvaluationError::WorkLimit)
+        );
+    }
+}
