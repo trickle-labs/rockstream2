@@ -328,3 +328,91 @@ fn nullable_filter_masks_wide_rows_and_preserves_zero_count_group() {
             .is_empty()
     );
 }
+
+#[test]
+fn sql_filtered_self_join_expression_distinct_keys_retries() {
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "left_key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "right_key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "enabled".into(),
+            data_type: LogicalType::Boolean,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(4),
+            name: "score".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(9),
+        schema: &input,
+    }];
+    let plan = bind_join("SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.right_key WHERE b.enabled GROUP BY a.left_key", &relations).unwrap();
+    let row = |a, b, enabled, score| {
+        Row::new(
+            &input,
+            vec![
+                Value::BigInt(a),
+                Value::BigInt(b),
+                Value::Boolean(enabled),
+                Value::BigInt(score),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, disabled, bad, six) = (
+        row(1, 2, true, 4),
+        row(2, 1, false, i64::MAX),
+        row(2, 1, true, i64::MAX),
+        row(2, 1, true, 6),
+    );
+    let group = |key| Row::new(plan.schema(), vec![Value::BigInt(key), Value::BigInt(1)]).unwrap();
+    let mut engine = JoinCountEngine::new(&plan, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    apply_delta(&mut bag, engine.output());
+    assert!(bag.is_empty());
+    apply_delta(
+        &mut bag,
+        engine
+            .apply_self(Epoch(0), &vec![(a.clone(), 1), (disabled.clone(), 1)])
+            .unwrap(),
+    );
+    assert_eq!(bag, BTreeMap::from([(group(2), 1)]));
+    let old_output = engine.output().to_vec();
+    assert_eq!(
+        engine.apply_self(Epoch(1), &vec![(disabled.clone(), -1), (bad, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), old_output);
+    apply_delta(
+        &mut bag,
+        engine
+            .apply_self(Epoch(1), &vec![(disabled, -1), (six.clone(), 1)])
+            .unwrap(),
+    );
+    assert_eq!(bag, BTreeMap::from([(group(1), 1), (group(2), 1)]));
+    apply_delta(
+        &mut bag,
+        engine
+            .apply_self(Epoch(2), &vec![(a, -1), (six, -1)])
+            .unwrap(),
+    );
+    assert!(bag.is_empty());
+}
