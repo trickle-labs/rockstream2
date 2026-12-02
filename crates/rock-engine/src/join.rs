@@ -607,14 +607,6 @@ pub(super) fn input_has_appended(plan: &Plan) -> bool {
     }
 }
 
-pub(super) fn input_filter_and_project(plan: &Plan) -> bool {
-    match plan.node() {
-        Node::Project { input, .. } => matches!(input.node(), Node::Filter { .. }),
-        Node::Filter { input, .. } => matches!(input.node(), Node::Project { .. }),
-        _ => false,
-    }
-}
-
 pub(super) fn input_filter(plan: &Plan) -> Option<(&Plan, &Expr)> {
     let plan = match plan.node() {
         Node::Project { input, .. } => input.as_ref(),

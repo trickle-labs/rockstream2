@@ -1,7 +1,7 @@
 //! Self-join role filters composed with positional aliases.
 use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{Error, JoinCountEngine, JoinEngine, Limits};
+use rock_engine::{Error, JoinEngine, Limits};
 use std::collections::BTreeMap;
 
 fn schema() -> Schema {
@@ -197,11 +197,6 @@ fn roles_orders_and_key_modes_match_raw_and_reference_at_each_cut() {
                 );
                 assert_eq!(e.epoch(), Epoch(3));
                 assert!(e.apply_self(Epoch(3), &vec![]).unwrap().is_empty());
-                let count = Plan::count(p, vec![], None, FieldId(30), "n".into()).unwrap();
-                assert!(matches!(
-                    JoinCountEngine::new(&count, limits()),
-                    Err(Error::UnsupportedPlan)
-                ));
             }
         }
     }
@@ -268,5 +263,116 @@ fn source_state_limit_rejects_and_retries_with_both_key_modes() {
                 .unwrap()
                 .is_empty()
         );
+    }
+}
+
+#[test]
+fn count_composed_self_aliases_match_raw_and_reference_cuts() {
+    let (a, b, c, n) = (
+        row(Some(1), Some(2)),
+        row(Some(2), Some(1)),
+        row(Some(1), Some(-1)),
+        row(Some(2), None),
+    );
+    for alias_left in [false, true] {
+        for filter_above in [false, true] {
+            for different in [false, true] {
+                let join = plan(alias_left, filter_above, different, 0, true);
+                let p = Plan::count(join.clone(), vec![], None, FieldId(30), "n".into()).unwrap();
+                let mut e = rock_engine::JoinCountEngine::new(&p, limits()).unwrap();
+                let empty = Row::new(p.schema(), vec![Value::BigInt(0)]).unwrap();
+                assert_eq!(e.output(), &[(empty.clone(), 1)]);
+                let mut observed = BTreeMap::from([(empty, 1)]);
+                let mut input = BTreeMap::new();
+                let cuts = [
+                    vec![
+                        (a.clone(), 2),
+                        (b.clone(), 1),
+                        (c.clone(), 1),
+                        (n.clone(), 1),
+                    ],
+                    vec![(a.clone(), -1), (c.clone(), -1)],
+                    vec![(a.clone(), -1), (b.clone(), -1), (n.clone(), -1)],
+                ];
+                for (epoch, change) in cuts.into_iter().enumerate() {
+                    add(
+                        &mut observed,
+                        e.apply_self(Epoch(epoch as u64), &change).unwrap(),
+                    );
+                    add(&mut input, &change);
+                    let count: i64 = raw_expected(&join, &input, alias_left, different)
+                        .values()
+                        .sum();
+                    let raw = BTreeMap::from([(
+                        Row::new(p.schema(), vec![Value::BigInt(count)]).unwrap(),
+                        1,
+                    )]);
+                    let sources = Sources::from([(
+                        RelationId(1),
+                        input.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+                    )]);
+                    assert_eq!(
+                        observed, raw,
+                        "alias_left={alias_left} filter_above={filter_above} different={different} cut={epoch}"
+                    );
+                    assert_eq!(
+                        evaluate(
+                            &p,
+                            &sources,
+                            ReferenceLimits {
+                                rows: 10_000,
+                                bytes: 10_000_000,
+                                work: 100_000_000
+                            }
+                        )
+                        .unwrap(),
+                        raw
+                    );
+                }
+                assert_eq!(
+                    e.apply_self(Epoch(3), &vec![(c.clone(), -1)]),
+                    Err(Error::InvalidMultiplicity)
+                );
+                assert_eq!(e.epoch(), Epoch(3));
+                assert!(e.apply_self(Epoch(3), &vec![]).unwrap().is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn count_composed_self_alias_predicate_and_late_overflow_are_atomic() {
+    for alias_left in [false, true] {
+        for filter_above in [false, true] {
+            let join = plan(alias_left, filter_above, false, 1, false);
+            let p = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
+            let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+            let mut e = rock_engine::JoinCountEngine::new(&p, limits()).unwrap();
+            let bad = row(None, Some(i64::MAX));
+            assert_eq!(
+                e.apply_self(Epoch(0), &vec![(bad, 1)]),
+                Err(Error::Overflow)
+            );
+            assert_eq!(e.epoch(), Epoch(0));
+            assert_eq!(e.output(), &[(out(0), 1)]);
+            let a = row(Some(1), Some(2));
+            let b = row(Some(2), Some(2));
+            let w = 3_037_000_499i64;
+            let square = w * w;
+            assert_eq!(
+                e.apply_self(Epoch(0), &vec![(a.clone(), w)]).unwrap(),
+                &[(out(0), -1), (out(square), 1)]
+            );
+            assert_eq!(
+                e.apply_self(Epoch(1), &vec![(b.clone(), w)]),
+                Err(Error::Overflow)
+            );
+            assert_eq!(e.epoch(), Epoch(1));
+            assert_eq!(e.output(), &[(out(0), -1), (out(square), 1)]);
+            assert_eq!(
+                e.apply_self(Epoch(1), &vec![(b, 1)]).unwrap(),
+                &[(out(square), -1), (out(square + 1), 1)]
+            );
+        }
     }
 }

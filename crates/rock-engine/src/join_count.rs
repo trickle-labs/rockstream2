@@ -22,11 +22,7 @@ impl<'a> JoinCountEngine<'a> {
         let Node::InnerJoin { left, right, .. } = input.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        if crate::join::input_filter_and_project(left)
-            || crate::join::input_filter_and_project(right)
-            || crate::join::input_has_appended(left)
-            || crate::join::input_has_appended(right)
-        {
+        if crate::join::input_has_appended(left) || crate::join::input_has_appended(right) {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;

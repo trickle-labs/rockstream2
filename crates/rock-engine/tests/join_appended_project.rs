@@ -246,6 +246,29 @@ fn computed_keys_filters_self_joins_and_count_remain_unsupported() {
         JoinCountEngine::new(&count, limits()),
         Err(Error::UnsupportedPlan)
     ));
+    for appended_left in [false, true] {
+        let left = if appended_left {
+            projected(1, 1, 11)
+        } else {
+            Plan::source(RelationId(1), schema(1))
+        };
+        let right = if appended_left {
+            Plan::source(RelationId(2), schema(3))
+        } else {
+            projected(2, 3, 21)
+        };
+        let key = if appended_left {
+            (FieldId(11), FieldId(3))
+        } else {
+            (FieldId(1), FieldId(21))
+        };
+        let join = Plan::inner_join(left, right, vec![key]).unwrap();
+        let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
+        assert!(matches!(
+            JoinCountEngine::new(&count, limits()),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
 }
 
 #[test]
