@@ -775,3 +775,24 @@ fn decimal_avg_reference_does_not_expand_sql_admission() {
         Err(BindError::Unsupported)
     );
 }
+
+#[test]
+fn decimal_ordering_with_sql_literals_stays_unsupported() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    for sql in [
+        "SELECT amount FROM items WHERE amount > 1",
+        "SELECT amount FROM items WHERE amount > 1.20",
+    ] {
+        assert!(
+            bind(sql, "items", RelationId(1), input.clone()).is_err(),
+            "{sql}"
+        );
+    }
+}
