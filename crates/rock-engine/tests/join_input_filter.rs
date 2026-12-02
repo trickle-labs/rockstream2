@@ -217,9 +217,16 @@ fn input_filter_state_exhaustion_is_atomic() {
 }
 
 #[test]
-fn filtered_self_join_is_explicitly_rejected() {
+fn nested_filtered_self_join_remains_rejected() {
     let schema = schema(1, 2);
-    let left = filter(schema.clone(), 1, 2, 0);
+    let left = Plan::filter(
+        filter(schema.clone(), 1, 2, 0),
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
     let right = Plan::project(
         Plan::source(RelationId(1), schema),
         vec![
@@ -371,4 +378,239 @@ fn excluded_matches_do_not_overflow_the_filtered_join() {
         .unwrap()
         .is_empty()
     );
+}
+
+fn self_plan(right_filtered: bool, different_keys: bool, add: i64) -> Plan {
+    use rock_algebra::Projection;
+    let schema = schema(1, 2);
+    let filtered = filter(schema.clone(), 1, 2, add);
+    let renamed = Plan::project(
+        Plan::source(RelationId(1), schema),
+        vec![
+            Projection {
+                id: FieldId(3),
+                name: "key".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(4),
+                name: "value".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    if right_filtered {
+        Plan::inner_join(
+            renamed,
+            filtered,
+            vec![(FieldId(3), FieldId(if different_keys { 2 } else { 1 }))],
+        )
+        .unwrap()
+    } else {
+        Plan::inner_join(
+            filtered,
+            renamed,
+            vec![(FieldId(1), FieldId(if different_keys { 4 } else { 3 }))],
+        )
+        .unwrap()
+    }
+}
+
+#[test]
+fn filtered_self_join_both_roles_and_key_modes_preserve_complete_bags() {
+    let schema = schema(1, 2);
+    let a = row(&schema, 1, Some(2));
+    let b = row(&schema, 2, Some(1));
+    let excluded = row(&schema, 1, Some(-1));
+    let null = row(&schema, 2, None);
+    for right_filtered in [false, true] {
+        for different_keys in [false, true] {
+            let p = self_plan(right_filtered, different_keys, 0);
+            let joined = |left: &Row, right: &Row| {
+                Row::new(
+                    p.schema(),
+                    left.values()
+                        .iter()
+                        .chain(right.values())
+                        .cloned()
+                        .collect(),
+                )
+                .unwrap()
+            };
+            let mut expected = BTreeMap::new();
+            let pairs: Vec<(&Row, &Row, i64)> = match (right_filtered, different_keys) {
+                (false, false) => {
+                    vec![(&a, &a, 4), (&a, &excluded, 2), (&b, &b, 1), (&b, &null, 1)]
+                }
+                (true, false) => vec![(&a, &a, 4), (&excluded, &a, 2), (&b, &b, 1), (&null, &b, 1)],
+                (false, true) => vec![(&a, &b, 2), (&b, &a, 2)],
+                (true, true) => vec![(&a, &b, 2), (&excluded, &b, 1), (&b, &a, 2), (&null, &a, 2)],
+            };
+            for (left, right, weight) in pairs {
+                expected.insert(joined(left, right), weight);
+            }
+            let first = vec![
+                (a.clone(), 2),
+                (b.clone(), 1),
+                (excluded.clone(), 1),
+                (null.clone(), 1),
+            ];
+            let mut engine = JoinEngine::new(&p, limits()).unwrap();
+            let mut output = BTreeMap::new();
+            apply(&mut output, engine.apply_self(Epoch(0), &first).unwrap());
+            assert_eq!(
+                output, expected,
+                "right_filtered={right_filtered} different_keys={different_keys}"
+            );
+            let sources = Sources::from([(RelationId(1), first.clone())]);
+            assert_eq!(
+                evaluate(
+                    &p,
+                    &sources,
+                    ReferenceLimits {
+                        rows: 10_000,
+                        bytes: 10_000_000,
+                        work: 100_000_000
+                    }
+                )
+                .unwrap(),
+                expected
+            );
+            let removal: Vec<_> = first.into_iter().map(|(r, w)| (r, -w)).collect();
+            apply(&mut output, engine.apply_self(Epoch(1), &removal).unwrap());
+            assert!(output.is_empty());
+            assert!(
+                evaluate(
+                    &p,
+                    &Sources::from([(RelationId(1), vec![])]),
+                    ReferenceLimits {
+                        rows: 10_000,
+                        bytes: 10_000_000,
+                        work: 100_000_000
+                    }
+                )
+                .unwrap()
+                .is_empty()
+            );
+            assert_eq!(
+                engine.apply_self(Epoch(2), &vec![(excluded.clone(), -1)]),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert_eq!(engine.epoch(), Epoch(2));
+            assert!(engine.apply_self(Epoch(2), &vec![]).unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn each_filtered_self_role_preflights_unmatched_rows_and_retries_atomically() {
+    let schema = schema(1, 2);
+    let bad = Row::new(&schema, vec![Value::Null, Value::BigInt(i64::MAX)]).unwrap();
+    let good = row(&schema, 1, Some(2));
+    for right_filtered in [false, true] {
+        for different_keys in [false, true] {
+            let p = self_plan(right_filtered, different_keys, 1);
+            let mut e = JoinEngine::new(&p, limits()).unwrap();
+            let baseline = e
+                .apply_self(Epoch(0), &vec![(good.clone(), 1)])
+                .unwrap()
+                .to_vec();
+            assert_eq!(
+                e.apply_self(Epoch(1), &vec![(bad.clone(), 1), (good.clone(), 1)]),
+                Err(Error::Overflow)
+            );
+            assert_eq!(e.epoch(), Epoch(1));
+            e.apply_self(Epoch(1), &vec![(good.clone(), -1)]).unwrap();
+            assert_eq!(
+                e.apply_self(Epoch(2), &vec![(good.clone(), 1)]).unwrap(),
+                baseline
+            );
+            assert_eq!(
+                e.apply_self(Epoch(3), &vec![(bad.clone(), -1)]),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert_eq!(e.epoch(), Epoch(3));
+            assert_eq!(
+                e.apply_self(Epoch(3), &vec![(good.clone(), -2)]),
+                Err(Error::InvalidMultiplicity)
+            );
+            e.apply_self(Epoch(3), &vec![(good.clone(), -1)]).unwrap();
+        }
+    }
+}
+
+#[test]
+fn filtered_self_join_retains_excluded_rows_under_state_limits() {
+    let schema = schema(1, 2);
+    let a = row(&schema, 1, Some(-1));
+    let b = row(&schema, 2, Some(-2));
+    for right_filtered in [false, true] {
+        for different_keys in [false, true] {
+            let p = self_plan(right_filtered, different_keys, 0);
+            let mut bound = limits();
+            bound.state_rows = if different_keys { 2 } else { 1 };
+            let mut e = JoinEngine::new(&p, bound).unwrap();
+            assert!(
+                e.apply_self(Epoch(0), &vec![(a.clone(), 1)])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                e.apply_self(Epoch(1), &vec![(b.clone(), 1)]),
+                Err(Error::StateLimit)
+            );
+            assert_eq!(e.epoch(), Epoch(1));
+            assert_eq!(
+                e.apply_self(Epoch(1), &vec![(b.clone(), -1)]),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert!(
+                e.apply_self(Epoch(1), &vec![(a.clone(), -1)])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                e.apply_self(Epoch(2), &vec![(b.clone(), 1)])
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                e.apply_self(Epoch(3), &vec![(b.clone(), -1)])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
+
+#[test]
+fn filtered_self_join_count_and_two_batch_api_stay_unsupported() {
+    for right_filtered in [false, true] {
+        for different_keys in [false, true] {
+            let p = self_plan(right_filtered, different_keys, 0);
+            let count = Plan::count(p.clone(), vec![], None, FieldId(5), "count".into()).unwrap();
+            let projected = Plan::project(
+                count.clone(),
+                vec![rock_algebra::Projection {
+                    id: FieldId(6),
+                    name: "n".into(),
+                    expr: Expr::Column(FieldId(5)),
+                }],
+            )
+            .unwrap();
+            for plan in [&count, &projected] {
+                assert!(matches!(
+                    rock_engine::JoinCountEngine::new(plan, limits()),
+                    Err(Error::UnsupportedPlan)
+                ));
+            }
+            let mut e = JoinEngine::new(&p, limits()).unwrap();
+            assert_eq!(
+                e.apply(Epoch(0), &vec![], &vec![]),
+                Err(Error::UnsupportedPlan)
+            );
+            assert_eq!(e.epoch(), Epoch(0));
+        }
+    }
 }

@@ -19,10 +19,16 @@ impl<'a> JoinCountEngine<'a> {
         let Node::Count { input, .. } = count_plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        if !matches!(input.node(), Node::InnerJoin { .. }) {
+        let Node::InnerJoin { left, right, .. } = input.node() else {
+            return Err(Error::UnsupportedPlan);
+        };
+        let join = JoinEngine::new(input, limits)?;
+        if join.sources().0 == join.sources().1
+            && (matches!(left.node(), Node::Filter { .. })
+                || matches!(right.node(), Node::Filter { .. }))
+        {
             return Err(Error::UnsupportedPlan);
         }
-        let join = JoinEngine::new(input, limits)?;
         // Join plan backing remains resident while COUNT is constructed.
         let count_limits = Limits {
             bytes: limits
