@@ -203,3 +203,53 @@ fn exclusive_upper_does_not_wrap() {
     assert_eq!(Epoch(0).checked_next(), Some(Epoch(1)));
     assert_eq!(Epoch(u64::MAX).checked_next(), None);
 }
+
+#[test]
+fn combined_value_metadata_counts_each_numeric_and_actual_backing() {
+    use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+    let mut text = String::with_capacity(257);
+    text.push('x');
+    let text_capacity = text.capacity();
+    let small = ScaledNumeric::new(NumericInteger::from(12), 2).unwrap();
+    let mut limbs = vec![0; 112];
+    limbs[0] = 1;
+    limbs[111] = 1;
+    let wide = ScaledNumeric::try_from_limbs(&limbs, false, 9).unwrap();
+    let wide_bytes = wide.allocated_bytes().unwrap();
+    let mut values = Vec::with_capacity(8);
+    values.push(Value::Text(text));
+    values.push(Value::Numeric(small));
+    values.push(Value::Numeric(wide));
+    values.push(Value::Null);
+    let value_capacity = values.capacity() * std::mem::size_of::<Value>();
+    let schema = Schema::new(vec![
+        field(1, "text", LogicalType::BinaryUtf8V1, false),
+        field(2, "small", LogicalType::Numeric, false),
+        field(3, "wide", LogicalType::Numeric, false),
+        field(4, "null", LogicalType::BigInt, true),
+    ])
+    .unwrap();
+    let row = Row::new(&schema, values).unwrap();
+    let backing = text_capacity + wide_bytes;
+    assert_eq!(
+        rock_core::values_allocated_bytes_and_numeric_count(row.values()),
+        Some((backing, 2))
+    );
+    assert_eq!(
+        row.allocated_bytes_and_numeric_count(),
+        Some((value_capacity + backing, 2))
+    );
+    assert_eq!(row.allocated_bytes(), Some(value_capacity + backing));
+    assert_eq!(
+        rock_core::numeric_comparison_work(row.values()),
+        Some(2 * rock_core::scaled_numeric::COMPARISON_WORK)
+    );
+    assert_eq!(
+        rock_core::numeric_comparison_work_for_count(2),
+        rock_core::numeric_comparison_work(row.values())
+    );
+    assert_eq!(
+        rock_core::numeric_comparison_work_for_count(usize::MAX),
+        None
+    );
+}

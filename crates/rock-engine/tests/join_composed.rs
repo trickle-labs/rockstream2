@@ -296,10 +296,15 @@ fn retained_projected_result_is_included_in_state_admission() {
 }
 
 #[test]
-fn rejects_join_with_non_source_input() {
+fn rejects_join_with_nested_input_filter() {
     let left = Plan::filter(
         Plan::source(RelationId(1), schema(1, 2)),
         Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(literal(0))),
+    )
+    .unwrap();
+    let left = Plan::filter(
+        left,
+        Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(literal(1))),
     )
     .unwrap();
     let joined = Plan::inner_join(
