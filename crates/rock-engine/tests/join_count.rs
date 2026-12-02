@@ -426,3 +426,60 @@ fn wide_distinct_key_self_join_counts_only_non_null_values() {
         Err(Error::Overflow)
     );
 }
+
+#[test]
+fn private_fanout_exceeds_source_batch_and_public_output_caps() {
+    let p = plan(false, false);
+    let zero = output(&p, vec![Value::BigInt(0)]);
+    let nine = output(&p, vec![Value::BigInt(9)]);
+    let left: Vec<_> = (0..3)
+        .map(|i| (row(&schema(1), Some(1), Some(i)), 1))
+        .collect();
+    let right: Vec<_> = (0..3)
+        .map(|i| (row(&schema(3), Some(1), Some(i)), 1))
+        .collect();
+    let mut bounded = limits();
+    bounded.input_rows = 6;
+    bounded.output_rows = 2;
+    let mut e = JoinCountEngine::new(&p, bounded).unwrap();
+    assert_eq!(e.output(), &[(zero.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), &left, &right).unwrap(),
+        &[(zero.clone(), -1), (nine.clone(), 1)]
+    );
+    let prior = e.output().to_vec();
+    let oversized = vec![(left[0].0.clone(), 0); 7];
+    assert_eq!(
+        e.apply(Epoch(1), &oversized, &vec![]),
+        Err(Error::InputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), prior);
+    assert!(e.apply(Epoch(1), &vec![], &vec![]).unwrap().is_empty());
+    let j = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1)),
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let mut standalone = rock_engine::JoinEngine::new(&j, bounded).unwrap();
+    assert_eq!(
+        standalone.apply(Epoch(0), &left, &right),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(standalone.epoch(), Epoch(0));
+    bounded.output_rows = 1;
+    let mut final_limited = JoinCountEngine::new(&p, bounded).unwrap();
+    assert_eq!(
+        final_limited.apply(Epoch(0), &left, &right),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(final_limited.epoch(), Epoch(0));
+    assert_eq!(final_limited.output(), &[(zero, 1)]);
+    assert!(
+        final_limited
+            .apply(Epoch(0), &left, &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
