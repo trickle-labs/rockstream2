@@ -102,7 +102,7 @@ pub struct AvgEngine<'a>(CountEngine<'a>);
 impl<'a> AvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         match plan.node() {
-            Node::AvgBigInt { .. } => (),
+            Node::AvgBigInt { .. } | Node::AvgDecimal { .. } => (),
             Node::Project { input, .. } if matches!(input.node(), Node::AvgBigInt { .. }) => (),
             _ => return Err(Error::UnsupportedPlan),
         }
@@ -127,7 +127,7 @@ impl<'a> AvgEngine<'a> {
 
 // Compute the leading base-10000 group by finding a power threshold, then
 // dividing once. This is independent of the reference's repeated division.
-fn leading(value: i256) -> Result<(i32, i256), Error> {
+pub(super) fn leading(value: i256) -> Result<(i32, i256), Error> {
     let base = i256::from(10_000);
     let mut power = i256::ONE;
     let mut weight = 0;
