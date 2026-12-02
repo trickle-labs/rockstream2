@@ -269,4 +269,16 @@ fn nested_input_filter_is_rejected_for_count_and_self_join() {
         JoinCountEngine::new(&count, limits()),
         Err(Error::UnsupportedPlan)
     ));
+    let filtered = filter(rename(Plan::source(RelationId(1), schema(1)), 1, 11), 12, 0);
+    let join = Plan::inner_join(
+        filtered,
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(11), FieldId(3))],
+    )
+    .unwrap();
+    let count = Plan::count(join, vec![], None, FieldId(19), "n".into()).unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&count, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
 }
