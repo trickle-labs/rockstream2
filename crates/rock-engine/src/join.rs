@@ -140,12 +140,6 @@ impl<'a> JoinEngine<'a> {
         if left_id == right_id && left_schema != right_schema {
             return Err(Error::UnsupportedPlan);
         }
-        if left_id == right_id
-            && (matches!(left.node(), Node::Filter { .. })
-                || matches!(right.node(), Node::Filter { .. }))
-        {
-            return Err(Error::UnsupportedPlan);
-        }
         inspect_composed_plan(join, &mut budget)?;
         budget.bytes(
             keys.capacity()
@@ -311,10 +305,7 @@ impl<'a> JoinEngine<'a> {
             unreachable!()
         };
         // Validate predicates even when a row has no matching opposite key.
-        for (prepared, plan) in [
-            (&l, left_plan.as_ref()),
-            (&prepared_right, right_plan.as_ref()),
-        ] {
+        for (prepared, plan) in [(&l, left_plan.as_ref()), (r, right_plan.as_ref())] {
             if matches!(plan.node(), Node::Filter { .. }) {
                 for item in prepared {
                     input_passes(plan, &item.row, budget)?;
