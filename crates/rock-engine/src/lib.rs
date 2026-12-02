@@ -24,7 +24,7 @@ pub use join_count::JoinCountEngine;
 pub use sum::SumEngine;
 
 use rock_algebra::{Expr, Node, Plan};
-use rock_core::{Epoch, FieldId, RelationId, Row, RowError, Schema, Value};
+use rock_core::{Epoch, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
 use std::mem::size_of;
 
 const MAX_DEPTH: usize = 128;
@@ -51,6 +51,7 @@ pub enum Error {
     EpochOverflow,
     InvalidRow(RowError),
     InvalidMultiplicity,
+    RepresentationCollision,
     Overflow,
     InputLimit,
     StateLimit,
@@ -77,6 +78,8 @@ pub struct Engine<'a> {
     plan: &'a Plan,
     source: RelationId,
     source_schema: &'a Schema,
+    source_has_numeric: bool,
+    result_has_numeric: bool,
     plan_bytes: usize,
     limits: Limits,
     epoch: Epoch,
@@ -118,6 +121,18 @@ impl<'a> Engine<'a> {
             )?;
             match source_plan.node() {
                 Node::Source(source) => {
+                    plan_budget.work(source_plan.schema().fields().len())?;
+                    let source_has_numeric = source_plan
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|field| field.data_type == LogicalType::Numeric);
+                    plan_budget.work(plan.schema().fields().len())?;
+                    let result_has_numeric = plan
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|field| field.data_type == LogicalType::Numeric);
                     let slots = limits
                         .state_rows
                         .checked_add(limits.input_rows)
@@ -150,6 +165,8 @@ impl<'a> Engine<'a> {
                         plan,
                         source: *source,
                         source_schema: source_plan.schema(),
+                        source_has_numeric,
+                        result_has_numeric,
                         plan_bytes,
                         limits,
                         epoch: Epoch(0),
@@ -229,19 +246,29 @@ impl<'a> Engine<'a> {
                 });
             }
         }
-        consolidate(&mut input_changes, &mut budget)?;
+        if self.source_has_numeric {
+            input_changes =
+                prepare_numeric_changes(input_changes, &self.input, Some(self.plan), &mut budget)?;
+        } else {
+            consolidate(&mut input_changes, &mut budget)?;
+        }
 
         budget.access(&self.input, &input_changes)?;
+        if !self.source_has_numeric {
+            for change in &input_changes {
+                budget.work(1)?;
+                let existing = lookup(&self.input, &change.row);
+                let count = i128::from(existing) + change.weight;
+                if count < 0 {
+                    return Err(Error::InvalidMultiplicity);
+                }
+                i64::try_from(count).map_err(|_| Error::Overflow)?;
+            }
+        }
         let mut result_changes = Vec::new();
         budget.reserve(&mut result_changes, input_changes.len())?;
         for change in &input_changes {
             budget.work(1)?;
-            let existing = lookup(&self.input, &change.row);
-            let count = i128::from(existing) + change.weight;
-            if count < 0 {
-                return Err(Error::InvalidMultiplicity);
-            }
-            i64::try_from(count).map_err(|_| Error::Overflow)?;
             if let Some(row) = transform(self.plan, &change.row, &mut budget)? {
                 result_changes.push(Change {
                     row,
@@ -249,7 +276,12 @@ impl<'a> Engine<'a> {
                 });
             }
         }
-        consolidate(&mut result_changes, &mut budget)?;
+        if self.result_has_numeric {
+            result_changes =
+                prepare_numeric_changes(result_changes, &self.result, None, &mut budget)?;
+        } else {
+            consolidate(&mut result_changes, &mut budget)?;
+        }
 
         budget.access(&self.result, &result_changes)?;
         let mut output = Vec::new();
@@ -259,11 +291,13 @@ impl<'a> Engine<'a> {
         budget.reserve(&mut output, result_changes.len())?;
         for change in &result_changes {
             budget.work(1)?;
-            let count = i128::from(lookup(&self.result, &change.row)) + change.weight;
-            if count < 0 {
-                return Err(Error::InvalidMultiplicity);
+            if !self.result_has_numeric {
+                let count = i128::from(lookup(&self.result, &change.row)) + change.weight;
+                if count < 0 {
+                    return Err(Error::InvalidMultiplicity);
+                }
+                i64::try_from(count).map_err(|_| Error::Overflow)?;
             }
-            i64::try_from(count).map_err(|_| Error::Overflow)?;
             let weight = i64::try_from(change.weight).map_err(|_| Error::Overflow)?;
             output.push((budget.copy_row(&change.row)?, weight));
         }
@@ -319,10 +353,167 @@ fn inspect_expr(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<(), Er
     Ok(())
 }
 
-fn lookup(entries: &[Entry], row: &Row) -> i64 {
+fn lookup_entry<'a>(entries: &'a [Entry], row: &Row) -> Option<&'a Entry> {
     entries
         .binary_search_by(|entry| entry.row.cmp(row))
-        .map_or(0, |index| entries[index].count)
+        .ok()
+        .map(|index| &entries[index])
+}
+
+fn lookup(entries: &[Entry], row: &Row) -> i64 {
+    lookup_entry(entries, row).map_or(0, |entry| entry.count)
+}
+
+struct NumericClass<'a> {
+    end: usize,
+    old: i64,
+    total: i128,
+    representative: Option<&'a Row>,
+    mixed: bool,
+}
+
+fn numeric_class<'a>(
+    changes: &'a [Change],
+    entries: &'a [Entry],
+    first: usize,
+) -> Result<NumericClass<'a>, Error> {
+    let old = lookup_entry(entries, &changes[first].row);
+    let mut representative = old.map(|entry| &entry.row);
+    let old_count = old.map_or(0, |entry| entry.count);
+    let mut total = i128::from(old_count);
+    let mut mixed = false;
+    let mut end = first;
+    while end < changes.len() && changes[first].row == changes[end].row {
+        let change = &changes[end];
+        total = total.checked_add(change.weight).ok_or(Error::Overflow)?;
+        if change.weight > 0 {
+            if let Some(row) = representative {
+                mixed |= !avg::representation_cmp(row, &change.row).is_eq();
+            } else {
+                representative = Some(&change.row);
+            }
+        }
+        end += 1;
+    }
+    Ok(NumericClass {
+        end,
+        old: old_count,
+        total,
+        representative,
+        mixed,
+    })
+}
+
+fn prepare_numeric_changes(
+    mut changes: Vec<Change>,
+    entries: &[Entry],
+    source_plan: Option<&Plan>,
+    budget: &mut Budget,
+) -> Result<Vec<Change>, Error> {
+    sort_changes(&mut changes, budget, false)?;
+    budget.work(changes.len())?;
+    let max_fields = changes
+        .iter()
+        .map(|c| c.row.values().len())
+        .max()
+        .unwrap_or(0);
+    budget.work(
+        changes
+            .len()
+            .checked_mul(max_fields)
+            .and_then(|n| n.checked_mul(4 * size_of::<Value>()))
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    budget.access(entries, &changes)?;
+    budget.access(entries, &changes)?;
+    let mut first = 0;
+    let mut collision = false;
+    while first < changes.len() {
+        let class = numeric_class(&changes, entries, first)?;
+        if class.total < 0 {
+            return Err(Error::InvalidMultiplicity);
+        }
+        i64::try_from(class.total).map_err(|_| Error::Overflow)?;
+        collision |= class.total > 0 && class.mixed && source_plan.is_none();
+        first = class.end;
+    }
+    if collision {
+        return Err(Error::RepresentationCollision);
+    }
+
+    let mut prepared = Vec::new();
+    budget.reserve(&mut prepared, changes.len())?;
+    let mut first = 0;
+    while first < changes.len() {
+        let class = numeric_class(&changes, entries, first)?;
+        if class.total > 0
+            && class.mixed
+            && let Some(plan) = source_plan
+        {
+            let representative = class
+                .representative
+                .expect("mixed class has a representative");
+            let expected = transform(plan, representative, budget)?;
+            budget.work(class.end.checked_sub(first).ok_or(Error::WorkLimit)?)?;
+            for change in &changes[first..class.end] {
+                if change.weight <= 0 {
+                    continue;
+                }
+                let actual = transform(plan, &change.row, budget)?;
+                if !same_observation(expected.as_ref(), actual.as_ref(), budget)? {
+                    return Err(Error::RepresentationCollision);
+                }
+            }
+        }
+        let weight = class.total - i128::from(class.old);
+        if weight != 0 {
+            let row = class
+                .representative
+                .expect("nonzero class has a representative");
+            prepared.push(Change {
+                row: budget.copy_row(row)?,
+                weight,
+            });
+        }
+        first = class.end;
+    }
+    Ok(prepared)
+}
+
+fn same_observation(
+    left: Option<&Row>,
+    right: Option<&Row>,
+    budget: &mut Budget,
+) -> Result<bool, Error> {
+    let (left, right) = match (left, right) {
+        (None, None) => return Ok(true),
+        (Some(left), Some(right)) => (left, right),
+        _ => return Ok(false),
+    };
+    budget.work(
+        left.values()
+            .len()
+            .checked_add(right.values().len())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    let (left_bytes, left_numeric) = left
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
+    let (right_bytes, right_numeric) = right
+        .allocated_bytes_and_numeric_count()
+        .ok_or(Error::ByteLimit)?;
+    let numeric = left_numeric
+        .checked_add(right_numeric)
+        .ok_or(Error::WorkLimit)?;
+    budget.work(
+        left_bytes
+            .checked_add(right_bytes)
+            .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric)?))
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    Ok(avg::representation_cmp(left, right).is_eq())
 }
 
 fn resulting_size(entries: &[Entry], changes: &[Change]) -> usize {
@@ -404,6 +595,35 @@ fn consolidate_with_representation(
     budget: &mut Budget,
     representation: bool,
 ) -> Result<(), Error> {
+    sort_changes(changes, budget, representation)?;
+    let compare = |a: &Row, b: &Row| {
+        if representation {
+            avg::representation_cmp(a, b)
+        } else {
+            a.cmp(b)
+        }
+    };
+    let mut index = 0;
+    while index + 1 < changes.len() {
+        if compare(&changes[index].row, &changes[index + 1].row).is_eq() {
+            let other = changes.remove(index + 1);
+            changes[index].weight = changes[index]
+                .weight
+                .checked_add(other.weight)
+                .ok_or(Error::Overflow)?;
+        } else {
+            index += 1;
+        }
+    }
+    changes.retain(|change| change.weight != 0);
+    Ok(())
+}
+
+fn sort_changes(
+    changes: &mut [Change],
+    budget: &mut Budget,
+    representation: bool,
+) -> Result<(), Error> {
     // Sort work is charged independently of values and unrelated retained state.
     let n = changes.len();
     let comparisons_and_shifts = n.checked_mul(n).ok_or(Error::WorkLimit)?;
@@ -469,19 +689,6 @@ fn consolidate_with_representation(
             position -= 1;
         }
     }
-    let mut index = 0;
-    while index + 1 < changes.len() {
-        if compare(&changes[index].row, &changes[index + 1].row).is_eq() {
-            let other = changes.remove(index + 1);
-            changes[index].weight = changes[index]
-                .weight
-                .checked_add(other.weight)
-                .ok_or(Error::Overflow)?;
-        } else {
-            index += 1;
-        }
-    }
-    changes.retain(|change| change.weight != 0);
     Ok(())
 }
 
@@ -734,6 +941,42 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_observation_comparison_is_precharged() {
+        use rock_core::{Field, LogicalType, NumericInteger, scaled_numeric::ScaledNumeric};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = |n, scale| {
+            Row::new(
+                &schema,
+                vec![Value::Numeric(
+                    ScaledNumeric::new(NumericInteger::from(n), scale).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let (a, b) = (row(10, 1), row(100, 2));
+        assert_eq!(a, b);
+        let mut short = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: 3,
+        };
+        assert_eq!(
+            same_observation(Some(&a), Some(&b), &mut short),
+            Err(Error::WorkLimit)
+        );
+        let mut enough = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(same_observation(Some(&a), Some(&b), &mut enough), Ok(false));
+    }
 
     #[test]
     fn wide_value_and_row_copy_admit_backing_before_clone() {
