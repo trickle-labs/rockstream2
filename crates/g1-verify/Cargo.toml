@@ -48,6 +48,10 @@ name = "avg_bigint_reference"
 test = true
 
 [[example]]
+name = "decimal_equality"
+test = true
+
+[[example]]
 name = "avg_sql_reference"
 test = true
 
@@ -97,6 +101,10 @@ test = true
 
 [[example]]
 name = "avg_decimal_reference"
+test = true
+
+[[example]]
+name = "decimal_greater"
 test = true
 
 [[example]]

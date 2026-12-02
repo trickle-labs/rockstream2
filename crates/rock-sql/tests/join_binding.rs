@@ -570,3 +570,33 @@ fn paired_join_aggregates_preserve_projection_order_and_argument_restrictions() 
         );
     }
 }
+
+#[test]
+fn decimal_comparisons_in_sql_join_predicates_remain_unsupported() {
+    use rock_core::decimal::DecimalType;
+    let mut fields = schema(1).fields().to_vec();
+    fields[1].data_type = LogicalType::Decimal(DecimalType::new(8, 2).unwrap());
+    let input = Schema::new(fields).unwrap();
+    let relations = [Relation {
+        name: "items",
+        id: RelationId(1),
+        schema: &input,
+    }];
+    for op in ["=", ">"] {
+        let sql = format!(
+            "SELECT a.id FROM items a JOIN items b ON a.id = b.id WHERE a.value {op} b.value"
+        );
+        assert_eq!(
+            bind_join(&sql, &relations),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    assert!(
+        bind_join(
+            "SELECT a.id FROM items a JOIN items b ON a.value = b.value",
+            &relations
+        )
+        .is_err()
+    );
+}

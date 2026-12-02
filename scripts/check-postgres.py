@@ -226,6 +226,47 @@ if len(binding) != 3 or binding[0] != 'binding' or binding[1] != postgres[10] or
     raise AssertionError(f'SQL wrong-binding control failed: engine={observed[10]!r}, postgres={postgres[10]!r}')
 print('PostgreSQL original-SQL projection cuts and wrong-binding control passed')
 
+# Same-descriptor DECIMAL ordering, using the exact original SQL for every scale.
+decimal_greater_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_greater', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+decimal_greater_wrong = 'SELECT id FROM items WHERE b > a'
+def decimal_greater_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(id::text || ':' || n::text, ',' ORDER BY id), '') "
+            f'FROM (SELECT id, count(*) AS n FROM ({query}) AS rows(id) GROUP BY id) AS bag;')
+for scale in (-1000, 2, 1000):
+    def d(coefficient):
+        return f'{coefficient}e{-scale}'
+    decimal_greater_commands = [
+        f'CREATE TEMP TABLE items (id bigint NOT NULL, a numeric(38,{scale}), b numeric(38,{scale}));',
+        decimal_greater_cut(0, decimal_greater_sql),
+        'BEGIN;',
+        f'INSERT INTO items VALUES (1,{d(2)},{d(1)}),(1,{d(2)},{d(1)}),(2,{d(-2)},{d(-1)}),(3,NULL,{d(0)}),(4,{d(1)},{d(1)}),(5,{d(-1)},{d(-2)});',
+        'COMMIT;',
+        decimal_greater_cut(1, decimal_greater_sql), decimal_greater_cut(1, decimal_greater_wrong),
+        'BEGIN;',
+        'DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 LIMIT 1);',
+        'DELETE FROM items WHERE id=2;',
+        f'INSERT INTO items VALUES (2,{d(2)},{d(-1)});',
+        'COMMIT;',
+        decimal_greater_cut(2, decimal_greater_sql),
+        'DELETE FROM items;',
+        decimal_greater_cut(3, decimal_greater_sql),
+    ]
+    decimal_greater_pg = subprocess.run(
+        ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+        input='\n'.join(decimal_greater_commands), text=True, capture_output=True, check=True, env=os.environ,
+    ).stdout.splitlines()
+    decimal_greater_engine = subprocess.run(
+        ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_greater', '--', str(scale)],
+        cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+    ).stdout.splitlines()
+    if (len(decimal_greater_pg) != 5 or decimal_greater_engine != decimal_greater_pg[:2] + decimal_greater_pg[3:] or
+            decimal_greater_pg[1] == decimal_greater_pg[2]):
+        raise AssertionError(f'DECIMAL ordering SQL or wrong-column control failed at scale {scale}: engine={decimal_greater_engine!r}, postgres={decimal_greater_pg!r}')
+print('PostgreSQL original-SQL same-descriptor DECIMAL ordering cuts and wrong-column controls passed')
+
 # These are the original SQL texts used by the SQL-to-reference transcript,
 # evaluated directly by PostgreSQL against the independent input history.
 count_queries = [
@@ -626,6 +667,42 @@ avg_runtime_pg = subprocess.run(
 if avg_runtime_pg != ['1.6666666666666667', '1.00010000000000000000', '1.0001000000000000']:
     raise AssertionError(f'BIGINT AVG runtime raw expectations differ from PostgreSQL: {avg_runtime_pg!r}')
 print('PostgreSQL BIGINT AVG and weighted scale-boundary expectations passed')
+
+# Same-descriptor DECIMAL column equality: original bound SQL at complete cuts.
+decimal_eq_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_equality', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+def decimal_eq_cut(index, cut, query):
+    return (f"SELECT '{index}:{cut}:' || COALESCE(string_agg(id::text || ':' || n::text, ',' ORDER BY id), '') "
+            f'FROM (SELECT id,count(*) AS n FROM ({query}) AS selected GROUP BY id) AS bag;')
+decimal_eq_commands = []
+for index, (precision, scale, negative, positive) in enumerate([
+    (38, 2, '-' + '9' * 36 + '.99', '9' * 36 + '.99'), (1, -1000, '-1e1000', '1e1000'), (1, 1000, '-1e-1000', '1e-1000'),
+]):
+    decimal_eq_commands.extend([
+        f'CREATE TEMP TABLE items (id bigint, a numeric({precision},{scale}), b numeric({precision},{scale}));',
+        decimal_eq_cut(index, 0, decimal_eq_query),
+        f'INSERT INTO items VALUES (1,{negative},{negative}),(1,{negative},{negative}),(2,{negative},{positive}),(3,NULL,{positive}),(4,0,0);',
+        decimal_eq_cut(index, 1, decimal_eq_query),
+        decimal_eq_cut(index, 1, 'SELECT id FROM items WHERE a <> b'),
+        "DO $$ BEGIN DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE id=1 LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing decimal equality preimage'; END IF; DELETE FROM items WHERE id=2; IF NOT FOUND THEN RAISE EXCEPTION 'missing excluded preimage'; END IF; END $$;",
+        decimal_eq_cut(index, 2, decimal_eq_query),
+        "DO $$ BEGIN DELETE FROM items WHERE id=1; IF NOT FOUND THEN RAISE EXCEPTION 'missing equality preimage'; END IF; DELETE FROM items WHERE id=3; IF NOT FOUND THEN RAISE EXCEPTION 'missing null preimage'; END IF; END $$;",
+        decimal_eq_cut(index, 3, decimal_eq_query),
+        'DROP TABLE items;',
+    ])
+decimal_eq_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(decimal_eq_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+decimal_eq_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'decimal_equality'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(decimal_eq_pg) != 15 or decimal_eq_engine != [line for i, line in enumerate(decimal_eq_pg) if i % 5 != 2] or any(decimal_eq_pg[i] == decimal_eq_pg[i+1] for i in [1,6,11]):
+    raise AssertionError(f'DECIMAL equality mismatch or wrong-filter control: engine={decimal_eq_engine!r}, postgres={decimal_eq_pg!r}')
+print('PostgreSQL original-SQL same-descriptor DECIMAL equality and wrong-filter controls passed')
 
 # Bind and submit the same original BIGINT AVG SQL at each complete snapshot.
 avg_sql_queries = [subprocess.run(

@@ -691,16 +691,14 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
             _ => panic!("unexpected decimal SUM group"),
         }
     }
-    assert_eq!(
+    assert!(
         bind(
             "SELECT SUM(v) FROM orders WHERE v = v",
             "orders",
             RelationId(7),
             input.clone()
-        ),
-        Err(BindError::InvalidPlan(
-            rock_algebra::PlanError::UnsupportedDecimalOperation
-        ))
+        )
+        .is_ok()
     );
     for sql in [
         "SELECT SUM(v + 1) FROM orders",
@@ -778,4 +776,25 @@ fn decimal_avg_sql_binding_preserves_projection_and_alias() {
     assert!(
         matches!(p.node(), rock_algebra::Node::Project { input, .. } if matches!(input.node(), rock_algebra::Node::AvgDecimal { .. }))
     );
+}
+
+#[test]
+fn decimal_ordering_with_sql_literals_stays_unsupported() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    for sql in [
+        "SELECT amount FROM items WHERE amount > 1",
+        "SELECT amount FROM items WHERE amount > 1.20",
+    ] {
+        assert!(
+            bind(sql, "items", RelationId(1), input.clone()).is_err(),
+            "{sql}"
+        );
+    }
 }
