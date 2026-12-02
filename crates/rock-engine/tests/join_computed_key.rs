@@ -330,3 +330,92 @@ fn computed_key_work_and_byte_exhaustion_retry() {
         }
     }
 }
+
+#[test]
+fn computed_keys_with_filtered_inputs_stay_rejected_in_both_roles_and_orders() {
+    let yes = || Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    for computed_left in [false, true] {
+        for kind in 0..3 {
+            let (computed, bool_relation, bool_id, alias) = if computed_left {
+                (input(1, 1, 11, 0), 2, 3, 21)
+            } else {
+                (input(2, 3, 21, 0), 1, 1, 11)
+            };
+            let s = Schema::new(vec![Field {
+                id: FieldId(bool_id),
+                name: "flag".into(),
+                data_type: LogicalType::Boolean,
+                nullable: true,
+            }])
+            .unwrap();
+            let src = Plan::source(RelationId(bool_relation), s);
+            let project = |p| {
+                Plan::project(
+                    p,
+                    vec![
+                        Projection {
+                            id: FieldId(alias),
+                            name: "flag".into(),
+                            expr: Expr::Column(FieldId(bool_id)),
+                        },
+                        Projection {
+                            id: FieldId(alias + 1),
+                            name: "extra".into(),
+                            expr: lit(7),
+                        },
+                    ],
+                )
+                .unwrap()
+            };
+            let (other, other_key) = match kind {
+                0 => (Plan::filter(src, yes()).unwrap(), FieldId(bool_id)),
+                1 => (Plan::filter(project(src), yes()).unwrap(), FieldId(alias)),
+                _ => (project(Plan::filter(src, yes()).unwrap()), FieldId(alias)),
+            };
+            let (left, right, key) = if computed_left {
+                (computed, other, (FieldId(13), other_key))
+            } else {
+                (other, computed, (other_key, FieldId(23)))
+            };
+            let p = Plan::inner_join(left, right, vec![key]).unwrap();
+            assert!(
+                matches!(JoinEngine::new(&p, limits()), Err(Error::UnsupportedPlan)),
+                "computed_left={computed_left} kind={kind}"
+            );
+        }
+    }
+}
+
+#[test]
+fn computed_key_count_is_rejected_for_either_input() {
+    for computed_left in [false, true] {
+        let (computed, bool_relation, bool_id) = if computed_left {
+            (input(1, 1, 11, 0), 2, 3)
+        } else {
+            (input(2, 3, 21, 0), 1, 1)
+        };
+        let s = Schema::new(vec![Field {
+            id: FieldId(bool_id),
+            name: "flag".into(),
+            data_type: LogicalType::Boolean,
+            nullable: true,
+        }])
+        .unwrap();
+        let other = Plan::source(RelationId(bool_relation), s);
+        let (left, right, key) = if computed_left {
+            (computed, other, (FieldId(13), FieldId(bool_id)))
+        } else {
+            (other, computed, (FieldId(bool_id), FieldId(23)))
+        };
+        let join = Plan::inner_join(left, right, vec![key]).unwrap();
+        assert!(JoinEngine::new(&join, limits()).is_ok());
+        let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
+        assert!(matches!(
+            JoinCountEngine::new(&count, limits()),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
+}

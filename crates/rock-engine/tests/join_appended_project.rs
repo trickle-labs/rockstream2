@@ -1,7 +1,7 @@
 //! A distinct-source join with identity-preserving computed input columns.
 use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{Error, JoinCountEngine, JoinEngine, Limits};
+use rock_engine::{Error, JoinEngine, Limits};
 use std::collections::BTreeMap;
 fn schema(id: u64) -> Schema {
     Schema::new(
@@ -211,7 +211,7 @@ fn unmatched_expression_error_and_state_exhaustion_are_atomic() {
     );
 }
 #[test]
-fn computed_keys_filters_self_joins_and_count_remain_unsupported() {
+fn computed_keys_nested_filters_and_self_joins_remain_unsupported() {
     let left = projected(1, 1, 11);
     let right = projected(2, 3, 21);
     let key = Plan::inner_join(
@@ -229,6 +229,11 @@ fn computed_keys_filters_self_joins_and_count_remain_unsupported() {
         Expr::Greater(Box::new(Expr::Column(FieldId(13))), Box::new(lit(0))),
     )
     .unwrap();
+    let filter = Plan::filter(
+        filter,
+        Expr::Greater(Box::new(Expr::Column(FieldId(13))), Box::new(lit(0))),
+    )
+    .unwrap();
     let join = Plan::inner_join(filter, right.clone(), vec![(FieldId(11), FieldId(21))]).unwrap();
     assert!(matches!(
         JoinEngine::new(&join, limits()),
@@ -240,35 +245,6 @@ fn computed_keys_filters_self_joins_and_count_remain_unsupported() {
         JoinEngine::new(&same, limits()),
         Err(Error::UnsupportedPlan)
     ));
-    let join = Plan::inner_join(left, right, vec![(FieldId(11), FieldId(21))]).unwrap();
-    let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&count, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
-    for appended_left in [false, true] {
-        let left = if appended_left {
-            projected(1, 1, 11)
-        } else {
-            Plan::source(RelationId(1), schema(1))
-        };
-        let right = if appended_left {
-            Plan::source(RelationId(2), schema(3))
-        } else {
-            projected(2, 3, 21)
-        };
-        let key = if appended_left {
-            (FieldId(11), FieldId(3))
-        } else {
-            (FieldId(1), FieldId(21))
-        };
-        let join = Plan::inner_join(left, right, vec![key]).unwrap();
-        let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
-        assert!(matches!(
-            JoinCountEngine::new(&count, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
-    }
 }
 
 #[test]

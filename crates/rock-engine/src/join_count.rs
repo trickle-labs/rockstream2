@@ -22,10 +22,24 @@ impl<'a> JoinCountEngine<'a> {
         let Node::InnerJoin { left, right, .. } = input.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        if crate::join::input_has_appended(left) || crate::join::input_has_appended(right) {
+        // Filtering around an appended projection needs separate composition coverage.
+        if [left.as_ref(), right.as_ref()]
+            .into_iter()
+            .any(|plan| match plan.node() {
+                Node::Filter { input, .. } => crate::join::input_has_appended(input),
+                Node::Project { input, .. } => {
+                    matches!(input.node(), Node::Filter { .. })
+                        && crate::join::input_has_appended(plan)
+                }
+                _ => false,
+            })
+        {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
+        if join.has_computed_key {
+            return Err(Error::UnsupportedPlan);
+        }
         // Join plan backing remains resident while COUNT is constructed.
         let count_limits = Limits {
             bytes: limits
