@@ -1,6 +1,6 @@
 //! Explicit-schema SQL binding into the typed relational algebra.
 
-use rock_algebra::{Expr, Plan, PlanError, Projection};
+use rock_algebra::{Expr, Node, Plan, PlanError, Projection};
 use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
     BinaryOperator, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
@@ -230,11 +230,6 @@ fn is_sum_name(function: &Function) -> Result<bool, BindError> {
     }
 }
 
-enum Aggregate {
-    Count(Option<Expr>),
-    Sum(FieldId),
-}
-
 fn has_function(projection: &[SelectItem]) -> bool {
     projection.iter().any(|item| {
         let expr = match item {
@@ -250,7 +245,7 @@ fn bind_aggregate(
     projection: &[SelectItem],
     groups: &[SqlExpr],
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
-    allow_sum: bool,
+    direct_source: bool,
 ) -> Result<Plan, BindError> {
     let mut group_ids = Vec::new();
     for group in groups {
@@ -263,11 +258,17 @@ fn bind_aggregate(
         }
         group_ids.push(id);
     }
-    let count_id = (0..=group_ids.len())
+    let mut available_ids = (0..=group_ids.len() + 1)
         .map(|n| FieldId(n as u64))
-        .find(|id| !group_ids.contains(id))
-        .ok_or(BindError::ResourceLimit)?;
-    let mut aggregate = None;
+        .filter(|id| !group_ids.contains(id));
+    let count_id = available_ids.next().ok_or(BindError::ResourceLimit)?;
+    let sum_id = if direct_source {
+        count_id
+    } else {
+        available_ids.next().ok_or(BindError::ResourceLimit)?
+    };
+    let mut count_arg = None;
+    let mut sum_field = None;
     let mut selected = Vec::new();
     for (index, item) in projection.iter().enumerate() {
         let (expr, name) = match item {
@@ -277,27 +278,28 @@ fn bind_aggregate(
         };
         let bound = match unnest(expr) {
             SqlExpr::Function(function) => {
-                if aggregate.is_some() {
+                if direct_source && (count_arg.is_some() || sum_field.is_some()) {
                     return Err(BindError::Unsupported);
                 }
-                let is_count = is_count_name(function)?;
-                let is_sum = allow_sum && is_sum_name(function)?;
-                if !is_count && !is_sum {
-                    return Err(BindError::Unsupported);
-                }
-                let arg =
-                    aggregate_argument(function, plan.schema(), resolve, is_count && allow_sum)?;
-                aggregate = Some(if is_count {
-                    Aggregate::Count(arg)
-                } else if is_sum {
-                    let Some(Expr::Column(id)) = arg else {
+                if is_count_name(function)? && count_arg.is_none() {
+                    count_arg = Some(aggregate_argument(
+                        function,
+                        plan.schema(),
+                        resolve,
+                        direct_source,
+                    )?);
+                    Expr::Column(count_id)
+                } else if is_sum_name(function)? && sum_field.is_none() {
+                    let Some(Expr::Column(id)) =
+                        aggregate_argument(function, plan.schema(), resolve, false)?
+                    else {
                         return Err(BindError::Unsupported);
                     };
-                    Aggregate::Sum(id)
+                    sum_field = Some(id);
+                    Expr::Column(sum_id)
                 } else {
                     return Err(BindError::Unsupported);
-                });
-                Expr::Column(count_id)
+                }
             }
             _ => {
                 let (expr, _) = resolve(expr, plan.schema())?;
@@ -313,22 +315,35 @@ fn bind_aggregate(
             expr: bound,
         });
     }
-    plan = match aggregate.ok_or(BindError::Unsupported)? {
-        Aggregate::Count(arg) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
-        Aggregate::Sum(id) => {
-            let data_type = plan
-                .schema()
-                .fields()
-                .iter()
-                .find(|field| field.id == id)
-                .expect("resolved SUM field")
-                .data_type;
-            if matches!(data_type, LogicalType::Decimal(_)) {
-                Plan::sum_decimal(plan, group_ids, id, count_id, "sum".into())
-            } else {
-                Plan::sum_bigint(plan, group_ids, id, count_id, "sum".into())
-            }
+    let sum_type = sum_field.and_then(|id| {
+        plan.schema()
+            .fields()
+            .iter()
+            .find(|f| f.id == id)
+            .map(|f| f.data_type)
+    });
+    plan = match (count_arg, sum_field, sum_type) {
+        (Some(arg), None, _) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
+        (None, Some(id), Some(LogicalType::Decimal(_))) if direct_source => {
+            Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
         }
+        (None, Some(id), _) if direct_source => {
+            Plan::sum_bigint(plan, group_ids, id, sum_id, "sum".into())
+        }
+        (Some(None), Some(id), Some(LogicalType::Decimal(_)))
+            if matches!(plan.node(), Node::InnerJoin { .. }) =>
+        {
+            Plan::count_sum_decimal(
+                plan,
+                group_ids,
+                id,
+                count_id,
+                "count".into(),
+                sum_id,
+                "sum".into(),
+            )
+        }
+        _ => return Err(BindError::Unsupported),
     }
     .map_err(BindError::InvalidPlan)?;
     Plan::project(plan, selected).map_err(BindError::InvalidPlan)

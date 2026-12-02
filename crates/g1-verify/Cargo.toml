@@ -68,3 +68,7 @@ test = true
 [[example]]
 name = "join_sum_reference"
 test = true
+
+[[example]]
+name = "w1g"
+test = true
