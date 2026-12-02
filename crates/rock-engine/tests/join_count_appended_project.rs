@@ -219,7 +219,7 @@ fn unmatched_expression_error_and_late_count_overflow_retry_atomically() {
 }
 
 #[test]
-fn surrounding_filter_and_self_join_remain_unsupported() {
+fn surrounding_filter_is_supported_and_self_join_is_not() {
     let src = Plan::source(RelationId(1), schema(1));
     let pred = || Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(lit(0)));
     let before = Plan::filter(src, pred()).unwrap();
@@ -237,10 +237,7 @@ fn surrounding_filter_and_self_join_remain_unsupported() {
         let join =
             Plan::inner_join(left, projected(2, 3, 21), vec![(FieldId(11), FieldId(21))]).unwrap();
         let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
-        assert!(matches!(
-            JoinCountEngine::new(&count, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
+        assert!(JoinCountEngine::new(&count, limits()).is_ok());
     }
     let right_appended = projected(2, 3, 21);
     let rock_algebra::Node::Project { expressions, .. } = right_appended.node() else {
@@ -261,10 +258,7 @@ fn surrounding_filter_and_self_join_remain_unsupported() {
         let join =
             Plan::inner_join(projected(1, 1, 11), right, vec![(FieldId(11), FieldId(21))]).unwrap();
         let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
-        assert!(matches!(
-            JoinCountEngine::new(&count, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
+        assert!(JoinCountEngine::new(&count, limits()).is_ok());
     }
     let same = Plan::inner_join(
         appended,

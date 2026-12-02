@@ -219,7 +219,7 @@ fn filter_before_project_masks_overflow_but_filter_after_does_not() {
     }
 }
 #[test]
-fn appended_computed_keys_self_join_and_count_stay_rejected() {
+fn appended_computed_keys_and_self_join_stay_rejected() {
     for above in [false, true] {
         let nested = input(1, 1, 11, above);
         let other = input(4, 2, 21, above);
@@ -236,10 +236,7 @@ fn appended_computed_keys_self_join_and_count_stay_rejected() {
             "n".into(),
         )
         .unwrap();
-        assert!(matches!(
-            JoinCountEngine::new(&count, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
+        assert!(JoinCountEngine::new(&count, limits()).is_ok());
         let bad_key =
             Plan::inner_join(nested.clone(), other, vec![(FieldId(14), FieldId(24))]).unwrap();
         assert!(matches!(
@@ -256,7 +253,7 @@ fn appended_computed_keys_self_join_and_count_stay_rejected() {
 }
 
 #[test]
-fn count_rejects_filtered_appended_input_on_either_role() {
+fn count_accepts_filtered_appended_input_on_either_role() {
     for left_role in [false, true] {
         for above in [false, true] {
             let (left, right, key) = if left_role {
@@ -275,10 +272,7 @@ fn count_rejects_filtered_appended_input_on_either_role() {
             let join = Plan::inner_join(left, right, vec![key]).unwrap();
             assert!(JoinEngine::new(&join, limits()).is_ok());
             let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
-            assert!(matches!(
-                JoinCountEngine::new(&count, limits()),
-                Err(Error::UnsupportedPlan)
-            ));
+            assert!(JoinCountEngine::new(&count, limits()).is_ok());
         }
     }
 }
