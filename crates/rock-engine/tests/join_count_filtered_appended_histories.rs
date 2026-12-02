@@ -166,6 +166,14 @@ fn expected(
         })
         .collect()
 }
+fn output_bag(changes: &[(Row, i64)]) -> BTreeMap<Row, i64> {
+    let mut bag = BTreeMap::new();
+    for (row, weight) in changes {
+        *bag.entry(row.clone()).or_default() += weight;
+    }
+    bag.retain(|_, weight| *weight != 0);
+    bag
+}
 fn run(
     h: &History,
     la: bool,
@@ -179,7 +187,7 @@ fn run(
     let (ls, rs) = (schema(1), schema(4));
     let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
     let (mut left, mut right) = (Bag::new(), Bag::new());
-    let mut actual: BTreeMap<Row, i64> = engine.output().iter().cloned().collect();
+    let mut actual = output_bag(engine.output());
     prop_assert_eq!(&actual, &expected(&p, &left, &right, grouped, column, post));
     prop_assert_eq!(
         &actual,
@@ -354,4 +362,15 @@ fn minimized_null_count_mutant_replays() {
         &Cell::new([false; 10]),
     )
     .unwrap();
+}
+
+#[test]
+fn initial_output_duplicate_is_detected() {
+    let p = aggregate(false, false, false, true, true);
+    let engine = JoinCountEngine::new(&p, limits()).unwrap();
+    let wanted = expected(&p, &Bag::new(), &Bag::new(), false, true, true);
+    assert_eq!(output_bag(engine.output()), wanted);
+    let mut duplicate = engine.output().to_vec();
+    duplicate.extend_from_slice(engine.output());
+    assert_ne!(output_bag(&duplicate), wanted);
 }
