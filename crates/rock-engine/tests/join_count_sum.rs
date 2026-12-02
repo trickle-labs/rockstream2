@@ -297,3 +297,56 @@ fn paired_work_and_state_exhaustion_leave_both_sources_at_the_old_epoch() {
         );
     }
 }
+
+#[test]
+fn paired_self_join_is_rejected_but_distinct_sources_are_admitted() {
+    let (plan, _, _) = ungrouped(2);
+    assert!(JoinCountEngine::new(&plan, limits()).is_ok());
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(DecimalType::new(18, 2).unwrap()),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let source = Plan::source(RelationId(1), schema);
+    let renamed = Plan::project(
+        source.clone(),
+        vec![
+            Projection {
+                id: FieldId(3),
+                name: "key".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(4),
+                name: "amount".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let join = Plan::inner_join(source, renamed, vec![(FieldId(1), FieldId(3))]).unwrap();
+    let paired = Plan::count_sum_decimal(
+        join,
+        vec![],
+        FieldId(2),
+        FieldId(5),
+        "count".into(),
+        FieldId(6),
+        "sum".into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&paired, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

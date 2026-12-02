@@ -28,7 +28,10 @@ impl<'a> JoinCountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
-        if join.has_computed_key {
+        if join.has_computed_key
+            || (matches!(count_plan.node(), Node::CountSumDecimal { .. })
+                && join.sources().0 == join.sources().1)
+        {
             return Err(Error::UnsupportedPlan);
         }
         // Join plan backing remains resident while COUNT is constructed.
