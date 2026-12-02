@@ -24,6 +24,8 @@ impl<'a> JoinCountEngine<'a> {
         };
         if crate::join::input_filter_and_project(left)
             || crate::join::input_filter_and_project(right)
+            || crate::join::input_has_appended(left)
+            || crate::join::input_has_appended(right)
         {
             return Err(Error::UnsupportedPlan);
         }
