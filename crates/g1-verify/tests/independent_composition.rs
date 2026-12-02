@@ -1,7 +1,6 @@
 //! Original W1-G SQL binding and deliberately unsupported adjacent shapes.
-use rock_algebra::Node;
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
-use rock_sql::{BindError, Relation, bind_join};
+use rock_sql::{Relation, bind_join};
 fn field(id: u64, name: &str, data_type: LogicalType) -> Field {
     Field {
         id: FieldId(id),
