@@ -23,6 +23,9 @@ impl<'a> JoinCountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
+        if join.has_computed_key {
+            return Err(Error::UnsupportedPlan);
+        }
         // Join plan backing remains resident while COUNT is constructed.
         let count_limits = Limits {
             bytes: limits

@@ -33,6 +33,21 @@ fn row(s: &Schema, id: Option<i64>, value: Option<i64>) -> Row {
     )
     .unwrap()
 }
+fn observe(observed: &mut BTreeMap<Row, i64>, changes: &[(Row, i64)], cut: usize) -> String {
+    for (row, weight) in changes {
+        *observed.entry(row.clone()).or_default() += weight;
+    }
+    observed.retain(|_, weight| *weight != 0);
+    let bag = observed
+        .iter()
+        .map(|(row, weight)| match row.values() {
+            [Value::BigInt(id), Value::BigInt(count)] => format!("{id}:{count}:{weight}"),
+            _ => panic!("unexpected output"),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{cut}|{bag}")
+}
 fn cuts() -> Vec<String> {
     let s = schema();
     let relations = [
@@ -76,21 +91,10 @@ fn cuts() -> Vec<String> {
         ),
     ];
     let mut observed = BTreeMap::<Row, i64>::new();
-    let mut result = vec!["0|".to_owned()];
+    let mut result = vec![observe(&mut observed, engine.output(), 0)];
     for (epoch, (left, right)) in changes.into_iter().enumerate() {
-        for (row, weight) in engine.apply(Epoch(epoch as u64), &left, &right).unwrap() {
-            *observed.entry(row.clone()).or_default() += weight;
-        }
-        observed.retain(|_, weight| *weight != 0);
-        let bag = observed
-            .iter()
-            .map(|(row, weight)| match row.values() {
-                [Value::BigInt(id), Value::BigInt(count)] => format!("{id}:{count}:{weight}"),
-                _ => panic!("unexpected output"),
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        result.push(format!("{}|{bag}", epoch + 1));
+        let changes = engine.apply(Epoch(epoch as u64), &left, &right).unwrap();
+        result.push(observe(&mut observed, changes, epoch + 1));
     }
     result
 }

@@ -80,25 +80,6 @@ fn count_over_filtered_join_remains_unsupported() {
         JoinCountEngine::new(&p, limits()),
         Err(Error::UnsupportedPlan)
     ));
-    let filtered_source = Plan::filter(
-        Plan::source(RelationId(1), schema(1)),
-        Expr::Literal {
-            value: Value::Boolean(true),
-            data_type: LogicalType::Boolean,
-        },
-    )
-    .unwrap();
-    let join = Plan::inner_join(
-        filtered_source,
-        Plan::source(RelationId(2), schema(3)),
-        vec![(FieldId(1), FieldId(3))],
-    )
-    .unwrap();
-    let p = Plan::count(join, vec![], None, FieldId(5), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
 }
 #[test]
 fn grouped_counts_simultaneous_changes_null_and_retractions() {

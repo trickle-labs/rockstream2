@@ -221,6 +221,62 @@ fn generated_histories_match_every_cut_and_retry_invalid_epochs() {
     assert_eq!(coverage.get(), (true, true, true, true, true));
 }
 
+fn donor_cancellation(id: u8, x: i8, w: i64) -> Result<(), TestCaseError> {
+    let plan = Plan::source(RelationId(1), schema());
+    let limits = Limits {
+        input_rows: 4,
+        state_rows: 4,
+        output_rows: 4,
+        bytes: 1_000_000,
+        work: 10_000_000,
+    };
+    let row = row((id, Some(x)));
+    let mut engine = Engine::new(&plan, limits).unwrap();
+    let cancelled = vec![(row.clone(), w), (row.clone(), -w)];
+    prop_assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &cancelled)
+            .unwrap()
+            .is_empty()
+    );
+    prop_assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(row.clone(), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    prop_assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row.clone(), w)])
+            .unwrap(),
+        &[(row.clone(), w)]
+    );
+    prop_assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(row.clone(), -w)])
+            .unwrap(),
+        &[(row.clone(), -w)]
+    );
+    prop_assert_eq!(
+        engine.apply(Epoch(3), RelationId(1), &vec![(row, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    prop_assert_eq!(engine.epoch(), Epoch(3));
+    Ok(())
+}
+
+#[test]
+fn donor_insert_delete_cancels_at_and_across_epochs() {
+    TestRunner::new(config(0x1450_0008))
+        .run(&(any::<u8>(), any::<i8>(), 1i64..10_000), |(id, x, w)| {
+            donor_cancellation(id, x, w)
+        })
+        .unwrap();
+}
+
+#[test]
+fn donor_cancellation_minimized_dropped_retraction_replays() {
+    donor_cancellation(0, 0, 1).unwrap();
+}
+
 #[test]
 fn dropped_delta_is_detected_and_shrunk_to_a_valid_history() {
     let first = RefCell::new(None);
@@ -250,4 +306,71 @@ fn minimized_dropped_delta_counterexample_replays() {
     let history = vec![(vec![(0, Some(2), 1)], false)];
     assert!(run_history(&history, false).is_ok());
     assert!(run_history(&history, true).is_err());
+}
+
+fn run_overflow_history(history: &[(Snapshot, bool)]) -> Result<(), TestCaseError> {
+    let plan = plan();
+    let mut engine = Engine::new(
+        &plan,
+        Limits {
+            input_rows: 32,
+            state_rows: 32,
+            output_rows: 32,
+            bytes: 1_000_000,
+            work: 10_000_000,
+        },
+    )
+    .unwrap();
+    let mut source = Source::new();
+    let mut output = Output::new();
+    for (cut, (rows, _)) in history.iter().enumerate() {
+        let next = snapshot(rows);
+        let changes = transaction(&source, &next);
+        let delta = engine
+            .apply(Epoch(cut as u64), RelationId(1), &changes)
+            .unwrap();
+        add_output(&mut output, delta, false);
+        source = next;
+        prop_assert_eq!(&output, &expected(&source));
+    }
+    let cut = Epoch(history.len() as u64);
+    let good = row((100, Some(2)));
+    let overflow = Row::new(&schema(), vec![Value::BigInt(101), Value::BigInt(i64::MAX)]).unwrap();
+    prop_assert_eq!(
+        engine.apply(
+            cut,
+            RelationId(1),
+            &vec![(good.clone(), 1), (overflow.clone(), 1)]
+        ),
+        Err(Error::Overflow)
+    );
+    prop_assert_eq!(engine.epoch(), cut);
+    prop_assert_eq!(
+        engine.apply(cut, RelationId(1), &vec![(overflow, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let delta = engine
+        .apply(cut, RelationId(1), &vec![(good.clone(), 1)])
+        .unwrap();
+    add_output(&mut output, delta, false);
+    *source.entry((100, Some(2))).or_default() += 1;
+    prop_assert_eq!(&output, &expected(&source));
+    let delta = engine
+        .apply(Epoch(cut.0 + 1), RelationId(1), &vec![(good, -1)])
+        .unwrap();
+    add_output(&mut output, delta, false);
+    source.remove(&(100, Some(2)));
+    prop_assert_eq!(&output, &expected(&source));
+    Ok(())
+}
+
+#[test]
+fn generated_histories_reject_expression_overflow_and_retry_the_same_cut() {
+    TestRunner::new(config(0x1450_0005))
+        .run(&history_strategy(), |history| {
+            run_overflow_history(&history)
+        })
+        .unwrap();
+    // The production saturation mutant shrinks to this empty prior history.
+    assert!(run_overflow_history(&[]).is_ok());
 }

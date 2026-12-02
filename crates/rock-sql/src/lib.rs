@@ -5,7 +5,7 @@ use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
     BinaryOperator, Expr as SqlExpr, Function, FunctionArg, FunctionArgExpr, FunctionArguments,
     GroupByExpr, Ident, JoinConstraint, JoinOperator, ObjectNamePart, Query, Select, SelectFlavor,
-    SelectItem, SetExpr, Statement, TableFactor, Value as SqlValue,
+    SelectItem, SetExpr, Statement, TableFactor, UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -285,7 +285,8 @@ fn bind_aggregate(
                 if !is_count && !is_sum {
                     return Err(BindError::Unsupported);
                 }
-                let arg = aggregate_argument(function, plan.schema(), resolve)?;
+                let arg =
+                    aggregate_argument(function, plan.schema(), resolve, is_count && allow_sum)?;
                 aggregate = Some(if is_count {
                     Aggregate::Count(arg)
                 } else if is_sum {
@@ -337,6 +338,7 @@ fn aggregate_argument(
     function: &Function,
     schema: &Schema,
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
+    allow_expression: bool,
 ) -> Result<Option<Expr>, BindError> {
     if function.uses_odbc_syntax
         || !matches!(function.parameters, FunctionArguments::None)
@@ -357,7 +359,7 @@ fn aggregate_argument(
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] => Ok(None),
         [FunctionArg::Unnamed(FunctionArgExpr::Expr(expr))] => {
             let (expr, _) = resolve(expr, schema)?;
-            if matches!(expr, Expr::Column(_)) {
+            if allow_expression || matches!(expr, Expr::Column(_)) {
                 Ok(Some(expr))
             } else {
                 Err(BindError::Unsupported)
@@ -412,6 +414,30 @@ fn expression(
             )),
             _ => Err(BindError::Unsupported),
         },
+        SqlExpr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => {
+            let SqlExpr::Value(value) = unnest(expr) else {
+                return Err(BindError::Unsupported);
+            };
+            let SqlValue::Number(number, false) = &value.value else {
+                return Err(BindError::Unsupported);
+            };
+            let magnitude = number.parse::<i128>().map_err(|_| BindError::Unsupported)?;
+            let number = magnitude
+                .checked_neg()
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or(BindError::Unsupported)?;
+            let result_type = (number < i64::from(i32::MIN)).then_some(LogicalType::BigInt);
+            Ok((
+                Expr::Literal {
+                    value: Value::BigInt(number),
+                    data_type: LogicalType::BigInt,
+                },
+                result_type,
+            ))
+        }
         SqlExpr::Nested(inner) => expression(inner, schema, qualifier),
         SqlExpr::BinaryOp { left, op, right } => {
             let (left, left_type) = expression(left, schema, qualifier)?;
@@ -573,6 +599,40 @@ fn join_expression(
     }
 }
 
+fn join_keys(
+    condition: &SqlExpr,
+    columns: &[JoinColumn],
+) -> Result<Vec<(FieldId, FieldId)>, BindError> {
+    let mut pending = vec![condition];
+    let mut keys = Vec::new();
+    while let Some(term) = pending.pop() {
+        match unnest(term) {
+            SqlExpr::BinaryOp {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                pending.push(right);
+                pending.push(left);
+            }
+            SqlExpr::BinaryOp {
+                left,
+                op: BinaryOperator::Eq,
+                right,
+            } => {
+                let (a, b) = (join_column(left, columns)?, join_column(right, columns)?);
+                keys.push(match (a.side, b.side) {
+                    (0, 1) => (a.id, b.id),
+                    (1, 0) => (b.id, a.id),
+                    _ => return Err(BindError::Unsupported),
+                });
+            }
+            _ => return Err(BindError::Unsupported),
+        }
+    }
+    Ok(keys)
+}
+
 /// Bind exactly one inner equi-join, without claiming incremental execution.
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
     let (from, projection, selection, groups) = parse_select(sql)?;
@@ -653,20 +713,7 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
             .map_err(BindError::InvalidPlan)?,
         );
     }
-    let SqlExpr::BinaryOp {
-        left,
-        op: BinaryOperator::Eq,
-        right,
-    } = condition
-    else {
-        return Err(BindError::Unsupported);
-    };
-    let (a, b) = (join_column(left, &columns)?, join_column(right, &columns)?);
-    let keys = match (a.side, b.side) {
-        (0, 1) => vec![(a.id, b.id)],
-        (1, 0) => vec![(b.id, a.id)],
-        _ => return Err(BindError::Unsupported),
-    };
+    let keys = join_keys(condition, &columns)?;
     let right = plans.pop().expect("two inputs");
     let left = plans.pop().expect("two inputs");
     let mut plan = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;

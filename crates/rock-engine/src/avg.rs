@@ -14,8 +14,9 @@ use std::cmp::Ordering;
 pub(super) const FINALIZE_WORK: usize = 8192;
 
 /// An AVG output key whose identity preserves observable numeric representation.
+#[repr(transparent)]
 #[derive(Clone, Debug)]
-pub struct AvgRow(Row);
+pub struct AvgRow(pub(super) Row);
 impl AvgRow {
     pub fn values(&self) -> &[Value] {
         self.0.values()
@@ -37,17 +38,16 @@ impl Ord for AvgRow {
         representation_cmp(&self.0, &other.0)
     }
 }
-fn representation_cmp(a: &Row, b: &Row) -> Ordering {
+pub(super) fn representation_cmp(a: &Row, b: &Row) -> Ordering {
     a.cmp(b).then_with(|| {
         a.values()
             .iter()
             .zip(b.values())
             .find_map(|(a, b)| match (a, b) {
                 (Value::Numeric(a), Value::Numeric(b)) => {
-                    let order = a
-                        .scale()
-                        .cmp(&b.scale())
-                        .then_with(|| a.coefficient().cmp(&b.coefficient()));
+                    // Numerically equal canonical coefficients at the same scale
+                    // are identical; scale distinguishes their representations.
+                    let order = a.scale().cmp(&b.scale());
                     (order != Ordering::Equal).then_some(order)
                 }
                 _ => None,
@@ -62,8 +62,13 @@ impl AvgRowRef<'_> {
     pub fn values(&self) -> &[Value] {
         self.0.values()
     }
+    /// The copy is caller-owned and outside the engine budget.
     pub fn to_owned(self) -> AvgRow {
         AvgRow(self.0.clone())
+    }
+    /// Fallibly copy this caller-owned result.
+    pub fn try_to_owned(self) -> Result<AvgRow, std::collections::TryReserveError> {
+        self.0.try_clone().map(AvgRow)
     }
 }
 /// Complete-epoch AVG deltas with representation-aware row keys.
@@ -163,4 +168,44 @@ pub(super) fn finalize(sum: i256, count: i128) -> Result<ScaledNumeric, Error> {
         quotient = quotient.checked_neg().ok_or(Error::Overflow)?;
     }
     ScaledNumeric::new(quotient, scale as i16).ok_or(Error::Overflow)
+}
+
+#[cfg(test)]
+mod wide_representation_tests {
+    use super::*;
+    use rock_core::{Field, FieldId, LogicalType, NumericInteger, Schema};
+    #[test]
+    fn equal_wide_and_inline_values_keep_observable_scale_identity() {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let mut limbs = vec![0; 9];
+        limbs[8] = 100_000_000;
+        let wide = Row::new(
+            &schema,
+            vec![Value::Numeric(
+                ScaledNumeric::try_from_limbs(&limbs, false, 80).unwrap(),
+            )],
+        )
+        .unwrap();
+        let small = Row::new(
+            &schema,
+            vec![Value::Numeric(
+                ScaledNumeric::new(NumericInteger::from(1), 0).unwrap(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(wide, small);
+        let wide_key = AvgRowRef(&wide).try_to_owned().unwrap();
+        let small_key = AvgRowRef(&small).try_to_owned().unwrap();
+        assert_ne!(wide_key, small_key);
+        assert_eq!(
+            std::collections::BTreeMap::from([(wide_key, 1), (small_key, 1)]).len(),
+            2
+        );
+    }
 }

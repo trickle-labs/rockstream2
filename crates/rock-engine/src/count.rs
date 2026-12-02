@@ -1,9 +1,12 @@
 //! Direct-source COUNT over complete single-source epochs.
 use crate::join::{
     Arrangement, Key, Prepared, RESULT_NODE, Stored, charge_probe, charge_result_probe, commit,
-    key_bytes, prepare,
+    key_accounting, key_bytes, prepare,
 };
-use crate::{Budget, Change, Error, Limits, clone_value, consolidate, expression, inspect_expr};
+use crate::{
+    AvgRow, Budget, Change, Error, Limits, clone_value, consolidate_with_representation,
+    expression, inspect_expr,
+};
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::numeric::checked_weighted_sum;
@@ -65,6 +68,7 @@ pub struct CountEngine<'a> {
     predicate: Option<&'a Expr>,
     indices: Vec<usize>,
     counted: Option<usize>,
+    count_expr: Option<&'a Expr>,
     sum_mode: bool,
     avg_mode: bool,
     sum_scale: i16,
@@ -73,6 +77,7 @@ pub struct CountEngine<'a> {
     input: Arrangement,
     groups: BTreeMap<Key, Group>,
     results: BTreeMap<Row, Stored>,
+    avg_results: BTreeMap<AvgRow, Stored>,
     state_rows: usize,
     state_bytes: usize,
     plan_bytes: usize,
@@ -198,19 +203,23 @@ impl<'a> CountEngine<'a> {
                 }
             }
         }
-        if sum_mode && collapsing {
+        if sum_mode && !avg_mode && collapsing {
             return Err(Error::UnsupportedPlan);
         }
         let plan = count_plan;
-        let counted = match (sum_field, expr) {
+        let (counted, count_expr) = match (sum_field, expr) {
             (Some(id), _) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), id))
+                (Some(field_index(input.schema(), id)), None)
             }
-            (None, None) => None,
+            (None, None) => (None, None),
             (None, Some(Expr::Column(id))) => {
                 budget.work(input.schema().fields().len())?;
-                Some(field_index(input.schema(), *id))
+                (Some(field_index(input.schema(), *id)), None)
+            }
+            (None, Some(expr)) if !allow_join => {
+                inspect_expr(expr, &mut budget, 0)?;
+                (None, Some(expr))
             }
             _ => return Err(Error::UnsupportedPlan),
         };
@@ -269,6 +278,7 @@ impl<'a> CountEngine<'a> {
             (output, output_bytes) = project_output(outer, &projection, output, &mut budget)?;
         }
         let mut results = BTreeMap::new();
+        let mut avg_results = BTreeMap::new();
         let mut state_rows = 0;
         let mut state_bytes = 0;
         if collapsing && !output.is_empty() {
@@ -276,12 +286,17 @@ impl<'a> CountEngine<'a> {
                 return Err(Error::StateLimit);
             }
             let row = &output[0].0;
-            charge_result_probe(&mut budget, row)?;
+            charge_projected_result_probe(&mut budget, row, avg_mode)?;
             let charge = RESULT_NODE
                 .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
                 .ok_or(Error::ByteLimit)?;
             budget.bytes(charge)?;
-            results.insert(budget.copy_row(row)?, Stored { count: 1, charge });
+            let key = budget.copy_row(row)?;
+            if avg_mode {
+                avg_results.insert(AvgRow(key), Stored { count: 1, charge });
+            } else {
+                results.insert(key, Stored { count: 1, charge });
+            }
             state_rows = 1;
             state_bytes = charge;
         }
@@ -295,6 +310,7 @@ impl<'a> CountEngine<'a> {
             predicate,
             indices,
             counted,
+            count_expr,
             sum_mode,
             avg_mode,
             sum_scale,
@@ -303,6 +319,7 @@ impl<'a> CountEngine<'a> {
             input: Arrangement::new(),
             groups: BTreeMap::new(),
             results,
+            avg_results,
             state_rows,
             state_bytes,
             plan_bytes,
@@ -376,7 +393,14 @@ impl<'a> CountEngine<'a> {
             budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
         }
-        let prepared = prepare(changes, self.schema, &self.indices, &self.input, budget)?;
+        let prepared = prepare(
+            changes,
+            self.schema,
+            &self.indices,
+            None,
+            &self.input,
+            budget,
+        )?;
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
@@ -452,10 +476,13 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(delta))
                 .ok_or(Error::Overflow)?;
-            if self
-                .counted
-                .is_none_or(|column| item.row.values()[column] != Value::Null)
-            {
+            let non_null = if let Some(expr) = self.count_expr {
+                expression(expr, self.schema, &item.row, budget, 0)? != Value::Null
+            } else {
+                self.counted
+                    .is_none_or(|column| item.row.values()[column] != Value::Null)
+            };
+            if non_null {
                 if self.sum_mode {
                     let coefficient = match item.row.values()[self.counted.expect("SUM column")] {
                         Value::BigInt(value) => i128::from(value),
@@ -611,6 +638,12 @@ impl<'a> CountEngine<'a> {
                 group.count,
                 group.sum,
             )?;
+            if let (Value::Numeric(old), Value::Numeric(new)) = (&old_value, &value)
+                && (old.wide_coefficient().is_some() || new.wide_coefficient().is_some())
+            {
+                // Both passes may compare these old and new NUMERIC values.
+                budget.work(2 * rock_core::scaled_numeric::COMPARISON_WORK)?;
+            }
             let old_visible = self.indices.is_empty() || group.old_total != i256::ZERO;
             let new_visible = self.indices.is_empty() || group.total != i256::ZERO;
             if old_visible != new_visible || output_changed(self.avg_mode, &old_value, &value) {
@@ -705,7 +738,7 @@ impl<'a> CountEngine<'a> {
                     weight: i128::from(weight),
                 });
             }
-            consolidate(&mut changes, budget)?;
+            consolidate_with_representation(&mut changes, budget, self.avg_mode)?;
             if changes.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
             }
@@ -714,8 +747,17 @@ impl<'a> CountEngine<'a> {
             budget.reserve(&mut output, changes.len())?;
             output_bytes = 0;
             for change in changes {
-                charge_result_probe(budget, &change.row)?;
-                let stored = self.results.get(&change.row);
+                charge_projected_result_probe(budget, &change.row, self.avg_mode)?;
+                let avg_key = if self.avg_mode {
+                    Some(AvgRow(budget.copy_row(&change.row)?))
+                } else {
+                    None
+                };
+                let stored = if let Some(key) = &avg_key {
+                    self.avg_results.get(key)
+                } else {
+                    self.results.get(&change.row)
+                };
                 let old = stored.map_or(0, |entry| entry.count);
                 let new = i128::from(old)
                     .checked_add(change.weight)
@@ -743,7 +785,7 @@ impl<'a> CountEngine<'a> {
                     }
                     charge
                 };
-                charge_result_probe(budget, &change.row)?;
+                charge_projected_result_probe(budget, &change.row, self.avg_mode)?;
                 let row = budget.copy_row(&change.row)?;
                 output_bytes = output_bytes
                     .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
@@ -811,6 +853,26 @@ impl<'a> CountEngine<'a> {
             self.groups = BTreeMap::new();
         }
         for item in results {
+            if self.avg_mode {
+                let key = AvgRow(item.row);
+                if item.new == 0 {
+                    self.avg_results.remove(&key).expect("prepared AVG result");
+                } else if item.old == 0 {
+                    self.avg_results.insert(
+                        key,
+                        Stored {
+                            count: item.new,
+                            charge: item.charge,
+                        },
+                    );
+                } else {
+                    self.avg_results
+                        .get_mut(&key)
+                        .expect("prepared AVG result")
+                        .count = item.new;
+                }
+                continue;
+            }
             if item.new == 0 {
                 self.results.remove(&item.row).expect("prepared result");
             } else if item.old == 0 {
@@ -830,6 +892,9 @@ impl<'a> CountEngine<'a> {
         }
         if self.results.is_empty() {
             self.results = BTreeMap::new();
+        }
+        if self.avg_results.is_empty() {
+            self.avg_results = BTreeMap::new();
         }
         self.state_rows = state_rows;
         self.state_bytes = state_bytes;
@@ -873,9 +938,10 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
 }
 fn charge_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-    let bytes = key_bytes(key)?
+    let (allocated, numeric_count) = key_accounting(key)?;
+    let bytes = allocated
         .checked_add(size_of::<(Key, Group)>() + size_of::<usize>())
-        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work(key)?))
+        .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
 }
@@ -901,9 +967,25 @@ fn aggregate_value(
     }
 }
 // AVG display scale is observable even when two numeric values compare equal.
+fn charge_projected_result_probe(budget: &mut Budget, row: &Row, avg: bool) -> Result<(), Error> {
+    charge_result_probe(budget, row)?;
+    if avg {
+        // A value-equal AVG key performs a second bounded scan of both rows,
+        // including each projected coefficient and scale.
+        let extra = row
+            .values()
+            .len()
+            .checked_mul(2 * size_of::<Value>())
+            .and_then(|n| n.checked_add(1))
+            .ok_or(Error::WorkLimit)?;
+        budget.work(extra.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)?;
+    }
+    Ok(())
+}
+
 fn output_changed(avg_mode: bool, old: &Value, new: &Value) -> bool {
     if let (true, Value::Numeric(a), Value::Numeric(b)) = (avg_mode, old, new) {
-        a.scale() != b.scale() || a.coefficient() != b.coefficient()
+        a.scale() != b.scale() || a != b
     } else {
         old != new
     }
@@ -936,6 +1018,43 @@ fn push_output(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn avg_representation_probe_requires_additional_work() {
+        use super::*;
+        use rock_core::{Field, LogicalType, NumericInteger};
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "a".into(),
+                data_type: LogicalType::Numeric,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "b".into(),
+                data_type: LogicalType::Numeric,
+                nullable: false,
+            },
+        ])
+        .unwrap();
+        let value = Value::Numeric(ScaledNumeric::new(NumericInteger::from(123), 2).unwrap());
+        let row = Row::new(&schema, vec![value.clone(), value]).unwrap();
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        charge_result_probe(&mut budget, &row).unwrap();
+        let ordinary = usize::MAX - budget.remaining_work;
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: ordinary,
+        };
+        assert_eq!(
+            charge_projected_result_probe(&mut budget, &row, true),
+            Err(Error::WorkLimit)
+        );
+    }
+
     #[test]
     fn numeric_work_rejection_leaves_source_unchanged() {
         use super::*;
