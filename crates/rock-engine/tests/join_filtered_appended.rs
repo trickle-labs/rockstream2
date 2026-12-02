@@ -256,6 +256,34 @@ fn appended_computed_keys_self_join_and_count_stay_rejected() {
 }
 
 #[test]
+fn count_rejects_filtered_appended_input_on_either_role() {
+    for left_role in [false, true] {
+        for above in [false, true] {
+            let (left, right, key) = if left_role {
+                (
+                    input(1, 1, 11, above),
+                    Plan::source(RelationId(2), schema(4)),
+                    (FieldId(11), FieldId(4)),
+                )
+            } else {
+                (
+                    Plan::source(RelationId(1), schema(1)),
+                    input(4, 2, 21, above),
+                    (FieldId(1), FieldId(21)),
+                )
+            };
+            let join = Plan::inner_join(left, right, vec![key]).unwrap();
+            assert!(JoinEngine::new(&join, limits()).is_ok());
+            let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
+            assert!(matches!(
+                JoinCountEngine::new(&count, limits()),
+                Err(Error::UnsupportedPlan)
+            ));
+        }
+    }
+}
+
+#[test]
 fn filter_above_projection_uses_the_appended_field() {
     let (ls, rs) = (schema(1), schema(4));
     let src = Plan::source(RelationId(1), ls.clone());
