@@ -420,3 +420,102 @@ fn deeper_filter_or_filter_projection_chains_stay_rejected() {
         }
     }
 }
+
+#[test]
+fn nested_filter_and_opposite_fallible_key_keep_masking_and_atomicity() {
+    use rock_algebra::Projection;
+    for nested_left in [false, true] {
+        let (nested_id, other_id, alias, nested_rel, other_rel) = if nested_left {
+            (1, 3, 21, 1, 2)
+        } else {
+            (3, 1, 11, 2, 1)
+        };
+        let nested_schema = schema(nested_id, nested_id + 1);
+        let other_schema = schema(other_id, other_id + 1);
+        let double = nested(nested_schema.clone(), nested_rel, nested_id, nested_id + 1);
+        let projected = Plan::project(
+            Plan::source(RelationId(other_rel), other_schema.clone()),
+            vec![
+                Projection {
+                    id: FieldId(alias),
+                    name: "k".into(),
+                    expr: Expr::Column(FieldId(other_id)),
+                },
+                Projection {
+                    id: FieldId(alias + 1),
+                    name: "v".into(),
+                    expr: Expr::Column(FieldId(other_id + 1)),
+                },
+                Projection {
+                    id: FieldId(alias + 2),
+                    name: "plus".into(),
+                    expr: Expr::Add(
+                        Box::new(Expr::Column(FieldId(other_id + 1))),
+                        Box::new(lit(1)),
+                    ),
+                },
+            ],
+        )
+        .unwrap();
+        let (left, right, key) = if nested_left {
+            (double, projected, (FieldId(nested_id), FieldId(alias + 2)))
+        } else {
+            (projected, double, (FieldId(alias + 2), FieldId(nested_id)))
+        };
+        let p = Plan::inner_join(left, right, vec![key]).unwrap();
+        let mut e = JoinEngine::new(&p, limits()).unwrap();
+        let excluded = row(&nested_schema, 0, Some(i64::MAX));
+        let zero = row(&other_schema, 7, Some(-1));
+        let (l, r) = if nested_left {
+            (vec![(excluded.clone(), 1)], vec![(zero, 1)])
+        } else {
+            (vec![(zero, 1)], vec![(excluded.clone(), 1)])
+        };
+        assert!(e.apply(Epoch(0), &l, &r).unwrap().is_empty());
+        let pass = row(&nested_schema, 1, Some(1));
+        let bad = row(&other_schema, 8, Some(i64::MAX));
+        let (l, r) = if nested_left {
+            (vec![(pass.clone(), 1)], vec![(bad, 1)])
+        } else {
+            (vec![(bad, 1)], vec![(pass.clone(), 1)])
+        };
+        assert_eq!(e.apply(Epoch(1), &l, &r), Err(Error::Overflow));
+        assert_eq!(e.epoch(), Epoch(1));
+        let good = row(&other_schema, 8, Some(0));
+        let (l, r) = if nested_left {
+            (vec![(pass, 1)], vec![(good, 1)])
+        } else {
+            (vec![(good, 1)], vec![(pass, 1)])
+        };
+        let wanted = if nested_left {
+            vec![
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::BigInt(8),
+                Value::BigInt(0),
+                Value::BigInt(1),
+            ]
+        } else {
+            vec![
+                Value::BigInt(8),
+                Value::BigInt(0),
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::BigInt(1),
+            ]
+        };
+        let expected = Row::new(p.schema(), wanted).unwrap();
+        assert_eq!(e.apply(Epoch(1), &l, &r).unwrap(), &[(expected, 1)]);
+        let (l, r) = if nested_left {
+            (vec![(excluded, -1)], vec![])
+        } else {
+            (vec![], vec![(excluded, -1)])
+        };
+        assert!(e.apply(Epoch(2), &l, &r).unwrap().is_empty());
+        let count = Plan::count(p, vec![], None, FieldId(40), "n".into()).unwrap();
+        assert!(matches!(
+            JoinCountEngine::new(&count, limits()),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
+}
