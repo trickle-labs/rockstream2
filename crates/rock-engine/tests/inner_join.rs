@@ -698,3 +698,24 @@ fn row_limit_covers_left_insert_before_right_removal() {
             .is_empty()
     );
 }
+
+#[test]
+fn unfiltered_join_preserves_existing_work_boundary() {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let p = plan();
+        let mut bounds = limits();
+        bounds.work = 3_936_531;
+        let mut engine = JoinEngine::new(&p, bounds).unwrap();
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(row(&schema(1, 2), Some(7), 1), 1)],
+                    &vec![(row(&schema(3, 4), Some(7), 2), 1)]
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}

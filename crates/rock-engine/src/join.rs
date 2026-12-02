@@ -315,8 +315,10 @@ impl<'a> JoinEngine<'a> {
             (&l, left_plan.as_ref()),
             (&prepared_right, right_plan.as_ref()),
         ] {
-            for item in prepared {
-                input_passes(plan, &item.row, budget)?;
+            if matches!(plan.node(), Node::Filter { .. }) {
+                for item in prepared {
+                    input_passes(plan, &item.row, budget)?;
+                }
             }
         }
         let right_state = if self_join { &self.left } else { &self.right };
@@ -576,8 +578,8 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
 }
 
 fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
-    budget.work(1)?;
     if let Node::Filter { input, predicate } = plan.node() {
+        budget.work(1)?;
         Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
     } else {
         Ok(true)

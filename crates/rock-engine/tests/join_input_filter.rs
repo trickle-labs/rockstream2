@@ -242,3 +242,91 @@ fn filtered_self_join_is_explicitly_rejected() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn filtered_input_validates_zero_weight_rows_before_commit() {
+    let ls = schema(1, 2);
+    let rs = schema(3, 4);
+    let plan = Plan::inner_join(
+        filter(ls.clone(), 1, 2, 0),
+        Plan::source(RelationId(2), rs.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let wrong_schema = Schema::new(vec![
+        ls.fields()[0].clone(),
+        Field {
+            id: FieldId(2),
+            name: "f2".into(),
+            data_type: LogicalType::Boolean,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let wrong = Row::new(&wrong_schema, vec![Value::BigInt(1), Value::Boolean(true)]).unwrap();
+    let right = row(&rs, 1, Some(2));
+    let left = row(&ls, 1, Some(1));
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    assert!(matches!(
+        engine.apply(Epoch(0), &vec![(wrong, 0)], &vec![(right.clone(), 1)]),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(left, 1)], &vec![(right, 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn later_matching_input_does_not_revive_excluded_row() {
+    let ls = schema(1, 2);
+    let rs = schema(3, 4);
+    let plan = Plan::inner_join(
+        filter(ls.clone(), 1, 2, 0),
+        Plan::source(RelationId(2), rs.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    let excluded = row(&ls, 1, Some(-1));
+    let passing = row(&ls, 1, Some(2));
+    let right = row(&rs, 1, Some(3));
+    assert!(
+        engine
+            .apply(Epoch(0), &vec![(excluded.clone(), 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        engine
+            .apply(Epoch(1), &vec![], &vec![(right, 1)])
+            .unwrap()
+            .is_empty()
+    );
+    let expected = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(2),
+            Value::BigInt(1),
+            Value::BigInt(3),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(2), &vec![(passing, 1)], &vec![])
+            .unwrap(),
+        &[(expected, 1)]
+    );
+    assert!(
+        engine
+            .apply(Epoch(3), &vec![(excluded, -1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
