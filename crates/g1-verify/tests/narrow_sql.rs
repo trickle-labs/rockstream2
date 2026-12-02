@@ -142,3 +142,66 @@ fn typed_projection_filter_count_and_same_epoch_retry() {
         assert_eq!(totals, BTreeMap::from([(count_row(2), 1)]));
     }
 }
+
+#[test]
+fn integer_grouped_count_tracks_raw_cuts_and_retry() {
+    let plan = bind(
+        "SELECT i, COUNT(s) FROM items GROUP BY i",
+        "items",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    assert_eq!(plan.schema().fields()[0].data_type, LogicalType::Integer);
+    let mut engine = CountEngine::new(
+        &plan,
+        Limits {
+            work: 100_000_000,
+            ..limits()
+        },
+    )
+    .unwrap();
+    let mut bag = BTreeMap::<Row, i64>::new();
+    for (r, w) in engine.output() {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, w| *w != 0);
+    assert!(bag.is_empty());
+    let a = row(Some(i16::MIN), Some(0), Some(i32::MIN));
+    let b = row(None, Some(0), Some(i32::MIN));
+    let n = row(Some(i16::MAX), Some(0), None);
+    for (r, w) in engine
+        .apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 2), (b.clone(), 1), (n.clone(), 1)],
+        )
+        .unwrap()
+    {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, w| *w != 0);
+    let out = |key, count| Row::new(plan.schema(), vec![key, Value::BigInt(count)]).unwrap();
+    assert_eq!(
+        bag,
+        BTreeMap::from([
+            (out(Value::Integer(i32::MIN), 2), 1),
+            (out(Value::Null, 1), 1)
+        ])
+    );
+    let before = engine.output().to_vec();
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(b.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), before);
+    for (r, w) in engine
+        .apply(Epoch(1), RelationId(1), &vec![(a, -1), (b, -1), (n, -1)])
+        .unwrap()
+    {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, w| *w != 0);
+    assert_eq!(bag, BTreeMap::from([(out(Value::Integer(i32::MIN), 1), 1)]));
+}

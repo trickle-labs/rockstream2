@@ -1,9 +1,10 @@
 //! Selected original-SQL narrow projection/filter cuts.
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{Engine, Error, Limits};
+use rock_engine::{CountEngine, Engine, Error, Limits};
 use rock_sql::bind;
 use std::collections::BTreeMap;
 const SQL: &str = "SELECT s, i FROM items WHERE s = s2";
+const GROUP_SQL: &str = "SELECT s, COUNT(i) AS n FROM items GROUP BY s";
 fn schema() -> Schema {
     Schema::new(vec![
         Field {
@@ -99,10 +100,85 @@ fn cuts() -> Vec<String> {
     }
     lines
 }
+fn grouped_cuts() -> Vec<String> {
+    let plan = bind(GROUP_SQL, "items", RelationId(1), schema()).unwrap();
+    let mut engine = CountEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 32,
+            output_rows: 16,
+            bytes: 2_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let a = row(Some(i16::MIN), Some(i16::MIN), Some(i32::MIN));
+    let b = row(Some(i16::MAX), Some(0), Some(i32::MAX));
+    let n = row(None, None, None);
+    let d = row(Some(i16::MAX), Some(i16::MAX), None);
+    let e = row(Some(0), Some(0), Some(i32::MAX));
+    let mut bag = BTreeMap::<Row, i64>::new();
+    for (r, w) in engine.output() {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, w| *w != 0);
+    let render = |cut: usize, bag: &BTreeMap<Row, i64>| {
+        let rows = bag
+            .iter()
+            .map(|(r, w)| {
+                assert_eq!(*w, 1);
+                match r.values() {
+                    [Value::Null, Value::BigInt(n)] => format!("N:{n}"),
+                    [Value::SmallInt(s), Value::BigInt(n)] => format!("{s}:{n}"),
+                    _ => panic!("unexpected grouped count row"),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{cut}|{rows}")
+    };
+    let mut lines = vec![render(0, &bag)];
+    let deltas = [
+        vec![(a.clone(), 2), (b.clone(), 1), (n, 1), (d, 1)],
+        vec![(a, -1), (e, 1)],
+    ];
+    for (index, delta) in deltas.into_iter().enumerate() {
+        let epoch = Epoch(index as u64);
+        if index == 1 {
+            let before = engine.output().to_vec();
+            assert_eq!(
+                engine.apply(epoch, RelationId(1), &vec![(b.clone(), -2)]),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert_eq!(engine.epoch(), epoch);
+            assert_eq!(engine.output(), before);
+        }
+        for (r, w) in engine.apply(epoch, RelationId(1), &delta).unwrap() {
+            *bag.entry(r.clone()).or_default() += w;
+        }
+        bag.retain(|_, w| *w != 0);
+        lines.push(render(index + 1, &bag));
+    }
+    lines
+}
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--sql") {
-        println!("{SQL}");
-        return;
+    match std::env::args().nth(1).as_deref() {
+        Some("--sql") => {
+            println!("{SQL}");
+            return;
+        }
+        Some("--group-sql") => {
+            println!("{GROUP_SQL}");
+            return;
+        }
+        Some("--group") => {
+            for line in grouped_cuts() {
+                println!("{line}");
+            }
+            return;
+        }
+        _ => {}
     }
     for line in cuts() {
         println!("{line}");
@@ -110,6 +186,13 @@ fn main() {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grouped_count_raw_cuts() {
+        assert_eq!(
+            super::grouped_cuts(),
+            ["0|", "1|N:0,-32768:2,32767:1", "2|N:0,-32768:1,0:1,32767:1"]
+        );
+    }
     #[test]
     fn raw_cuts() {
         assert_eq!(
