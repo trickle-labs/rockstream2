@@ -510,3 +510,43 @@ count_expr_engine = subprocess.run(
 if len(count_expr_pg) != 5 or count_expr_engine != count_expr_pg[:2] + count_expr_pg[3:] or count_expr_pg[1] == count_expr_pg[2]:
     raise AssertionError(f'COUNT expression cuts or wrong-column control failed: engine={count_expr_engine!r}, postgres={count_expr_pg!r}')
 print('PostgreSQL original-SQL COUNT(expression) cuts and wrong-column control passed')
+
+# Typed grouped BIGINT AVG followed by a key-dropping projection. This checks
+# the engine and reference; SQL binding of AVG is not exercised here.
+avg_projection_query = 'SELECT AVG(v) FROM avg_projection_items GROUP BY g'
+avg_projection_wrong = 'SELECT AVG(other) FROM avg_projection_items GROUP BY g'
+def avg_projection_cut(label, query):
+    return f"SELECT '{label}:' || COALESCE(string_agg(COALESCE('I' || x::text, 'N'), ',' ORDER BY COALESCE('I' || x::text, 'N')), '') FROM ({query}) AS q(x);"
+avg_projection_commands = [
+    'CREATE TEMP TABLE avg_projection_items (g bigint, v bigint, other bigint);',
+    avg_projection_cut('0', avg_projection_query),
+    'BEGIN;',
+    'INSERT INTO avg_projection_items VALUES (1,1,9),(1,1,9),(1,2,9),(1,2,9),(2,1,8),(2,2,8),(NULL,NULL,7);',
+    'COMMIT;',
+    avg_projection_cut('1', avg_projection_query),
+    avg_projection_cut('wrong', avg_projection_wrong),
+    'BEGIN;',
+    'DELETE FROM avg_projection_items WHERE ctid IN (SELECT ctid FROM avg_projection_items WHERE g=1 AND v=2 AND other=9 LIMIT 1);',
+    'DELETE FROM avg_projection_items WHERE g=2 AND v=2 AND other=8;',
+    'INSERT INTO avg_projection_items VALUES (2,4,8);',
+    'COMMIT;',
+    avg_projection_cut('2', avg_projection_query),
+    'BEGIN;',
+    'DELETE FROM avg_projection_items;',
+    'COMMIT;',
+    avg_projection_cut('3', avg_projection_query),
+]
+avg_projection_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_projection_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_projection_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_projection_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(avg_projection_pg) != 5:
+    raise AssertionError(f'unexpected projected AVG PostgreSQL output: {avg_projection_pg!r}')
+avg_projection_negative = avg_projection_pg.pop(2)
+if avg_projection_pg != avg_projection_engine or avg_projection_negative.removeprefix('wrong:') == avg_projection_pg[1].removeprefix('1:'):
+    raise AssertionError(f'projected AVG mismatch or wrong-column control failed: engine={avg_projection_engine!r}, postgres={avg_projection_pg!r}, wrong={avg_projection_negative!r}')
+print('PostgreSQL grouped projected BIGINT AVG cuts and wrong-column control passed')
