@@ -1,43 +1,6 @@
 //! Fixed-delta W1 work evidence. Counters measure logical index operations and owned copies.
 //! Allocator requests and peak live growth are captured separately across the complete apply.
-use std::cell::Cell;
-
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Counts {
-    pub(crate) visits: usize,
-    pub(crate) probes: usize,
-    pub(crate) matches: usize,
-    pub(crate) copied_bytes: usize,
-    pub(crate) possible_move_bytes: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Control {
-    Indexed,
-    Scan,
-    Copy,
-}
-
-thread_local! {
-    static COUNTS: Cell<Counts> = Cell::default();
-    static CONTROL: Cell<Control> = const { Cell::new(Control::Indexed) };
-}
-
-pub(super) fn scan_if_enabled(join: &crate::JoinEngine<'_>) {
-    match CONTROL.with(Cell::get) {
-        Control::Indexed => (),
-        Control::Scan => join.scan_rows(false),
-        Control::Copy => join.scan_rows(true),
-    }
-}
-
-pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
-    COUNTS.with(|slot| {
-        let mut counts = slot.get();
-        update(&mut counts);
-        slot.set(counts);
-    });
-}
+use crate::w1_observe::{Control, Counts, reset, set_control, snapshot};
 
 use rock_core::decimal::{Decimal, DecimalType};
 use rock_core::{Field, FieldId, LogicalType, Row, Schema, Value};
@@ -52,14 +15,14 @@ fn field(id: u64, name: &str, data_type: LogicalType) -> Field {
     }
 }
 
-fn schemas() -> (Schema, Schema) {
+pub(super) fn schemas() -> (Schema, Schema) {
     let customer = Schema::new(vec![
-        field(1, "id", LogicalType::BigInt),
+        field(1, "customer_id", LogicalType::BigInt),
         field(2, "region", LogicalType::BinaryUtf8V1),
     ])
     .unwrap();
     let orders = Schema::new(vec![
-        field(3, "id", LogicalType::BigInt),
+        field(3, "order_id", LogicalType::BigInt),
         field(4, "customer_id", LogicalType::BigInt),
         field(
             5,
@@ -122,6 +85,15 @@ fn accumulate(bag: &mut Bag, delta: &[(Row, i64)]) {
         *count += weight;
     }
     bag.retain(|_, weight| *weight != 0);
+}
+
+fn assert_w1_scale<'a>(rows: impl IntoIterator<Item = &'a Row>) {
+    for row in rows {
+        let [_, _, Value::Numeric(sum)] = row.values() else {
+            panic!("unexpected W1-G row")
+        };
+        assert_eq!(sum.scale(), 2, "W1-G NUMERIC display scale");
+    }
 }
 
 fn expected_row(schema: &Schema, region: &str, count: i64, cents: i128) -> Row {
@@ -191,6 +163,7 @@ fn replay(
     let mut actual = Bag::new();
     let mut baseline = Bag::new();
     assert!(engine.output().is_empty());
+    assert_w1_scale(engine.output().iter().map(|(row, _)| row));
     for n in 0..background {
         let key = 1_000 + n;
         let region = format!("B{n:04}");
@@ -199,7 +172,9 @@ fn replay(
         let row = expected_row(plan.schema(), &region, 1, 100);
         baseline.insert(row, 1);
         let changes = engine.apply(engine.epoch(), &left, &right).unwrap();
+        assert_w1_scale(changes.iter().map(|(row, _)| row));
         accumulate(&mut actual, changes);
+        assert_w1_scale(actual.keys());
         assert_eq!(actual, baseline);
     }
     let expected = expected(plan.schema(), &baseline);
@@ -211,16 +186,16 @@ fn replay(
         .chain([Default::default()])
         .enumerate()
     {
-        COUNTS.with(|v| v.set(Counts::default()));
-        CONTROL.with(|v| v.set(control));
+        reset();
+        set_control(control);
         let start = Instant::now();
         let alloc = allocation_counter::measure(|| {
             engine.apply(engine.epoch(), &left, &right).unwrap();
         });
         let elapsed = start.elapsed();
-        CONTROL.with(|v| v.set(Control::Indexed));
+        set_control(Control::Indexed);
         let m = Measurement {
-            ops: COUNTS.with(Cell::get),
+            ops: snapshot(),
             allocated: alloc.bytes_total,
             peak_growth: alloc.bytes_max,
             emissions: engine.output().len(),
@@ -229,7 +204,9 @@ fn replay(
             "background={background} control={control:?} update={i} {m:?} elapsed={elapsed:?}"
         );
         measurements[i] = m;
+        assert_w1_scale(engine.output().iter().map(|(row, _)| row));
         accumulate(&mut actual, engine.output());
+        assert_w1_scale(actual.keys());
         assert_eq!(actual, expected[(i + 1).min(4)]);
     }
     measurements
@@ -248,7 +225,7 @@ fn within_bounds(m: Measurement, small: Measurement) -> bool {
         && m.allocated <= small.allocated + 8 * 1024
 }
 
-fn check_ladder(plan: &Plan, customers: &Schema, orders: &Schema) {
+pub(super) fn check_ladder(plan: &Plan, customers: &Schema, orders: &Schema) {
     let small = replay(plan, customers, orders, 1, Control::Indexed);
     for n in [1, 10, 100] {
         let indexed = if n == 1 {
@@ -325,4 +302,23 @@ fn w1_small_fixed_delta() {
 fn w1_fixed_delta_ladder() {
     let (customers, orders) = schemas();
     check_ladder(&plan(&customers, &orders), &customers, &orders);
+}
+
+#[test]
+#[should_panic(expected = "W1-G NUMERIC display scale")]
+fn scale_check_rejects_value_equal_wrong_scale() {
+    let (customers, orders) = schemas();
+    let plan = plan(&customers, &orders);
+    let correct = expected_row(plan.schema(), "North", 1, 100);
+    let wrong = Row::new(
+        plan.schema(),
+        vec![
+            Value::Text("North".into()),
+            Value::BigInt(1),
+            Value::Numeric(rock_core::scaled_numeric::ScaledNumeric::new(1000.into(), 3).unwrap()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(wrong, correct);
+    assert_w1_scale([&wrong]);
 }
