@@ -740,3 +740,69 @@ fn distinct_batches_require_unique_ids_and_validate_zero_weight() {
         BTreeMap::from([(row(&s, 1, Some(2)), 1)])
     );
 }
+
+#[test]
+fn repeated_source_cast_roles_reject_overflow_and_retry_atomically() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let src_ty = DecimalType::new(8, 2).unwrap();
+    let dst_ty = DecimalType::new(4, 1).unwrap();
+    let s = Schema::new(vec![field(1, "v", LogicalType::Decimal(src_ty), true)]).unwrap();
+    let role = Plan::project(
+        Plan::source(RelationId(1), s.clone()),
+        vec![Projection {
+            id: FieldId(2),
+            name: "x".into(),
+            expr: Expr::CastDecimal {
+                field: FieldId(1),
+                target: dst_ty,
+            },
+        }],
+    )
+    .unwrap();
+    let plan = Plan::union_all(role.clone(), role).unwrap();
+    let row = |n: Option<i128>| {
+        Row::new(
+            &s,
+            vec![n.map_or(Value::Null, |v| {
+                Value::Decimal(Decimal::new(src_ty, v).unwrap())
+            })],
+        )
+        .unwrap()
+    };
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::Decimal(Decimal::new(dst_ty, 13).unwrap())],
+    )
+    .unwrap();
+    let null = Row::new(plan.schema(), vec![Value::Null]).unwrap();
+    let good = row(Some(125));
+    let bad = row(Some(99995));
+    let null_input = row(None);
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &vec![(bad, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        bag(engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(good.clone(), 1), (null_input.clone(), 1)]
+            )
+            .unwrap()),
+        BTreeMap::from([(expected.clone(), 2), (null.clone(), 2)])
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(good.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        bag(engine
+            .apply(Epoch(1), RelationId(1), &vec![(good, -1), (null_input, -1)])
+            .unwrap()),
+        BTreeMap::from([(expected, -2), (null, -2)])
+    );
+}

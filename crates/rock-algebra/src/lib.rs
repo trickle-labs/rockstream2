@@ -16,6 +16,10 @@ pub enum Expr {
         value: Value,
         data_type: LogicalType,
     },
+    CastDecimal {
+        field: FieldId,
+        target: rock_core::decimal::DecimalType,
+    },
     Add(Box<Expr>, Box<Expr>),
     Equal(Box<Expr>, Box<Expr>),
     Greater(Box<Expr>, Box<Expr>),
@@ -71,6 +75,17 @@ impl Expr {
                 } else {
                     Err(PlanError::InvalidLiteral)
                 }
+            }
+            Self::CastDecimal { field, target } => {
+                let source = schema
+                    .fields()
+                    .iter()
+                    .find(|f| f.id == *field)
+                    .ok_or(PlanError::UnknownField(*field))?;
+                if !matches!(source.data_type, LogicalType::Decimal(_)) {
+                    return Err(PlanError::WrongExpressionType);
+                }
+                Ok((LogicalType::Decimal(*target), source.nullable))
             }
             Self::Add(left, right) | Self::Greater(left, right) => {
                 let (left_type, left_null) = left.descriptor_at(schema, depth + 1, nodes)?;
@@ -936,6 +951,20 @@ fn expression(
             budget.clone_value(&row.values()[index])
         }
         Expr::Literal { value, .. } => budget.clone_value(value),
+        Expr::CastDecimal { field, target } => {
+            budget.work(rock_core::decimal::CAST_WORK)?;
+            budget.work(schema.fields().len())?;
+            let index = schema
+                .fields()
+                .iter()
+                .position(|f| f.id == *field)
+                .expect("validated decimal cast field");
+            match row.values()[index] {
+                Value::Null => Ok(Value::Null),
+                Value::Decimal(value) => reference_decimal_cast(value, *target).map(Value::Decimal),
+                _ => unreachable!("validated decimal cast input"),
+            }
+        }
         Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
             let a = expression(left, schema, row, budget, depth + 1)?;
             let b = expression(right, schema, row, budget, depth + 1)?;
@@ -960,6 +989,57 @@ fn expression(
             }
         }
     }
+}
+
+fn reference_decimal_cast(
+    value: rock_core::decimal::Decimal,
+    target: rock_core::decimal::DecimalType,
+) -> Result<rock_core::decimal::Decimal, EvaluationError> {
+    let coefficient = NumericInteger::from(value.coefficient());
+    let shift = i32::from(target.scale()) - i32::from(value.data_type().scale());
+    let result = if coefficient == NumericInteger::ZERO {
+        coefficient
+    } else if shift > 0 {
+        if shift >= i32::from(target.precision()) {
+            return Err(EvaluationError::Overflow);
+        }
+        let factor = NumericInteger::from(10)
+            .checked_pow(shift as u32)
+            .ok_or(EvaluationError::Overflow)?;
+        coefficient
+            .checked_mul(factor)
+            .ok_or(EvaluationError::Overflow)?
+    } else if shift < -38 {
+        NumericInteger::ZERO
+    } else if shift < 0 {
+        let divisor = NumericInteger::from(10)
+            .checked_pow((-shift) as u32)
+            .ok_or(EvaluationError::Overflow)?;
+        let (mut quotient, remainder) = coefficient
+            .checked_div_rem(divisor)
+            .ok_or(EvaluationError::Overflow)?;
+        if remainder
+            .checked_abs()
+            .ok_or(EvaluationError::Overflow)?
+            .checked_mul(NumericInteger::from(2))
+            .ok_or(EvaluationError::Overflow)?
+            >= divisor
+        {
+            let adjustment = if coefficient < NumericInteger::ZERO {
+                NumericInteger::MINUS_ONE
+            } else {
+                NumericInteger::ONE
+            };
+            quotient = quotient
+                .checked_add(adjustment)
+                .ok_or(EvaluationError::Overflow)?;
+        }
+        quotient
+    } else {
+        coefficient
+    };
+    let result = result.to_i128().ok_or(EvaluationError::Overflow)?;
+    rock_core::decimal::Decimal::new(target, result).map_err(|_| EvaluationError::Overflow)
 }
 
 fn add(
