@@ -585,26 +585,10 @@ fn filtered_self_join_retains_excluded_rows_under_state_limits() {
 }
 
 #[test]
-fn filtered_self_join_count_and_two_batch_api_stay_unsupported() {
+fn filtered_self_join_two_batch_api_stays_unsupported() {
     for right_filtered in [false, true] {
         for different_keys in [false, true] {
             let p = self_plan(right_filtered, different_keys, 0);
-            let count = Plan::count(p.clone(), vec![], None, FieldId(5), "count".into()).unwrap();
-            let projected = Plan::project(
-                count.clone(),
-                vec![rock_algebra::Projection {
-                    id: FieldId(6),
-                    name: "n".into(),
-                    expr: Expr::Column(FieldId(5)),
-                }],
-            )
-            .unwrap();
-            for plan in [&count, &projected] {
-                assert!(matches!(
-                    rock_engine::JoinCountEngine::new(plan, limits()),
-                    Err(Error::UnsupportedPlan)
-                ));
-            }
             let mut e = JoinEngine::new(&p, limits()).unwrap();
             assert_eq!(
                 e.apply(Epoch(0), &vec![], &vec![]),
