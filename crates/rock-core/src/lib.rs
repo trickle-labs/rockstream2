@@ -96,6 +96,8 @@ impl Value {
         Ok(match self {
             Self::Null => Self::Null,
             Self::Boolean(v) => Self::Boolean(*v),
+            Self::SmallInt(v) => Self::SmallInt(*v),
+            Self::Integer(v) => Self::Integer(*v),
             Self::BigInt(v) => Self::BigInt(*v),
             Self::Numeric(v) => Self::Numeric(v.try_clone()?),
             Self::Decimal(v) => Self::Decimal(*v),

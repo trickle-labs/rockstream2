@@ -235,6 +235,14 @@ fn signed_integer_widths_are_distinct_and_ordered_within_schema() {
             }
         }
     }
+    for value in [
+        Value::SmallInt(i16::MIN),
+        Value::SmallInt(i16::MAX),
+        Value::Integer(i32::MIN),
+        Value::Integer(i32::MAX),
+    ] {
+        assert_eq!(value.try_clone().unwrap(), value);
+    }
     let small = Schema::new(vec![field(1, "n", LogicalType::SmallInt, false)]).unwrap();
     let integer = Schema::new(vec![field(1, "n", LogicalType::Integer, false)]).unwrap();
     let small_row = Row::new(&small, vec![Value::SmallInt(1)]).unwrap();
