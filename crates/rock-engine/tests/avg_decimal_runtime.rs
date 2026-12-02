@@ -416,7 +416,26 @@ fn common_decimal_avg_keeps_five_million_work_smoke() {
 
 #[test]
 fn grouped_support_and_nonnull_count_can_exceed_i64_and_retry() {
-    use rock_engine::CountEngine;
+    use rock_algebra::Expr;
+    use rock_engine::{AvgChanges, CountEngine};
+    fn accumulate(bag: &mut BTreeMap<AvgRow, i64>, changes: AvgChanges<'_>) {
+        for (row, weight) in changes.iter() {
+            *bag.entry(row.to_owned()).or_default() += weight;
+        }
+        bag.retain(|_, weight| *weight != 0);
+    }
+    fn render(bag: &BTreeMap<AvgRow, i64>) -> Vec<(String, i64)> {
+        bag.iter()
+            .map(|(row, weight)| {
+                let text = match row.values() {
+                    [Value::BigInt(1), Value::Null] => "NULL".to_owned(),
+                    [Value::BigInt(1), Value::Numeric(n)] => n.to_string(),
+                    _ => panic!("unexpected grouped AVG row"),
+                };
+                (text, *weight)
+            })
+            .collect()
+    }
     let ty = DecimalType::new(3, 2).unwrap();
     let s = Schema::new(vec![
         Field {
@@ -461,7 +480,22 @@ fn grouped_support_and_nonnull_count_can_exceed_i64_and_retry() {
         "avg".into(),
     )
     .unwrap();
-    let count = Plan::count(source, vec![FieldId(1)], None, FieldId(4), "count".into()).unwrap();
+    let count = Plan::count(
+        source.clone(),
+        vec![FieldId(1)],
+        None,
+        FieldId(4),
+        "count".into(),
+    )
+    .unwrap();
+    let count_expr = Plan::count(
+        source,
+        vec![FieldId(1)],
+        Some(Expr::Column(FieldId(2))),
+        FieldId(4),
+        "count".into(),
+    )
+    .unwrap();
     let (null_a, null_b, plus, minus) = (
         make(1, None),
         make(2, None),
@@ -469,49 +503,109 @@ fn grouped_support_and_nonnull_count_can_exceed_i64_and_retry() {
         make(4, Some(-1)),
     );
     let all_null = vec![(null_a.clone(), i64::MAX), (null_b.clone(), 1)];
+    let limits_ref = ReferenceLimits {
+        rows: 10_000,
+        bytes: 100_000_000,
+        work: 100_000_000,
+    };
+    let reference = |snapshot: Vec<(Row, i64)>| {
+        evaluate(
+            &avg,
+            &Sources::from([(RelationId(1), snapshot)]),
+            limits_ref,
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(row, w)| {
+            let text = match row.values() {
+                [Value::BigInt(1), Value::Null] => "NULL".to_owned(),
+                [Value::BigInt(1), Value::Numeric(n)] => n.to_string(),
+                _ => panic!("unexpected reference AVG row"),
+            };
+            (text, w)
+        })
+        .collect::<Vec<_>>()
+    };
     let mut e = AvgEngine::new(&avg, limits()).unwrap();
-    let changes = e.apply(Epoch(0), RelationId(1), &all_null).unwrap();
-    assert_eq!(changes.len(), 1);
-    assert!(
-        changes
-            .iter()
-            .any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(1), Value::Null]))
+    let mut bag = BTreeMap::new();
+    accumulate(&mut bag, e.output());
+    assert_eq!(render(&bag), reference(vec![]));
+    assert!(bag.is_empty());
+    accumulate(
+        &mut bag,
+        e.apply(Epoch(0), RelationId(1), &all_null).unwrap(),
     );
+    assert_eq!(render(&bag), vec![("NULL".to_owned(), 1)]);
+    assert_eq!(render(&bag), reference(all_null.clone()));
     let mut c = CountEngine::new(&count, limits()).unwrap();
     assert_eq!(
         c.apply(Epoch(0), RelationId(1), &all_null),
         Err(Error::Overflow)
     );
     assert_eq!(c.epoch(), Epoch(0));
+    let mut cx = CountEngine::new(&count_expr, limits()).unwrap();
+    cx.apply(Epoch(0), RelationId(1), &all_null).unwrap();
     let swap = vec![
         (null_a, -i64::MAX),
         (null_b, -1),
         (plus.clone(), i64::MAX),
         (minus.clone(), i64::MAX),
     ];
+    let previous_count = cx.output().to_vec();
+    assert_eq!(
+        cx.apply(Epoch(1), RelationId(1), &swap),
+        Err(Error::Overflow)
+    );
+    assert_eq!(cx.epoch(), Epoch(1));
+    assert_eq!(cx.output(), previous_count);
+    assert!(
+        cx.apply(Epoch(1), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
     let changes = e.apply(Epoch(1), RelationId(1), &swap).unwrap();
-    assert_eq!(changes.len(), 2);
-    assert!(changes.iter().any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(1), Value::Numeric(n)] if n.to_string() == format!("0.{}", "0".repeat(36)))));
+    let delta: Vec<_> = changes.iter().map(|(row, w)| (row.to_owned(), w)).collect();
+    assert_eq!(delta.len(), 2);
+    assert!(
+        delta
+            .iter()
+            .any(|(r, w)| *w == -1 && matches!(r.values(), [Value::BigInt(1), Value::Null]))
+    );
+    assert!(delta.iter().any(|(r, w)| *w == 1 && matches!(r.values(), [Value::BigInt(1), Value::Numeric(n)] if n.to_string() == format!("0.{}", "0".repeat(36)))));
+    accumulate(&mut bag, changes);
     let snapshot = vec![(plus.clone(), i64::MAX), (minus.clone(), i64::MAX)];
-    let reference = evaluate(
-        &avg,
-        &Sources::from([(RelationId(1), snapshot)]),
-        ReferenceLimits {
-            rows: 10_000,
-            bytes: 100_000_000,
-            work: 100_000_000,
-        },
-    )
-    .unwrap();
-    assert!(reference.keys().any(|r| matches!(r.values(), [Value::BigInt(1), Value::Numeric(n)] if n.to_string() == format!("0.{}", "0".repeat(36)))));
+    assert_eq!(render(&bag), vec![(format!("0.{}", "0".repeat(36)), 1)]);
+    assert_eq!(render(&bag), reference(snapshot));
+    let previous_output: Vec<_> = e.output().iter().map(|(r, w)| (r.to_owned(), w)).collect();
     assert_eq!(
         e.apply(Epoch(2), RelationId(1), &vec![(make(5, Some(1)), -1)]),
         Err(Error::InvalidMultiplicity)
     );
     assert_eq!(e.epoch(), Epoch(2));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        previous_output
+    );
+    assert_eq!(render(&bag), vec![(format!("0.{}", "0".repeat(36)), 1)]);
     let changes = e
         .apply(Epoch(2), RelationId(1), &vec![(minus, -i64::MAX)])
         .unwrap();
-    assert_eq!(changes.len(), 2);
-    assert!(changes.iter().any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(1), Value::Numeric(n)] if n.to_string() == "0.01000000000000000000")));
+    let delta: Vec<_> = changes.iter().map(|(row, w)| (row.to_owned(), w)).collect();
+    assert_eq!(delta.len(), 2);
+    assert!(delta.iter().any(|(r,w)| *w == -1 && matches!(r.values(), [Value::BigInt(1),Value::Numeric(n)] if n.to_string() == format!("0.{}", "0".repeat(36)))));
+    assert!(delta.iter().any(|(r,w)| *w == 1 && matches!(r.values(), [Value::BigInt(1),Value::Numeric(n)] if n.to_string() == "0.01000000000000000000")));
+    accumulate(&mut bag, changes);
+    assert_eq!(render(&bag), vec![("0.01000000000000000000".to_owned(), 1)]);
+    assert_eq!(render(&bag), reference(vec![(plus.clone(), i64::MAX)]));
+    let changes = e
+        .apply(Epoch(3), RelationId(1), &vec![(plus, -i64::MAX)])
+        .unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(changes.iter().any(|(r,w)| w == -1 && matches!(r.values(), [Value::BigInt(1),Value::Numeric(n)] if n.to_string() == "0.01000000000000000000")));
+    accumulate(&mut bag, changes);
+    assert!(bag.is_empty());
+    assert_eq!(render(&bag), reference(vec![]));
 }
