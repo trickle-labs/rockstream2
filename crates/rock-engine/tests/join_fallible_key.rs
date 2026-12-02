@@ -399,3 +399,32 @@ fn an_overflowing_absent_retraction_is_a_source_error() {
         assert!(engine.apply(Epoch(0), &empty, &empty).unwrap().is_empty());
     }
 }
+
+#[test]
+fn excluded_and_genuine_null_key_rows_share_nonmatching_bucket_safely() {
+    let p = plan(false, false);
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    let excluded = row(&schema(1), 1, Some(i64::MAX), Some(0));
+    let null_key = row(&schema(1), 2, None, Some(1));
+    let opposite = row(&schema(4), 3, None, Some(1));
+    assert!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(excluded.clone(), 1), (null_key.clone(), 2)],
+                &vec![(opposite.clone(), 1)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        engine
+            .apply(
+                Epoch(1),
+                &vec![(excluded, -1), (null_key, -2)],
+                &vec![(opposite, -1)]
+            )
+            .unwrap()
+            .is_empty()
+    );
+}

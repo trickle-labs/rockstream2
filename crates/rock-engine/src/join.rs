@@ -409,14 +409,6 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::StateLimit);
         }
         let mut delta = Vec::new();
-        // Derived rows may have a reserved empty key; charge the extra test
-        // before either loop, without changing the old non-derived allowance.
-        if self.left_derived {
-            budget.work(l.len())?;
-        }
-        if self.right_derived {
-            budget.work(r.len())?;
-        }
         for p in &l {
             if has_null(&p.key) {
                 continue;
@@ -751,7 +743,7 @@ fn total_key(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<bool, Err
     }
 }
 fn has_null(key: &Key) -> bool {
-    key.is_empty() || key.contains(&Value::Null)
+    key.contains(&Value::Null)
 }
 pub(super) fn key_bytes(key: &Key) -> Result<usize, Error> {
     key.iter().try_fold(
@@ -853,11 +845,14 @@ fn prepare_impl(
                         key.push(clone_value(&row.values()[index], budget)?);
                     }
                 }
-                // Nonempty keys are enforced by Plan::inner_join. Empty keys never match,
-                // but retain excluded raw rows for subsequent source validation.
-                Ok(None) => {}
+                // NULL keys never match. A filtered raw row can share this
+                // bucket with genuine NULL-key rows because full rows identify entries.
+                Ok(None) => {
+                    budget.reserve(&mut key, 1)?;
+                    key.push(Value::Null);
+                }
                 // A deterministic transform that overflows cannot have admitted this
-                // raw row: filter-masked rows return None and use the empty key.
+                // raw row: filter-masked rows return None and use the NULL key.
                 // Resource failures do not imply absence and propagate immediately.
                 Err(Error::Overflow) => {
                     if c.weight < 0 {
