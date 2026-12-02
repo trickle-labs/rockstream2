@@ -140,11 +140,6 @@ impl<'a> JoinEngine<'a> {
         if left_id == right_id && left_schema != right_schema {
             return Err(Error::UnsupportedPlan);
         }
-        if left_id == right_id
-            && (input_filter_and_project(left) || input_filter_and_project(right))
-        {
-            return Err(Error::UnsupportedPlan);
-        }
         inspect_composed_plan(join, &mut budget)?;
         budget.bytes(
             keys.capacity()
