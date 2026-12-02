@@ -101,6 +101,36 @@ if len(w1_postgres) != 5 or w1_general != w1_postgres:
     raise AssertionError(f'W1-G complete cuts differ: G1={w1_general!r}, PostgreSQL={w1_postgres!r}')
 print('PostgreSQL original W1-G SQL matches all five G1 and frozen cuts')
 
+# Typed joined DECIMAL SUM reference compared with independently evaluated SQL.
+join_sum_query = 'SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
+join_sum_wrong = 'SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
+def join_sum_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(g::text || ':' || COALESCE((total * 100)::bigint::text, 'NULL'), ',' ORDER BY g), '') FROM ({query}) AS q;"
+join_sum_commands = [
+    'CREATE TEMP TABLE left_items (k bigint, g bigint);',
+    'CREATE TEMP TABLE right_items (k bigint, amount numeric(18,2), other numeric(18,2));',
+    join_sum_cut('0', join_sum_query),
+    'INSERT INTO left_items VALUES (1,10),(1,10),(2,20),(3,40);',
+    'INSERT INTO right_items VALUES (1,2.50,9.00),(1,NULL,8.00),(2,5.00,7.00),(3,NULL,6.00);',
+    join_sum_cut('1', join_sum_query), join_sum_cut('wrong', join_sum_wrong),
+    'UPDATE left_items SET g=30 WHERE k=1;',
+    'UPDATE right_items SET amount=-1.25 WHERE k=1 AND amount IS NOT NULL;',
+    join_sum_cut('2', join_sum_query),
+    'DELETE FROM left_items; DELETE FROM right_items;', join_sum_cut('3', join_sum_query),
+]
+join_sum_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(join_sum_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+join_sum_ref = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_sum_reference'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(join_sum_pg) != 5 or join_sum_ref != join_sum_pg[:2] + join_sum_pg[3:]
+        or join_sum_pg[1][2:] == join_sum_pg[2][6:]):
+    raise AssertionError(f'joined SUM cuts or wrong-column control failed: reference={join_sum_ref!r}, postgres={join_sum_pg!r}')
+print('PostgreSQL original joined DECIMAL SUM reference cuts and wrong-column control passed')
+
 # Run the bound SQL through the engine and compare its emitted changes at each
 # complete cut with the original SQL independently replayed in PostgreSQL.
 observed = subprocess.run(
