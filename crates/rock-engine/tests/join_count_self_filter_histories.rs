@@ -359,6 +359,19 @@ fn generated_filter_rename_self_count_histories_match_every_cut() {
 
 #[test]
 fn composed_filter_role_replays() {
+    // The filter-discovery mutant shrank to a single excluded NULL row.
+    let minimized = vec![vec![((Some(0), None), 1)]];
+    let p = composed_plan(false, false, false, false, false);
+    run_plan(
+        &p,
+        &minimized,
+        false,
+        false,
+        false,
+        false,
+        &Cell::new([false; 8]),
+    )
+    .unwrap();
     let history = vec![vec![((Some(2), None), 1), ((Some(2), Some(1)), 1)]];
     for right in [false, true] {
         let column = !right;
