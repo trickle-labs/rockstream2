@@ -257,6 +257,13 @@ fn nested_input_filter_is_rejected_for_count_and_self_join() {
         JoinEngine::new(&self_join, limits()),
         Err(Error::UnsupportedPlan)
     ));
+    let source = Plan::source(RelationId(1), schema(1));
+    let renamed = filter(rename(source.clone(), 1, 11), 12, 0);
+    let self_join = Plan::inner_join(source, renamed, vec![(FieldId(1), FieldId(11))]).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&self_join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
     let renamed = rename(filter(Plan::source(RelationId(2), schema(3)), 4, 0), 3, 13);
     let join = Plan::inner_join(
         Plan::source(RelationId(1), schema(1)),

@@ -140,7 +140,9 @@ impl<'a> JoinEngine<'a> {
         if left_id == right_id && left_schema != right_schema {
             return Err(Error::UnsupportedPlan);
         }
-        if left_id == right_id && (input_filter(left).is_some() || input_filter(right).is_some()) {
+        if left_id == right_id
+            && (input_filter_and_project(left) || input_filter_and_project(right))
+        {
             return Err(Error::UnsupportedPlan);
         }
         inspect_composed_plan(join, &mut budget)?;
@@ -308,10 +310,7 @@ impl<'a> JoinEngine<'a> {
             unreachable!()
         };
         // Validate predicates even when a row has no matching opposite key.
-        for (prepared, plan) in [
-            (&l, left_plan.as_ref()),
-            (&prepared_right, right_plan.as_ref()),
-        ] {
+        for (prepared, plan) in [(&l, left_plan.as_ref()), (r, right_plan.as_ref())] {
             if input_filter(plan).is_some() {
                 for item in prepared {
                     input_passes(plan, &item.row, budget)?;
@@ -579,6 +578,14 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
             source(input, budget)
         }
         _ => Err(Error::UnsupportedPlan),
+    }
+}
+
+pub(super) fn input_filter_and_project(plan: &Plan) -> bool {
+    match plan.node() {
+        Node::Project { input, .. } => matches!(input.node(), Node::Filter { .. }),
+        Node::Filter { input, .. } => matches!(input.node(), Node::Project { .. }),
+        _ => false,
     }
 }
 

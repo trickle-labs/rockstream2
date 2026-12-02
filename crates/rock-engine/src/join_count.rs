@@ -22,15 +22,18 @@ impl<'a> JoinCountEngine<'a> {
         let Node::InnerJoin { left, right, .. } = input.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        let filter_and_project = |plan: &Plan| match plan.node() {
-            Node::Project { input, .. } => matches!(input.node(), Node::Filter { .. }),
-            Node::Filter { input, .. } => matches!(input.node(), Node::Project { .. }),
-            _ => false,
-        };
-        if filter_and_project(left) || filter_and_project(right) {
+        if crate::join::input_filter_and_project(left)
+            || crate::join::input_filter_and_project(right)
+        {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
+        if join.sources().0 == join.sources().1
+            && (crate::join::input_filter(left).is_some()
+                || crate::join::input_filter(right).is_some())
+        {
+            return Err(Error::UnsupportedPlan);
+        }
         // Join plan backing remains resident while COUNT is constructed.
         let count_limits = Limits {
             bytes: limits
