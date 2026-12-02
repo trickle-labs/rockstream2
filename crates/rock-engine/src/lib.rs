@@ -39,6 +39,7 @@ pub enum Error {
     EpochOverflow,
     InvalidRow(RowError),
     InvalidMultiplicity,
+    RepresentationCollision,
     Overflow,
     InputLimit,
     StateLimit,
@@ -217,7 +218,7 @@ impl<'a> Engine<'a> {
                 });
             }
         }
-        consolidate(&mut input_changes, &mut budget)?;
+        consolidate_linear(&mut input_changes, &mut budget)?;
 
         budget.access(&self.input, &input_changes)?;
         let mut result_changes = Vec::new();
@@ -225,7 +226,10 @@ impl<'a> Engine<'a> {
         for change in &input_changes {
             budget.work(1)?;
             let existing = lookup(&self.input, &change.row);
-            let count = i128::from(existing) + change.weight;
+            if let Some(entry) = existing {
+                reject_representation_collision(&entry.row, &change.row, &mut budget)?;
+            }
+            let count = i128::from(existing.map_or(0, |entry| entry.count)) + change.weight;
             if count < 0 {
                 return Err(Error::InvalidMultiplicity);
             }
@@ -237,7 +241,7 @@ impl<'a> Engine<'a> {
                 });
             }
         }
-        consolidate(&mut result_changes, &mut budget)?;
+        consolidate_linear(&mut result_changes, &mut budget)?;
 
         budget.access(&self.result, &result_changes)?;
         let mut output = Vec::new();
@@ -247,7 +251,11 @@ impl<'a> Engine<'a> {
         budget.reserve(&mut output, result_changes.len())?;
         for change in &result_changes {
             budget.work(1)?;
-            let count = i128::from(lookup(&self.result, &change.row)) + change.weight;
+            let existing = lookup(&self.result, &change.row);
+            if let Some(entry) = existing {
+                reject_representation_collision(&entry.row, &change.row, &mut budget)?;
+            }
+            let count = i128::from(existing.map_or(0, |entry| entry.count)) + change.weight;
             if count < 0 {
                 return Err(Error::InvalidMultiplicity);
             }
@@ -307,16 +315,30 @@ fn inspect_expr(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<(), Er
     Ok(())
 }
 
-fn lookup(entries: &[Entry], row: &Row) -> i64 {
+fn lookup<'a>(entries: &'a [Entry], row: &Row) -> Option<&'a Entry> {
     entries
         .binary_search_by(|entry| entry.row.cmp(row))
-        .map_or(0, |index| entries[index].count)
+        .ok()
+        .map(|index| &entries[index])
+}
+
+// The caller has already established ordinary row equality.
+fn reject_representation_collision(a: &Row, b: &Row, budget: &mut Budget) -> Result<(), Error> {
+    budget.work(a.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+    for (left, right) in a.values().iter().zip(b.values()) {
+        if let (Value::Numeric(left), Value::Numeric(right)) = (left, right)
+            && left.scale() != right.scale()
+        {
+            return Err(Error::RepresentationCollision);
+        }
+    }
+    Ok(())
 }
 
 fn resulting_size(entries: &[Entry], changes: &[Change]) -> usize {
     let mut size = entries.len();
     for change in changes {
-        let old = lookup(entries, &change.row);
+        let old = lookup(entries, &change.row).map_or(0, |entry| entry.count);
         let new = i128::from(old) + change.weight;
         if old == 0 && new != 0 {
             size += 1;
@@ -387,10 +409,23 @@ fn consolidate(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Err
     consolidate_with_representation(changes, budget, false)
 }
 
+fn consolidate_linear(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Error> {
+    consolidate_inner(changes, budget, false, true)
+}
+
 fn consolidate_with_representation(
     changes: &mut Vec<Change>,
     budget: &mut Budget,
     representation: bool,
+) -> Result<(), Error> {
+    consolidate_inner(changes, budget, representation, false)
+}
+
+fn consolidate_inner(
+    changes: &mut Vec<Change>,
+    budget: &mut Budget,
+    representation: bool,
+    reject_collision: bool,
 ) -> Result<(), Error> {
     // Sort work is charged independently of values and unrelated retained state.
     let n = changes.len();
@@ -459,6 +494,13 @@ fn consolidate_with_representation(
     let mut index = 0;
     while index + 1 < changes.len() {
         if compare(&changes[index].row, &changes[index + 1].row).is_eq() {
+            if reject_collision {
+                reject_representation_collision(
+                    &changes[index].row,
+                    &changes[index + 1].row,
+                    budget,
+                )?;
+            }
             let other = changes.remove(index + 1);
             changes[index].weight = changes[index]
                 .weight
@@ -717,6 +759,46 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn representation_collision_scan_is_precharged() {
+        use rock_core::{Field, LogicalType, NumericInteger, scaled_numeric::ScaledNumeric};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = |coefficient, scale| {
+            Row::new(
+                &schema,
+                vec![Value::Numeric(
+                    ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let a = row(10, 1);
+        let b = row(100, 2);
+        assert_eq!(a, b);
+        let mut short = Budget {
+            remaining_bytes: 0,
+            remaining_work: 1,
+        };
+        assert_eq!(
+            reject_representation_collision(&a, &b, &mut short),
+            Err(Error::WorkLimit)
+        );
+        let mut enough = Budget {
+            remaining_bytes: 0,
+            remaining_work: 2,
+        };
+        assert_eq!(
+            reject_representation_collision(&a, &b, &mut enough),
+            Err(Error::RepresentationCollision)
+        );
+    }
 
     #[test]
     fn wide_value_and_row_copy_admit_backing_before_clone() {
