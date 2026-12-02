@@ -21,6 +21,8 @@ const PROBE_STEPS: usize = 32 * usize::BITS as usize;
 // The checked i128 support proof below assumes at most 64-bit row counts.
 const _: () = assert!(usize::BITS <= 64);
 
+type AggregateOutput = (Option<i64>, Value);
+
 struct Group {
     total: i256,
     count: i128,
@@ -687,7 +689,7 @@ impl<'a> CountEngine<'a> {
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
         let decimal_mode = matches!(self.plan.node(), Node::AvgDecimal { .. });
-        let mut decimal_values: Vec<((Option<i64>, Value), (Option<i64>, Value))> = Vec::new();
+        let mut decimal_values: Vec<(AggregateOutput, AggregateOutput)> = Vec::new();
         if decimal_mode {
             budget.reserve(&mut decimal_values, groups.len())?;
         }
