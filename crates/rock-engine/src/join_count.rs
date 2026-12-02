@@ -19,12 +19,7 @@ impl<'a> JoinCountEngine<'a> {
         let Node::Count { input, .. } = count_plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        let Node::InnerJoin { left, right, .. } = input.node() else {
-            return Err(Error::UnsupportedPlan);
-        };
-        if crate::join::input_filter_and_project(left)
-            || crate::join::input_filter_and_project(right)
-        {
+        if !matches!(input.node(), Node::InnerJoin { .. }) {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;

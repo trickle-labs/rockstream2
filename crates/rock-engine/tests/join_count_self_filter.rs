@@ -344,7 +344,7 @@ fn projected_group_collisions_remain_correct_for_filtered_self_count() {
 }
 
 #[test]
-fn filtered_self_count_rejects_nested_filter_projection_in_both_orders() {
+fn filtered_self_count_rejects_two_input_filters_in_both_orders() {
     let source = Plan::source(RelationId(1), schema());
     let rename = |input| {
         Plan::project(
@@ -374,8 +374,18 @@ fn filtered_self_count_rejects_nested_filter_projection_in_both_orders() {
         )
     };
     let inputs = [
-        Plan::filter(rename(source.clone()), predicate(4)).unwrap(),
-        rename(Plan::filter(source.clone(), predicate(2)).unwrap()),
+        Plan::filter(
+            Plan::filter(rename(source.clone()), predicate(4)).unwrap(),
+            predicate(4),
+        )
+        .unwrap(),
+        rename(
+            Plan::filter(
+                Plan::filter(source.clone(), predicate(2)).unwrap(),
+                predicate(2),
+            )
+            .unwrap(),
+        ),
     ];
     for input in inputs {
         let joined =
