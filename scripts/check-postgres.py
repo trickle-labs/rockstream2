@@ -150,6 +150,39 @@ union_sql = subprocess.run(
 if union_sql != union_pg or union_pg[6][3:] == union_pg[7][7:]:
     raise AssertionError(f'SQL-bound UNION/COUNT cuts or negative control failed: engine={union_sql!r}, postgres={union_pg!r}')
 print('PostgreSQL SQL-bound UNION ALL and COUNT complete cuts and negative controls passed')
+# Distinct physical sources, nullable widening and independent wrong-column controls.
+distinct_union = 'SELECT x.a AS v FROM left_items x UNION ALL SELECT y.b FROM right_items y'
+distinct_wrong = 'SELECT x.a AS v FROM left_items x UNION ALL SELECT y.other FROM right_items y'
+distinct_count = f'SELECT COUNT(u.v) FROM ({distinct_union}) AS u'
+distinct_count_wrong = f'SELECT COUNT(*) FROM ({distinct_union}) AS u'
+distinct_commands = [
+    'CREATE TEMP TABLE left_items (a bigint NOT NULL, other bigint NOT NULL);',
+    'CREATE TEMP TABLE right_items (b bigint, other bigint NOT NULL);',
+    union_cut('0', distinct_union), union_count_cut('c0', distinct_count),
+    'INSERT INTO left_items VALUES (1,9),(1,9),(2,8); INSERT INTO right_items VALUES (NULL,7),(2,6);',
+    union_cut('1', distinct_union), union_count_cut('c1', distinct_count),
+    union_cut('wrong', distinct_wrong), union_count_cut('cwrong', distinct_count_wrong),
+    'DELETE FROM left_items WHERE ctid IN (SELECT ctid FROM left_items WHERE a=1 LIMIT 1);',
+    'INSERT INTO left_items VALUES (3,9); DELETE FROM right_items WHERE b IS NULL; INSERT INTO right_items VALUES (3,7);',
+    union_cut('2', distinct_union), union_count_cut('c2', distinct_count),
+    'DELETE FROM left_items; DELETE FROM right_items;',
+    union_cut('3', distinct_union), union_count_cut('c3', distinct_count),
+]
+distinct_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(distinct_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+distinct_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'union_distinct_sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(distinct_pg) != 10:
+    raise AssertionError(f'distinct UNION unexpected PostgreSQL cuts: {distinct_pg!r}')
+distinct_ordered = [distinct_pg[i] for i in (0, 2, 4, 6, 8, 1, 3, 5, 7, 9)]
+if (distinct_sql != distinct_ordered or distinct_ordered[1][2:] == distinct_ordered[2][6:]
+        or distinct_ordered[6][3:] == distinct_ordered[7][7:]):
+    raise AssertionError(f'distinct SQL-bound UNION/COUNT mismatch: engine={distinct_sql!r}, postgres={distinct_ordered!r}')
+print('PostgreSQL distinct-source SQL UNION ALL and COUNT cuts and negative controls passed')
 # Typed joined DECIMAL SUM reference compared with independently evaluated SQL.
 join_sum_query = 'SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
 join_sum_wrong = 'SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'

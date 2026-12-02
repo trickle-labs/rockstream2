@@ -922,3 +922,81 @@ fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
         );
     }
 }
+
+#[test]
+fn distinct_union_catalog_reuses_aliases_and_widens_nullability() {
+    use rock_algebra::Node;
+    use rock_sql::{Relation, bind_relations};
+    let left = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "a".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let right = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "b".into(),
+        data_type: LogicalType::BigInt,
+        nullable: true,
+    }])
+    .unwrap();
+    let relations = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &right,
+        },
+    ];
+    let sql = "SELECT x.a AS v FROM l x UNION ALL SELECT y.b AS ignored FROM r y";
+    let p = bind_relations(sql, &relations).unwrap();
+    assert!(matches!(p.node(), Node::UnionAll { .. }));
+    assert_eq!(p.schema().fields()[0].name, "v");
+    assert!(p.schema().fields()[0].nullable);
+    let count = "SELECT COUNT(u.v) FROM (SELECT x.a AS v FROM l x UNION ALL SELECT y.b FROM r y) u";
+    assert!(bind_relations(count, &relations).is_ok());
+    let duplicate_ids = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(1),
+            schema: &right,
+        },
+    ];
+    assert_eq!(
+        bind_relations(sql, &duplicate_ids),
+        Err(BindError::Unsupported)
+    );
+    let duplicate_names = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "l",
+            id: RelationId(2),
+            schema: &right,
+        },
+    ];
+    assert_eq!(
+        bind_relations(sql, &duplicate_names),
+        Err(BindError::Unsupported)
+    );
+    assert!(
+        bind_relations(
+            "SELECT x.a FROM l x UNION ALL SELECT x.b FROM r y",
+            &relations
+        )
+        .is_err()
+    );
+}
