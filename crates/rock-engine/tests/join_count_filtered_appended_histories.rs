@@ -86,11 +86,19 @@ fn limits() -> Limits {
         work: 100_000_000,
     }
 }
-fn aggregate(la: bool, ra: bool, grouped: bool, column: bool) -> Plan {
+fn aggregate(la: bool, ra: bool, grouped: bool, column: bool, post: bool) -> Plan {
+    let join = plan(la, ra);
+    let input = if post { filter(join, 12) } else { join };
     Plan::count(
-        plan(la, ra),
+        input,
         if grouped { vec![FieldId(14)] } else { vec![] },
-        column.then(|| Expr::Column(FieldId(24))),
+        column.then(|| {
+            if post {
+                Expr::Add(Box::new(Expr::Column(FieldId(22))), Box::new(lit(1)))
+            } else {
+                Expr::Column(FieldId(24))
+            }
+        }),
         FieldId(30),
         "n".into(),
     )
@@ -114,11 +122,22 @@ fn changes(s: &Schema, old: &Bag, next: &Bag) -> Vec<(Row, i64)> {
         .map(|(r, w)| (row(s, r), w))
         .collect()
 }
-fn expected(p: &Plan, l: &Bag, r: &Bag, grouped: bool, column: bool) -> BTreeMap<Row, i64> {
+fn expected(
+    p: &Plan,
+    l: &Bag,
+    r: &Bag,
+    grouped: bool,
+    column: bool,
+    post: bool,
+) -> BTreeMap<Row, i64> {
     let mut groups = BTreeMap::<Option<i64>, i64>::new();
     for (&(lk, lv, lg), &lw) in l {
         for (&(rk, rv, rg), &rw) in r {
-            if lk != rk || !lg.is_some_and(|v| v > 0) || !rg.is_some_and(|v| v > 0) {
+            if lk != rk
+                || !lg.is_some_and(|v| v > 0)
+                || !rg.is_some_and(|v| v > 0)
+                || (post && !lv.is_some_and(|v| v > 0))
+            {
                 continue;
             }
             let group = if grouped {
@@ -153,14 +172,28 @@ fn run(
     ra: bool,
     grouped: bool,
     column: bool,
-    seen: &Cell<[bool; 8]>,
+    post: bool,
+    seen: &Cell<[bool; 10]>,
 ) -> Result<(), TestCaseError> {
-    let p = aggregate(la, ra, grouped, column);
+    let p = aggregate(la, ra, grouped, column, post);
     let (ls, rs) = (schema(1), schema(4));
     let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
     let (mut left, mut right) = (Bag::new(), Bag::new());
     let mut actual: BTreeMap<Row, i64> = engine.output().iter().cloned().collect();
-    prop_assert_eq!(&actual, &expected(&p, &left, &right, grouped, column));
+    prop_assert_eq!(&actual, &expected(&p, &left, &right, grouped, column, post));
+    prop_assert_eq!(
+        &actual,
+        &evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+            ReferenceLimits {
+                rows: 10_000,
+                bytes: 20_000_000,
+                work: 100_000_000
+            },
+        )
+        .unwrap()
+    );
     for (i, (l, r, invalid_left)) in h.iter().enumerate() {
         let (nl, nr) = (snapshot(l), snapshot(r));
         let (lc, rc) = (changes(&ls, &left, &nl), changes(&rs, &right, &nr));
@@ -178,7 +211,17 @@ fn run(
         coverage[5] |= left.iter().any(|(r, w)| nl.get(r).unwrap_or(&0) < w)
             || right.iter().any(|(r, w)| nr.get(r).unwrap_or(&0) < w);
         coverage[6] |= !lc.is_empty() && !rc.is_empty();
-        coverage[7] |= grouped && !expected(&p, &nl, &nr, grouped, column).is_empty();
+        coverage[7] |= grouped && !expected(&p, &nl, &nr, grouped, column, post).is_empty();
+        if post {
+            for &(lk, lv, lg) in nl.keys() {
+                for &(rk, rv, rg) in nr.keys() {
+                    if lk == rk && lg.is_some_and(|v| v > 0) && rg.is_some_and(|v| v > 0) {
+                        coverage[8] |= lv.is_some_and(|v| v > 0) && rv.is_none();
+                        coverage[9] |= !lv.is_some_and(|v| v > 0);
+                    }
+                }
+            }
+        }
         seen.set(coverage);
         let (mut bl, mut br) = (lc.clone(), rc.clone());
         if *invalid_left {
@@ -197,7 +240,7 @@ fn run(
         actual.retain(|_, w| *w != 0);
         left = nl;
         right = nr;
-        let wanted = expected(&p, &left, &right, grouped, column);
+        let wanted = expected(&p, &left, &right, grouped, column, post);
         prop_assert_eq!(&actual, &wanted);
         let sources = Sources::from([
             (
@@ -273,14 +316,16 @@ fn generated_filtered_appended_count_histories() {
         max_shrink_iters: 2048,
         ..Config::default()
     };
-    let seen = Cell::new([false; 8]);
+    let seen = Cell::new([false; 10]);
     TestRunner::new(cfg)
         .run(&strategy, |h| {
             for la in [false, true] {
                 for ra in [false, true] {
                     for grouped in [false, true] {
                         for column in [false, true] {
-                            run(&h, la, ra, grouped, column, &seen)?;
+                            for post in [false, true] {
+                                run(&h, la, ra, grouped, column, post, &seen)?;
+                            }
                         }
                     }
                 }
@@ -288,7 +333,7 @@ fn generated_filtered_appended_count_histories() {
             Ok(())
         })
         .unwrap();
-    assert_eq!(seen.get(), [true; 8]);
+    assert_eq!(seen.get(), [true; 10]);
 }
 
 #[test]
@@ -299,5 +344,14 @@ fn minimized_null_count_mutant_replays() {
         vec![((2, None, Some(1)), 1)],
         false,
     )];
-    run(&h, false, false, false, true, &Cell::new([false; 8])).unwrap();
+    run(
+        &h,
+        false,
+        false,
+        false,
+        true,
+        false,
+        &Cell::new([false; 10]),
+    )
+    .unwrap();
 }
