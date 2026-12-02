@@ -413,3 +413,105 @@ fn common_decimal_avg_keeps_five_million_work_smoke() {
         assert!(change.iter().any(|(r,w)|w==1&&matches!(r.values(),[Value::BigInt(1000),Value::Numeric(n)] if n.to_string()=="1.00000000000000000000")));
     }
 }
+
+#[test]
+fn grouped_support_and_nonnull_count_can_exceed_i64_and_retry() {
+    use rock_engine::CountEngine;
+    let ty = DecimalType::new(3, 2).unwrap();
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(3),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let make = |id, v: Option<i128>| {
+        Row::new(
+            &s,
+            vec![
+                Value::BigInt(1),
+                v.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(ty, n).unwrap())
+                }),
+                Value::BigInt(id),
+            ],
+        )
+        .unwrap()
+    };
+    let source = Plan::source(RelationId(1), s.clone());
+    let avg = Plan::avg_decimal(
+        source.clone(),
+        vec![FieldId(1)],
+        FieldId(2),
+        FieldId(4),
+        "avg".into(),
+    )
+    .unwrap();
+    let count = Plan::count(source, vec![FieldId(1)], None, FieldId(4), "count".into()).unwrap();
+    let (null_a, null_b, plus, minus) = (
+        make(1, None),
+        make(2, None),
+        make(3, Some(1)),
+        make(4, Some(-1)),
+    );
+    let all_null = vec![(null_a.clone(), i64::MAX), (null_b.clone(), 1)];
+    let mut e = AvgEngine::new(&avg, limits()).unwrap();
+    let changes = e.apply(Epoch(0), RelationId(1), &all_null).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert!(
+        changes
+            .iter()
+            .any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(1), Value::Null]))
+    );
+    let mut c = CountEngine::new(&count, limits()).unwrap();
+    assert_eq!(
+        c.apply(Epoch(0), RelationId(1), &all_null),
+        Err(Error::Overflow)
+    );
+    assert_eq!(c.epoch(), Epoch(0));
+    let swap = vec![
+        (null_a, -i64::MAX),
+        (null_b, -1),
+        (plus.clone(), i64::MAX),
+        (minus.clone(), i64::MAX),
+    ];
+    let changes = e.apply(Epoch(1), RelationId(1), &swap).unwrap();
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(1), Value::Numeric(n)] if n.to_string() == format!("0.{}", "0".repeat(36)))));
+    let snapshot = vec![(plus.clone(), i64::MAX), (minus.clone(), i64::MAX)];
+    let reference = evaluate(
+        &avg,
+        &Sources::from([(RelationId(1), snapshot)]),
+        ReferenceLimits {
+            rows: 10_000,
+            bytes: 100_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    assert!(reference.keys().any(|r| matches!(r.values(), [Value::BigInt(1), Value::Numeric(n)] if n.to_string() == format!("0.{}", "0".repeat(36)))));
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(make(5, Some(1)), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(2));
+    let changes = e
+        .apply(Epoch(2), RelationId(1), &vec![(minus, -i64::MAX)])
+        .unwrap();
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(1), Value::Numeric(n)] if n.to_string() == "0.01000000000000000000")));
+}
