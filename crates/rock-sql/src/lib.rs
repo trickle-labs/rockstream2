@@ -358,6 +358,11 @@ fn bind_aggregate(
         (None, Some(id), None, Some(LogicalType::Decimal(_))) if direct_source => {
             Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
         }
+        (None, Some(_), None, Some(LogicalType::SmallInt | LogicalType::Integer))
+            if direct_source =>
+        {
+            return Err(BindError::Unsupported);
+        }
         (None, Some(id), None, _) if direct_source => {
             Plan::sum_bigint(plan, group_ids, id, sum_id, "sum".into())
         }
@@ -514,12 +519,6 @@ fn column(name: &Ident, schema: &Schema) -> Result<(Expr, Option<LogicalType>), 
         .ok_or_else(|| BindError::UnknownField(name.clone()))?;
     if fields.next().is_some() {
         return Err(BindError::AmbiguousField(name));
-    }
-    if matches!(
-        field.data_type,
-        LogicalType::SmallInt | LogicalType::Integer
-    ) {
-        return Err(BindError::Unsupported);
     }
     Ok((Expr::Column(field.id), Some(field.data_type)))
 }

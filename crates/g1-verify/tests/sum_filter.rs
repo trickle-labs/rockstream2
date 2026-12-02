@@ -431,9 +431,8 @@ fn decimal_equality_filters_decimal_sum_and_validates_excluded_rows() {
     );
 }
 #[test]
-fn filtered_bigint_sum_preserves_narrow_group_and_rejects_narrow_sql() {
+fn filtered_bigint_sum_preserves_narrow_group_in_sql() {
     use rock_algebra::{Expr, Plan, PlanError};
-    use rock_sql::BindError;
     let schema = Schema::new(vec![
         Field {
             id: FieldId(1),
@@ -480,14 +479,14 @@ fn filtered_bigint_sum_preserves_narrow_group_and_rejects_narrow_sql() {
         Plan::avg_bigint(filtered(), vec![], FieldId(4), FieldId(5), "avg".into()),
         Err(PlanError::WrongExpressionType)
     );
-    assert_eq!(
+    assert!(
         bind(
             "SELECT g, SUM(v) FROM t WHERE flag > 0 GROUP BY g",
             "t",
             RelationId(1),
             schema.clone()
-        ),
-        Err(BindError::Unsupported)
+        )
+        .is_ok()
     );
     let plan = Plan::sum_bigint(
         filtered(),
