@@ -54,5 +54,9 @@ name = "avg_projection_postgres"
 test = true
 
 [[example]]
+name = "composite_join_sql"
+test = true
+
+[[example]]
 name = "join_composite_postgres"
 test = true
