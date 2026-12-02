@@ -147,6 +147,7 @@ impl<'a> JoinEngine<'a> {
             right_keys.push(right_key);
         }
         if computed_key {
+            budget.work(2)?;
             if input_filter(left).is_some() || input_filter(right).is_some() {
                 return Err(Error::UnsupportedPlan);
             }
