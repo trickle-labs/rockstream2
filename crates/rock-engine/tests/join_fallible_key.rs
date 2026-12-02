@@ -462,3 +462,23 @@ fn excluded_and_composite_null_keys_are_nonmatching_and_retractable() {
             .is_empty()
     );
 }
+
+#[test]
+fn resource_exhaustion_may_precede_invalid_source_and_is_atomic() {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let p = plan(false, false);
+        let mut bound = limits();
+        bound.work = 3_000_000;
+        let mut engine = JoinEngine::new(&p, bound).unwrap();
+        let left = (0..12)
+            .map(|i| (row(&schema(1), i, Some(4), Some(1)), 1))
+            .collect();
+        let absent = row(&schema(4), 1, Some(4), Some(1));
+        assert_eq!(
+            engine.apply(Epoch(0), &left, &vec![(absent, -1)]),
+            Err(Error::WorkLimit)
+        );
+        assert_eq!(engine.epoch(), Epoch(0));
+        assert!(engine.apply(Epoch(0), &vec![], &vec![]).unwrap().is_empty());
+    }
+}
