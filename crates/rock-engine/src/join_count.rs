@@ -11,6 +11,7 @@ use rock_core::{Epoch, RelationId, Row};
 pub struct JoinCountEngine<'a> {
     join: JoinEngine<'a>,
     count: CountEngine<'a>,
+    input: &'a Plan,
     limits: Limits,
 }
 
@@ -24,7 +25,9 @@ impl<'a> JoinCountEngine<'a> {
             Node::Count { input, .. } | Node::CountSumDecimal { input, .. } => input,
             _ => return Err(Error::UnsupportedPlan),
         };
-        if !matches!(input.node(), Node::InnerJoin { .. }) {
+        if matches!(count_plan.node(), Node::CountSumDecimal { .. })
+            && !matches!(input.node(), Node::InnerJoin { .. })
+        {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
@@ -34,22 +37,33 @@ impl<'a> JoinCountEngine<'a> {
         {
             return Err(Error::UnsupportedPlan);
         }
-        // Join plan backing remains resident while COUNT is constructed.
+        // Charge the shape scan; projects require separate intermediate state.
+        let mut remaining_work = limits
+            .work
+            .checked_sub(join.plan_work)
+            .ok_or(Error::WorkLimit)?;
+        let mut underlying = input.as_ref();
+        loop {
+            remaining_work = remaining_work.checked_sub(1).ok_or(Error::WorkLimit)?;
+            match underlying.node() {
+                Node::Filter { input, .. } => underlying = input,
+                Node::InnerJoin { .. } => break,
+                _ => return Err(Error::UnsupportedPlan),
+            }
+        }
         let count_limits = Limits {
             bytes: limits
                 .bytes
                 .checked_sub(join.plan_bytes)
                 .ok_or(Error::ByteLimit)?,
-            work: limits
-                .work
-                .checked_sub(join.plan_work)
-                .ok_or(Error::WorkLimit)?,
+            work: remaining_work,
             ..limits
         };
         let count = CountEngine::new_inner(plan, count_limits, true)?;
         Ok(Self {
             join,
             count,
+            input,
             limits,
         })
     }
@@ -73,7 +87,9 @@ impl<'a> JoinCountEngine<'a> {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
-        let joined = self.join.prepare_self_epoch(epoch, changes, &mut budget)?;
+        let joined = self
+            .join
+            .prepare_self_for_reducer(epoch, changes, &mut budget)?;
         self.finish_epoch(epoch, joined, &mut budget)
     }
     #[allow(clippy::ptr_arg)]
@@ -87,7 +103,9 @@ impl<'a> JoinCountEngine<'a> {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
-        let joined = self.join.prepare_epoch(epoch, left, right, &mut budget)?;
+        let joined = self
+            .join
+            .prepare_for_reducer(epoch, left, right, &mut budget)?;
         self.finish_epoch(epoch, joined, &mut budget)
     }
     fn finish_epoch(
@@ -96,9 +114,9 @@ impl<'a> JoinCountEngine<'a> {
         joined: crate::join::JoinEpoch,
         budget: &mut Budget,
     ) -> Result<&[(Row, i64)], Error> {
-        let counted = self
-            .count
-            .prepare_join_epoch(epoch, &joined.output, budget)?;
+        let counted =
+            self.count
+                .prepare_join_epoch(epoch, &joined.reducer_delta, self.input, budget)?;
         if joined
             .peak_rows
             .checked_add(counted.peak_rows)
@@ -108,8 +126,8 @@ impl<'a> JoinCountEngine<'a> {
         }
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
-        #[cfg(test)]
-        w1_work::scan_if_enabled(&self.join);
+        #[cfg(any(test, rockstream_w1_ladder))]
+        crate::w1_observe::scan_if_enabled(&self.join);
         Ok(self.count.output())
     }
 }
@@ -153,5 +171,144 @@ mod tests {
             JoinCountEngine::new(&p, limits),
             Err(Error::WorkLimit)
         ));
+    }
+    #[test]
+    fn private_fanout_resource_exhaustion_retries_atomically() {
+        use rock_core::Value;
+        let schema = |id| {
+            Schema::new(vec![
+                Field {
+                    id: FieldId(id),
+                    name: "key".into(),
+                    data_type: LogicalType::BigInt,
+                    nullable: false,
+                },
+                Field {
+                    id: FieldId(id + 1),
+                    name: "value".into(),
+                    data_type: LogicalType::BigInt,
+                    nullable: false,
+                },
+            ])
+            .unwrap()
+        };
+        let left_schema = schema(1);
+        let right_schema = schema(3);
+        let join = Plan::inner_join(
+            Plan::source(RelationId(1), left_schema.clone()),
+            Plan::source(RelationId(2), right_schema.clone()),
+            vec![(FieldId(1), FieldId(3))],
+        )
+        .unwrap();
+        let plan = Plan::count(join, vec![], None, FieldId(5), "n".into()).unwrap();
+        let high = Limits {
+            input_rows: 32,
+            state_rows: 64,
+            output_rows: 2,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        };
+        let rows = |schema: &Schema| {
+            (0..8)
+                .map(|n| {
+                    (
+                        Row::new(schema, vec![Value::BigInt(1), Value::BigInt(n)]).unwrap(),
+                        1,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let (left, right) = (rows(&left_schema), rows(&right_schema));
+        let unmatched_right = (0..8)
+            .map(|n| {
+                (
+                    Row::new(&right_schema, vec![Value::BigInt(2), Value::BigInt(n)]).unwrap(),
+                    1,
+                )
+            })
+            .collect::<Vec<_>>();
+        let (small_left, small_right) = (vec![left[0].clone()], vec![right[0].clone()]);
+        let probe = JoinCountEngine::new(&plan, high).unwrap();
+        let mut budget = Budget {
+            remaining_bytes: high.bytes,
+            remaining_work: high.work,
+        };
+        let joined = probe
+            .join
+            .prepare_for_reducer(Epoch(0), &small_left, &small_right, &mut budget)
+            .unwrap();
+        probe
+            .count
+            .prepare_join_epoch(Epoch(0), &joined.reducer_delta, probe.input, &mut budget)
+            .unwrap();
+        let (small_bytes, small_work) = (
+            high.bytes - budget.remaining_bytes,
+            high.work - budget.remaining_work,
+        );
+        let mut sparse_budget = Budget {
+            remaining_bytes: high.bytes,
+            remaining_work: high.work,
+        };
+        let sparse = probe
+            .join
+            .prepare_for_reducer(Epoch(0), &left, &unmatched_right, &mut sparse_budget)
+            .unwrap();
+        assert!(sparse.reducer_delta.is_empty());
+        let sparse_bytes = high.bytes - sparse_budget.remaining_bytes;
+        let sparse_work = high.work - sparse_budget.remaining_work;
+        for byte_limit in [true, false] {
+            let mut bounded = high;
+            if byte_limit {
+                bounded.bytes = small_bytes.max(sparse_bytes);
+            } else {
+                bounded.work = small_work.max(sparse_work);
+            }
+            let mut engine = JoinCountEngine::new(&plan, bounded).unwrap();
+            let mut replay = JoinCountEngine::new(&plan, bounded).unwrap();
+            let expected_error = if byte_limit {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            };
+            let mut private_budget = Budget {
+                remaining_bytes: bounded.bytes,
+                remaining_work: bounded.work,
+            };
+            assert!(
+                engine
+                    .join
+                    .prepare_for_reducer(Epoch(0), &left, &unmatched_right, &mut private_budget)
+                    .is_ok()
+            );
+            let mut private_budget = Budget {
+                remaining_bytes: bounded.bytes,
+                remaining_work: bounded.work,
+            };
+            assert!(
+                matches!(engine.join.prepare_for_reducer(Epoch(0), &left, &right, &mut private_budget), Err(e) if e == expected_error)
+            );
+            let initial = engine.output().to_vec();
+            assert_eq!(engine.apply(Epoch(0), &left, &right), Err(expected_error));
+            assert_eq!(engine.epoch(), Epoch(0));
+            assert_eq!(engine.output(), initial);
+            let retried = engine
+                .apply(Epoch(0), &small_left, &small_right)
+                .unwrap()
+                .to_vec();
+            let clean = replay
+                .apply(Epoch(0), &small_left, &small_right)
+                .unwrap()
+                .to_vec();
+            let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+            let one = Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap();
+            assert_eq!(retried, vec![(zero.clone(), -1), (one.clone(), 1)]);
+            assert_eq!(retried, clean);
+            let negative = vec![(small_left[0].0.clone(), -1)];
+            let retracted = engine.apply(Epoch(1), &negative, &vec![]).unwrap().to_vec();
+            let clean_retracted = replay.apply(Epoch(1), &negative, &vec![]).unwrap().to_vec();
+            assert_eq!(retracted, vec![(one, -1), (zero, 1)]);
+            assert_eq!(retracted, clean_retracted);
+            assert_eq!(engine.epoch(), Epoch(2));
+        }
     }
 }

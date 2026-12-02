@@ -57,6 +57,7 @@ pub(super) struct JoinEpoch {
     pub(super) peak_rows: usize,
     state_bytes: usize,
     pub(super) output: Vec<(Row, i64)>,
+    pub(super) reducer_delta: Vec<Change>,
     output_bytes: usize,
     next: Epoch,
 }
@@ -221,7 +222,7 @@ impl<'a> JoinEngine<'a> {
             output_bytes: 0,
         })
     }
-    #[cfg(test)]
+    #[cfg(any(test, rockstream_w1_ladder))]
     pub(super) fn scan_rows(&self, copy: bool) {
         // Use the ordinary multiplicity access on the scan-only control. The second
         // control deliberately bypasses our copy counters to exercise the allocator.
@@ -279,16 +280,32 @@ impl<'a> JoinEngine<'a> {
         changes: &Vec<(Row, i64)>,
         budget: &mut Budget,
     ) -> Result<JoinEpoch, Error> {
+        self.prepare_self_epoch_mode(epoch, changes, budget, false)
+    }
+    pub(super) fn prepare_self_for_reducer(
+        &self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
+        self.prepare_self_epoch_mode(epoch, changes, budget, true)
+    }
+    fn prepare_self_epoch_mode(
+        &self,
+        epoch: Epoch,
+        changes: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+        for_reducer: bool,
+    ) -> Result<JoinEpoch, Error> {
         if self.left_id != self.right_id {
             return Err(Error::UnsupportedPlan);
         }
         if self.left_keys == self.right_keys {
-            self.prepare_epoch_inner(epoch, changes, &Vec::new(), budget, true)
+            self.prepare_epoch_inner(epoch, changes, &Vec::new(), budget, true, for_reducer)
         } else {
-            self.prepare_epoch_inner(epoch, changes, changes, budget, false)
+            self.prepare_epoch_inner(epoch, changes, changes, budget, false, for_reducer)
         }
     }
-
     pub(super) fn prepare_epoch(
         &self,
         epoch: Epoch,
@@ -299,7 +316,19 @@ impl<'a> JoinEngine<'a> {
         if self.left_id == self.right_id {
             return Err(Error::UnsupportedPlan);
         }
-        self.prepare_epoch_inner(epoch, left, right, budget, false)
+        self.prepare_epoch_inner(epoch, left, right, budget, false, false)
+    }
+    pub(super) fn prepare_for_reducer(
+        &self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
+        if self.left_id == self.right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        self.prepare_epoch_inner(epoch, left, right, budget, false, true)
     }
 
     fn prepare_epoch_inner(
@@ -309,6 +338,7 @@ impl<'a> JoinEngine<'a> {
         right: &Vec<(Row, i64)>,
         budget: &mut Budget,
         self_join: bool,
+        for_reducer: bool,
     ) -> Result<JoinEpoch, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
@@ -441,7 +471,16 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.multiplicity();
                     let new = prepared_count(r, &p.key, row, old, budget)?;
-                    emit(self.join, p, row, (old, new), true, &mut delta, budget)?;
+                    emit(
+                        self.join,
+                        p,
+                        row,
+                        (old, new),
+                        true,
+                        &mut delta,
+                        budget,
+                        for_reducer,
+                    )?;
                 }
             }
         }
@@ -455,7 +494,16 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.multiplicity();
                     let new = prepared_count(&l, &p.key, row, old, budget)?;
-                    emit(self.join, p, row, (old, new), false, &mut delta, budget)?;
+                    emit(
+                        self.join,
+                        p,
+                        row,
+                        (old, new),
+                        false,
+                        &mut delta,
+                        budget,
+                        for_reducer,
+                    )?;
                 }
             }
             for left in &l {
@@ -469,11 +517,41 @@ impl<'a> JoinEngine<'a> {
                         false,
                         &mut delta,
                         budget,
+                        for_reducer,
                     )?;
                 }
             }
         }
         consolidate(&mut delta, budget)?;
+        if for_reducer {
+            budget.work(
+                delta
+                    .capacity()
+                    .checked_mul(size_of::<Change>())
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            for item in &delta {
+                budget.work(
+                    item.row
+                        .values()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+            }
+            return Ok(JoinEpoch {
+                left: l,
+                right: prepared_right,
+                result: Vec::new(),
+                state_rows,
+                peak_rows,
+                state_bytes,
+                output: Vec::new(),
+                reducer_delta: delta,
+                output_bytes: 0,
+                next: next_epoch,
+            });
+        }
         let composed = !std::ptr::eq(self.plan, self.join);
         if composed {
             let mut transformed = Vec::new();
@@ -561,6 +639,7 @@ impl<'a> JoinEngine<'a> {
             peak_rows,
             state_bytes,
             output,
+            reducer_delta: Vec::new(),
             output_bytes,
             next: next_epoch,
         })
@@ -1000,6 +1079,7 @@ fn prepared_count(
     }
     Ok(old)
 }
+#[allow(clippy::too_many_arguments)]
 fn emit(
     join: &Plan,
     change: &Prepared,
@@ -1008,6 +1088,7 @@ fn emit(
     left_change: bool,
     output: &mut Vec<Change>,
     budget: &mut Budget,
+    for_reducer: bool,
 ) -> Result<(), Error> {
     charge_compare(budget, &change.key, other)?;
     let (left, right) = if left_change {
@@ -1053,8 +1134,10 @@ fn emit(
     observe!(matches, 1);
     let old_product = i128::from(left_old) * i128::from(right_old);
     let new_product = i128::from(left_new) * i128::from(right_new);
-    i64::try_from(old_product).map_err(|_| Error::Overflow)?;
-    i64::try_from(new_product).map_err(|_| Error::Overflow)?;
+    if !for_reducer {
+        i64::try_from(old_product).map_err(|_| Error::Overflow)?;
+        i64::try_from(new_product).map_err(|_| Error::Overflow)?;
+    }
     let term = if left_change {
         (i128::from(change.new) - i128::from(change.old)) * i128::from(other_old)
     } else {

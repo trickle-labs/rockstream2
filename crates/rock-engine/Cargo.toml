@@ -12,6 +12,7 @@ rock-algebra = { path = "../rock-algebra" }
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rockstream_w1_ladder)'] }
 
 [lints.clippy]
 all = "deny"
