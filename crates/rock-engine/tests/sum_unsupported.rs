@@ -220,7 +220,7 @@ fn key_dropping_avg_projection_is_not_a_count_or_sum_plan() {
 }
 
 #[test]
-fn decimal_avg_reference_is_rejected_by_all_incremental_engines() {
+fn decimal_avg_runtime_rejects_other_engines_and_projection() {
     use rock_algebra::{Expr, Projection};
     use rock_core::decimal::DecimalType;
     use rock_engine::{AvgEngine, CountEngine, JoinCountEngine, JoinEngine, SumEngine};
@@ -255,6 +255,11 @@ fn decimal_avg_reference_is_rejected_by_all_incremental_engines() {
         bytes: 1_000_000,
         work: 10_000_000,
     };
+    assert!(AvgEngine::new(&aggregate, limits).is_ok());
+    assert!(matches!(
+        AvgEngine::new(&projected, limits),
+        Err(Error::UnsupportedPlan)
+    ));
     for plan in [aggregate, projected] {
         assert!(matches!(
             Engine::new(&plan, limits),
@@ -274,10 +279,6 @@ fn decimal_avg_reference_is_rejected_by_all_incremental_engines() {
         ));
         assert!(matches!(
             SumEngine::new(&plan, limits),
-            Err(Error::UnsupportedPlan)
-        ));
-        assert!(matches!(
-            AvgEngine::new(&plan, limits),
             Err(Error::UnsupportedPlan)
         ));
     }
