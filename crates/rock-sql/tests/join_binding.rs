@@ -111,6 +111,14 @@ fn joined_filter_and_projection_accept_negative_literals() {
     ]);
     let expected = BTreeMap::from([(Row::new(plan.schema(), vec![Value::BigInt(-2)]).unwrap(), 6)]);
     assert_eq!(evaluate(&plan, &sources, limits()), Ok(expected));
+    let composite = bind_join(
+        "SELECT l.value + (-5) FROM lefts l JOIN rights r ON l.id = r.id AND l.value = r.value WHERE r.value > -(5)",
+        &relations,
+    ).unwrap();
+    assert_eq!(
+        evaluate(&composite, &sources, limits()),
+        Ok(BTreeMap::new())
+    );
     for predicate in ["r.value > -9223372036854775809", "r.value > -(-5)"] {
         let sql =
             format!("SELECT l.value FROM lefts l JOIN rights r ON l.id = r.id WHERE {predicate}");
