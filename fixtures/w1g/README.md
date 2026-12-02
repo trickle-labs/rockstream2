@@ -4,7 +4,8 @@
 normalized preimages (`-1`); ids/customer ids are signed BIGINT values, and
 amounts are integer cents corresponding to DECIMAL(18,2). `expected.csv` lists
 the complete grouped result at each nonempty cut; cuts 0 and 4 have no rows.
-Regions are non-null binary-collated text. See the canonical workload in
+Regions are non-null binary-collated text. [query.sql](query.sql) is the original
+SQL submitted to both the G1 binder and PostgreSQL. See the canonical workload in
 [implementation start](../../docs/planning/implementation-start.md#2-canonical-golden-workload-w1-g).
 
 For this fixture, sums use exact integer cents and SQL `numeric` aggregation;
@@ -53,5 +54,5 @@ diff -u "$FIXTURE_REPO/fixtures/w1g/donor-count-sum-cuts.txt" "$DONOR_TMP/cuts.t
 
 Offline reproduction requires cached dependencies. The donor uses i64 count and
 sum and does not establish the wider paired-reference numeric envelope. The
-comparison is batch-reference evidence; incremental, SQL and full G1 gate
-qualification remain open.
+comparison covers the typed batch reference. The SQL-bound comparison uses the
+same frozen cuts and PostgreSQL; full G1 qualification remains open.
