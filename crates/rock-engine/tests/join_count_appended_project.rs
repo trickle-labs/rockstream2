@@ -242,6 +242,30 @@ fn surrounding_filter_and_self_join_remain_unsupported() {
             Err(Error::UnsupportedPlan)
         ));
     }
+    let right_appended = projected(2, 3, 21);
+    let rock_algebra::Node::Project { expressions, .. } = right_appended.node() else {
+        panic!()
+    };
+    let filtered_source = Plan::filter(
+        Plan::source(RelationId(2), schema(3)),
+        Expr::Greater(Box::new(Expr::Column(FieldId(4))), Box::new(lit(0))),
+    )
+    .unwrap();
+    let project_above = Plan::project(filtered_source, expressions.clone()).unwrap();
+    let filter_above = Plan::filter(
+        right_appended,
+        Expr::Greater(Box::new(Expr::Column(FieldId(23))), Box::new(lit(0))),
+    )
+    .unwrap();
+    for right in [project_above, filter_above] {
+        let join =
+            Plan::inner_join(projected(1, 1, 11), right, vec![(FieldId(11), FieldId(21))]).unwrap();
+        let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
+        assert!(matches!(
+            JoinCountEngine::new(&count, limits()),
+            Err(Error::UnsupportedPlan)
+        ));
+    }
     let same = Plan::inner_join(
         appended,
         projected(1, 1, 21),
