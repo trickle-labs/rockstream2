@@ -313,3 +313,50 @@ fn combined_state_limit_counts_excluded_rows_and_retries() {
             .is_empty()
     );
 }
+
+#[test]
+fn filter_and_projection_work_and_bytes_are_retryable() {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let p = plan(false, true);
+        let base = Plan::inner_join(
+            project(Plan::source(RelationId(1), schema(1)), 1, 11),
+            project(Plan::source(RelationId(2), schema(4)), 4, 21),
+            vec![(FieldId(11), FieldId(21))],
+        )
+        .unwrap();
+        let a = row(&schema(1), 1, Some(2), Some(1));
+        let b = row(&schema(4), 1, Some(4), Some(1));
+        for bytes in [false, true] {
+            let mut bound = limits();
+            if bytes {
+                bound.bytes = 11_500;
+            } else {
+                bound.work = 4_727_718;
+            }
+            let mut direct = JoinEngine::new(&base, bound).unwrap();
+            assert_eq!(
+                direct
+                    .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let mut e = JoinEngine::new(&p, bound).unwrap();
+            let error = if bytes {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            };
+            assert_eq!(
+                e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)]),
+                Err(error)
+            );
+            assert_eq!(e.epoch(), Epoch(0));
+            assert!(
+                e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+}
