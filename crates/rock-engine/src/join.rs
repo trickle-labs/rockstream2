@@ -353,17 +353,7 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.count;
                     let new = prepared_count(r, &p.key, row, old, budget)?;
-                    emit(
-                        self.join.schema(),
-                        left_plan,
-                        right_plan,
-                        p,
-                        row,
-                        (old, new),
-                        true,
-                        &mut delta,
-                        budget,
-                    )?;
+                    emit(self.join, p, row, (old, new), true, &mut delta, budget)?;
                 }
             }
         }
@@ -376,26 +366,14 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.count;
                     let new = prepared_count(&l, &p.key, row, old, budget)?;
-                    emit(
-                        self.join.schema(),
-                        left_plan,
-                        right_plan,
-                        p,
-                        row,
-                        (old, new),
-                        false,
-                        &mut delta,
-                        budget,
-                    )?;
+                    emit(self.join, p, row, (old, new), false, &mut delta, budget)?;
                 }
             }
             for left in &l {
                 charge_compare(budget, &left.key, &left.row)?;
                 if left.old == 0 && left.new != 0 && left.key == p.key {
                     emit(
-                        self.join.schema(),
-                        left_plan,
-                        right_plan,
+                        self.join,
                         p,
                         &left.row,
                         (0, left.new),
@@ -776,9 +754,7 @@ fn prepared_count(
     Ok(old)
 }
 fn emit(
-    schema: &Schema,
-    left_plan: &Plan,
-    right_plan: &Plan,
+    join: &Plan,
     change: &Prepared,
     other: &Row,
     (other_old, other_new): (i64, i64),
@@ -791,6 +767,14 @@ fn emit(
         (&change.row, other)
     } else {
         (other, &change.row)
+    };
+    let Node::InnerJoin {
+        left: left_plan,
+        right: right_plan,
+        ..
+    } = join.node()
+    else {
+        unreachable!()
     };
     if !input_passes(left_plan, left, budget)? || !input_passes(right_plan, right, budget)? {
         return Ok(());
@@ -822,7 +806,7 @@ fn emit(
     for v in left.values().iter().chain(right.values()) {
         values.push(clone_value(v, budget)?);
     }
-    let row = Row::new(schema, values).expect("validated join output");
+    let row = Row::new(join.schema(), values).expect("validated join output");
     if output.len() == output.capacity() {
         budget.reserve(output, output.len().checked_add(1).ok_or(Error::ByteLimit)?)?;
     }
