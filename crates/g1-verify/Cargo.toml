@@ -72,3 +72,7 @@ test = true
 [[example]]
 name = "filtered_join_count_expr"
 test = true
+
+[[example]]
+name = "filtered_self_join_expression"
+test = true

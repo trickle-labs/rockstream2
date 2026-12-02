@@ -573,6 +573,38 @@ if filtered_count_cuts_match(filtered_count_pg, filtered_count_bad_initial):
     raise AssertionError('filtered COUNT checker failed to detect incorrect initial output')
 print('PostgreSQL original filtered join COUNT(expression) cuts and wrong-argument control passed')
 
+# Filtered self-join with distinct alias keys and a wrong-key control.
+self_expr_query = 'SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.right_key WHERE b.enabled GROUP BY a.left_key'
+self_expr_wrong = 'SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.left_key WHERE b.enabled GROUP BY a.left_key'
+def self_expr_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(left_key::text || ':' || n::text, ',' ORDER BY left_key), '') FROM ({query}) AS q;"
+self_expr_commands = [
+    'CREATE TEMP TABLE items (left_key bigint, right_key bigint, enabled boolean, score bigint);',
+    self_expr_cut('0', self_expr_query),
+    'INSERT INTO items VALUES (1,2,true,4),(2,1,false,9223372036854775807);',
+    self_expr_cut('1', self_expr_query), self_expr_cut('wrong', self_expr_wrong),
+    'UPDATE items SET enabled=true, score=6 WHERE left_key=2;',
+    self_expr_cut('2', self_expr_query),
+    'DELETE FROM items;', self_expr_cut('3', self_expr_query),
+]
+self_expr_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(self_expr_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+self_expr_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_self_join_expression'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def self_expr_cuts_match(pg, engine):
+    return len(pg) == 5 and engine == pg[:2] + pg[3:] and pg[1][2:] != pg[2][6:]
+if not self_expr_cuts_match(self_expr_pg, self_expr_engine):
+    raise AssertionError(f'filtered self-join cuts or wrong-key control failed: engine={self_expr_engine!r}, postgres={self_expr_pg!r}')
+self_expr_bad_initial = self_expr_engine.copy()
+self_expr_bad_initial[0] = '0|unexpected:1'
+if self_expr_cuts_match(self_expr_pg, self_expr_bad_initial):
+    raise AssertionError('filtered self-join checker failed to detect incorrect initial output')
+print('PostgreSQL original filtered different-key self-join COUNT(expression) and wrong-key control passed')
+
 # Typed grouped BIGINT AVG followed by a key-dropping projection. This checks
 # the engine and reference; SQL binding of AVG is not exercised here.
 avg_projection_query = 'SELECT AVG(v) FROM avg_projection_items GROUP BY g'
