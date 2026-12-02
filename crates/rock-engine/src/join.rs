@@ -222,7 +222,7 @@ impl<'a> JoinEngine<'a> {
             output_bytes: 0,
         })
     }
-    #[cfg(test)]
+    #[cfg(any(test, rockstream_w1_ladder))]
     pub(super) fn scan_rows(&self, copy: bool) {
         // Use the ordinary multiplicity access on the scan-only control. The second
         // control deliberately bypasses our copy counters to exercise the allocator.
