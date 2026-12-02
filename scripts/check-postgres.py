@@ -510,3 +510,178 @@ count_expr_engine = subprocess.run(
 if len(count_expr_pg) != 5 or count_expr_engine != count_expr_pg[:2] + count_expr_pg[3:] or count_expr_pg[1] == count_expr_pg[2]:
     raise AssertionError(f'COUNT expression cuts or wrong-column control failed: engine={count_expr_engine!r}, postgres={count_expr_pg!r}')
 print('PostgreSQL original-SQL COUNT(expression) cuts and wrong-column control passed')
+
+# Typed grouped BIGINT AVG followed by a key-dropping projection. This checks
+# the engine and reference; SQL binding of AVG is not exercised here.
+avg_projection_query = 'SELECT AVG(v) FROM avg_projection_items GROUP BY g'
+avg_projection_wrong = 'SELECT AVG(other) FROM avg_projection_items GROUP BY g'
+def avg_projection_cut(label, query):
+    return f"SELECT '{label}:' || COALESCE(string_agg(COALESCE('I' || x::text, 'N'), ',' ORDER BY COALESCE('I' || x::text, 'N')), '') FROM ({query}) AS q(x);"
+avg_projection_commands = [
+    'CREATE TEMP TABLE avg_projection_items (g bigint, v bigint, other bigint);',
+    avg_projection_cut('0', avg_projection_query),
+    'BEGIN;',
+    'INSERT INTO avg_projection_items VALUES (1,1,9),(1,1,9),(1,2,9),(1,2,9),(2,1,8),(2,2,8),(NULL,NULL,7);',
+    'COMMIT;',
+    avg_projection_cut('1', avg_projection_query),
+    avg_projection_cut('wrong', avg_projection_wrong),
+    'BEGIN;',
+    'DELETE FROM avg_projection_items WHERE ctid IN (SELECT ctid FROM avg_projection_items WHERE g=1 AND v=2 AND other=9 LIMIT 1);',
+    'DELETE FROM avg_projection_items WHERE g=2 AND v=2 AND other=8;',
+    'INSERT INTO avg_projection_items VALUES (2,4,8);',
+    'COMMIT;',
+    avg_projection_cut('2', avg_projection_query),
+    'BEGIN;',
+    'DELETE FROM avg_projection_items;',
+    'COMMIT;',
+    avg_projection_cut('3', avg_projection_query),
+]
+avg_projection_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_projection_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_projection_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_projection_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(avg_projection_pg) != 5:
+    raise AssertionError(f'unexpected projected AVG PostgreSQL output: {avg_projection_pg!r}')
+avg_projection_negative = avg_projection_pg.pop(2)
+if avg_projection_pg != avg_projection_engine or avg_projection_negative.removeprefix('wrong:') == avg_projection_pg[1].removeprefix('1:'):
+    raise AssertionError(f'projected AVG mismatch or wrong-column control failed: engine={avg_projection_engine!r}, postgres={avg_projection_pg!r}, wrong={avg_projection_negative!r}')
+print('PostgreSQL grouped projected BIGINT AVG cuts and wrong-column control passed')
+
+# Submit the original composite-key SQL, independently of the binder's plan.
+composite_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'composite_join_sql', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+composite_wrong_sql = 'SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id'
+def composite_sql_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a,b), '') FROM (SELECT a,b,count(*) n FROM ({query}) AS q(a,b) GROUP BY a,b) AS bag;"
+composite_sql_commands = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint);',
+    composite_sql_cut('0', composite_sql),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (5,10),(5,10),(5,20),(NULL,10);',
+    'INSERT INTO rights VALUES (5,10),(5,10),(5,10),(5,20),(NULL,10);',
+    'COMMIT;',
+    composite_sql_cut('1', composite_sql),
+    composite_sql_cut('wrong', composite_wrong_sql),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE ctid IN (SELECT ctid FROM lefts WHERE id=5 AND value=10 LIMIT 1);',
+    'INSERT INTO rights VALUES (5,10);',
+    'DELETE FROM rights WHERE id=5 AND value=20;',
+    'COMMIT;',
+    composite_sql_cut('2', composite_sql),
+    'BEGIN;',
+    'DELETE FROM lefts;',
+    'DELETE FROM rights;',
+    'COMMIT;',
+    composite_sql_cut('3', composite_sql),
+]
+composite_sql_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(composite_sql_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+composite_sql_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'composite_join_sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(composite_sql_pg) != 5:
+    raise AssertionError(f'unexpected composite SQL PostgreSQL output: {composite_sql_pg!r}')
+composite_sql_negative = composite_sql_pg.pop(2)
+if composite_sql_pg != composite_sql_engine or composite_sql_negative.removeprefix('wrong|') == composite_sql_pg[1].removeprefix('1|'):
+    raise AssertionError(f'composite SQL mismatch or missing-key control failed: engine={composite_sql_engine!r}, postgres={composite_sql_pg!r}, wrong={composite_sql_negative!r}')
+print('PostgreSQL original composite-key SQL cuts and missing-key control passed')
+# Independent typed composite-key join transcript.
+composite_query = 'SELECT l.v AS a, r.v AS b FROM composite_left l JOIN composite_right r ON l.k1 = r.k1 AND l.k2 = r.k2'
+composite_wrong = 'SELECT l.v AS a, r.v AS b FROM composite_left l JOIN composite_right r ON l.k1 = r.k1'
+def composite_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(a::text || ':' || b::text || ':' || n::text, ',' ORDER BY a, b), '') FROM (SELECT a, b, count(*) AS n FROM ({query}) AS q GROUP BY a,b) AS bag;"
+composite_commands = [
+    'CREATE TEMP TABLE composite_left (k1 bigint, k2 bigint, v bigint);',
+    'CREATE TEMP TABLE composite_right (k1 bigint, k2 bigint, v bigint);',
+    composite_cut('0', composite_query),
+    'BEGIN;',
+    'INSERT INTO composite_left VALUES (1,1,10),(1,1,10),(1,2,11),(1,NULL,12);',
+    'INSERT INTO composite_right VALUES (1,1,20),(1,1,20),(1,2,21),(1,NULL,22);',
+    'COMMIT;',
+    composite_cut('1', composite_query),
+    composite_cut('wrong', composite_wrong),
+    'BEGIN;',
+    'DELETE FROM composite_left WHERE ctid IN (SELECT ctid FROM composite_left WHERE k1=1 AND k2=1 AND v=10 LIMIT 1);',
+    'INSERT INTO composite_left VALUES (1,2,10);',
+    'DELETE FROM composite_right WHERE ctid IN (SELECT ctid FROM composite_right WHERE k1=1 AND k2=1 AND v=20 LIMIT 1);',
+    'INSERT INTO composite_right VALUES (1,2,20);',
+    'COMMIT;',
+    composite_cut('2', composite_query),
+    'BEGIN;',
+    'DELETE FROM composite_left;',
+    'DELETE FROM composite_right;',
+    'COMMIT;',
+    composite_cut('3', composite_query),
+]
+composite_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(composite_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+composite_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_composite_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(composite_pg) != 5:
+    raise AssertionError(f'unexpected composite join PostgreSQL output: {composite_pg!r}')
+composite_negative = composite_pg.pop(2)
+if composite_pg != composite_engine or composite_negative.removeprefix('wrong|') == composite_pg[1].removeprefix('1|'):
+    raise AssertionError(f'composite join mismatch or missing-key control failed: engine={composite_engine!r}, postgres={composite_pg!r}, wrong={composite_negative!r}')
+print('PostgreSQL typed composite join cuts and missing-key control passed')
+
+# The exact SQL is supplied to both the binder and PostgreSQL independently.
+negative_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'negative_literal_sql', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+negative_wrong = 'SELECT other + (-5) FROM items WHERE other > -(2147483648)'
+def negative_cut(label, query):
+    return f"SELECT '{label}|' || COALESCE(string_agg(x::text || ':' || n::text, ',' ORDER BY x), '') FROM (SELECT x, count(*) AS n FROM ({query}) AS q(x) GROUP BY x) AS bag;"
+negative_commands = [
+    'CREATE TEMP TABLE items (v bigint, other bigint);',
+    negative_cut('0', negative_sql),
+    'BEGIN;',
+    'INSERT INTO items VALUES (-2,7),(-2,7),(6,7),(NULL,7),(-2147483648,7);',
+    'COMMIT;',
+    negative_cut('1', negative_sql),
+    negative_cut('wrong', negative_wrong),
+    'BEGIN;',
+    'DELETE FROM items WHERE ctid IN (SELECT ctid FROM items WHERE v=-2 AND other=7 LIMIT 1);',
+    'INSERT INTO items VALUES (3,9);',
+    'COMMIT;',
+    negative_cut('2', negative_sql),
+    'BEGIN;',
+    'DELETE FROM items;',
+    'COMMIT;',
+    negative_cut('3', negative_sql),
+    "SELECT pg_typeof(-2147483648)::text || '|' || pg_typeof(-2147483649)::text || '|' || pg_typeof(-(9223372036854775808))::text || '|' || pg_typeof(-9223372036854775809)::text;",
+]
+negative_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(negative_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+negative_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'negative_literal_sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(negative_pg) != 6 or negative_pg.pop() != 'integer|bigint|bigint|numeric':
+    raise AssertionError(f'negative literal PostgreSQL type boundary mismatch: {negative_pg!r}')
+negative_control = negative_pg.pop(2)
+if negative_pg != negative_engine or negative_control.removeprefix('wrong|') == negative_pg[1].removeprefix('1|'):
+    raise AssertionError(f'negative literal cuts or wrong-column control failed: engine={negative_engine!r}, postgres={negative_pg!r}, wrong={negative_control!r}')
+negative_overflow = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-v', 'VERBOSITY=verbose', '-q', '-A', '-t', '-d', 'postgres'],
+    input='SELECT (-9223372036854775804)::bigint + (-5);', text=True, capture_output=True, env=os.environ,
+)
+if negative_overflow.returncode == 0 or '22003' not in negative_overflow.stderr:
+    raise AssertionError(f'PostgreSQL BIGINT underflow was not reported: {negative_overflow!r}')
+print('PostgreSQL original negative literal SQL cuts, types, underflow and wrong-column control passed')
