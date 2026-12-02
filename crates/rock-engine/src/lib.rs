@@ -116,6 +116,7 @@ pub struct Engine<'a> {
     result_has_numeric: bool,
     union: Option<UnionInputs<'a>>,
     plan_bytes: usize,
+    plan_work: usize,
     limits: Limits,
     epoch: Epoch,
     input: Vec<Entry>,
@@ -190,6 +191,7 @@ impl<'a> Engine<'a> {
             .and_then(|n| n.checked_mul(size_of::<Entry>()))
             .ok_or(Error::ByteLimit)?;
         let plan_bytes = limits.bytes - plan_budget.remaining_bytes;
+        let plan_work = limits.work - plan_budget.remaining_work;
         if container_bytes > plan_budget.remaining_bytes {
             return Err(Error::ByteLimit);
         }
@@ -235,6 +237,7 @@ impl<'a> Engine<'a> {
             result_has_numeric,
             union,
             plan_bytes,
+            plan_work,
             limits,
             epoch: Epoch(0),
             input,

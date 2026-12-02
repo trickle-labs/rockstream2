@@ -248,3 +248,55 @@ fn combined_source_and_group_peak_is_atomic() {
         BTreeMap::from([(before, -1)])
     );
 }
+
+#[test]
+fn projected_null_collisions_exceed_two_source_weights_without_narrowing() {
+    let schema = schema(1, true);
+    let source = Plan::source(RelationId(1), schema.clone());
+    let projected = Plan::project(
+        source,
+        vec![Projection {
+            id: FieldId(3),
+            name: "v".into(),
+            expr: Expr::Column(FieldId(2)),
+        }],
+    )
+    .unwrap();
+    let union = Plan::union_all(projected.clone(), projected).unwrap();
+    let non_null = Plan::count(
+        union.clone(),
+        vec![],
+        Some(Expr::Column(FieldId(3))),
+        FieldId(4),
+        "count".into(),
+    )
+    .unwrap();
+    let all = Plan::count(union, vec![], None, FieldId(4), "count".into()).unwrap();
+    let mut nullable = UnionCountEngine::new(&non_null, limits()).unwrap();
+    let mut count_all = UnionCountEngine::new(&all, limits()).unwrap();
+    let zero = Row::new(non_null.schema(), vec![Value::BigInt(0)]).unwrap();
+    assert_eq!(bag(nullable.output()), BTreeMap::from([(zero.clone(), 1)]));
+    assert_eq!(bag(count_all.output()), BTreeMap::from([(zero.clone(), 1)]));
+    let rows: Vec<_> = (1..=3).map(|k| (row(&schema, k, None), i64::MAX)).collect();
+    // The one projected row has exact multiplicity 6 * i64::MAX.
+    assert!(
+        nullable
+            .apply_sources(Epoch(0), &[(RelationId(1), &rows)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        count_all.apply_sources(Epoch(0), &[(RelationId(1), &rows)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(count_all.epoch(), Epoch(0));
+    assert_eq!(bag(count_all.output()), BTreeMap::from([(zero.clone(), 1)]));
+    let small = vec![(row(&schema, 1, None), 1)];
+    let two = Row::new(all.schema(), vec![Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        bag(count_all
+            .apply_sources(Epoch(0), &[(RelationId(1), &small)])
+            .unwrap()),
+        BTreeMap::from([(zero, -1), (two, 1)])
+    );
+}

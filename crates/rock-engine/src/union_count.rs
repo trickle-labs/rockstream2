@@ -25,7 +25,8 @@ impl<'a> UnionCountEngine<'a> {
         }
         let source = Engine::new_inner(input, limits, false)?;
         let empty = Vec::new();
-        let budget = Budget::new(&source, &empty, None)?;
+        let mut budget = Budget::new(&source, &empty, None)?;
+        budget.work(source.plan_work)?;
         let count_limits = Limits {
             bytes: budget.remaining_bytes,
             work: budget.remaining_work,
@@ -53,12 +54,14 @@ impl<'a> UnionCountEngine<'a> {
         batches: &[(RelationId, &Vec<(Row, i64)>)],
     ) -> Result<&[(Row, i64)], Error> {
         let (mut produced, mut budget) = self.source.prepare_sources(epoch, batches)?;
-        // Each physical row changes by at most i64::MAX after validation.
-        // There are exactly two roles, so one consolidated row changes by at
-        // most 2 * i64::MAX. Across at most usize::MAX admitted input rows,
-        // either old or new group support is below 2^128 on <=64-bit targets;
-        // the reducer's i256 group total has room for intermediate prefixes.
-        // A non-NULL count is narrowed only when producing the COUNT result.
+        // A validated physical-row old-to-new delta has magnitude at most M =
+        // i64::MAX. The checked, allocated contributions Vec contains at most
+        // usize::MAX entries, including both roles and projection collisions.
+        // Thus every consolidation prefix is < 2^127 on <=64-bit targets, even
+        // if many distinct source rows map to the same output row. Each source
+        // arrangement has at most usize::MAX rows; the two roles together have
+        // old and new group support < 2^128, so i256 also holds group prefixes.
+        // The non-NULL count is narrowed only at the COUNT result boundary.
         consolidate(&mut produced.delta, &mut budget)?;
         // Match the join handoff: charge destruction of the owned delta before commit.
         budget.work(
@@ -108,5 +111,56 @@ impl<'a> UnionCountEngine<'a> {
         );
         self.count.commit_epoch(counted);
         Ok(self.count.output())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rock_core::{Field, FieldId, LogicalType, Schema};
+
+    #[test]
+    fn constructor_charges_producer_and_reducer_work_together() {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        }])
+        .unwrap();
+        let source = Plan::source(RelationId(1), schema);
+        let union = Plan::union_all(source.clone(), source).unwrap();
+        let count = Plan::count(union.clone(), vec![], None, FieldId(2), "n".into()).unwrap();
+        let mut limits = Limits {
+            input_rows: 2,
+            state_rows: 4,
+            output_rows: 4,
+            bytes: 4_000_000,
+            work: 1_000_000,
+        };
+        let minimum = |mut works: Box<dyn FnMut(usize) -> bool>| {
+            let (mut low, mut high) = (0, 1_000_000);
+            while low < high {
+                let mid = low + (high - low) / 2;
+                if works(mid) {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            low
+        };
+        let producer = minimum(Box::new(|work| {
+            Engine::new_inner(&union, Limits { work, ..limits }, false).is_ok()
+        }));
+        let reducer = minimum(Box::new(|work| {
+            CountEngine::new_inner(&count, Limits { work, ..limits }, true).is_ok()
+        }));
+        limits.work = producer.max(reducer);
+        assert!(producer > 0 && reducer > 0);
+        assert!(matches!(
+            UnionCountEngine::new(&count, limits),
+            Err(Error::WorkLimit)
+        ));
     }
 }
