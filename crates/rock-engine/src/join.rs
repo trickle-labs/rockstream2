@@ -809,7 +809,7 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .expect("validated key")
 }
 
-// Expressions without Add are semantically total for validated inputs.
+// Checked addition and decimal casts can fail for validated inputs.
 // All other validated computed expressions use source-identity preparation.
 fn key_is_total(
     plan: &Plan,
@@ -843,7 +843,7 @@ fn total_key(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<bool, Err
         Expr::Equal(left, right) | Expr::Greater(left, right) => {
             Ok(total_key(left, budget, depth + 1)? && total_key(right, budget, depth + 1)?)
         }
-        Expr::Add(..) => Ok(false),
+        Expr::Add(..) | Expr::CastDecimal { .. } => Ok(false),
     }
 }
 fn has_null(key: &Key) -> bool {
