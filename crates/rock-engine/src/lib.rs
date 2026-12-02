@@ -13,6 +13,7 @@ macro_rules! observe {
 pub mod w1_observe;
 
 mod avg;
+mod avg_decimal;
 mod count;
 mod join;
 mod join_count;
