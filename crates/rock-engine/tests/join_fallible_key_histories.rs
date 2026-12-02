@@ -269,3 +269,14 @@ fn generated_fallible_key_histories() {
         .unwrap();
     assert_eq!(seen.get(), [true; 8]);
 }
+
+#[test]
+fn minimized_eager_overflow_mutant_replays() {
+    // The eager-overflow mutant shrank to the mandatory generated collision cut.
+    let h = vec![(
+        vec![((0, Some(0), Some(1)), 1), ((1, Some(0), Some(1)), 1)],
+        vec![((2, Some(0), Some(1)), 1)],
+        false,
+    )];
+    run(&h, false, false, &Cell::new([false; 8])).unwrap();
+}
