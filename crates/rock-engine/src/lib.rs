@@ -928,6 +928,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numeric_observation_comparison_is_precharged() {
+        use rock_core::{Field, LogicalType, NumericInteger, scaled_numeric::ScaledNumeric};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = |n, scale| {
+            Row::new(
+                &schema,
+                vec![Value::Numeric(
+                    ScaledNumeric::new(NumericInteger::from(n), scale).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let (a, b) = (row(10, 1), row(100, 2));
+        assert_eq!(a, b);
+        let mut short = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: 3,
+        };
+        assert_eq!(
+            same_observation(Some(&a), Some(&b), &mut short),
+            Err(Error::WorkLimit)
+        );
+        let mut enough = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+        assert_eq!(same_observation(Some(&a), Some(&b), &mut enough), Ok(false));
+    }
+
+    #[test]
     fn wide_value_and_row_copy_admit_backing_before_clone() {
         use rock_core::{Field, LogicalType, scaled_numeric::ScaledNumeric};
         let mut limbs = vec![0; 112];
