@@ -658,3 +658,30 @@ fn equal_paired_sums_with_distinct_scales_are_rejected_as_union_outputs() {
         Err(PlanError::IncompatibleUnion)
     );
 }
+
+#[test]
+fn representation_evaluator_fails_closed_for_union() {
+    let left = schema(1, "left", false, LogicalType::BigInt);
+    let right = schema(2, "right", false, LogicalType::BigInt);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), left.clone()),
+        Plan::source(RelationId(2), right.clone()),
+    )
+    .unwrap();
+    let sources = Sources::from([
+        (RelationId(1), vec![(row(&left, Value::BigInt(1)), 2)]),
+        (RelationId(2), vec![(row(&right, Value::BigInt(1)), 1)]),
+    ]);
+    assert_eq!(
+        evaluate(&plan, &sources, limits())
+            .unwrap()
+            .values()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![3]
+    );
+    assert_eq!(
+        rock_algebra::evaluate_representations(&plan, &sources, limits()),
+        Err(EvaluationError::UnsupportedRepresentationPlan)
+    );
+}

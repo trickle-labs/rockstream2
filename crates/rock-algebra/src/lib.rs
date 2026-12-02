@@ -1043,6 +1043,50 @@ fn add_checked(
     Ok(())
 }
 
+fn representation_entry(
+    budget: &mut Budget,
+    existing: usize,
+    bytes: usize,
+    row: &Row,
+) -> Result<(), EvaluationError> {
+    budget.entry(existing, bytes, row)?;
+    budget.work(
+        existing
+            .checked_add(2)
+            .and_then(|n| n.checked_mul(row.values().len().checked_add(1)?))
+            .ok_or(EvaluationError::WorkLimit)?,
+    )
+}
+
+fn add_representation(
+    wide: &mut BTreeMap<RepresentationRow, i128>,
+    row: Row,
+    count: i128,
+    budget: &mut Budget,
+) -> Result<(), EvaluationError> {
+    let bytes = budget.row_bytes(&row)?;
+    representation_entry(budget, wide.len(), bytes, &row)?;
+    let result = wide.entry(RepresentationRow(row)).or_default();
+    *result = result.checked_add(count).ok_or(EvaluationError::Overflow)?;
+    Ok(())
+}
+
+fn finish_representations(
+    wide: BTreeMap<RepresentationRow, i128>,
+    budget: &mut Budget,
+) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
+    let mut output = BTreeMap::new();
+    for (row, count) in wide {
+        if count != 0 {
+            let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
+            let bytes = budget.row_bytes(&row.0)?;
+            representation_entry(budget, output.len(), bytes, &row.0)?;
+            output.insert(row, count);
+        }
+    }
+    Ok(output)
+}
+
 // PostgreSQL's base-10000 normalized leading digit and weight for nonnegative
 // scale-zero integers. A zero has weight and first digit zero.
 fn avg_leading(mut value: NumericInteger) -> Result<(i32, i128), EvaluationError> {
@@ -1481,30 +1525,83 @@ pub fn evaluate_avg_representations(
     sources: &Sources,
     limits: ReferenceLimits,
 ) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
+    evaluate_representations_inner(plan, sources, limits, false)
+}
+
+/// Evaluate source, filter, column-only projection and direct BIGINT AVG plans
+/// without discarding distinct NUMERIC representations.
+pub fn evaluate_representations(
+    plan: &Plan,
+    sources: &Sources,
+    limits: ReferenceLimits,
+) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
+    evaluate_representations_inner(plan, sources, limits, true)
+}
+
+fn evaluate_representations_inner(
+    plan: &Plan,
+    sources: &Sources,
+    limits: ReferenceLimits,
+    allow_sources: bool,
+) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
     fn eval(
         plan: &Plan,
         sources: &Sources,
         budget: &mut Budget,
         depth: usize,
+        allow_sources: bool,
     ) -> Result<BTreeMap<RepresentationRow, i64>, EvaluationError> {
         if depth >= 128 {
             return Err(EvaluationError::WorkLimit);
         }
         budget.work(1)?;
         match plan.node() {
+            Node::Source(id) if allow_sources => {
+                let rows = sources.get(id).ok_or(EvaluationError::MissingSource(*id))?;
+                for (row, count) in rows {
+                    budget.work(
+                        plan.schema
+                            .fields()
+                            .len()
+                            .checked_add(1)
+                            .ok_or(EvaluationError::WorkLimit)?,
+                    )?;
+                    row.validate(&plan.schema)
+                        .map_err(EvaluationError::InvalidRow)?;
+                    if *count < 0 {
+                        return Err(EvaluationError::InvalidMultiplicity);
+                    }
+                }
+                let mut wide = BTreeMap::new();
+                for (row, count) in rows {
+                    if *count == 0 {
+                        continue;
+                    }
+                    let copy = budget.clone_row(row)?;
+                    add_representation(&mut wide, copy, i128::from(*count), budget)?;
+                }
+                finish_representations(wide, budget)
+            }
+            Node::Filter { input, predicate } if allow_sources => {
+                let rows = eval(input, sources, budget, depth + 1, allow_sources)?;
+                let mut output = BTreeMap::new();
+                for (row, count) in rows {
+                    if expression(predicate, &plan.schema, &row.0, budget, 0)?
+                        == Value::Boolean(true)
+                    {
+                        let bytes = budget.row_bytes(&row.0)?;
+                        representation_entry(budget, output.len(), bytes, &row.0)?;
+                        output.insert(row, count);
+                    }
+                }
+                Ok(output)
+            }
             Node::AvgBigInt { .. } => {
                 let rows = evaluate_node(plan, sources, budget, depth + 1)?;
                 let mut output = BTreeMap::new();
                 for (row, count) in rows {
                     let bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), bytes, &row)?;
-                    budget.work(
-                        output
-                            .len()
-                            .checked_add(2)
-                            .and_then(|n| n.checked_mul(row.values().len().checked_add(1)?))
-                            .ok_or(EvaluationError::WorkLimit)?,
-                    )?;
+                    representation_entry(budget, output.len(), bytes, &row)?;
                     output.insert(RepresentationRow(row), count);
                 }
                 Ok(output)
@@ -1517,7 +1614,7 @@ pub fn evaluate_avg_representations(
                 {
                     return Err(EvaluationError::UnsupportedRepresentationPlan);
                 }
-                let rows = eval(input, sources, budget, depth + 1)?;
+                let rows = eval(input, sources, budget, depth + 1, allow_sources)?;
                 let mut wide: BTreeMap<RepresentationRow, i128> = BTreeMap::new();
                 for (row, count) in rows {
                     let mut values = budget.values(expressions.len())?;
@@ -1531,41 +1628,20 @@ pub fn evaluate_avg_representations(
                         )?);
                     }
                     let row = Row::new(&plan.schema, values).expect("validated projection");
-                    let bytes = budget.row_bytes(&row)?;
-                    budget.entry(wide.len(), bytes, &row)?;
-                    budget.work(
-                        wide.len()
-                            .checked_add(2)
-                            .and_then(|n| n.checked_mul(row.values().len().checked_add(1)?))
-                            .ok_or(EvaluationError::WorkLimit)?,
-                    )?;
-                    let count_out = wide.entry(RepresentationRow(row)).or_default();
-                    *count_out = count_out
-                        .checked_add(i128::from(count))
-                        .ok_or(EvaluationError::Overflow)?;
+                    add_representation(&mut wide, row, i128::from(count), budget)?;
                 }
-                let mut output = BTreeMap::new();
-                for (row, count) in wide {
-                    let bytes = budget.row_bytes(&row.0)?;
-                    budget.entry(output.len(), bytes, &row.0)?;
-                    budget.work(
-                        output
-                            .len()
-                            .checked_add(2)
-                            .and_then(|n| n.checked_mul(row.values().len().checked_add(1)?))
-                            .ok_or(EvaluationError::WorkLimit)?,
-                    )?;
-                    output.insert(
-                        row,
-                        i64::try_from(count).map_err(|_| EvaluationError::Overflow)?,
-                    );
-                }
-                Ok(output)
+                finish_representations(wide, budget)
             }
             _ => Err(EvaluationError::UnsupportedRepresentationPlan),
         }
     }
-    eval(plan, sources, &mut Budget { remaining: limits }, 0)
+    eval(
+        plan,
+        sources,
+        &mut Budget { remaining: limits },
+        0,
+        allow_sources,
+    )
 }
 
 fn evaluate_node(

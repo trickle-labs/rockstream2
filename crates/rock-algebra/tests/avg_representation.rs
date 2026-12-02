@@ -1,6 +1,6 @@
 use rock_algebra::{
     EvaluationError, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate,
-    evaluate_avg_representations,
+    evaluate_avg_representations, evaluate_representations,
 };
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 
@@ -87,6 +87,23 @@ fn projected_avg_keeps_equal_values_at_distinct_scales() {
     .unwrap();
     let nested_result = evaluate_avg_representations(&nested, &sources, limits).unwrap();
     assert_eq!(nested_result, result);
+    let expanded = evaluate_representations(&nested, &sources, limits).unwrap();
+    let actual_expanded = expanded
+        .iter()
+        .map(|(row, weight)| {
+            let [Value::Numeric(value)] = row.values() else {
+                panic!("numeric result")
+            };
+            ((value.to_string(), value.scale()), *weight)
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        actual_expanded,
+        std::collections::BTreeMap::from([
+            (("1.0001000000000000".into(), 16), 1),
+            (("1.00010000000000000000".into(), 20), 1),
+        ])
+    );
     let collapsed = Plan::project(nested, vec![]).unwrap();
     let empty = evaluate_avg_representations(&collapsed, &sources, limits).unwrap();
     assert_eq!(empty.len(), 1);
