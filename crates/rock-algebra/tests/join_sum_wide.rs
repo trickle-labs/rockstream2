@@ -87,6 +87,58 @@ fn joined_decimal_sum_exceeds_i256_and_cancels_exactly() {
             limits,
         )
     };
+    // Source evaluation stores rows in canonical order, not input order.
+    let source = Plan::source(RelationId(2), right.clone());
+    let canonical = |rows: &Vec<(Row, i64)>| {
+        evaluate(
+            &source,
+            &Sources::from([(RelationId(2), rows.clone())]),
+            limits,
+        )
+        .unwrap()
+        .into_keys()
+        .map(|row| match row.values() {
+            [_, Value::BigInt(id), Value::Decimal(value)] => (*id, value.coefficient()),
+            _ => panic!("unexpected source row"),
+        })
+        .collect::<Vec<_>>()
+    };
+    let mut negative_first = (0..10).map(|i| make_r(i, -max)).collect::<Vec<_>>();
+    negative_first.extend((10..20).map(|i| make_r(i, max)));
+    negative_first.reverse();
+    assert_eq!(
+        canonical(&negative_first),
+        (0..20)
+            .map(|i| (i, if i < 10 { -max } else { max }))
+            .collect::<Vec<_>>()
+    );
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::Numeric(
+            rock_core::scaled_numeric::ScaledNumeric::new(rock_core::NumericInteger::ZERO, 0)
+                .unwrap(),
+        )],
+    )
+    .unwrap();
+    assert_eq!(
+        eval(&negative_first, limits),
+        Ok(std::collections::BTreeMap::from([(expected.clone(), 1)]))
+    );
+    let prefix = (0..10).map(|i| make_r(i, -max)).collect();
+    let prefix_output = evaluate(
+        &plan,
+        &Sources::from([(RelationId(1), vec![l[0].clone()]), (RelationId(2), prefix)]),
+        limits,
+    )
+    .unwrap();
+    let [Value::Numeric(prefix_value)] = prefix_output.keys().next().unwrap().values() else {
+        panic!("expected wide numeric prefix");
+    };
+    assert_eq!(
+        prefix_value.to_string(),
+        "-85070591730234615847396907784232501248149294082697653841526030922157674987510"
+    );
+    assert!(prefix_value.try_coefficient().is_none());
     let output = eval(&r, limits).unwrap();
     let [Value::Numeric(value)] = output.keys().next().unwrap().values() else {
         panic!("expected wide numeric result");
@@ -124,14 +176,12 @@ fn joined_decimal_sum_exceeds_i256_and_cancels_exactly() {
     };
     assert_eq!(negative_value.to_string(), format!("-{value}"));
     r.extend((5..10).map(|i| make_r(i, -max)));
-    let expected = Row::new(
-        plan.schema(),
-        vec![Value::Numeric(
-            rock_core::scaled_numeric::ScaledNumeric::new(rock_core::NumericInteger::ZERO, 0)
-                .unwrap(),
-        )],
-    )
-    .unwrap();
+    assert_eq!(
+        canonical(&r),
+        (0..10)
+            .map(|i| (i, if i < 5 { max } else { -max }))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(
         evaluate(
             &plan,
