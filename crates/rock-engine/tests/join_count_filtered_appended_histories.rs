@@ -290,3 +290,14 @@ fn generated_filtered_appended_count_histories() {
         .unwrap();
     assert_eq!(seen.get(), [true; 8]);
 }
+
+#[test]
+fn minimized_null_count_mutant_replays() {
+    // The production NULL-counting mutant shrank to this complete cut.
+    let h = vec![(
+        vec![((2, None, Some(1)), 1)],
+        vec![((2, None, Some(1)), 1)],
+        false,
+    )];
+    run(&h, false, false, false, true, &Cell::new([false; 8])).unwrap();
+}
