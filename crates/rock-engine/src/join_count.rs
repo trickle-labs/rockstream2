@@ -239,7 +239,7 @@ mod tests {
             .unwrap();
         probe
             .count
-            .prepare_join_epoch(Epoch(0), &joined.reducer_delta, &mut budget)
+            .prepare_join_epoch(Epoch(0), &joined.reducer_delta, probe.input, &mut budget)
             .unwrap();
         let (small_bytes, small_work) = (
             high.bytes - budget.remaining_bytes,
