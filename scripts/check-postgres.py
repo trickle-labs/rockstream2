@@ -1031,3 +1031,48 @@ negative_overflow = subprocess.run(
 if negative_overflow.returncode == 0 or '22003' not in negative_overflow.stderr:
     raise AssertionError(f'PostgreSQL BIGINT underflow was not reported: {negative_overflow!r}')
 print('PostgreSQL original negative literal SQL cuts, types, underflow and wrong-column control passed')
+
+# Exact original SQL for the selected SMALLINT/INTEGER projection and filter.
+narrow_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'narrow_sql', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+narrow_group_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'narrow_sql', '--', '--group-sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+def narrow_group_cut(cut, query):
+    return f"SELECT '{cut}|' || COALESCE(string_agg(COALESCE(s::text,'N') || ':' || n::text, ',' ORDER BY s NULLS FIRST), '') FROM ({query}) grouped;"
+def narrow_cut(cut, query):
+    return f"SELECT '{cut}|' || COALESCE(string_agg(COALESCE(s::text,'N') || ':' || COALESCE(i::text,'N') || ':' || n::text, ',' ORDER BY s NULLS FIRST, i NULLS FIRST), '') FROM (SELECT s, i, count(*) AS n FROM ({query}) q GROUP BY s,i) bag;"
+narrow_commands = [
+    'CREATE TEMP TABLE items (s smallint, s2 smallint, i integer);',
+    narrow_cut(0, narrow_sql),
+    narrow_group_cut(0, narrow_group_sql),
+    'INSERT INTO items VALUES (-32768,-32768,-2147483648),(-32768,-32768,-2147483648),(32767,0,2147483647),(NULL,NULL,NULL),(32767,32767,NULL);',
+    narrow_cut(1, narrow_sql),
+    narrow_cut(1, 'SELECT s, i FROM items WHERE s = s'),
+    f"SELECT pg_typeof(s)::text || '|' || pg_typeof(i)::text FROM ({narrow_sql}) q LIMIT 1;",
+    narrow_group_cut(1, narrow_group_sql),
+    narrow_group_cut(1, 'SELECT s, COUNT(*) AS n FROM items GROUP BY s'),
+    'DELETE FROM items WHERE ctid IN (SELECT ctid FROM items WHERE s=-32768 LIMIT 1); INSERT INTO items VALUES (0,0,2147483647);',
+    narrow_cut(2, narrow_sql),
+    narrow_group_cut(2, narrow_group_sql),
+]
+narrow_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(narrow_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+narrow_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'narrow_sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+narrow_group_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'narrow_sql', '--', '--group'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(narrow_pg) != 9 or narrow_pg[4] != 'smallint|integer' or
+        narrow_engine != [narrow_pg[0], narrow_pg[2], narrow_pg[7]] or narrow_pg[2] == narrow_pg[3] or
+        narrow_group_engine != [narrow_pg[1], narrow_pg[5], narrow_pg[8]] or narrow_pg[5] == narrow_pg[6]):
+    raise AssertionError(f'narrow SQL cuts/types or wrong controls failed: engine={narrow_engine!r}, grouped={narrow_group_engine!r}, postgres={narrow_pg!r}')
+print('PostgreSQL original-SQL narrow projection/filter and grouped COUNT cuts, types and wrong controls passed')

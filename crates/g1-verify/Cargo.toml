@@ -110,3 +110,7 @@ test = true
 [[example]]
 name = "avg_decimal_sql"
 test = true
+
+[[example]]
+name = "narrow_sql"
+test = true
