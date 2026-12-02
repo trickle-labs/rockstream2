@@ -332,7 +332,7 @@ fn computed_key_work_and_byte_exhaustion_retry() {
 }
 
 #[test]
-fn computed_keys_with_filtered_inputs_stay_rejected_in_both_roles_and_orders() {
+fn computed_keys_with_filtered_inputs_are_admitted_but_count_is_rejected() {
     let yes = || Expr::Literal {
         value: Value::Boolean(true),
         data_type: LogicalType::Boolean,
@@ -351,7 +351,7 @@ fn computed_keys_with_filtered_inputs_stay_rejected_in_both_roles_and_orders() {
                 nullable: true,
             }])
             .unwrap();
-            let src = Plan::source(RelationId(bool_relation), s);
+            let src = Plan::source(RelationId(bool_relation), s.clone());
             let project = |p| {
                 Plan::project(
                     p,
@@ -381,8 +381,35 @@ fn computed_keys_with_filtered_inputs_stay_rejected_in_both_roles_and_orders() {
                 (other, computed, (other_key, FieldId(23)))
             };
             let p = Plan::inner_join(left, right, vec![key]).unwrap();
-            assert!(
-                matches!(JoinEngine::new(&p, limits()), Err(Error::UnsupportedPlan)),
+            let computed_row = row(&schema(if computed_left { 1 } else { 3 }), 1, Some(2));
+            let other_row = Row::new(&s, vec![Value::Boolean(true)]).unwrap();
+            let computed_output = vec![Value::BigInt(1), Value::BigInt(2), Value::Boolean(true)];
+            let mut other_output = vec![Value::Boolean(true)];
+            if kind != 0 {
+                other_output.push(Value::BigInt(7));
+            }
+            let mut values = if computed_left {
+                computed_output.clone()
+            } else {
+                other_output.clone()
+            };
+            values.extend(if computed_left {
+                other_output
+            } else {
+                computed_output
+            });
+            let expected = Row::new(p.schema(), values).unwrap();
+            let (l, r) = if computed_left {
+                (computed_row, other_row)
+            } else {
+                (other_row, computed_row)
+            };
+            let mut engine = JoinEngine::new(&p, limits()).unwrap();
+            assert_eq!(
+                engine
+                    .apply(Epoch(0), &vec![(l, 2)], &vec![(r, 3)])
+                    .unwrap(),
+                &[(expected, 6)],
                 "computed_left={computed_left} kind={kind}"
             );
             let count = Plan::count(p, vec![], None, FieldId(30), "n".into()).unwrap();

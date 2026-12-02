@@ -65,6 +65,8 @@ pub struct JoinEngine<'a> {
     right_schema: &'a Schema,
     left_keys: Vec<usize>,
     right_keys: Vec<usize>,
+    left_derived: bool,
+    right_derived: bool,
     limits: Limits,
     epoch: Epoch,
     left: Arrangement,
@@ -124,6 +126,10 @@ impl<'a> JoinEngine<'a> {
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
         let mut computed_key = false;
+        let mut left_derived = false;
+        let mut right_derived = false;
+        let mut left_computed = false;
+        let mut right_computed = false;
         budget.reserve(&mut left_keys, keys.len())?;
         budget.reserve(&mut right_keys, keys.len())?;
         for &(l, r) in keys {
@@ -136,21 +142,22 @@ impl<'a> JoinEngine<'a> {
             )?;
             let left_key = field_index(left.schema(), l);
             let right_key = field_index(right.schema(), r);
-            if !key_admitted(left, left_key, left_schema, &mut budget)?
-                || !key_admitted(right, right_key, right_schema, &mut budget)?
-            {
-                return Err(Error::UnsupportedPlan);
-            }
-            computed_key |=
-                left_key >= left_schema.fields().len() || right_key >= right_schema.fields().len();
+            let left_total = key_is_total(left, left_key, left_schema, &mut budget)?;
+            let right_total = key_is_total(right, right_key, right_schema, &mut budget)?;
+            let lc = left_key >= left_schema.fields().len();
+            let rc = right_key >= right_schema.fields().len();
+            left_derived |= lc && !left_total;
+            right_derived |= rc && !right_total;
+            left_computed |= lc;
+            right_computed |= rc;
+            computed_key |= lc || rc;
             left_keys.push(left_key);
             right_keys.push(right_key);
         }
         if computed_key {
             budget.work(2)?;
-            if input_filter(left).is_some() || input_filter(right).is_some() {
-                return Err(Error::UnsupportedPlan);
-            }
+            left_derived |= left_computed && input_filter(left).is_some();
+            right_derived |= right_computed && input_filter(right).is_some();
             budget.work(
                 left.schema()
                     .fields()
@@ -192,6 +199,8 @@ impl<'a> JoinEngine<'a> {
             right_schema,
             left_keys,
             right_keys,
+            left_derived,
+            right_derived,
             limits,
             epoch: Epoch(0),
             left: Arrangement::new(),
@@ -328,26 +337,32 @@ impl<'a> JoinEngine<'a> {
         else {
             unreachable!()
         };
-        let l = prepare(
+        let mut deferred_overflow = false;
+        let l = prepare_impl(
             left,
             self.left_schema,
             &self.left_keys,
             Some(left_plan),
             &self.left,
             budget,
+            self.left_derived.then_some(&mut deferred_overflow),
         )?;
         let prepared_right = if self_join {
             Vec::new()
         } else {
-            prepare(
+            prepare_impl(
                 right,
                 self.right_schema,
                 &self.right_keys,
                 Some(right_plan),
                 &self.right,
                 budget,
+                self.right_derived.then_some(&mut deferred_overflow),
             )?
         };
+        if deferred_overflow {
+            return Err(Error::Overflow);
+        }
         let r = if self_join { &l } else { &prepared_right };
         let Node::InnerJoin {
             left: left_plan,
@@ -394,6 +409,14 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::StateLimit);
         }
         let mut delta = Vec::new();
+        // Derived rows may have a reserved empty key; charge the extra test
+        // before either loop, without changing the old non-derived allowance.
+        if self.left_derived {
+            budget.work(l.len())?;
+        }
+        if self.right_derived {
+            budget.work(r.len())?;
+        }
         for p in &l {
             if has_null(&p.key) {
                 continue;
@@ -691,8 +714,8 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
 }
 
 // Expressions without Add are semantically total for validated inputs.
-// Fallible computed keys need an independent source-identity validation path.
-fn key_admitted(
+// All other validated computed expressions use source-identity preparation.
+fn key_is_total(
     plan: &Plan,
     index: usize,
     source: &Schema,
@@ -701,15 +724,16 @@ fn key_admitted(
     if index < source.fields().len() {
         return Ok(true);
     }
-    let Node::Project { input, expressions } = plan.node() else {
-        return Ok(false);
+    let projection = match plan.node() {
+        Node::Filter { input, .. } => input.as_ref(),
+        _ => plan,
     };
-    if !matches!(input.node(), Node::Source(_)) {
-        return Ok(false);
-    }
+    let Node::Project { expressions, .. } = projection.node() else {
+        unreachable!("validated appended key")
+    };
     match expressions.get(index) {
         Some(projection) => total_key(&projection.expr, budget, 0),
-        None => Ok(false),
+        None => unreachable!("validated key index"),
     }
 }
 
@@ -727,7 +751,7 @@ fn total_key(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<bool, Err
     }
 }
 fn has_null(key: &Key) -> bool {
-    key.contains(&Value::Null)
+    key.is_empty() || key.contains(&Value::Null)
 }
 pub(super) fn key_bytes(key: &Key) -> Result<usize, Error> {
     key.iter().try_fold(
@@ -785,6 +809,19 @@ pub(super) fn prepare(
     state: &Arrangement,
     budget: &mut Budget,
 ) -> Result<Vec<Prepared>, Error> {
+    prepare_impl(batch, schema, indices, key_plan, state, budget, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_impl(
+    batch: &[(Row, i64)],
+    schema: &Schema,
+    indices: &[usize],
+    key_plan: Option<&Plan>,
+    state: &Arrangement,
+    budget: &mut Budget,
+    mut deferred: Option<&mut bool>,
+) -> Result<Vec<Prepared>, Error> {
     let mut changes = Vec::new();
     budget.reserve(&mut changes, batch.len())?;
     for (row, weight) in batch {
@@ -808,22 +845,48 @@ pub(super) fn prepare(
     budget.reserve(&mut prepared, changes.len())?;
     for c in changes {
         let mut key = Vec::new();
-        budget.reserve(&mut key, indices.len())?;
-        for &index in indices {
-            if let Some(value) = c.row.values().get(index) {
-                key.push(clone_value(value, budget)?);
-            } else {
-                let plan = key_plan.expect("validated key plan");
-                let Node::Project { input, expressions } = plan.node() else {
-                    unreachable!("validated computed key")
-                };
-                key.push(expression(
-                    &expressions[index].expr,
-                    input.schema(),
-                    &c.row,
-                    budget,
-                    0,
-                )?);
+        if let Some(flag) = deferred.as_deref_mut() {
+            match transform(key_plan.expect("derived input plan"), &c.row, budget) {
+                Ok(Some(row)) => {
+                    budget.reserve(&mut key, indices.len())?;
+                    for &index in indices {
+                        key.push(clone_value(&row.values()[index], budget)?);
+                    }
+                }
+                // Nonempty keys are enforced by Plan::inner_join. Empty keys never match,
+                // but retain excluded raw rows for subsequent source validation.
+                Ok(None) => {}
+                // A deterministic transform that overflows cannot have admitted this
+                // raw row: filter-masked rows return None and use the empty key.
+                // Resource failures do not imply absence and propagate immediately.
+                Err(Error::Overflow) => {
+                    if c.weight < 0 {
+                        return Err(Error::InvalidMultiplicity);
+                    }
+                    i64::try_from(c.weight).map_err(|_| Error::Overflow)?;
+                    *flag = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            budget.reserve(&mut key, indices.len())?;
+            for &index in indices {
+                if let Some(value) = c.row.values().get(index) {
+                    key.push(clone_value(value, budget)?);
+                } else {
+                    let plan = key_plan.expect("validated key plan");
+                    let Node::Project { input, expressions } = plan.node() else {
+                        unreachable!("validated computed key")
+                    };
+                    key.push(expression(
+                        &expressions[index].expr,
+                        input.schema(),
+                        &c.row,
+                        budget,
+                        0,
+                    )?);
+                }
             }
         }
         charge_probe(budget, &key, &c.row)?;

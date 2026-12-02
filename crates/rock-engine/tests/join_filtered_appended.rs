@@ -219,7 +219,7 @@ fn filter_before_project_masks_overflow_but_filter_after_does_not() {
     }
 }
 #[test]
-fn appended_computed_keys_and_self_join_stay_rejected() {
+fn appended_computed_keys_are_admitted_but_self_join_stays_rejected() {
     for above in [false, true] {
         let nested = input(1, 1, 11, above);
         let other = input(4, 2, 21, above);
@@ -239,10 +239,7 @@ fn appended_computed_keys_and_self_join_stay_rejected() {
         assert!(JoinCountEngine::new(&count, limits()).is_ok());
         let bad_key =
             Plan::inner_join(nested.clone(), other, vec![(FieldId(14), FieldId(24))]).unwrap();
-        assert!(matches!(
-            JoinEngine::new(&bad_key, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
+        assert!(JoinEngine::new(&bad_key, limits()).is_ok());
         let alias = input(1, 1, 21, above);
         let self_join = Plan::inner_join(nested, alias, vec![(FieldId(11), FieldId(21))]).unwrap();
         assert!(matches!(
