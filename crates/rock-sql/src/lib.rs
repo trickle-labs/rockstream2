@@ -205,6 +205,7 @@ fn output_name(expr: &SqlExpr) -> Result<String, BindError> {
         SqlExpr::Nested(inner) => output_name(inner),
         SqlExpr::Function(function) if is_count_name(function)? => Ok("count".into()),
         SqlExpr::Function(function) if is_sum_name(function)? => Ok("sum".into()),
+        SqlExpr::Function(function) if is_avg_name(function)? => Ok("avg".into()),
         _ => Ok("?column?".to_owned()),
     }
 }
@@ -226,6 +227,13 @@ fn is_count_name(function: &Function) -> Result<bool, BindError> {
 fn is_sum_name(function: &Function) -> Result<bool, BindError> {
     match function.name.0.as_slice() {
         [ObjectNamePart::Identifier(name)] => Ok(ident(name)? == "sum"),
+        _ => Ok(false),
+    }
+}
+
+fn is_avg_name(function: &Function) -> Result<bool, BindError> {
+    match function.name.0.as_slice() {
+        [ObjectNamePart::Identifier(name)] => Ok(ident(name)? == "avg"),
         _ => Ok(false),
     }
 }
@@ -269,6 +277,7 @@ fn bind_aggregate(
     };
     let mut count_arg = None;
     let mut sum_field = None;
+    let mut avg_field = None;
     let mut selected = Vec::new();
     for (index, item) in projection.iter().enumerate() {
         let (expr, name) = match item {
@@ -278,7 +287,9 @@ fn bind_aggregate(
         };
         let bound = match unnest(expr) {
             SqlExpr::Function(function) => {
-                if direct_source && (count_arg.is_some() || sum_field.is_some()) {
+                if direct_source
+                    && (count_arg.is_some() || sum_field.is_some() || avg_field.is_some())
+                {
                     return Err(BindError::Unsupported);
                 }
                 if is_count_name(function)? && count_arg.is_none() {
@@ -292,6 +303,14 @@ fn bind_aggregate(
                     };
                     sum_field = Some(id);
                     Expr::Column(sum_id)
+                } else if direct_source && is_avg_name(function)? && avg_field.is_none() {
+                    let Some(Expr::Column(id)) =
+                        aggregate_argument(function, plan.schema(), resolve, false)?
+                    else {
+                        return Err(BindError::Unsupported);
+                    };
+                    avg_field = Some(id);
+                    Expr::Column(count_id)
                 } else {
                     return Err(BindError::Unsupported);
                 }
@@ -317,15 +336,26 @@ fn bind_aggregate(
             .find(|f| f.id == id)
             .map(|f| f.data_type)
     });
-    plan = match (count_arg, sum_field, sum_type) {
-        (Some(arg), None, _) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
-        (None, Some(id), Some(LogicalType::Decimal(_))) if direct_source => {
+    plan = match (count_arg, sum_field, avg_field, sum_type) {
+        (Some(arg), None, None, _) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
+        (None, None, Some(id), _) if direct_source && matches!(plan.node(), Node::Source(_)) => {
+            if !plan
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.id == id && field.data_type == LogicalType::BigInt)
+            {
+                return Err(BindError::Unsupported);
+            }
+            Plan::avg_bigint(plan, group_ids, id, count_id, "avg".into())
+        }
+        (None, Some(id), None, Some(LogicalType::Decimal(_))) if direct_source => {
             Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
         }
-        (None, Some(id), _) if direct_source => {
+        (None, Some(id), None, _) if direct_source => {
             Plan::sum_bigint(plan, group_ids, id, sum_id, "sum".into())
         }
-        (Some(None), Some(id), Some(LogicalType::Decimal(_)))
+        (Some(None), Some(id), None, Some(LogicalType::Decimal(_)))
             if matches!(plan.node(), Node::InnerJoin { .. }) =>
         {
             Plan::count_sum_decimal(
