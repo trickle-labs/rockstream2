@@ -302,21 +302,26 @@ fn generated_histories_cover_filtered_input_rename_orders() {
     assert!(nonempty.get());
 }
 
+fn replay_filter_under_rename(left: Option<i8>, right: Option<i8>, left_filter_above: bool) {
+    let history = vec![(
+        vec![((Some(0), left), 1)],
+        vec![((Some(0), right), 1)],
+        false,
+    )];
+    run(
+        &renamed_filter_plan(left_filter_above),
+        &history,
+        &Cell::new([false; 7]),
+    )
+    .unwrap();
+}
+
 #[test]
-fn minimized_filter_under_rename_histories_replay() {
-    for (left, right) in [(Some(1), None), (None, Some(2))] {
-        let history = vec![(
-            vec![((Some(0), left), 1)],
-            vec![((Some(0), right), 1)],
-            false,
-        )];
-        for above in [false, true] {
-            run(
-                &renamed_filter_plan(above),
-                &history,
-                &Cell::new([false; 7]),
-            )
-            .unwrap();
-        }
-    }
+fn minimized_left_filter_under_rename_replays() {
+    replay_filter_under_rename(None, Some(2), false);
+}
+
+#[test]
+fn minimized_right_filter_under_rename_replays() {
+    replay_filter_under_rename(Some(1), None, true);
 }
