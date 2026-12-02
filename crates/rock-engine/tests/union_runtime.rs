@@ -1,5 +1,5 @@
 //! Independent raw bags for standalone UNION ALL epochs.
-use rock_algebra::{Expr, Plan, Projection};
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     scaled_numeric::ScaledNumeric,
@@ -524,4 +524,219 @@ fn numeric_source_budget_failures_are_atomic_and_retryable() {
             BTreeMap::from([(out, 2)])
         );
     }
+}
+
+#[test]
+fn projected_distinct_sources_match_raw_and_reference_at_every_cut() {
+    let s = schema(1, true);
+    let project = |id| {
+        Plan::project(
+            Plan::source(RelationId(id), s.clone()),
+            vec![Projection {
+                id: FieldId(3),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            }],
+        )
+        .unwrap()
+    };
+    let plan = Plan::union_all(project(1), project(2)).unwrap();
+    let mut e = Engine::new(&plan, limits()).unwrap();
+    let a = row(&s, 1, Some(10));
+    let b = row(&s, 1, Some(20));
+    let c = row(&s, 1, None);
+    let d = row(&s, 2, Some(20));
+    let output = |k| Row::new(plan.schema(), vec![Value::BigInt(k)]).unwrap();
+    let empty = vec![];
+    let mut actual = BTreeMap::<Row, i64>::new();
+    let mut apply = |e: &mut Engine<'_>, epoch, r: &Vec<(Row, i64)>, t: &Vec<(Row, i64)>| {
+        for (row, weight) in e
+            .apply_sources(Epoch(epoch), &[(RelationId(1), r), (RelationId(2), t)])
+            .unwrap()
+        {
+            let value = actual.entry(row.clone()).or_default();
+            *value = value.checked_add(*weight).unwrap();
+        }
+        actual.retain(|_, weight| *weight != 0);
+    };
+    let check = |sources: Sources, expected: BTreeMap<Row, i64>| {
+        assert_eq!(
+            evaluate(
+                &plan,
+                &sources,
+                ReferenceLimits {
+                    rows: 1000,
+                    bytes: 4_000_000,
+                    work: 100_000_000
+                }
+            )
+            .unwrap(),
+            expected
+        );
+    };
+    apply(&mut e, 0, &empty, &empty);
+    check(
+        Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+        BTreeMap::new(),
+    );
+    let first = vec![(a.clone(), 2), (b.clone(), 1)];
+    let second = vec![(c.clone(), 1), (d.clone(), 1)];
+    apply(&mut e, 1, &first, &second);
+    let expected = BTreeMap::from([(output(1), 4), (output(2), 1)]);
+    check(
+        Sources::from([(RelationId(1), first), (RelationId(2), second)]),
+        expected.clone(),
+    );
+    // Compare the actual accumulated cut independently, not just each delta.
+    drop(apply);
+    assert_eq!(actual, expected);
+    let r = vec![(a.clone(), -1), (b.clone(), -1)];
+    let empty = vec![];
+    for (row, weight) in e
+        .apply_sources(Epoch(2), &[(RelationId(1), &r), (RelationId(2), &empty)])
+        .unwrap()
+    {
+        let n = actual.entry(row.clone()).or_default();
+        *n = n.checked_add(*weight).unwrap();
+    }
+    actual.retain(|_, n| *n != 0);
+    let expected = BTreeMap::from([(output(1), 2), (output(2), 1)]);
+    assert_eq!(actual, expected);
+    check(
+        Sources::from([
+            (RelationId(1), vec![(a, 1)]),
+            (RelationId(2), vec![(c.clone(), 1), (d.clone(), 1)]),
+        ]),
+        expected,
+    );
+    let invalid = vec![(d.clone(), -2)];
+    assert_eq!(
+        e.apply_sources(
+            Epoch(3),
+            &[(RelationId(1), &empty), (RelationId(2), &invalid)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(3));
+    let valid = vec![(d, -1)];
+    for (row, weight) in e
+        .apply_sources(
+            Epoch(3),
+            &[(RelationId(1), &empty), (RelationId(2), &valid)],
+        )
+        .unwrap()
+    {
+        let n = actual.entry(row.clone()).or_default();
+        *n = n.checked_add(*weight).unwrap();
+    }
+    actual.retain(|_, n| *n != 0);
+    let expected = BTreeMap::from([(output(1), 2)]);
+    assert_eq!(actual, expected);
+    check(
+        Sources::from([
+            (RelationId(1), vec![(row(&s, 1, Some(10)), 1)]),
+            (RelationId(2), vec![(c, 1)]),
+        ]),
+        expected,
+    );
+}
+
+#[test]
+fn complete_cancelling_epoch_keeps_physical_sources_empty() {
+    let s = schema(1, true);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), s.clone()),
+        Plan::source(RelationId(2), s.clone()),
+    )
+    .unwrap();
+    let mut e = Engine::new(&plan, limits()).unwrap();
+    let x = row(&s, 1, Some(7));
+    let cancel = vec![(x.clone(), i64::MAX), (x.clone(), -i64::MAX)];
+    let empty = vec![];
+    assert!(
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &cancel), (RelationId(2), &cancel)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let invalid = vec![(x, -1)];
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &invalid), (RelationId(2), &empty)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &empty), (RelationId(2), &empty)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+#[test]
+fn repeated_source_uses_one_batch_and_one_physical_state() {
+    let s = schema(1, true);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), s.clone()),
+        Plan::source(RelationId(1), s.clone()),
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.input_rows = 1;
+    bound.state_rows = 2;
+    let mut e = Engine::new(&plan, bound).unwrap();
+    let a = row(&s, 1, Some(4));
+    assert_eq!(
+        bag(e
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap()),
+        BTreeMap::from([(a, 2)])
+    );
+}
+#[test]
+fn distinct_batches_require_unique_ids_and_validate_zero_weight() {
+    let s = schema(1, true);
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), s.clone()),
+        Plan::source(RelationId(2), s.clone()),
+    )
+    .unwrap();
+    let mut e = Engine::new(&plan, limits()).unwrap();
+    let good = vec![(row(&s, 1, Some(2)), 1)];
+    let empty = vec![];
+    assert_eq!(
+        e.apply_sources(Epoch(0), &[(RelationId(1), &good)]),
+        Err(Error::WrongSource)
+    );
+    assert_eq!(
+        e.apply_sources(Epoch(0), &[(RelationId(1), &good), (RelationId(1), &empty)]),
+        Err(Error::WrongSource)
+    );
+    let bad_schema = Schema::new(vec![
+        field(1, "k", LogicalType::Boolean, false),
+        field(2, "v", LogicalType::BigInt, true),
+    ])
+    .unwrap();
+    let bad = Row::new(&bad_schema, vec![Value::Boolean(true), Value::Null]).unwrap();
+    let invalid = vec![(bad, 0)];
+    assert!(matches!(
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &good), (RelationId(2), &invalid)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        bag(e
+            .apply_sources(Epoch(0), &[(RelationId(1), &good), (RelationId(2), &empty)])
+            .unwrap()),
+        BTreeMap::from([(row(&s, 1, Some(2)), 1)])
+    );
 }
