@@ -1,7 +1,7 @@
 //! P1.5: distinct-source input filters across complete shrinking join histories.
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestRunner};
-use rock_algebra::{Expr, Plan, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinEngine, Limits};
 use std::{cell::Cell, collections::BTreeMap};
@@ -131,11 +131,10 @@ fn config() -> Config {
         ..Config::default()
     }
 }
-fn run(history: &History, coverage: &Cell<[bool; 7]>) -> Result<(), TestCaseError> {
+fn run(p: &Plan, history: &History, coverage: &Cell<[bool; 7]>) -> Result<(), TestCaseError> {
     let (ls, rs) = (schema(1), schema(3));
-    let p = plan();
     let mut engine = JoinEngine::new(
-        &p,
+        p,
         Limits {
             input_rows: 32,
             state_rows: 128,
@@ -200,7 +199,7 @@ fn run(history: &History, coverage: &Cell<[bool; 7]>) -> Result<(), TestCaseErro
             ),
         ]);
         let batch: Output = evaluate(
-            &p,
+            p,
             &sources,
             ReferenceLimits {
                 work: 100_000_000,
@@ -220,7 +219,7 @@ fn run(history: &History, coverage: &Cell<[bool; 7]>) -> Result<(), TestCaseErro
 fn generated_filtered_join_histories_match_every_cut_and_retry() {
     let coverage = Cell::new([false; 7]);
     TestRunner::new(config())
-        .run(&strategy(), |h| run(&h, &coverage))
+        .run(&strategy(), |h| run(&plan(), &h, &coverage))
         .unwrap();
     assert_eq!(coverage.get(), [true; 7]);
 }
@@ -234,6 +233,90 @@ fn minimized_bypassed_filter_histories_replay() {
             vec![((Some(key), right), 1)],
             false,
         )];
-        run(&h, &Cell::new([false; 7])).unwrap();
+        run(&plan(), &h, &Cell::new([false; 7])).unwrap();
+    }
+}
+
+fn renamed_filter_plan(left_filter_above: bool) -> Plan {
+    let input = |relation, original, renamed, threshold, filter_above| {
+        let src = Plan::source(RelationId(relation), schema(original));
+        let rename = |input| {
+            Plan::project(
+                input,
+                (0..2)
+                    .map(|n| Projection {
+                        id: FieldId(renamed + n),
+                        name: format!("alias{n}"),
+                        expr: Expr::Column(FieldId(original + n)),
+                    })
+                    .collect(),
+            )
+            .unwrap()
+        };
+        let filter = |input, id| {
+            Plan::filter(
+                input,
+                Expr::Greater(
+                    Box::new(Expr::Column(FieldId(id))),
+                    Box::new(Expr::Literal {
+                        value: Value::BigInt(threshold),
+                        data_type: LogicalType::BigInt,
+                    }),
+                ),
+            )
+            .unwrap()
+        };
+        if filter_above {
+            filter(rename(src), renamed + 1)
+        } else {
+            rename(filter(src, original + 1))
+        }
+    };
+    Plan::inner_join(
+        input(1, 1, 11, 0, left_filter_above),
+        input(2, 3, 13, 1, !left_filter_above),
+        vec![(FieldId(11), FieldId(13))],
+    )
+    .unwrap()
+}
+
+#[test]
+fn generated_histories_cover_filtered_input_rename_orders() {
+    let coverage = Cell::new([false; 7]);
+    let nonempty = Cell::new(false);
+    TestRunner::new(Config {
+        rng_seed: RngSeed::Fixed(0x1450_0202),
+        ..config()
+    })
+    .run(&strategy(), |h| {
+        for (l, r, _) in &h {
+            nonempty.set(nonempty.get() || !expected(&snapshot(l), &snapshot(r)).is_empty());
+        }
+        for above in [false, true] {
+            run(&renamed_filter_plan(above), &h, &coverage)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(coverage.get(), [true; 7]);
+    assert!(nonempty.get());
+}
+
+#[test]
+fn minimized_filter_under_rename_histories_replay() {
+    for (left, right) in [(Some(1), None), (None, Some(2))] {
+        let history = vec![(
+            vec![((Some(0), left), 1)],
+            vec![((Some(0), right), 1)],
+            false,
+        )];
+        for above in [false, true] {
+            run(
+                &renamed_filter_plan(above),
+                &history,
+                &Cell::new([false; 7]),
+            )
+            .unwrap();
+        }
     }
 }
