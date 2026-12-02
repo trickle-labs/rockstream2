@@ -1,7 +1,8 @@
 //! Direct-source inner joins over complete two-source epochs.
 
 use crate::{
-    Budget, Change, Error, Limits, MAX_DEPTH, clone_value, consolidate, inspect_expr, transform,
+    Budget, Change, Error, Limits, MAX_DEPTH, clone_value, consolidate, expression, inspect_expr,
+    transform,
 };
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
@@ -137,6 +138,12 @@ impl<'a> JoinEngine<'a> {
         // Both aliases must observe the same source schema. Different key
         // positions use two independently bounded arrangements.
         if left_id == right_id && left_schema != right_schema {
+            return Err(Error::UnsupportedPlan);
+        }
+        if left_id == right_id
+            && (matches!(left.node(), Node::Filter { .. })
+                || matches!(right.node(), Node::Filter { .. }))
+        {
             return Err(Error::UnsupportedPlan);
         }
         inspect_composed_plan(join, &mut budget)?;
@@ -295,6 +302,25 @@ impl<'a> JoinEngine<'a> {
             )?
         };
         let r = if self_join { &l } else { &prepared_right };
+        let Node::InnerJoin {
+            left: left_plan,
+            right: right_plan,
+            ..
+        } = self.join.node()
+        else {
+            unreachable!()
+        };
+        // Validate predicates even when a row has no matching opposite key.
+        for (prepared, plan) in [
+            (&l, left_plan.as_ref()),
+            (&prepared_right, right_plan.as_ref()),
+        ] {
+            if matches!(plan.node(), Node::Filter { .. }) {
+                for item in prepared {
+                    input_passes(plan, &item.row, budget)?;
+                }
+            }
+        }
         let right_state = if self_join { &self.left } else { &self.right };
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
@@ -329,15 +355,7 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.count;
                     let new = prepared_count(r, &p.key, row, old, budget)?;
-                    emit(
-                        self.join.schema(),
-                        p,
-                        row,
-                        (old, new),
-                        true,
-                        &mut delta,
-                        budget,
-                    )?;
+                    emit(self.join, p, row, (old, new), true, &mut delta, budget)?;
                 }
             }
         }
@@ -350,22 +368,14 @@ impl<'a> JoinEngine<'a> {
                 for (row, stored) in bucket {
                     let old = stored.count;
                     let new = prepared_count(&l, &p.key, row, old, budget)?;
-                    emit(
-                        self.join.schema(),
-                        p,
-                        row,
-                        (old, new),
-                        false,
-                        &mut delta,
-                        budget,
-                    )?;
+                    emit(self.join, p, row, (old, new), false, &mut delta, budget)?;
                 }
             }
             for left in &l {
                 charge_compare(budget, &left.key, &left.row)?;
                 if left.old == 0 && left.new != 0 && left.key == p.key {
                     emit(
-                        self.join.schema(),
+                        self.join,
                         p,
                         &left.row,
                         (0, left.new),
@@ -532,6 +542,14 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
     inspect_composed_plan(plan, budget)?;
     match plan.node() {
         Node::Source(id) => Ok((*id, plan.schema())),
+        Node::Filter { input, predicate } => {
+            let Node::Source(id) = input.node() else {
+                return Err(Error::UnsupportedPlan);
+            };
+            inspect_expr(predicate, budget, 0)?;
+            inspect_composed_plan(input, budget)?;
+            Ok((*id, input.schema()))
+        }
         Node::Project { input, expressions } => {
             let Node::Source(id) = input.node() else {
                 return Err(Error::UnsupportedPlan);
@@ -556,6 +574,15 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
             Ok((*id, input.schema()))
         }
         _ => Err(Error::UnsupportedPlan),
+    }
+}
+
+fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
+    if let Node::Filter { input, predicate } = plan.node() {
+        budget.work(1)?;
+        Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
+    } else {
+        Ok(true)
     }
 }
 
@@ -729,7 +756,7 @@ fn prepared_count(
     Ok(old)
 }
 fn emit(
-    schema: &Schema,
+    join: &Plan,
     change: &Prepared,
     other: &Row,
     (other_old, other_new): (i64, i64),
@@ -738,6 +765,22 @@ fn emit(
     budget: &mut Budget,
 ) -> Result<(), Error> {
     charge_compare(budget, &change.key, other)?;
+    let (left, right) = if left_change {
+        (&change.row, other)
+    } else {
+        (other, &change.row)
+    };
+    let Node::InnerJoin {
+        left: left_plan,
+        right: right_plan,
+        ..
+    } = join.node()
+    else {
+        unreachable!()
+    };
+    if !input_passes(left_plan, left, budget)? || !input_passes(right_plan, right, budget)? {
+        return Ok(());
+    }
     let (left_old, left_new, right_old, right_new) = if left_change {
         (change.old, change.new, other_old, other_new)
     } else {
@@ -755,11 +798,6 @@ fn emit(
     if term == 0 {
         return Ok(());
     }
-    let (left, right) = if left_change {
-        (&change.row, other)
-    } else {
-        (other, &change.row)
-    };
     let n = left
         .values()
         .len()
@@ -770,7 +808,7 @@ fn emit(
     for v in left.values().iter().chain(right.values()) {
         values.push(clone_value(v, budget)?);
     }
-    let row = Row::new(schema, values).expect("validated join output");
+    let row = Row::new(join.schema(), values).expect("validated join output");
     if output.len() == output.capacity() {
         budget.reserve(output, output.len().checked_add(1).ok_or(Error::ByteLimit)?)?;
     }
