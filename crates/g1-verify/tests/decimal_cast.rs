@@ -394,3 +394,182 @@ fn sql_count_cast_expression_observes_null_overflow_and_retry() {
             .is_empty()
     );
 }
+
+#[test]
+fn cast_greater_preserves_rounding_null_order_and_atomic_retry() {
+    use rock_algebra::{Expr, Plan};
+    let source = DecimalType::new(8, 2).unwrap();
+    let target = DecimalType::new(4, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "threshold".into(),
+            data_type: LogicalType::Decimal(target),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(3),
+            name: "flag".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let row = |v: Option<i128>, t: Option<i128>, flag| {
+        Row::new(
+            &schema,
+            vec![
+                v.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(source, n).unwrap())
+                }),
+                t.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(target, n).unwrap())
+                }),
+                Value::BigInt(flag),
+            ],
+        )
+        .unwrap()
+    };
+    let plan = bind(
+        "SELECT v FROM t WHERE CAST(v AS NUMERIC(4,1)) > threshold",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    let yes = row(Some(125), Some(12), 1);
+    let no = row(Some(-125), Some(-12), 1);
+    let null_v = row(None, Some(12), 1);
+    let null_t = row(Some(125), None, 1);
+    let overflow = row(Some(99995), Some(0), 1);
+    let initial = vec![
+        (yes.clone(), 2),
+        (no.clone(), 1),
+        (null_v.clone(), 1),
+        (null_t.clone(), 1),
+    ];
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::Decimal(Decimal::new(source, 125).unwrap())],
+    )
+    .unwrap();
+    let bounds = Limits {
+        input_rows: 16,
+        state_rows: 32,
+        output_rows: 16,
+        bytes: 2_000_000,
+        work: 100_000_000,
+    };
+    let mut engine = Engine::new(&plan, bounds).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &initial).unwrap(),
+        &[(expected.clone(), 2)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), initial)]),
+            ReferenceLimits {
+                work: 100_000_000,
+                rows: 100,
+                bytes: 2_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected.clone(), 2)])
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(overflow.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(yes, -1)])
+            .unwrap(),
+        &[(expected, -1)]
+    );
+
+    let flag = || {
+        Expr::Greater(
+            Box::new(Expr::Column(FieldId(3))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        )
+    };
+    let cast = || {
+        Expr::Greater(
+            Box::new(Expr::CastDecimal {
+                field: FieldId(1),
+                target,
+            }),
+            Box::new(Expr::Column(FieldId(2))),
+        )
+    };
+    let masked = Plan::filter(
+        Plan::filter(Plan::source(RelationId(1), schema.clone()), flag()).unwrap(),
+        cast(),
+    )
+    .unwrap();
+    let eager = Plan::filter(
+        Plan::filter(Plan::source(RelationId(1), schema.clone()), cast()).unwrap(),
+        flag(),
+    )
+    .unwrap();
+    let excluded = row(Some(99995), Some(0), 0);
+    let mut masked_engine = Engine::new(&masked, bounds).unwrap();
+    assert!(
+        masked_engine
+            .apply(Epoch(0), RelationId(1), &vec![(excluded.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        masked_engine.apply(Epoch(1), RelationId(1), &vec![(excluded.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert!(
+        masked_engine
+            .apply(Epoch(1), RelationId(1), &vec![(excluded.clone(), -1)])
+            .unwrap()
+            .is_empty()
+    );
+    let mut eager_engine = Engine::new(&eager, bounds).unwrap();
+    assert_eq!(
+        eager_engine.apply(Epoch(0), RelationId(1), &vec![(excluded, 1)]),
+        Err(Error::Overflow)
+    );
+    assert!(
+        eager_engine
+            .apply(Epoch(0), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    let mut constrained = Engine::new(
+        &plan,
+        Limits {
+            work: rock_core::decimal::CAST_WORK - 1,
+            ..bounds
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        constrained.apply(Epoch(0), RelationId(1), &vec![(overflow, 1)]),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(constrained.epoch(), Epoch(0));
+    assert!(
+        constrained
+            .apply(Epoch(0), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}

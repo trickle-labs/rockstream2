@@ -4,7 +4,7 @@ use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
 };
-use rock_engine::{Engine, Limits};
+use rock_engine::{Engine, Error, Limits};
 use rock_sql::bind;
 use std::collections::BTreeMap;
 
@@ -109,7 +109,115 @@ fn transcript(query: &str) -> Vec<String> {
     }
     lines
 }
+const PREDICATE_SQL: &str = "SELECT v FROM t WHERE CAST(v AS NUMERIC(4,1)) > threshold";
+fn predicate_transcript() -> Vec<String> {
+    let source = DecimalType::new(8, 2).unwrap();
+    let target = DecimalType::new(4, 1).unwrap();
+    let input = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "threshold".into(),
+            data_type: LogicalType::Decimal(target),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(3),
+            name: "other".into(),
+            data_type: LogicalType::Decimal(target),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let row = |v: Option<i128>, t: Option<i128>, other: Option<i128>| {
+        Row::new(
+            &input,
+            vec![
+                v.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(source, n).unwrap())
+                }),
+                t.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(target, n).unwrap())
+                }),
+                other.map_or(Value::Null, |n| {
+                    Value::Decimal(Decimal::new(target, n).unwrap())
+                }),
+            ],
+        )
+        .unwrap()
+    };
+    let plan = bind(PREDICATE_SQL, "t", RelationId(1), input).unwrap();
+    let mut engine = Engine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 32,
+            output_rows: 16,
+            bytes: 2_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let yes = row(Some(125), Some(12), Some(14));
+    let no = row(Some(-125), Some(-12), Some(-14));
+    let null_v = row(None, Some(12), Some(14));
+    let null_t = row(Some(125), None, Some(14));
+    let bad = row(Some(99995), Some(0), Some(0));
+    let mut bag = BTreeMap::<Row, i64>::new();
+    let mut lines = Vec::new();
+    for (cut, delta) in [
+        vec![],
+        vec![(yes.clone(), 2), (no, 1), (null_v, 1), (null_t, 1)],
+        vec![(yes, -1)],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if cut == 2 {
+            assert_eq!(
+                engine.apply(Epoch(2), RelationId(1), &vec![(bad.clone(), 1)]),
+                Err(Error::Overflow)
+            );
+            assert_eq!(engine.epoch(), Epoch(2));
+        }
+        for (row, w) in engine
+            .apply(Epoch(cut as u64), RelationId(1), &delta)
+            .unwrap()
+        {
+            *bag.entry(row.clone()).or_default() += w;
+        }
+        bag.retain(|_, w| *w != 0);
+        let encoded = bag
+            .iter()
+            .map(|(r, w)| match r.values() {
+                [Value::Decimal(v)] => format!("{}:{w}", v.coefficient()),
+                _ => panic!("unexpected predicate output"),
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        lines.push(format!("{cut}|{encoded}"));
+    }
+    lines
+}
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("--predicate-sql") => {
+            println!("{PREDICATE_SQL}");
+            return;
+        }
+        Some("--predicate") => {
+            for line in predicate_transcript() {
+                println!("{line}");
+            }
+            return;
+        }
+        _ => {}
+    }
     for line in transcript(QUERY).into_iter().chain(transcript(WRONG)) {
         println!("{line}");
     }
@@ -117,6 +225,10 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cast_greater_cuts_have_independent_raw_expectations() {
+        assert_eq!(predicate_transcript(), ["0|", "1|125:2", "2|125:1"]);
+    }
     #[test]
     fn complete_cuts_have_independent_raw_expected_values() {
         assert_eq!(

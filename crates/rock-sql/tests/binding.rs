@@ -62,6 +62,8 @@ fn sql_binds_to_expected_bag_with_nulls_and_duplicates() {
 fn errors_and_unsupported_clauses_are_not_erased() {
     for sql in [
         "SELECT DISTINCT region FROM orders",
+        "SELECT region FROM orders UNION ALL SELECT region FROM orders",
+        "SELECT SUM(amount) FROM orders UNION ALL SELECT SUM(amount) FROM orders",
         "SELECT region FROM orders LIMIT 1",
         "SELECT region FROM orders FOR UPDATE",
         "SELECT region FROM orders TABLESAMPLE SYSTEM (50)",
@@ -69,7 +71,6 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
         "SELECT random() FROM orders",
-        "SELECT AVG(amount) FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
@@ -100,6 +101,45 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         ),
         Err(BindError::UnknownRelation)
     );
+}
+
+#[test]
+fn negative_integer_literals_keep_postgres_type_boundaries() {
+    for sql in [
+        "SELECT -1 FROM orders",
+        "SELECT -2147483648 FROM orders",
+        "SELECT amount FROM orders WHERE -1 = -1",
+        "SELECT amount FROM orders WHERE amount > -9223372036854775809",
+        "SELECT amount FROM orders WHERE amount > -(-1)",
+        "SELECT amount FROM orders WHERE amount > -amount",
+        "SELECT amount FROM orders WHERE amount > -1.5",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+    let input = schema();
+    for (sql, expected) in [
+        ("SELECT -2147483649 FROM orders", -2_147_483_649),
+        ("SELECT -(9223372036854775808) FROM orders", i64::MIN),
+        ("SELECT amount + (-5) FROM orders", -3),
+    ] {
+        let plan = bind(sql, "orders", RelationId(7), input.clone()).unwrap();
+        let sources = BTreeMap::from([(
+            RelationId(7),
+            vec![(
+                Row::new(&input, vec![Value::Text("A".into()), Value::BigInt(2)]).unwrap(),
+                1,
+            )],
+        )]);
+        let want = BTreeMap::from([(
+            Row::new(plan.schema(), vec![Value::BigInt(expected)]).unwrap(),
+            1,
+        )]);
+        assert_eq!(evaluate(&plan, &sources), Ok(want), "{sql}");
+    }
 }
 
 #[test]
@@ -293,6 +333,92 @@ fn evaluate(
             bytes: 100_000_000,
         },
     )
+}
+
+#[test]
+fn narrow_integer_columns_bind_without_implicit_arithmetic_or_coercion() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: ty,
+            nullable: false,
+        }])
+        .unwrap();
+        for sql in [
+            "SELECT n FROM t",
+            "SELECT n FROM t WHERE n = n",
+            "SELECT COUNT(*) FROM t WHERE n = n",
+            "SELECT n, COUNT(*) FROM t GROUP BY n",
+        ] {
+            assert!(
+                bind(sql, "t", RelationId(1), schema.clone()).is_ok(),
+                "{sql}"
+            );
+        }
+        for sql in [
+            "SELECT n + 1 FROM t",
+            "SELECT n FROM t WHERE n = 1",
+            "SELECT n FROM t WHERE n > n",
+            "SELECT SUM(n) FROM t",
+            "SELECT AVG(n) FROM t",
+        ] {
+            assert!(
+                bind(sql, "t", RelationId(1), schema.clone()).is_err(),
+                "{sql}"
+            );
+        }
+        let with_bigint = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::BigInt,
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        assert!(bind("SELECT SUM(v) FROM t", "t", RelationId(1), with_bigint).is_ok());
+        let decimal_type = rock_core::decimal::DecimalType::new(8, 2).unwrap();
+        let with_decimal = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: true,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::Decimal(decimal_type),
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let plan = bind(
+            "SELECT SUM(v) FROM t",
+            "t",
+            RelationId(1),
+            with_decimal.clone(),
+        )
+        .unwrap();
+        let value = rock_core::decimal::Decimal::new(decimal_type, 123).unwrap();
+        let input = Row::new(&with_decimal, vec![Value::Null, Value::Decimal(value)]).unwrap();
+        let bag = evaluate(&plan, &BTreeMap::from([(RelationId(1), vec![(input, 2)])])).unwrap();
+        assert_eq!(bag.len(), 1);
+        let (result, weight) = bag.iter().next().unwrap();
+        assert_eq!(*weight, 1);
+        let [Value::Numeric(value)] = result.values() else {
+            panic!("expected NUMERIC")
+        };
+        assert_eq!(value.to_string(), "2.46");
+        assert_eq!(value.scale(), 2);
+    }
 }
 
 #[test]
@@ -651,16 +777,14 @@ fn decimal_sum_grouped_raw_results_and_unsupported_forms() {
             _ => panic!("unexpected decimal SUM group"),
         }
     }
-    assert_eq!(
+    assert!(
         bind(
             "SELECT SUM(v) FROM orders WHERE v = v",
             "orders",
             RelationId(7),
             input.clone()
-        ),
-        Err(BindError::InvalidPlan(
-            rock_algebra::PlanError::UnsupportedDecimalOperation
-        ))
+        )
+        .is_ok()
     );
     for sql in [
         "SELECT SUM(v + 1) FROM orders",
@@ -712,6 +836,50 @@ fn count_expressions_bind_but_unsupported_forms_remain_closed() {
         assert_eq!(
             bind(sql, "orders", RelationId(7), schema()),
             Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn decimal_avg_sql_binding_preserves_projection_and_alias() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(11),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    let p = bind(
+        "SELECT AVG(amount) AS mean FROM orders",
+        "orders",
+        RelationId(7),
+        input,
+    )
+    .unwrap();
+    assert_eq!(p.schema().fields()[0].name, "mean");
+    assert!(
+        matches!(p.node(), rock_algebra::Node::Project { input, .. } if matches!(input.node(), rock_algebra::Node::AvgDecimal { .. }))
+    );
+}
+
+#[test]
+fn decimal_ordering_with_sql_literals_stays_unsupported() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    for sql in [
+        "SELECT amount FROM items WHERE amount > 1",
+        "SELECT amount FROM items WHERE amount > 1.20",
+    ] {
+        assert!(
+            bind(sql, "items", RelationId(1), input.clone()).is_err(),
             "{sql}"
         );
     }
