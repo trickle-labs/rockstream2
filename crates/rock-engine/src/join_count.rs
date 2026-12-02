@@ -114,9 +114,12 @@ impl<'a> JoinCountEngine<'a> {
         joined: crate::join::JoinEpoch,
         budget: &mut Budget,
     ) -> Result<&[(Row, i64)], Error> {
-        let counted =
-            self.count
-                .prepare_join_epoch(epoch, &joined.reducer_delta, self.input, budget)?;
+        let counted = self.count.prepare_contribution_epoch(
+            epoch,
+            &joined.reducer_delta,
+            self.input,
+            budget,
+        )?;
         if joined
             .peak_rows
             .checked_add(counted.peak_rows)
@@ -239,7 +242,7 @@ mod tests {
             .unwrap();
         probe
             .count
-            .prepare_join_epoch(Epoch(0), &joined.reducer_delta, probe.input, &mut budget)
+            .prepare_contribution_epoch(Epoch(0), &joined.reducer_delta, probe.input, &mut budget)
             .unwrap();
         let (small_bytes, small_work) = (
             high.bytes - budget.remaining_bytes,

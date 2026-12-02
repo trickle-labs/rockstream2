@@ -21,11 +21,13 @@ mod count;
 mod join;
 mod join_count;
 mod sum;
+mod union_count;
 pub use avg::{AvgChanges, AvgEngine, AvgRow, AvgRowRef};
 pub use count::CountEngine;
 pub use join::JoinEngine;
 pub use join_count::JoinCountEngine;
 pub use sum::SumEngine;
+pub use union_count::UnionCountEngine;
 
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
@@ -86,6 +88,20 @@ struct UnionSource<'a> {
     input_bytes: usize,
 }
 
+struct SourceCommit {
+    peak_rows: usize,
+    first_bytes: usize,
+    second_bytes: Option<usize>,
+    result_bytes: usize,
+}
+
+struct SourceEpoch {
+    first: Vec<Change>,
+    second: Option<Vec<Change>>,
+    delta: Vec<Change>,
+    next: Epoch,
+}
+
 struct UnionInputs<'a> {
     roles: [&'a Plan; 2],
     second: Option<UnionSource<'a>>,
@@ -116,6 +132,10 @@ pub struct Engine<'a> {
 
 impl<'a> Engine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Self::new_inner(plan, limits, true)
+    }
+
+    fn new_inner(plan: &'a Plan, limits: Limits, visible: bool) -> Result<Self, Error> {
         let mut plan_budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
@@ -153,11 +173,15 @@ impl<'a> Engine<'a> {
             .checked_add(limits.input_rows)
             .ok_or(Error::ByteLimit)?;
         let role_count = if union_roles.is_some() { 2 } else { 1 };
-        let result_slots = limits
-            .input_rows
-            .checked_mul(role_count)
-            .and_then(|n| n.checked_add(limits.state_rows))
-            .ok_or(Error::ByteLimit)?;
+        let result_slots = if visible {
+            limits
+                .input_rows
+                .checked_mul(role_count)
+                .and_then(|n| n.checked_add(limits.state_rows))
+                .ok_or(Error::ByteLimit)?
+        } else {
+            0
+        };
         let has_second = second_info.is_some_and(|(id, _, _)| id != source);
         let input_count = if has_second { 2usize } else { 1 };
         let container_bytes = slots
@@ -226,29 +250,11 @@ impl<'a> Engine<'a> {
         })
     }
 
-    pub fn epoch(&self) -> Epoch {
-        self.epoch
-    }
-
-    /// Complete one physical-source epoch. The full input Vec capacity is charged.
-    #[allow(clippy::ptr_arg)]
-    pub fn apply(
-        &mut self,
-        epoch: Epoch,
-        source: RelationId,
-        changes: &Vec<(Row, i64)>,
-    ) -> Result<&[(Row, i64)], Error> {
-        self.apply_sources(epoch, &[(source, changes)])
-    }
-
-    /// Complete one atomic epoch with exactly one batch per physical source.
-    /// Repeated references to the same relation use the same batch and state.
-    #[allow(clippy::ptr_arg)]
-    pub fn apply_sources(
-        &mut self,
+    fn prepare_sources(
+        &self,
         epoch: Epoch,
         batches: &[(RelationId, &Vec<(Row, i64)>)],
-    ) -> Result<&[(Row, i64)], Error> {
+    ) -> Result<(SourceEpoch, Budget), Error> {
         let second = self.union.as_ref().and_then(|union| union.second.as_ref());
         let expected = if second.is_some() { 2 } else { 1 };
         if batches.len() != expected {
@@ -361,56 +367,143 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        let (result_changes, output) = prepare_visible_results(
-            result_changes,
-            &self.result,
-            self.result_has_numeric,
-            self.limits.output_rows,
-            &mut budget,
-        )?;
-        let input_size = resulting_size(&self.input, &first_changes);
-        let second_size = match (second, &second_changes) {
+        Ok((
+            SourceEpoch {
+                first: first_changes,
+                second: second_changes,
+                delta: result_changes,
+                next,
+            },
+            budget,
+        ))
+    }
+
+    fn prepare_source_commit(
+        &self,
+        prepared: &SourceEpoch,
+        result_changes: Option<&[Change]>,
+        budget: &mut Budget,
+    ) -> Result<SourceCommit, Error> {
+        let second = self.union.as_ref().and_then(|union| union.second.as_ref());
+        let input_size = resulting_size(&self.input, &prepared.first);
+        let second_size = match (second, &prepared.second) {
             (Some(source), Some(changes)) => resulting_size(&source.input, changes),
             _ => 0,
         };
-        let result_size = resulting_size(&self.result, &result_changes);
+        let result_size = result_changes.map_or(0, |changes| resulting_size(&self.result, changes));
         if input_size > self.limits.state_rows
             || second_size > self.limits.state_rows
             || result_size > self.limits.state_rows
         {
             return Err(Error::StateLimit);
         }
+        let mut source_peak = 0;
         if self.union.is_some() {
-            let mut peak = peak_size(&self.input, &first_changes, &mut budget)?;
-            if let (Some(source), Some(changes)) = (second, &second_changes) {
+            let mut peak = peak_size(&self.input, &prepared.first, budget)?;
+            if let (Some(source), Some(changes)) = (second, &prepared.second) {
                 peak = peak
-                    .checked_add(peak_size(&source.input, changes, &mut budget)?)
+                    .checked_add(peak_size(&source.input, changes, budget)?)
                     .ok_or(Error::StateLimit)?;
             }
+            source_peak = peak;
             peak = peak
-                .checked_add(peak_size(&self.result, &result_changes, &mut budget)?)
+                .checked_add(match result_changes {
+                    Some(changes) => peak_size(&self.result, changes, budget)?,
+                    None => 0,
+                })
                 .ok_or(Error::StateLimit)?;
             if peak > self.limits.state_rows {
                 return Err(Error::StateLimit);
             }
         }
-        let input_bytes =
-            resulting_bytes(&self.input, self.input_bytes, &first_changes, &mut budget)?;
-        let second_bytes = match (second, &second_changes) {
+        let input_bytes = resulting_bytes(&self.input, self.input_bytes, &prepared.first, budget)?;
+        let second_bytes = match (second, &prepared.second) {
             (Some(source), Some(changes)) => Some(resulting_bytes(
                 &source.input,
                 source.input_bytes,
                 changes,
-                &mut budget,
+                budget,
             )?),
             _ => None,
         };
-        let result_bytes = resulting_bytes(
+        let result_bytes = match result_changes {
+            Some(changes) => resulting_bytes(&self.result, self.result_bytes, changes, budget)?,
+            None => 0,
+        };
+        Ok(SourceCommit {
+            peak_rows: source_peak,
+            first_bytes: input_bytes,
+            second_bytes,
+            result_bytes,
+        })
+    }
+
+    fn commit_sources(
+        &mut self,
+        first: Vec<Change>,
+        second: Option<Vec<Change>>,
+        first_bytes: usize,
+        second_bytes: Option<usize>,
+        next: Epoch,
+    ) {
+        commit(&mut self.input, first);
+        if let (Some(source), Some(changes), Some(bytes)) = (
+            self.union.as_mut().and_then(|union| union.second.as_mut()),
+            second,
+            second_bytes,
+        ) {
+            commit(&mut source.input, changes);
+            source.input_bytes = bytes;
+        }
+        self.input_bytes = first_bytes;
+        self.epoch = next;
+    }
+
+    pub fn epoch(&self) -> Epoch {
+        self.epoch
+    }
+
+    /// Complete one physical-source epoch. The full input Vec capacity is charged.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        source: RelationId,
+        changes: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        self.apply_sources(epoch, &[(source, changes)])
+    }
+
+    /// Complete one atomic epoch with exactly one batch per physical source.
+    /// Repeated references to the same relation use the same batch and state.
+    #[allow(clippy::ptr_arg)]
+    pub fn apply_sources(
+        &mut self,
+        epoch: Epoch,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+    ) -> Result<&[(Row, i64)], Error> {
+        let (mut prepared, mut budget) = self.prepare_sources(epoch, batches)?;
+        let (result_changes, output) = prepare_visible_results(
+            std::mem::take(&mut prepared.delta),
             &self.result,
-            self.result_bytes,
-            &result_changes,
+            self.result_has_numeric,
+            self.limits.output_rows,
             &mut budget,
         )?;
+        let source_commit =
+            self.prepare_source_commit(&prepared, Some(&result_changes), &mut budget)?;
+        let SourceEpoch {
+            first: first_changes,
+            second: second_changes,
+            next,
+            ..
+        } = prepared;
+        let SourceCommit {
+            first_bytes: input_bytes,
+            second_bytes,
+            result_bytes,
+            ..
+        } = source_commit;
         let output_bytes = output.iter().try_fold(0usize, |bytes, (row, _)| {
             budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
             bytes
@@ -422,21 +515,17 @@ impl<'a> Engine<'a> {
             self.last_work = self.limits.work - budget.remaining_work;
             self.last_bytes = self.limits.bytes - budget.remaining_bytes;
         }
-        commit(&mut self.input, first_changes);
-        if let (Some(source), Some(changes), Some(bytes)) = (
-            self.union.as_mut().and_then(|union| union.second.as_mut()),
+        self.commit_sources(
+            first_changes,
             second_changes,
+            input_bytes,
             second_bytes,
-        ) {
-            commit(&mut source.input, changes);
-            source.input_bytes = bytes;
-        }
+            next,
+        );
         commit(&mut self.result, result_changes);
-        self.input_bytes = input_bytes;
         self.result_bytes = result_bytes;
         self.output_bytes = output_bytes;
         self.output = output;
-        self.epoch = next;
         Ok(&self.output)
     }
 }
