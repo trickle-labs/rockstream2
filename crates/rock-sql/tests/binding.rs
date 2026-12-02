@@ -62,7 +62,6 @@ fn sql_binds_to_expected_bag_with_nulls_and_duplicates() {
 fn errors_and_unsupported_clauses_are_not_erased() {
     for sql in [
         "SELECT DISTINCT region FROM orders",
-        "SELECT region FROM orders UNION ALL SELECT region FROM orders",
         "SELECT SUM(amount) FROM orders UNION ALL SELECT SUM(amount) FROM orders",
         "SELECT region FROM orders LIMIT 1",
         "SELECT region FROM orders FOR UPDATE",
@@ -880,6 +879,45 @@ fn decimal_ordering_with_sql_literals_stays_unsupported() {
     ] {
         assert!(
             bind(sql, "items", RelationId(1), input.clone()).is_err(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn union_all_and_derived_count_bind_with_positional_aliases() {
+    use rock_algebra::Node;
+    let p = bind(
+        "SELECT region AS v FROM orders UNION ALL SELECT region AS ignored FROM orders",
+        "orders",
+        RelationId(7),
+        schema(),
+    )
+    .unwrap();
+    assert_eq!(p.schema().fields()[0].name, "v");
+    assert!(matches!(p.node(), Node::UnionAll { .. }));
+    let p = bind("SELECT COUNT(u.v) AS n FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount AS ignored FROM orders) AS u", "orders", RelationId(7), schema()).unwrap();
+    assert_eq!(p.schema().fields()[0].name, "n");
+    assert!(
+        matches!(p.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { input, .. } if matches!(input.node(), Node::UnionAll { .. })))
+    );
+}
+
+#[test]
+fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
+    for sql in [
+        "SELECT region FROM orders UNION SELECT region FROM orders",
+        "SELECT region FROM orders EXCEPT SELECT region FROM orders",
+        "SELECT region FROM orders UNION ALL SELECT amount FROM orders",
+        "SELECT region FROM orders UNION ALL SELECT region FROM orders UNION ALL SELECT region FROM orders",
+        "SELECT region FROM orders UNION ALL SELECT region FROM other",
+        "SELECT COUNT(w.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+        "SELECT COUNT(v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders LIMIT 1) u",
+        "SELECT COUNT(v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE v > 0",
+        "SELECT v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+    ] {
+        assert!(
+            bind(sql, "orders", RelationId(7), schema()).is_err(),
             "{sql}"
         );
     }

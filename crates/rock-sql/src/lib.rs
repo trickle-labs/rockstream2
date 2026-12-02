@@ -5,8 +5,8 @@ use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr as SqlExpr, Function, FunctionArg,
     FunctionArgExpr, FunctionArguments, GroupByExpr, Ident, JoinConstraint, JoinOperator,
-    ObjectNamePart, Query, Select, SelectFlavor, SelectItem, SetExpr, Statement, TableFactor,
-    UnaryOperator, Value as SqlValue,
+    ObjectNamePart, Query, Select, SelectFlavor, SelectItem, SetExpr, SetOperator, SetQuantifier,
+    Statement, TableFactor, UnaryOperator, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -30,7 +30,7 @@ pub fn bind(
     id: RelationId,
     schema: Schema,
 ) -> Result<Plan, BindError> {
-    let (from, projection, selection, groups) = parse_select(sql)?;
+    let body = parse_query(sql)?;
     if schema.fields().len() > 4096 {
         return Err(BindError::ResourceLimit);
     }
@@ -41,28 +41,102 @@ pub fn bind(
     {
         return Err(BindError::Unsupported);
     }
-    let table = &from[0];
+    match body {
+        SetExpr::Select(select) => {
+            bind_select(select_parts(*select)?, relation_name, id, &schema, true)
+        }
+        set => bind_union(set, relation_name, id, &schema),
+    }
+}
+
+fn bind_union(
+    body: SetExpr,
+    relation_name: &str,
+    id: RelationId,
+    schema: &Schema,
+) -> Result<Plan, BindError> {
+    let SetExpr::SetOperation {
+        left,
+        op: SetOperator::Union,
+        set_quantifier: SetQuantifier::All,
+        right,
+    } = body
+    else {
+        return Err(BindError::Unsupported);
+    };
+    let (SetExpr::Select(left), SetExpr::Select(right)) = (*left, *right) else {
+        return Err(BindError::Unsupported);
+    };
+    let bind_branch = |select: Select| {
+        let parts = select_parts(select)?;
+        if has_function(&parts.1) || !parts.3.is_empty() {
+            return Err(BindError::Unsupported);
+        }
+        bind_select(parts, relation_name, id, schema, false)
+    };
+    Plan::union_all(bind_branch(*left)?, bind_branch(*right)?).map_err(BindError::InvalidPlan)
+}
+
+fn bind_select(
+    parts: ParsedSelect,
+    relation_name: &str,
+    id: RelationId,
+    schema: &Schema,
+    allow_derived: bool,
+) -> Result<Plan, BindError> {
+    let (from, projection, selection, groups) = parts;
+    let table = from.into_iter().next().expect("validated single FROM");
     if !table.joins.is_empty() {
         return Err(BindError::Unsupported);
     }
-    let (name, qualifier) = table_reference(&table.relation)?;
-    if name != relation_name {
-        return Err(BindError::UnknownRelation);
-    }
-
-    let mut plan = Plan::source(id, schema);
+    let (mut plan, qualifier, derived) = match table.relation {
+        TableFactor::Derived {
+            lateral: false,
+            subquery,
+            alias: Some(alias),
+            sample: None,
+        } if allow_derived => {
+            if !alias.columns.is_empty()
+                || alias.at.is_some()
+                || selection.is_some()
+                || !has_function(&projection)
+            {
+                return Err(BindError::Unsupported);
+            }
+            let qualifier = ident(&alias.name)?;
+            let body = query_body(*subquery)?;
+            (
+                bind_union(body, relation_name, id, schema)?,
+                qualifier,
+                true,
+            )
+        }
+        relation => {
+            let (name, qualifier) = table_reference(&relation)?;
+            if name != relation_name {
+                return Err(BindError::UnknownRelation);
+            }
+            (Plan::source(id, schema.clone()), qualifier, false)
+        }
+    };
     if let Some(predicate) = selection {
         let (expr, _) = expression(&predicate, plan.schema(), &qualifier)?;
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
-        return bind_aggregate(
+        let aggregate = bind_aggregate(
             plan,
             &projection,
             &groups,
             &|expr, schema| expression(expr, schema, &qualifier),
             true,
-        );
+        )?;
+        if derived
+            && !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }))
+        {
+            return Err(BindError::Unsupported);
+        }
+        return Ok(aggregate);
     }
     let mut expressions = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
@@ -92,6 +166,13 @@ type ParsedSelect = (
 );
 
 fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
+    let SetExpr::Select(select) = parse_query(sql)? else {
+        return Err(BindError::Unsupported);
+    };
+    select_parts(*select)
+}
+
+fn parse_query(sql: &str) -> Result<SetExpr, BindError> {
     if sql.len() > 65_536 {
         return Err(BindError::ResourceLimit);
     }
@@ -116,6 +197,10 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
     let Statement::Query(query) = statements.remove(0) else {
         return Err(BindError::Unsupported);
     };
+    query_body(*query)
+}
+
+fn query_body(query: Query) -> Result<SetExpr, BindError> {
     let Query {
         with,
         body,
@@ -127,7 +212,7 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
         settings,
         format_clause,
         pipe_operators,
-    } = *query;
+    } = query;
     if with.is_some()
         || order_by.is_some()
         || limit_clause.is_some()
@@ -140,9 +225,10 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
     {
         return Err(BindError::Unsupported);
     }
-    let SetExpr::Select(select) = *body else {
-        return Err(BindError::Unsupported);
-    };
+    Ok(*body)
+}
+
+fn select_parts(select: Select) -> Result<ParsedSelect, BindError> {
     let Select {
         select_token: _,
         optimizer_hints,
@@ -168,7 +254,7 @@ fn parse_select(sql: &str) -> Result<ParsedSelect, BindError> {
         window_before_qualify,
         value_table_mode,
         flavor,
-    } = *select;
+    } = select;
     if !optimizer_hints.is_empty()
         || distinct.is_some()
         || select_modifiers.is_some()
