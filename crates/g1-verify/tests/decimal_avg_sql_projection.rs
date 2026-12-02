@@ -329,3 +329,97 @@ fn decimal_avg_sql_unsupported_shapes_and_reference_boundary_remain_closed() {
         Err(EvaluationError::UnsupportedPlan)
     );
 }
+
+#[test]
+fn projected_wide_average_collides_by_representation_and_retries_byte_limit() {
+    let ty = DecimalType::new(1, -1000).unwrap();
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(ty),
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let make = |g, v| {
+        Row::new(
+            &s,
+            vec![
+                Value::BigInt(g),
+                Value::Decimal(Decimal::new(ty, v).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let p = bind(
+        "SELECT AVG(v) FROM items GROUP BY g",
+        "items",
+        RelationId(1),
+        s.clone(),
+    )
+    .unwrap();
+    let rock_algebra::Node::Project { input: direct, .. } = p.node() else {
+        panic!("projection")
+    };
+    let (one, zero) = (make(1, 1), make(1, 0));
+    let input = vec![(one.clone(), 1), (zero.clone(), 2)];
+    let mut e = AvgEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    add(&mut bag, e.output());
+    assert!(bag.is_empty());
+    add(&mut bag, e.apply(Epoch(0), RelationId(1), &input).unwrap());
+    assert_eq!(rendered(&bag), vec![("3".repeat(1000), 1)]);
+    let second = vec![(make(2, 1), 1), (make(2, 0), 2)];
+    add(&mut bag, e.apply(Epoch(1), RelationId(1), &second).unwrap());
+    assert_eq!(rendered(&bag), vec![("3".repeat(1000), 2)]);
+    add(
+        &mut bag,
+        e.apply(
+            Epoch(2),
+            RelationId(1),
+            &vec![(one.clone(), -1), (zero, -2)],
+        )
+        .unwrap(),
+    );
+    assert_eq!(rendered(&bag), vec![("3".repeat(1000), 1)]);
+    let (mut lo, mut hi) = (1usize, limits().bytes);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut bound = limits();
+        bound.bytes = mid;
+        let ok = AvgEngine::new(&p, bound)
+            .is_ok_and(|mut e| e.apply(Epoch(0), RelationId(1), &input).is_ok());
+        if ok {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let mut bound = limits();
+    bound.bytes = lo - 1;
+    let mut rejected = AvgEngine::new(&p, bound).unwrap();
+    let mut baseline = AvgEngine::new(direct, bound).unwrap();
+    assert!(baseline.apply(Epoch(0), RelationId(1), &input).is_ok());
+    assert_eq!(
+        rejected.apply(Epoch(0), RelationId(1), &input),
+        Err(Error::ByteLimit)
+    );
+    assert_eq!(rejected.epoch(), Epoch(0));
+    assert!(rejected.output().is_empty());
+    assert!(
+        rejected
+            .apply(Epoch(0), RelationId(1), &vec![(make(1, 0), 1)])
+            .is_ok()
+    );
+    assert_eq!(
+        rejected.apply(Epoch(1), RelationId(1), &vec![(one, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+}

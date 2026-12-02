@@ -688,13 +688,7 @@ impl<'a> CountEngine<'a> {
         next: Epoch,
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
-        let decimal_mode = matches!(
-            match self.plan.node() {
-                Node::Project { input, .. } => input.node(),
-                node => node,
-            },
-            Node::AvgDecimal { .. }
-        );
+        let decimal_mode = matches!(self.plan.node(), Node::AvgDecimal { .. });
         let mut decimal_values: Vec<(AggregateOutput, AggregateOutput)> = Vec::new();
         if decimal_mode {
             budget.reserve(&mut decimal_values, groups.len())?;
