@@ -249,3 +249,36 @@ fn paired_reference_fails_closed_on_ambiguous_numeric_source() {
         Err(EvaluationError::UnsupportedRepresentationPlan)
     );
 }
+
+#[test]
+fn direct_join_is_explicitly_unsupported_by_representation_evaluator() {
+    let field = |id| Field {
+        id: FieldId(id),
+        name: "k".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    };
+    let left = Schema::new(vec![field(21)]).unwrap();
+    let right = Schema::new(vec![field(22)]).unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(21), left.clone()),
+        Plan::source(RelationId(22), right.clone()),
+        vec![(FieldId(21), FieldId(22))],
+    )
+    .unwrap();
+    let l = Row::new(&left, vec![Value::BigInt(7)]).unwrap();
+    let r = Row::new(&right, vec![Value::BigInt(7)]).unwrap();
+    let joined = Row::new(join.schema(), vec![Value::BigInt(7), Value::BigInt(7)]).unwrap();
+    let sources = Sources::from([
+        (RelationId(21), vec![(l, 2)]),
+        (RelationId(22), vec![(r, 3)]),
+    ]);
+    assert_eq!(
+        evaluate(&join, &sources, limits()),
+        Ok(BTreeMap::from([(joined, 6)]))
+    );
+    assert_eq!(
+        evaluate_representations(&join, &sources, limits()),
+        Err(EvaluationError::UnsupportedRepresentationPlan)
+    );
+}
