@@ -48,6 +48,10 @@ name = "avg_bigint_reference"
 test = true
 
 [[example]]
+name = "avg_sql_reference"
+test = true
+
+[[example]]
 name = "count_expression"
 test = true
 
