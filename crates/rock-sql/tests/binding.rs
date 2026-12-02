@@ -757,3 +757,24 @@ fn count_expressions_bind_but_unsupported_forms_remain_closed() {
         );
     }
 }
+
+#[test]
+fn decimal_avg_reference_does_not_expand_sql_admission() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(11),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    assert_eq!(
+        bind(
+            "SELECT AVG(amount) FROM orders",
+            "orders",
+            RelationId(7),
+            input
+        ),
+        Err(BindError::Unsupported)
+    );
+}
