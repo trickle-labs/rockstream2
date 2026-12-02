@@ -557,3 +557,61 @@ fn narrow_integer_join_references_are_rejected() {
         );
     }
 }
+
+#[test]
+fn paired_join_aggregates_preserve_projection_order_and_argument_restrictions() {
+    use rock_core::decimal::{Decimal, DecimalType};
+
+    let decimal = DecimalType::new(8, 2).unwrap();
+    let mut fields = schema(1).fields().to_vec();
+    fields[1].data_type = LogicalType::Decimal(decimal);
+    fields[1].nullable = true;
+    let s = Schema::new(fields).unwrap();
+    let relations = [Relation {
+        id: RelationId(7),
+        name: "items",
+        schema: &s,
+    }];
+    let bind = |columns: &str| {
+        bind_join(
+            &format!("SELECT {columns} FROM items a JOIN items b ON a.id = b.id GROUP BY a.id"),
+            &relations,
+        )
+    };
+    let plan = bind("SUM(b.value) AS total, a.id, COUNT(*) AS n").unwrap();
+    let make_row = |v| Row::new(&s, vec![Value::BigInt(4), v]).unwrap();
+    let sources = Sources::from([(
+        RelationId(7),
+        vec![
+            (
+                make_row(Value::Decimal(Decimal::new(decimal, 120).unwrap())),
+                2,
+            ),
+            (make_row(Value::Null), 1),
+        ],
+    )]);
+    let result = evaluate(&plan, &sources, limits()).unwrap();
+    assert_eq!(result.len(), 1);
+    let (row, weight) = result.first_key_value().unwrap();
+    let [Value::Numeric(sum), Value::BigInt(4), Value::BigInt(9)] = row.values() else {
+        panic!("unexpected aggregate projection: {row:?}")
+    };
+    assert_eq!(*weight, 1);
+    assert_eq!(sum.scale(), 2);
+    assert_eq!(sum.try_coefficient().unwrap().to_i128(), Some(720));
+    for unsupported in [
+        "COUNT(b.value), SUM(b.value)",
+        "COUNT(*), SUM(b.id)",
+        "COUNT(*), SUM(*)",
+        "COUNT(*), SUM(DISTINCT b.value)",
+        "COUNT(*), COUNT(*)",
+        "SUM(b.value), SUM(b.value)",
+        "COUNT(*), SUM(b.value), COUNT(*)",
+    ] {
+        assert_eq!(
+            bind(unsupported),
+            Err(BindError::Unsupported),
+            "{unsupported}"
+        );
+    }
+}
