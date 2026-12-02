@@ -321,6 +321,45 @@ if (len(join_count_pg) != 4 or join_count_reference != join_count_pg[:2] + join_
     raise AssertionError(f'join COUNT mismatch or wrong-column control failed: reference={join_count_reference!r}, incremental={join_count_incremental!r}, postgres={join_count_pg!r}')
 print('PostgreSQL original-SQL join COUNT reference/incremental cuts and wrong-column control passed')
 
+# Exercise the original filtered join SQL, including a wrong-side filter control.
+filtered_join_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_join_count_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+filtered_join_sql = 'SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id WHERE r.value > 1 GROUP BY l.id'
+wrong_filter_sql = 'SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id WHERE l.value > 1 GROUP BY l.id'
+filtered_join_commands = [
+    'CREATE TEMP TABLE lefts (id bigint, value bigint);',
+    'CREATE TEMP TABLE rights (id bigint, value bigint);',
+    join_count_cut(0, filtered_join_sql),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (5,0),(5,0),(NULL,77);',
+    'INSERT INTO rights VALUES (5,2),(5,2),(5,2),(5,NULL);',
+    'COMMIT;',
+    join_count_cut(1, filtered_join_sql), join_count_cut(1, wrong_filter_sql),
+    'BEGIN;',
+    'DELETE FROM lefts WHERE ctid=(SELECT ctid FROM lefts WHERE id=5 LIMIT 1);',
+    'DELETE FROM lefts WHERE id IS NULL;',
+    'INSERT INTO lefts VALUES (6,3);',
+    'DELETE FROM rights WHERE ctid IN (SELECT ctid FROM rights WHERE id=5 AND value=2 LIMIT 2);',
+    'INSERT INTO rights VALUES (6,2);',
+    'COMMIT;',
+    join_count_cut(2, filtered_join_sql),
+]
+filtered_join_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_join_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_join_cuts_match(pg, engine):
+    return len(pg) == 4 and engine == pg[:2] + pg[3:] and pg[1] != pg[2]
+if not filtered_join_cuts_match(filtered_join_pg, filtered_join_engine):
+    raise AssertionError(f'filtered join COUNT mismatch or wrong-filter control failed: engine={filtered_join_engine!r}, postgres={filtered_join_pg!r}')
+filtered_join_bad_initial = filtered_join_engine.copy()
+filtered_join_bad_initial[0] = '0|unexpected:1'
+if filtered_join_cuts_match(filtered_join_pg, filtered_join_bad_initial):
+    raise AssertionError('filtered join COUNT checker failed to detect incorrect initial output')
+print('PostgreSQL original-SQL filtered join COUNT cuts and wrong-filter control passed')
+
 # Direct-source BIGINT SUM: submit original SQL and compare complete bags.
 sum_queries = [
     'SELECT SUM(amount) AS total FROM orders',

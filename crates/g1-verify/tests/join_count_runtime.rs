@@ -712,3 +712,95 @@ fn different_key_self_join_preserves_nonnull_alias_of_asymmetric_null_rows() {
         &[(result(1), -1), (result(0), 1)]
     );
 }
+
+#[test]
+fn sql_bound_filtered_self_join_count_keeps_cross_term_and_retries() {
+    let s = schema();
+    let relations = [Relation {
+        name: "t",
+        id: RelationId(1),
+        schema: &s,
+    }];
+    assert_eq!(
+        bind_join(
+            "SELECT AVG(a.v) FROM t a JOIN t b ON a.id = b.id WHERE a.v > 1",
+            &relations
+        ),
+        Err(rock_sql::BindError::Unsupported)
+    );
+    let p = bind_join(
+        "SELECT a.id, COUNT(*) FROM t a JOIN t b ON a.id = b.id WHERE a.v > 1 GROUP BY a.id",
+        &relations,
+    )
+    .unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let yes = row(&s, Some(1), Some(2));
+    let no = row(&s, Some(1), Some(0));
+    let out = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(6)]).unwrap();
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(yes.clone(), 2), (no.clone(), 1)])
+            .unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(no.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    let next = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(yes, -1)]).unwrap(),
+        &[(out, -1), (next, 1)]
+    );
+}
+
+#[test]
+fn filtered_join_count_dropped_keys_consolidate_and_reject_late() {
+    let s = schema();
+    let relations = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let p = bind_join(
+        "SELECT COUNT(*) FROM l JOIN r ON l.id = r.id WHERE r.v > 1 GROUP BY l.id",
+        &relations,
+    )
+    .unwrap();
+    let mut bound = limits();
+    bound.output_rows = 1;
+    let mut e = JoinCountEngine::new(&p, bound).unwrap();
+    let a = row(&s, Some(1), Some(2));
+    let b = row(&s, Some(2), Some(2));
+    let out = Row::new(p.schema(), vec![Value::BigInt(1)]).unwrap();
+    assert!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1), (b.clone(), 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(a.clone(), 1)]).unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![], &vec![(b, 1)]).unwrap(),
+        &[(out.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(3), &vec![(a.clone(), 1)], &vec![]),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(3));
+    assert_eq!(e.output(), &[(out.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(3), &vec![(a, -1)], &vec![]).unwrap(),
+        &[(out, -1)]
+    );
+}
