@@ -92,13 +92,13 @@ print('PostgreSQL W1-G complete-cut comparisons passed')
 join_sum_query = 'SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
 join_sum_wrong = 'SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
 def join_sum_cut(label, query):
-    return f"SELECT '{label}|' || COALESCE(string_agg(g::text || ':' || (total * 100)::bigint::text, ',' ORDER BY g), '') FROM ({query}) AS q;"
+    return f"SELECT '{label}|' || COALESCE(string_agg(g::text || ':' || COALESCE((total * 100)::bigint::text, 'NULL'), ',' ORDER BY g), '') FROM ({query}) AS q;"
 join_sum_commands = [
     'CREATE TEMP TABLE left_items (k bigint, g bigint);',
     'CREATE TEMP TABLE right_items (k bigint, amount numeric(18,2), other numeric(18,2));',
     join_sum_cut('0', join_sum_query),
-    'INSERT INTO left_items VALUES (1,10),(1,10),(2,20);',
-    'INSERT INTO right_items VALUES (1,2.50,9.00),(1,NULL,8.00),(2,5.00,7.00);',
+    'INSERT INTO left_items VALUES (1,10),(1,10),(2,20),(3,40);',
+    'INSERT INTO right_items VALUES (1,2.50,9.00),(1,NULL,8.00),(2,5.00,7.00),(3,NULL,6.00);',
     join_sum_cut('1', join_sum_query), join_sum_cut('wrong', join_sum_wrong),
     'UPDATE left_items SET g=30 WHERE k=1;',
     'UPDATE right_items SET amount=-1.25 WHERE k=1 AND amount IS NOT NULL;',

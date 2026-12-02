@@ -54,15 +54,21 @@ fn cuts() -> Vec<String> {
     };
     let (a, b, c, d) = (l(1, 10), l(2, 20), r(1, Some(250), 900), r(1, None, 800));
     let e = r(2, Some(500), 700);
+    let all_null = r(3, None, 600);
     let histories = [
         (vec![], vec![]),
         (
-            vec![(a, 2), (b.clone(), 1)],
-            vec![(c, 1), (d.clone(), 1), (e.clone(), 1)],
+            vec![(a, 2), (b.clone(), 1), (l(3, 40), 1)],
+            vec![
+                (c, 1),
+                (d.clone(), 1),
+                (e.clone(), 1),
+                (all_null.clone(), 1),
+            ],
         ),
         (
-            vec![(l(1, 30), 2), (b, 1)],
-            vec![(r(1, Some(-125), 900), 1), (d, 1), (e, 1)],
+            vec![(l(1, 30), 2), (b, 1), (l(3, 40), 1)],
+            vec![(r(1, Some(-125), 900), 1), (d, 1), (e, 1), (all_null, 1)],
         ),
         (vec![], vec![]),
     ];
@@ -84,14 +90,23 @@ fn cuts() -> Vec<String> {
                 .iter()
                 .map(|(row, weight)| {
                     assert_eq!(*weight, 1);
-                    let [Value::BigInt(group), Value::Numeric(value)] = row.values() else {
-                        panic!("group and numeric SUM")
+                    let [Value::BigInt(group), value] = row.values() else {
+                        panic!("group and SUM")
                     };
-                    assert_eq!(value.scale(), 2);
-                    format!(
-                        "{group}:{}",
-                        value.try_coefficient().unwrap().to_i128().unwrap()
-                    )
+                    let total = match value {
+                        Value::Null => "NULL".to_owned(),
+                        Value::Numeric(value) => {
+                            assert_eq!(value.scale(), 2);
+                            value
+                                .try_coefficient()
+                                .unwrap()
+                                .to_i128()
+                                .unwrap()
+                                .to_string()
+                        }
+                        _ => panic!("numeric SUM"),
+                    };
+                    format!("{group}:{total}")
                 })
                 .collect::<Vec<_>>()
                 .join(",");
@@ -110,7 +125,12 @@ mod tests {
     fn raw_cuts() {
         assert_eq!(
             super::cuts(),
-            ["0|", "1|10:500,20:500", "2|20:500,30:-250", "3|"]
+            [
+                "0|",
+                "1|10:500,20:500,40:NULL",
+                "2|20:500,30:-250,40:NULL",
+                "3|"
+            ]
         );
     }
 }
