@@ -22,8 +22,7 @@ impl<'a> JoinCountEngine<'a> {
         let Node::InnerJoin { left, right, .. } = input.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        if matches!(left.node(), Node::Filter { .. }) || matches!(right.node(), Node::Filter { .. })
-        {
+        if crate::join::input_filter(left).is_some() || crate::join::input_filter(right).is_some() {
             return Err(Error::UnsupportedPlan);
         }
         let join = JoinEngine::new(input, limits)?;
