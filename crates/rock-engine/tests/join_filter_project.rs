@@ -1,0 +1,291 @@
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_engine::{Error, JoinCountEngine, JoinEngine, Limits};
+use std::collections::BTreeMap;
+
+fn schema(first: u64) -> Schema {
+    Schema::new(
+        [first, first + 1]
+            .into_iter()
+            .map(|n| Field {
+                id: FieldId(n),
+                name: format!("f{n}"),
+                data_type: LogicalType::BigInt,
+                nullable: true,
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+fn row(s: &Schema, key: i64, value: Option<i64>) -> Row {
+    Row::new(
+        s,
+        vec![Value::BigInt(key), value.map_or(Value::Null, Value::BigInt)],
+    )
+    .unwrap()
+}
+fn lit(n: i64) -> Expr {
+    Expr::Literal {
+        value: Value::BigInt(n),
+        data_type: LogicalType::BigInt,
+    }
+}
+fn rename(input: Plan, before: u64, after: u64) -> Plan {
+    Plan::project(
+        input,
+        (0..2)
+            .map(|n| Projection {
+                id: FieldId(after + n),
+                name: format!("p{n}"),
+                expr: Expr::Column(FieldId(before + n)),
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+fn filter(input: Plan, field: u64, offset: i64) -> Plan {
+    Plan::filter(
+        input,
+        Expr::Greater(
+            Box::new(Expr::Add(
+                Box::new(Expr::Column(FieldId(field))),
+                Box::new(lit(offset)),
+            )),
+            Box::new(lit(0)),
+        ),
+    )
+    .unwrap()
+}
+fn plan() -> Plan {
+    let left = filter(rename(Plan::source(RelationId(1), schema(1)), 1, 11), 12, 1);
+    let right = rename(filter(Plan::source(RelationId(2), schema(3)), 4, 0), 3, 13);
+    Plan::inner_join(left, right, vec![(FieldId(11), FieldId(13))]).unwrap()
+}
+fn limits() -> Limits {
+    Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 10_000_000,
+        work: 100_000_000,
+    }
+}
+fn add(bag: &mut BTreeMap<Row, i64>, changes: &[(Row, i64)]) {
+    for (r, w) in changes {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, w| *w != 0);
+}
+#[test]
+fn both_filter_projection_orders_preserve_mapping_and_epoch_cuts() {
+    let p = plan();
+    let (ls, rs) = (schema(1), schema(3));
+    let (a, excluded, null) = (
+        row(&ls, 1, Some(2)),
+        row(&ls, 1, Some(-2)),
+        row(&ls, 1, None),
+    );
+    let (b, no) = (row(&rs, 1, Some(3)), row(&rs, 1, Some(-1)));
+    let expected_row = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(2),
+            Value::BigInt(1),
+            Value::BigInt(3),
+        ],
+    )
+    .unwrap();
+    let cuts = [
+        (
+            vec![(a.clone(), 2), (excluded.clone(), 1), (null.clone(), 1)],
+            vec![(b.clone(), 3), (no.clone(), 1)],
+            6,
+        ),
+        (
+            vec![(a.clone(), -1), (excluded.clone(), -1)],
+            vec![(b.clone(), -1), (no, -1)],
+            2,
+        ),
+        (vec![(a, -1), (null, -1)], vec![(b, -2)], 0),
+    ];
+    let (mut left, mut right, mut actual) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    for (epoch, (lc, rc, weight)) in cuts.into_iter().enumerate() {
+        add(&mut actual, e.apply(Epoch(epoch as u64), &lc, &rc).unwrap());
+        add(&mut left, &lc);
+        add(&mut right, &rc);
+        let sources = Sources::from([
+            (
+                RelationId(1),
+                left.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+            ),
+            (
+                RelationId(2),
+                right.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+            ),
+        ]);
+        let expected = if weight == 0 {
+            BTreeMap::new()
+        } else {
+            BTreeMap::from([(expected_row.clone(), weight)])
+        };
+        assert_eq!(actual, expected);
+        assert_eq!(
+            evaluate(
+                &p,
+                &sources,
+                ReferenceLimits {
+                    rows: 10_000,
+                    bytes: 10_000_000,
+                    work: 100_000_000
+                }
+            )
+            .unwrap(),
+            expected
+        );
+    }
+    assert_eq!(
+        e.apply(Epoch(3), &vec![(excluded, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(3));
+    assert!(e.apply(Epoch(3), &vec![], &vec![]).unwrap().is_empty());
+}
+#[test]
+fn predicate_and_downstream_errors_are_atomic() {
+    let join = plan();
+    let p = Plan::project(
+        join,
+        vec![Projection {
+            id: FieldId(20),
+            name: "v".into(),
+            expr: Expr::Add(Box::new(Expr::Column(FieldId(14))), Box::new(lit(i64::MAX))),
+        }],
+    )
+    .unwrap();
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    let bad = row(&schema(1), 99, Some(i64::MAX));
+    let left = row(&schema(1), 1, Some(1));
+    let right = row(&schema(3), 1, Some(1));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(bad, 1)], &vec![(right.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(left.clone(), 1)], &vec![(right, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert!(
+        e.apply(Epoch(0), &vec![(left.clone(), 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        e.apply(Epoch(1), &vec![(left, -1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+#[test]
+fn unsupported_shapes_and_count_composition_stay_rejected() {
+    let joined = plan();
+    let count = Plan::count(joined, vec![], None, FieldId(19), "n".into()).unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&count, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let original = Plan::source(RelationId(1), schema(1));
+    let bad_project = Plan::project(
+        filter(original, 2, 0),
+        vec![Projection {
+            id: FieldId(11),
+            name: "only".into(),
+            expr: Expr::Column(FieldId(1)),
+        }],
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        bad_project,
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(11), FieldId(3))],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinEngine::new(&join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn composed_input_limits_and_rejections_are_atomic() {
+    let p = plan();
+    let mut small = limits();
+    small.state_rows = 1;
+    let mut e = JoinEngine::new(&p, small).unwrap();
+    let a = row(&schema(1), 1, Some(-2));
+    let b = row(&schema(3), 1, Some(1));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b, 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        e.apply(Epoch(1), &vec![(a, -1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut low = limits();
+    low.bytes = 1;
+    assert!(matches!(JoinEngine::new(&p, low), Err(Error::ByteLimit)));
+}
+
+#[test]
+fn nested_input_filter_is_rejected_for_count_and_self_join() {
+    let source = Plan::source(RelationId(1), schema(1));
+    let renamed = rename(filter(source.clone(), 2, 0), 1, 11);
+    let self_join = Plan::inner_join(source, renamed, vec![(FieldId(1), FieldId(11))]).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&self_join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let source = Plan::source(RelationId(1), schema(1));
+    let renamed = filter(rename(source.clone(), 1, 11), 12, 0);
+    let self_join = Plan::inner_join(source, renamed, vec![(FieldId(1), FieldId(11))]).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&self_join, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let renamed = rename(filter(Plan::source(RelationId(2), schema(3)), 4, 0), 3, 13);
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), schema(1)),
+        renamed,
+        vec![(FieldId(1), FieldId(13))],
+    )
+    .unwrap();
+    let count = Plan::count(join, vec![], None, FieldId(19), "n".into()).unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&count, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let filtered = filter(rename(Plan::source(RelationId(1), schema(1)), 1, 11), 12, 0);
+    let join = Plan::inner_join(
+        filtered,
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(11), FieldId(3))],
+    )
+    .unwrap();
+    let count = Plan::count(join, vec![], None, FieldId(19), "n".into()).unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&count, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
