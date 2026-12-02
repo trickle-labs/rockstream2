@@ -300,3 +300,74 @@ fn projected_null_collisions_exceed_two_source_weights_without_narrowing() {
         BTreeMap::from([(zero, -1), (two, 1)])
     );
 }
+
+#[test]
+fn fallible_count_expression_respects_source_filter_and_retries() {
+    let s = schema(1, true);
+    let source = Plan::source(RelationId(1), s.clone());
+    let active = Plan::filter(
+        source,
+        Expr::Greater(
+            Box::new(Expr::Column(FieldId(1))),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        ),
+    )
+    .unwrap();
+    let union = Plan::union_all(active.clone(), active).unwrap();
+    let expr = Expr::Add(
+        Box::new(Expr::Column(FieldId(2))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let plan = Plan::count(union, vec![], Some(expr), FieldId(3), "count".into()).unwrap();
+    let mut e = UnionCountEngine::new(&plan, limits()).unwrap();
+    let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
+    let two = Row::new(plan.schema(), vec![Value::BigInt(2)]).unwrap();
+    let four = Row::new(plan.schema(), vec![Value::BigInt(4)]).unwrap();
+    assert_eq!(bag(e.output()), BTreeMap::from([(zero.clone(), 1)]));
+    let excluded = row(&s, -1, Some(i64::MAX));
+    let null = row(&s, 1, None);
+    let valid = row(&s, 2, Some(1));
+    assert_eq!(
+        bag(e
+            .apply_sources(
+                Epoch(0),
+                &[(
+                    RelationId(1),
+                    &vec![(excluded.clone(), 1), (null, 1), (valid, 1)]
+                )]
+            )
+            .unwrap()),
+        BTreeMap::from([(zero, -1), (two.clone(), 1)])
+    );
+    let invalid = row(&s, 3, Some(i64::MAX));
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &vec![(invalid, 1)])]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        bag(e.output()),
+        BTreeMap::from([
+            (Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap(), -1),
+            (two.clone(), 1)
+        ])
+    );
+    // An excluded row remains physically validated after the failed epoch.
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &vec![(excluded, -2)])]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let retry = row(&s, 3, Some(6));
+    assert_eq!(
+        bag(e
+            .apply_sources(Epoch(1), &[(RelationId(1), &vec![(retry, 1)])])
+            .unwrap()),
+        BTreeMap::from([(two, -1), (four, 1)])
+    );
+}

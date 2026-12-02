@@ -163,4 +163,89 @@ mod tests {
             Err(Error::WorkLimit)
         ));
     }
+    #[test]
+    fn reducer_budget_failures_after_source_preparation_are_atomic() {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let source = Plan::source(RelationId(1), schema.clone());
+        let union = Plan::union_all(source.clone(), source).unwrap();
+        let plan = Plan::count(union, vec![FieldId(1)], None, FieldId(2), "n".into()).unwrap();
+        let bounds = Limits {
+            input_rows: 4,
+            state_rows: 8,
+            output_rows: 4,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        };
+        let row = |v| Row::new(&schema, vec![rock_core::Value::BigInt(v)]).unwrap();
+        for byte_limit in [false, true] {
+            let mut e = UnionCountEngine::new(&plan, bounds).unwrap();
+            let a = row(1);
+            let b = row(2);
+            e.apply_sources(Epoch(0), &[(RelationId(1), &vec![(a.clone(), 1)])])
+                .unwrap();
+            let old_output = e.output().to_vec();
+            let changes = vec![(b.clone(), 1)];
+            let batches = [(RelationId(1), &changes)];
+            let prepare = |e: &UnionCountEngine<'_>| -> Result<(SourceEpoch, Budget), Error> {
+                let (mut produced, mut budget) = e.source.prepare_sources(Epoch(1), &batches)?;
+                consolidate(&mut produced.delta, &mut budget)?;
+                budget.work(
+                    produced
+                        .delta
+                        .capacity()
+                        .checked_mul(size_of::<crate::Change>())
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+                for item in &produced.delta {
+                    budget.work(
+                        item.row
+                            .values()
+                            .len()
+                            .checked_add(1)
+                            .ok_or(Error::WorkLimit)?,
+                    )?;
+                }
+                Ok((produced, budget))
+            };
+            let (produced, mut budget) = prepare(&e).unwrap();
+            let consumed_work = bounds.work - budget.remaining_work;
+            let consumed_bytes = bounds.bytes - budget.remaining_bytes;
+            assert!(
+                e.count
+                    .prepare_contribution_epoch(Epoch(1), &produced.delta, e.input, &mut budget)
+                    .is_ok()
+            );
+            if byte_limit {
+                e.source.limits.bytes = consumed_bytes;
+            } else {
+                e.source.limits.work = consumed_work;
+            }
+            let (produced, mut budget) = prepare(&e).unwrap();
+            let expected = if byte_limit {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            };
+            assert!(
+                matches!(e.count.prepare_contribution_epoch(Epoch(1), &produced.delta, e.input, &mut budget), Err(ref err) if *err == expected)
+            );
+            assert_eq!(e.apply_sources(Epoch(1), &batches), Err(expected));
+            assert_eq!(e.epoch(), Epoch(1));
+            assert_eq!(e.output(), old_output);
+            e.source.limits = bounds;
+            let delta = e.apply_sources(Epoch(1), &batches).unwrap();
+            let expected = Row::new(
+                plan.schema(),
+                vec![rock_core::Value::BigInt(2), rock_core::Value::BigInt(2)],
+            )
+            .unwrap();
+            assert_eq!(delta, &[(expected, 1)]);
+        }
+    }
 }
