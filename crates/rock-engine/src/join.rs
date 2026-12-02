@@ -73,6 +73,7 @@ pub struct JoinEngine<'a> {
     state_bytes: usize,
     pub(super) plan_bytes: usize,
     pub(super) plan_work: usize,
+    pub(super) has_computed_key: bool,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
@@ -122,6 +123,7 @@ impl<'a> JoinEngine<'a> {
         let (right_id, right_schema) = source(right, &mut budget)?;
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
+        let mut computed_key = false;
         budget.reserve(&mut left_keys, keys.len())?;
         budget.reserve(&mut right_keys, keys.len())?;
         for &(l, r) in keys {
@@ -134,11 +136,37 @@ impl<'a> JoinEngine<'a> {
             )?;
             let left_key = field_index(left.schema(), l);
             let right_key = field_index(right.schema(), r);
-            if left_key >= left_schema.fields().len() || right_key >= right_schema.fields().len() {
+            if !key_admitted(left, left_key, left_schema, &mut budget)?
+                || !key_admitted(right, right_key, right_schema, &mut budget)?
+            {
                 return Err(Error::UnsupportedPlan);
             }
+            computed_key |=
+                left_key >= left_schema.fields().len() || right_key >= right_schema.fields().len();
             left_keys.push(left_key);
             right_keys.push(right_key);
+        }
+        if computed_key {
+            budget.work(2)?;
+            if input_filter(left).is_some() || input_filter(right).is_some() {
+                return Err(Error::UnsupportedPlan);
+            }
+            budget.work(
+                left.schema()
+                    .fields()
+                    .len()
+                    .checked_add(right.schema().fields().len())
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            if left
+                .schema()
+                .fields()
+                .iter()
+                .chain(right.schema().fields())
+                .any(|field| field.data_type == rock_core::LogicalType::Numeric)
+            {
+                return Err(Error::UnsupportedPlan);
+            }
         }
         // Both aliases must observe the same source schema. Different key
         // positions use two independently bounded arrangements.
@@ -172,6 +200,7 @@ impl<'a> JoinEngine<'a> {
             state_bytes: 0,
             plan_bytes: limits.bytes - budget.remaining_bytes,
             plan_work: limits.work - budget.remaining_work,
+            has_computed_key: computed_key,
             output: Vec::new(),
             output_bytes: 0,
         })
@@ -291,7 +320,22 @@ impl<'a> JoinEngine<'a> {
                 budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
             }
         }
-        let l = prepare(left, self.left_schema, &self.left_keys, &self.left, budget)?;
+        let Node::InnerJoin {
+            left: left_plan,
+            right: right_plan,
+            ..
+        } = self.join.node()
+        else {
+            unreachable!()
+        };
+        let l = prepare(
+            left,
+            self.left_schema,
+            &self.left_keys,
+            Some(left_plan),
+            &self.left,
+            budget,
+        )?;
         let prepared_right = if self_join {
             Vec::new()
         } else {
@@ -299,6 +343,7 @@ impl<'a> JoinEngine<'a> {
                 right,
                 self.right_schema,
                 &self.right_keys,
+                Some(right_plan),
                 &self.right,
                 budget,
             )?
@@ -644,6 +689,43 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
         .position(|f| f.id == id)
         .expect("validated key")
 }
+
+// Expressions without Add are semantically total for validated inputs.
+// Fallible computed keys need an independent source-identity validation path.
+fn key_admitted(
+    plan: &Plan,
+    index: usize,
+    source: &Schema,
+    budget: &mut Budget,
+) -> Result<bool, Error> {
+    if index < source.fields().len() {
+        return Ok(true);
+    }
+    let Node::Project { input, expressions } = plan.node() else {
+        return Ok(false);
+    };
+    if !matches!(input.node(), Node::Source(_)) {
+        return Ok(false);
+    }
+    match expressions.get(index) {
+        Some(projection) => total_key(&projection.expr, budget, 0),
+        None => Ok(false),
+    }
+}
+
+fn total_key(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<bool, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
+    budget.work(1)?;
+    match expr {
+        Expr::Column(_) | Expr::Literal { .. } => Ok(true),
+        Expr::Equal(left, right) | Expr::Greater(left, right) => {
+            Ok(total_key(left, budget, depth + 1)? && total_key(right, budget, depth + 1)?)
+        }
+        Expr::Add(..) => Ok(false),
+    }
+}
 fn has_null(key: &Key) -> bool {
     key.contains(&Value::Null)
 }
@@ -699,6 +781,7 @@ pub(super) fn prepare(
     batch: &[(Row, i64)],
     schema: &Schema,
     indices: &[usize],
+    key_plan: Option<&Plan>,
     state: &Arrangement,
     budget: &mut Budget,
 ) -> Result<Vec<Prepared>, Error> {
@@ -727,7 +810,21 @@ pub(super) fn prepare(
         let mut key = Vec::new();
         budget.reserve(&mut key, indices.len())?;
         for &index in indices {
-            key.push(clone_value(&c.row.values()[index], budget)?);
+            if let Some(value) = c.row.values().get(index) {
+                key.push(clone_value(value, budget)?);
+            } else {
+                let plan = key_plan.expect("validated key plan");
+                let Node::Project { input, expressions } = plan.node() else {
+                    unreachable!("validated computed key")
+                };
+                key.push(expression(
+                    &expressions[index].expr,
+                    input.schema(),
+                    &c.row,
+                    budget,
+                    0,
+                )?);
+            }
         }
         charge_probe(budget, &key, &c.row)?;
         let stored = state.get(&key).and_then(|b| b.get(&c.row));
