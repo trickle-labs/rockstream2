@@ -19,9 +19,14 @@ impl<'a> JoinCountEngine<'a> {
         let Node::Count { input, .. } = count_plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        let Node::InnerJoin { .. } = input.node() else {
+        let Node::InnerJoin { left, right, .. } = input.node() else {
             return Err(Error::UnsupportedPlan);
         };
+        if crate::join::input_filter_and_project(left)
+            || crate::join::input_filter_and_project(right)
+        {
+            return Err(Error::UnsupportedPlan);
+        }
         let join = JoinEngine::new(input, limits)?;
         // Join plan backing remains resident while COUNT is constructed.
         let count_limits = Limits {

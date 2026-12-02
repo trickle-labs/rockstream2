@@ -140,6 +140,11 @@ impl<'a> JoinEngine<'a> {
         if left_id == right_id && left_schema != right_schema {
             return Err(Error::UnsupportedPlan);
         }
+        if left_id == right_id
+            && (input_filter_and_project(left) || input_filter_and_project(right))
+        {
+            return Err(Error::UnsupportedPlan);
+        }
         inspect_composed_plan(join, &mut budget)?;
         budget.bytes(
             keys.capacity()
@@ -306,7 +311,7 @@ impl<'a> JoinEngine<'a> {
         };
         // Validate predicates even when a row has no matching opposite key.
         for (prepared, plan) in [(&l, left_plan.as_ref()), (r, right_plan.as_ref())] {
-            if matches!(plan.node(), Node::Filter { .. }) {
+            if input_filter(plan).is_some() {
                 for item in prepared {
                     input_passes(plan, &item.row, budget)?;
                 }
@@ -534,18 +539,26 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
     match plan.node() {
         Node::Source(id) => Ok((*id, plan.schema())),
         Node::Filter { input, predicate } => {
-            let Node::Source(id) = input.node() else {
+            if !matches!(input.node(), Node::Source(_) | Node::Project { .. }) {
                 return Err(Error::UnsupportedPlan);
-            };
+            }
+            if let Node::Project { input: source, .. } = input.node()
+                && !matches!(source.node(), Node::Source(_))
+            {
+                return Err(Error::UnsupportedPlan);
+            }
             inspect_expr(predicate, budget, 0)?;
-            inspect_composed_plan(input, budget)?;
-            Ok((*id, input.schema()))
+            source(input, budget)
         }
         Node::Project { input, expressions } => {
-            let Node::Source(id) = input.node() else {
+            if !matches!(input.node(), Node::Source(_) | Node::Filter { .. }) {
                 return Err(Error::UnsupportedPlan);
-            };
-            inspect_composed_plan(input, budget)?;
+            }
+            if let Node::Filter { input: source, .. } = input.node()
+                && !matches!(source.node(), Node::Source(_))
+            {
+                return Err(Error::UnsupportedPlan);
+            }
             budget.bytes(
                 expressions
                     .capacity()
@@ -562,14 +575,34 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
                     return Err(Error::UnsupportedPlan);
                 }
             }
-            Ok((*id, input.schema()))
+            source(input, budget)
         }
         _ => Err(Error::UnsupportedPlan),
     }
 }
 
-fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
+pub(super) fn input_filter_and_project(plan: &Plan) -> bool {
+    match plan.node() {
+        Node::Project { input, .. } => matches!(input.node(), Node::Filter { .. }),
+        Node::Filter { input, .. } => matches!(input.node(), Node::Project { .. }),
+        _ => false,
+    }
+}
+
+pub(super) fn input_filter(plan: &Plan) -> Option<(&Plan, &Expr)> {
+    let plan = match plan.node() {
+        Node::Project { input, .. } => input.as_ref(),
+        _ => plan,
+    };
     if let Node::Filter { input, predicate } = plan.node() {
+        Some((input, predicate))
+    } else {
+        None
+    }
+}
+
+fn input_passes(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<bool, Error> {
+    if let Some((input, predicate)) = input_filter(plan) {
         budget.work(1)?;
         Ok(expression(predicate, input.schema(), row, budget, 0)? == Value::Boolean(true))
     } else {
