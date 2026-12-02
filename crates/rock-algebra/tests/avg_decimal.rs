@@ -208,6 +208,28 @@ fn rejects_wrong_type_and_nested_filter() {
 }
 
 #[test]
+fn direct_join_is_admitted_for_sum_but_rejected_for_decimal_avg() {
+    let ty = DecimalType::new(3, 2).unwrap();
+    let left = Plan::source(RelationId(1), schema(ty));
+    let right = Plan::source(
+        RelationId(2),
+        Schema::new(vec![Field {
+            id: FieldId(4),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        }])
+        .unwrap(),
+    );
+    let joined = Plan::inner_join(left, right, vec![(FieldId(1), FieldId(4))]).unwrap();
+    assert!(Plan::sum_decimal(joined.clone(), vec![], FieldId(2), FieldId(5), "s".into()).is_ok());
+    assert_eq!(
+        Plan::avg_decimal(joined, vec![], FieldId(2), FieldId(5), "a".into()),
+        Err(PlanError::WrongExpressionType)
+    );
+}
+
+#[test]
 fn finalization_admission_and_filter() {
     use rock_algebra::Expr;
     let ty = DecimalType::new(3, 2).unwrap();
