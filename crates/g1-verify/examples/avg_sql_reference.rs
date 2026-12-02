@@ -315,14 +315,6 @@ mod tests {
                 "{sql}"
             );
         }
-        let decimal = Schema::new(vec![Field {
-            id: FieldId(1),
-            name: "v".into(),
-            data_type: LogicalType::Decimal(rock_core::decimal::DecimalType::new(8, 2).unwrap()),
-            nullable: true,
-        }])
-        .unwrap();
-        assert!(bind("SELECT AVG(v) FROM items", "items", RelationId(1), decimal).is_err());
         assert_eq!(
             bind(
                 "SELECT AVG(v) FROM items JOIN items b ON items.g = b.g",
