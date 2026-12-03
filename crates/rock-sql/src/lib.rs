@@ -454,7 +454,7 @@ fn bind_aggregate(
             {
                 count_star = true;
             }
-            if is_sum_name(function)? {
+            if is_sum_name(function).unwrap_or(false) {
                 // Selection is speculative: the normal projection pass must
                 // report any error in SQL order, including errors before SUM.
                 let argument = aggregate_argument(function, plan.schema(), resolve, false)

@@ -141,6 +141,16 @@ fn missing_aggregate_arguments_follow_select_order() {
             "{q}"
         );
     }
+    let overlong = "a".repeat(64);
+    let sql =
+        format!("SELECT COUNT(r.first_missing), \"{overlong}\"(r.k) FROM l JOIN r ON l.k=r.k");
+    assert_eq!(
+        bind_join(&sql, &rel),
+        Err(BindError::UnknownField("first_missing".into()))
+    );
+    let sql =
+        format!("SELECT \"{overlong}\"(r.k), COUNT(r.first_missing) FROM l JOIN r ON l.k=r.k");
+    assert_eq!(bind_join(&sql, &rel), Err(BindError::Unsupported));
     assert_eq!(
         bind_join(
             "SELECT COUNT(DISTINCT r.i), SUM(r.second_missing) FROM l JOIN r ON l.k=r.k",
