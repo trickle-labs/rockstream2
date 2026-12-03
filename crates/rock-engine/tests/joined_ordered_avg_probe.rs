@@ -477,6 +477,25 @@ fn simultaneous_wide_cross_terms_cancel_and_invalid_sources_retry() {
         .unwrap();
     assert_eq!(out.len(), 2);
     assert!(out.iter().any(|(r,w)| w == 1 && matches!(r.values(),[Value::BigInt(0),Value::Numeric(v)] if v.scale()==20 && v.to_string()=="1.00000000000000000000")));
+    assert!(
+        out.iter()
+            .any(|(r, w)| w == -1 && matches!(r.values(), [Value::BigInt(0), Value::Null]))
+    );
+    let initial_reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([
+            (RelationId(1), vec![(a.clone(), 1)]),
+            (RelationId(2), vec![(b.clone(), i64::MAX)]),
+        ]),
+        refs(),
+    )
+    .unwrap();
+    assert_eq!(initial_reference.len(), 1);
+    let (r, w) = initial_reference.first_key_value().unwrap();
+    assert_eq!(*w, 1);
+    assert!(
+        matches!(r.values(),[Value::BigInt(0),Value::Numeric(v)] if v.scale()==20 && v.to_string()=="1.00000000000000000000")
+    );
     let before = e
         .output()
         .iter()
@@ -526,8 +545,9 @@ fn simultaneous_wide_cross_terms_cancel_and_invalid_sources_retry() {
     .unwrap();
     let (r, w) = reference.first_key_value().unwrap();
     assert_eq!(*w, 1);
+    assert_eq!(reference.len(), 1);
     assert!(
-        matches!(r.values(),[Value::BigInt(0),Value::Numeric(v)] if v.to_string()=="1.00000000000000000000")
+        matches!(r.values(),[Value::BigInt(0),Value::Numeric(v)] if v.scale()==20 && v.to_string()=="1.00000000000000000000")
     );
     let out = e
         .apply(Epoch(2), &vec![(a, -i64::MAX)], &vec![(b, -1)])
