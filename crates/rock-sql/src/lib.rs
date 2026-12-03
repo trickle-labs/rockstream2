@@ -1,6 +1,6 @@
 //! Explicit-schema SQL binding into the typed relational algebra.
 
-use rock_algebra::{Expr, Node, Plan, PlanError, Projection};
+use rock_algebra::{AggregateSlot, Expr, Node, Plan, PlanError, Projection};
 use rock_core::{FieldId, LogicalType, RelationId, Schema, Value};
 use sqlparser::ast::{
     BinaryOperator, CastKind, DataType, ExactNumberInfo, Expr as SqlExpr, Function, FunctionArg,
@@ -424,6 +424,90 @@ fn bind_aggregate(
             return Err(BindError::Unsupported);
         }
         group_ids.push(id);
+    }
+    let functions = projection
+        .iter()
+        .filter(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                matches!(unnest(expr), SqlExpr::Function(_))
+            }
+            _ => false,
+        })
+        .count();
+    if direct_source
+        && functions >= 2
+        && (matches!(plan.node(), Node::Source(_))
+            || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_))))
+    {
+        if functions > 3 {
+            return Err(BindError::Unsupported);
+        }
+        let mut ids = (0..=group_ids.len() + functions)
+            .map(|n| FieldId(n as u64))
+            .filter(|id| !group_ids.contains(id));
+        let mut slots = Vec::new();
+        let mut selected = Vec::new();
+        for (index, item) in projection.iter().enumerate() {
+            let (expr, name) = match item {
+                SelectItem::UnnamedExpr(expr) => (expr, output_name(expr)?),
+                SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
+                _ => return Err(BindError::Unsupported),
+            };
+            let bound = match unnest(expr) {
+                SqlExpr::Function(function) => {
+                    let id = ids.next().ok_or(BindError::ResourceLimit)?;
+                    let arg = aggregate_argument(function, plan.schema(), resolve, false)?;
+                    let slot = if is_count_name(function)? {
+                        match arg {
+                            None => AggregateSlot::CountStar {
+                                id,
+                                name: name.clone(),
+                            },
+                            Some(Expr::Column(field)) => AggregateSlot::Count {
+                                field,
+                                id,
+                                name: name.clone(),
+                            },
+                            _ => return Err(BindError::Unsupported),
+                        }
+                    } else if is_sum_name(function)? {
+                        match arg {
+                            Some(Expr::Column(field))
+                                if plan.schema().fields().iter().any(|f| {
+                                    f.id == field && matches!(f.data_type, LogicalType::Decimal(_))
+                                }) =>
+                            {
+                                AggregateSlot::SumDecimal {
+                                    field,
+                                    id,
+                                    name: name.clone(),
+                                }
+                            }
+                            _ => return Err(BindError::Unsupported),
+                        }
+                    } else {
+                        return Err(BindError::Unsupported);
+                    };
+                    slots.push(slot);
+                    Expr::Column(id)
+                }
+                _ => {
+                    let (expr, _) = resolve(expr, plan.schema())?;
+                    match expr {
+                        Expr::Column(id) if group_ids.contains(&id) => Expr::Column(id),
+                        _ => return Err(BindError::Unsupported),
+                    }
+                }
+            };
+            selected.push(Projection {
+                id: FieldId(index as u64),
+                name,
+                expr: bound,
+            });
+        }
+        let aggregate =
+            Plan::ordered_aggregates(plan, group_ids, slots).map_err(BindError::InvalidPlan)?;
+        return Plan::project(aggregate, selected).map_err(BindError::InvalidPlan);
     }
     let mut available_ids = (0..=group_ids.len() + 1)
         .map(|n| FieldId(n as u64))
