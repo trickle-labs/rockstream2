@@ -95,7 +95,7 @@ fn filtered_nested_join_count_late_overflow_and_retry() {
             &p,
             &Sources::from([
                 (RelationId(1), vec![(l.clone(), i64::MAX)]),
-                (RelationId(2), vec![(r, 1)])
+                (RelationId(2), vec![(r.clone(), 1)])
             ]),
             reference
         )
@@ -119,9 +119,33 @@ fn filtered_nested_join_count_late_overflow_and_retry() {
     );
     assert_eq!(e.epoch(), Epoch(2));
     assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (
+                    RelationId(1),
+                    vec![(l.clone(), i64::MAX - 1), (other.clone(), 1)]
+                ),
+                (RelationId(2), vec![(r.clone(), 1)])
+            ]),
+            reference
+        )
+        .unwrap(),
+        BTreeMap::from([(value(i64::MAX), 1)])
+    );
+    assert_eq!(
         e.apply(Epoch(2), &vec![(l, -(i64::MAX - 1)), (other, -1)], &vec![])
             .unwrap(),
         &[(value(i64::MAX), -1), (value(0), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![(r, 1)])]),
+            reference
+        )
+        .unwrap(),
+        BTreeMap::from([(value(0), 1)])
     );
 }
 
@@ -171,9 +195,9 @@ fn nested_filter_and_opposite_fallible_key_keep_masking_and_atomicity() {
         let excluded = row(&nested_schema, 0, Some(i64::MAX));
         let zero = row(&other_schema, 7, Some(-1));
         let (l, r) = if nested_left {
-            (vec![(excluded.clone(), 1)], vec![(zero, 1)])
+            (vec![(excluded.clone(), 1)], vec![(zero.clone(), 1)])
         } else {
-            (vec![(zero, 1)], vec![(excluded.clone(), 1)])
+            (vec![(zero.clone(), 1)], vec![(excluded.clone(), 1)])
         };
         assert!(e.apply(Epoch(0), &l, &r).unwrap().is_empty());
         let pass = row(&nested_schema, 1, Some(1));
@@ -210,7 +234,23 @@ fn nested_filter_and_opposite_fallible_key_keep_masking_and_atomicity() {
         };
         let expected = Row::new(p.schema(), wanted).unwrap();
         assert_eq!(e.apply(Epoch(1), &l, &r).unwrap(), &[(expected.clone(), 1)]);
-        let source_rows = [(RelationId(1), l.clone()), (RelationId(2), r.clone())];
+        let source_rows = if nested_left {
+            [
+                (
+                    RelationId(1),
+                    vec![(excluded.clone(), 1), (pass.clone(), 1)],
+                ),
+                (RelationId(2), vec![(zero, 1), (good, 1)]),
+            ]
+        } else {
+            [
+                (RelationId(1), vec![(zero, 1), (good, 1)]),
+                (
+                    RelationId(2),
+                    vec![(excluded.clone(), 1), (pass.clone(), 1)],
+                ),
+            ]
+        };
         assert_eq!(
             evaluate(
                 &p,
