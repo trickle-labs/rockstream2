@@ -145,17 +145,47 @@ impl<'a> Engine<'a> {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
-        let union_roles = match plan.node() {
+        let union_plan = match plan.node() {
+            Node::Project { input, expressions }
+                if matches!(input.node(), Node::UnionAll { .. }) =>
+            {
+                plan_budget.work(expressions.len())?;
+                plan_budget.bytes(size_of::<Plan>())?;
+                plan_budget.bytes(plan.schema().allocated_bytes().ok_or(Error::ByteLimit)?)?;
+                plan_budget.bytes(
+                    expressions
+                        .capacity()
+                        .checked_mul(size_of::<rock_algebra::Projection>())
+                        .ok_or(Error::ByteLimit)?,
+                )?;
+                for item in expressions {
+                    plan_budget.bytes(item.name.capacity())?;
+                    if !matches!(item.expr, Expr::Column(_)) {
+                        return Err(Error::UnsupportedPlan);
+                    }
+                    inspect_expr(&item.expr, &mut plan_budget, 0)?;
+                }
+                input.as_ref()
+            }
+            _ => plan,
+        };
+        let union_roles = match union_plan.node() {
             Node::UnionAll { left, right } => {
                 plan_budget.work(
-                    plan.schema()
+                    union_plan
+                        .schema()
                         .fields()
                         .len()
                         .checked_add(1)
                         .ok_or(Error::WorkLimit)?,
                 )?;
                 plan_budget.bytes(size_of::<Plan>())?;
-                plan_budget.bytes(plan.schema().allocated_bytes().ok_or(Error::ByteLimit)?)?;
+                plan_budget.bytes(
+                    union_plan
+                        .schema()
+                        .allocated_bytes()
+                        .ok_or(Error::ByteLimit)?,
+                )?;
                 Some([left.as_ref(), right.as_ref()])
             }
             _ => None,
@@ -372,6 +402,25 @@ impl<'a> Engine<'a> {
                         weight: change.weight,
                     });
                 }
+            }
+        }
+        if let Node::Project { input, expressions } = self.plan.node()
+            && matches!(input.node(), Node::UnionAll { .. })
+        {
+            for change in &mut result_changes {
+                let mut values = Vec::new();
+                budget.reserve(&mut values, expressions.len())?;
+                for item in expressions {
+                    values.push(expression(
+                        &item.expr,
+                        input.schema(),
+                        &change.row,
+                        &mut budget,
+                        0,
+                    )?);
+                }
+                budget.work(values.len())?;
+                change.row = Row::new(self.plan.schema(), values).expect("validated projection");
             }
         }
         Ok((
