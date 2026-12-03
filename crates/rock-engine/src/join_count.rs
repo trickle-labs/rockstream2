@@ -1,5 +1,8 @@
 //! Atomic COUNT and optional decimal SUM over a direct inner join.
 #[cfg(test)]
+#[path = "joined_sum_work.rs"]
+mod joined_sum_work;
+#[cfg(test)]
 #[path = "union_join_count_work.rs"]
 mod union_join_count_work;
 #[cfg(test)]
@@ -34,11 +37,15 @@ impl<'a> JoinCountEngine<'a> {
             _ => plan,
         };
         let input = match count_plan.node() {
-            Node::Count { input, .. } | Node::CountSumDecimal { input, .. } => input,
+            Node::Count { input, .. }
+            | Node::CountSumDecimal { input, .. }
+            | Node::SumDecimal { input, .. } => input,
             _ => return Err(Error::UnsupportedPlan),
         };
-        if matches!(count_plan.node(), Node::CountSumDecimal { .. })
-            && !matches!(input.node(), Node::InnerJoin { .. })
+        if matches!(
+            count_plan.node(),
+            Node::CountSumDecimal { .. } | Node::SumDecimal { .. }
+        ) && !matches!(input.node(), Node::InnerJoin { .. })
         {
             return Err(Error::UnsupportedPlan);
         }
@@ -48,8 +55,10 @@ impl<'a> JoinCountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         if join.count_computed_unsupported
-            || (matches!(count_plan.node(), Node::CountSumDecimal { .. })
-                && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
+            || (matches!(
+                count_plan.node(),
+                Node::CountSumDecimal { .. } | Node::SumDecimal { .. }
+            ) && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
         {
             return Err(Error::UnsupportedPlan);
         }
@@ -186,6 +195,8 @@ impl<'a> JoinCountEngine<'a> {
         self.count.commit_epoch(counted);
         #[cfg(any(test, rockstream_w1_ladder))]
         crate::w1_observe::scan_if_enabled(&self.join);
+        #[cfg(test)]
+        self.count.test_scan_groups();
         Ok(self.count.output())
     }
 }

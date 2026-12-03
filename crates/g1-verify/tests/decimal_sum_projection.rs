@@ -230,7 +230,8 @@ fn bound_decimal_projection_work_rejection_is_atomic() {
 }
 
 #[test]
-fn decimal_sum_join_remains_unsupported() {
+fn decimal_sum_join_binds_distinct_sources_and_rejects_self_join() {
+    use rock_engine::JoinCountEngine;
     use rock_sql::{BindError, Relation, bind_join};
     let s = schema();
     let relations = [
@@ -245,9 +246,34 @@ fn decimal_sum_join_remains_unsupported() {
             schema: &s,
         },
     ];
+    let p = bind_join(
+        "SELECT SUM(l.v) FROM lefts l JOIN rights r ON l.g = r.g",
+        &relations,
+    )
+    .unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.output(),
+        &[(Row::new(p.schema(), vec![Value::Null]).unwrap(), 1)]
+    );
+    let delta = e
+        .apply(
+            Epoch(0),
+            &vec![(row(Some(1), Some(1234), 1), 1)],
+            &vec![(row(Some(1), None, 2), 1)],
+        )
+        .unwrap();
+    let sum = Value::Numeric(ScaledNumeric::new(NumericInteger::from(1234), 2).unwrap());
+    assert_eq!(
+        delta,
+        &[
+            (Row::new(p.schema(), vec![Value::Null]).unwrap(), -1),
+            (Row::new(p.schema(), vec![sum]).unwrap(), 1)
+        ]
+    );
     assert_eq!(
         bind_join(
-            "SELECT SUM(l.v) FROM lefts l JOIN rights r ON l.g = r.g",
+            "SELECT SUM(l.v) FROM lefts l JOIN lefts r ON l.g = r.g",
             &relations
         ),
         Err(BindError::Unsupported)

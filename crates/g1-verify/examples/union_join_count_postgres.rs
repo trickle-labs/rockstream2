@@ -1,7 +1,7 @@
-//! Typed UNION-join-COUNT engine cuts for comparison with original SQL.
-use rock_algebra::{Expr, Plan, Projection};
+//! Original SQL UNION-join-COUNT binding and incremental cuts.
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{JoinCountEngine, Limits};
+use rock_engine::{Error, JoinCountEngine, Limits};
+use rock_sql::{Relation, bind_join};
 use std::collections::BTreeMap;
 
 const SQL: &str = "SELECT COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujs) u JOIN ujr t ON u.k = t.k";
@@ -19,36 +19,21 @@ fn schema() -> Schema {
     )
     .unwrap()
 }
-fn role(id: u64, schema: &Schema, key: u64, value: u64) -> Plan {
-    Plan::project(
-        Plan::source(RelationId(id), schema.clone()),
-        vec![
-            Projection {
-                id: FieldId(key),
-                name: "k".into(),
-                expr: Expr::Column(FieldId(1)),
-            },
-            Projection {
-                id: FieldId(value),
-                name: "v".into(),
-                expr: Expr::Column(FieldId(3)),
-            },
-        ],
-    )
-    .unwrap()
-}
 fn cuts() -> Vec<String> {
     let s = schema();
-    let u = Plan::union_all(role(1, &s, 11, 12), role(2, &s, 21, 22)).unwrap();
-    let j = Plan::inner_join(u, role(1, &s, 31, 32), vec![(FieldId(11), FieldId(31))]).unwrap();
-    let p = Plan::count(
-        j,
-        vec![],
-        Some(Expr::Column(FieldId(12))),
-        FieldId(40),
-        "n".into(),
-    )
-    .unwrap();
+    let relations = [
+        Relation {
+            name: "ujr",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "ujs",
+            id: RelationId(2),
+            schema: &s,
+        },
+    ];
+    let p = bind_join(SQL, &relations).unwrap();
     let mut e = JoinCountEngine::new(
         &p,
         Limits {
@@ -94,6 +79,20 @@ fn cuts() -> Vec<String> {
     };
     record(0, e.output());
     for (epoch, (r, s)) in deltas.into_iter().enumerate() {
+        if epoch == 1 {
+            let before = e.output().to_vec();
+            let invalid = vec![(row(1, Some(1)), -2)];
+            let empty = vec![];
+            assert_eq!(
+                e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &invalid), (RelationId(2), &empty)]
+                ),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert_eq!(e.epoch(), Epoch(1));
+            assert_eq!(e.output(), before);
+        }
         record(
             epoch + 1,
             e.apply_sources(
@@ -117,7 +116,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn typed_cuts_match_raw_expected_counts() {
+    fn bound_cuts_match_raw_expected_counts() {
         assert_eq!(super::cuts(), ["0|0", "1|1", "2|4", "3|1"]);
     }
 }
