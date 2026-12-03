@@ -341,3 +341,313 @@ fn positional_alias_join_uses_physical_sources_and_reference() {
     assert!(delta.contains(&(expected, -1)));
     assert!(delta.contains(&(initial, 1)));
 }
+
+#[test]
+fn joined_narrow_sums_consolidate_wide_opposing_contributions() {
+    let l = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::SmallInt),
+        field(3, LogicalType::Integer),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![field(4, LogicalType::BigInt)]).unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(4))],
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        join,
+        vec![],
+        vec![
+            AggregateSlot::SumInteger {
+                field: FieldId(2),
+                id: FieldId(5),
+                name: "small".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(3),
+                id: FieldId(6),
+                name: "integer".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let row = |v| {
+        Row::new(
+            &l,
+            vec![
+                Value::BigInt(1),
+                Value::SmallInt(v),
+                Value::Integer(i32::from(v)),
+            ],
+        )
+        .unwrap()
+    };
+    let pos = row(1);
+    let neg = row(-1);
+    let right = Row::new(&r, vec![Value::BigInt(1)]).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let initial = e.output()[0].0.clone();
+    let left = vec![(pos.clone(), i64::MAX), (neg.clone(), i64::MAX)];
+    let delta = e
+        .apply(Epoch(0), &left, &vec![(right.clone(), i64::MAX)])
+        .unwrap();
+    let zero = Row::new(p.schema(), vec![Value::BigInt(0), Value::BigInt(0)]).unwrap();
+    assert_eq!(delta.len(), 2);
+    assert!(delta.contains(&(initial.clone(), -1)));
+    assert!(delta.contains(&(zero.clone(), 1)));
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), left),
+                (RelationId(2), vec![(right.clone(), i64::MAX)])
+            ]),
+            ReferenceLimits {
+                rows: 100,
+                bytes: 100_000_000,
+                work: 1_000_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(zero.clone(), 1)])
+    );
+    let delta = e
+        .apply(
+            Epoch(1),
+            &vec![(pos, -i64::MAX), (neg, -i64::MAX)],
+            &vec![(right, -i64::MAX)],
+        )
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    assert!(delta.contains(&(zero, -1)));
+    assert!(delta.contains(&(initial, 1)));
+}
+
+#[test]
+fn joined_integer_slots_retain_input_shape_fences() {
+    use rock_algebra::{Expr, PlanError, Projection};
+    let l = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Integer),
+    ])
+    .unwrap();
+    let source = || Plan::source(RelationId(1), l.clone());
+    let alias = |ids: &[u64]| {
+        Plan::project(
+            source(),
+            l.fields()
+                .iter()
+                .zip(ids)
+                .map(|(f, id)| Projection {
+                    id: FieldId(*id),
+                    name: format!("a{id}"),
+                    expr: Expr::Column(f.id),
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let self_join = Plan::inner_join(
+        alias(&[11, 12]),
+        alias(&[13, 14]),
+        vec![(FieldId(11), FieldId(13))],
+    )
+    .unwrap();
+    let slot = || {
+        vec![AggregateSlot::SumInteger {
+            field: FieldId(12),
+            id: FieldId(20),
+            name: "s".into(),
+        }]
+    };
+    assert!(matches!(
+        Plan::ordered_aggregates(self_join, vec![], slot()),
+        Err(PlanError::WrongExpressionType)
+    ));
+    let lossy = Plan::project(
+        source(),
+        vec![Projection {
+            id: FieldId(11),
+            name: "key".into(),
+            expr: Expr::Column(FieldId(1)),
+        }],
+    )
+    .unwrap();
+    let other = Schema::new(vec![
+        field(30, LogicalType::BigInt),
+        field(31, LogicalType::Integer),
+    ])
+    .unwrap();
+    let lossy_join = Plan::inner_join(
+        lossy,
+        Plan::source(RelationId(2), other),
+        vec![(FieldId(11), FieldId(30))],
+    )
+    .unwrap();
+    assert!(matches!(
+        Plan::ordered_aggregates(
+            lossy_join,
+            vec![],
+            vec![AggregateSlot::SumInteger {
+                field: FieldId(31),
+                id: FieldId(20),
+                name: "s".into()
+            }]
+        ),
+        Err(PlanError::WrongExpressionType)
+    ));
+    let r = Schema::new(vec![field(3, LogicalType::BigInt)]).unwrap();
+    let join = Plan::inner_join(
+        source(),
+        Plan::source(RelationId(2), r),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let filtered = Plan::filter(
+        join,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    assert!(matches!(
+        Plan::ordered_aggregates(
+            filtered,
+            vec![],
+            vec![AggregateSlot::SumInteger {
+                field: FieldId(2),
+                id: FieldId(4),
+                name: "s".into()
+            }]
+        ),
+        Err(PlanError::WrongExpressionType)
+    ));
+}
+
+#[test]
+fn joined_integer_slot_limits_preserve_both_sources_and_retry() {
+    let l = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Integer),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![field(3, LogicalType::BigInt)]).unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        join,
+        vec![FieldId(1)],
+        vec![AggregateSlot::SumInteger {
+            field: FieldId(2),
+            id: FieldId(4),
+            name: "s".into(),
+        }],
+    )
+    .unwrap();
+    let left = |k| Row::new(&l, vec![Value::BigInt(k), Value::Integer(1)]).unwrap();
+    let right = |k| Row::new(&r, vec![Value::BigInt(k)]).unwrap();
+    let seed_l = left(0);
+    let seed_r = right(0);
+    let batch_l = (1..=8).map(|k| (left(k), 1)).collect::<Vec<_>>();
+    let batch_r = (1..=8).map(|k| (right(k), 1)).collect::<Vec<_>>();
+    for kind in 0..3 {
+        let with_limit = |n| {
+            let mut x = limits();
+            match kind {
+                0 => x.state_rows = n,
+                1 => x.work = n,
+                _ => x.bytes = n,
+            };
+            x
+        };
+        let fits = |n| {
+            JoinCountEngine::new(&p, with_limit(n)).is_ok_and(|mut e| {
+                e.apply(
+                    Epoch(0),
+                    &vec![(seed_l.clone(), 1)],
+                    &vec![(seed_r.clone(), 1)],
+                )
+                .is_ok()
+                    && e.apply(
+                        Epoch(1),
+                        &vec![(seed_l.clone(), -1)],
+                        &vec![(seed_r.clone(), -1)],
+                    )
+                    .is_ok()
+            })
+        };
+        let mut lo = 0;
+        let mut hi = match kind {
+            0 => limits().state_rows,
+            1 => limits().work,
+            _ => limits().bytes,
+        };
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        let lim = with_limit(lo);
+        let mut e = JoinCountEngine::new(&p, lim).unwrap();
+        e.apply(
+            Epoch(0),
+            &vec![(seed_l.clone(), 1)],
+            &vec![(seed_r.clone(), 1)],
+        )
+        .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), &batch_l, &batch_r),
+            Err(match kind {
+                0 => Error::StateLimit,
+                1 => Error::WorkLimit,
+                _ => Error::ByteLimit,
+            })
+        );
+        assert_eq!(e.output(), before);
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(
+            e.apply(Epoch(1), &vec![(batch_l[0].0.clone(), -1)], &vec![]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(batch_r[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let actual = e
+            .apply(
+                Epoch(1),
+                &vec![(seed_l.clone(), -1)],
+                &vec![(seed_r.clone(), -1)],
+            )
+            .unwrap()
+            .to_vec();
+        let mut clean = JoinCountEngine::new(&p, lim).unwrap();
+        clean
+            .apply(
+                Epoch(0),
+                &vec![(seed_l.clone(), 1)],
+                &vec![(seed_r.clone(), 1)],
+            )
+            .unwrap();
+        assert_eq!(
+            actual,
+            clean
+                .apply(
+                    Epoch(1),
+                    &vec![(seed_l.clone(), -1)],
+                    &vec![(seed_r.clone(), -1)]
+                )
+                .unwrap()
+        );
+        assert_eq!(actual.len(), 1);
+    }
+}
