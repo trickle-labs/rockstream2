@@ -189,11 +189,33 @@ impl<'a> RoleState<'a> {
 pub struct UnionJoinEngine<'a>(pub(super) join::JoinEngine<'a>);
 impl<'a> UnionJoinEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        if !matches!(plan.node(), Node::InnerJoin { left, .. } if matches!(left.node(), Node::UnionAll { .. }))
+        if matches!(plan.node(), Node::InnerJoin { left, .. } if matches!(left.node(), Node::UnionAll { .. }))
+        {
+            return join::JoinEngine::new_roles(plan, limits).map(Self);
+        }
+        let Node::Project { input, expressions } = plan.node() else {
+            return Err(Error::UnsupportedPlan);
+        };
+        if !matches!(input.node(), Node::InnerJoin { left, .. } if matches!(left.node(), Node::UnionAll { .. }))
         {
             return Err(Error::UnsupportedPlan);
         }
-        join::JoinEngine::new_roles(plan, limits).map(Self)
+        let mut engine = join::JoinEngine::new_for_count(plan, limits, true)?;
+        let work = engine
+            .plan_work
+            .checked_add(expressions.len())
+            .ok_or(Error::WorkLimit)?;
+        if work > limits.work {
+            return Err(Error::WorkLimit);
+        }
+        if !expressions
+            .iter()
+            .all(|item| matches!(item.expr, rock_algebra::Expr::Column(_)))
+        {
+            return Err(Error::UnsupportedPlan);
+        }
+        engine.plan_work = work;
+        Ok(Self(engine))
     }
     pub fn epoch(&self) -> Epoch {
         self.0.epoch()
@@ -463,6 +485,7 @@ impl<'a> join::JoinEngine<'a> {
             return Err(Error::StateLimit);
         }
         let mut changes: Vec<Change> = Vec::new();
+        let projected = !std::ptr::eq(self.plan, self.join);
         for branch in 0..2 {
             let left_role = &self.role_state.first().expect("role state").roles[branch];
             let right_role = &self.role_state.first().expect("role state").roles[2];
@@ -474,7 +497,11 @@ impl<'a> join::JoinEngine<'a> {
                 budget,
                 |p, other, counts, left_change, budget| {
                     join::emit_role_pair::<true>(
-                        if for_reducer { self.join } else { self.plan },
+                        if for_reducer || projected {
+                            self.join
+                        } else {
+                            self.plan
+                        },
                         left_role.plan,
                         right_role.plan,
                         p,
@@ -526,6 +553,9 @@ impl<'a> join::JoinEngine<'a> {
                 output_bytes: 0,
                 next,
             });
+        }
+        if projected {
+            changes = crate::ordered_stages::apply(self.plan, changes, budget)?;
         }
         // Each raw pair term is at most M². A checked Vec can hold at most
         // usize::MAX terms, so signed prefixes fit i256 (<2^190 on <=64-bit).
