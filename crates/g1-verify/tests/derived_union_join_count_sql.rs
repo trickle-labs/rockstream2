@@ -80,13 +80,24 @@ fn ordered_stages_fail_atomically_and_retry() {
                     RelationId(1),
                     &vec![(negative.clone(), -1), (positive.clone(), 1)]
                 ),
-                (RelationId(2), &vec![])
+                (RelationId(2), &vec![(safe.clone(), 1)])
             ]
         ),
         Err(Error::Overflow)
     );
     assert_eq!(engine.epoch(), Epoch(1));
     assert_eq!(engine.output(), before);
+    for (r, s) in [
+        (vec![(positive.clone(), -1)], vec![]),
+        (vec![], vec![(safe.clone(), -1)]),
+    ] {
+        assert_eq!(
+            engine.apply_sources(Epoch(1), &[(RelationId(1), &r), (RelationId(2), &s)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(engine.epoch(), Epoch(1));
+        assert_eq!(engine.output(), before);
+    }
     let r = vec![(negative, -1), (positive, 1)];
     let s = vec![(overflow, -1), (safe.clone(), 1)];
     let batches = [(RelationId(1), &r), (RelationId(2), &s)];
