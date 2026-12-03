@@ -9,6 +9,9 @@ mod ordered_stage_work;
 #[path = "union_join_count_work.rs"]
 mod union_join_count_work;
 #[cfg(test)]
+#[path = "union_ordered_work.rs"]
+mod union_ordered_work;
+#[cfg(test)]
 #[path = "w1_work.rs"]
 pub(crate) mod w1_work;
 

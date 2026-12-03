@@ -412,3 +412,107 @@ fn unrelated_source_keys_keep_exact_local_update_result() {
         );
     }
 }
+
+#[test]
+fn fixed_state_failure_retains_both_sources_and_retries() {
+    let (r, s) = (schema(true), schema(true));
+    let p = counted(
+        post(join(&r, &s, true, false), false),
+        Some(Expr::Column(FieldId(52))),
+    );
+    let a = keyrow(&r, 7, 1);
+    let b = keyrow(&s, 7, 1);
+    let rejected_r = keyrow(&r, 8, 1);
+    let rejected_s = keyrow(&s, 8, 1);
+    let mut lim = bounds();
+    lim.state_rows = 6;
+    let mut e = JoinCountEngine::new(&p, lim).unwrap();
+    let aa = vec![(a.clone(), 1)];
+    let bb = vec![(b.clone(), 1)];
+    assert_eq!(
+        e.apply_sources(Epoch(0), &[(RelationId(1), &aa), (RelationId(2), &bb)])
+            .unwrap(),
+        &[(result(&p, 2), 1)]
+    );
+    let before = e.output().to_vec();
+    let rr = vec![(rejected_r.clone(), 1)];
+    let ss = vec![(rejected_s.clone(), 1)];
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &rr), (RelationId(2), &ss)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    let empty = vec![];
+    let probe_r = vec![(rejected_r, -1)];
+    let probe_s = vec![(rejected_s, -1)];
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &probe_r), (RelationId(2), &empty)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &empty), (RelationId(2), &probe_s)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    let remove = vec![(b.clone(), -1)];
+    let actual = e
+        .apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &empty), (RelationId(2), &remove)],
+        )
+        .unwrap()
+        .to_vec();
+    assert_eq!(actual, vec![(result(&p, 2), -1)]);
+    let mut clean = JoinCountEngine::new(&p, lim).unwrap();
+    clean
+        .apply_sources(Epoch(0), &[(RelationId(1), &aa), (RelationId(2), &bb)])
+        .unwrap();
+    assert_eq!(
+        actual,
+        clean
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &empty), (RelationId(2), &remove)]
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn disappearing_left_and_new_right_do_not_evaluate_phantom_overflow() {
+    let (r, s) = (schema(true), schema(true));
+    let p = counted(
+        post(join(&r, &s, true, false), true),
+        Some(Expr::Column(FieldId(52))),
+    );
+    let bad = row(&r, 1, Some(i64::MAX));
+    let right = row(&s, 2, Some(1));
+    let empty = vec![];
+    let mut e = JoinCountEngine::new(&p, bounds()).unwrap();
+    let insert = vec![(bad.clone(), 1)];
+    assert!(
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &insert), (RelationId(2), &empty)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    let remove = vec![(bad, -1)];
+    let add_right = vec![(right, 1)];
+    assert!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &remove), (RelationId(2), &add_right)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(e.epoch(), Epoch(2));
+}
