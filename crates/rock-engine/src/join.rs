@@ -1475,19 +1475,43 @@ fn emit(
     for_reducer: bool,
     chains: (bool, bool),
 ) -> Result<(), Error> {
+    let Node::InnerJoin { left, right, .. } = join.node() else {
+        unreachable!()
+    };
+    emit_role_pair(
+        join,
+        left,
+        right,
+        change,
+        other,
+        (other_old, other_new),
+        left_change,
+        output,
+        budget,
+        for_reducer,
+        chains,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_role_pair(
+    join: &Plan,
+    left_plan: &Plan,
+    right_plan: &Plan,
+    change: &Prepared,
+    other: &Row,
+    (other_old, other_new): (i64, i64),
+    left_change: bool,
+    output: &mut Vec<Change>,
+    budget: &mut Budget,
+    for_reducer: bool,
+    chains: (bool, bool),
+) -> Result<(), Error> {
     charge_compare(budget, &change.key, other)?;
     let (left, right) = if left_change {
         (&change.row, other)
     } else {
         (other, &change.row)
-    };
-    let Node::InnerJoin {
-        left: left_plan,
-        right: right_plan,
-        ..
-    } = join.node()
-    else {
-        unreachable!()
     };
     let left_projected = if chains.0 || input_has_appended(left_plan) {
         let Some(row) = transform(left_plan, left, budget)? else {

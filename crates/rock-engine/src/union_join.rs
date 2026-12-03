@@ -1,8 +1,6 @@
 //! Indexed physical preimages and role indexes for a UNION feeding a join.
 use crate::join::{self, PreparedResult, RESULT_NODE, Store, Stored};
-use crate::{
-    Budget, Change, Error, Limits, clone_value, inspect_linear_source, sort_changes, transform,
-};
+use crate::{Budget, Change, Error, Limits, inspect_linear_source, sort_changes};
 use arrow_buffer::i256;
 use rock_algebra::{Node, Plan};
 use rock_core::{Epoch, FieldId, LogicalType, RelationId, Row, Schema};
@@ -282,39 +280,19 @@ impl<'a> UnionJoinEngine<'a> {
                 &right_role.store.entries,
                 &mut budget,
                 |p, other, counts, left_change, budget| {
-                    join::charge_compare(budget, &p.key, other)?;
-                    let (lraw, rraw) = if left_change {
-                        (&p.row, other)
-                    } else {
-                        (other, &p.row)
-                    };
-                    let left = transform(left_role.plan, lraw, budget)?
-                        .expect("prepared eligible left role");
-                    let right = transform(right_role.plan, rraw, budget)?
-                        .expect("prepared eligible right role");
-                    let term = join::pair_term(p, counts, left_change, false)?;
-                    if term == 0 {
-                        return Ok(());
-                    }
-                    let n = left
-                        .values()
-                        .len()
-                        .checked_add(right.values().len())
-                        .ok_or(Error::ByteLimit)?;
-                    let mut values = Vec::new();
-                    budget.reserve(&mut values, n)?;
-                    for value in left.values().iter().chain(right.values()) {
-                        values.push(clone_value(value, budget)?);
-                    }
-                    // The UNION output schema, not either physical schema, determines nullability.
-                    let row =
-                        Row::new(self.plan.schema(), values).expect("validated join output schema");
-                    if changes.len() == changes.capacity() {
-                        let next = changes.len().checked_add(1).ok_or(Error::ByteLimit)?;
-                        budget.reserve(&mut changes, next)?;
-                    }
-                    changes.push(Change { row, weight: term });
-                    Ok(())
+                    join::emit_role_pair(
+                        self.plan,
+                        left_role.plan,
+                        right_role.plan,
+                        p,
+                        other,
+                        counts,
+                        left_change,
+                        &mut changes,
+                        budget,
+                        true,
+                        (true, true),
+                    )
                 },
             )?;
         }
