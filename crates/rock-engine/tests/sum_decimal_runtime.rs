@@ -375,3 +375,60 @@ fn filtered_count_and_unfiltered_decimal_sum_keep_separate_modes() {
         ]
     );
 }
+
+// Recovered from independently reviewed PR #286.
+#[test]
+fn wide_decimal_cancellation_is_independent_of_row_order() {
+    let t = DecimalType::new(38, 2).unwrap();
+    let p = plan(t, false);
+    let max = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+    for signs in [[max, max, -max, -max], [-max, -max, max, max]] {
+        let input: Vec<_> = signs
+            .into_iter()
+            .enumerate()
+            .map(|(i, value)| (row(t, Some(i as i64), Some(value)), i64::MAX))
+            .collect();
+        let mut engine = SumEngine::new(&p, limits()).unwrap();
+        let mut bag = BTreeMap::new();
+        accum(&mut bag, engine.output());
+        assert_eq!(bag, BTreeMap::from([(out(&p, vec![Value::Null]), 1)]));
+        accum(
+            &mut bag,
+            engine.apply(Epoch(0), RelationId(1), &input).unwrap(),
+        );
+        check(
+            &p,
+            &bag,
+            input.clone(),
+            BTreeMap::from([(out(&p, vec![n(0, 2)]), 1)]),
+        );
+        let [(output, 1)] = engine
+            .output()
+            .iter()
+            .filter(|(_, weight)| *weight == 1)
+            .collect::<Vec<_>>()
+            .as_slice()
+        else {
+            panic!("expected one inserted sum")
+        };
+        let [Value::Numeric(value)] = output.values() else {
+            panic!("expected numeric sum")
+        };
+        assert_eq!(value.scale(), 2);
+        assert_eq!(value.to_string(), "0.00");
+
+        let replacement = row(t, Some(9), Some(123));
+        let mut changes: Vec<_> = input.into_iter().map(|(r, w)| (r, -w)).collect();
+        changes.push((replacement.clone(), 1));
+        accum(
+            &mut bag,
+            engine.apply(Epoch(1), RelationId(1), &changes).unwrap(),
+        );
+        check(
+            &p,
+            &bag,
+            vec![(replacement, 1)],
+            BTreeMap::from([(out(&p, vec![n(123, 2)]), 1)]),
+        );
+    }
+}
