@@ -173,8 +173,15 @@ fn independent_distinct_and_repeated_role_histories() {
         )
         .unwrap();
         let j = Plan::inner_join(union, alias, vec![(FieldId(1), FieldId(4))]).unwrap();
+        let scalar =
+            Plan::sum_decimal(j.clone(), vec![], FieldId(6), FieldId(7), "sum".into()).unwrap();
         let p =
             Plan::sum_decimal(j, vec![FieldId(1)], FieldId(6), FieldId(7), "sum".into()).unwrap();
+        let mut scalar_engine = JoinCountEngine::new(&scalar, limits()).unwrap();
+        assert_eq!(
+            render(scalar_engine.output()),
+            BTreeMap::from([("NULL".into(), 1)])
+        );
         let mut e = JoinCountEngine::new(&p, limits()).unwrap();
         assert!(e.output().is_empty());
         let mut result = BTreeMap::<Row, i64>::new();
@@ -208,7 +215,31 @@ fn independent_distinct_and_repeated_role_histories() {
             e.apply_sources(Epoch(0), &[(RelationId(1), &dr), (RelationId(2), &ds)])
                 .unwrap()
         };
+        assert_eq!(
+            delta
+                .iter()
+                .map(|(row, _)| row)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            delta.len()
+        );
         add(&mut result, delta);
+        let scalar_delta = if repeated {
+            scalar_engine
+                .apply_sources(Epoch(0), &[(RelationId(1), &dr)])
+                .unwrap()
+        } else {
+            scalar_engine
+                .apply_sources(Epoch(0), &[(RelationId(1), &dr), (RelationId(2), &ds)])
+                .unwrap()
+        };
+        assert_eq!(
+            render(scalar_delta),
+            BTreeMap::from([
+                ("NULL".into(), -1),
+                (if repeated { "6.00" } else { "4.00" }.into(), 1)
+            ])
+        );
         add(&mut rs, &dr);
         if !repeated {
             add(&mut ss, &ds)
@@ -264,6 +295,25 @@ fn independent_distinct_and_repeated_role_histories() {
                 ),
                 Err(Error::InvalidMultiplicity)
             );
+            let bad_r = vec![(a.clone(), -3)];
+            let fresh_s = vec![(sneg.clone(), 1)];
+            assert_eq!(
+                e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &bad_r), (RelationId(2), &fresh_s)]
+                ),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert_eq!(e.epoch(), Epoch(1));
+            assert_eq!(e.output(), before);
+            let probe_s = vec![(sneg.clone(), -1)];
+            assert_eq!(
+                e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &vec![]), (RelationId(2), &probe_s)]
+                ),
+                Err(Error::InvalidMultiplicity)
+            );
         }
         let dr = vec![(a.clone(), -1), (c.clone(), 1)];
         let ds = vec![(s1.clone(), -1), (sneg.clone(), 1)];
@@ -273,7 +323,31 @@ fn independent_distinct_and_repeated_role_histories() {
             e.apply_sources(Epoch(1), &[(RelationId(1), &dr), (RelationId(2), &ds)])
                 .unwrap()
         };
+        assert_eq!(
+            delta
+                .iter()
+                .map(|(row, _)| row)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            delta.len()
+        );
         add(&mut result, delta);
+        let scalar_delta = if repeated {
+            scalar_engine
+                .apply_sources(Epoch(1), &[(RelationId(1), &dr)])
+                .unwrap()
+        } else {
+            scalar_engine
+                .apply_sources(Epoch(1), &[(RelationId(1), &dr), (RelationId(2), &ds)])
+                .unwrap()
+        };
+        assert_eq!(
+            render(scalar_delta),
+            BTreeMap::from([
+                (if repeated { "6.00" } else { "4.00" }.into(), -1),
+                ("0.00".into(), 1)
+            ])
+        );
         add(&mut rs, &dr);
         if !repeated {
             add(&mut ss, &ds)
@@ -317,7 +391,31 @@ fn independent_distinct_and_repeated_role_histories() {
             e.apply_sources(Epoch(2), &[(RelationId(1), &dr), (RelationId(2), &ds)])
                 .unwrap()
         };
+        assert_eq!(
+            delta
+                .iter()
+                .map(|(row, _)| row)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            delta.len()
+        );
         add(&mut result, delta);
+        let scalar_delta = if repeated {
+            scalar_engine
+                .apply_sources(Epoch(2), &[(RelationId(1), &dr)])
+                .unwrap()
+        } else {
+            scalar_engine
+                .apply_sources(Epoch(2), &[(RelationId(1), &dr), (RelationId(2), &ds)])
+                .unwrap()
+        };
+        assert_eq!(
+            render(scalar_delta),
+            BTreeMap::from([
+                ("0.00".into(), -1),
+                (if repeated { "4.00" } else { "3.00" }.into(), 1)
+            ])
+        );
         add(&mut rs, &dr);
         assert_eq!(
             render_group(&result),
@@ -334,7 +432,31 @@ fn independent_distinct_and_repeated_role_histories() {
             e.apply_sources(Epoch(3), &[(RelationId(1), &dr), (RelationId(2), &ds)])
                 .unwrap()
         };
+        assert_eq!(
+            delta
+                .iter()
+                .map(|(row, _)| row)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            delta.len()
+        );
         add(&mut result, delta);
+        let scalar_delta = if repeated {
+            scalar_engine
+                .apply_sources(Epoch(3), &[(RelationId(1), &dr)])
+                .unwrap()
+        } else {
+            scalar_engine
+                .apply_sources(Epoch(3), &[(RelationId(1), &dr), (RelationId(2), &ds)])
+                .unwrap()
+        };
+        assert_eq!(
+            render(scalar_delta),
+            BTreeMap::from([
+                (if repeated { "4.00" } else { "3.00" }.into(), -1),
+                ("NULL".into(), 1)
+            ])
+        );
         add(&mut rs, &dr);
         assert_eq!(
             render_group(&result),
@@ -349,7 +471,25 @@ fn independent_distinct_and_repeated_role_histories() {
             e.apply_sources(Epoch(4), &[(RelationId(1), &dr), (RelationId(2), &ds)])
                 .unwrap()
         };
+        assert_eq!(
+            delta
+                .iter()
+                .map(|(row, _)| row)
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            delta.len()
+        );
         add(&mut result, delta);
+        let scalar_delta = if repeated {
+            scalar_engine
+                .apply_sources(Epoch(4), &[(RelationId(1), &dr)])
+                .unwrap()
+        } else {
+            scalar_engine
+                .apply_sources(Epoch(4), &[(RelationId(1), &dr), (RelationId(2), &ds)])
+                .unwrap()
+        };
+        assert!(scalar_delta.is_empty());
         add(&mut rs, &dr);
         if !repeated {
             add(&mut ss, &ds)
@@ -417,4 +557,159 @@ fn non_positional_union_branch_and_three_sources_remain_fenced() {
         Plan::sum_decimal(j, vec![], FieldId(4), FieldId(5), "sum".into()),
         Err(PlanError::WrongExpressionType)
     ));
+}
+
+#[test]
+fn union_nullable_schema_is_or_of_branch_nullability() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let mut rk = field(1, LogicalType::BigInt);
+    rk.nullable = false;
+    let mut rv = field(2, LogicalType::Decimal(d));
+    rv.nullable = false;
+    let rs = Schema::new(vec![rk.clone(), rv.clone()]).unwrap();
+    rv.nullable = true;
+    let ss = Schema::new(vec![rk, rv]).unwrap();
+    let r = Plan::source(RelationId(1), rs.clone());
+    let s = Plan::source(RelationId(2), ss.clone());
+    let union = Plan::union_all(r.clone(), s).unwrap();
+    assert!(union.schema().fields()[1].nullable);
+    let alias = Plan::project(
+        r,
+        vec![
+            Projection {
+                id: FieldId(3),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(4),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let j = Plan::inner_join(union, alias, vec![(FieldId(1), FieldId(3))]).unwrap();
+    let p = Plan::sum_decimal(j, vec![], FieldId(2), FieldId(5), "sum".into()).unwrap();
+    let a = Row::new(
+        &rs,
+        vec![
+            Value::BigInt(7),
+            Value::Decimal(Decimal::new(d, 200).unwrap()),
+        ],
+    )
+    .unwrap();
+    let b = Row::new(&ss, vec![Value::BigInt(7), Value::Null]).unwrap();
+    let (dr, ds) = (vec![(a.clone(), 1)], vec![(b.clone(), 1)]);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        render(
+            e.apply_sources(Epoch(0), &[(RelationId(1), &dr), (RelationId(2), &ds)])
+                .unwrap()
+        ),
+        BTreeMap::from([("NULL".into(), -1), ("2.00".into(), 1)])
+    );
+    let src = Sources::from([(RelationId(1), dr), (RelationId(2), ds)]);
+    let out = evaluate(
+        &p,
+        &src,
+        ReferenceLimits {
+            rows: 1000,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        render(&out.into_iter().collect::<Vec<_>>()),
+        BTreeMap::from([("2.00".into(), 1)])
+    );
+}
+
+#[test]
+fn wrong_branch_key_and_argument_controls_are_distinct() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |k, id, v: Option<i128>| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(k),
+                Value::BigInt(id),
+                v.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+            ],
+        )
+        .unwrap()
+    };
+    let rs = vec![
+        (row(1, 1, Some(100)), 2),
+        (row(1, 2, Some(-100)), 1),
+        (row(2, 3, None), 1),
+    ];
+    let ss = vec![(row(1, 4, Some(500)), 1), (row(2, 5, Some(100)), 1)];
+    for control in 0..3 {
+        let r = Plan::source(RelationId(1), schema.clone());
+        let s = Plan::source(RelationId(2), schema.clone());
+        let union = Plan::union_all(r.clone(), s).unwrap();
+        let alias = Plan::project(
+            r,
+            vec![
+                Projection {
+                    id: FieldId(4),
+                    name: "k".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(5),
+                    name: "id".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+                Projection {
+                    id: FieldId(6),
+                    name: "v".into(),
+                    expr: Expr::Column(FieldId(3)),
+                },
+            ],
+        )
+        .unwrap();
+        let keys = if control == 1 {
+            vec![(FieldId(2), FieldId(5))]
+        } else {
+            vec![(FieldId(1), FieldId(4))]
+        };
+        let join = Plan::inner_join(union, alias, keys).unwrap();
+        let p = Plan::sum_decimal(
+            join,
+            vec![FieldId(1)],
+            if control == 2 { FieldId(3) } else { FieldId(6) },
+            FieldId(7),
+            "sum".into(),
+        )
+        .unwrap();
+        let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+        let empty = vec![];
+        let s = if control == 0 { &empty } else { &ss };
+        let delta = e
+            .apply_sources(Epoch(0), &[(RelationId(1), &rs), (RelationId(2), s)])
+            .unwrap();
+        let mut out = BTreeMap::new();
+        for (row, w) in delta {
+            let key = match row.values() {
+                [Value::BigInt(k), Value::Numeric(n)] => format!("{k}:{n}"),
+                [Value::BigInt(k), Value::Null] => format!("{k}:NULL"),
+                _ => panic!("group"),
+            };
+            assert!(out.insert(key, *w).is_none());
+        }
+        let expected = match control {
+            0 | 1 => BTreeMap::from([("1:3.00".into(), 1), ("2:NULL".into(), 1)]),
+            _ => BTreeMap::from([("1:18.00".into(), 1), ("2:1.00".into(), 1)]),
+        };
+        assert_eq!(out, expected);
+    }
 }
