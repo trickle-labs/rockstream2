@@ -188,3 +188,96 @@ fn paired_w1_binding_stays_on_legacy_path_and_fences_remain() {
         assert!(bind_join(sql, &rel).is_err(), "{sql}");
     }
 }
+
+#[test]
+fn joined_two_slot_variants_and_group_collisions() {
+    let ty = DecimalType::new(8, 2).unwrap();
+    let l = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "x", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "y", LogicalType::Decimal(ty)),
+    ])
+    .unwrap();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let a = Row::new(&l, vec![Value::BigInt(1), Value::Null]).unwrap();
+    let b = Row::new(&l, vec![Value::BigInt(1), Value::BigInt(7)]).unwrap();
+    let y = Row::new(
+        &r,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(ty, 250).unwrap()),
+        ],
+    )
+    .unwrap();
+    let numeric = || Value::Numeric(ScaledNumeric::new(NumericInteger::from(500), 2).unwrap());
+    for (sql, values) in [
+        (
+            "SELECT COUNT(a.x), SUM(b.y) FROM l a JOIN r b ON a.k=b.k",
+            vec![Value::BigInt(1), numeric()],
+        ),
+        (
+            "SELECT SUM(b.y), SUM(b.y) FROM l a JOIN r b ON a.k=b.k",
+            vec![numeric(), numeric()],
+        ),
+        (
+            "SELECT COUNT(a.x), COUNT(a.x) FROM l a JOIN r b ON a.k=b.k",
+            vec![Value::BigInt(1), Value::BigInt(1)],
+        ),
+    ] {
+        let p = bind_join(sql, &rel).unwrap();
+        assert!(
+            matches!(p.node(),Node::Project{input,..} if matches!(input.node(),Node::OrderedAggregates{..})),
+            "{sql}"
+        );
+        let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+        let expected = Row::new(p.schema(), values).unwrap();
+        let delta = e
+            .apply(
+                Epoch(0),
+                &vec![(a.clone(), 1), (b.clone(), 1)],
+                &vec![(y.clone(), 1)],
+            )
+            .unwrap();
+        assert!(delta.contains(&(expected, 1)), "{sql}");
+    }
+    let p = bind_join(
+        "SELECT COUNT(*) AS a, COUNT(a.k) AS b FROM l a JOIN r b ON a.k=b.k GROUP BY a.x",
+        &rel,
+    )
+    .unwrap();
+    let expected = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(1)]).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty());
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(a.clone(), 1), (b.clone(), 1)],
+            &vec![(y.clone(), 1)]
+        )
+        .unwrap(),
+        &[(expected.clone(), 2)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(a, -1)], &vec![]).unwrap(),
+        &[(expected.clone(), -1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(b, -1)], &vec![(y, -1)]).unwrap(),
+        &[(expected, -1)]
+    );
+}

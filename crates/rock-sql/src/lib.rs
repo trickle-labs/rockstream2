@@ -434,11 +434,37 @@ fn bind_aggregate(
             _ => false,
         })
         .count();
+    // Keep the established paired join lowering and its exact field IDs.
+    let legacy_pair = if !direct_source && functions == 2 {
+        let mut count_star = false;
+        let mut sum = false;
+        for item in projection {
+            let expr = match item {
+                SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => expr,
+                _ => continue,
+            };
+            let SqlExpr::Function(function) = unnest(expr) else {
+                continue;
+            };
+            if is_count_name(function).unwrap_or(false)
+                && matches!(&function.args, FunctionArguments::List(args) if matches!(args.args.as_slice(), [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)]))
+            {
+                count_star = true;
+            }
+            sum |= is_sum_name(function).unwrap_or(false);
+        }
+        count_star && sum
+    } else {
+        false
+    };
     if (direct_source
         && functions >= 2
         && (matches!(plan.node(), Node::Source(_))
             || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
-        || (!direct_source && functions == 3 && matches!(plan.node(), Node::InnerJoin { .. }))
+        || (!direct_source
+            && (2..=3).contains(&functions)
+            && !legacy_pair
+            && matches!(plan.node(), Node::InnerJoin { .. }))
     {
         if functions > 3 {
             return Err(BindError::Unsupported);
