@@ -211,7 +211,7 @@ fn unmatched_expression_error_and_state_exhaustion_are_atomic() {
     );
 }
 #[test]
-fn computed_keys_are_admitted_but_nested_filters_and_self_joins_are_not() {
+fn computed_keys_and_nested_filters_are_admitted_but_self_joins_are_not() {
     let left = projected(1, 1, 11);
     let right = projected(2, 3, 21);
     let key = Plan::inner_join(
@@ -254,10 +254,31 @@ fn computed_keys_are_admitted_but_nested_filters_and_self_joins_are_not() {
     )
     .unwrap();
     let join = Plan::inner_join(filter, right.clone(), vec![(FieldId(11), FieldId(21))]).unwrap();
-    assert!(matches!(
-        JoinEngine::new(&join, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let expected = Row::new(
+        join.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(4),
+            Value::BigInt(5),
+            Value::Boolean(true),
+            Value::BigInt(7),
+            Value::BigInt(4),
+            Value::BigInt(5),
+            Value::Boolean(true),
+        ],
+    )
+    .unwrap();
+    let mut nested = JoinEngine::new(&join, limits()).unwrap();
+    assert_eq!(
+        nested
+            .apply(
+                Epoch(0),
+                &vec![(row(&schema(1), 7, Some(4)), 2)],
+                &vec![(row(&schema(3), 7, Some(4)), 3)]
+            )
+            .unwrap(),
+        &[(expected, 6)]
+    );
     let other = projected(1, 1, 21);
     let same = Plan::inner_join(left.clone(), other, vec![(FieldId(11), FieldId(21))]).unwrap();
     assert!(matches!(

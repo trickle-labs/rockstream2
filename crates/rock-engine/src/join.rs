@@ -75,6 +75,8 @@ pub struct JoinEngine<'a> {
     right_keys: Vec<usize>,
     left_derived: bool,
     right_derived: bool,
+    left_chain: bool,
+    right_chain: bool,
     limits: Limits,
     epoch: Epoch,
     left: Arrangement,
@@ -130,8 +132,12 @@ impl<'a> JoinEngine<'a> {
         let Node::InnerJoin { left, right, keys } = join.node() else {
             unreachable!()
         };
-        let (left_id, left_schema) = source(left, &mut budget)?;
-        let (right_id, right_schema) = source(right, &mut budget)?;
+        let left_source = source(left, &mut budget)?;
+        let right_source = source(right, &mut budget)?;
+        let (left_id, left_schema) = (left_source.id, left_source.schema);
+        let (right_id, right_schema) = (right_source.id, right_source.schema);
+        let left_chain = left_source.filters > 1 || left_source.projects > 1;
+        let right_chain = right_source.filters > 1 || right_source.projects > 1;
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
         let mut computed_key = false;
@@ -151,8 +157,18 @@ impl<'a> JoinEngine<'a> {
             )?;
             let left_key = field_index(left.schema(), l);
             let right_key = field_index(right.schema(), r);
-            let left_total = key_is_total(left, left_key, left_schema, &mut budget)?;
-            let right_total = key_is_total(right, right_key, right_schema, &mut budget)?;
+            // A chained derived key needs the complete ordered transform. Its
+            // transitive totality is not yet established for JoinCount.
+            let left_total = if left_chain && left_key >= left_schema.fields().len() {
+                false
+            } else {
+                key_is_total(left, left_key, left_schema, &mut budget)?
+            };
+            let right_total = if right_chain && right_key >= right_schema.fields().len() {
+                false
+            } else {
+                key_is_total(right, right_key, right_schema, &mut budget)?
+            };
             let lc = left_key >= left_schema.fields().len();
             let rc = right_key >= right_schema.fields().len();
             left_derived |= lc && !left_total;
@@ -168,8 +184,12 @@ impl<'a> JoinEngine<'a> {
             budget.work(2)?;
             let left_filtered = input_filter(left).is_some();
             let right_filtered = input_filter(right).is_some();
-            count_computed_unsupported =
-                left_derived || right_derived || left_filtered || right_filtered;
+            count_computed_unsupported = left_derived
+                || right_derived
+                || left_filtered
+                || right_filtered
+                || left_chain
+                || right_chain;
             left_derived |= left_computed && left_filtered;
             right_derived |= right_computed && right_filtered;
             budget.work(
@@ -194,7 +214,9 @@ impl<'a> JoinEngine<'a> {
         if left_id == right_id && left_schema != right_schema {
             return Err(Error::UnsupportedPlan);
         }
-        if left_id == right_id && (input_has_appended(left) || input_has_appended(right)) {
+        if left_id == right_id
+            && (left_chain || right_chain || input_has_appended(left) || input_has_appended(right))
+        {
             return Err(Error::UnsupportedPlan);
         }
         inspect_composed_plan(join, &mut budget)?;
@@ -215,6 +237,8 @@ impl<'a> JoinEngine<'a> {
             right_keys,
             left_derived,
             right_derived,
+            left_chain,
+            right_chain,
             limits,
             epoch: Epoch(0),
             left: Arrangement::new(),
@@ -432,8 +456,11 @@ impl<'a> JoinEngine<'a> {
             unreachable!()
         };
         // Validate predicates even when a row has no matching opposite key.
-        for (prepared, plan) in [(&l, left_plan.as_ref()), (r, right_plan.as_ref())] {
-            if input_has_appended(plan) {
+        for (prepared, plan, chain) in [
+            (&l, left_plan.as_ref(), self.left_chain),
+            (r, right_plan.as_ref(), self.right_chain),
+        ] {
+            if chain || input_has_appended(plan) {
                 for item in prepared {
                     transform(plan, &item.row, budget)?;
                 }
@@ -484,6 +511,7 @@ impl<'a> JoinEngine<'a> {
                     &mut delta,
                     budget,
                     for_reducer,
+                    (self.left_chain, self.right_chain),
                 )
             },
         )?;
@@ -667,9 +695,26 @@ pub(super) fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<
     budget.bytes(plan.schema().allocated_bytes().ok_or(Error::ByteLimit)?)
 }
 
-// A positional rename is a bijection on rows, so source admission and indexed
-// state can use the original values without a separate projected arrangement.
-fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Schema), Error> {
+// Every admitted projection keeps the full physical row in its prefix.
+struct RoleSource<'a> {
+    id: RelationId,
+    schema: &'a Schema,
+    filters: usize,
+    projects: usize,
+}
+
+fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<RoleSource<'a>, Error> {
+    source_at(plan, budget, 0)
+}
+
+fn source_at<'a>(
+    plan: &'a Plan,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<RoleSource<'a>, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
     inspect_composed_plan(plan, budget)?;
     match plan.node() {
         Node::Source(id) => {
@@ -683,29 +728,20 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
             {
                 return Err(Error::UnsupportedPlan);
             }
-            Ok((*id, plan.schema()))
+            Ok(RoleSource {
+                id: *id,
+                schema: plan.schema(),
+                filters: 0,
+                projects: 0,
+            })
         }
         Node::Filter { input, predicate } => {
-            if !matches!(input.node(), Node::Source(_) | Node::Project { .. }) {
-                return Err(Error::UnsupportedPlan);
-            }
-            if let Node::Project { input: source, .. } = input.node()
-                && !matches!(source.node(), Node::Source(_))
-            {
-                return Err(Error::UnsupportedPlan);
-            }
             inspect_expr(predicate, budget, 0)?;
-            source(input, budget)
+            let mut result = source_at(input, budget, depth + 1)?;
+            result.filters += 1;
+            Ok(result)
         }
         Node::Project { input, expressions } => {
-            if !matches!(input.node(), Node::Source(_) | Node::Filter { .. }) {
-                return Err(Error::UnsupportedPlan);
-            }
-            if let Node::Filter { input: source, .. } = input.node()
-                && !matches!(source.node(), Node::Source(_))
-            {
-                return Err(Error::UnsupportedPlan);
-            }
             budget.bytes(
                 expressions
                     .capacity()
@@ -713,21 +749,34 @@ fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Sc
                     .ok_or(Error::ByteLimit)?,
             )?;
             budget.work(expressions.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            let original_len = input.schema().fields().len();
-            if expressions.len() < original_len {
+            // Preserve the historical early rejection for the original shallow path.
+            let shallow = matches!(input.node(), Node::Source(_))
+                || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)));
+            if shallow && expressions.len() < input.schema().fields().len() {
                 return Err(Error::UnsupportedPlan);
             }
+            let mut prefix = 0usize;
             for (index, projection) in expressions.iter().enumerate() {
                 budget.bytes(projection.name.capacity())?;
-                if let Some(field) = input.schema().fields().get(index) {
-                    if !matches!(&projection.expr, Expr::Column(id) if *id == field.id) {
+                if index == prefix
+                    && input.schema().fields().get(index).is_some_and(
+                        |field| matches!(&projection.expr, Expr::Column(id) if *id == field.id),
+                    )
+                {
+                    prefix += 1;
+                } else {
+                    if shallow && index < input.schema().fields().len() {
                         return Err(Error::UnsupportedPlan);
                     }
-                } else {
                     inspect_expr(&projection.expr, budget, 0)?;
                 }
             }
-            source(input, budget)
+            let mut result = source_at(input, budget, depth + 1)?;
+            if prefix < result.schema.fields().len() {
+                return Err(Error::UnsupportedPlan);
+            }
+            result.projects += 1;
+            Ok(result)
         }
         _ => Err(Error::UnsupportedPlan),
     }
@@ -1138,6 +1187,7 @@ fn emit(
     output: &mut Vec<Change>,
     budget: &mut Budget,
     for_reducer: bool,
+    chains: (bool, bool),
 ) -> Result<(), Error> {
     charge_compare(budget, &change.key, other)?;
     let (left, right) = if left_change {
@@ -1153,7 +1203,7 @@ fn emit(
     else {
         unreachable!()
     };
-    let left_projected = if input_has_appended(left_plan) {
+    let left_projected = if chains.0 || input_has_appended(left_plan) {
         let Some(row) = transform(left_plan, left, budget)? else {
             return Ok(());
         };
@@ -1164,7 +1214,7 @@ fn emit(
         }
         None
     };
-    let right_projected = if input_has_appended(right_plan) {
+    let right_projected = if chains.1 || input_has_appended(right_plan) {
         let Some(row) = transform(right_plan, right, budget)? else {
             return Ok(());
         };
