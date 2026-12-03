@@ -515,6 +515,9 @@ fn bind_aggregate(
         {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
         }
+        (None, Some(expr), None, _) if direct_source => {
+            Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
+        }
         (Some(None), Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_)))
             if matches!(plan.node(), Node::InnerJoin { .. }) =>
         {
