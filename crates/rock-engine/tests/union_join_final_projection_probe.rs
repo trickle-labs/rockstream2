@@ -54,6 +54,7 @@ fn projected_repeated_source_collides_and_retracts() {
         .apply_sources(Epoch(1), &[(RelationId(1), &vec![(a, -1), (b, -1)])])
         .unwrap();
     assert_eq!(d.len(), 1);
+    assert_eq!(d[0].0.values(), &[Value::BigInt(7)]);
     assert_eq!(d[0].1, -8);
 }
 
@@ -102,6 +103,7 @@ fn distinct_source_wide_collision_overflow_retry_and_cancellation() {
         .unwrap()
         .to_vec();
     assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0.values(), &[Value::BigInt(7)]);
     assert_eq!(first[0].1, 1);
     let before = e.output().to_vec();
     let too_big = vec![(a.clone(), i64::MAX)];
@@ -129,6 +131,7 @@ fn distinct_source_wide_collision_overflow_retry_and_cancellation() {
         .apply_sources(Epoch(1), &[(RelationId(1), &empty), (RelationId(2), &add)])
         .unwrap();
     assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].0.values(), &[Value::BigInt(7)]);
     assert_eq!(delta[0].1, i64::MAX - 1);
     let refs = evaluate(
         &p,
@@ -161,6 +164,7 @@ fn distinct_source_wide_collision_overflow_retry_and_cancellation() {
         )
         .unwrap();
     assert_eq!(out.len(), 1);
+    assert_eq!(out[0].0.values(), &[Value::BigInt(7)]);
     assert_eq!(out[0].1, -i64::MAX);
 }
 
@@ -350,4 +354,179 @@ fn projected_fixed_limits_preserve_both_sources_and_retry() {
             Err(Error::InvalidMultiplicity)
         );
     }
+}
+
+#[test]
+fn projected_reordered_duplicate_nullable_columns_match_complete_reference_bag() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate};
+    use rock_engine::Error;
+    use std::collections::BTreeMap;
+    let schema = Schema::new(vec![
+        f(1),
+        Field {
+            id: FieldId(2),
+            name: "nullable".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let r = Plan::source(RelationId(1), schema.clone());
+    let s = Plan::source(RelationId(2), schema.clone());
+    let cols = |p: Plan, a, b| {
+        Plan::project(
+            p,
+            vec![
+                Projection {
+                    id: FieldId(a),
+                    name: "k".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(b),
+                    name: "v".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let union = Plan::union_all(cols(r.clone(), 10, 11), cols(s, 10, 11)).unwrap();
+    let join = Plan::inner_join(union, cols(r, 20, 21), vec![(FieldId(10), FieldId(20))]).unwrap();
+    let p = Plan::project(
+        join,
+        vec![
+            Projection {
+                id: FieldId(30),
+                name: "left".into(),
+                expr: Expr::Column(FieldId(11)),
+            },
+            Projection {
+                id: FieldId(31),
+                name: "right".into(),
+                expr: Expr::Column(FieldId(21)),
+            },
+            Projection {
+                id: FieldId(32),
+                name: "left_again".into(),
+                expr: Expr::Column(FieldId(11)),
+            },
+        ],
+    )
+    .unwrap();
+    let row = |v| Row::new(&schema, vec![Value::BigInt(7), v]).unwrap();
+    let a = row(Value::Null);
+    let b = row(Value::BigInt(4));
+    let c = row(Value::BigInt(5));
+    let expected = |v: Value| Row::new(p.schema(), vec![v.clone(), Value::Null, v]).unwrap();
+    let zero = expected(Value::Null);
+    let four = expected(Value::BigInt(4));
+    let five = expected(Value::BigInt(5));
+    let mut e = UnionJoinEngine::new(&p, lim()).unwrap();
+    let init = e
+        .apply_sources(
+            Epoch(0),
+            &[
+                (RelationId(1), &vec![(a.clone(), 1)]),
+                (RelationId(2), &vec![(b.clone(), 1)]),
+            ],
+        )
+        .unwrap()
+        .to_vec();
+    assert_eq!(init.len(), 2);
+    assert_eq!(
+        init.iter().cloned().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([(zero.clone(), 1), (four.clone(), 1)])
+    );
+    let refs = evaluate(
+        &p,
+        &Sources::from([
+            (RelationId(1), vec![(a.clone(), 1)]),
+            (RelationId(2), vec![(b.clone(), 1)]),
+        ]),
+        ReferenceLimits {
+            rows: 1000,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(refs, BTreeMap::from([(zero.clone(), 1), (four.clone(), 1)]));
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[
+                (RelationId(1), &vec![(a.clone(), -2)]),
+                (RelationId(2), &vec![(c.clone(), 1)])
+            ]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[
+                (RelationId(1), &vec![]),
+                (RelationId(2), &vec![(c.clone(), -1)])
+            ]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    let delta = e
+        .apply_sources(
+            Epoch(1),
+            &[
+                (RelationId(1), &vec![]),
+                (RelationId(2), &vec![(b, -1), (c, 1)]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    assert_eq!(
+        delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([(four, -1), (five.clone(), 1)])
+    );
+    let delta = e
+        .apply_sources(
+            Epoch(2),
+            &[(RelationId(1), &vec![(a, -1)]), (RelationId(2), &vec![])],
+        )
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    assert_eq!(
+        delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([(zero, -1), (five, -1)])
+    );
+}
+
+#[test]
+fn zero_column_projection_collapses_complete_join_bag() {
+    let s = Schema::new(vec![f(1), f(2)]).unwrap();
+    let src = Plan::source(RelationId(1), s.clone());
+    let left = projection(src.clone(), 10, 1);
+    let union = Plan::union_all(left.clone(), left).unwrap();
+    let right = projection(src, 20, 1);
+    let j = Plan::inner_join(union, right, vec![(FieldId(10), FieldId(20))]).unwrap();
+    let p = Plan::project(j, vec![]).unwrap();
+    let a = Row::new(&s, vec![Value::BigInt(1), Value::BigInt(10)]).unwrap();
+    let b = Row::new(&s, vec![Value::BigInt(2), Value::BigInt(20)]).unwrap();
+    let mut e = UnionJoinEngine::new(&p, lim()).unwrap();
+    let d = e
+        .apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &vec![(a.clone(), 1), (b.clone(), 1)])],
+        )
+        .unwrap();
+    assert_eq!(d.len(), 1);
+    assert!(d[0].0.values().is_empty());
+    assert_eq!(d[0].1, 4);
+    let d = e
+        .apply_sources(Epoch(1), &[(RelationId(1), &vec![(a, -1), (b, -1)])])
+        .unwrap();
+    assert_eq!(d.len(), 1);
+    assert!(d[0].0.values().is_empty());
+    assert_eq!(d[0].1, -4);
 }
