@@ -1651,3 +1651,6 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-joined-ordered-avg-sq
 
 # Original filtered ordered COUNT expression and wrong-argument control.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-count-expr-postgres.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL filtered joined ordered AVG with wrong-argument/key controls.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-filtered-joined-avg-sql-postgres.py')], cwd=root, check=True, env=os.environ)

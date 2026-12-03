@@ -543,7 +543,8 @@ fn bind_aggregate(
                                     && (matches!(plan.node(), Node::Source(_))
                                         || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
                                     || (!direct_source
-                                        && matches!(plan.node(), Node::InnerJoin { .. })))
+                                        && (matches!(plan.node(), Node::InnerJoin { .. })
+                                            || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))))
                                     && plan.schema().fields().iter().any(|f| {
                                         f.id == field
                                             && matches!(f.data_type, LogicalType::Decimal(_))

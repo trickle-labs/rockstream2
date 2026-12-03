@@ -560,7 +560,7 @@ impl Plan {
             }
             if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
                 if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
-                    && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
+                    && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. }))
                 {
                     return Err(PlanError::WrongExpressionType);
                 }

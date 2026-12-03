@@ -212,6 +212,20 @@ fn joined_sql_slots_preserve_scale_and_retry() {
             .len(),
         1
     );
+    let formerly_fenced = bind_join(
+        "SELECT COUNT(l.x), AVG(r.y) FROM lefts l JOIN rights r ON l.id=r.id WHERE l.g>0",
+        &rel,
+    )
+    .unwrap();
+    let mut filtered = JoinAvgEngine::new(&formerly_fenced, lim).unwrap();
+    let delta = filtered
+        .apply(
+            Epoch(0),
+            &vec![(ls[0].0.clone(), 1)],
+            &vec![(rs[0].0.clone(), 1)],
+        )
+        .unwrap();
+    assert!(delta.iter().any(|(r,w)| w == 1 && matches!(r.values(), [Value::BigInt(0),Value::Numeric(v)] if v.to_string() == "1.00000000000000000000")));
     let w1 = bind_join(
         "SELECT COUNT(*), SUM(r.z) FROM lefts l JOIN rights r ON l.id=r.id",
         &rel,
@@ -221,7 +235,6 @@ fn joined_sql_slots_preserve_scale_and_retry() {
         matches!(w1.node(),Node::Project{input,..} if matches!(input.node(),Node::CountSumDecimal{..}))
     );
     for q in [
-        "SELECT COUNT(l.x), AVG(r.y) FROM lefts l JOIN rights r ON l.id=r.id WHERE l.g>0",
         "SELECT COUNT(l.x), AVG(r.y) FROM lefts l JOIN rights r ON l.id+1=r.id",
         "SELECT COUNT(l.x), AVG(r.y+1) FROM lefts l JOIN rights r ON l.id=r.id",
         "SELECT COUNT(l.x), AVG(DISTINCT r.y) FROM lefts l JOIN rights r ON l.id=r.id",
