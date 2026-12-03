@@ -385,9 +385,15 @@ impl Plan {
     ) -> Result<Self, PlanError> {
         const MAX_ITEMS: usize = 4096;
         const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let aggregate_input = match input.node() {
+            Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }) => {
+                input.as_ref()
+            }
+            _ => &input,
+        };
         let source_input = matches!(input.node(), Node::Source(_))
             || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
-            || matches!(input.node(), Node::InnerJoin { left, right, .. }
+            || matches!(aggregate_input.node(), Node::InnerJoin { left, right, .. }
                 if matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b));
         if !source_input || slots.is_empty() {
             return Err(PlanError::WrongExpressionType);
@@ -449,7 +455,7 @@ impl Plan {
                 .and_then(|n| n.checked_add(predicate_backing(predicate, 0, &mut 0)?))
                 .ok_or(PlanError::ResourceLimit)?;
         }
-        if let Node::InnerJoin { left, right, keys } = input.node() {
+        if let Node::InnerJoin { left, right, keys } = aggregate_input.node() {
             retained = retained
                 .checked_add(2 * std::mem::size_of::<Plan>())
                 .and_then(|n| n.checked_add(left.schema.allocated_bytes()?))
@@ -2212,6 +2218,11 @@ fn evaluate_joined_ordered(
     if depth >= 128 {
         return Err(EvaluationError::WorkLimit);
     }
+    let (join, predicate) = match join.node() {
+        Node::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
+        Node::InnerJoin { .. } => (join, None),
+        _ => return Err(EvaluationError::UnsupportedPlan),
+    };
     let Node::InnerJoin { left, right, keys } = join.node() else {
         return Err(EvaluationError::UnsupportedPlan);
     };
@@ -2327,6 +2338,22 @@ fn evaluate_joined_ordered(
             });
             if !matches {
                 continue;
+            }
+            if let Some(predicate) = predicate {
+                let count = l
+                    .values()
+                    .len()
+                    .checked_add(r.values().len())
+                    .ok_or(EvaluationError::ByteLimit)?;
+                let mut values = budget.values(count)?;
+                for value in l.values().iter().chain(r.values()) {
+                    values.push(budget.clone_value(value)?);
+                }
+                budget.work(count)?;
+                let row = Row::new(join.schema(), values).expect("validated joined schema");
+                if expression(predicate, join.schema(), &row, budget, 0)? != Value::Boolean(true) {
+                    continue;
+                }
             }
             let weight = i128::from(lw.to_i64().expect("validated source weight"))
                 * i128::from(rw.to_i64().expect("validated source weight"));
@@ -2888,7 +2915,9 @@ fn evaluate_node_boundary(
             groups,
             slots,
         } => {
-            if matches!(input.node(), Node::InnerJoin { .. }) {
+            if matches!(input.node(), Node::InnerJoin { .. })
+                || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))
+            {
                 return evaluate_joined_ordered(
                     plan,
                     input,
