@@ -1235,10 +1235,35 @@ fn bind_union_join(
         joined = Plan::filter(joined, expr).map_err(BindError::InvalidPlan)?;
     }
     if !has_function(&projection) {
-        if !derived_projection || !groups.is_empty() {
+        if !groups.is_empty() {
             return Err(BindError::Unsupported);
         }
-        return project_join(joined, &projection, &columns);
+        if derived_projection {
+            return project_join(joined, &projection, &columns);
+        }
+        let Node::InnerJoin { left, .. } = joined.node() else {
+            return Err(BindError::Unsupported);
+        };
+        let Node::UnionAll {
+            left: first,
+            right: second,
+        } = left.node()
+        else {
+            return Err(BindError::Unsupported);
+        };
+        let plain_branch = |branch: &Plan| {
+            matches!(branch.node(), Node::Project { input, expressions }
+            if matches!(input.node(), Node::Source(_)) && expressions.iter().all(|p| matches!(p.expr, Expr::Column(_))))
+        };
+        if !plain_branch(first) || !plain_branch(second) {
+            return Err(BindError::Unsupported);
+        }
+        let output = project_join(joined, &projection, &columns)?;
+        if !matches!(output.node(), Node::Project { expressions, .. } if expressions.iter().all(|p| matches!(p.expr, Expr::Column(_))))
+        {
+            return Err(BindError::Unsupported);
+        }
+        return Ok(output);
     }
     let aggregate = bind_aggregate(
         joined,

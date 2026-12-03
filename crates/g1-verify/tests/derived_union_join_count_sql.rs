@@ -1,5 +1,5 @@
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
-use rock_engine::{Error, JoinCountEngine, Limits};
+use rock_engine::{Error, JoinCountEngine, Limits, UnionJoinEngine};
 use rock_sql::{BindError, Relation, bind_join, bind_relations};
 
 const SQL: &str = "SELECT COUNT(t.x) FROM (SELECT u.v + 1 AS x FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r z ON u.k=z.k WHERE z.v > 0) t WHERE t.x > 1";
@@ -144,7 +144,6 @@ fn derived_union_fences_and_names() {
         },
     ];
     for sql in [
-        "SELECT u.v FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r z ON u.k=z.k",
         "SELECT SUM(t.x) FROM (SELECT u.v AS x FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r z ON u.k=z.k) t",
         "SELECT COUNT(t.x) FROM (SELECT u.v AS x FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r z ON u.k+1=z.k) t",
         "SELECT COUNT(t.x) FROM (SELECT u.v AS x FROM (SELECT k,v FROM r UNION SELECT k,v FROM s) u JOIN r z ON u.k=z.k) t",
@@ -153,6 +152,25 @@ fn derived_union_fences_and_names() {
     ] {
         assert!(bind_join(sql, &relations).is_err(), "{sql}");
     }
+    let projected = bind_join(
+        "SELECT u.v FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r z ON u.k=z.k",
+        &relations,
+    )
+    .unwrap();
+    let mut join = UnionJoinEngine::new(&projected, limits()).unwrap();
+    let row = |v| Row::new(&s, vec![Value::BigInt(1), Value::BigInt(v)]).unwrap();
+    let delta = join
+        .apply_sources(
+            Epoch(0),
+            &[
+                (RelationId(1), &vec![(row(5), 1)]),
+                (RelationId(2), &vec![(row(7), 1)]),
+            ],
+        )
+        .unwrap()
+        .to_vec();
+    let output = |v| Row::new(projected.schema(), vec![Value::BigInt(v)]).unwrap();
+    assert_eq!(delta, vec![(output(5), 1), (output(7), 1)]);
     let unknown = SQL.replace("t.x > 1", "other.x > 1");
     assert!(matches!(
         bind_join(&unknown, &relations),

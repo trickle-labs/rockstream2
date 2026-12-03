@@ -83,7 +83,6 @@ fn aliases_ambiguity_and_unsupported_shapes_are_checked() {
         "SELECT COUNT(u.v) FROM (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) u JOIN r t ON u.k + 1 = t.k",
         "SELECT COUNT(u.v) FROM (SELECT k + 1 AS k, v FROM r UNION ALL SELECT k, v FROM s) u JOIN r t ON u.k = t.k",
         "SELECT COUNT(u.v) FROM (SELECT k, v FROM r UNION ALL SELECT k + 1 AS k, v FROM s) u JOIN r t ON u.k = t.k",
-        "SELECT u.k FROM (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) u JOIN r t ON u.k = t.k",
         "SELECT SUM(u.v) FROM (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) u JOIN r t ON u.k = t.k",
         "SELECT COUNT(u.v) FROM r t JOIN (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) u ON u.k = t.k",
         "SELECT COUNT(u.v) FROM (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) u JOIN r t ON u.k = t.k JOIN s x ON t.k = x.k",
@@ -96,6 +95,21 @@ fn aliases_ambiguity_and_unsupported_shapes_are_checked() {
             ),
             "{sql}"
         );
+    }
+    let projected =
+        "SELECT u.k FROM (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) u JOIN r t ON u.k = t.k";
+    assert!(bind_join(projected, &rel).is_ok());
+    for sql in [
+        "SELECT u.k+1 FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT u.k FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k WHERE u.k>0",
+        "SELECT u.k FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k GROUP BY u.k",
+        "SELECT u.k FROM (SELECT k,v FROM r WHERE k>0 UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT u.k FROM (SELECT k,v+1 AS v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT u.k FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k+1=t.k",
+        "SELECT k FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT u.k FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s UNION ALL SELECT k,v FROM r) u JOIN r t ON u.k=t.k",
+    ] {
+        assert!(bind_join(sql, &rel).is_err(), "unexpected admission {sql}");
     }
     let ambiguous = "SELECT COUNT(k) FROM (SELECT k, v FROM r UNION ALL SELECT k, v FROM s) u JOIN r t ON u.k = t.k";
     assert_eq!(
