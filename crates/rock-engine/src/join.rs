@@ -724,6 +724,8 @@ impl<'a> JoinEngine<'a> {
         if peak_rows > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
+        let composed_candidate = !for_reducer && !self.lossy && !std::ptr::eq(self.plan, self.join);
+        let mut wide_composed = false;
         let mut delta = Vec::new();
         visit_changed_pairs(
             &l,
@@ -742,10 +744,11 @@ impl<'a> JoinEngine<'a> {
                     budget,
                     for_reducer || self.lossy,
                     (self.left_chain, self.right_chain),
+                    composed_candidate.then_some(&mut wide_composed),
                 )
             },
         )?;
-        if !self.lossy {
+        if !self.lossy && !wide_composed {
             consolidate(&mut delta, budget)?;
         }
         if for_reducer {
@@ -788,7 +791,13 @@ impl<'a> JoinEngine<'a> {
         }
         let outer_composed = !std::ptr::eq(self.plan, self.join);
         let composed = outer_composed || self.lossy;
-        if outer_composed && self.lossy {
+        if wide_composed {
+            #[cfg(test)]
+            composed_wide_controls::REACHED.with(|reached| reached.set(true));
+            budget.work(1)?;
+            delta = crate::ordered_stages::apply(self.plan, delta, budget)?;
+            consolidate_wide(&mut delta, budget)?;
+        } else if outer_composed && self.lossy {
             delta = transform_wide_groups(self.plan, delta, budget)?;
         } else if outer_composed {
             let mut transformed = Vec::new();
@@ -1517,6 +1526,7 @@ pub(super) fn pair_term(
     (other_old, other_new): (i64, i64),
     left_change: bool,
     check_visible_pair: bool,
+    wide_composed: Option<&mut bool>,
 ) -> Result<i128, Error> {
     let (left_old, left_new, right_old, right_new) = if left_change {
         (change.old, change.new, other_old, other_new)
@@ -1526,9 +1536,14 @@ pub(super) fn pair_term(
     observe!(matches, 1);
     let old_product = i128::from(left_old) * i128::from(right_old);
     let new_product = i128::from(left_new) * i128::from(right_new);
-    if check_visible_pair {
-        i64::try_from(old_product).map_err(|_| Error::Overflow)?;
-        i64::try_from(new_product).map_err(|_| Error::Overflow)?;
+    if check_visible_pair
+        && (i64::try_from(old_product).is_err() || i64::try_from(new_product).is_err())
+    {
+        if let Some(wide) = wide_composed {
+            *wide = true;
+        } else {
+            return Err(Error::Overflow);
+        }
     }
     Ok(if left_change {
         (i128::from(change.new) - i128::from(change.old)) * i128::from(other_old)
@@ -1548,6 +1563,7 @@ fn emit(
     budget: &mut Budget,
     for_reducer: bool,
     chains: (bool, bool),
+    wide_composed: Option<&mut bool>,
 ) -> Result<(), Error> {
     let Node::InnerJoin { left, right, .. } = join.node() else {
         unreachable!()
@@ -1564,6 +1580,7 @@ fn emit(
         budget,
         for_reducer,
         chains,
+        wide_composed,
     )
 }
 
@@ -1580,6 +1597,7 @@ pub(super) fn emit_role_pair<const ELIGIBLE: bool>(
     budget: &mut Budget,
     for_reducer: bool,
     chains: (bool, bool),
+    wide_composed: Option<&mut bool>,
 ) -> Result<(), Error> {
     charge_compare(budget, &change.key, other)?;
     let (left, right) = if left_change {
@@ -1611,7 +1629,13 @@ pub(super) fn emit_role_pair<const ELIGIBLE: bool>(
         }
         None
     };
-    let term = pair_term(change, (other_old, other_new), left_change, !for_reducer)?;
+    let term = pair_term(
+        change,
+        (other_old, other_new),
+        left_change,
+        !for_reducer,
+        wide_composed,
+    )?;
     if term == 0 {
         return Ok(());
     }
@@ -1783,3 +1807,7 @@ mod numeric_source_admission_tests {
 #[cfg(test)]
 #[path = "noninjective_work.rs"]
 pub(crate) mod noninjective_work;
+
+#[cfg(test)]
+#[path = "composed_wide_controls.rs"]
+mod composed_wide_controls;

@@ -485,6 +485,7 @@ impl<'a> join::JoinEngine<'a> {
                         budget,
                         true,
                         (true, true),
+                        None,
                     )
                 },
             )?;
@@ -1128,7 +1129,8 @@ mod eligible_invariant_tests {
                 &mut Vec::new(),
                 &mut exhausted,
                 true,
-                (true, true)
+                (true, true),
+                None
             ),
             Err(Error::WorkLimit)
         );
@@ -1148,6 +1150,7 @@ mod eligible_invariant_tests {
             &mut budget,
             true,
             (true, true),
+            None,
         )
         .unwrap();
     }
