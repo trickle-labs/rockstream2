@@ -342,3 +342,83 @@ fn reordered_narrow_group_and_dropped_group_projections() {
         assert_eq!(reference.values().next(), Some(&2));
     }
 }
+
+#[test]
+fn narrow_output_limit_rolls_back_both_aggregate_engines() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let s = schema(ty);
+        let sum = bind(
+            "SELECT tag, SUM(v) FROM t GROUP BY tag",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let avg = bind(
+            "SELECT tag, AVG(v) FROM t GROUP BY tag",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let a = row(&s, ty, 1, 1);
+        let rejected = row(&s, ty, 2, 1);
+        let mut lim = limits();
+        lim.output_rows = 1;
+        let mut se = SumEngine::new(&sum, lim).unwrap();
+        let mut ae = AvgEngine::new(&avg, lim).unwrap();
+        se.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        ae.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        let before = se.output().to_vec();
+        let avg_before = ae
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            se.apply(Epoch(1), RelationId(1), &vec![(rejected.clone(), 1)]),
+            Err(Error::OutputLimit)
+        );
+        assert!(matches!(
+            ae.apply(Epoch(1), RelationId(1), &vec![(rejected.clone(), 1)]),
+            Err(Error::OutputLimit)
+        ));
+        assert_eq!(se.epoch(), Epoch(1));
+        assert_eq!(se.output(), before);
+        assert_eq!(ae.epoch(), Epoch(1));
+        assert_eq!(
+            ae.output()
+                .iter()
+                .map(|(r, w)| (r.to_owned(), w))
+                .collect::<Vec<_>>(),
+            avg_before
+        );
+        assert_eq!(
+            se.apply(Epoch(1), RelationId(1), &vec![(rejected.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert!(matches!(
+            ae.apply(Epoch(1), RelationId(1), &vec![(rejected, -1)]),
+            Err(Error::InvalidMultiplicity)
+        ));
+        let sum_delta = se
+            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+            .unwrap();
+        assert_eq!(sum_delta.len(), 1);
+        assert_eq!(sum_delta[0].1, -1);
+        assert_eq!(
+            sum_delta[0].0.values(),
+            &[Value::BigInt(1), Value::BigInt(1)]
+        );
+        let avg_delta = ae.apply(Epoch(1), RelationId(1), &vec![(a, -1)]).unwrap();
+        let (r, w) = avg_delta.iter().next().unwrap();
+        assert_eq!(w, -1);
+        let [Value::BigInt(1), Value::Numeric(n)] = r.values() else {
+            panic!("AVG")
+        };
+        assert_eq!(n.to_string(), "1.00000000000000000000");
+        assert_eq!(n.scale(), 20);
+    }
+}
