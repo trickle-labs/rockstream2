@@ -457,7 +457,11 @@ impl Plan {
             && slots.iter().any(|slot| {
                 !matches!(
                     slot,
-                    AggregateSlot::CountExpr { .. } | AggregateSlot::SumDecimal { .. }
+                    AggregateSlot::CountStar { .. }
+                        | AggregateSlot::Count { .. }
+                        | AggregateSlot::CountExpr { .. }
+                        | AggregateSlot::SumInteger { .. }
+                        | AggregateSlot::SumDecimal { .. }
                 )
             })
         {

@@ -303,23 +303,25 @@ fn independently_specified_union_join_count_sum_cuts() {
     );
     assert_eq!(tested.epoch(), Epoch(1));
     assert_eq!(tested.output(), before);
-    let absent_left = vec![(make_left(20), -1)];
-    let absent_right = vec![(make_right(20), -1)];
     let empty = vec![];
-    assert_eq!(
-        tested.apply_sources(
-            Epoch(1),
-            &[(RelationId(1), &absent_left), (RelationId(2), &empty)]
-        ),
-        Err(Error::InvalidMultiplicity)
-    );
-    assert_eq!(
-        tested.apply_sources(
-            Epoch(1),
-            &[(RelationId(1), &empty), (RelationId(2), &absent_right)]
-        ),
-        Err(Error::InvalidMultiplicity)
-    );
+    for key in [20, 21] {
+        let absent_left = vec![(make_left(key), -1)];
+        let absent_right = vec![(make_right(key), -1)];
+        assert_eq!(
+            tested.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &absent_left), (RelationId(2), &empty)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            tested.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &empty), (RelationId(2), &absent_right)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
     let retry_left = vec![(make_left(30), 1)];
     let retry_right = vec![(make_right(30), 1)];
     let actual = tested
@@ -438,9 +440,10 @@ fn lossy_repeated_roles_keep_wide_null_count_and_zero_sum() {
         Plan::ordered_aggregates(
             join.clone(),
             vec![],
-            vec![AggregateSlot::CountStar {
+            vec![AggregateSlot::AvgDecimal {
+                field: FieldId(13),
                 id: FieldId(20),
-                name: "c".into()
+                name: "avg".into()
             }]
         ),
         Err(PlanError::WrongExpressionType)
