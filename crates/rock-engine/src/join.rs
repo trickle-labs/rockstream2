@@ -1673,4 +1673,4 @@ mod numeric_source_admission_tests {
 
 #[cfg(test)]
 #[path = "noninjective_work.rs"]
-mod noninjective_work;
+pub(crate) mod noninjective_work;

@@ -13,6 +13,8 @@ pub struct JoinCountEngine<'a> {
     count: CountEngine<'a>,
     input: &'a Plan,
     limits: Limits,
+    #[cfg(test)]
+    last_work: usize,
 }
 
 impl<'a> JoinCountEngine<'a> {
@@ -65,6 +67,8 @@ impl<'a> JoinCountEngine<'a> {
             count,
             input,
             limits,
+            #[cfg(test)]
+            last_work: 0,
         })
     }
     pub fn epoch(&self) -> Epoch {
@@ -126,6 +130,10 @@ impl<'a> JoinCountEngine<'a> {
             .is_none_or(|n| n > self.limits.state_rows)
         {
             return Err(Error::StateLimit);
+        }
+        #[cfg(test)]
+        {
+            self.last_work = self.limits.work - budget.remaining_work;
         }
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
@@ -315,3 +323,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "lossy_count_work.rs"]
+mod lossy_count_work;
