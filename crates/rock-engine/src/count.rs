@@ -247,8 +247,8 @@ impl<'a> CountEngine<'a> {
                 (None, Some(expr))
             }
         };
-        let sum_scale = if sum_mode && counted.is_some() {
-            match input.schema().fields()[counted.expect("sum field")].data_type {
+        let sum_scale = if let (true, Some(index)) = (sum_mode, counted) {
+            match input.schema().fields()[index].data_type {
                 rock_core::LogicalType::BigInt => 0,
                 rock_core::LogicalType::Decimal(ty) => ty.scale(),
                 _ => unreachable!("validated SUM type"),
