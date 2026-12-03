@@ -307,3 +307,102 @@ fn integer_slot_budget_rejections_preserve_state_and_retry() {
             .unwrap()
     );
 }
+
+#[test]
+fn smallint_sum_only_cancels_and_rejects_overflow() {
+    let s = Schema::new(vec![f(1, LogicalType::SmallInt)]).unwrap();
+    let row = |v| Row::new(&s, vec![Value::SmallInt(v)]).unwrap();
+    let pos = row(i16::MAX);
+    let neg = row(-i16::MAX);
+    let extra = row(2);
+    let p = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), s),
+        vec![],
+        vec![AggregateSlot::SumInteger {
+            field: FieldId(1),
+            id: FieldId(2),
+            name: "sum".into(),
+        }],
+    )
+    .unwrap();
+    let zero = Row::new(p.schema(), vec![Value::BigInt(0)]).unwrap();
+    let null = Row::new(p.schema(), vec![Value::Null]).unwrap();
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let initial = vec![(pos.clone(), i64::MAX), (neg.clone(), i64::MAX)];
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &initial).unwrap(),
+        &[(null.clone(), -1), (zero.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(&p, &Sources::from([(RelationId(1), initial)]), refs()).unwrap(),
+        BTreeMap::from([(zero.clone(), 1)])
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(neg.clone(), -i64::MAX), (extra.clone(), 1)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(extra, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(pos, -i64::MAX), (neg, -i64::MAX)]
+        )
+        .unwrap(),
+        &[(zero, -1), (null, 1)]
+    );
+}
+
+#[test]
+fn integer_sum_slot_rejects_wrong_types_and_join_roles() {
+    use rock_algebra::PlanError;
+    use rock_core::decimal::DecimalType;
+    let d = DecimalType::new(8, 2).unwrap();
+    let s = Schema::new(vec![
+        f(1, LogicalType::BigInt),
+        f(2, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let source = || Plan::source(RelationId(1), s.clone());
+    assert!(matches!(
+        Plan::ordered_aggregates(
+            source(),
+            vec![],
+            vec![AggregateSlot::SumInteger {
+                field: FieldId(2),
+                id: FieldId(3),
+                name: "bad".into()
+            }]
+        ),
+        Err(PlanError::WrongExpressionType)
+    ));
+    let r = Schema::new(vec![f(4, LogicalType::BigInt)]).unwrap();
+    let join = Plan::inner_join(
+        source(),
+        Plan::source(RelationId(2), r),
+        vec![(FieldId(1), FieldId(4))],
+    )
+    .unwrap();
+    assert!(matches!(
+        Plan::ordered_aggregates(
+            join,
+            vec![],
+            vec![AggregateSlot::SumInteger {
+                field: FieldId(4),
+                id: FieldId(5),
+                name: "fenced".into()
+            }]
+        ),
+        Err(PlanError::WrongExpressionType)
+    ));
+}
