@@ -317,3 +317,89 @@ fn projected_aliases_keep_scale_distinct_equal_values() {
         ]
     );
 }
+
+#[test]
+fn alias_late_output_limit_preserves_both_sources_and_retries() {
+    let ty = DecimalType::new(8, 2).unwrap();
+    let l = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        field(3, LogicalType::BigInt),
+        field(4, LogicalType::BigInt),
+        field(5, LogicalType::Decimal(ty)),
+    ])
+    .unwrap();
+    let j = Plan::inner_join(
+        rename(Plan::source(RelationId(1), l.clone()), &[10, 11]),
+        rename(Plan::source(RelationId(2), r.clone()), &[20, 21, 22]),
+        vec![(FieldId(10), FieldId(20))],
+    )
+    .unwrap();
+    let p =
+        Plan::avg_decimal(j, vec![FieldId(11)], FieldId(22), FieldId(30), "avg".into()).unwrap();
+    let left = |key, group| Row::new(&l, vec![Value::BigInt(key), Value::BigInt(group)]).unwrap();
+    let right = |id, amount| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(1),
+                Value::BigInt(id),
+                Value::Decimal(Decimal::new(ty, amount).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, fresh, old, new) = (left(1, 9), left(2, 10), right(1, 200), right(2, 400));
+    let mut lim = limits();
+    lim.output_rows = 1;
+    let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+    let initial = e
+        .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(old.clone(), 1)])
+        .unwrap();
+    assert_eq!(initial.len(), 1);
+    let before: Vec<_> = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.try_to_owned().unwrap(), w))
+        .collect();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(fresh.clone(), 1)],
+            &vec![(old.clone(), -1), (new.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.try_to_owned().unwrap(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(fresh, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(new, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let delta = e
+        .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(old.clone(), -1)])
+        .unwrap();
+    assert_eq!(delta.len(), 1);
+    assert!(delta.iter().any(|(r,w)| w == -1 && matches!(r.values(), [Value::BigInt(9), Value::Numeric(n)] if n.scale()==16 && n.to_string()=="2.0000000000000000")));
+    let delta = e
+        .apply(Epoch(2), &vec![(a.clone(), 1)], &vec![(old.clone(), 1)])
+        .unwrap();
+    assert_eq!(delta.len(), 1);
+    assert!(delta.iter().any(|(r,w)| w == 1 && matches!(r.values(), [Value::BigInt(9), Value::Numeric(n)] if n.scale()==16 && n.to_string()=="2.0000000000000000")));
+    let delta = e.apply(Epoch(3), &vec![(a, -1)], &vec![(old, -1)]).unwrap();
+    assert_eq!(delta.len(), 1);
+    assert!(delta.iter().any(|(r,w)| w == -1 && matches!(r.values(), [Value::BigInt(9), Value::Numeric(n)] if n.scale()==16 && n.to_string()=="2.0000000000000000")));
+}
