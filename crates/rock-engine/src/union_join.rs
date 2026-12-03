@@ -254,18 +254,8 @@ impl<'a> UnionJoinEngine<'a> {
         for role in &self.roles {
             let source = &self.sources[role.source];
             let source_pending = &physical[role.source];
-            let mut eligible = Vec::new();
-            budget.reserve(&mut eligible, source_pending.items.len())?;
-            for item in &source_pending.items {
-                // Evaluate even unmatched changes, preserving filter/error order.
-                if transform(role.plan, &item.row, &mut budget)?.is_some() {
-                    let weight = i128::from(item.new) - i128::from(item.old);
-                    eligible.push((
-                        budget.copy_row(&item.row)?,
-                        i64::try_from(weight).map_err(|_| Error::Overflow)?,
-                    ));
-                }
-            }
+            // Evaluate unmatched changes before preparing this role.
+            let eligible = join::eligible_changes(source_pending, role.plan, &mut budget)?;
             role_pending.push(role.store.prepare(
                 &eligible,
                 source.schema,

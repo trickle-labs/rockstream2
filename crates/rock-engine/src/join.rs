@@ -91,6 +91,27 @@ impl Store {
     }
 }
 
+// Prepare one role from already-validated physical changes. The weights are
+// differences of two valid raw counts, so each fits i64.
+pub(super) fn eligible_changes(
+    pending: &Pending,
+    plan: &Plan,
+    budget: &mut Budget,
+) -> Result<Vec<(Row, i64)>, Error> {
+    let mut eligible = Vec::new();
+    budget.reserve(&mut eligible, pending.items.len())?;
+    for item in &pending.items {
+        if transform(plan, &item.row, budget)?.is_some() {
+            let weight = i128::from(item.new) - i128::from(item.old);
+            eligible.push((
+                budget.copy_row(&item.row)?,
+                i64::try_from(weight).map_err(|_| Error::Overflow)?,
+            ));
+        }
+    }
+    Ok(eligible)
+}
+
 // Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
 // pointers. Each nonempty tree has at most one node per entry. Charge two
 // maximal internal nodes for each of the two map levels, covering transient
@@ -564,21 +585,8 @@ impl<'a> JoinEngine<'a> {
             let rp = self
                 .physical_right
                 .prepare(right, self.right_schema, &[], None, budget)?;
-            for (pending, plan, eligible) in [
-                (&lp, left_plan.as_ref(), &mut left_eligible),
-                (&rp, right_plan.as_ref(), &mut right_eligible),
-            ] {
-                budget.reserve(eligible, pending.items.len())?;
-                for item in &pending.items {
-                    if transform(plan, &item.row, budget)?.is_some() {
-                        let weight = i128::from(item.new) - i128::from(item.old);
-                        eligible.push((
-                            budget.copy_row(&item.row)?,
-                            i64::try_from(weight).map_err(|_| Error::Overflow)?,
-                        ));
-                    }
-                }
-            }
+            left_eligible = eligible_changes(&lp, left_plan, budget)?;
+            right_eligible = eligible_changes(&rp, right_plan, budget)?;
             physical_left = Some(lp);
             physical_right = Some(rp);
         }
