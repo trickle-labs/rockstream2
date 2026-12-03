@@ -15,11 +15,19 @@ pub enum Control {
     Indexed,
     Scan,
     Copy,
+    #[cfg(test)]
+    AggregateScan,
+    #[cfg(test)]
+    AggregateCopy,
 }
 
 thread_local! {
     static COUNTS: Cell<Counts> = Cell::default();
     static CONTROL: Cell<Control> = const { Cell::new(Control::Indexed) };
+}
+#[cfg(test)]
+pub(crate) fn control() -> Control {
+    CONTROL.with(Cell::get)
 }
 pub fn reset() {
     COUNTS.with(|slot| slot.set(Counts::default()));
@@ -35,6 +43,8 @@ pub(crate) fn scan_if_enabled(join: &crate::JoinEngine<'_>) {
         Control::Indexed => (),
         Control::Scan => join.scan_rows(false),
         Control::Copy => join.scan_rows(true),
+        #[cfg(test)]
+        Control::AggregateScan | Control::AggregateCopy => (),
     }
 }
 pub(crate) fn record(update: impl FnOnce(&mut Counts)) {
