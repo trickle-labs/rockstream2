@@ -939,7 +939,7 @@ pub(super) fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<
     budget.bytes(plan.schema().allocated_bytes().ok_or(Error::ByteLimit)?)
 }
 
-// Every admitted projection keeps the full physical row in its prefix.
+// Track whether every projection preserves the physical source prefix.
 struct RoleSource<'a> {
     id: RelationId,
     schema: &'a Schema,
@@ -995,7 +995,7 @@ fn source_at<'a>(
                     .ok_or(Error::ByteLimit)?,
             )?;
             budget.work(expressions.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            // Preserve the historical early rejection for the original shallow path.
+            // A broken source prefix requires separate raw-preimage state.
             let mut prefix = 0usize;
             for (index, projection) in expressions.iter().enumerate() {
                 budget.bytes(projection.name.capacity())?;
