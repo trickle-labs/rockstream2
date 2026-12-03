@@ -576,8 +576,19 @@ fn candidate_calibrated_work_and_byte_rejections_preserve_seed_and_retry() {
             e.apply(Epoch(1), &vec![], &vec![(large[0].0.clone(), -1)]),
             Err(Error::InvalidMultiplicity)
         );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
         e.apply(Epoch(1), &vec![], &vec![(seed.clone(), -1)])
             .unwrap();
         assert_eq!(rendered(&bag_of(e.output())), vec![("9:1".into(), -1)]);
+        let mut clean = JoinCountEngine::new(&p, limits).unwrap();
+        clean
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(seed.clone(), 1)])
+            .unwrap();
+        clean
+            .apply(Epoch(1), &vec![], &vec![(seed.clone(), -1)])
+            .unwrap();
+        assert_eq!(e.epoch(), clean.epoch());
+        assert_eq!(e.output(), clean.output());
     }
 }
