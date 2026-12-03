@@ -20,13 +20,33 @@ impl<'a> UnionCountEngine<'a> {
         let Node::Count { input, .. } = count_plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
-        if !matches!(input.node(), Node::UnionAll { .. }) {
+        if !matches!(
+            input.node(),
+            Node::UnionAll { .. } | Node::Filter { .. } | Node::Project { .. }
+        ) {
             return Err(Error::UnsupportedPlan);
         }
         let source = Engine::new_inner(input, limits, false)?;
+        if source.union.is_none() {
+            return Err(Error::UnsupportedPlan);
+        }
         let empty = Vec::new();
         let mut budget = Budget::new(&source, &empty, None)?;
         budget.work(source.plan_work)?;
+        let mut anchor = input.as_ref();
+        if !matches!(anchor.node(), Node::UnionAll { .. }) {
+            if !source.union_staged {
+                crate::inspect_union_numeric_schemas(input, &mut budget, 0)?;
+            }
+            loop {
+                budget.work(1)?;
+                anchor = match anchor.node() {
+                    Node::UnionAll { .. } => break,
+                    Node::Filter { input, .. } | Node::Project { input, .. } => input,
+                    _ => return Err(Error::UnsupportedPlan),
+                };
+            }
+        }
         let count_limits = Limits {
             bytes: budget.remaining_bytes,
             work: budget.remaining_work,
@@ -36,7 +56,7 @@ impl<'a> UnionCountEngine<'a> {
         Ok(Self {
             source,
             count,
-            input,
+            input: anchor,
             limits,
         })
     }
