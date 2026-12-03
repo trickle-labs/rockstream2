@@ -434,10 +434,11 @@ fn bind_aggregate(
             _ => false,
         })
         .count();
-    if direct_source
+    if (direct_source
         && functions >= 2
         && (matches!(plan.node(), Node::Source(_))
-            || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_))))
+            || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
+        || (!direct_source && functions == 3 && matches!(plan.node(), Node::InnerJoin { .. }))
     {
         if functions > 3 {
             return Err(BindError::Unsupported);
@@ -505,8 +506,13 @@ fn bind_aggregate(
                 expr: bound,
             });
         }
-        let aggregate =
-            Plan::ordered_aggregates(plan, group_ids, slots).map_err(BindError::InvalidPlan)?;
+        let aggregate = Plan::ordered_aggregates(plan, group_ids, slots).map_err(|error| {
+            if !direct_source && error == PlanError::WrongExpressionType {
+                BindError::Unsupported
+            } else {
+                BindError::InvalidPlan(error)
+            }
+        })?;
         return Plan::project(aggregate, selected).map_err(BindError::InvalidPlan);
     }
     let mut available_ids = (0..=group_ids.len() + 1)
