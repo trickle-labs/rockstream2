@@ -270,11 +270,13 @@ fn positional_aliases_remain_outside_joined_reference_slice() {
     let (_, l, r) = setup(false, false);
     let left = Plan::project(
         Plan::source(RelationId(1), l),
-        vec![Projection {
-            id: FieldId(1),
-            name: "k".into(),
-            expr: Expr::Column(FieldId(1)),
-        }],
+        (1..=3)
+            .map(|id| Projection {
+                id: FieldId(id),
+                name: format!("alias{id}"),
+                expr: Expr::Column(FieldId(id)),
+            })
+            .collect(),
     )
     .unwrap();
     let join = Plan::inner_join(
