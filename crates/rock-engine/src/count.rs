@@ -277,7 +277,9 @@ impl<'a> CountEngine<'a> {
         };
         let sum_scale = if let (true, Some(index)) = (sum_mode, counted) {
             match input.schema().fields()[index].data_type {
-                rock_core::LogicalType::BigInt => 0,
+                rock_core::LogicalType::SmallInt
+                | rock_core::LogicalType::Integer
+                | rock_core::LogicalType::BigInt => 0,
                 rock_core::LogicalType::Decimal(ty) => ty.scale(),
                 _ => unreachable!("validated SUM type"),
             }
@@ -561,6 +563,8 @@ impl<'a> CountEngine<'a> {
             if value != Some(&Value::Null) {
                 if self.sum_mode {
                     let coefficient = match *value.expect("SUM argument") {
+                        Value::SmallInt(value) => i128::from(value),
+                        Value::Integer(value) => i128::from(value),
                         Value::BigInt(value) => i128::from(value),
                         Value::Decimal(value) => value.coefficient(),
                         _ => unreachable!("validated SUM argument"),
@@ -783,7 +787,29 @@ impl<'a> CountEngine<'a> {
         } else {
             None
         };
-        let value = aggregate_value(self.sum_mode, self.avg_mode, self.sum_scale, count, sum)?;
+        let value = if self.sum_mode
+            && !self.avg_mode
+            && self
+                .plan
+                .schema()
+                .fields()
+                .last()
+                .expect("aggregate field")
+                .data_type
+                == rock_core::LogicalType::BigInt
+        {
+            if count == 0 {
+                Value::Null
+            } else {
+                Value::BigInt(
+                    sum.to_i128()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or(Error::Overflow)?,
+                )
+            }
+        } else {
+            aggregate_value(self.sum_mode, self.avg_mode, self.sum_scale, count, sum)?
+        };
         Ok((paired_count, value))
     }
 

@@ -367,15 +367,34 @@ fn sql_decimal_sum_accepts_unreferenced_narrow_payload_and_retries() {
             },
         ])
         .unwrap();
-        assert!(matches!(
-            bind(
-                "SELECT SUM(n) FROM items",
-                "items",
-                RelationId(1),
-                schema.clone()
-            ),
-            Err(rock_sql::BindError::Unsupported)
-        ));
+        let narrow_plan = bind(
+            "SELECT SUM(n) FROM items",
+            "items",
+            RelationId(1),
+            schema.clone(),
+        )
+        .unwrap();
+        let narrow_row = Row::new(&schema, vec![narrow.clone(), Value::Null]).unwrap();
+        let expected = match narrow {
+            Value::SmallInt(n) => i64::from(n),
+            Value::Integer(n) => i64::from(n),
+            _ => unreachable!(),
+        } * 2;
+        let mut narrow_engine = SumEngine::new(&narrow_plan, limits()).unwrap();
+        let delta = narrow_engine
+            .apply(Epoch(0), RelationId(1), &vec![(narrow_row, 2)])
+            .unwrap();
+        assert_eq!(delta.len(), 2);
+        assert!(
+            delta
+                .iter()
+                .any(|(row, weight)| row.values() == [Value::Null] && *weight == -1)
+        );
+        assert!(
+            delta
+                .iter()
+                .any(|(row, weight)| row.values() == [Value::BigInt(expected)] && *weight == 1)
+        );
         let plan = bind(
             "SELECT SUM(v) FROM items",
             "items",

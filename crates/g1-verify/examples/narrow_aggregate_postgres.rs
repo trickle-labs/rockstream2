@@ -1,0 +1,206 @@
+//! Literal narrow SUM/AVG SQL; complete bags accumulated from engine deltas.
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_engine::{AvgChanges, AvgEngine, AvgRow, Error, Limits, SumEngine};
+use rock_sql::bind;
+use std::collections::BTreeMap;
+const SQL: [&str; 4] = [
+    "SELECT g, SUM(v) AS total FROM items GROUP BY g",
+    "SELECT g, AVG(v) AS mean FROM items GROUP BY g",
+    "SELECT SUM(v) FROM items",
+    "SELECT AVG(v) FROM items",
+];
+fn cuts(ty: LogicalType) -> Vec<String> {
+    let field = |id, name: &str, data_type, nullable| Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type,
+        nullable,
+    };
+    let s = Schema::new(vec![
+        field(1, "id", LogicalType::BigInt, false),
+        field(2, "g", LogicalType::BigInt, false),
+        field(3, "v", ty, true),
+        field(4, "gate", LogicalType::BigInt, false),
+    ])
+    .unwrap();
+    let plans: Vec<_> = SQL
+        .iter()
+        .map(|q| bind(q, "items", RelationId(1), s.clone()).unwrap())
+        .collect();
+    let lim = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 10_000_000,
+        work: 1_000_000_000,
+    };
+    let mut sums = [
+        SumEngine::new(&plans[0], lim).unwrap(),
+        SumEngine::new(&plans[2], lim).unwrap(),
+    ];
+    let mut avgs = [
+        AvgEngine::new(&plans[1], lim).unwrap(),
+        AvgEngine::new(&plans[3], lim).unwrap(),
+    ];
+    let row = |id, g, v: Option<i64>, gate| {
+        let v = v.map_or(Value::Null, |n| match ty {
+            LogicalType::SmallInt => Value::SmallInt(i16::try_from(n).unwrap()),
+            LogicalType::Integer => Value::Integer(i32::try_from(n).unwrap()),
+            _ => unreachable!(),
+        });
+        Row::new(
+            &s,
+            vec![Value::BigInt(id), Value::BigInt(g), v, Value::BigInt(gate)],
+        )
+        .unwrap()
+    };
+    let a = row(1, 1, Some(1), 1);
+    let b = row(2, 1, Some(2), 1);
+    let c = row(3, 1, Some(2), 0);
+    let d = row(4, 1, None, 1);
+    let e = row(5, 2, Some(2), 1);
+    let f = row(6, 2, Some(2), 1);
+    let g = row(7, 2, Some(2), 1);
+    let h = row(8, 1, Some(2), 1);
+    let z = row(9, 1, Some(0), 1);
+    let updates = [
+        vec![
+            (a.clone(), 1),
+            (b.clone(), 1),
+            (c.clone(), 1),
+            (d.clone(), 1),
+            (e.clone(), 1),
+            (f.clone(), 1),
+            (g.clone(), 1),
+        ],
+        vec![(a, -1), (h.clone(), 1)],
+        vec![(b, -1), (c, -1), (h, -1), (z.clone(), 1)],
+        vec![(z, -1)],
+        vec![(d, -1), (e, -1), (f, -1), (g, -1)],
+    ];
+    let mut sbags = [BTreeMap::<Row, i64>::new(), BTreeMap::new()];
+    let mut abags = [BTreeMap::<AvgRow, i64>::new(), BTreeMap::new()];
+    for (e, b) in sums.iter().zip(&mut sbags) {
+        add_sum(b, e.output());
+    }
+    for (e, b) in avgs.iter().zip(&mut abags) {
+        add_avg(b, e.output());
+    }
+    let mut out = Vec::new();
+    record(&mut out, 0, &sbags, &abags);
+    for (i, delta) in updates.iter().enumerate() {
+        if i == 1 {
+            let rejected = row(99, 1, Some(1), 1);
+            let invalid = vec![(rejected, -1)];
+            let before = sums[0].output().to_vec();
+            assert_eq!(
+                sums[0].apply(Epoch(1), RelationId(1), &invalid),
+                Err(Error::InvalidMultiplicity)
+            );
+            assert_eq!(sums[0].epoch(), Epoch(1));
+            assert_eq!(sums[0].output(), before);
+            assert!(matches!(
+                avgs[0].apply(Epoch(1), RelationId(1), &invalid),
+                Err(Error::InvalidMultiplicity)
+            ));
+            assert_eq!(avgs[0].epoch(), Epoch(1));
+        }
+        for (e, b) in sums.iter_mut().zip(&mut sbags) {
+            add_sum(b, e.apply(Epoch(i as u64), RelationId(1), delta).unwrap());
+        }
+        for (e, b) in avgs.iter_mut().zip(&mut abags) {
+            add_avg(b, e.apply(Epoch(i as u64), RelationId(1), delta).unwrap());
+        }
+        record(&mut out, i + 1, &sbags, &abags);
+    }
+    out
+}
+fn add_sum(b: &mut BTreeMap<Row, i64>, d: &[(Row, i64)]) {
+    for (r, w) in d {
+        *b.entry(r.clone()).or_default() += w;
+    }
+    b.retain(|_, w| *w != 0)
+}
+fn add_avg(b: &mut BTreeMap<AvgRow, i64>, d: AvgChanges<'_>) {
+    for (r, w) in d.iter() {
+        *b.entry(r.to_owned()).or_default() += w;
+    }
+    b.retain(|_, w| *w != 0)
+}
+fn val(v: &Value) -> String {
+    match v {
+        Value::Null => "NULL".into(),
+        Value::BigInt(n) => n.to_string(),
+        Value::Numeric(n) => n.to_string(),
+        _ => panic!("aggregate"),
+    }
+}
+fn record(
+    out: &mut Vec<String>,
+    cut: usize,
+    s: &[BTreeMap<Row, i64>],
+    a: &[BTreeMap<AvgRow, i64>],
+) {
+    let sum = s[0]
+        .iter()
+        .map(|(r, w)| {
+            assert_eq!(*w, 1);
+            let [Value::BigInt(g), v] = r.values() else {
+                panic!("group")
+            };
+            format!("{g}:{}", val(v))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let avg = a[0]
+        .iter()
+        .map(|(r, w)| {
+            assert_eq!(*w, 1);
+            let [Value::BigInt(g), v] = r.values() else {
+                panic!("group")
+            };
+            let scale = match v {
+                Value::Null => "NA".into(),
+                Value::Numeric(n) => n.scale().to_string(),
+                _ => panic!("avg"),
+            };
+            format!("{g}:{}:{scale}", val(v))
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    let (sr, sw) = s[1].iter().next().unwrap();
+    assert_eq!(*sw, 1);
+    let (ar, aw) = a[1].iter().next().unwrap();
+    assert_eq!(*aw, 1);
+    out.push(format!(
+        "{cut}|{sum}|{avg}|{}:{}",
+        val(&sr.values()[0]),
+        val(&ar.values()[0])
+    ));
+}
+fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--sql") {
+        for q in SQL {
+            println!("{q}");
+        }
+        return;
+    }
+    for (ty, name) in [
+        (LogicalType::SmallInt, "smallint"),
+        (LogicalType::Integer, "integer"),
+    ] {
+        for cut in cuts(ty) {
+            println!("{name}|{cut}");
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn same_widths() {
+        assert_eq!(
+            super::cuts(rock_core::LogicalType::SmallInt),
+            super::cuts(rock_core::LogicalType::Integer)
+        );
+    }
+}

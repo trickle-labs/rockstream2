@@ -432,7 +432,7 @@ fn decimal_equality_filters_decimal_sum_and_validates_excluded_rows() {
 }
 #[test]
 fn filtered_bigint_sum_preserves_narrow_group_in_sql() {
-    use rock_algebra::{Expr, Plan, PlanError};
+    use rock_algebra::{Expr, Plan};
     let schema = Schema::new(vec![
         Field {
             id: FieldId(1),
@@ -471,14 +471,7 @@ fn filtered_bigint_sum_preserves_narrow_group_in_sql() {
     };
     let filtered =
         || Plan::filter(Plan::source(RelationId(1), schema.clone()), predicate()).unwrap();
-    assert_eq!(
-        Plan::sum_bigint(filtered(), vec![], FieldId(4), FieldId(5), "sum".into()),
-        Err(PlanError::WrongExpressionType)
-    );
-    assert_eq!(
-        Plan::avg_bigint(filtered(), vec![], FieldId(4), FieldId(5), "avg".into()),
-        Err(PlanError::WrongExpressionType)
-    );
+
     assert!(
         bind(
             "SELECT g, SUM(v) FROM t WHERE flag > 0 GROUP BY g",
@@ -508,6 +501,24 @@ fn filtered_bigint_sum_preserves_narrow_group_in_sql() {
         )
         .unwrap()
     };
+    let narrow_sum =
+        Plan::sum_bigint(filtered(), vec![], FieldId(4), FieldId(5), "sum".into()).unwrap();
+    let narrow_avg =
+        Plan::avg_bigint(filtered(), vec![], FieldId(4), FieldId(5), "avg".into()).unwrap();
+    let mut sum_engine = SumEngine::new(&narrow_sum, limits()).unwrap();
+    let delta = sum_engine
+        .apply(Epoch(0), RelationId(1), &vec![(row(1), 2), (row(0), 1)])
+        .unwrap();
+    assert!(
+        delta
+            .iter()
+            .any(|(r, w)| r.values() == [Value::BigInt(i64::from(i32::MIN) * 2)] && *w == 1)
+    );
+    let mut avg_engine = rock_engine::AvgEngine::new(&narrow_avg, limits()).unwrap();
+    let delta = avg_engine
+        .apply(Epoch(0), RelationId(1), &vec![(row(1), 2), (row(0), 1)])
+        .unwrap();
+    assert!(delta.iter().any(|(r,w)| matches!(&r.values()[0], Value::Numeric(n) if *n == ScaledNumeric::new(NumericInteger::from(i32::MIN), 0).unwrap()) && w == 1));
     let mut engine = SumEngine::new(&plan, limits()).unwrap();
     let expected = Row::new(
         plan.schema(),
