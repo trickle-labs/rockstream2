@@ -199,36 +199,40 @@ pub(super) struct JoinEpoch {
 
 /// A direct-source join with optional projection/filter above it. Both inputs and the returned delta belong to one cut.
 pub struct JoinEngine<'a> {
-    plan: &'a Plan,
-    join: &'a Plan,
-    result: BTreeMap<Row, Stored>,
-    left_id: RelationId,
-    right_id: RelationId,
-    left_schema: &'a Schema,
-    right_schema: &'a Schema,
-    left_keys: Vec<usize>,
-    right_keys: Vec<usize>,
-    left_derived: bool,
-    right_derived: bool,
-    left_chain: bool,
-    right_chain: bool,
+    pub(super) role_state: Vec<crate::union_join::RoleState<'a>>,
+    pub(super) result_bytes: usize,
+    pub(super) plan: &'a Plan,
+    pub(super) join: &'a Plan,
+    pub(super) result: BTreeMap<Row, Stored>,
+    pub(super) left_id: RelationId,
+    pub(super) right_id: RelationId,
+    pub(super) left_schema: &'a Schema,
+    pub(super) right_schema: &'a Schema,
+    pub(super) left_keys: Vec<usize>,
+    pub(super) right_keys: Vec<usize>,
+    pub(super) left_derived: bool,
+    pub(super) right_derived: bool,
+    pub(super) left_chain: bool,
+    pub(super) right_chain: bool,
     pub(super) lossy: bool,
-    physical_left: Store,
-    physical_right: Store,
-    limits: Limits,
-    epoch: Epoch,
-    left: Arrangement,
-    right: Arrangement,
-    state_rows: usize,
-    state_bytes: usize,
+    pub(super) physical_left: Store,
+    pub(super) physical_right: Store,
+    pub(super) limits: Limits,
+    pub(super) epoch: Epoch,
+    pub(super) left: Arrangement,
+    pub(super) right: Arrangement,
+    pub(super) state_rows: usize,
+    pub(super) state_bytes: usize,
     pub(super) plan_bytes: usize,
     pub(super) plan_work: usize,
     pub(super) has_computed_key: bool,
     pub(super) count_computed_unsupported: bool,
-    output: Vec<(Row, i64)>,
-    output_bytes: usize,
+    pub(super) output: Vec<(Row, i64)>,
+    pub(super) output_bytes: usize,
     #[cfg(test)]
-    last_work: usize,
+    pub(super) last_work: usize,
+    #[cfg(test)]
+    pub(super) last_bytes: usize,
 }
 
 impl<'a> JoinEngine<'a> {
@@ -380,6 +384,8 @@ impl<'a> JoinEngine<'a> {
                 .ok_or(Error::ByteLimit)?,
         )?;
         Ok(Self {
+            role_state: Vec::new(),
+            result_bytes: 0,
             plan,
             join,
             result: BTreeMap::new(),
@@ -414,6 +420,8 @@ impl<'a> JoinEngine<'a> {
             output_bytes: 0,
             #[cfg(test)]
             last_work: 0,
+            #[cfg(test)]
+            last_bytes: 0,
         })
     }
     #[cfg(any(test, rockstream_w1_ladder))]
@@ -873,23 +881,34 @@ impl<'a> JoinEngine<'a> {
             next: next_epoch,
             ..
         } = prepared;
-        let EpochInputs::Direct {
-            left: l,
-            right: r,
-            physical_left,
-            physical_right,
-        } = inputs
-        else {
-            unreachable!("direct join owns direct input roles");
-        };
-        if let Some(pending) = physical_left {
-            self.physical_left.commit(pending);
+        match inputs {
+            EpochInputs::Direct {
+                left,
+                right,
+                physical_left,
+                physical_right,
+            } => {
+                if let Some(pending) = physical_left {
+                    self.physical_left.commit(pending);
+                }
+                if let Some(pending) = physical_right {
+                    self.physical_right.commit(pending);
+                }
+                commit(&mut self.left, left);
+                commit(&mut self.right, right);
+            }
+            EpochInputs::Roles {
+                physical,
+                roles,
+                result_bytes,
+            } => {
+                self.role_state
+                    .first_mut()
+                    .expect("role state")
+                    .commit(physical, roles);
+                self.result_bytes = result_bytes;
+            }
         }
-        if let Some(pending) = physical_right {
-            self.physical_right.commit(pending);
-        }
-        commit(&mut self.left, l);
-        commit(&mut self.right, r);
         commit_results(&mut self.result, prepared_result);
         self.state_rows = state_rows;
         self.state_bytes = state_bytes;
@@ -904,7 +923,7 @@ impl<'a> JoinEngine<'a> {
 
 // Consolidate each exact joined row before evaluating its parent. Keep the
 // original bounded i128 terms so a wide invisible weight is never narrowed.
-fn transform_wide_groups(
+pub(super) fn transform_wide_groups(
     plan: &Plan,
     mut changes: Vec<Change>,
     budget: &mut Budget,

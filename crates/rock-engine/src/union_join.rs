@@ -1,5 +1,5 @@
 //! Indexed physical preimages and role indexes for a UNION feeding a join.
-use crate::join::{self, EpochInputs, JoinEpoch, PreparedResult, RESULT_NODE, Store, Stored};
+use crate::join::{self, EpochInputs, JoinEpoch, PreparedResult, RESULT_NODE, Store};
 use crate::{Budget, Change, Error, Limits, inspect_linear_source, sort_changes};
 use arrow_buffer::i256;
 use rock_algebra::{Node, Plan};
@@ -22,22 +22,6 @@ pub(super) struct RoleState<'a> {
     roles: [Role<'a>; 3],
 }
 
-/// A UNION ALL feeding one inner join. NUMERIC source representation is not admitted.
-pub struct UnionJoinEngine<'a> {
-    plan: &'a Plan,
-    role_state: RoleState<'a>,
-    result: BTreeMap<Row, Stored>,
-    result_bytes: usize,
-    output: Vec<(Row, i64)>,
-    output_bytes: usize,
-    plan_bytes: usize,
-    limits: Limits,
-    epoch: Epoch,
-    #[cfg(test)]
-    last_work: usize,
-    #[cfg(test)]
-    last_bytes: usize,
-}
 impl<'a> RoleState<'a> {
     pub(super) fn new(plan: &'a Plan, limits: Limits) -> Result<(Self, usize, usize), Error> {
         let Node::InnerJoin { left, right, keys } = plan.node() else {
@@ -156,30 +140,17 @@ impl<'a> RoleState<'a> {
     }
 }
 
+/// A UNION ALL feeding one inner join. NUMERIC sources remain fenced.
+pub struct UnionJoinEngine<'a>(pub(super) join::JoinEngine<'a>);
 impl<'a> UnionJoinEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        let (role_state, plan_bytes, _) = RoleState::new(plan, limits)?;
-        Ok(Self {
-            plan,
-            role_state,
-            result: BTreeMap::new(),
-            result_bytes: 0,
-            output: Vec::new(),
-            output_bytes: 0,
-            plan_bytes,
-            limits,
-            epoch: Epoch(0),
-            #[cfg(test)]
-            last_work: 0,
-            #[cfg(test)]
-            last_bytes: 0,
-        })
+        join::JoinEngine::new_roles(plan, limits).map(Self)
     }
     pub fn epoch(&self) -> Epoch {
-        self.epoch
+        self.0.epoch()
     }
     pub fn output(&self) -> &[(Row, i64)] {
-        &self.output
+        &self.0.output
     }
     pub fn apply_sources(
         &mut self,
@@ -187,19 +158,100 @@ impl<'a> UnionJoinEngine<'a> {
         batches: &[(RelationId, &Vec<(Row, i64)>)],
     ) -> Result<&[(Row, i64)], Error> {
         let mut budget = Budget {
-            remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
+            remaining_bytes: self.0.limits.bytes,
+            remaining_work: self.0.limits.work,
         };
-        let prepared = self.prepare_sources(epoch, batches, &mut budget)?;
+        let prepared = self.0.prepare_role_sources(epoch, batches, &mut budget)?;
         #[cfg(test)]
         {
-            self.last_work = self.limits.work - budget.remaining_work;
-            self.last_bytes = self.limits.bytes - budget.remaining_bytes;
+            self.0.last_work = self.0.limits.work - budget.remaining_work;
+            self.0.last_bytes = self.0.limits.bytes - budget.remaining_bytes;
         }
-        self.commit_sources(prepared);
-        Ok(&self.output)
+        self.0.commit_epoch(prepared);
+        Ok(&self.0.output)
     }
-    fn prepare_sources(
+}
+#[cfg(test)]
+impl<'a> std::ops::Deref for UnionJoinEngine<'a> {
+    type Target = join::JoinEngine<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+#[cfg(test)]
+impl std::ops::DerefMut for UnionJoinEngine<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl RoleState<'_> {
+    pub(super) fn commit(&mut self, physical: Vec<join::Pending>, roles: Vec<join::Pending>) {
+        for (source, pending) in self.sources.iter_mut().zip(physical) {
+            source.store.commit(pending);
+        }
+        for (role, pending) in self.roles.iter_mut().zip(roles) {
+            role.store.commit(pending);
+        }
+    }
+}
+impl<'a> join::JoinEngine<'a> {
+    pub(super) fn new_roles(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        let (role_state, plan_bytes, plan_work) = RoleState::new(plan, limits)?;
+        let first = &role_state.sources[0];
+        let second = role_state.sources.get(1).unwrap_or(first);
+        let (left_id, right_id, left_schema, right_schema) =
+            (first.id, second.id, first.schema, second.schema);
+        // Admit the sole role-state backing before allocating it.
+        let mut budget = Budget {
+            remaining_bytes: limits
+                .bytes
+                .checked_sub(plan_bytes)
+                .ok_or(Error::ByteLimit)?,
+            remaining_work: limits.work.checked_sub(plan_work).ok_or(Error::WorkLimit)?,
+        };
+        let mut role_states = Vec::new();
+        budget.reserve(&mut role_states, 1)?;
+        role_states.push(role_state);
+        let plan_bytes = limits.bytes - budget.remaining_bytes;
+        let plan_work = limits.work - budget.remaining_work;
+        Ok(Self {
+            role_state: role_states,
+            result_bytes: 0,
+            plan,
+            join: plan,
+            result: BTreeMap::new(),
+            left_id,
+            right_id,
+            left_schema,
+            right_schema,
+            left_keys: Vec::new(),
+            right_keys: Vec::new(),
+            left_derived: false,
+            right_derived: false,
+            left_chain: false,
+            right_chain: false,
+            lossy: true,
+            physical_left: Store::new(),
+            physical_right: Store::new(),
+            limits,
+            epoch: Epoch(0),
+            left: BTreeMap::new(),
+            right: BTreeMap::new(),
+            state_rows: 0,
+            state_bytes: 0,
+            plan_bytes,
+            plan_work,
+            has_computed_key: false,
+            count_computed_unsupported: false,
+            output: Vec::new(),
+            output_bytes: 0,
+            #[cfg(test)]
+            last_work: 0,
+            #[cfg(test)]
+            last_bytes: 0,
+        })
+    }
+    pub(super) fn prepare_role_sources(
         &self,
         epoch: Epoch,
         batches: &[(RelationId, &Vec<(Row, i64)>)],
@@ -209,11 +261,11 @@ impl<'a> UnionJoinEngine<'a> {
             return Err(Error::WrongEpoch);
         }
         let next = epoch.checked_next().ok_or(Error::EpochOverflow)?;
-        if batches.len() != self.role_state.sources.len() {
+        if batches.len() != self.role_state.first().expect("role state").sources.len() {
             return Err(Error::WrongSource);
         }
         let mut input_len = 0usize;
-        for source in &self.role_state.sources {
+        for source in &self.role_state.first().expect("role state").sources {
             let batch = batches
                 .iter()
                 .find(|(id, _)| *id == source.id)
@@ -242,8 +294,11 @@ impl<'a> UnionJoinEngine<'a> {
                 .checked_add(self.output_bytes)
                 .ok_or(Error::WorkLimit)?,
         )?;
-        budget.reserve(&mut ordered, self.role_state.sources.len())?;
-        for source in &self.role_state.sources {
+        budget.reserve(
+            &mut ordered,
+            self.role_state.first().expect("role state").sources.len(),
+        )?;
+        for source in &self.role_state.first().expect("role state").sources {
             let batch = batches
                 .iter()
                 .find(|(id, _)| *id == source.id)
@@ -262,13 +317,23 @@ impl<'a> UnionJoinEngine<'a> {
             budget.bytes(source.store.bytes)?;
             ordered.push(batch);
         }
-        for role in &self.role_state.roles {
+        for role in &self.role_state.first().expect("role state").roles {
             budget.bytes(role.store.bytes)?;
         }
         let mut physical = Vec::new();
-        budget.reserve(&mut physical, self.role_state.sources.len())?;
+        budget.reserve(
+            &mut physical,
+            self.role_state.first().expect("role state").sources.len(),
+        )?;
         // Every physical source is fully validated before any role expression.
-        for (source, batch) in self.role_state.sources.iter().zip(ordered) {
+        for (source, batch) in self
+            .role_state
+            .first()
+            .expect("role state")
+            .sources
+            .iter()
+            .zip(ordered)
+        {
             physical.push(
                 source
                     .store
@@ -276,9 +341,12 @@ impl<'a> UnionJoinEngine<'a> {
             );
         }
         let mut role_pending = Vec::new();
-        budget.reserve(&mut role_pending, self.role_state.roles.len())?;
-        for role in &self.role_state.roles {
-            let source = &self.role_state.sources[role.source];
+        budget.reserve(
+            &mut role_pending,
+            self.role_state.first().expect("role state").roles.len(),
+        )?;
+        for role in &self.role_state.first().expect("role state").roles {
+            let source = &self.role_state.first().expect("role state").sources[role.source];
             let source_pending = &physical[role.source];
             // Evaluate unmatched changes before preparing this role.
             let eligible = join::eligible_changes(source_pending, role.plan, budget)?;
@@ -313,8 +381,8 @@ impl<'a> UnionJoinEngine<'a> {
         }
         let mut changes: Vec<Change> = Vec::new();
         for branch in 0..2 {
-            let left_role = &self.role_state.roles[branch];
-            let right_role = &self.role_state.roles[2];
+            let left_role = &self.role_state.first().expect("role state").roles[branch];
+            let right_role = &self.role_state.first().expect("role state").roles[2];
             join::visit_changed_pairs(
                 &role_pending[branch].items,
                 &role_pending[2].items,
@@ -434,35 +502,6 @@ impl<'a> UnionJoinEngine<'a> {
             output_bytes,
             next,
         })
-    }
-    fn commit_sources(&mut self, prepared: JoinEpoch) {
-        let JoinEpoch {
-            inputs,
-            result,
-            output,
-            output_bytes,
-            next,
-            ..
-        } = prepared;
-        let EpochInputs::Roles {
-            physical,
-            roles,
-            result_bytes,
-        } = inputs
-        else {
-            unreachable!("role join owns role inputs")
-        };
-        for (source, pending) in self.role_state.sources.iter_mut().zip(physical) {
-            source.store.commit(pending);
-        }
-        for (role, pending) in self.role_state.roles.iter_mut().zip(roles) {
-            role.store.commit(pending);
-        }
-        join::commit_results(&mut self.result, result);
-        self.result_bytes = result_bytes;
-        self.output = output;
-        self.output_bytes = output_bytes;
-        self.epoch = next;
     }
 }
 
@@ -694,8 +733,8 @@ mod tests {
                             Error::ByteLimit
                         }
                         2 => {
-                            retry.limits.state_rows = retry.role_state.sources.iter().map(|s| s.store.rows).sum::<usize>()
-                                    + retry.role_state.roles.iter().map(|r| r.store.rows).sum::<usize>()
+                            retry.limits.state_rows = retry.role_state.first().unwrap().sources.iter().map(|s| s.store.rows).sum::<usize>()
+                                    + retry.role_state.first().unwrap().roles.iter().map(|r| r.store.rows).sum::<usize>()
                                     + retry.result.len()
                                     // The changed R row adds one physical and one eligible
                                     // role entry; reject only when its new result is prepared.
@@ -775,7 +814,7 @@ mod eligible_invariant_tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_sources(Epoch(0), &[(RelationId(1), &batch)], &mut budget)
+            .prepare_role_sources(Epoch(0), &[(RelationId(1), &batch)], &mut budget)
             .unwrap();
         let EpochInputs::Roles {
             physical,
@@ -792,18 +831,22 @@ mod eligible_invariant_tests {
             *result_bytes + physical.iter().chain(roles).map(|p| p.bytes).sum::<usize>()
         );
         let expected_bytes = prepared.state_bytes;
-        engine.commit_sources(prepared);
+        engine.commit_epoch(prepared);
         assert_eq!(
             expected_bytes,
             engine.result_bytes
                 + engine
                     .role_state
+                    .first()
+                    .unwrap()
                     .sources
                     .iter()
                     .map(|s| s.store.bytes)
                     .sum::<usize>()
                 + engine
                     .role_state
+                    .first()
+                    .unwrap()
                     .roles
                     .iter()
                     .map(|r| r.store.bytes)
@@ -815,7 +858,7 @@ mod eligible_invariant_tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_sources(Epoch(1), &[(RelationId(1), &remove)], &mut budget)
+            .prepare_role_sources(Epoch(1), &[(RelationId(1), &remove)], &mut budget)
             .unwrap();
         assert_eq!(
             (
@@ -825,7 +868,7 @@ mod eligible_invariant_tests {
             ),
             (0, 0, 5)
         );
-        engine.commit_sources(prepared);
+        engine.commit_epoch(prepared);
     }
     #[test]
     fn distinct_source_role_totals_cover_mixed_replacement_peak() {
@@ -875,21 +918,21 @@ mod eligible_invariant_tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_sources(
+            .prepare_role_sources(
                 Epoch(0),
                 &[(RelationId(1), &first), (RelationId(2), &second)],
                 &mut budget,
             )
             .unwrap();
         assert_eq!((prepared.state_rows, prepared.peak_rows), (6, 6));
-        engine.commit_sources(prepared);
+        engine.commit_epoch(prepared);
         let (replace, empty) = (vec![(r1, -1), (r2, 1)], vec![]);
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_sources(
+            .prepare_role_sources(
                 Epoch(1),
                 &[(RelationId(1), &replace), (RelationId(2), &empty)],
                 &mut budget,
@@ -909,18 +952,22 @@ mod eligible_invariant_tests {
             *result_bytes + physical.iter().chain(roles).map(|p| p.bytes).sum::<usize>()
         );
         let expected_bytes = prepared.state_bytes;
-        engine.commit_sources(prepared);
+        engine.commit_epoch(prepared);
         assert_eq!(
             expected_bytes,
             engine.result_bytes
                 + engine
                     .role_state
+                    .first()
+                    .unwrap()
                     .sources
                     .iter()
                     .map(|s| s.store.bytes)
                     .sum::<usize>()
                 + engine
                     .role_state
+                    .first()
+                    .unwrap()
                     .roles
                     .iter()
                     .map(|r| r.store.bytes)
