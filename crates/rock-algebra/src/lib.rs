@@ -543,8 +543,8 @@ impl Plan {
         let mut has_avg = false;
         for (i, slot) in slots.iter().enumerate() {
             if let AggregateSlot::CountExpr { expr, .. } = slot {
-                if !matches!(input.node(), Node::Source(_))
-                    && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
+                if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
+                    && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. }))
                 {
                     return Err(PlanError::WrongExpressionType);
                 }
@@ -2474,10 +2474,23 @@ fn evaluate_joined_ordered(
                         .checked_add(4096)
                         .ok_or(EvaluationError::WorkLimit)?,
                 )?;
+                let evaluated;
                 let value = match slot {
                     AggregateSlot::CountStar { .. } => None,
-                    AggregateSlot::CountExpr { .. } => {
-                        return Err(EvaluationError::UnsupportedPlan);
+                    AggregateSlot::CountExpr { expr, .. } => {
+                        let count = l
+                            .values()
+                            .len()
+                            .checked_add(r.values().len())
+                            .ok_or(EvaluationError::ByteLimit)?;
+                        let mut values = budget.values(count)?;
+                        for value in l.values().iter().chain(r.values()) {
+                            values.push(budget.clone_value(value)?);
+                        }
+                        budget.work(count)?;
+                        let row = Row::new(join.schema(), values).expect("validated joined schema");
+                        evaluated = expression(expr, join.schema(), &row, budget, 0)?;
+                        Some(&evaluated)
                     }
                     AggregateSlot::Count { field, .. }
                     | AggregateSlot::SumDecimal { field, .. }
