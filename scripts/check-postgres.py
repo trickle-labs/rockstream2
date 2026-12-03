@@ -957,7 +957,7 @@ computed_key_sql = subprocess.run(
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.strip()
 wrong_threshold = 'SELECT COUNT(*) FROM lefts l JOIN rights r ON (l.v > 1) = r.enabled'
-wrong_column = 'SELECT COUNT(*) FROM lefts l JOIN rights r ON (l.id > 0) = r.enabled'
+wrong_side = 'SELECT COUNT(*) FROM lefts l JOIN rights r ON (r.id > 0) = r.enabled'
 def computed_key_cut(cut, query):
     return f"SELECT '{cut}|' || n::text || ':1' FROM ({query}) AS result(n);"
 computed_key_commands = [
@@ -968,7 +968,7 @@ computed_key_commands = [
     'INSERT INTO rights VALUES (1,true),(1,true),(1,true),(2,false);',
     computed_key_cut(1, computed_key_sql),
     computed_key_cut(1, wrong_threshold),
-    computed_key_cut(1, wrong_column),
+    computed_key_cut(1, wrong_side),
     "DO $$ BEGIN DELETE FROM lefts WHERE ctid=(SELECT ctid FROM lefts WHERE id=1 LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing left preimage'; END IF; DELETE FROM rights WHERE ctid=(SELECT ctid FROM rights WHERE id=1 LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing right preimage'; END IF; END $$;",
     computed_key_cut(2, computed_key_sql),
 ]
