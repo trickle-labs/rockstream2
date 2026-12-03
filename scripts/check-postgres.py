@@ -1545,3 +1545,7 @@ collapsed_count_engine = subprocess.run(
 if len(collapsed_count_pg) != 6 or collapsed_count_engine != collapsed_count_pg[:2] + collapsed_count_pg[3:] or collapsed_count_pg[1] == collapsed_count_pg[2]:
     raise AssertionError(f'collapsed COUNT cuts or wrong-group control failed: engine={collapsed_count_engine!r}, postgres={collapsed_count_pg!r}')
 print('PostgreSQL original-SQL key-dropping COUNT cuts and wrong-group control passed')
+
+# Compare original narrow-width SQL to both independent raw bags and actual engine cuts.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-join-postgres.py')], cwd=root, check=True, env=os.environ)
+subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-union-join-postgres.py')], cwd=root, check=True, env=os.environ)
