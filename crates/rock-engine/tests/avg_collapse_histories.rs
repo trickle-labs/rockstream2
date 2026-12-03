@@ -189,6 +189,11 @@ fn run(history: &[(Snapshot, bool)], drop_first: bool) -> Result<bool, TestCaseE
         let changes = delta(&source, &next);
         let epoch = Epoch(cut as u64);
         if *invalid {
+            let before: Vec<_> = engine
+                .output()
+                .iter()
+                .map(|(r, n)| (r.to_owned(), n))
+                .collect();
             let mut rejected = changes.clone();
             rejected.push((row((Some(100), Some(100))), -1));
             prop_assert_eq!(
@@ -196,6 +201,12 @@ fn run(history: &[(Snapshot, bool)], drop_first: bool) -> Result<bool, TestCaseE
                 Some(Error::InvalidMultiplicity)
             );
             prop_assert_eq!(engine.epoch(), epoch);
+            let after: Vec<_> = engine
+                .output()
+                .iter()
+                .map(|(r, n)| (r.to_owned(), n))
+                .collect();
+            prop_assert_eq!(after, before);
         }
         for (index, (r, n)) in engine
             .apply(epoch, RelationId(1), &changes)
