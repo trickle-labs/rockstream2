@@ -1,11 +1,5 @@
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema};
-use rock_sql::{Relation, bind, bind_join};
-fn status<T, E: std::fmt::Debug>(value: Result<T, E>) -> String {
-    match value {
-        Ok(_) => "Ok".into(),
-        Err(e) => format!("{e:?}"),
-    }
-}
+use rock_sql::{BindError, Relation, bind, bind_join};
 #[test]
 fn sql_error_matrix() {
     let s = Schema::new(vec![
@@ -41,38 +35,140 @@ fn sql_error_matrix() {
             schema: &s,
         },
     ];
-    for q in [
-        "SELECT SUM(r.v>0) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.flag) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.flag+1) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.v + r.flag) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.missing+1) FROM l JOIN r ON l.k=r.k",
-        "SELECT missing, SUM(r.v>0) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
-        "SELECT SUM(r.v>0), missing FROM l JOIN r ON l.k=r.k GROUP BY l.k",
-        "SELECT SUM(r.v+1), missing FROM l JOIN r ON l.k=r.k GROUP BY l.k",
-        "SELECT missing, SUM(r.v+1) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
-        "SELECT SUM(r.v+1) AS total FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(DISTINCT r.v+1) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.v+1) FILTER (WHERE r.v>0) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.v+1), missing FROM l JOIN l r ON l.k=r.k GROUP BY l.k",
-        "SELECT SUM(r.v+1), missing FROM l JOIN r ON l.k=r.k WHERE l.k>0 GROUP BY l.k",
-        "SELECT SUM(r.v+1), missing FROM l JOIN r ON l.k+1=r.k GROUP BY l.k",
-        "SELECT SUM(u.v+1), missing FROM (SELECT k,v,flag FROM l UNION ALL SELECT k,v,flag FROM l) u JOIN r ON u.k=r.k GROUP BY u.k",
-        "SELECT SUM(r.v+1) FROM l JOIN l r ON l.k=r.k",
-        "SELECT SUM(r.v+1) FROM l JOIN r ON l.k=r.k WHERE l.k>0",
-        "SELECT SUM(r.v+1) FROM l JOIN r ON l.k+1=r.k",
-        "SELECT COUNT(*), SUM(r.v) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.v+1), COUNT(*) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(r.v) FROM l JOIN r ON l.k=r.k",
-        "SELECT SUM(flag+1) FROM l",
-        "SELECT SUM(v>0) FROM l",
-        "SELECT SUM(v+1) FROM l",
-    ] {
+    let unsupported = || Err(BindError::Unsupported);
+    let missing = || Err(BindError::UnknownField("missing".into()));
+    let cases = [
+        ("SELECT SUM(r.v>0) FROM l JOIN r ON l.k=r.k", unsupported()),
+        ("SELECT SUM(r.flag) FROM l JOIN r ON l.k=r.k", unsupported()),
+        (
+            "SELECT SUM(r.flag+1) FROM l JOIN r ON l.k=r.k",
+            unsupported(),
+        ),
+        (
+            "SELECT SUM(r.v+r.flag) FROM l JOIN r ON l.k=r.k",
+            unsupported(),
+        ),
+        (
+            "SELECT SUM(r.missing+1) FROM l JOIN r ON l.k=r.k",
+            missing(),
+        ),
+        (
+            "SELECT missing, SUM(r.v>0) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(r.v>0), missing FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            unsupported(),
+        ),
+        (
+            "SELECT SUM(r.v+1), missing FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT missing, SUM(r.v+1) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(r.v+1) AS total FROM l JOIN r ON l.k=r.k",
+            Ok(()),
+        ),
+        (
+            "SELECT SUM(DISTINCT r.v+1) FROM l JOIN r ON l.k=r.k",
+            unsupported(),
+        ),
+        (
+            "SELECT SUM(DISTINCT r.v+1), missing FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            unsupported(),
+        ),
+        (
+            "SELECT missing, SUM(DISTINCT r.v+1) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(r.v+1) FILTER (WHERE r.v>0) FROM l JOIN r ON l.k=r.k",
+            unsupported(),
+        ),
+        (
+            "SELECT SUM(r.v+1) FILTER (WHERE r.v>0), missing FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            unsupported(),
+        ),
+        (
+            "SELECT missing, SUM(r.v+1) FILTER (WHERE r.v>0) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(r.v+1), missing FROM l JOIN l r ON l.k=r.k GROUP BY l.k",
+            unsupported(),
+        ),
+        (
+            "SELECT missing, SUM(r.v+1) FROM l JOIN l r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(r.v+1), missing FROM l JOIN r ON l.k=r.k WHERE l.k>0 GROUP BY l.k",
+            unsupported(),
+        ),
+        (
+            "SELECT missing, SUM(r.v+1) FROM l JOIN r ON l.k=r.k WHERE l.k>0 GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(r.v+1), missing FROM l JOIN r ON (l.v>0)=r.flag GROUP BY l.k",
+            unsupported(),
+        ),
+        (
+            "SELECT missing, SUM(r.v+1) FROM l JOIN r ON (l.v>0)=r.flag GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(u.v+1), missing FROM (SELECT k,v,flag FROM l UNION ALL SELECT k,v,flag FROM l) u JOIN r ON u.k=r.k GROUP BY u.k",
+            unsupported(),
+        ),
+        (
+            "SELECT missing, SUM(u.v+1) FROM (SELECT k,v,flag FROM l UNION ALL SELECT k,v,flag FROM l) u JOIN r ON u.k=r.k GROUP BY u.k",
+            missing(),
+        ),
+        (
+            "SELECT SUM(r.v+1) FROM l JOIN l r ON l.k=r.k",
+            unsupported(),
+        ),
+        (
+            "SELECT SUM(r.v+1) FROM l JOIN r ON l.k=r.k WHERE l.k>0",
+            unsupported(),
+        ),
+        (
+            "SELECT SUM(r.v+1) FROM l JOIN r ON (l.v>0)=r.flag",
+            unsupported(),
+        ),
+        ("SELECT COUNT(*), SUM(r.v) FROM l JOIN r ON l.k=r.k", Ok(())),
+        (
+            "SELECT SUM(r.v+1), COUNT(*) FROM l JOIN r ON l.k=r.k",
+            unsupported(),
+        ),
+        ("SELECT SUM(r.v) FROM l JOIN r ON l.k=r.k", Ok(())),
+        (
+            "SELECT SUM(r.v), missing FROM l JOIN l r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        (
+            "SELECT missing, SUM(r.v) FROM l JOIN l r ON l.k=r.k GROUP BY l.k",
+            missing(),
+        ),
+        ("SELECT SUM(flag+1) FROM l", unsupported()),
+        (
+            "SELECT SUM(v>0) FROM l",
+            Err(BindError::InvalidPlan(
+                rock_algebra::PlanError::WrongExpressionType,
+            )),
+        ),
+        ("SELECT SUM(v+1) FROM l", Ok(())),
+    ];
+    for (q, expected) in cases {
         let result = if q.ends_with(" FROM l") {
-            status(bind(q, "l", RelationId(1), s.clone()))
+            bind(q, "l", RelationId(1), s.clone()).map(|_| ())
         } else {
-            status(bind_join(q, &rel))
+            bind_join(q, &rel).map(|_| ())
         };
-        println!("{q} => {result}");
+        assert_eq!(result, expected, "{q}");
     }
 }

@@ -195,6 +195,7 @@ fn bind_select(
             &groups,
             &|expr, schema| expression(expr, schema, &qualifier),
             true,
+            false,
         )?;
         if derived
             && !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }))
@@ -413,6 +414,7 @@ fn bind_aggregate(
     groups: &[SqlExpr],
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
     direct_source: bool,
+    simple_join_sum: bool,
 ) -> Result<Plan, BindError> {
     let mut group_ids = Vec::new();
     for group in groups {
@@ -650,7 +652,12 @@ fn bind_aggregate(
                     };
                     if !direct_source
                         && !matches!(expr, Expr::Column(_))
-                        && !matches!(expr.descriptor(plan.schema()), Ok((LogicalType::BigInt, _)))
+                        && (!simple_join_sum
+                            || !matches!(plan.node(), Node::InnerJoin { .. })
+                            || !matches!(
+                                expr.descriptor(plan.schema()),
+                                Ok((LogicalType::BigInt, _))
+                            ))
                     {
                         return Err(BindError::Unsupported);
                     }
@@ -1276,14 +1283,16 @@ fn bind_join_parts(
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
+        let simple_join_sum = source_ids[0] != source_ids[1] && !computed;
         let aggregate = bind_aggregate(
             plan,
             &projection,
             &groups,
             &|expr, schema| join_expression(expr, &columns, schema),
             false,
+            simple_join_sum,
         )?;
-        if (source_ids[0] == source_ids[1] || computed)
+        if !simple_join_sum
             && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
         {
             return Err(BindError::Unsupported);
@@ -1492,6 +1501,7 @@ fn bind_union_join(
         &projection,
         &groups,
         &|expr, schema| join_expression(expr, &columns, schema),
+        false,
         false,
     )?;
     if !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. } | Node::SumDecimal { .. }))
