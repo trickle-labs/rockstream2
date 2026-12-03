@@ -1,10 +1,9 @@
-use rock_algebra::{ReferenceLimits, Sources, evaluate};
+use rock_algebra::{AggregateSlot, Expr, Plan, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
     scaled_numeric::ScaledNumeric,
 };
 use rock_engine::{CountEngine, Error, Limits};
-use rock_sql::bind;
 use std::collections::BTreeMap;
 #[test]
 fn direct_filtered_integer_slots_complete_epochs() {
@@ -58,13 +57,40 @@ fn direct_filtered_integer_slots_complete_epochs() {
         Value::Null,
         Value::Boolean(false),
     );
-    let p = bind(
-        "SELECT COUNT(x+1), SUM(s), SUM(i), SUM(b) FROM t WHERE enabled",
-        "t",
-        RelationId(1),
-        s,
+    let input = Plan::filter(Plan::source(RelationId(1), s), Expr::Column(FieldId(5))).unwrap();
+    let p = Plan::ordered_aggregates(
+        input,
+        vec![],
+        vec![
+            AggregateSlot::CountExpr {
+                expr: Box::new(Expr::Add(
+                    Box::new(Expr::Column(FieldId(1))),
+                    Box::new(Expr::Literal {
+                        value: Value::BigInt(1),
+                        data_type: LogicalType::BigInt,
+                    }),
+                )),
+                id: FieldId(6),
+                name: "count".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(2),
+                id: FieldId(7),
+                name: "small".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(3),
+                id: FieldId(8),
+                name: "integer".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(4),
+                id: FieldId(9),
+                name: "big".into(),
+            },
+        ],
     )
-    .expect("integer SUM slots must bind");
+    .unwrap();
     let lim = Limits {
         input_rows: 32,
         state_rows: 128,
