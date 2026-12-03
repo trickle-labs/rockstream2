@@ -660,7 +660,6 @@ fn sum_rejects_unsupported_forms_and_non_bigint() {
         "SELECT SUM(ALL amount) FROM orders",
         "SELECT SUM(amount) FILTER (WHERE amount > 0) FROM orders",
         "SELECT SUM(amount) OVER () FROM orders",
-        "SELECT SUM(amount), COUNT(*) FROM orders",
         "SELECT region, SUM(amount) FROM orders",
         "SELECT SUM(amount) FROM orders GROUP BY region, region",
         "SELECT mystery(missing) FROM orders",
@@ -671,6 +670,20 @@ fn sum_rejects_unsupported_forms_and_non_bigint() {
             "{sql}"
         );
     }
+    let paired = bind(
+        "SELECT SUM(amount), COUNT(*) FROM orders",
+        "orders",
+        RelationId(7),
+        schema(),
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate(&paired, &BTreeMap::from([(RelationId(7), vec![])])),
+        Ok(BTreeMap::from([(
+            Row::new(paired.schema(), vec![Value::Null, Value::BigInt(0)]).unwrap(),
+            1
+        )]))
+    );
     assert_eq!(
         bind(
             "SELECT SUM(region) FROM orders",

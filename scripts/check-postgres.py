@@ -1656,3 +1656,5 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-count-expr-po
 subprocess.run(['python3', '-B', str(root / 'scripts/check-filtered-joined-avg-sql-postgres.py')], cwd=root, check=True, env=os.environ)
 # Original SQL joined COUNT(expression) and wrong-argument control.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-joined-count-expr-postgres.py')], cwd=root, check=True, env=os.environ)
+
+subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-integer-sum-postgres.py')], cwd=root, check=True, env=os.environ)

@@ -379,6 +379,7 @@ impl<'a> CountEngine<'a> {
                     AggregateSlot::CountStar { name, .. }
                     | AggregateSlot::Count { name, .. }
                     | AggregateSlot::CountExpr { name, .. }
+                    | AggregateSlot::SumInteger { name, .. }
                     | AggregateSlot::SumDecimal { name, .. }
                     | AggregateSlot::AvgDecimal { name, .. } => name,
                 };
@@ -426,9 +427,9 @@ impl<'a> CountEngine<'a> {
                         AggregateSlot::CountStar { .. }
                         | AggregateSlot::Count { .. }
                         | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
-                        AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. } => {
-                            Value::Null
-                        }
+                        AggregateSlot::SumDecimal { .. }
+                        | AggregateSlot::AvgDecimal { .. }
+                        | AggregateSlot::SumInteger { .. } => Value::Null,
                     });
                 }
             } else {
@@ -855,6 +856,7 @@ impl<'a> CountEngine<'a> {
             } else {
                 let field = match slot {
                     AggregateSlot::Count { field, .. }
+                    | AggregateSlot::SumInteger { field, .. }
                     | AggregateSlot::SumDecimal { field, .. }
                     | AggregateSlot::AvgDecimal { field, .. } => *field,
                     _ => unreachable!(),
@@ -873,21 +875,35 @@ impl<'a> CountEngine<'a> {
             }
             if matches!(
                 slot,
-                AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. }
+                AggregateSlot::SumDecimal { .. }
+                    | AggregateSlot::AvgDecimal { .. }
+                    | AggregateSlot::SumInteger { .. }
             ) {
-                let Value::Decimal(value) = value else {
-                    unreachable!("validated decimal slot")
+                // For a direct integer input on <=64-bit targets, each old/new
+                // physical multiplicity is <= i64::MAX, at most usize::MAX rows
+                // are retained or changed, and each coefficient magnitude is
+                // <= 2^63. Old state plus any signed epoch prefix is below 2^191.
+                // For distinct positional join roles, snapshot support is below
+                // (U*M)^2, and a checked epoch vector contributes at most U*M^2,
+                // so the coefficient sum and all prefixes fit 384 bits.
+                // Accumulate in Wide and narrow only the completed visible SUM.
+                let coefficient = match value {
+                    Value::Decimal(v) => v.coefficient(),
+                    Value::SmallInt(v) => i128::from(*v),
+                    Value::Integer(v) => i128::from(*v),
+                    Value::BigInt(v) => i128::from(*v),
+                    _ => unreachable!("validated sum slot"),
                 };
                 budget.work(256)?;
                 if j < 3 {
                     group.sums[j] = group.sums[j]
-                        .add(Wide::product(value.coefficient(), delta))
+                        .add(Wide::product(coefficient, delta))
                         .ok_or(Error::Overflow)?;
                 } else {
                     let entry = &mut group.extra[j - 3];
                     entry.1 = entry
                         .1
-                        .add(Wide::product(value.coefficient(), delta))
+                        .add(Wide::product(coefficient, delta))
                         .ok_or(Error::Overflow)?;
                 }
             }
@@ -1143,6 +1159,28 @@ impl<'a> CountEngine<'a> {
                         .and_then(|n| i64::try_from(n).ok())
                         .ok_or(Error::Overflow)?,
                     ))
+                }
+                AggregateSlot::SumInteger { field, .. } => {
+                    budget.work(
+                        self.schema
+                            .fields()
+                            .len()
+                            .checked_add(1)
+                            .ok_or(Error::WorkLimit)?,
+                    )?;
+                    let ty = self.schema.fields()[field_index(self.schema, *field)].data_type;
+                    let (count, sum) = if i < 3 {
+                        (state.counts[i], state.sums[i])
+                    } else {
+                        state.extra[i - 3]
+                    };
+                    values.push(
+                        if matches!(ty, LogicalType::SmallInt | LogicalType::Integer) {
+                            narrow_wide_value(count, sum, budget)?
+                        } else {
+                            wide_value(0, count, sum, budget)?
+                        },
+                    );
                 }
                 AggregateSlot::SumDecimal { field, .. }
                 | AggregateSlot::AvgDecimal { field, .. } => {
