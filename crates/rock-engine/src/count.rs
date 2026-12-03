@@ -136,10 +136,7 @@ impl<'a> CountEngine<'a> {
                 if matches!(
                     input.node(),
                     Node::Count { .. } | Node::OrderedAggregates { .. }
-                ) =>
-            {
-                ()
-            }
+                ) => {}
             _ => return Err(Error::UnsupportedPlan),
         }
         Self::new_inner(plan, limits, false)
