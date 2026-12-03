@@ -545,17 +545,15 @@ fn bind_aggregate(
                                 }
                             }
                             Some(Expr::Column(field))
-                                if (direct_source
-                                    || matches!(plan.node(), Node::InnerJoin { .. }))
-                                    && plan.schema().fields().iter().any(|f| {
-                                        f.id == field
-                                            && matches!(
-                                                f.data_type,
-                                                LogicalType::SmallInt
-                                                    | LogicalType::Integer
-                                                    | LogicalType::BigInt
-                                            )
-                                    }) =>
+                                if plan.schema().fields().iter().any(|f| {
+                                    f.id == field
+                                        && matches!(
+                                            f.data_type,
+                                            LogicalType::SmallInt
+                                                | LogicalType::Integer
+                                                | LogicalType::BigInt
+                                        )
+                                }) =>
                             {
                                 AggregateSlot::SumInteger {
                                     field,

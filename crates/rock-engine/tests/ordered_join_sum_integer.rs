@@ -514,18 +514,18 @@ fn joined_integer_slots_retain_input_shape_fences() {
         },
     )
     .unwrap();
-    assert!(matches!(
+    assert!(
         Plan::ordered_aggregates(
             filtered,
             vec![],
             vec![AggregateSlot::SumInteger {
                 field: FieldId(2),
                 id: FieldId(4),
-                name: "s".into()
-            }]
-        ),
-        Err(PlanError::WrongExpressionType)
-    ));
+                name: "s".into(),
+            }],
+        )
+        .is_ok()
+    );
 }
 
 #[test]

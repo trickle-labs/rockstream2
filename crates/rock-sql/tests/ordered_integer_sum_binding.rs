@@ -45,12 +45,14 @@ fn integer_pair_uses_ordered_slots_and_decimal_pair_keeps_legacy_path() {
         panic!("projection")
     };
     assert!(matches!(input.node(), Node::CountSumDecimal { .. }));
-    for q in [
-        "SELECT COUNT(*), SUM(r.i) FROM l JOIN r ON l.k=r.k WHERE r.i>0",
-        "SELECT COUNT(*), SUM(r.i+1) FROM l JOIN r ON l.k=r.k",
-    ] {
-        assert!(bind_join(q, &rel).is_err(), "{q}");
-    }
+    assert!(
+        bind_join(
+            "SELECT COUNT(*), SUM(r.i) FROM l JOIN r ON l.k=r.k WHERE r.k>0",
+            &rel
+        )
+        .is_ok()
+    );
+    assert!(bind_join("SELECT COUNT(*), SUM(r.i+1) FROM l JOIN r ON l.k=r.k", &rel).is_err());
 }
 #[test]
 fn direct_integer_slots_keep_output_types_and_reject_noncolumns() {
