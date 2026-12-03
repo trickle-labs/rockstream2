@@ -189,6 +189,32 @@ fn ordered_filter_masks_overflow_and_failed_epoch_retries() {
 }
 
 #[test]
+fn outer_false_filter_does_not_mask_prior_projection_error() {
+    let s = schema();
+    let sql = "SELECT COUNT(*) FROM (SELECT r.value + 1 AS x FROM lefts l JOIN rights r ON l.id = r.id) t WHERE false";
+    let plan = bind_join(sql, &relations(&s)).unwrap();
+    let mut e = JoinCountEngine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(row(&s, Some(1), Some(1)), 1)],
+            &vec![(row(&s, Some(1), Some(i64::MAX)), 1)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert!(
+        e.apply(
+            Epoch(0),
+            &vec![(row(&s, Some(1), Some(1)), 1)],
+            &vec![(row(&s, Some(1), Some(1)), 1)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
 fn derived_self_join_uses_one_source_epoch() {
     let s = schema();
     let sql = "SELECT COUNT(t.x) FROM (SELECT b.value AS x FROM lefts a JOIN lefts b ON a.id = b.id) t WHERE t.x > 0";
