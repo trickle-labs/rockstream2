@@ -739,14 +739,22 @@ fn ordered_descriptor_bounds_and_field_fences() {
     assert!(
         Plan::ordered_aggregates(source(), vec![], vec![count(1, 3), sum(2, 4), sum(2, 5)]).is_ok()
     );
-    assert_eq!(
+    assert!(
         Plan::ordered_aggregates(
             source(),
             vec![],
             vec![count(1, 3), sum(2, 4), sum(2, 5), sum(2, 6)]
-        ),
-        Err(PlanError::WrongExpressionType)
+        )
+        .is_ok()
     );
+    assert!(matches!(
+        Plan::ordered_aggregates(
+            source(),
+            vec![],
+            (0..4097).map(|i| count(1, i + 3)).collect()
+        ),
+        Err(PlanError::ResourceLimit)
+    ));
     assert_eq!(
         Plan::ordered_aggregates(source(), vec![], vec![count(99, 3)]),
         Err(PlanError::UnknownField(FieldId(99)))
@@ -1312,5 +1320,99 @@ fn sum_nonnull_support_above_i64_survives_signed_replacement() {
         e.apply(Epoch(2), RelationId(1), &vec![(a, -1), (b, -i64::MAX)])
             .unwrap(),
         &vec![(out(Some(-magnitude)), -1), (out(None), 1)]
+    );
+}
+
+#[test]
+fn four_real_slots_preserve_order_duplicate_and_null_support() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+        field(4, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id, x: Option<i64>, y: Option<i128>, z: Option<i128>| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(id),
+                x.map_or(Value::Null, Value::BigInt),
+                y.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+                z.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+            ],
+        )
+        .unwrap()
+    };
+    let a = row(1, Some(7), None, Some(100));
+    let b = row(2, None, Some(250), None);
+    let c = row(3, Some(9), Some(-250), Some(300));
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        vec![
+            AggregateSlot::SumDecimal {
+                field: FieldId(4),
+                id: FieldId(5),
+                name: "z1".into(),
+            },
+            AggregateSlot::Count {
+                field: FieldId(2),
+                id: FieldId(6),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(3),
+                id: FieldId(7),
+                name: "y".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(4),
+                id: FieldId(8),
+                name: "z2".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let numeric = |v| Value::Numeric(ScaledNumeric::new(NumericInteger::from(v), 2).unwrap());
+    let empty = Row::new(
+        plan.schema(),
+        vec![Value::Null, Value::BigInt(0), Value::Null, Value::Null],
+    )
+    .unwrap();
+    let expected = Row::new(
+        plan.schema(),
+        vec![numeric(500), Value::BigInt(3), numeric(0), numeric(500)],
+    )
+    .unwrap();
+    let input = vec![(a.clone(), 2), (b.clone(), 1), (c.clone(), 1)];
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    assert_eq!(e.output(), &vec![(empty.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &input).unwrap(),
+        &vec![(empty.clone(), -1), (expected.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), input)]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(b.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a, -2), (b, -1), (c, -1)])
+            .unwrap(),
+        &vec![(expected, -1), (empty, 1)]
     );
 }
