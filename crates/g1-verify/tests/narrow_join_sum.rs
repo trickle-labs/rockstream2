@@ -89,3 +89,34 @@ fn narrow_group_with_decimal_sum_and_paired_count() {
         }
     }
 }
+
+#[test]
+fn computed_self_join_remains_fenced() {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::SmallInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::SmallInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let relations = [Relation {
+        name: "t",
+        id: RelationId(1),
+        schema: &schema,
+    }];
+    assert!(
+        bind_join(
+            "SELECT COUNT(*) FROM t a JOIN t b ON (a.k = a.v) = (b.k = b.v)",
+            &relations,
+        )
+        .is_err()
+    );
+}
