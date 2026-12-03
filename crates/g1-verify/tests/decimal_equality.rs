@@ -1,0 +1,226 @@
+use rock_algebra::{Expr, Plan, PlanError, ReferenceLimits, Sources, evaluate};
+use rock_core::{
+    Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
+    decimal::{Decimal, DecimalType},
+};
+use rock_engine::{Engine, Error, Limits};
+use rock_sql::bind;
+use std::collections::BTreeMap;
+
+fn limits() -> Limits {
+    Limits {
+        input_rows: 32,
+        state_rows: 32,
+        output_rows: 32,
+        bytes: 1_000_000,
+        work: 1_000_000,
+    }
+}
+
+#[test]
+fn sql_cast_equality_matches_raw_bag_and_retries_atomically() {
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(target),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(3),
+            name: "enabled".into(),
+            data_type: LogicalType::Boolean,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let row = |x: Option<i128>, y: Option<i128>, enabled| {
+        Row::new(
+            &schema,
+            vec![
+                x.map_or(Value::Null, |v| {
+                    Value::Decimal(Decimal::new(source, v).unwrap())
+                }),
+                y.map_or(Value::Null, |v| {
+                    Value::Decimal(Decimal::new(target, v).unwrap())
+                }),
+                Value::Boolean(enabled),
+            ],
+        )
+        .unwrap()
+    };
+    let a = row(Some(125), Some(13), true);
+    let b = row(Some(-125), Some(-13), true);
+    let wrong = row(Some(124), Some(13), true);
+    let null = row(None, Some(13), true);
+    let bad = row(Some(9995), None, true);
+    let zero = row(Some(0), Some(0), true);
+    let plan = bind(
+        "SELECT x, y, enabled FROM t WHERE y = CAST(x AS DECIMAL(3,1))",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let input = vec![(a.clone(), 2), (b.clone(), 1), (wrong, 1), (null, 1)];
+    let expected = BTreeMap::from([(a.clone(), 2), (b.clone(), 1)]);
+    let actual = engine.apply(Epoch(0), RelationId(1), &input).unwrap();
+    assert_eq!(actual.len(), expected.len());
+    assert_eq!(actual.iter().cloned().collect::<BTreeMap<_, _>>(), expected);
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), input)]),
+            ReferenceLimits {
+                work: 1_000_000,
+                rows: 100,
+                bytes: 1_000_000
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    assert_eq!(
+        engine.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(bad.clone(), 1), (a.clone(), -3)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(bad, 1)]),
+        Err(Error::Overflow)
+    );
+    let delta = engine
+        .apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(a.clone(), -1), (zero.clone(), 1)],
+        )
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    assert_eq!(
+        delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([(a, -1), (zero, 1)])
+    );
+}
+
+#[test]
+fn mismatched_decimal_and_numeric_equality_remain_fenced() {
+    let a = DecimalType::new(4, 2).unwrap();
+    let b = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "a".into(),
+            data_type: LogicalType::Decimal(a),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "b".into(),
+            data_type: LogicalType::Decimal(b),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(3),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let p = Plan::source(RelationId(1), schema);
+    for (l, r) in [(1, 2), (3, 3)] {
+        assert_eq!(
+            Plan::filter(
+                p.clone(),
+                Expr::Equal(
+                    Box::new(Expr::Column(FieldId(l))),
+                    Box::new(Expr::Column(FieldId(r)))
+                )
+            ),
+            Err(PlanError::WrongExpressionType)
+        );
+    }
+}
+
+#[test]
+fn typed_null_does_not_mask_cast_errors_but_earlier_filter_does() {
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "enabled".into(),
+            data_type: LogicalType::Boolean,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let row = |enabled| {
+        Row::new(
+            &schema,
+            vec![Value::Decimal(Decimal::new(source, 9995).unwrap()), enabled],
+        )
+        .unwrap()
+    };
+    let cast = Expr::CastDecimal {
+        field: FieldId(1),
+        target,
+    };
+    let null = Expr::Literal {
+        value: Value::Null,
+        data_type: LogicalType::Decimal(target),
+    };
+    for (left, right) in [(cast.clone(), null.clone()), (null.clone(), cast.clone())] {
+        let source_plan = Plan::source(RelationId(1), schema.clone());
+        let filtered = Plan::filter(source_plan, Expr::Column(FieldId(2))).unwrap();
+        let plan = Plan::filter(filtered, Expr::Equal(Box::new(left), Box::new(right))).unwrap();
+        let mut engine = Engine::new(&plan, limits()).unwrap();
+        assert!(
+            engine
+                .apply(
+                    Epoch(0),
+                    RelationId(1),
+                    &vec![(row(Value::Boolean(false)), 1), (row(Value::Null), 1)]
+                )
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine.apply(
+                Epoch(1),
+                RelationId(1),
+                &vec![(row(Value::Boolean(true)), 1)]
+            ),
+            Err(Error::Overflow)
+        );
+        assert!(
+            engine
+                .apply(
+                    Epoch(1),
+                    RelationId(1),
+                    &vec![(row(Value::Boolean(false)), -1)]
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+}

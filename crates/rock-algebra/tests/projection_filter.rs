@@ -7,7 +7,7 @@ use rock_core::{Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, 
 use std::collections::BTreeMap;
 
 #[test]
-fn decimal_literals_require_matching_descriptor_and_decimal_equality_is_unsupported() {
+fn decimal_literals_require_matching_descriptor() {
     use rock_core::decimal::{Decimal, DecimalType};
     let ty = DecimalType::new(3, 2).unwrap();
     let other = DecimalType::new(3, 1).unwrap();
@@ -28,12 +28,12 @@ fn decimal_literals_require_matching_descriptor_and_decimal_equality_is_unsuppor
         Plan::project(input.clone(), projection(literal(other))),
         Err(PlanError::InvalidLiteral)
     );
-    assert_eq!(
+    assert!(
         Plan::filter(
             input,
             Expr::Equal(Box::new(literal(ty)), Box::new(literal(ty)))
-        ),
-        Err(PlanError::UnsupportedDecimalOperation)
+        )
+        .is_ok()
     );
 }
 
@@ -415,5 +415,44 @@ fn narrow_integer_equality_keeps_null_unknown() {
             ),
             Ok(BTreeMap::from([(present, 2)]))
         );
+    }
+}
+
+#[test]
+fn decimal_equality_accepts_same_descriptor_expression_operands() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let source_type = DecimalType::new(4, 2).unwrap();
+    let target_type = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::Decimal(source_type),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(target_type),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let input = Plan::source(RelationId(1), schema);
+    let cast = Expr::CastDecimal {
+        field: FieldId(1),
+        target: target_type,
+    };
+    let literal = Expr::Literal {
+        value: Value::Decimal(Decimal::new(target_type, 13).unwrap()),
+        data_type: LogicalType::Decimal(target_type),
+    };
+    for (left, right) in [
+        (cast.clone(), Expr::Column(FieldId(2))),
+        (Expr::Column(FieldId(2)), cast.clone()),
+        (cast.clone(), cast.clone()),
+        (cast.clone(), literal),
+    ] {
+        assert!(Plan::filter(input.clone(), Expr::Equal(Box::new(left), Box::new(right))).is_ok());
     }
 }
