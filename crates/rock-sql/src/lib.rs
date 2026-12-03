@@ -495,7 +495,7 @@ fn bind_aggregate(
                         function,
                         plan.schema(),
                         resolve,
-                        direct_source && is_count_name(function)?,
+                        is_count_name(function)?,
                     )?;
                     let slot = if is_count_name(function)? {
                         match arg {
@@ -509,9 +509,12 @@ fn bind_aggregate(
                                 name: name.clone(),
                             },
                             Some(expr)
-                                if direct_source
+                                if (direct_source
                                     && (matches!(plan.node(), Node::Source(_))
-                                        || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))) =>
+                                        || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
+                                    || (!direct_source
+                                        && (matches!(plan.node(), Node::InnerJoin { .. })
+                                            || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))) =>
                             {
                                 AggregateSlot::CountExpr {
                                     expr: Box::new(expr),
