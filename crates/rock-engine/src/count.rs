@@ -51,6 +51,19 @@ struct SlotChange {
     new: SlotGroup,
 }
 
+#[derive(Clone, Copy)]
+struct CompactSlotGroup {
+    total: i128,
+    counts: [i128; 3],
+    sums: [i256; 3],
+    charge: usize,
+}
+struct CompactSlotChange {
+    key: Key,
+    old: CompactSlotGroup,
+    new: CompactSlotGroup,
+}
+
 struct Group {
     total: i256,
     count: i128,
@@ -72,6 +85,7 @@ pub(super) struct CountEpoch {
     input: Option<Vec<Prepared>>,
     groups: Vec<GroupChange>,
     slot_groups: Vec<SlotChange>,
+    compact_slot_groups: Vec<CompactSlotChange>,
     wide_groups: Vec<WideChange>,
     results: Vec<ResultChange>,
     state_rows: usize,
@@ -118,6 +132,8 @@ pub struct CountEngine<'a> {
     input: Arrangement,
     groups: BTreeMap<Key, Group>,
     slot_groups: BTreeMap<Key, SlotGroup>,
+    compact_slot_groups: BTreeMap<Key, CompactSlotGroup>,
+    compact_slots: bool,
     wide_groups: BTreeMap<Key, WideGroup>,
     results: BTreeMap<Row, Stored>,
     avg_results: BTreeMap<AvgRow, Stored>,
@@ -289,6 +305,14 @@ impl<'a> CountEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         let plan = count_plan;
+        let compact_slots = if let Node::OrderedAggregates { slots, .. } = plan.node() {
+            budget.work(slots.len())?;
+            slots
+                .iter()
+                .any(|slot| matches!(slot, AggregateSlot::CountStar { .. }))
+        } else {
+            false
+        };
         let (counted, count_expr) = match (sum_field, expr) {
             (Some(id), _) => {
                 budget.work(input.schema().fields().len())?;
@@ -465,6 +489,8 @@ impl<'a> CountEngine<'a> {
             input: Arrangement::new(),
             groups: BTreeMap::new(),
             slot_groups: BTreeMap::new(),
+            compact_slot_groups: BTreeMap::new(),
+            compact_slots,
             wide_groups: BTreeMap::new(),
             results,
             avg_results,
@@ -730,7 +756,7 @@ impl<'a> CountEngine<'a> {
         };
         let mut index = None;
         for (i, group) in groups.iter().enumerate() {
-            charge_slot_group(budget, key)?;
+            charge_slot_group(budget, key, self.compact_slots)?;
             if group.key == *key {
                 index = Some(i);
                 break;
@@ -739,8 +765,24 @@ impl<'a> CountEngine<'a> {
         let i = if let Some(i) = index {
             i
         } else {
-            charge_slot_group(budget, key)?;
-            let old = self.slot_groups.get(key).copied().unwrap_or(empty);
+            charge_slot_group(budget, key, self.compact_slots)?;
+            let old = if self.compact_slots {
+                if let Some(value) = self.compact_slot_groups.get(key) {
+                    budget.work(3 * 256)?;
+                    let mut old = empty;
+                    old.total = i256::from(value.total);
+                    for i in 0..3 {
+                        old.counts[i] = i256::from(value.counts[i]);
+                        old.sums[i] = Wide::from_i256(value.sums[i]).ok_or(Error::Overflow)?;
+                    }
+                    old.charge = value.charge;
+                    old
+                } else {
+                    empty
+                }
+            } else {
+                self.slot_groups.get(key).copied().unwrap_or(empty)
+            };
             let mut owned = Vec::new();
             budget.reserve(&mut owned, key.len())?;
             for value in key {
@@ -826,10 +868,15 @@ impl<'a> CountEngine<'a> {
             {
                 return Err(Error::InvalidMultiplicity);
             }
-            charge_slot_group(budget, &group.key)?;
+            charge_slot_group(budget, &group.key, self.compact_slots)?;
             if group.old.total == i256::ZERO && group.new.total != i256::ZERO {
                 budget.work(group.key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-                let charge = (2 * (NODE_FIXED + 11 * size_of::<(Key, SlotGroup)>()))
+                let size = if self.compact_slots {
+                    size_of::<(Key, CompactSlotGroup)>()
+                } else {
+                    size_of::<(Key, SlotGroup)>()
+                };
+                let charge = (2 * (NODE_FIXED + 11 * size))
                     .checked_add(key_bytes(&group.key)?)
                     .ok_or(Error::ByteLimit)?;
                 group.new.charge = charge;
@@ -899,10 +946,39 @@ impl<'a> CountEngine<'a> {
             (state_rows, peak_rows, state_bytes),
             budget,
         )?;
+        let (slot_groups, compact_slot_groups) = if self.compact_slots {
+            let mut compact = Vec::new();
+            budget.reserve(&mut compact, groups.len())?;
+            budget.work(groups.len().checked_mul(3 * 256).ok_or(Error::WorkLimit)?)?;
+            for group in groups {
+                let convert = |value: SlotGroup| -> Result<CompactSlotGroup, Error> {
+                    let mut compact = CompactSlotGroup {
+                        total: value.total.to_i128().ok_or(Error::Overflow)?,
+                        counts: [0; 3],
+                        sums: [i256::ZERO; 3],
+                        charge: value.charge,
+                    };
+                    for i in 0..3 {
+                        compact.counts[i] = value.counts[i].to_i128().ok_or(Error::Overflow)?;
+                        compact.sums[i] = value.sums[i].to_i256().ok_or(Error::Overflow)?;
+                    }
+                    Ok(compact)
+                };
+                compact.push(CompactSlotChange {
+                    key: group.key,
+                    old: convert(group.old)?,
+                    new: convert(group.new)?,
+                });
+            }
+            (Vec::new(), compact)
+        } else {
+            (groups, Vec::new())
+        };
         Ok(CountEpoch {
             input,
             groups: Vec::new(),
-            slot_groups: groups,
+            slot_groups,
+            compact_slot_groups,
             wide_groups: Vec::new(),
             results,
             state_rows,
@@ -1419,6 +1495,7 @@ impl<'a> CountEngine<'a> {
             input,
             groups,
             slot_groups: Vec::new(),
+            compact_slot_groups: Vec::new(),
             wide_groups,
             results,
             state_rows,
@@ -1544,6 +1621,7 @@ impl<'a> CountEngine<'a> {
             input: prepared,
             groups,
             slot_groups,
+            compact_slot_groups,
             wide_groups,
             results,
             state_rows,
@@ -1555,6 +1633,16 @@ impl<'a> CountEngine<'a> {
         } = prepared;
         if let Some(prepared) = prepared {
             commit(&mut self.input, prepared);
+        }
+        for group in compact_slot_groups {
+            if group.new.total == 0 {
+                self.compact_slot_groups.remove(&group.key);
+            } else {
+                self.compact_slot_groups.insert(group.key, group.new);
+            }
+        }
+        if self.compact_slot_groups.is_empty() {
+            self.compact_slot_groups = BTreeMap::new();
         }
         for group in slot_groups {
             if group.new.total == i256::ZERO {
@@ -1722,11 +1810,17 @@ fn input_filters_pass(plan: &Plan, row: &Row, budget: &mut Budget) -> Result<boo
     }
 }
 
-fn charge_slot_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
+fn charge_slot_group(budget: &mut Budget, key: &Key, compact: bool) -> Result<(), Error> {
     budget.work(key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
     let (allocated, numeric_count) = key_accounting(key)?;
     let bytes = allocated
-        .checked_add(size_of::<(Key, SlotGroup)>() + size_of::<usize>())
+        .checked_add(
+            if compact {
+                size_of::<(Key, CompactSlotGroup)>()
+            } else {
+                size_of::<(Key, SlotGroup)>()
+            } + size_of::<usize>(),
+        )
         .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
