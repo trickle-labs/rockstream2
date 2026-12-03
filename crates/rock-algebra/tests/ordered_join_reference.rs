@@ -266,7 +266,7 @@ fn paired_wide_same_result_after_simultaneous_swap() {
 
 #[test]
 fn positional_aliases_remain_outside_joined_reference_slice() {
-    use rock_algebra::{Expr, PlanError, Projection};
+    use rock_algebra::{Expr, Projection};
     let (_, l, r) = setup(false, false);
     let left = Plan::project(
         Plan::source(RelationId(1), l),
@@ -285,16 +285,19 @@ fn positional_aliases_remain_outside_joined_reference_slice() {
         vec![(FieldId(1), FieldId(4))],
     )
     .unwrap();
+    let plan = Plan::ordered_aggregates(
+        join,
+        vec![],
+        vec![AggregateSlot::CountStar {
+            id: FieldId(9),
+            name: "n".into(),
+        }],
+    )
+    .unwrap();
+    let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
     assert_eq!(
-        Plan::ordered_aggregates(
-            join,
-            vec![],
-            vec![AggregateSlot::CountStar {
-                id: FieldId(9),
-                name: "n".into()
-            }]
-        ),
-        Err(PlanError::WrongExpressionType)
+        evaluate(&plan, &sources, lim()),
+        Err(EvaluationError::UnsupportedPlan)
     );
 }
 
