@@ -1145,16 +1145,22 @@ impl<'a> CountEngine<'a> {
                         state.extra[i - 3]
                     };
                     values.push(if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
-                        // A direct snapshot has at most usize::MAX rows of weight i64::MAX:
-                        // support < 2^127 and |sum| < 2^254 on <=64-bit targets.
+                        // Direct snapshots have support < 2^127 and |sum| < 2^254.
+                        // For distinct identity-preserving join sources, each snapshot
+                        // has support < (U*M)^2 < 2^254 and |sum| < 2^381, where
+                        // U=usize::MAX and M=i64::MAX on <=64-bit targets. The one
+                        // checked contribution vector has at most U terms of |delta|
+                        // <= M^2, so old state plus any signed prefix fits i256 for
+                        // support and the 384-bit Wide accumulator for sums. Finalize
+                        // only after complete-group validation; lossy, UNION and staged
+                        // inputs do not inherit this bound.
                         // Charge fixed-width conversions before finalization.
                         budget.work(256)?;
-                        decimal_value(
-                            ty.scale(),
-                            count.to_i128().ok_or(Error::Overflow)?,
-                            sum.to_i256().ok_or(Error::Overflow)?,
-                            budget,
-                        )?
+                        if matches!(self.plan.node(), Node::OrderedAggregates { input, .. } if matches!(input.node(), Node::InnerJoin { .. })) {
+                            if count == i256::ZERO { Value::Null } else { crate::avg_decimal::joined_avg_finalizer::finalize_joined(sum, count, ty.scale(), budget).map(Value::Numeric)? }
+                        } else {
+                            decimal_value(ty.scale(), count.to_i128().ok_or(Error::Overflow)?, sum.to_i256().ok_or(Error::Overflow)?, budget)?
+                        }
                     } else {
                         wide_value(ty.scale(), count, sum, budget)?
                     });

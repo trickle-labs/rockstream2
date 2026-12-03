@@ -537,7 +537,7 @@ impl Plan {
         let mut has_avg = false;
         for (i, slot) in slots.iter().enumerate() {
             if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
-                if !matches!(input.node(), Node::Source(_))
+                if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
                     && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
                 {
                     return Err(PlanError::WrongExpressionType);
@@ -2534,11 +2534,17 @@ fn evaluate_joined_ordered(
                         else {
                             unreachable!("validated decimal")
                         };
-                        Value::Numeric(materialize_wide_sum(
-                            if i < 3 { sums[i] } else { extra[i - 3].1 },
-                            ty.scale(),
-                            budget,
-                        )?)
+                        let sum = if i < 3 { sums[i] } else { extra[i - 3].1 };
+                        if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
+                            Value::Numeric(avg_join_decimal_value(
+                                sum,
+                                if i < 3 { counts[i] } else { extra[i - 3].0 },
+                                ty.scale(),
+                                budget,
+                            )?)
+                        } else {
+                            Value::Numeric(materialize_wide_sum(sum, ty.scale(), budget)?)
+                        }
                     }
                 }
             });
