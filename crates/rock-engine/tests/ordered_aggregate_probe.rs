@@ -365,3 +365,83 @@ fn grouped_presence_above_i64_keeps_null_slots_and_drains() {
         &vec![(expected, -1)]
     );
 }
+
+#[test]
+fn decimal_sum_slot_preserves_declared_representation_and_display() {
+    use rock_engine::SumEngine;
+    for scale in [-1000, -1, 2, 1000] {
+        let ty = DecimalType::new(1, scale).unwrap();
+        let schema = Schema::new(vec![field(1, LogicalType::Decimal(ty))]).unwrap();
+        let input = Row::new(&schema, vec![Value::Decimal(Decimal::new(ty, 1).unwrap())]).unwrap();
+        let plan = Plan::ordered_aggregates(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![],
+            vec![
+                AggregateSlot::Count {
+                    field: FieldId(1),
+                    id: FieldId(2),
+                    name: "c".into(),
+                },
+                AggregateSlot::SumDecimal {
+                    field: FieldId(1),
+                    id: FieldId(3),
+                    name: "sum".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let direct = Plan::sum_decimal(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![],
+            FieldId(1),
+            FieldId(4),
+            "sum".into(),
+        )
+        .unwrap();
+        let mut e = CountEngine::new(&plan, limits()).unwrap();
+        let mut single = SumEngine::new(&direct, limits()).unwrap();
+        let changes = vec![(input.clone(), 1)];
+        let out = e.apply(Epoch(0), RelationId(1), &changes).unwrap();
+        let [Value::BigInt(1), Value::Numeric(actual)] =
+            out.iter().find(|(_, w)| *w == 1).unwrap().0.values()
+        else {
+            panic!("expected count and numeric sum")
+        };
+        assert_eq!(actual.scale(), scale);
+        assert_eq!(actual.display_scale(), scale.max(0) as u16);
+        assert_eq!(actual.try_coefficient(), Some(NumericInteger::from(1)));
+        let raw = if scale < 0 {
+            format!("1{}", "0".repeat((-scale) as usize))
+        } else if scale == 0 {
+            "1".to_string()
+        } else {
+            format!("0.{}1", "0".repeat(scale as usize - 1))
+        };
+        assert_eq!(actual.to_string(), raw);
+        let simple = single.apply(Epoch(0), RelationId(1), &changes).unwrap();
+        let [Value::Numeric(simple)] = simple.iter().find(|(_, w)| *w == 1).unwrap().0.values()
+        else {
+            panic!("expected single numeric sum")
+        };
+        assert_eq!(actual.scale(), simple.scale());
+        assert_eq!(actual.to_string(), simple.to_string());
+        let ref_rows = evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), changes)]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000,
+            },
+        )
+        .unwrap();
+        let [Value::BigInt(1), Value::Numeric(reference)] =
+            ref_rows.keys().next().unwrap().values()
+        else {
+            panic!("expected reference numeric sum")
+        };
+        assert_eq!(reference.scale(), scale);
+        assert_eq!(reference.display_scale(), scale.max(0) as u16);
+        assert_eq!(reference.to_string(), raw);
+    }
+}
