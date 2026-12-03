@@ -313,6 +313,12 @@ fn fixed_decimal_and_binary_text_stages_collapse_and_retract() {
             data_type: LogicalType::BinaryUtf8V1,
             nullable: true,
         },
+        Field {
+            id: FieldId(5),
+            name: "tag".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
     ])
     .unwrap();
     let rs = Schema::new(vec![
@@ -360,7 +366,18 @@ fn fixed_decimal_and_binary_text_stages_collapse_and_retract() {
         "n".into(),
     )
     .unwrap();
-    let l = Row::new(&ls, vec![Value::BigInt(1), Value::Text("ø".into())]).unwrap();
+    let l = |tag| {
+        Row::new(
+            &ls,
+            vec![
+                Value::BigInt(1),
+                Value::Text("ø".into()),
+                Value::BigInt(tag),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, b) = (l(1), l(2));
     let r = Row::new(
         &rs,
         vec![
@@ -374,7 +391,7 @@ fn fixed_decimal_and_binary_text_stages_collapse_and_retract() {
     assert_eq!(
         eval(
             &p,
-            vec![(l.clone(), 2)],
+            vec![(a.clone(), 1), (b.clone(), 1)],
             vec![(r.clone(), 1), (null.clone(), 1)]
         ),
         Ok(BTreeMap::from([(expected.clone(), 1)]))
@@ -383,14 +400,14 @@ fn fixed_decimal_and_binary_text_stages_collapse_and_retract() {
     assert_eq!(
         e.apply(
             Epoch(0),
-            &vec![(l.clone(), 2)],
+            &vec![(a.clone(), 1), (b.clone(), 1)],
             &vec![(r.clone(), 1), (null, 1)]
         )
         .unwrap(),
         &[(expected.clone(), 1)]
     );
     assert_eq!(
-        e.apply(Epoch(1), &vec![(l, -2)], &vec![]).unwrap(),
+        e.apply(Epoch(1), &vec![(a, -1), (b, -1)], &vec![]).unwrap(),
         &[(expected, -1)]
     );
 }
@@ -513,4 +530,123 @@ fn staged_union_role_owner_remains_fenced() {
         JoinCountEngine::new(&p, limits()),
         Err(Error::UnsupportedPlan)
     ));
+}
+
+#[test]
+fn numeric_input_role_intermediate_is_rejected_even_when_removed() {
+    let source = Plan::source(RelationId(1), schema(1));
+    let with_numeric = Plan::project(
+        source,
+        vec![
+            Projection {
+                id: FieldId(1),
+                name: "k".into(),
+                expr: col(1),
+            },
+            Projection {
+                id: FieldId(2),
+                name: "v".into(),
+                expr: col(2),
+            },
+            Projection {
+                id: FieldId(5),
+                name: "n".into(),
+                expr: Expr::Literal {
+                    value: Value::Null,
+                    data_type: LogicalType::Numeric,
+                },
+            },
+        ],
+    )
+    .unwrap();
+    let removed = Plan::project(
+        with_numeric,
+        vec![
+            Projection {
+                id: FieldId(1),
+                name: "k".into(),
+                expr: col(1),
+            },
+            Projection {
+                id: FieldId(2),
+                name: "v".into(),
+                expr: col(2),
+            },
+        ],
+    )
+    .unwrap();
+    let j = Plan::inner_join(
+        removed,
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let p = count(project(j, col(4)), true, Some(col(12)));
+    assert!(matches!(
+        JoinCountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn four_ordered_stages_preserve_empty_epochs() {
+    let first = project(join(), col(4));
+    let positive = Plan::filter(
+        first,
+        Expr::Greater(
+            Box::new(col(12)),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        ),
+    )
+    .unwrap();
+    let second = Plan::project(
+        positive,
+        vec![
+            Projection {
+                id: FieldId(21),
+                name: "k".into(),
+                expr: col(11),
+            },
+            Projection {
+                id: FieldId(22),
+                name: "v".into(),
+                expr: col(12),
+            },
+        ],
+    )
+    .unwrap();
+    let last = Plan::filter(
+        second,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let p = Plan::count(
+        last,
+        vec![FieldId(21)],
+        Some(col(22)),
+        FieldId(23),
+        "n".into(),
+    )
+    .unwrap();
+    let l = row(&schema(1), 1, Some(1));
+    let r = row(&schema(3), 1, Some(5));
+    let expected = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(1)]).unwrap();
+    assert_eq!(
+        eval(&p, vec![(l.clone(), 1)], vec![(r.clone(), 1)]),
+        Ok(BTreeMap::from([(expected.clone(), 1)]))
+    );
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(l, 1)], &vec![(r, 1)]).unwrap(),
+        &[(expected, 1)]
+    );
+    assert!(e.apply(Epoch(1), &vec![], &vec![]).unwrap().is_empty());
+    assert!(e.apply(Epoch(2), &vec![], &vec![]).unwrap().is_empty());
+    assert_eq!(e.epoch(), Epoch(3));
 }

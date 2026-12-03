@@ -126,6 +126,36 @@ impl<'a> JoinCountEngine<'a> {
                     _ => unreachable!("admitted ordered stages"),
                 }
             }
+            let Node::InnerJoin { left, right, .. } = node.node() else {
+                unreachable!("admitted join")
+            };
+            for role in [left.as_ref(), right.as_ref()] {
+                let mut node = role;
+                loop {
+                    remaining_work = remaining_work
+                        .checked_sub(
+                            node.schema()
+                                .fields()
+                                .len()
+                                .checked_add(1)
+                                .ok_or(Error::WorkLimit)?,
+                        )
+                        .ok_or(Error::WorkLimit)?;
+                    if node
+                        .schema()
+                        .fields()
+                        .iter()
+                        .any(|field| field.data_type == rock_core::LogicalType::Numeric)
+                    {
+                        return Err(Error::UnsupportedPlan);
+                    }
+                    match node.node() {
+                        Node::Filter { input, .. } | Node::Project { input, .. } => node = input,
+                        Node::Source(_) => break,
+                        _ => unreachable!("admitted source role"),
+                    }
+                }
+            }
         }
         let count_limits = Limits {
             bytes: limits
