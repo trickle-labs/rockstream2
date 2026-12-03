@@ -220,7 +220,15 @@ impl<'a> CountEngine<'a> {
                 }
             }
         }
-        if sum_mode && !avg_mode && collapsing {
+        // Collapsing paired join aggregates remain outside the admitted path.
+        if sum_mode
+            && !avg_mode
+            && collapsing
+            && !matches!(
+                count_plan.node(),
+                Node::SumBigInt { .. } | Node::SumDecimal { .. }
+            )
+        {
             return Err(Error::UnsupportedPlan);
         }
         let plan = count_plan;
