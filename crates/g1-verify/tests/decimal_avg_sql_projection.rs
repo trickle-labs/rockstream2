@@ -1,4 +1,4 @@
-//! Raw representation-aware SQL AVG histories; the eager reference rejects projected DECIMAL AVG.
+//! Representation-aware SQL AVG histories; the ordinary bag reference rejects projected DECIMAL AVG.
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -422,4 +422,100 @@ fn projected_wide_average_collides_by_representation_and_retries_byte_limit() {
         rejected.apply(Epoch(1), RelationId(1), &vec![(one, -1)]),
         Err(Error::InvalidMultiplicity)
     );
+}
+
+#[test]
+fn projected_decimal_avg_reference_matches_actual_epoch_cuts() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate_avg_representations};
+    let plan = bind(
+        "SELECT AVG(v) FROM items GROUP BY g",
+        "items",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut engine = AvgEngine::new(&plan, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    add(&mut bag, engine.output());
+    let reference = |rows: Vec<(Row, i64)>| {
+        let output = evaluate_avg_representations(
+            &plan,
+            &Sources::from([(RelationId(1), rows)]),
+            ReferenceLimits {
+                rows: 1000,
+                bytes: 100_000_000,
+                work: 100_000_000,
+            },
+        )
+        .unwrap();
+        let mut out = output
+            .iter()
+            .map(|(r, w)| {
+                let [Value::Numeric(n)] = r.values() else {
+                    panic!("numeric average")
+                };
+                (n.to_string(), *w)
+            })
+            .collect::<Vec<_>>();
+        out.sort();
+        out
+    };
+    assert_eq!(rendered(&bag), reference(vec![]));
+    let (a, b) = (row(1, Some(0)), row(2, Some(0)));
+    add(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 10000)],
+            )
+            .unwrap(),
+    );
+    let expected = vec![
+        (format!("0.{}", "0".repeat(20)), 1),
+        (format!("0.{}", "0".repeat(24)), 1),
+    ];
+    assert_eq!(rendered(&bag), expected);
+    assert_eq!(
+        rendered(&bag),
+        reference(vec![(a.clone(), 1), (b.clone(), 10000)])
+    );
+    let previous = engine
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(b.clone(), -10001)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(
+        engine
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        previous
+    );
+    add(
+        &mut bag,
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(b.clone(), -9999)])
+            .unwrap(),
+    );
+    assert_eq!(rendered(&bag), vec![(format!("0.{}", "0".repeat(20)), 2)]);
+    assert_eq!(
+        rendered(&bag),
+        reference(vec![(a.clone(), 1), (b.clone(), 1)])
+    );
+    add(
+        &mut bag,
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(a, -1), (b, -1)])
+            .unwrap(),
+    );
+    assert!(bag.is_empty());
+    assert_eq!(rendered(&bag), reference(vec![]));
 }
