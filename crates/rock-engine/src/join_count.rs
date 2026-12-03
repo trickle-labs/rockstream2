@@ -536,3 +536,7 @@ mod tests {
 #[cfg(test)]
 #[path = "lossy_count_work.rs"]
 mod lossy_count_work;
+
+#[cfg(test)]
+#[path = "union_sum_locality_independent.rs"]
+mod union_sum_locality_independent;
