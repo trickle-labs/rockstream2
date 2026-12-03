@@ -510,8 +510,8 @@ fn bind_aggregate(
         {
             return Err(BindError::Unsupported);
         }
-        (None, Some(expr), None, Some(LogicalType::BigInt))
-            if direct_source || matches!(plan.node(), Node::InnerJoin { left, .. } if !matches!(left.node(), Node::UnionAll { .. })) =>
+        (None, Some(expr @ Expr::Column(_)), None, Some(LogicalType::BigInt))
+            if matches!(plan.node(), Node::InnerJoin { left, .. } if !matches!(left.node(), Node::UnionAll { .. })) =>
         {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
         }
