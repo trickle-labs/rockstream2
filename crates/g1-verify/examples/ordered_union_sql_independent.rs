@@ -1,4 +1,4 @@
-//! Original SQL ordered stages over standalone UNION; binder currently fenced.
+//! Original SQL ordered stages over standalone UNION.
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Engine, Error, Limits};

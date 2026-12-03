@@ -917,8 +917,6 @@ fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
         );
     }
     for sql in [
-        "SELECT u.v+1 FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
-        "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0",
         "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u GROUP BY u.v",
         "SELECT SUM(u.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
         "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders UNION ALL SELECT amount FROM orders) u",
@@ -941,9 +939,32 @@ fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
     let row = Row::new(&source, vec![Value::Text("A".into()), Value::BigInt(4)]).unwrap();
     let result = Row::new(plan.schema(), vec![Value::BigInt(4)]).unwrap();
     assert_eq!(
-        evaluate(&plan, &BTreeMap::from([(RelationId(7), vec![(row, 1)])])),
+        evaluate(
+            &plan,
+            &BTreeMap::from([(RelationId(7), vec![(row.clone(), 1)])])
+        ),
         Ok(BTreeMap::from([(result, 2)]))
     );
+    for (sql, expected) in [
+        (
+            "SELECT u.v+1 FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+            5,
+        ),
+        (
+            "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0",
+            4,
+        ),
+    ] {
+        let plan = bind(sql, "orders", RelationId(7), source.clone()).unwrap();
+        let result = Row::new(plan.schema(), vec![Value::BigInt(expected)]).unwrap();
+        assert_eq!(
+            evaluate(
+                &plan,
+                &BTreeMap::from([(RelationId(7), vec![(row.clone(), 1)])])
+            ),
+            Ok(BTreeMap::from([(result, 2)]))
+        );
+    }
 }
 
 #[test]
