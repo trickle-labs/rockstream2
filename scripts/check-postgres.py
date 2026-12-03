@@ -1439,3 +1439,66 @@ if (len(union_join_count_pg) != 7 or
         any(union_join_count_pg[1] == union_join_count_pg[i] for i in (2, 3, 4))):
     raise AssertionError(f'UNION join COUNT cuts or wrong controls failed: engine={union_join_count_engine!r}, postgres={union_join_count_pg!r}')
 print('PostgreSQL original-SQL UNION join COUNT bound-engine cuts and wrong-branch/key/COUNT controls passed')
+
+# Compare the exact original filtered COUNT query used by the incremental plan.
+filtered_direct_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_filter_incremental', '--', '--query'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+filtered_direct_incremental = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_filter_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+def filtered_direct_count_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
+            "FROM (SELECT (CASE WHEN g IS NULL THEN 'N' ELSE 'I' || g::text END) || ':' || n::text AS record "
+            f'FROM ({query}) AS result(g, n)) AS encoded;')
+filtered_direct_sql = ['CREATE TEMP TABLE t (g bigint, v bigint);', filtered_direct_count_cut(0, filtered_direct_query),
+    'INSERT INTO t VALUES (1,2),(1,2),(2,3),(1,1),(NULL,NULL);',
+    filtered_direct_count_cut(1, filtered_direct_query),
+    filtered_direct_count_cut('wrong', 'SELECT g, COUNT(v) FROM t WHERE v >= 1 GROUP BY g'),
+    'DELETE FROM t WHERE ctid = (SELECT ctid FROM t WHERE g=1 AND v=2 LIMIT 1);',
+    'INSERT INTO t VALUES (NULL,2);', filtered_direct_count_cut(2, filtered_direct_query),
+    'DELETE FROM t;', filtered_direct_count_cut(3, filtered_direct_query)]
+filtered_direct_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_direct_sql), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(filtered_direct_pg) != 5 or filtered_direct_incremental != filtered_direct_pg[:2] + filtered_direct_pg[3:]
+        or filtered_direct_pg[2] != 'wrong|I1:3,I2:1'):
+    raise AssertionError(f'filtered COUNT mismatch or wrong-filter control failed: incremental={filtered_direct_incremental!r}, postgres={filtered_direct_pg!r}')
+print('PostgreSQL original-SQL filtered COUNT incremental cuts and wrong-filter control passed')
+
+
+# Key-dropping COUNT: preserve the exact SQL bound by the engine.
+collapsed_count_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_collapsed', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_collapsed_count = 'SELECT COUNT(v) FROM items GROUP BY v'
+def collapsed_count_cut(cut, query):
+    return (f"SELECT '{cut}|' || COALESCE(string_agg(n::text || ':' || w::text, ',' ORDER BY n), '') "
+            f'FROM (SELECT n, count(*) AS w FROM ({query}) AS result(n) GROUP BY n) AS bag;')
+collapsed_count_commands = [
+    'CREATE TEMP TABLE items (g bigint, v bigint);',
+    collapsed_count_cut(0, collapsed_count_query),
+    'INSERT INTO items VALUES (1,10),(1,10),(2,10),(2,10),(3,NULL);',
+    collapsed_count_cut(1, collapsed_count_query), collapsed_count_cut(1, wrong_collapsed_count),
+    'DELETE FROM items WHERE ctid=(SELECT ctid FROM items WHERE g=1 AND v=10 LIMIT 1);',
+    collapsed_count_cut(2, collapsed_count_query),
+    'DELETE FROM items WHERE g=2 AND v=10;',
+    collapsed_count_cut(3, collapsed_count_query),
+    'DELETE FROM items WHERE g=1 OR g=3;',
+    collapsed_count_cut(4, collapsed_count_query),
+]
+collapsed_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(collapsed_count_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+collapsed_count_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_collapsed'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(collapsed_count_pg) != 6 or collapsed_count_engine != collapsed_count_pg[:2] + collapsed_count_pg[3:] or collapsed_count_pg[1] == collapsed_count_pg[2]:
+    raise AssertionError(f'collapsed COUNT cuts or wrong-group control failed: engine={collapsed_count_engine!r}, postgres={collapsed_count_pg!r}')
+print('PostgreSQL original-SQL key-dropping COUNT cuts and wrong-group control passed')
