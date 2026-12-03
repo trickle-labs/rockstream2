@@ -33,3 +33,26 @@ assert subprocess.run(cargo+['--','--sql'],cwd=ROOT,env=os.environ,text=True,cap
 engine=subprocess.run(cargo,cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines(); assert engine==EXPECTED,(engine,EXPECTED)
 pg=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines(); assert pg==EXPECTED,pg
 print('ordered integer SUM original SQL and controls passed')
+
+GROUPED_SQL = [
+    'SELECT a.k, COUNT(*) AS n, SUM(a.i) AS x, SUM(a.v) AS y FROM t a JOIN r b ON a.k=b.k GROUP BY a.k',
+    'SELECT a.k, COUNT(*) AS n, SUM(a.i) AS x, SUM(a.i) AS y FROM t a JOIN r b ON a.k=b.k GROUP BY a.k',
+]
+GROUPED_EXPECTED = ['0||', '1|1,2,5,2:1|1,2,5,5:1', '2|1,4,-6,-12:1|1,4,-6,-6:1', '3||']
+def grouped_bag(query):
+    return "COALESCE((SELECT string_agg(k::text || ',' || n::text || ',' || x::text || ',' || y::text || ':1', ';' ORDER BY k) FROM (" + query + ") AS q),'')"
+def grouped_cut(i):
+    return "SELECT '" + str(i) + "|' || " + " || '|' || ".join(map(grouped_bag, GROUPED_SQL)) + ';'
+grouped_commands = [
+    'CREATE TEMP TABLE t(k bigint,i integer,v bigint);',
+    'CREATE TEMP TABLE r(k bigint);', grouped_cut(0),
+    'BEGIN;', 'INSERT INTO t VALUES (1,5,4),(1,NULL,-2);', 'INSERT INTO r VALUES (1);', 'COMMIT;', grouped_cut(1),
+    'BEGIN;', 'DELETE FROM t WHERE i=5;', 'INSERT INTO t VALUES (1,-3,-4);', 'INSERT INTO r VALUES (1);', 'COMMIT;', grouped_cut(2),
+    'BEGIN;', 'DELETE FROM t;', 'DELETE FROM r;', 'COMMIT;', grouped_cut(3),
+]
+assert subprocess.run(cargo+['--','--grouped-sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()==GROUPED_SQL
+engine = subprocess.run(cargo+['--','--grouped'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert engine == GROUPED_EXPECTED, (engine, GROUPED_EXPECTED)
+pg = subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(grouped_commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert pg == GROUPED_EXPECTED, pg
+print('grouped simultaneous integer SUM original SQL and wrong-argument control passed')

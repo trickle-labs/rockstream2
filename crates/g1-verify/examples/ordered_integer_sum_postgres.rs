@@ -187,8 +187,146 @@ fn cuts() -> Vec<String> {
     }
     out
 }
+const GROUPED_SQL: [&str; 2] = [
+    "SELECT a.k, COUNT(*) AS n, SUM(a.i) AS x, SUM(a.v) AS y FROM t a JOIN r b ON a.k=b.k GROUP BY a.k",
+    "SELECT a.k, COUNT(*) AS n, SUM(a.i) AS x, SUM(a.i) AS y FROM t a JOIN r b ON a.k=b.k GROUP BY a.k",
+];
+fn grouped_cuts() -> Vec<String> {
+    let t = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "i", LogicalType::Integer),
+        field(3, "v", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![field(1, "k", LogicalType::BigInt)]).unwrap();
+    let relations = [
+        Relation {
+            name: "t",
+            id: RelationId(1),
+            schema: &t,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let plans: Vec<_> = GROUPED_SQL
+        .iter()
+        .map(|q| bind_join(q, &relations).unwrap())
+        .collect();
+    let limits = Limits {
+        input_rows: 16,
+        state_rows: 64,
+        output_rows: 16,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let refs = ReferenceLimits {
+        rows: 64,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut engines: Vec<_> = plans
+        .iter()
+        .map(|p| JoinCountEngine::new(p, limits).unwrap())
+        .collect();
+    let row = |i, v| Row::new(&t, vec![Value::BigInt(1), i, Value::BigInt(v)]).unwrap();
+    let a = row(Value::Integer(5), 4);
+    let b = row(Value::Null, -2);
+    let c = row(Value::Integer(-3), -4);
+    let right = Row::new(&r, vec![Value::BigInt(1)]).unwrap();
+    let changes = [
+        (
+            vec![(a.clone(), 1), (b.clone(), 1)],
+            vec![(right.clone(), 1)],
+        ),
+        (vec![(a, -1), (c.clone(), 1)], vec![(right.clone(), 1)]),
+        (vec![(b, -1), (c, -1)], vec![(right, -2)]),
+    ];
+    let expected = [
+        ["", ""],
+        ["1,2,5,2:1", "1,2,5,5:1"],
+        ["1,4,-6,-12:1", "1,4,-6,-6:1"],
+        ["", ""],
+    ];
+    let mut left = BTreeMap::<Row, i64>::new();
+    let mut rhs = BTreeMap::<Row, i64>::new();
+    let mut bags = [BTreeMap::<Row, i64>::new(), BTreeMap::new()];
+    fn add(b: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
+        for (row, w) in delta {
+            *b.entry(row.clone()).or_default() += w;
+        }
+        b.retain(|_, w| *w != 0);
+    }
+    fn render(b: &BTreeMap<Row, i64>) -> String {
+        b.iter()
+            .map(|(row, w)| {
+                let [Value::BigInt(k), Value::BigInt(n), Value::BigInt(x), y] = row.values() else {
+                    panic!("unexpected grouped row")
+                };
+                let y = match y {
+                    Value::BigInt(y) => y.to_string(),
+                    Value::Numeric(y) => {
+                        assert_eq!(y.scale(), 0);
+                        y.to_string()
+                    }
+                    _ => panic!("unexpected SUM type"),
+                };
+                format!("{k},{n},{x},{y}:{w}")
+            })
+            .collect::<Vec<_>>()
+            .join(";")
+    }
+    let mut lines = Vec::new();
+    for cut in 0..=3 {
+        if cut > 0 {
+            let (lc, rc) = &changes[cut - 1];
+            add(&mut left, lc);
+            add(&mut rhs, rc);
+            for (i, e) in engines.iter_mut().enumerate() {
+                let delta = e.apply(Epoch((cut - 1) as u64), lc, rc).unwrap();
+                let before = bags[i].clone();
+                add(&mut bags[i], delta);
+                let mut expected_delta = bags[i].clone();
+                for (row, weight) in before {
+                    *expected_delta.entry(row).or_default() -= weight;
+                }
+                expected_delta.retain(|_, weight| *weight != 0);
+                assert_eq!(
+                    delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+                    expected_delta
+                );
+            }
+        }
+        let sources = Sources::from([
+            (
+                RelationId(1),
+                left.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+            ),
+            (
+                RelationId(2),
+                rhs.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+            ),
+        ]);
+        for (i, p) in plans.iter().enumerate() {
+            assert_eq!(evaluate(p, &sources, refs).unwrap(), bags[i]);
+            assert_eq!(render(&bags[i]), expected[cut][i]);
+        }
+        lines.push(format!("{cut}|{}|{}", render(&bags[0]), render(&bags[1])));
+    }
+    lines
+}
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--sql") {
+    if std::env::args().nth(1).as_deref() == Some("--grouped-sql") {
+        for q in GROUPED_SQL {
+            println!("{q}");
+        }
+    } else if std::env::args().nth(1).as_deref() == Some("--grouped") {
+        for c in grouped_cuts() {
+            println!("{c}");
+        }
+    } else if std::env::args().nth(1).as_deref() == Some("--sql") {
         for q in SQL {
             println!("{q}")
         }
@@ -200,6 +338,18 @@ fn main() {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn grouped_simultaneous_changes() {
+        assert_eq!(
+            super::grouped_cuts(),
+            [
+                "0||",
+                "1|1,2,5,2:1|1,2,5,5:1",
+                "2|1,4,-6,-12:1|1,4,-6,-6:1",
+                "3||"
+            ]
+        );
+    }
     #[test]
     fn literal_cuts() {
         assert_eq!(
