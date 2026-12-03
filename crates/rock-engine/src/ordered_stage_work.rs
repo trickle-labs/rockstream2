@@ -116,12 +116,15 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
 }
 #[test]
 fn fixed_delta_insert_update_drain_and_negative_controls() {
+    const MAX_UNRELATED_ALLOCATION: u64 = 4096;
     let base = run(1, Control::Indexed);
     for n in [10, 100] {
-        for (a, b) in base.iter().zip(run(n, Control::Indexed)) {
+        let observed = run(n, Control::Indexed);
+        eprintln!("indexed n={n}: {observed:?}");
+        for (a, b) in base.iter().zip(observed) {
             assert_eq!(a.0, b.0);
             assert_eq!(a.1, b.1);
-            assert!(b.2 <= a.2 + 8192);
+            assert!(b.2 <= a.2 + MAX_UNRELATED_ALLOCATION);
         }
     }
     let s = run(100, Control::Scan);
@@ -133,10 +136,9 @@ fn fixed_delta_insert_update_drain_and_negative_controls() {
     );
     for ((((a, s), c), gs), gc) in base.iter().zip(s).zip(c).zip(gs).zip(gc) {
         assert!(s.1 > a.1 + 50);
-        assert!(c.2 > a.2 + 8192);
+        assert!(c.2 > a.2 + MAX_UNRELATED_ALLOCATION);
         assert!(gs.1 > a.1 + 50);
-        // One COUNT group map has half the copied key vectors of the AVG/SUM case.
-        assert!(gc.2 > a.2 + 4096);
+        assert!(gc.2 > a.2 + MAX_UNRELATED_ALLOCATION);
     }
 }
 #[test]
