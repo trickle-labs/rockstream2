@@ -281,3 +281,87 @@ fn variable_pair_reordered_duplicate_and_wide_null_support() {
             .is_empty()
     );
 }
+
+#[test]
+fn grouped_presence_above_i64_keeps_null_slots_and_drains() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::BigInt),
+        field(4, LogicalType::Decimal(d)),
+        field(5, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(99),
+                Value::BigInt(id),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ],
+        )
+        .unwrap()
+    };
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![FieldId(1)],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(3),
+                id: FieldId(6),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(4),
+                id: FieldId(7),
+                name: "y".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(5),
+                id: FieldId(8),
+                name: "z".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let expected = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(99),
+            Value::BigInt(0),
+            Value::Null,
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    let a = row(1);
+    let b = row(2);
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    let input = vec![(a.clone(), i64::MAX), (b.clone(), 1)];
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &input).unwrap(),
+        &vec![(expected.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), input)]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a, -i64::MAX), (b, -1)])
+            .unwrap(),
+        &vec![(expected, -1)]
+    );
+}
