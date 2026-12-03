@@ -224,3 +224,162 @@ fn typed_null_does_not_mask_cast_errors_but_earlier_filter_does() {
         );
     }
 }
+
+#[test]
+fn typed_equalities_return_exact_boolean_and_null_values() {
+    use rock_algebra::Projection;
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "a".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "b".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let cast = |id| Expr::CastDecimal {
+        field: FieldId(id),
+        target,
+    };
+    let literal = Expr::Literal {
+        value: Value::Decimal(Decimal::new(target, 13).unwrap()),
+        data_type: LogicalType::Decimal(target),
+    };
+    let null = Expr::Literal {
+        value: Value::Null,
+        data_type: LogicalType::Decimal(target),
+    };
+    let equal = |a, b| Expr::Equal(Box::new(a), Box::new(b));
+    let plan = Plan::project(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![
+            Projection {
+                id: FieldId(11),
+                name: "same".into(),
+                expr: equal(cast(1), cast(2)),
+            },
+            Projection {
+                id: FieldId(12),
+                name: "literal".into(),
+                expr: equal(cast(1), literal),
+            },
+            Projection {
+                id: FieldId(13),
+                name: "null".into(),
+                expr: equal(cast(1), null),
+            },
+        ],
+    )
+    .unwrap();
+    let input = Row::new(
+        &schema,
+        vec![
+            Value::Decimal(Decimal::new(source, 125).unwrap()),
+            Value::Decimal(Decimal::new(source, 124).unwrap()),
+        ],
+    )
+    .unwrap();
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::Boolean(false), Value::Boolean(true), Value::Null],
+    )
+    .unwrap();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(input.clone(), 1)])
+            .unwrap(),
+        &vec![(expected.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), vec![(input, 1)])]),
+            ReferenceLimits {
+                work: 1_000_000,
+                rows: 100,
+                bytes: 1_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected, 1)])
+    );
+}
+
+#[test]
+fn output_limit_rejection_keeps_state_for_same_epoch_retry() {
+    use rock_algebra::Projection;
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::Decimal(source),
+        nullable: false,
+    }])
+    .unwrap();
+    let input = |n| {
+        Row::new(
+            &schema,
+            vec![Value::Decimal(Decimal::new(source, n).unwrap())],
+        )
+        .unwrap()
+    };
+    let yes = input(125);
+    let no = input(124);
+    let plan = Plan::project(
+        Plan::source(RelationId(1), schema),
+        vec![Projection {
+            id: FieldId(2),
+            name: "equal".into(),
+            expr: Expr::Equal(
+                Box::new(Expr::CastDecimal {
+                    field: FieldId(1),
+                    target,
+                }),
+                Box::new(Expr::Literal {
+                    value: Value::Decimal(Decimal::new(target, 13).unwrap()),
+                    data_type: LogicalType::Decimal(target),
+                }),
+            ),
+        }],
+    )
+    .unwrap();
+    let mut lim = limits();
+    lim.output_rows = 1;
+    let mut engine = Engine::new(&plan, lim).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(yes.clone(), 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(yes.clone(), -1), (no.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(no, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(yes, -1)])
+            .unwrap()
+            .len(),
+        1
+    );
+}
