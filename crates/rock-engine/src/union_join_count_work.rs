@@ -108,22 +108,22 @@ fn run(background: usize, control: Control) -> [Measurement; 2] {
     let mut result = Vec::new();
     for (offset, weight) in [(1, 1), (2, -1)] {
         let batch = vec![(target.clone(), weight)];
+        let expected = if weight == 1 {
+            vec![(one.clone(), -1), (two.clone(), 1)]
+        } else {
+            vec![(two.clone(), -1), (one.clone(), 1)]
+        };
         set_control(control);
         reset();
         let alloc = allocation_counter::measure(|| {
-            let changes = engine
+            engine
                 .apply_sources(
                     Epoch(background as u64 + offset),
                     &[(RelationId(1), &batch), (RelationId(2), &empty)],
                 )
                 .unwrap();
-            let expected = if weight == 1 {
-                vec![(one.clone(), -1), (two.clone(), 1)]
-            } else {
-                vec![(two.clone(), -1), (one.clone(), 1)]
-            };
-            assert_eq!(changes, expected);
         });
+        assert_eq!(engine.output(), expected);
         result.push(Measurement {
             counts: snapshot(),
             work: engine.last_work,
@@ -153,4 +153,36 @@ fn excluded_role_ladder_and_synthetic_scan_copy_controls() {
         assert!(c.allocated > a.allocated + 8192);
     }
     eprintln!("union join count public indexed={base:?} scan={scan:?} copy={copy:?}");
+}
+
+#[test]
+fn true_join_fanout_increases_actual_work() {
+    let mut measured = Vec::new();
+    for n in [1usize, 10, 100] {
+        let (r, s) = schemas();
+        let p = plan(&r, &s);
+        let mut engine = JoinCountEngine::new(&p, bounds()).unwrap();
+        let empty = vec![];
+        for i in 0..n {
+            let batch = vec![(sr(&s, i as i64), 1)];
+            engine
+                .apply_sources(
+                    Epoch(i as u64),
+                    &[(RelationId(1), &empty), (RelationId(2), &batch)],
+                )
+                .unwrap();
+        }
+        let target = vec![(rr(&r, 10000, true), 1)];
+        reset();
+        engine
+            .apply_sources(
+                Epoch(n as u64),
+                &[(RelationId(1), &target), (RelationId(2), &empty)],
+            )
+            .unwrap();
+        measured.push((snapshot().matches, engine.last_work));
+    }
+    assert!(measured[0].0 < measured[1].0 && measured[1].0 < measured[2].0);
+    assert!(measured[0].1 < measured[1].1 && measured[1].1 < measured[2].1);
+    eprintln!("true fanout matches/work: {measured:?}");
 }

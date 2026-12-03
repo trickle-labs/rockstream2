@@ -6,6 +6,13 @@ mod union_join_count_work;
 #[path = "w1_work.rs"]
 pub(crate) mod w1_work;
 
+#[cfg(test)]
+thread_local! { static CONSTRUCTOR_FOLLOWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(super) fn observe_constructor_follow() {
+    CONSTRUCTOR_FOLLOWS.with(|n| n.set(n.get() + 1));
+}
+
 use crate::{Budget, CountEngine, Error, JoinEngine, Limits};
 use rock_algebra::{Node, Plan};
 use rock_core::{Epoch, RelationId, Row};
@@ -35,19 +42,11 @@ impl<'a> JoinCountEngine<'a> {
         {
             return Err(Error::UnsupportedPlan);
         }
-        let mut role_input = input.as_ref();
-        while let Node::Filter { input, .. } = role_input.node() {
-            role_input = input;
-        }
-        let role_join = matches!(role_input.node(), Node::InnerJoin { left, .. } if matches!(left.node(), Node::UnionAll { .. }));
+        let join = JoinEngine::new_for_count(input, limits, true)?;
+        let role_join = !join.role_state.is_empty();
         if role_join && !matches!(count_plan.node(), Node::Count { .. }) {
             return Err(Error::UnsupportedPlan);
         }
-        let join = if role_join {
-            JoinEngine::new_roles(input, limits)?
-        } else {
-            JoinEngine::new(input, limits)?
-        };
         if join.count_computed_unsupported
             || (matches!(count_plan.node(), Node::CountSumDecimal { .. })
                 && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
@@ -195,6 +194,42 @@ impl<'a> JoinCountEngine<'a> {
 mod tests {
     use super::*;
     use rock_core::{Field, FieldId, LogicalType, Schema};
+    #[test]
+    fn zero_work_does_not_follow_outer_filter_before_admission() {
+        use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, Value};
+        let field = |id| Field {
+            id: FieldId(id),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        };
+        let left = Plan::source(RelationId(1), Schema::new(vec![field(1)]).unwrap());
+        let right = Plan::source(RelationId(2), Schema::new(vec![field(2)]).unwrap());
+        let union = Plan::union_all(left.clone(), left).unwrap();
+        let join = Plan::inner_join(union, right, vec![(FieldId(1), FieldId(2))]).unwrap();
+        let filtered = Plan::filter(
+            join,
+            rock_algebra::Expr::Literal {
+                value: Value::Boolean(true),
+                data_type: LogicalType::Boolean,
+            },
+        )
+        .unwrap();
+        let plan = Plan::count(filtered, vec![], None, FieldId(3), "n".into()).unwrap();
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 8,
+            output_rows: 8,
+            bytes: 1_000_000,
+            work: 0,
+        };
+        CONSTRUCTOR_FOLLOWS.with(|n| n.set(0));
+        assert!(matches!(
+            JoinCountEngine::new(&plan, limits),
+            Err(Error::WorkLimit)
+        ));
+        assert_eq!(CONSTRUCTOR_FOLLOWS.with(|n| n.get()), 0);
+    }
     #[test]
     fn construction_shares_the_work_limit() {
         let schema = |id| {

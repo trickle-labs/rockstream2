@@ -482,12 +482,22 @@ fn fixed_public_limits_reject_and_retry_after_seeded_state() {
             if fits(mid) { hi = mid } else { lo = mid + 1 }
         }
         let mut e = JoinCountEngine::new(&p, limit(lo)).unwrap();
-        e.apply_sources(
-            rock_core::Epoch(0),
-            &[(RelationId(1), &seed), (RelationId(2), &empty)],
-        )
-        .unwrap();
+        let mut clean = JoinCountEngine::new(&p, limit(lo)).unwrap();
+        assert_eq!(
+            e.apply_sources(
+                rock_core::Epoch(0),
+                &[(RelationId(1), &seed), (RelationId(2), &empty)]
+            )
+            .unwrap(),
+            clean
+                .apply_sources(
+                    rock_core::Epoch(0),
+                    &[(RelationId(1), &seed), (RelationId(2), &empty)]
+                )
+                .unwrap()
+        );
         let before = e.output().to_vec();
+        assert_eq!(before, out(&p, true, 1).into_iter().collect::<Vec<_>>());
         let expected = match kind {
             0 => Error::WorkLimit,
             1 => Error::ByteLimit,
@@ -511,6 +521,8 @@ fn fixed_public_limits_reject_and_retry_after_seeded_state() {
             ),
             Err(Error::InvalidMultiplicity)
         );
+        assert_eq!(e.epoch(), rock_core::Epoch(1));
+        assert_eq!(e.output(), before);
         let result = e
             .apply_sources(
                 rock_core::Epoch(1),
@@ -519,12 +531,27 @@ fn fixed_public_limits_reject_and_retry_after_seeded_state() {
             .unwrap();
         let expected = Row::new(p.schema(), vec![Value::BigInt(8), Value::BigInt(2)]).unwrap();
         assert_eq!(result, &[(expected, 1)]);
-        assert!(
+        assert_eq!(
+            e.output(),
+            clean
+                .apply_sources(
+                    rock_core::Epoch(1),
+                    &[(RelationId(1), &retry_r), (RelationId(2), &retry_s)]
+                )
+                .unwrap()
+        );
+        assert_eq!(
             e.apply_sources(
                 rock_core::Epoch(2),
                 &[(RelationId(1), &remove_r), (RelationId(2), &remove_s)]
             )
-            .is_ok()
+            .unwrap(),
+            clean
+                .apply_sources(
+                    rock_core::Epoch(2),
+                    &[(RelationId(1), &remove_r), (RelationId(2), &remove_s)]
+                )
+                .unwrap()
         );
         eprintln!("fixed resource kind {kind}: {lo}");
     }

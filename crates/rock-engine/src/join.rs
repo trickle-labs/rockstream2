@@ -237,6 +237,13 @@ pub struct JoinEngine<'a> {
 
 impl<'a> JoinEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Self::new_for_count(plan, limits, false)
+    }
+    pub(super) fn new_for_count(
+        plan: &'a Plan,
+        limits: Limits,
+        allow_roles: bool,
+    ) -> Result<Self, Error> {
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
@@ -251,6 +258,10 @@ impl<'a> JoinEngine<'a> {
                 Node::Filter { input, predicate } => {
                     inspect_composed_plan(join, &mut budget)?;
                     inspect_expr(predicate, &mut budget, 0)?;
+                    #[cfg(test)]
+                    if allow_roles {
+                        crate::join_count::observe_constructor_follow();
+                    }
                     join = input;
                 }
                 Node::Project { input, expressions } => {
@@ -276,6 +287,9 @@ impl<'a> JoinEngine<'a> {
         let Node::InnerJoin { left, right, keys } = join.node() else {
             unreachable!()
         };
+        if allow_roles && matches!(left.node(), Node::UnionAll { .. }) {
+            return Self::new_roles_prepared(plan, join, limits, budget);
+        }
         let left_source = source(left, &mut budget)?;
         let right_source = source(right, &mut budget)?;
         let (left_id, left_schema) = (left_source.id, left_source.schema);

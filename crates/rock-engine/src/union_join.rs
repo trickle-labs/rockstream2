@@ -266,21 +266,18 @@ impl RoleState<'_> {
 }
 impl<'a> join::JoinEngine<'a> {
     pub(super) fn new_roles(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        let mut budget = Budget {
+        let budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
-        let mut join = plan;
-        let mut depth = 0;
-        while let Node::Filter { input, predicate } = join.node() {
-            if depth >= crate::MAX_DEPTH {
-                return Err(Error::WorkLimit);
-            }
-            join::inspect_composed_plan(join, &mut budget)?;
-            crate::inspect_expr(predicate, &mut budget, 0)?;
-            join = input;
-            depth += 1;
-        }
+        Self::new_roles_prepared(plan, plan, limits, budget)
+    }
+    pub(super) fn new_roles_prepared(
+        plan: &'a Plan,
+        join: &'a Plan,
+        limits: Limits,
+        mut budget: Budget,
+    ) -> Result<Self, Error> {
         let role_limits = Limits {
             bytes: budget.remaining_bytes,
             work: budget.remaining_work,
