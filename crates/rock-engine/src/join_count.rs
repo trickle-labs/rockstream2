@@ -1,5 +1,8 @@
 //! Atomic COUNT and optional decimal SUM over a direct inner join.
 #[cfg(test)]
+#[path = "union_join_count_work.rs"]
+mod union_join_count_work;
+#[cfg(test)]
 #[path = "w1_work.rs"]
 pub(crate) mod w1_work;
 
@@ -32,7 +35,19 @@ impl<'a> JoinCountEngine<'a> {
         {
             return Err(Error::UnsupportedPlan);
         }
-        let join = JoinEngine::new(input, limits)?;
+        let mut role_input = input.as_ref();
+        while let Node::Filter { input, .. } = role_input.node() {
+            role_input = input;
+        }
+        let role_join = matches!(role_input.node(), Node::InnerJoin { left, .. } if matches!(left.node(), Node::UnionAll { .. }));
+        if role_join && !matches!(count_plan.node(), Node::Count { .. }) {
+            return Err(Error::UnsupportedPlan);
+        }
+        let join = if role_join {
+            JoinEngine::new_roles(input, limits)?
+        } else {
+            JoinEngine::new(input, limits)?
+        };
         if join.count_computed_unsupported
             || (matches!(count_plan.node(), Node::CountSumDecimal { .. })
                 && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
@@ -44,6 +59,21 @@ impl<'a> JoinCountEngine<'a> {
             .work
             .checked_sub(join.plan_work)
             .ok_or(Error::WorkLimit)?;
+        if role_join {
+            let mut validation = Budget {
+                remaining_bytes: usize::MAX,
+                remaining_work,
+            };
+            if !join
+                .role_state
+                .first()
+                .expect("role state")
+                .count_keys_are_columns(&mut validation)?
+            {
+                return Err(Error::UnsupportedPlan);
+            }
+            remaining_work = validation.remaining_work;
+        }
         let mut underlying = input.as_ref();
         loop {
             remaining_work = remaining_work.checked_sub(1).ok_or(Error::WorkLimit)?;
@@ -110,6 +140,24 @@ impl<'a> JoinCountEngine<'a> {
         let joined = self
             .join
             .prepare_for_reducer(epoch, left, right, &mut budget)?;
+        self.finish_epoch(epoch, joined, &mut budget)
+    }
+    /// Apply one complete epoch, keyed by distinct physical source identity.
+    pub fn apply_sources(
+        &mut self,
+        epoch: Epoch,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+    ) -> Result<&[(Row, i64)], Error> {
+        if self.join.role_state.is_empty() {
+            return Err(Error::UnsupportedPlan);
+        }
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let joined = self
+            .join
+            .prepare_role_sources(epoch, batches, &mut budget, true)?;
         self.finish_epoch(epoch, joined, &mut budget)
     }
     fn finish_epoch(

@@ -15,7 +15,7 @@ pub(super) struct Stored {
     pub(super) charge: usize,
 }
 impl Stored {
-    fn multiplicity(&self) -> i64 {
+    pub(super) fn multiplicity(&self) -> i64 {
         observe!(visits, 1);
         self.count
     }
@@ -426,6 +426,9 @@ impl<'a> JoinEngine<'a> {
     }
     #[cfg(any(test, rockstream_w1_ladder))]
     pub(super) fn scan_rows(&self, copy: bool) {
+        for state in &self.role_state {
+            state.scan_rows(copy);
+        }
         // Use the ordinary multiplicity access on the scan-only control. The second
         // control deliberately bypasses our copy counters to exercise the allocator.
         for bucket in self
@@ -502,6 +505,9 @@ impl<'a> JoinEngine<'a> {
         changes: &Vec<(Row, i64)>,
         budget: &mut Budget,
     ) -> Result<JoinEpoch, Error> {
+        if !self.role_state.is_empty() {
+            return Err(Error::UnsupportedPlan);
+        }
         self.prepare_self_epoch_mode(epoch, changes, budget, true)
     }
     fn prepare_self_epoch_mode(
@@ -539,7 +545,7 @@ impl<'a> JoinEngine<'a> {
         right: &Vec<(Row, i64)>,
         budget: &mut Budget,
     ) -> Result<JoinEpoch, Error> {
-        if self.left_id == self.right_id {
+        if !self.role_state.is_empty() || self.left_id == self.right_id {
             return Err(Error::UnsupportedPlan);
         }
         self.prepare_epoch_inner(epoch, left, right, budget, false, true)

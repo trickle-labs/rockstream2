@@ -22,6 +22,51 @@ pub(super) struct RoleState<'a> {
     roles: [Role<'a>; 3],
 }
 
+impl RoleState<'_> {
+    // COUNT is qualified only when each join key traces through column-only
+    // projections to the physical source. Other computed keys remain fenced.
+    pub(super) fn count_keys_are_columns(&self, budget: &mut Budget) -> Result<bool, Error> {
+        for role in &self.roles {
+            for &index in &role.keys {
+                let mut field = role.plan.schema().fields()[index].id;
+                let mut plan = role.plan;
+                let mut depth = 0;
+                loop {
+                    if depth >= crate::MAX_DEPTH {
+                        return Err(Error::WorkLimit);
+                    }
+                    budget.work(1)?;
+                    match plan.node() {
+                        Node::Source(_) => {
+                            budget.work(plan.schema().fields().len())?;
+                            if !plan.schema().fields().iter().any(|f| f.id == field) {
+                                return Ok(false);
+                            }
+                            break;
+                        }
+                        Node::Filter { input, .. } => plan = input,
+                        Node::Project { input, expressions } => {
+                            budget.work(expressions.len())?;
+                            let Some(projection) = expressions.iter().find(|p| p.id == field)
+                            else {
+                                return Ok(false);
+                            };
+                            let rock_algebra::Expr::Column(id) = projection.expr else {
+                                return Ok(false);
+                            };
+                            field = id;
+                            plan = input;
+                        }
+                        _ => return Ok(false),
+                    }
+                    depth += 1;
+                }
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl<'a> RoleState<'a> {
     pub(super) fn new(plan: &'a Plan, limits: Limits) -> Result<(Self, usize, usize), Error> {
         let Node::InnerJoin { left, right, keys } = plan.node() else {
@@ -144,6 +189,10 @@ impl<'a> RoleState<'a> {
 pub struct UnionJoinEngine<'a>(pub(super) join::JoinEngine<'a>);
 impl<'a> UnionJoinEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        if !matches!(plan.node(), Node::InnerJoin { left, .. } if matches!(left.node(), Node::UnionAll { .. }))
+        {
+            return Err(Error::UnsupportedPlan);
+        }
         join::JoinEngine::new_roles(plan, limits).map(Self)
     }
     pub fn epoch(&self) -> Epoch {
@@ -161,7 +210,9 @@ impl<'a> UnionJoinEngine<'a> {
             remaining_bytes: self.0.limits.bytes,
             remaining_work: self.0.limits.work,
         };
-        let prepared = self.0.prepare_role_sources(epoch, batches, &mut budget)?;
+        let prepared = self
+            .0
+            .prepare_role_sources(epoch, batches, &mut budget, false)?;
         #[cfg(test)]
         {
             self.0.last_work = self.0.limits.work - budget.remaining_work;
@@ -185,6 +236,25 @@ impl std::ops::DerefMut for UnionJoinEngine<'_> {
     }
 }
 impl RoleState<'_> {
+    #[cfg(any(test, rockstream_w1_ladder))]
+    pub(super) fn scan_rows(&self, copy: bool) {
+        for store in self
+            .sources
+            .iter()
+            .map(|s| &s.store)
+            .chain(self.roles.iter().map(|r| &r.store))
+        {
+            for bucket in store.entries.values() {
+                for (row, stored) in bucket {
+                    if copy {
+                        std::hint::black_box(row.clone());
+                    } else {
+                        std::hint::black_box(stored.multiplicity());
+                    }
+                }
+            }
+        }
+    }
     pub(super) fn commit(&mut self, physical: Vec<join::Pending>, roles: Vec<join::Pending>) {
         for (source, pending) in self.sources.iter_mut().zip(physical) {
             source.store.commit(pending);
@@ -196,19 +266,34 @@ impl RoleState<'_> {
 }
 impl<'a> join::JoinEngine<'a> {
     pub(super) fn new_roles(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        let (role_state, plan_bytes, plan_work) = RoleState::new(plan, limits)?;
+        let mut budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let mut join = plan;
+        let mut depth = 0;
+        while let Node::Filter { input, predicate } = join.node() {
+            if depth >= crate::MAX_DEPTH {
+                return Err(Error::WorkLimit);
+            }
+            join::inspect_composed_plan(join, &mut budget)?;
+            crate::inspect_expr(predicate, &mut budget, 0)?;
+            join = input;
+            depth += 1;
+        }
+        let role_limits = Limits {
+            bytes: budget.remaining_bytes,
+            work: budget.remaining_work,
+            ..limits
+        };
+        let (role_state, role_bytes, role_work) = RoleState::new(join, role_limits)?;
+        budget.bytes(role_bytes)?;
+        budget.work(role_work)?;
         let first = &role_state.sources[0];
         let second = role_state.sources.get(1).unwrap_or(first);
         let (left_id, right_id, left_schema, right_schema) =
             (first.id, second.id, first.schema, second.schema);
         // Admit the sole role-state backing before allocating it.
-        let mut budget = Budget {
-            remaining_bytes: limits
-                .bytes
-                .checked_sub(plan_bytes)
-                .ok_or(Error::ByteLimit)?,
-            remaining_work: limits.work.checked_sub(plan_work).ok_or(Error::WorkLimit)?,
-        };
         let mut role_states = Vec::new();
         budget.reserve(&mut role_states, 1)?;
         role_states.push(role_state);
@@ -218,7 +303,7 @@ impl<'a> join::JoinEngine<'a> {
             role_state: role_states,
             result_bytes: 0,
             plan,
-            join: plan,
+            join,
             result: BTreeMap::new(),
             left_id,
             right_id,
@@ -256,6 +341,7 @@ impl<'a> join::JoinEngine<'a> {
         epoch: Epoch,
         batches: &[(RelationId, &Vec<(Row, i64)>)],
         budget: &mut Budget,
+        for_reducer: bool,
     ) -> Result<JoinEpoch, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
@@ -405,6 +491,43 @@ impl<'a> join::JoinEngine<'a> {
                     )
                 },
             )?;
+        }
+        if for_reducer {
+            // Cancel exact joined rows before any fallible COUNT argument/filter.
+            // Keep the original i128 terms: grouped support may exceed i128.
+            let delta = join::transform_wide_groups(self.join, changes, budget)?;
+            budget.work(
+                delta
+                    .capacity()
+                    .checked_mul(size_of::<Change>())
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            for item in &delta {
+                budget.work(
+                    item.row
+                        .values()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+            }
+            return Ok(JoinEpoch {
+                inputs: EpochInputs::Roles {
+                    physical,
+                    roles: role_pending,
+                    result_bytes: self.result_bytes,
+                },
+                result: Vec::new(),
+                state_rows,
+                peak_rows: peak,
+                state_bytes: state_bytes
+                    .checked_add(self.result_bytes)
+                    .ok_or(Error::ByteLimit)?,
+                output: Vec::new(),
+                reducer_delta: delta,
+                output_bytes: 0,
+                next,
+            });
         }
         // Each raw pair term is at most M². A checked Vec can hold at most
         // usize::MAX terms, so signed prefixes fit i256 (<2^190 on <=64-bit).
@@ -814,7 +937,7 @@ mod eligible_invariant_tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_role_sources(Epoch(0), &[(RelationId(1), &batch)], &mut budget)
+            .prepare_role_sources(Epoch(0), &[(RelationId(1), &batch)], &mut budget, false)
             .unwrap();
         let EpochInputs::Roles {
             physical,
@@ -858,7 +981,7 @@ mod eligible_invariant_tests {
             remaining_work: limits.work,
         };
         let prepared = engine
-            .prepare_role_sources(Epoch(1), &[(RelationId(1), &remove)], &mut budget)
+            .prepare_role_sources(Epoch(1), &[(RelationId(1), &remove)], &mut budget, false)
             .unwrap();
         assert_eq!(
             (
@@ -922,6 +1045,7 @@ mod eligible_invariant_tests {
                 Epoch(0),
                 &[(RelationId(1), &first), (RelationId(2), &second)],
                 &mut budget,
+                false,
             )
             .unwrap();
         assert_eq!((prepared.state_rows, prepared.peak_rows), (6, 6));
@@ -936,6 +1060,7 @@ mod eligible_invariant_tests {
                 Epoch(1),
                 &[(RelationId(1), &replace), (RelationId(2), &empty)],
                 &mut budget,
+                false,
             )
             .unwrap();
         assert_eq!((prepared.state_rows, prepared.peak_rows), (6, 8));
