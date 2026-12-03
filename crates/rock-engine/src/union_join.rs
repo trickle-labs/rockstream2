@@ -474,7 +474,7 @@ impl<'a> join::JoinEngine<'a> {
                 budget,
                 |p, other, counts, left_change, budget| {
                     join::emit_role_pair::<true>(
-                        self.plan,
+                        if for_reducer { self.join } else { self.plan },
                         left_role.plan,
                         right_role.plan,
                         p,
