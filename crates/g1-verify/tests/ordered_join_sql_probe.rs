@@ -1,5 +1,5 @@
-//! Joined SQL discriminator; aliased joined reference remains explicitly fenced.
-use rock_algebra::{EvaluationError, Node, ReferenceLimits, Sources, evaluate};
+//! Joined SQL discriminator with independent raw and reference cuts.
+use rock_algebra::{Node, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -146,7 +146,7 @@ fn original_join_three_aggregate_raw_cuts_and_retry() {
             &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
             refs
         ),
-        Err(EvaluationError::UnsupportedPlan)
+        Ok(std::collections::BTreeMap::from([(out(0, 0, None), 1)]))
     );
 }
 #[test]
@@ -280,4 +280,136 @@ fn joined_two_slot_variants_and_group_collisions() {
         e.apply(Epoch(2), &vec![(b, -1)], &vec![(y, -1)]).unwrap(),
         &[(expected, -1)]
     );
+}
+
+#[test]
+fn two_slot_join_accumulates_reference_and_collision_cuts() {
+    use std::collections::BTreeMap;
+    let ty = DecimalType::new(8, 2).unwrap();
+    let l = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "x", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "y", LogicalType::Decimal(ty)),
+    ])
+    .unwrap();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let a = Row::new(&l, vec![Value::BigInt(1), Value::Null]).unwrap();
+    let b = Row::new(&l, vec![Value::BigInt(1), Value::BigInt(7)]).unwrap();
+    let y = Row::new(
+        &r,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(ty, 250).unwrap()),
+        ],
+    )
+    .unwrap();
+    let sql = [
+        "SELECT COUNT(a.x), SUM(b.y) FROM l a JOIN r b ON a.k=b.k",
+        "SELECT COUNT(*), COUNT(a.k) FROM l a JOIN r b ON a.k=b.k GROUP BY a.x",
+    ];
+    let plans: Vec<_> = sql.iter().map(|q| bind_join(q, &rel).unwrap()).collect();
+    let mut engines: Vec<_> = plans
+        .iter()
+        .map(|p| JoinCountEngine::new(p, limits()).unwrap())
+        .collect();
+    let mut bags = vec![BTreeMap::<Row, i64>::new(); 2];
+    fn add(bag: &mut BTreeMap<Row, i64>, d: &[(Row, i64)]) {
+        for (r, w) in d {
+            *bag.entry(r.clone()).or_default() += w;
+        }
+        bag.retain(|_, w| *w != 0);
+    }
+    for (e, bag) in engines.iter().zip(&mut bags) {
+        add(bag, e.output());
+    }
+    let out = |plan: &rock_algebra::Plan, n: i64, s: Option<i128>| {
+        Row::new(
+            plan.schema(),
+            vec![
+                Value::BigInt(n),
+                s.map_or(Value::Null, |x| {
+                    Value::Numeric(ScaledNumeric::new(NumericInteger::from(x), 2).unwrap())
+                }),
+            ],
+        )
+        .unwrap()
+    };
+    let group = |n| Row::new(plans[1].schema(), vec![Value::BigInt(n), Value::BigInt(n)]).unwrap();
+    assert_eq!(bags[0], BTreeMap::from([(out(&plans[0], 0, None), 1)]));
+    assert!(bags[1].is_empty());
+    let refs = ReferenceLimits {
+        rows: 128,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let sources = |left: Vec<(Row, i64)>, right: Vec<(Row, i64)>| {
+        Sources::from([(RelationId(1), left), (RelationId(2), right)])
+    };
+    for (i, p) in plans.iter().enumerate() {
+        assert_eq!(
+            evaluate(p, &sources(vec![], vec![]), refs).unwrap(),
+            bags[i]
+        );
+    }
+    let epochs = [
+        (vec![(a.clone(), 1), (b.clone(), 1)], vec![(y.clone(), 2)]),
+        (vec![(a.clone(), -1)], vec![(y.clone(), -1)]),
+        (vec![(b.clone(), -1)], vec![(y.clone(), -1)]),
+    ];
+    let snapshots = [
+        sources(vec![(a.clone(), 1), (b.clone(), 1)], vec![(y.clone(), 2)]),
+        sources(vec![(b.clone(), 1)], vec![(y.clone(), 1)]),
+        sources(vec![], vec![]),
+    ];
+    let expected = [
+        [
+            BTreeMap::from([(out(&plans[0], 2, Some(1000)), 1)]),
+            BTreeMap::from([(group(2), 2)]),
+        ],
+        [
+            BTreeMap::from([(out(&plans[0], 1, Some(250)), 1)]),
+            BTreeMap::from([(group(1), 1)]),
+        ],
+        [
+            BTreeMap::from([(out(&plans[0], 0, None), 1)]),
+            BTreeMap::new(),
+        ],
+    ];
+    for (epoch, (left, right)) in epochs.iter().enumerate() {
+        for i in 0..2 {
+            if epoch == 1 {
+                let before = engines[i].output().to_vec();
+                assert_eq!(
+                    engines[i].apply(Epoch(1), &vec![(a.clone(), -2)], right),
+                    Err(Error::InvalidMultiplicity)
+                );
+                assert_eq!(engines[i].output(), before);
+                assert_eq!(engines[i].epoch(), Epoch(1));
+            }
+            add(
+                &mut bags[i],
+                engines[i].apply(Epoch(epoch as u64), left, right).unwrap(),
+            );
+            assert_eq!(bags[i], expected[epoch][i]);
+            assert_eq!(
+                bags[i],
+                evaluate(&plans[i], &snapshots[epoch], refs).unwrap()
+            );
+        }
+    }
 }
