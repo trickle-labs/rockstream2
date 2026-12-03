@@ -1152,11 +1152,12 @@ impl<'a> CountEngine<'a> {
                         // checked contribution vector has at most U terms of |delta|
                         // <= M^2, so old state plus any signed prefix fits i256 for
                         // support and the 384-bit Wide accumulator for sums. Finalize
-                        // only after complete-group validation; lossy, UNION and staged
-                        // inputs do not inherit this bound.
+                        // only after complete-group validation. A single post-join filter
+                        // keeps at most one copy of each bounded contribution; lossy
+                        // roles, UNION and arbitrary staged inputs do not inherit this bound.
                         // Charge fixed-width conversions before finalization.
                         budget.work(256)?;
-                        if matches!(self.plan.node(), Node::OrderedAggregates { input, .. } if matches!(input.node(), Node::InnerJoin { .. })) {
+                        if matches!(self.plan.node(), Node::OrderedAggregates { input, .. } if matches!(input.node(), Node::InnerJoin { .. }) || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))) {
                             if count == i256::ZERO { Value::Null } else { crate::avg_decimal::joined_avg_finalizer::finalize_joined(sum, count, ty.scale(), budget).map(Value::Numeric)? }
                         } else {
                             decimal_value(ty.scale(), count.to_i128().ok_or(Error::Overflow)?, sum.to_i256().ok_or(Error::Overflow)?, budget)?

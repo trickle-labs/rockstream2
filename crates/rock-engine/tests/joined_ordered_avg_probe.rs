@@ -878,7 +878,20 @@ fn joined_avg_slots_keep_shape_and_numeric_fences() {
         },
     )
     .unwrap();
-    assert!(Plan::ordered_aggregates(filtered, vec![], slots()).is_err());
+    let nested = Plan::filter(
+        filtered.clone(),
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    assert!(Plan::ordered_aggregates(nested, vec![], slots()).is_err());
+    let filtered_plan = Plan::ordered_aggregates(filtered, vec![], slots()).unwrap();
+    assert!(matches!(
+        JoinAvgEngine::new(&filtered_plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
 }
 
 #[test]
