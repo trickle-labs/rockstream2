@@ -101,9 +101,6 @@ impl<'a> JoinCountEngine<'a> {
             }
         }
         if staged {
-            if role_join {
-                return Err(Error::UnsupportedPlan);
-            }
             let mut node = input.as_ref();
             loop {
                 remaining_work = remaining_work
@@ -132,32 +129,38 @@ impl<'a> JoinCountEngine<'a> {
             let Node::InnerJoin { left, right, .. } = node.node() else {
                 unreachable!("admitted join")
             };
-            for role in [left.as_ref(), right.as_ref()] {
-                let mut node = role;
-                loop {
-                    remaining_work = remaining_work
-                        .checked_sub(
-                            node.schema()
-                                .fields()
-                                .len()
-                                .checked_add(1)
-                                .ok_or(Error::WorkLimit)?,
-                        )
-                        .ok_or(Error::WorkLimit)?;
-                    if node
-                        .schema()
-                        .fields()
-                        .iter()
-                        .any(|field| field.data_type == rock_core::LogicalType::Numeric)
-                    {
-                        return Err(Error::UnsupportedPlan);
-                    }
-                    match node.node() {
-                        Node::Filter { input, .. } | Node::Project { input, .. } => node = input,
-                        Node::Source(_) => break,
-                        _ => unreachable!("admitted source role"),
-                    }
+            fn check_role(node: &Plan, remaining_work: &mut usize) -> Result<(), Error> {
+                *remaining_work = remaining_work
+                    .checked_sub(
+                        node.schema()
+                            .fields()
+                            .len()
+                            .checked_add(1)
+                            .ok_or(Error::WorkLimit)?,
+                    )
+                    .ok_or(Error::WorkLimit)?;
+                if node
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|field| field.data_type == rock_core::LogicalType::Numeric)
+                {
+                    return Err(Error::UnsupportedPlan);
                 }
+                match node.node() {
+                    Node::Filter { input, .. } | Node::Project { input, .. } => {
+                        check_role(input, remaining_work)
+                    }
+                    Node::UnionAll { left, right } => {
+                        check_role(left, remaining_work)?;
+                        check_role(right, remaining_work)
+                    }
+                    Node::Source(_) => Ok(()),
+                    _ => Err(Error::UnsupportedPlan),
+                }
+            }
+            for role in [left.as_ref(), right.as_ref()] {
+                check_role(role, &mut remaining_work)?;
             }
         }
         let count_limits = Limits {

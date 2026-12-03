@@ -516,7 +516,7 @@ fn self_aliases_share_one_physical_batch_through_postjoin_project() {
 }
 
 #[test]
-fn staged_union_role_owner_remains_fenced() {
+fn staged_union_role_owner_is_admitted() {
     let l = Plan::source(RelationId(1), schema(1));
     let u = Plan::union_all(l.clone(), l).unwrap();
     let j = Plan::inner_join(
@@ -526,10 +526,7 @@ fn staged_union_role_owner_remains_fenced() {
     )
     .unwrap();
     let p = count(project(j, col(4)), true, Some(col(12)));
-    assert!(matches!(
-        JoinCountEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    assert!(JoinCountEngine::new(&p, limits()).is_ok());
 }
 
 #[test]
