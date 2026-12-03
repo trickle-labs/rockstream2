@@ -671,6 +671,7 @@ impl<'a> CountEngine<'a> {
         };
         let mut groups: Vec<SlotChange> = Vec::new();
         budget.reserve(&mut groups, prepared.len())?;
+        budget.work(prepared.len())?;
         for item in &prepared {
             let mut index = None;
             for (i, group) in groups.iter().enumerate() {
@@ -739,7 +740,9 @@ impl<'a> CountEngine<'a> {
             groups.len().checked_mul(2).ok_or(Error::ByteLimit)?,
         )?;
         let mut output_bytes = 0usize;
+        budget.work(groups.len())?;
         for group in &mut groups {
+            budget.work(4)?;
             if group.new.total < 0
                 || group
                     .new
@@ -779,11 +782,13 @@ impl<'a> CountEngine<'a> {
                 None
             };
             if let Some(row) = &old {
+                budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                 budget.work(
                     rock_core::numeric_comparison_work(row.values()).ok_or(Error::WorkLimit)?,
                 )?;
             }
             if let Some(row) = &new {
+                budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                 budget.work(
                     rock_core::numeric_comparison_work(row.values()).ok_or(Error::WorkLimit)?,
                 )?;
@@ -791,6 +796,7 @@ impl<'a> CountEngine<'a> {
             if old != new {
                 for (row, weight) in [(old, -1), (new, 1)] {
                     if let Some(row) = row {
+                        budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                         output_bytes = output_bytes
                             .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
                             .ok_or(Error::ByteLimit)?;
@@ -827,11 +833,16 @@ impl<'a> CountEngine<'a> {
         slots: &[AggregateSlot],
         budget: &mut Budget,
     ) -> Result<Row, Error> {
-        let mut values = Vec::new();
-        budget.reserve(
-            &mut values,
-            key.len().checked_add(slots.len()).ok_or(Error::ByteLimit)?,
+        let count = key.len().checked_add(slots.len()).ok_or(Error::WorkLimit)?;
+        // Charge cloning, descriptor iteration and Row::new validation before traversal.
+        budget.work(
+            count
+                .checked_mul(3)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(Error::WorkLimit)?,
         )?;
+        let mut values = Vec::new();
+        budget.reserve(&mut values, count)?;
         for value in key {
             values.push(clone_value(value, budget)?);
         }
