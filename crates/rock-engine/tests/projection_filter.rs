@@ -80,6 +80,57 @@ fn apply_delta(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
 }
 
 #[test]
+fn invisible_projection_collision_and_scalar_order() {
+    let input = || Plan::source(RelationId(1), schema());
+    let project = |plan: Plan, expr| {
+        Plan::project(
+            plan,
+            vec![Projection {
+                id: FieldId(3),
+                name: "value".into(),
+                expr,
+            }],
+        )
+        .unwrap()
+    };
+    let false_expr = || Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let projected = project(input(), Expr::Column(FieldId(2)));
+    let masked = Plan::filter(projected.clone(), false_expr()).unwrap();
+    let changes = vec![(row(1, Some(1)), i64::MAX), (row(2, Some(1)), 1)];
+    assert_eq!(
+        Engine::new(&masked, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &changes),
+        Ok(&[][..])
+    );
+    assert_eq!(
+        Engine::new(&projected, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &changes),
+        Err(Error::Overflow)
+    );
+    let scalar = || Expr::Add(Box::new(Expr::Column(FieldId(2))), Box::new(literal(1)));
+    let eager = Plan::filter(project(input(), scalar()), false_expr()).unwrap();
+    let masked = project(Plan::filter(input(), false_expr()).unwrap(), scalar());
+    let bad = vec![(row(1, Some(i64::MAX)), 1)];
+    assert_eq!(
+        Engine::new(&eager, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &bad),
+        Err(Error::Overflow)
+    );
+    assert_eq!(
+        Engine::new(&masked, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &bad),
+        Ok(&[][..])
+    );
+}
+
+#[test]
 fn projection_filter_emits_complete_epoch_changes_and_retries_after_error() {
     let plan = plan();
     let mut engine = Engine::new(&plan, limits()).unwrap();

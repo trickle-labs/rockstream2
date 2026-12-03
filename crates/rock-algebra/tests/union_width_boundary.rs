@@ -1,10 +1,10 @@
-//! Observes the current eager-narrowing reference, not exact invisible UNION semantics.
+//! Invisible UNION weights remain exact until the final materialized boundary.
 use rock_algebra::{EvaluationError, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use std::collections::BTreeMap;
 
 #[test]
-fn union_width_is_materialized_before_nullable_join_in_current_reference() {
+fn union_width_remains_wide_before_nullable_join() {
     let schema = Schema::new(vec![Field {
         id: FieldId(1),
         name: "key".into(),
@@ -52,7 +52,7 @@ fn union_width_is_materialized_before_nullable_join_in_current_reference() {
     );
     // NULL never joins itself: the handwritten final bag is empty in both cases.
     assert_eq!(run(&join, null.clone(), m), Ok(BTreeMap::new()));
-    assert_eq!(run(&join, null, m + 1), Err(EvaluationError::Overflow));
+    assert_eq!(run(&join, null, m + 1), Ok(BTreeMap::new()));
     // A real matching pair has weight 2*m*m, too large for the final i64 bag.
     assert!(2_i128 * i128::from(m) * i128::from(m) > i128::from(i64::MAX));
     assert_eq!(run(&join, one.clone(), m), Err(EvaluationError::Overflow));

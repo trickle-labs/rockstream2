@@ -1,7 +1,9 @@
 //! Typed relational meaning for complete, in-memory snapshots.
 
+mod snapshot_weight;
 mod wide_integer;
 
+use crate::snapshot_weight::Weight;
 use crate::wide_integer::WideInteger;
 use rock_core::scaled_numeric::{NumericError, ScaledNumeric};
 use rock_core::{
@@ -778,6 +780,7 @@ fn sum_input(input: &Plan) -> bool {
 /// Each source is a complete SQL bag at one caller-selected complete cut.
 pub type Sources = BTreeMap<RelationId, Vec<(Row, i64)>>;
 pub type Bag = BTreeMap<Row, i64>;
+type SnapshotBag = BTreeMap<Row, Weight>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EvaluationError {
@@ -809,6 +812,18 @@ struct Budget {
 }
 
 impl Budget {
+    fn snapshot_entry(
+        &mut self,
+        existing: usize,
+        row_bytes: usize,
+        row: &Row,
+    ) -> Result<(), EvaluationError> {
+        self.entry(existing, row_bytes, row)?;
+        self.bytes(
+            16 * std::mem::size_of::<(Row, Weight)>()
+                .saturating_sub(std::mem::size_of::<(Row, i128)>()),
+        )
+    }
     fn work(&mut self, amount: usize) -> Result<(), EvaluationError> {
         self.remaining.work = self
             .remaining
@@ -1042,6 +1057,7 @@ fn reference_decimal_cast(
     rock_core::decimal::Decimal::new(target, result).map_err(|_| EvaluationError::Overflow)
 }
 
+#[cfg(test)]
 fn add(
     wide: &mut BTreeMap<Row, i128>,
     row: Row,
@@ -1118,6 +1134,7 @@ fn representation_probe(
     )
 }
 
+#[cfg(test)]
 fn add_checked(
     wide: &mut BTreeMap<Row, i128>,
     row: Row,
@@ -1136,6 +1153,34 @@ fn add_checked(
     budget.entry(wide.len(), bytes, &row)?;
     let value = wide.entry(row).or_default();
     *value = value.checked_add(count).ok_or(EvaluationError::Overflow)?;
+    Ok(())
+}
+
+fn add_weight(
+    rows: &mut SnapshotBag,
+    row: Row,
+    weight: Weight,
+    budget: &mut Budget,
+    representation: bool,
+) -> Result<(), EvaluationError> {
+    let (bytes, numeric) = budget.row_metadata(&row)?;
+    if representation && numeric {
+        representation_probe(budget, rows.len(), &row, bytes)?;
+        if let Some((old, _)) = rows.get_key_value(&row)
+            && representation_cmp(old, &row) != std::cmp::Ordering::Equal
+        {
+            return Err(EvaluationError::RepresentationCollision);
+        }
+    }
+    budget.snapshot_entry(rows.len(), bytes, &row)?;
+    match rows.entry(row) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            *entry.get_mut() = entry.get().add(&weight, budget)?;
+        }
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(weight);
+        }
+    }
     Ok(())
 }
 
@@ -1381,26 +1426,23 @@ fn avg_decimal_value(
     Ok(numeric)
 }
 
-fn finish(wide: BTreeMap<Row, i128>, budget: &mut Budget) -> Result<Bag, EvaluationError> {
-    let mut output = BTreeMap::new();
-    for (row, count) in wide {
-        if count != 0 {
-            let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
-            let row_bytes = budget.row_bytes(&row)?;
-            budget.entry(output.len(), row_bytes, &row)?;
-            output.insert(row, count);
-        }
-    }
-    Ok(output)
-}
-
 /// Evaluate a complete snapshot with cumulative work, row, and byte budgets.
 pub fn evaluate(
     plan: &Plan,
     sources: &Sources,
     limits: ReferenceLimits,
 ) -> Result<Bag, EvaluationError> {
-    evaluate_node(plan, sources, &mut Budget { remaining: limits }, 0)
+    let mut budget = Budget { remaining: limits };
+    let result = evaluate_node(plan, sources, &mut budget, 0)?;
+    let mut output = Bag::new();
+    budget.work(result.len())?;
+    for (row, weight) in result {
+        let count = weight.to_i64().ok_or(EvaluationError::Overflow)?;
+        let bytes = budget.row_bytes(&row)?;
+        budget.entry(output.len(), bytes, &row)?;
+        output.insert(row, count);
+    }
+    Ok(output)
 }
 
 // The final field of each group key is NULL until the SUM is materialized.
@@ -1601,8 +1643,10 @@ fn evaluate_join_sum(
             };
             // At most 12 by 4 fixed-width limb products on 32-bit targets.
             budget.work(2048)?;
-            let weight = i128::from(*left_weight)
-                .checked_mul(i128::from(*right_weight))
+            let weight = i128::from(left_weight.to_i64().expect("direct source weight"))
+                .checked_mul(i128::from(
+                    right_weight.to_i64().expect("direct source weight"),
+                ))
                 .ok_or(EvaluationError::Overflow)?;
             let term = WideInteger::from_i128(coefficient)
                 .checked_mul_i128(weight)
@@ -1698,7 +1742,10 @@ fn evaluate_representations_inner(
                 for (row, count) in rows {
                     let bytes = budget.row_bytes(&row)?;
                     representation_entry(budget, output.len(), bytes, &row)?;
-                    output.insert(RepresentationRow(row), count);
+                    output.insert(
+                        RepresentationRow(row),
+                        count.to_i64().expect("aggregate row weight"),
+                    );
                 }
                 Ok(output)
             }
@@ -1740,12 +1787,27 @@ fn evaluate_representations_inner(
     )
 }
 
+fn linear_source<'a>(
+    mut plan: &'a Plan,
+    budget: &mut Budget,
+) -> Result<Option<&'a Plan>, EvaluationError> {
+    for _ in 0..128 {
+        budget.work(1)?;
+        match plan.node() {
+            Node::Source(_) => return Ok(Some(plan)),
+            Node::Filter { input, .. } | Node::Project { input, .. } => plan = input,
+            _ => return Ok(None),
+        }
+    }
+    Err(EvaluationError::WorkLimit)
+}
+
 fn evaluate_node(
     plan: &Plan,
     sources: &Sources,
     budget: &mut Budget,
     depth: usize,
-) -> Result<Bag, EvaluationError> {
+) -> Result<SnapshotBag, EvaluationError> {
     if depth >= 128 {
         return Err(EvaluationError::WorkLimit);
     }
@@ -1776,10 +1838,17 @@ fn evaluate_node(
             for (row, count) in rows {
                 if *count != 0 {
                     let copy = budget.clone_row(row)?;
-                    add_checked(&mut wide, copy, i128::from(*count), budget)?;
+                    let weight = Weight::from_u64(*count as u64, budget)?;
+                    add_weight(&mut wide, copy, weight, budget, true)?;
                 }
             }
-            finish(wide, budget)
+            budget.work(wide.len())?;
+            for weight in wide.values() {
+                if weight.to_i64().is_none() {
+                    return Err(EvaluationError::Overflow);
+                }
+            }
+            Ok(wide)
         }
         Node::Filter { input, predicate } => {
             let input = evaluate_node(input, sources, budget, depth + 1)?;
@@ -1787,7 +1856,7 @@ fn evaluate_node(
             for (row, count) in input {
                 if expression(predicate, &plan.schema, &row, budget, 0)? == Value::Boolean(true) {
                     let row_bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), row_bytes, &row)?;
+                    budget.snapshot_entry(output.len(), row_bytes, &row)?;
                     output.insert(row, count);
                 }
             }
@@ -1809,18 +1878,28 @@ fn evaluate_node(
                 }
                 let row = Row::new(&plan.schema, values)
                     .expect("validated projection must match its schema");
-                add_checked(&mut wide, row, i128::from(count), budget)?;
+                add_weight(&mut wide, row, count, budget, true)?;
             }
-            finish(wide, budget)
+            Ok(wide)
         }
         Node::UnionAll { left, right } => {
+            // For the admitted linear UNION, validate all physical snapshots
+            // before evaluating either role's fallible expressions.
+            if let (Some(l), Some(r)) =
+                (linear_source(left, budget)?, linear_source(right, budget)?)
+            {
+                let _ = evaluate_node(l, sources, budget, depth + 1)?;
+                if l.node() != r.node() {
+                    let _ = evaluate_node(r, sources, budget, depth + 1)?;
+                }
+            }
             let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
             let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
             let mut output = BTreeMap::new();
             for (row, count) in left_rows.into_iter().chain(right_rows) {
-                add(&mut output, row, i128::from(count), budget)?;
+                add_weight(&mut output, row, count, budget, false)?;
             }
-            finish(output, budget)
+            Ok(output)
         }
         Node::Count {
             input,
@@ -1833,7 +1912,8 @@ fn evaluate_node(
                 let mut values = budget.values(1)?;
                 values.push(Value::BigInt(0));
                 let key = Row::new(&plan.schema, values).expect("validated count schema");
-                add(&mut grouped, key, 0, budget)?;
+                let zero = Weight::zero();
+                add_weight(&mut grouped, key, zero, budget, false)?;
             }
             for (row, count) in rows {
                 let mut values = budget.values(
@@ -1858,15 +1938,16 @@ fn evaluate_node(
                     Some(expr)
                         if expression(expr, &input.schema, &row, budget, 0)? == Value::Null =>
                     {
-                        0
+                        Weight::zero()
                     }
-                    _ => i128::from(count),
+                    _ => count,
                 };
-                add(&mut grouped, key, contribution, budget)?;
+                add_weight(&mut grouped, key, contribution, budget, false)?;
             }
             let mut output = BTreeMap::new();
+            budget.work(grouped.len())?;
             for (key, count) in grouped {
-                let count = i64::try_from(count).map_err(|_| EvaluationError::Overflow)?;
+                let count = count.to_i64().ok_or(EvaluationError::Overflow)?;
                 let mut values = budget.values(key.values().len())?;
                 for value in &key.values()[..groups.len()] {
                     values.push(budget.clone_value(value)?);
@@ -1874,8 +1955,8 @@ fn evaluate_node(
                 values.push(Value::BigInt(count));
                 let row = Row::new(&plan.schema, values).expect("validated count result");
                 let bytes = budget.row_bytes(&row)?;
-                budget.entry(output.len(), bytes, &row)?;
-                output.insert(row, 1);
+                budget.snapshot_entry(output.len(), bytes, &row)?;
+                output.insert(row, Weight::from_u64(1, budget)?);
             }
             Ok(output)
         }
@@ -1909,7 +1990,9 @@ fn evaluate_node(
                 budget.bytes(16 * std::mem::size_of::<(i64, NumericInteger, bool)>())?;
                 grouped.insert(key, (0, NumericInteger::ZERO, false));
             }
+            budget.work(rows.len())?;
             for (row, weight) in rows {
+                let weight = weight.to_i64().ok_or(EvaluationError::Overflow)?;
                 let mut values = budget.values(
                     groups
                         .len()
@@ -1968,8 +2051,8 @@ fn evaluate_node(
                 });
                 let row = Row::new(&plan.schema, values).expect("validated aggregate output");
                 let bytes = budget.row_bytes(&row)?;
-                budget.entry(output.len(), bytes, &row)?;
-                output.insert(row, 1);
+                budget.snapshot_entry(output.len(), bytes, &row)?;
+                output.insert(row, Weight::from_u64(1, budget)?);
             }
             Ok(output)
         }
@@ -2013,8 +2096,8 @@ fn evaluate_node(
                     });
                     let row = Row::new(&plan.schema, values).expect("validated sum result");
                     let bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), bytes, &row)?;
-                    output.insert(row, 1);
+                    budget.snapshot_entry(output.len(), bytes, &row)?;
+                    output.insert(row, Weight::from_u64(1, budget)?);
                 }
                 return Ok(output);
             }
@@ -2045,7 +2128,11 @@ fn evaluate_node(
                 LogicalType::Decimal(ty) => ty.scale(),
                 _ => unreachable!("validated sum type"),
             };
+            budget.work(rows.len())?;
             for (row, count) in rows {
+                // These aggregate constructors admit only direct sources here;
+                // source validation has already checked each row's support.
+                let count = count.to_i64().expect("validated direct-source weight");
                 let mut values = budget.values(
                     groups
                         .len()
@@ -2115,8 +2202,8 @@ fn evaluate_node(
                 });
                 let row = Row::new(&plan.schema, values).expect("validated sum result");
                 let bytes = budget.row_bytes(&row)?;
-                budget.entry(output.len(), bytes, &row)?;
-                output.insert(row, 1);
+                budget.snapshot_entry(output.len(), bytes, &row)?;
+                output.insert(row, Weight::from_u64(1, budget)?);
             }
             Ok(output)
         }
@@ -2184,8 +2271,7 @@ fn evaluate_node(
                     if !matches {
                         continue;
                     }
-                    let count = i64::try_from(i128::from(*left_count) * i128::from(*right_count))
-                        .map_err(|_| EvaluationError::Overflow)?;
+                    let count = left_count.mul(right_count, budget)?;
                     let count_values = left_row
                         .values()
                         .len()
@@ -2198,7 +2284,7 @@ fn evaluate_node(
                     let row = Row::new(&plan.schema, values)
                         .expect("validated join output must match its schema");
                     let row_bytes = budget.row_bytes(&row)?;
-                    budget.entry(output.len(), row_bytes, &row)?;
+                    budget.snapshot_entry(output.len(), row_bytes, &row)?;
                     assert!(
                         output.insert(row, count).is_none(),
                         "distinct input pairs yield distinct concatenated rows"
