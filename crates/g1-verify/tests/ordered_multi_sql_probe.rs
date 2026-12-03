@@ -1,0 +1,234 @@
+use rock_algebra::{ReferenceLimits, Sources, evaluate};
+use rock_core::{
+    Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
+    decimal::{Decimal, DecimalType},
+    scaled_numeric::ScaledNumeric,
+};
+use rock_engine::{CountEngine, Error, Limits};
+use rock_sql::bind;
+use std::collections::BTreeMap;
+
+#[test]
+fn ordered_sql_raw_cuts_and_wrong_argument() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(d),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(3),
+            name: "z".into(),
+            data_type: LogicalType::Decimal(d),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(4),
+            name: "enabled".into(),
+            data_type: LogicalType::Boolean,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let row = |x, y: Option<i128>, z: Option<i128>, enabled| {
+        Row::new(
+            &schema,
+            vec![
+                x,
+                y.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+                z.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+                enabled,
+            ],
+        )
+        .unwrap()
+    };
+    let a = row(Value::Null, Some(250), Some(900), Value::Boolean(true));
+    let b = row(Value::BigInt(7), Some(-50), None, Value::Boolean(true));
+    let excluded = row(Value::BigInt(9), Some(999), Some(100), Value::Null);
+    let sql = "SELECT SUM(y) AS s, COUNT(*) AS all_count, COUNT(x) AS c FROM t WHERE enabled";
+    let wrong = "SELECT SUM(z) AS s, COUNT(*) AS all_count, COUNT(x) AS c FROM t WHERE enabled";
+    let p = bind(sql, "t", RelationId(1), schema.clone()).unwrap();
+    let w = bind(wrong, "t", RelationId(1), schema.clone()).unwrap();
+    let out = |plan: &rock_algebra::Plan, sum: Option<i128>, all, count| {
+        Row::new(
+            plan.schema(),
+            vec![
+                sum.map_or(Value::Null, |v| {
+                    Value::Numeric(ScaledNumeric::new(NumericInteger::from(v), 2).unwrap())
+                }),
+                Value::BigInt(all),
+                Value::BigInt(count),
+            ],
+        )
+        .unwrap()
+    };
+    let lim = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut e = CountEngine::new(&p, lim).unwrap();
+    let mut other = CountEngine::new(&w, lim).unwrap();
+    let initial = out(&p, None, 0, 0);
+    assert_eq!(e.output(), &[(initial.clone(), 1)]);
+    let changes = vec![(a.clone(), 2), (b.clone(), 1), (excluded.clone(), 1)];
+    let expected = out(&p, Some(450), 3, 1);
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &changes).unwrap(),
+        &[(initial, -1), (expected.clone(), 1)]
+    );
+    let wrong_result = out(&w, Some(1800), 3, 1);
+    let wrong_delta = other.apply(Epoch(0), RelationId(1), &changes).unwrap();
+    assert!(wrong_delta.contains(&(wrong_result, 1)));
+    let sources = Sources::from([(RelationId(1), changes)]);
+    let refs = ReferenceLimits {
+        rows: 128,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    assert_eq!(
+        evaluate(&p, &sources, refs).unwrap(),
+        BTreeMap::from([(expected.clone(), 1)])
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(excluded.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.output(), before);
+    let after = out(&p, Some(200), 2, 1);
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+            .unwrap(),
+        &[(expected, -1), (after.clone(), 1)]
+    );
+    let actual = e.output().iter().find(|(_, w)| *w == 1).unwrap();
+    let [Value::Numeric(sum), ..] = actual.0.values() else {
+        panic!()
+    };
+    assert_eq!(sum.scale(), 2);
+    assert_eq!(
+        e.apply(
+            Epoch(2),
+            RelationId(1),
+            &vec![(a, -1), (b, -1), (excluded, -1)]
+        )
+        .unwrap(),
+        &[(after, -1), (out(&p, None, 0, 0), 1)]
+    );
+}
+
+#[test]
+fn unsupported_multi_aggregate_syntax_stays_fenced() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(d),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    for sql in [
+        "SELECT COUNT(DISTINCT x), SUM(y) FROM t",
+        "SELECT COUNT(x+1), SUM(y) FROM t",
+        "SELECT SUM(x), COUNT(*) FROM t",
+        "SELECT AVG(y), COUNT(*) FROM t",
+        "SELECT COUNT(*), COUNT(x), SUM(y), SUM(y) FROM t",
+        "SELECT COUNT(*) FILTER (WHERE x>1), SUM(y) FROM t",
+    ] {
+        assert!(
+            bind(sql, "t", RelationId(1), schema.clone()).is_err(),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn grouped_duplicate_slots_keep_aliases_and_order() {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "x".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let p = bind(
+        "SELECT COUNT(x) AS a, g, COUNT(x) AS b FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        p.schema()
+            .fields()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "g", "b"]
+    );
+    let row = Row::new(&schema, vec![Value::BigInt(4), Value::BigInt(8)]).unwrap();
+    let expected = Row::new(
+        p.schema(),
+        vec![Value::BigInt(2), Value::BigInt(4), Value::BigInt(2)],
+    )
+    .unwrap();
+    let lim = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut e = CountEngine::new(&p, lim).unwrap();
+    assert!(e.output().is_empty());
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(row.clone(), 2)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    let refs = ReferenceLimits {
+        rows: 128,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![(row.clone(), 2)])]),
+            refs
+        )
+        .unwrap(),
+        BTreeMap::from([(expected.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(row, -2)]).unwrap(),
+        &[(expected, -1)]
+    );
+}

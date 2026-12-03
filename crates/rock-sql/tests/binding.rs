@@ -546,7 +546,6 @@ fn count_rejects_unsupported_forms_before_lowering() {
         "SELECT COUNT(*) FROM orders GROUP BY ROLLUP(region)",
         "SELECT region FROM orders GROUP BY ()",
         "SELECT COUNT(*) FROM orders GROUP BY GROUPING SETS (())",
-        "SELECT COUNT(*), COUNT(amount) FROM orders",
         "SELECT region, COUNT(*) FROM orders",
         "SELECT amount, COUNT(*) FROM orders GROUP BY region",
         "SELECT COUNT(*) FROM orders HAVING COUNT(*) > 0",
