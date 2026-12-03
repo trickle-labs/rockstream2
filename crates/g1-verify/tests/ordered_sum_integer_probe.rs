@@ -192,7 +192,28 @@ fn direct_filtered_integer_slots_complete_epochs() {
         BTreeMap::from([(second.clone(), 1)])
     );
     assert_eq!(
-        e.apply(Epoch(2), RelationId(1), &vec![(a, -1)]).unwrap(),
-        &[(second, -1), (zero, 1)]
+        e.apply(Epoch(2), RelationId(1), &vec![(a.clone(), -1)])
+            .unwrap(),
+        &[(second, -1), (zero.clone(), 1)]
+    );
+    let wide = out(
+        2,
+        Some(2 * i64::from(i16::MAX)),
+        Some(2 * i64::from(i32::MAX)),
+        Some(2 * i128::from(i64::MAX)),
+    );
+    assert_eq!(
+        e.apply(Epoch(3), RelationId(1), &vec![(a.clone(), 2)])
+            .unwrap(),
+        &[(zero, -1), (wide.clone(), 1)]
+    );
+    let [_, _, _, Value::Numeric(n)] = e.output()[1].0.values() else {
+        panic!()
+    };
+    assert_eq!(n.scale(), 0);
+    assert_eq!(n.to_string(), "18446744073709551614");
+    assert_eq!(
+        evaluate(&p, &Sources::from([(RelationId(1), vec![(a, 2)])]), refs).unwrap(),
+        BTreeMap::from([(wide, 1)])
     );
 }
