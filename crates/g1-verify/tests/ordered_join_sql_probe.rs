@@ -78,17 +78,43 @@ fn original_join_three_aggregate_raw_cuts_and_retry() {
         )
         .unwrap()
     };
+    let refs = ReferenceLimits {
+        rows: 128,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let sources = |left: Vec<(Row, i64)>, right: Vec<(Row, i64)>| {
+        Sources::from([(RelationId(1), left), (RelationId(2), right)])
+    };
     let mut e = JoinCountEngine::new(&p, limits()).unwrap();
-    assert_eq!(e.output(), &[(out(0, 0, None), 1)]);
+    let mut bag = std::collections::BTreeMap::<Row, i64>::new();
+    fn add(bag: &mut std::collections::BTreeMap<Row, i64>, changes: &[(Row, i64)]) {
+        for (row, weight) in changes {
+            *bag.entry(row.clone()).or_default() += weight;
+        }
+        bag.retain(|_, weight| *weight != 0);
+    }
+    add(&mut bag, e.output());
     assert_eq!(
-        e.apply(
+        bag,
+        std::collections::BTreeMap::from([(out(0, 0, None), 1)])
+    );
+    assert_eq!(evaluate(&p, &sources(vec![], vec![]), refs).unwrap(), bag);
+    let delta = e
+        .apply(
             Epoch(0),
             &vec![(a.clone(), 2), (b.clone(), 1)],
-            &vec![(y.clone(), 2)]
+            &vec![(y.clone(), 2)],
         )
-        .unwrap(),
-        &[(out(0, 0, None), -1), (out(6, 2, Some(1500)), 1)]
+        .unwrap();
+    assert_eq!(delta, &[(out(0, 0, None), -1), (out(6, 2, Some(1500)), 1)]);
+    add(&mut bag, delta);
+    assert_eq!(
+        bag,
+        std::collections::BTreeMap::from([(out(6, 2, Some(1500)), 1)])
     );
+    let first = sources(vec![(a.clone(), 2), (b.clone(), 1)], vec![(y.clone(), 2)]);
+    assert_eq!(evaluate(&p, &first, refs).unwrap(), bag);
     let wrong = bind_join(
         "SELECT COUNT(*) AS n, COUNT(a.k) AS c, SUM(b.y) AS s FROM l a JOIN r b ON a.k=b.k",
         &rel,
@@ -121,33 +147,40 @@ fn original_join_three_aggregate_raw_cuts_and_retry() {
     );
     assert_eq!(e.output(), prior);
     assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(evaluate(&p, &first, refs).unwrap(), bag);
+    let delta = e.apply(Epoch(1), &vec![(a.clone(), -1)], &vec![]).unwrap();
     assert_eq!(
-        e.apply(Epoch(1), &vec![(a.clone(), -1)], &vec![]).unwrap(),
+        delta,
         &[(out(6, 2, Some(1500)), -1), (out(4, 2, Some(1000)), 1)]
     );
-    let [_, _, Value::Numeric(v)] = e.output().iter().find(|(_, w)| *w == 1).unwrap().0.values()
-    else {
+    let [_, _, Value::Numeric(v)] = delta.iter().find(|(_, w)| *w == 1).unwrap().0.values() else {
         panic!("sum")
     };
     assert_eq!(v.scale(), 2);
+    add(&mut bag, delta);
     assert_eq!(
-        e.apply(Epoch(2), &vec![(a, -1), (b, -1)], &vec![(y, -2)])
-            .unwrap(),
-        &[(out(4, 2, Some(1000)), -1), (out(0, 0, None), 1)]
+        bag,
+        std::collections::BTreeMap::from([(out(4, 2, Some(1000)), 1)])
     );
-    let refs = ReferenceLimits {
-        rows: 128,
-        bytes: 100_000_000,
-        work: 1_000_000_000,
-    };
     assert_eq!(
         evaluate(
             &p,
-            &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+            &sources(vec![(a.clone(), 1), (b.clone(), 1)], vec![(y.clone(), 2)]),
             refs
-        ),
-        Ok(std::collections::BTreeMap::from([(out(0, 0, None), 1)]))
+        )
+        .unwrap(),
+        bag
     );
+    let delta = e
+        .apply(Epoch(2), &vec![(a, -1), (b, -1)], &vec![(y, -2)])
+        .unwrap();
+    assert_eq!(delta, &[(out(4, 2, Some(1000)), -1), (out(0, 0, None), 1)]);
+    add(&mut bag, delta);
+    assert_eq!(
+        bag,
+        std::collections::BTreeMap::from([(out(0, 0, None), 1)])
+    );
+    assert_eq!(evaluate(&p, &sources(vec![], vec![]), refs).unwrap(), bag);
 }
 #[test]
 fn paired_w1_binding_stays_on_legacy_path_and_fences_remain() {
