@@ -541,3 +541,68 @@ fn mask_order_preserves_established_visible_state_and_retry() {
         &[(expected, -1)]
     );
 }
+
+#[test]
+fn nullable_key_and_zero_column_output_keep_distinct_preimages() {
+    let (l, _) = schemas();
+    let mut fields = l.fields().to_vec();
+    fields[0].nullable = true;
+    let l = Schema::new(fields).unwrap();
+    let r = Schema::new(vec![f(21, T::BigInt, true), f(22, T::BigInt, false)]).unwrap();
+    let right = Plan::project(
+        Plan::source(RelationId(2), r.clone()),
+        vec![Projection {
+            id: FieldId(23),
+            name: "key".into(),
+            expr: Expr::Column(FieldId(21)),
+        }],
+    )
+    .unwrap();
+    let joined = Plan::inner_join(role(&l, true), right, vec![(FieldId(11), FieldId(23))]).unwrap();
+    let p = Plan::project(joined, vec![]).unwrap();
+    let null_l = Row::new(
+        &l,
+        vec![
+            Value::Null,
+            Value::BigInt(1),
+            Value::BigInt(2),
+            Value::Boolean(true),
+        ],
+    )
+    .unwrap();
+    let l1 = left(&l, 2, Some(2), Some(true));
+    let l2 = left(&l, 3, Some(2), Some(true));
+    let null_r = Row::new(&r, vec![Value::Null, Value::BigInt(1)]).unwrap();
+    let r1 = Row::new(&r, vec![Value::BigInt(7), Value::BigInt(1)]).unwrap();
+    let r2 = Row::new(&r, vec![Value::BigInt(7), Value::BigInt(2)]).unwrap();
+    let out = Row::new(p.schema(), vec![]).unwrap();
+    let mut e = JoinEngine::new(
+        &p,
+        Limits {
+            input_rows: 32,
+            state_rows: 128,
+            output_rows: 32,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(null_l.clone(), 1), (l1.clone(), 1), (l2.clone(), 1)],
+            &vec![(null_r, 1), (r1.clone(), 1), (r2.clone(), 1)]
+        )
+        .unwrap(),
+        &[(out.clone(), 4)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l1, -1)], &vec![(r1, -1)]).unwrap(),
+        &[(out.clone(), -3)]
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(l2, -1), (null_l, -1)], &vec![(r2, -1)])
+            .unwrap(),
+        &[(out, -1)]
+    );
+}
