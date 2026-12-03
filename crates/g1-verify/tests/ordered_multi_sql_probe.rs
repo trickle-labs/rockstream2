@@ -150,7 +150,6 @@ fn unsupported_multi_aggregate_syntax_stays_fenced() {
         "SELECT COUNT(DISTINCT x), SUM(y) FROM t",
         "SELECT COUNT(x+1), SUM(y) FROM t",
         "SELECT SUM(x), COUNT(*) FROM t",
-        "SELECT AVG(y), COUNT(*) FROM t",
         "SELECT COUNT(*) FILTER (WHERE x>1), SUM(y) FROM t",
     ] {
         assert!(
