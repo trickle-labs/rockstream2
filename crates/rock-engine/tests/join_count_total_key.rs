@@ -618,6 +618,14 @@ fn calibrated_work_and_byte_rejection_preserves_nonempty_join_and_retries() {
         );
         add(&mut bag, engine.output());
         assert_eq!(bag, BTreeMap::from([(out(2), 1)]));
+        let after_retry = engine.output().to_vec();
+        let rejected_only = large.last().unwrap().0.clone();
+        assert_eq!(
+            engine.apply(Epoch(2), &vec![(rejected_only, -1)], &vec![]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(engine.epoch(), Epoch(2));
+        assert_eq!(engine.output(), after_retry);
         assert_eq!(
             engine.apply(Epoch(2), &remove, &vec![]).unwrap(),
             clean.apply(Epoch(2), &remove, &vec![]).unwrap()
