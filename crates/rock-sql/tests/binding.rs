@@ -359,8 +359,6 @@ fn narrow_integer_columns_bind_without_implicit_arithmetic_or_coercion() {
             "SELECT n + 1 FROM t",
             "SELECT n FROM t WHERE n = 1",
             "SELECT n FROM t WHERE n > n",
-            "SELECT SUM(n) FROM t",
-            "SELECT AVG(n) FROM t",
         ] {
             assert!(
                 bind(sql, "t", RelationId(1), schema.clone()).is_err(),

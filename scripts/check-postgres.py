@@ -1555,3 +1555,8 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-union-join-pos
 
 # Compare ordered UNION-role joins against independent raw bags and original PostgreSQL SQL.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-union-join-postgres.py')], cwd=root, check=True, env=os.environ)
+# Original SQL joined BIGINT SUM against raw and incremental cuts.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-join-bigint-sum.py')], cwd=root, check=True, env=os.environ)
+
+# Original narrow SUM/AVG SQL against independent raw and engine cuts.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-aggregate.py')], cwd=root, check=True, env=os.environ)

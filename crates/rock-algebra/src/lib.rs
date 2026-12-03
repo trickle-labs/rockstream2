@@ -464,18 +464,29 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !sum_input(&input)
+        let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
+        if (!sum_input(&input) && !positional_join)
             || (matches!(input.node(), Node::InnerJoin { .. }) && !matches!(expr, Expr::Column(_)))
         {
             return Err(PlanError::WrongExpressionType);
         }
-        if expr.descriptor(&input.schema)?.0 != LogicalType::BigInt {
+        let argument_type = expr.descriptor(&input.schema)?.0;
+        let narrow = matches!(argument_type, LogicalType::SmallInt | LogicalType::Integer);
+        if argument_type != LogicalType::BigInt
+            && !(narrow
+                && matches!(expr, Expr::Column(_))
+                && !matches!(input.node(), Node::InnerJoin { .. }))
+        {
             return Err(PlanError::WrongExpressionType);
         }
         let count = Self::count(input, groups, None, id, name)?;
         let mut fields = count.schema.fields().to_vec();
         let result = fields.last_mut().expect("aggregate result field");
-        result.data_type = LogicalType::Numeric;
+        result.data_type = if narrow {
+            LogicalType::BigInt
+        } else {
+            LogicalType::Numeric
+        };
         result.nullable = true;
         let schema = Schema::new(fields).expect("count schema has unique fields");
         let Node::Count { input, groups, .. } = count.node else {
@@ -531,8 +542,22 @@ impl Plan {
         else {
             unreachable!()
         };
+        let schema = if sum
+            .schema
+            .fields()
+            .last()
+            .expect("aggregate result field")
+            .data_type
+            == LogicalType::BigInt
+        {
+            let mut fields = sum.schema.fields().to_vec();
+            fields.last_mut().expect("aggregate result field").data_type = LogicalType::Numeric;
+            Schema::new(fields).expect("validated aggregate schema")
+        } else {
+            sum.schema
+        };
         Ok(Self {
-            schema: sum.schema,
+            schema,
             depth: sum.depth,
             node: Node::AvgBigInt {
                 input,
@@ -2187,7 +2212,9 @@ fn evaluate_node_boundary(
                     .expect("validated sum field")
             });
             let scale = match index.map(|index| input.schema.fields()[index].data_type) {
-                None | Some(LogicalType::BigInt) => 0,
+                None | Some(LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt) => {
+                    0
+                }
                 Some(LogicalType::Decimal(ty)) => ty.scale(),
                 _ => unreachable!("validated sum type"),
             };
@@ -2236,8 +2263,14 @@ fn evaluate_node_boundary(
                 };
                 match *argument {
                     Value::Null => (),
-                    Value::BigInt(value) => {
-                        let term = NumericInteger::from(value)
+                    Value::SmallInt(_) | Value::Integer(_) | Value::BigInt(_) => {
+                        let coefficient = match *argument {
+                            Value::SmallInt(value) => i64::from(value),
+                            Value::Integer(value) => i64::from(value),
+                            Value::BigInt(value) => value,
+                            _ => unreachable!(),
+                        };
+                        let term = NumericInteger::from(coefficient)
                             .checked_mul(NumericInteger::from(count))
                             .ok_or(EvaluationError::Overflow)?;
                         state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
@@ -2273,6 +2306,19 @@ fn evaluate_node_boundary(
                         Value::Numeric(avg_bigint_value(sum, count)?)
                     } else if matches!(plan.node, Node::AvgDecimal { .. }) {
                         Value::Numeric(avg_decimal_value(sum, count, scale, budget)?)
+                    } else if plan
+                        .schema
+                        .fields()
+                        .last()
+                        .expect("aggregate field")
+                        .data_type
+                        == LogicalType::BigInt
+                    {
+                        Value::BigInt(
+                            sum.to_i128()
+                                .and_then(|n| i64::try_from(n).ok())
+                                .ok_or(EvaluationError::Overflow)?,
+                        )
                     } else {
                         Value::Numeric(ScaledNumeric::new(sum, scale).expect("validated scale"))
                     }

@@ -481,7 +481,7 @@ fn bind_aggregate(
                     .find(|field| field.id == *id)
                     .map(|field| field.data_type)
                 {
-                    Some(LogicalType::BigInt) => {
+                    Some(LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt) => {
                         Plan::avg_bigint_expr(plan, group_ids, expr, count_id, "avg".into())
                     }
                     Some(LogicalType::Decimal(_)) => {
@@ -502,10 +502,15 @@ fn bind_aggregate(
         {
             Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
         }
-        (None, Some(_), None, Some(LogicalType::SmallInt | LogicalType::Integer))
+        (None, Some(expr @ Expr::Column(_)), None, Some(LogicalType::SmallInt | LogicalType::Integer))
             if direct_source =>
         {
-            return Err(BindError::Unsupported);
+            Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
+        }
+        (None, Some(expr @ Expr::Column(_)), None, Some(LogicalType::BigInt))
+            if matches!(plan.node(), Node::InnerJoin { left, .. } if !matches!(left.node(), Node::UnionAll { .. })) =>
+        {
+            Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
         }
         (None, Some(expr), None, _) if direct_source => {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
@@ -1049,7 +1054,7 @@ fn bind_join_parts(
             false,
         )?;
         if source_ids[0] == source_ids[1]
-            && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. }))
+            && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
         {
             return Err(BindError::Unsupported);
         }

@@ -137,7 +137,9 @@ impl<'a> CountEngine<'a> {
                 input,
                 groups,
                 expr,
-            } if !allow_join => (input, groups, Some(expr), None),
+            } if !allow_join || matches!(expr, Expr::Column(_)) => {
+                (input, groups, Some(expr), None)
+            }
             Node::SumDecimal {
                 input,
                 groups,
@@ -275,7 +277,9 @@ impl<'a> CountEngine<'a> {
         };
         let sum_scale = if let (true, Some(index)) = (sum_mode, counted) {
             match input.schema().fields()[index].data_type {
-                rock_core::LogicalType::BigInt => 0,
+                rock_core::LogicalType::SmallInt
+                | rock_core::LogicalType::Integer
+                | rock_core::LogicalType::BigInt => 0,
                 rock_core::LogicalType::Decimal(ty) => ty.scale(),
                 _ => unreachable!("validated SUM type"),
             }
@@ -559,6 +563,8 @@ impl<'a> CountEngine<'a> {
             if value != Some(&Value::Null) {
                 if self.sum_mode {
                     let coefficient = match *value.expect("SUM argument") {
+                        Value::SmallInt(value) => i128::from(value),
+                        Value::Integer(value) => i128::from(value),
                         Value::BigInt(value) => i128::from(value),
                         Value::Decimal(value) => value.coefficient(),
                         _ => unreachable!("validated SUM argument"),
@@ -611,7 +617,10 @@ impl<'a> CountEngine<'a> {
                 .checked_add(self.output_bytes)
                 .ok_or(Error::WorkLimit)?,
         )?;
-        let wide_mode = matches!(self.plan.node(), Node::SumDecimal { .. });
+        let wide_mode = matches!(
+            self.plan.node(),
+            Node::SumDecimal { .. } | Node::SumBigInt { .. }
+        );
         let mut wide_changes: Vec<WideChange> = Vec::new();
         if wide_mode {
             budget.reserve(&mut wide_changes, changes.len())?;
@@ -697,12 +706,12 @@ impl<'a> CountEngine<'a> {
                     .checked_add(i256::from(weight))
                     .ok_or(Error::Overflow)?;
                 if self.sum_mode {
-                    let Value::Decimal(amount) =
-                        &row.values()[self.counted.expect("paired SUM field")]
-                    else {
-                        unreachable!("validated decimal argument")
+                    let coefficient = match &row.values()[self.counted.expect("SUM field")] {
+                        Value::BigInt(value) => i128::from(*value),
+                        Value::Decimal(value) => value.coefficient(),
+                        _ => unreachable!("validated SUM argument"),
                     };
-                    sum_terms.push((i, amount.coefficient(), weight));
+                    sum_terms.push((i, coefficient, weight));
                 }
             }
         }
@@ -778,7 +787,29 @@ impl<'a> CountEngine<'a> {
         } else {
             None
         };
-        let value = aggregate_value(self.sum_mode, self.avg_mode, self.sum_scale, count, sum)?;
+        let value = if self.sum_mode
+            && !self.avg_mode
+            && self
+                .plan
+                .schema()
+                .fields()
+                .last()
+                .expect("aggregate field")
+                .data_type
+                == rock_core::LogicalType::BigInt
+        {
+            if count == 0 {
+                Value::Null
+            } else {
+                Value::BigInt(
+                    sum.to_i128()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or(Error::Overflow)?,
+                )
+            }
+        } else {
+            aggregate_value(self.sum_mode, self.avg_mode, self.sum_scale, count, sum)?
+        };
         Ok((paired_count, value))
     }
 

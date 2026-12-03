@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Raw complete-cut oracle and optional PostgreSQL replay of typed narrow aggregates."""
+from collections import Counter
+import os
+import subprocess
+import sys
+
+SUM = 'SELECT g, SUM(v) AS total FROM items GROUP BY g'
+AVG = 'SELECT g, AVG(v) AS mean FROM items GROUP BY g'
+WRONG = 'SELECT g, SUM(g) AS total FROM items GROUP BY g'
+FILTER = 'SELECT g, SUM(v) AS total FROM items WHERE gate > 0 GROUP BY g'
+# Row is (id, group, argument, gate); each list is one complete epoch.
+EPOCHS = [
+    [((1,1,1,1),1),((2,1,2,1),1),((3,1,2,0),1),((4,1,None,1),1),
+     ((5,2,2,1),1),((6,2,2,1),1),((7,2,2,1),1)],
+    [((1,1,1,1),-1),((8,1,2,1),1)],
+    [((2,1,2,1),-1),((3,1,2,0),-1),((8,1,2,1),-1),((9,1,0,1),1)],
+    [((9,1,0,1),-1)],
+    [((4,1,None,1),-1),((5,2,2,1),-1),((6,2,2,1),-1),((7,2,2,1),-1)],
+]
+# The representation and scale are explicit expectations, not inferred by the production finalizer.
+MEANS = {(5,3):('1.6666666666666667',16), (6,3):('2.0000000000000000',16), (0,1):('0.00000000000000000000',20)}
+EXPECTED_SUM = ['', '1:5,2:6', '1:6,2:6', '1:0,2:6', '1:NULL,2:6', '']
+EXPECTED_AVG = ['', '1:1.6666666666666667:16,2:2.0000000000000000:16',
+                '1:2.0000000000000000:16,2:2.0000000000000000:16',
+                '1:0.00000000000000000000:20,2:2.0000000000000000:16',
+                '1:NULL:NA,2:2.0000000000000000:16', '']
+
+def apply(bag, changes):
+    candidate = bag.copy()
+    for row, weight in changes:
+        value = candidate[row] + weight
+        if value < 0:
+            raise ValueError('invalid retraction')
+        if value:
+            candidate[row] = value
+        else:
+            candidate.pop(row,None)
+    return candidate
+
+def grouped(bag):
+    groups = {}
+    for (_id,g,v,_gate),weight in bag.items():
+        total,count=groups.setdefault(g,[0,0])
+        if v is not None:
+            total+=v*weight
+            count+=weight
+        groups[g]=[total,count]
+    return groups
+
+def render(bag):
+    groups=grouped(bag)
+    sums=','.join(f'{g}:{total if count else "NULL"}' for g,(total,count) in sorted(groups.items()))
+    avgs=','.join(f'{g}:{MEANS[(total,count)][0]}:{MEANS[(total,count)][1]}' if count else f'{g}:NULL:NA' for g,(total,count) in sorted(groups.items()))
+    return sums,avgs
+
+def lit(x): return 'NULL' if x is None else str(x)
+def updates(changes):
+    commands=[]
+    for row,w in changes:
+        predicate=' AND '.join(f'{k} IS NOT DISTINCT FROM {lit(v)}' for k,v in zip(('id','g','v','gate'),row))
+        if w>0:
+            commands.extend([f'INSERT INTO items VALUES ({",".join(map(lit,row))});']*w)
+        else:
+            commands.extend([f"DO $$ BEGIN DELETE FROM items WHERE ctid = (SELECT ctid FROM items WHERE {predicate} LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing preimage'; END IF; END $$;"]*(-w))
+    return commands
+
+def checkpoint(cut):
+    return f'''SELECT {cut} || '|' || COALESCE((SELECT string_agg(g::text || ':' || COALESCE(total::text,'NULL'),',' ORDER BY g) FROM ({SUM}) s),'')
+      || '|' || COALESCE((SELECT string_agg(g::text || ':' || COALESCE(mean::text,'NULL') || ':' || COALESCE(scale(mean)::text,'NA'),',' ORDER BY g) FROM ({AVG}) a),'')
+      || '|' || COALESCE((SELECT SUM(v)::text FROM items),'NULL') || ':' || COALESCE((SELECT AVG(v)::text FROM items),'NULL')
+      || '|' || pg_typeof((SELECT SUM(v) FROM items))::text || '|' || pg_typeof((SELECT AVG(v) FROM items))::text
+      || '|' || COALESCE((SELECT string_agg(g::text || ':' || total::text,',' ORDER BY g) FROM ({WRONG}) w),'')
+      || '|' || COALESCE((SELECT string_agg(g::text || ':' || COALESCE(total::text,'NULL'),',' ORDER BY g) FROM ({FILTER}) f),'');'''
+
+def main():
+    if sys.argv[1:] not in ([],['--raw-only']): raise SystemExit('usage: check_narrow_aggregate.py [--raw-only]')
+    bag=Counter(); cuts=[render(bag)]; scalars=['NULL:NULL']; wrong=[]; filters=[]
+    try:
+        apply(bag,[((99,1,1,1),-1)])
+        raise AssertionError('invalid retraction accepted')
+    except ValueError: assert not bag
+    for delta in EPOCHS:
+        bag=apply(bag,delta);cuts.append(render(bag)); states=grouped(bag); total=sum(t for t,n in states.values()); count=sum(n for t,n in states.values()); scalar_avg={(11,6):'1.8333333333333333',(12,6):'2.0000000000000000',(6,4):'1.5000000000000000',(6,3):'2.0000000000000000'}; scalars.append(f'{total}:{scalar_avg[(total,count)]}' if count else 'NULL:NULL')
+        wrong_bag=Counter({(id,g,g,gate):w for (id,g,v,gate),w in bag.items()})
+        wrong.append(render(wrong_bag)[0] if not wrong_bag else ','.join(f'{g}:{t}' for g,(t,_n) in sorted(grouped(wrong_bag).items())))
+        filtered=Counter({row:w for row,w in bag.items() if row[3]>0})
+        filters.append(','.join(f'{g}:{t if n else "NULL"}' for g,(t,n) in sorted(grouped(filtered).items())))
+    assert [x[0] for x in cuts]==EXPECTED_SUM,cuts
+    assert [x[1] for x in cuts]==EXPECTED_AVG,cuts
+    assert not bag and any(w!=cuts[i+1][0] for i,w in enumerate(wrong)) and any(f!=cuts[i+1][0] for i,f in enumerate(filters))
+    m=2**63-1
+    assert m+1>m and (m+1)-1==m and (-m)-1==-(2**63) and (-m)-2<-(2**63)
+    # AVG remains 1 even where a same-input SUM(1) would exceed BIGINT.
+    assert (m+1)//(m+1)==1
+    # Exact weighted mean 10001/10000; representation-only change from pinned PG AVG rule.
+    assert 9999+2==10001 and 9999*99_999_999+2*99_999_999==10001*99_999_999
+    print('cuts (SUM, AVG with display scale):',cuts,flush=True)
+    print('weighted controls: SUM overflow beyond BIGINT; AVG=1; equal AVG 1.00010000000000000000 scale20 -> 1.0001000000000000 scale16',flush=True)
+    cargo=['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','narrow_aggregate_postgres']
+    emitted_sql=subprocess.run(cargo+['--','--sql'],text=True,capture_output=True,check=True,env=os.environ).stdout.splitlines()
+    assert emitted_sql==[SUM,AVG,'SELECT SUM(v) FROM items','SELECT AVG(v) FROM items'], emitted_sql
+    engine=subprocess.run(cargo,text=True,capture_output=True,check=True,env=os.environ).stdout.splitlines()
+    expected_engine=[f'{ty}|{i}|{s}|{a}|{scalar}' for ty in ['smallint','integer'] for i,((s,a),scalar) in enumerate(zip(cuts,scalars))]
+    assert engine==expected_engine,(engine,expected_engine)
+    print('SQL-bound narrow SUM/AVG engine matches independent raw cuts')
+    if sys.argv[1:]==['--raw-only']: return
+    for ty in ['smallint','integer']:
+        sql=[f'CREATE TEMP TABLE items (id bigint, g bigint, v {ty}, gate bigint);',checkpoint(0)]
+        for i,delta in enumerate(EPOCHS,1): sql.extend(['BEGIN;',*updates(delta),'COMMIT;',checkpoint(i)])
+        observed=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-q','-A','-t','-d','postgres'],input='\n'.join(sql),text=True,capture_output=True,check=True,env=os.environ).stdout.splitlines()
+        expected=[f'{i}|{s}|{a}|{scalar}|bigint|numeric|{w}|{f}' for i,((s,a),scalar,w,f) in enumerate(zip(cuts,scalars,['']+wrong,['']+filters))]
+        assert observed==expected,(ty,observed,expected)
+        print(f'PostgreSQL {ty}: all raw cuts, types, scales and controls match')
+
+if __name__=='__main__': main()
