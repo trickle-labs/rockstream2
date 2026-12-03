@@ -909,7 +909,6 @@ fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
         "SELECT region FROM orders UNION ALL SELECT region FROM other",
         "SELECT COUNT(w.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
         "SELECT COUNT(v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders LIMIT 1) u",
-        "SELECT COUNT(v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE v > 0",
     ] {
         assert!(
             bind(sql, "orders", RelationId(7), schema()).is_err(),
@@ -919,6 +918,12 @@ fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
     for sql in [
         "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u GROUP BY u.v",
         "SELECT SUM(u.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+        "SELECT SUM(u.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0",
+        "SELECT AVG(u.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0",
+        "SELECT COUNT(DISTINCT u.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0",
+        "SELECT COUNT(*) FILTER (WHERE u.v>1) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0",
+        "SELECT COUNT(u.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0 GROUP BY u.v+1",
+        "SELECT COUNT(t.x) FROM (SELECT u.v AS x FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u) t WHERE t.x>0",
         "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders UNION ALL SELECT amount FROM orders) u",
         "SELECT w.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
         "SELECT u.v FROM (SELECT amount AS v FROM orders) u",
@@ -944,6 +949,15 @@ fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
             &BTreeMap::from([(RelationId(7), vec![(row.clone(), 1)])])
         ),
         Ok(BTreeMap::from([(result, 2)]))
+    );
+    let count = bind("SELECT COUNT(v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE v > 0", "orders", RelationId(7), source.clone()).unwrap();
+    let count_result = Row::new(count.schema(), vec![Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        evaluate(
+            &count,
+            &BTreeMap::from([(RelationId(7), vec![(row.clone(), 1)])])
+        ),
+        Ok(BTreeMap::from([(count_result, 1)]))
     );
     for (sql, expected) in [
         (
