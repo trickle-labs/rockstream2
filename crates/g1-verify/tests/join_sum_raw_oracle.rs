@@ -355,6 +355,15 @@ fn candidate_negative_first_and_ungrouped_empty() {
         rendered(&bag_of(delta)),
         vec![("NULL".into(), -1), ("0".into(), 1)]
     );
+    let drain: Vec<_> = both
+        .into_iter()
+        .map(|(row, weight)| (row, -weight))
+        .collect();
+    let delta = e.apply(Epoch(1), &vec![], &drain).unwrap();
+    assert_eq!(
+        rendered(&bag_of(delta)),
+        vec![("NULL".into(), 1), ("0".into(), -1)]
+    );
 }
 
 #[test]
