@@ -537,7 +537,9 @@ impl Plan {
         let mut has_avg = false;
         for (i, slot) in slots.iter().enumerate() {
             if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
-                if !matches!(input.node(), Node::Source(_)) {
+                if !matches!(input.node(), Node::Source(_))
+                    && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
+                {
                     return Err(PlanError::WrongExpressionType);
                 }
                 has_avg = true;
