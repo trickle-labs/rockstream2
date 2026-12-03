@@ -2479,6 +2479,13 @@ fn evaluate_node_boundary(
             let rows = evaluate_node(input, sources, budget, depth + 1)?;
             let mut grouped: BTreeMap<Row, ([i128; 3], [NumericInteger; 3])> = BTreeMap::new();
             if groups.is_empty() {
+                budget.work(
+                    slots
+                        .len()
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
                 let mut values = budget.values(slots.len())?;
                 for slot in slots {
                     values.push(match slot {
@@ -2492,7 +2499,18 @@ fn evaluate_node_boundary(
                 budget.bytes(16 * std::mem::size_of::<([i128; 3], [NumericInteger; 3])>())?;
                 grouped.insert(key, ([0; 3], [NumericInteger::ZERO; 3]));
             }
+            budget.work(rows.len())?;
             for (row, weight) in rows {
+                let width = groups
+                    .len()
+                    .checked_add(slots.len())
+                    .ok_or(EvaluationError::WorkLimit)?;
+                budget.work(
+                    width
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
                 let weight = weight.to_i64().ok_or(EvaluationError::Overflow)?;
                 let mut values = budget.values(
                     groups
@@ -2563,7 +2581,18 @@ fn evaluate_node_boundary(
                 }
             }
             let mut output = BTreeMap::new();
+            budget.work(grouped.len())?;
             for (key, (counts, sums)) in grouped {
+                let width = groups
+                    .len()
+                    .checked_add(slots.len())
+                    .ok_or(EvaluationError::WorkLimit)?;
+                budget.work(
+                    width
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
                 let mut values = budget.values(
                     groups
                         .len()

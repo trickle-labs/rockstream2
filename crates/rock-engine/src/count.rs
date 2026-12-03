@@ -334,6 +334,7 @@ impl<'a> CountEngine<'a> {
                     .checked_mul(size_of::<AggregateSlot>())
                     .ok_or(Error::ByteLimit)?,
             )?;
+            budget.work(slots.len())?;
             for slot in slots {
                 let name = match slot {
                     AggregateSlot::Count { name, .. } | AggregateSlot::SumDecimal { name, .. } => {
@@ -366,6 +367,14 @@ impl<'a> CountEngine<'a> {
                 values.push(Value::BigInt(0));
             }
             if let Node::OrderedAggregates { slots, .. } = plan.node() {
+                // Slot construction, row validation and allocated-byte scanning.
+                budget.work(
+                    slots
+                        .len()
+                        .checked_mul(3)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(Error::WorkLimit)?,
+                )?;
                 budget.reserve(&mut values, slots.len())?;
                 for slot in slots {
                     values.push(match slot {
@@ -754,6 +763,7 @@ impl<'a> CountEngine<'a> {
             }
             charge_slot_group(budget, &group.key)?;
             if group.old.total == 0 && group.new.total != 0 {
+                budget.work(group.key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                 let charge = (2 * (NODE_FIXED + 11 * size_of::<(Key, SlotGroup)>()))
                     .checked_add(key_bytes(&group.key)?)
                     .ok_or(Error::ByteLimit)?;
