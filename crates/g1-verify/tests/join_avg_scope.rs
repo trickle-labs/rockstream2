@@ -60,11 +60,25 @@ fn joined_decimal_avg_uses_dedicated_runtime_and_sql_binder() {
     ];
     let sql = bind_join("SELECT AVG(r.v) FROM l JOIN r ON l.k = r.k", &rel).unwrap();
     assert!(JoinAvgEngine::new(&sql, limits).is_ok());
+    let paired = bind_join("SELECT AVG(r.v), COUNT(*) FROM l JOIN r ON l.k = r.k", &rel).unwrap();
+    let mut paired_engine = JoinAvgEngine::new(&paired, limits).unwrap();
+    let lrow = rock_core::Row::new(&left, vec![rock_core::Value::BigInt(1)]).unwrap();
+    let rrow = rock_core::Row::new(
+        &right,
+        vec![
+            rock_core::Value::BigInt(1),
+            rock_core::Value::Decimal(rock_core::decimal::Decimal::new(ty, 250).unwrap()),
+        ],
+    )
+    .unwrap();
+    let changes = paired_engine
+        .apply(rock_core::Epoch(0), &vec![(lrow, 1)], &vec![(rrow, 2)])
+        .unwrap();
+    assert!(changes.iter().any(|(r, w)| w == 1 && matches!(r.values(), [rock_core::Value::Numeric(v),rock_core::Value::BigInt(2)] if v.to_string() == "2.5000000000000000")));
     for unsupported in [
         "SELECT AVG(l.k) FROM l JOIN r ON l.k = r.k",
         "SELECT AVG(r.v) FROM l JOIN r ON l.k + 1 = r.k",
         "SELECT AVG(r.v) FROM l JOIN r ON l.k = r.k WHERE l.k > 0",
-        "SELECT AVG(r.v), COUNT(*) FROM l JOIN r ON l.k = r.k",
         "SELECT AVG(DISTINCT r.v) FROM l JOIN r ON l.k = r.k",
         "SELECT AVG(a.k) FROM l a JOIN l b ON a.k = b.k",
         "SELECT AVG(a.v) FROM r a JOIN r b ON a.k = b.k",

@@ -523,9 +523,11 @@ fn bind_aggregate(
                     } else if is_avg_name(function)? {
                         match arg {
                             Some(Expr::Column(field))
-                                if direct_source
+                                if ((direct_source
                                     && (matches!(plan.node(), Node::Source(_))
-                                        || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_))))
+                                        || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
+                                    || (!direct_source
+                                        && matches!(plan.node(), Node::InnerJoin { .. })))
                                     && plan.schema().fields().iter().any(|f| {
                                         f.id == field
                                             && matches!(f.data_type, LogicalType::Decimal(_))
