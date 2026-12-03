@@ -295,6 +295,32 @@ fn source_validation_precedes_unmatched_role_errors_and_filters_mask_in_order() 
         Row::new(&malformed_schema, vec![Value::Text("bad".into())]).unwrap(),
         0,
     )];
+    // A fixed constructor-admitted work budget may fail before a later
+    // scalar overflow; adequate work must report the scalar error.
+    let mut lo = 0;
+    let mut hi = limits().work;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let mut bound = limits();
+        bound.work = mid;
+        if UnionJoinEngine::new(&eager, bound).is_ok() {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let mut bound = limits();
+    bound.work = lo;
+    let mut low_work = UnionJoinEngine::new(&eager, bound).unwrap();
+    assert_eq!(
+        low_work.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &input), (RelationId(2), &empty)]
+        ),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(low_work.epoch(), Epoch(0));
+    assert!(low_work.output().is_empty());
     let mut engine = UnionJoinEngine::new(&eager, limits()).unwrap();
     assert!(matches!(
         engine.apply_sources(
