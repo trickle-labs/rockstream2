@@ -3,6 +3,9 @@
 #[path = "joined_sum_work.rs"]
 mod joined_sum_work;
 #[cfg(test)]
+#[path = "ordered_stage_work.rs"]
+mod ordered_stage_work;
+#[cfg(test)]
 #[path = "union_join_count_work.rs"]
 mod union_join_count_work;
 #[cfg(test)]
