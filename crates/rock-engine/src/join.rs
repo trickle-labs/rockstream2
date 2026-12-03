@@ -685,7 +685,9 @@ impl<'a> JoinEngine<'a> {
         }
         let outer_composed = !std::ptr::eq(self.plan, self.join);
         let composed = outer_composed || self.lossy;
-        if outer_composed {
+        if outer_composed && self.lossy {
+            delta = transform_wide_groups(self.plan, delta, budget)?;
+        } else if outer_composed {
             let mut transformed = Vec::new();
             budget.reserve(&mut transformed, delta.len())?;
             for change in delta {
@@ -835,6 +837,47 @@ impl<'a> JoinEngine<'a> {
     pub fn sources(&self) -> (RelationId, RelationId) {
         (self.left_id, self.right_id)
     }
+}
+
+// Consolidate each exact joined row before evaluating its parent. Keep the
+// original bounded i128 terms so a wide invisible weight is never narrowed.
+fn transform_wide_groups(
+    plan: &Plan,
+    mut changes: Vec<Change>,
+    budget: &mut Budget,
+) -> Result<Vec<Change>, Error> {
+    sort_changes(&mut changes, budget, false)?;
+    let mut output = Vec::new();
+    budget.reserve(&mut output, changes.len())?;
+    let mut start = 0;
+    while start < changes.len() {
+        let mut end = start + 1;
+        let mut weight = i256::from(changes[start].weight);
+        while end < changes.len() {
+            charge_result_probe(budget, &changes[start].row)?;
+            if changes[start].row != changes[end].row {
+                break;
+            }
+            budget.work(32)?;
+            weight = weight
+                .checked_add(i256::from(changes[end].weight))
+                .ok_or(Error::Overflow)?;
+            end += 1;
+        }
+        if weight != i256::ZERO {
+            if let Some(row) = transform(plan, &changes[start].row, budget)? {
+                for item in &changes[start..end] {
+                    output.push(Change {
+                        row: budget.copy_row(&row)?,
+                        weight: item.weight,
+                    });
+                }
+                budget.work(row.allocated_bytes().ok_or(Error::WorkLimit)?)?;
+            }
+        }
+        start = end;
+    }
+    Ok(output)
 }
 
 // Each term is at most M²; a checked Vec on <=64-bit targets bounds

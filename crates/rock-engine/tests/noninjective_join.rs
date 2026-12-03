@@ -177,9 +177,367 @@ fn later_false_filter_cannot_mask_earlier_unmatched_projection_error() {
     assert_eq!(
         evaluate(
             &p,
-            &Sources::from([(RelationId(1), vec![(bad, 1)]), (RelationId(2), vec![])]),
+            &Sources::from([
+                (RelationId(1), vec![(bad.clone(), 1)]),
+                (RelationId(2), vec![])
+            ]),
             refs()
         ),
         Err(EvaluationError::Overflow)
+    );
+    let mut engine = JoinEngine::new(
+        &p,
+        Limits {
+            input_rows: 32,
+            state_rows: 128,
+            output_rows: 32,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), &vec![(bad, 1)], &vec![]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    let good = left(&l, 12, Some(1), Some(false));
+    assert!(
+        engine
+            .apply(Epoch(0), &vec![(good, 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn intermediate_pair_terms_cancel_before_visible_narrowing() {
+    let (l, r) = schemas();
+    let p = join(role(&l, true), &r);
+    let rows: Vec<_> = (1..=3)
+        .map(|id| left(&l, id, Some(2), Some(true)))
+        .collect();
+    let y = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+    let mut e = JoinEngine::new(
+        &p,
+        Limits {
+            input_rows: 32,
+            state_rows: 128,
+            output_rows: 32,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    assert!(
+        e.apply(Epoch(0), &vec![], &vec![(y.clone(), i64::MAX)])
+            .unwrap()
+            .is_empty()
+    );
+    let insert = rows.iter().map(|row| (row.clone(), i64::MAX)).collect();
+    assert!(
+        e.apply(Epoch(1), &insert, &vec![(y.clone(), -i64::MAX)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![], &vec![(y.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(2));
+    assert!(e.apply(Epoch(2), &vec![], &vec![]).unwrap().is_empty());
+    let remove = rows.into_iter().map(|row| (row, -i64::MAX)).collect();
+    assert!(e.apply(Epoch(3), &remove, &vec![]).unwrap().is_empty());
+}
+
+#[test]
+fn both_physical_sources_validate_before_a_lossy_role_overflow() {
+    for lossy_left in [false, true] {
+        let (l, r) = schemas();
+        let bad_role = role(&l, false);
+        let other = Plan::source(RelationId(2), r.clone());
+        let p = if lossy_left {
+            Plan::inner_join(bad_role, other, vec![(FieldId(11), FieldId(21))]).unwrap()
+        } else {
+            Plan::inner_join(other, bad_role, vec![(FieldId(21), FieldId(11))]).unwrap()
+        };
+        let mut e = JoinEngine::new(
+            &p,
+            Limits {
+                input_rows: 32,
+                state_rows: 128,
+                output_rows: 32,
+                bytes: 10_000_000,
+                work: 100_000_000,
+            },
+        )
+        .unwrap();
+        let bad = left(&l, 12, Some(i64::MAX), Some(false));
+        let absent = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+        let (a, b) = if lossy_left {
+            (vec![(bad.clone(), 1)], vec![(absent.clone(), -1)])
+        } else {
+            (vec![(absent.clone(), -1)], vec![(bad.clone(), 1)])
+        };
+        assert_eq!(e.apply(Epoch(0), &a, &b), Err(Error::InvalidMultiplicity));
+        assert_eq!(e.epoch(), Epoch(0));
+        let (a, b) = if lossy_left {
+            (vec![(bad.clone(), 1)], vec![])
+        } else {
+            (vec![], vec![(bad, 1)])
+        };
+        assert_eq!(e.apply(Epoch(0), &a, &b), Err(Error::Overflow));
+        assert_eq!(e.epoch(), Epoch(0));
+        let good = left(&l, 12, Some(0), Some(false));
+        let (a, b) = if lossy_left {
+            (vec![(good, 1)], vec![(absent, 1)])
+        } else {
+            (vec![(absent, 1)], vec![(good, 1)])
+        };
+        assert!(e.apply(Epoch(0), &a, &b).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn same_key_excluded_rows_fixed_history_work_admission() {
+    let (l, r) = schemas();
+    let p = join(role(&l, true), &r);
+    let mut minimum = Vec::new();
+    for count in [1usize, 10, 100] {
+        let fits = |work| {
+            let limits = Limits {
+                input_rows: 32,
+                state_rows: 512,
+                output_rows: 32,
+                bytes: 20_000_000,
+                work,
+            };
+            let Ok(mut e) = JoinEngine::new(&p, limits) else {
+                return false;
+            };
+            for n in 0..count {
+                if e.apply(
+                    Epoch(n as u64),
+                    &vec![(left(&l, 1000 + n as i64, Some(i64::MAX), Some(false)), 1)],
+                    &vec![],
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
+            let a = left(&l, 1, Some(2), Some(true));
+            let y = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+            let expected = Row::new(
+                p.schema(),
+                vec![Value::BigInt(7), Value::BigInt(3), Value::BigInt(7)],
+            )
+            .unwrap();
+            e.apply(Epoch(count as u64), &vec![(a, 1)], &vec![(y, 1)])
+                .is_ok_and(|d| d == [(expected, 1)])
+        };
+        let (mut low, mut high) = (0, 100_000_000);
+        assert!(fits(high));
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if fits(mid) { high = mid } else { low = mid }
+        }
+        minimum.push(high);
+    }
+    eprintln!("same-key excluded rows, full-history work minima: {minimum:?}");
+    assert_eq!(minimum[0], minimum[1]);
+    assert_eq!(minimum[1], minimum[2]);
+}
+
+#[test]
+fn fixed_limits_preserve_source_and_output_across_rejection_and_retry() {
+    let (l, r) = schemas();
+    let p = join(role(&l, true), &r);
+    let a = left(&l, 1, Some(2), Some(true));
+    let b = left(&l, 2, Some(2), Some(true));
+    let y = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+    let big: Vec<_> = (0..16)
+        .map(|i| (left(&l, 100 + i, Some(i + 10), Some(true)), 1))
+        .collect();
+    let small = vec![(b.clone(), 1)];
+    let seed_l = vec![(a.clone(), 1)];
+    let seed_r = vec![(y.clone(), 1)];
+    let empty = vec![];
+    for kind in 0..4 {
+        let bounds = |n| {
+            let mut lim = Limits {
+                input_rows: 32,
+                state_rows: 128,
+                output_rows: 32,
+                bytes: 20_000_000,
+                work: 100_000_000,
+            };
+            match kind {
+                0 => lim.work = n,
+                1 => lim.bytes = n,
+                2 => lim.state_rows = n,
+                _ => lim.output_rows = n,
+            };
+            lim
+        };
+        let fits = |n| {
+            let Ok(mut e) = JoinEngine::new(&p, bounds(n)) else {
+                return false;
+            };
+            e.apply(Epoch(0), &seed_l, &seed_r).is_ok()
+                && e.apply(Epoch(1), &small, &empty).is_ok()
+                && e.apply(Epoch(2), &vec![(b.clone(), -1)], &empty).is_ok()
+                && e.apply(Epoch(3), &vec![(a.clone(), -1)], &empty).is_ok()
+        };
+        let mut low = 0;
+        let mut high = [100_000_000, 20_000_000, 128, 32][kind];
+        assert!(fits(high));
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if fits(mid) { high = mid } else { low = mid }
+        }
+        let mut e = JoinEngine::new(&p, bounds(high)).unwrap();
+        let mut clean = JoinEngine::new(&p, bounds(high)).unwrap();
+        assert_eq!(
+            e.apply(Epoch(0), &seed_l, &seed_r).unwrap(),
+            clean.apply(Epoch(0), &seed_l, &seed_r).unwrap()
+        );
+        let err = [
+            Error::WorkLimit,
+            Error::ByteLimit,
+            Error::StateLimit,
+            Error::OutputLimit,
+        ][kind]
+            .clone();
+        assert_eq!(e.apply(Epoch(1), &big, &empty), Err(err));
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(
+            e.apply(Epoch(1), &small, &empty).unwrap(),
+            clean.apply(Epoch(1), &small, &empty).unwrap()
+        );
+        assert_eq!(
+            e.apply(Epoch(2), &vec![(big[15].0.clone(), -1)], &empty),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(e.epoch(), Epoch(2));
+        assert_eq!(
+            e.apply(Epoch(2), &vec![(b.clone(), -1)], &empty).unwrap(),
+            clean
+                .apply(Epoch(2), &vec![(b.clone(), -1)], &empty)
+                .unwrap()
+        );
+        assert_eq!(
+            e.apply(Epoch(3), &vec![(a.clone(), -1)], &empty).unwrap(),
+            clean
+                .apply(Epoch(3), &vec![(a.clone(), -1)], &empty)
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn canceled_invisible_join_row_does_not_evaluate_outer_projection() {
+    let (l, r) = schemas();
+    let joined = join(role(&l, true), &r);
+    let p = Plan::project(
+        joined,
+        vec![Projection {
+            id: FieldId(31),
+            name: "overflow".into(),
+            expr: Expr::Add(Box::new(Expr::Column(FieldId(11))), Box::new(lit(i64::MAX))),
+        }],
+    )
+    .unwrap();
+    let a = left(&l, 1, Some(2), Some(true));
+    let y = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+    let mut e = JoinEngine::new(
+        &p,
+        Limits {
+            input_rows: 32,
+            state_rows: 128,
+            output_rows: 32,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    assert!(
+        e.apply(Epoch(0), &vec![], &vec![(y.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), vec![]),
+                (RelationId(2), vec![(y.clone(), 1)])
+            ]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::new()
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), vec![(a.clone(), 1)]),
+                (RelationId(2), vec![])
+            ]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::new()
+    );
+    assert!(
+        e.apply(Epoch(1), &vec![(a, 1)], &vec![(y, -1)])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn mask_order_preserves_established_visible_state_and_retry() {
+    let (l, r) = schemas();
+    let p = join(role(&l, true), &r);
+    let good = left(&l, 1, Some(2), Some(true));
+    let bad = left(&l, 2, Some(i64::MAX), Some(true));
+    let hidden = left(&l, 3, Some(i64::MAX), Some(false));
+    let y = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+    let expected = Row::new(
+        p.schema(),
+        vec![Value::BigInt(7), Value::BigInt(3), Value::BigInt(7)],
+    )
+    .unwrap();
+    let mut e = JoinEngine::new(
+        &p,
+        Limits {
+            input_rows: 32,
+            state_rows: 128,
+            output_rows: 32,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(good.clone(), 1)], &vec![(y, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(bad, 1)], &vec![]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(
+        e.apply(Epoch(1), &vec![(hidden, 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(good, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
     );
 }
