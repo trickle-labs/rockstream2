@@ -435,7 +435,10 @@ fn bind_aggregate(
         })
         .count();
     // Keep the established paired join lowering and its exact field IDs.
-    let legacy_pair = if !direct_source && functions == 2 {
+    let legacy_pair = if !direct_source
+        && functions == 2
+        && matches!(plan.node(), Node::InnerJoin { .. })
+    {
         let mut count_star = false;
         let mut sum = false;
         for item in projection {
@@ -464,7 +467,8 @@ fn bind_aggregate(
         || (!direct_source
             && functions >= 2
             && !legacy_pair
-            && matches!(plan.node(), Node::InnerJoin { .. }))
+            && (matches!(plan.node(), Node::InnerJoin { .. })
+                || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))))
     {
         let upper = group_ids
             .len()
