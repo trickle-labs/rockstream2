@@ -87,7 +87,7 @@ fn filtered_join_mixes_avg_and_integer_sum_with_retry() {
     ];
     let a = right(1, 1, 1, -3);
     let b = right(1, 2, 2, 7);
-    let masked = vec![
+    let masked = [
         (right(2, i64::MAX, 9, 999), 1),
         (right(3, i64::MAX, 9, 999), 1),
     ];
