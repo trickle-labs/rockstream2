@@ -644,6 +644,58 @@ mod tests {
                 bag,
                 BTreeMap::from([(first.clone(), 4), (second.clone(), 4)])
             );
+            if n == 10 {
+                for case in 0..4 {
+                    let mut retry = UnionJoinEngine::new(&plan, bounds).unwrap();
+                    retry
+                        .apply_sources(
+                            Epoch(0),
+                            &[(RelationId(1), &excluded), (RelationId(2), &seed)],
+                        )
+                        .unwrap();
+                    let prior = retry.output().to_vec();
+                    let expected = match case {
+                        0 => {
+                            retry.limits.work = e.last_work - 1;
+                            Error::WorkLimit
+                        }
+                        1 => {
+                            retry.limits.bytes = e.last_bytes - 1;
+                            Error::ByteLimit
+                        }
+                        2 => {
+                            retry.limits.state_rows =
+                                retry.sources.iter().map(|s| s.store.rows).sum::<usize>()
+                                    + retry.roles.iter().map(|r| r.store.rows).sum::<usize>()
+                                    + retry.result.len();
+                            Error::StateLimit
+                        }
+                        _ => {
+                            retry.limits.output_rows = 1;
+                            Error::OutputLimit
+                        }
+                    };
+                    assert_eq!(
+                        retry.apply_sources(
+                            Epoch(1),
+                            &[(RelationId(1), &change_l), (RelationId(2), &change_r)]
+                        ),
+                        Err(expected)
+                    );
+                    assert_eq!(retry.epoch(), Epoch(1));
+                    assert_eq!(retry.output(), prior);
+                    retry.limits = bounds;
+                    assert_eq!(
+                        retry
+                            .apply_sources(
+                                Epoch(1),
+                                &[(RelationId(1), &change_l), (RelationId(2), &change_r)]
+                            )
+                            .unwrap(),
+                        &[(first.clone(), 3), (second.clone(), 4)]
+                    );
+                }
+            }
         }
         eprintln!("complete epoch work with 1/10/100 excluded same-key rows: {measured:?}");
         assert_eq!(measured[0], measured[1]);
