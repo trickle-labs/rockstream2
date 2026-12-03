@@ -412,7 +412,10 @@ fn narrow_output_limit_rolls_back_both_aggregate_engines() {
             sum_delta[0].0.values(),
             &[Value::BigInt(1), Value::BigInt(1)]
         );
-        let avg_delta = ae.apply(Epoch(1), RelationId(1), &vec![(a, -1)]).unwrap();
+        let sum_actual = sum_delta.to_vec();
+        let avg_delta = ae
+            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+            .unwrap();
         let (r, w) = avg_delta.iter().next().unwrap();
         assert_eq!(w, -1);
         let [Value::BigInt(1), Value::Numeric(n)] = r.values() else {
@@ -420,6 +423,31 @@ fn narrow_output_limit_rolls_back_both_aggregate_engines() {
         };
         assert_eq!(n.to_string(), "1.00000000000000000000");
         assert_eq!(n.scale(), 20);
+        let avg_actual = avg_delta
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        let mut clean_sum = SumEngine::new(&sum, lim).unwrap();
+        clean_sum
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        assert_eq!(
+            sum_actual,
+            clean_sum
+                .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+                .unwrap()
+        );
+        let mut clean_avg = AvgEngine::new(&avg, lim).unwrap();
+        clean_avg
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        let expected = clean_avg
+            .apply(Epoch(1), RelationId(1), &vec![(a, -1)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(avg_actual, expected);
     }
 }
 
@@ -456,6 +484,234 @@ fn all_null_support_above_i64_stays_null_and_drains() {
             ae.apply(Epoch(1), RelationId(1), &remove)
                 .unwrap()
                 .is_empty()
+        );
+    }
+}
+
+#[test]
+fn calibrated_work_and_byte_limits_preserve_narrow_sum_and_avg_state() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        for avg in [false, true] {
+            for work in [false, true] {
+                let s = schema(ty);
+                let sql = if avg {
+                    "SELECT AVG(v) FROM t"
+                } else {
+                    "SELECT SUM(v) FROM t"
+                };
+                let p = bind(sql, "t", RelationId(1), s.clone()).unwrap();
+                let a = row(&s, ty, 1, 1);
+                let large: Vec<_> = (10..20).map(|i| (row(&s, ty, 2, i), 1)).collect();
+                let high = if work { 1_000_000_000 } else { 100_000_000 };
+                let lim = |n| {
+                    let mut l = limits();
+                    if work {
+                        l.work = n;
+                    } else {
+                        l.bytes = n;
+                    }
+                    l
+                };
+                let trial = |n| {
+                    if avg {
+                        let Ok(mut e) = AvgEngine::new(&p, lim(n)) else {
+                            return false;
+                        };
+                        if e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        e.apply(Epoch(1), RelationId(1), &large).is_ok()
+                    } else {
+                        let Ok(mut e) = SumEngine::new(&p, lim(n)) else {
+                            return false;
+                        };
+                        if e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                            .is_err()
+                        {
+                            return false;
+                        }
+                        e.apply(Epoch(1), RelationId(1), &large).is_ok()
+                    }
+                };
+                assert!(trial(high));
+                let (mut low, mut hi) = (0, high);
+                while low + 1 < hi {
+                    let mid = low + (hi - low) / 2;
+                    if trial(mid) { hi = mid } else { low = mid }
+                }
+                eprintln!("{ty:?} avg={avg} work={work}: fail={low} pass={hi}");
+                if avg {
+                    let mut e = AvgEngine::new(&p, lim(low)).unwrap();
+                    e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                        .unwrap();
+                    let before = e
+                        .output()
+                        .iter()
+                        .map(|(r, w)| (r.to_owned(), w))
+                        .collect::<Vec<_>>();
+                    let failure = e.apply(Epoch(1), RelationId(1), &large);
+                    assert!(
+                        matches!(failure, Err(Error::WorkLimit)) && work
+                            || matches!(failure, Err(Error::ByteLimit)) && !work
+                    );
+                    assert_eq!(e.epoch(), Epoch(1));
+                    assert_eq!(
+                        e.output()
+                            .iter()
+                            .map(|(r, w)| (r.to_owned(), w))
+                            .collect::<Vec<_>>(),
+                        before
+                    );
+                    assert!(matches!(
+                        e.apply(Epoch(1), RelationId(1), &vec![(large[0].0.clone(), -1)]),
+                        Err(Error::InvalidMultiplicity)
+                    ));
+                    let actual = e
+                        .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+                        .unwrap()
+                        .iter()
+                        .map(|(r, w)| (r.to_owned(), w))
+                        .collect::<Vec<_>>();
+                    let mut clean = AvgEngine::new(&p, lim(low)).unwrap();
+                    clean
+                        .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                        .unwrap();
+                    let expected = clean
+                        .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+                        .unwrap()
+                        .iter()
+                        .map(|(r, w)| (r.to_owned(), w))
+                        .collect::<Vec<_>>();
+                    assert_eq!(actual, expected);
+                } else {
+                    let mut e = SumEngine::new(&p, lim(low)).unwrap();
+                    e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                        .unwrap();
+                    let before = e.output().to_vec();
+                    assert_eq!(
+                        e.apply(Epoch(1), RelationId(1), &large),
+                        Err(if work {
+                            Error::WorkLimit
+                        } else {
+                            Error::ByteLimit
+                        })
+                    );
+                    assert_eq!(e.epoch(), Epoch(1));
+                    assert_eq!(e.output(), before);
+                    assert_eq!(
+                        e.apply(Epoch(1), RelationId(1), &vec![(large[0].0.clone(), -1)]),
+                        Err(Error::InvalidMultiplicity)
+                    );
+                    let actual = e
+                        .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+                        .unwrap()
+                        .to_vec();
+                    let mut clean = SumEngine::new(&p, lim(low)).unwrap();
+                    clean
+                        .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                        .unwrap();
+                    assert_eq!(
+                        actual,
+                        clean
+                            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+                            .unwrap()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn narrow_state_limit_preserves_seed_and_replays() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let s = schema(ty);
+        let sum = bind(
+            "SELECT tag, SUM(v) FROM t GROUP BY tag",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let avg = bind(
+            "SELECT tag, AVG(v) FROM t GROUP BY tag",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let a = row(&s, ty, 1, 1);
+        let rejected = row(&s, ty, 2, 2);
+        let mut lim = limits();
+        lim.state_rows = 2;
+        let mut se = SumEngine::new(&sum, lim).unwrap();
+        let mut ae = AvgEngine::new(&avg, lim).unwrap();
+        se.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        ae.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        let before = se.output().to_vec();
+        let avg_before = ae
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            se.apply(Epoch(1), RelationId(1), &vec![(rejected.clone(), 1)]),
+            Err(Error::StateLimit)
+        );
+        assert!(matches!(
+            ae.apply(Epoch(1), RelationId(1), &vec![(rejected.clone(), 1)]),
+            Err(Error::StateLimit)
+        ));
+        assert_eq!(se.output(), before);
+        assert_eq!(
+            ae.output()
+                .iter()
+                .map(|(r, w)| (r.to_owned(), w))
+                .collect::<Vec<_>>(),
+            avg_before
+        );
+        assert_eq!(se.epoch(), Epoch(1));
+        assert_eq!(ae.epoch(), Epoch(1));
+        assert_eq!(
+            se.apply(Epoch(1), RelationId(1), &vec![(rejected.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert!(matches!(
+            ae.apply(Epoch(1), RelationId(1), &vec![(rejected, -1)]),
+            Err(Error::InvalidMultiplicity)
+        ));
+        let sd = se
+            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+            .unwrap()
+            .to_vec();
+        let ad = ae
+            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        let mut cs = SumEngine::new(&sum, lim).unwrap();
+        let mut ca = AvgEngine::new(&avg, lim).unwrap();
+        cs.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        ca.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap();
+        assert_eq!(
+            sd,
+            cs.apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+                .unwrap()
+        );
+        assert_eq!(
+            ad,
+            ca.apply(Epoch(1), RelationId(1), &vec![(a, -1)])
+                .unwrap()
+                .iter()
+                .map(|(r, w)| (r.to_owned(), w))
+                .collect::<Vec<_>>()
         );
     }
 }
