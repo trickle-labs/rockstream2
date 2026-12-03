@@ -264,3 +264,38 @@ fn derived_join_respects_catalog_and_parser_limits() {
         Err(BindError::ResourceLimit)
     );
 }
+
+#[test]
+fn derived_join_composes_with_narrow_key_and_projection() {
+    for (ty, value) in [
+        (LogicalType::SmallInt, Value::SmallInt(i16::MIN)),
+        (LogicalType::Integer, Value::Integer(i32::MIN)),
+    ] {
+        let s = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: ty,
+            nullable: true,
+        }])
+        .unwrap();
+        let plan = bind_join(
+            "SELECT COUNT(t.x) FROM (SELECT r.n AS x FROM lefts l JOIN rights r ON l.n = r.n) t",
+            &relations(&s),
+        )
+        .unwrap();
+        let out = |n| Row::new(plan.schema(), vec![Value::BigInt(n)]).unwrap();
+        let row = Row::new(&s, vec![value]).unwrap();
+        let null = Row::new(&s, vec![Value::Null]).unwrap();
+        let mut engine = JoinCountEngine::new(&plan, limits()).unwrap();
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(row.clone(), 2), (null.clone(), 1)],
+                    &vec![(row, 2), (null, 1)]
+                )
+                .unwrap(),
+            &[(out(0), -1), (out(4), 1)]
+        );
+    }
+}
