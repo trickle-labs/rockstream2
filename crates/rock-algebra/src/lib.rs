@@ -184,6 +184,11 @@ pub enum AggregateSlot {
         id: FieldId,
         name: String,
     },
+    CountExpr {
+        expr: Box<Expr>,
+        id: FieldId,
+        name: String,
+    },
     SumDecimal {
         field: FieldId,
         id: FieldId,
@@ -442,6 +447,7 @@ impl Plan {
             }
         }
         let (mut retained, mut output_names) = (0usize, 0usize);
+        let mut forest_nodes = 0usize;
         retained = retained
             .checked_add(
                 input
@@ -461,7 +467,7 @@ impl Plan {
             retained = retained
                 .checked_add(std::mem::size_of::<Plan>())
                 .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
-                .and_then(|n| n.checked_add(predicate_backing(predicate, 0, &mut 0)?))
+                .and_then(|n| n.checked_add(predicate_backing(predicate, 0, &mut forest_nodes)?))
                 .ok_or(PlanError::ResourceLimit)?;
         }
         if let Node::InnerJoin { left, right, keys } = aggregate_input.node() {
@@ -536,6 +542,22 @@ impl Plan {
         }
         let mut has_avg = false;
         for (i, slot) in slots.iter().enumerate() {
+            if let AggregateSlot::CountExpr { expr, .. } = slot {
+                if !matches!(input.node(), Node::Source(_))
+                    && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
+                {
+                    return Err(PlanError::WrongExpressionType);
+                }
+                let backing = predicate_backing(expr, 0, &mut forest_nodes)
+                    .ok_or(PlanError::ResourceLimit)?;
+                retained = retained
+                    .checked_add(std::mem::size_of::<Expr>())
+                    .and_then(|n| n.checked_add(backing))
+                    .ok_or(PlanError::ResourceLimit)?;
+                if expr.descriptor(input.schema())?.0 == LogicalType::Numeric {
+                    return Err(PlanError::WrongExpressionType);
+                }
+            }
             if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
                 if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
                     && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
@@ -547,6 +569,7 @@ impl Plan {
             let (field, id, name, sum) = match slot {
                 AggregateSlot::CountStar { id, name } => (None, *id, name, false),
                 AggregateSlot::Count { field, id, name } => (Some(*field), *id, name, false),
+                AggregateSlot::CountExpr { id, name, .. } => (None, *id, name, false),
                 AggregateSlot::SumDecimal { field, id, name }
                 | AggregateSlot::AvgDecimal { field, id, name } => (Some(*field), *id, name, true),
             };
@@ -560,6 +583,7 @@ impl Plan {
                 || slots[..i].iter().any(|slot| match slot {
                     AggregateSlot::CountStar { id: prior, .. }
                     | AggregateSlot::Count { id: prior, .. }
+                    | AggregateSlot::CountExpr { id: prior, .. }
                     | AggregateSlot::SumDecimal { id: prior, .. }
                     | AggregateSlot::AvgDecimal { id: prior, .. } => *prior == id,
                 });
@@ -626,9 +650,9 @@ impl Plan {
         }
         for slot in &slots {
             let (id, name, sum) = match slot {
-                AggregateSlot::CountStar { id, name } | AggregateSlot::Count { id, name, .. } => {
-                    (*id, name, false)
-                }
+                AggregateSlot::CountStar { id, name }
+                | AggregateSlot::Count { id, name, .. }
+                | AggregateSlot::CountExpr { id, name, .. } => (*id, name, false),
                 AggregateSlot::SumDecimal { id, name, .. }
                 | AggregateSlot::AvgDecimal { id, name, .. } => (*id, name, true),
             };
@@ -2314,7 +2338,9 @@ fn evaluate_joined_ordered(
         let mut values = budget.values(slots.len())?;
         for slot in slots {
             values.push(match slot {
-                AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => Value::BigInt(0),
+                AggregateSlot::CountStar { .. }
+                | AggregateSlot::Count { .. }
+                | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                 AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. } => Value::Null,
             });
         }
@@ -2409,9 +2435,9 @@ fn evaluate_joined_ordered(
             }
             for slot in slots {
                 values.push(match slot {
-                    AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
-                        Value::BigInt(0)
-                    }
+                    AggregateSlot::CountStar { .. }
+                    | AggregateSlot::Count { .. }
+                    | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                     AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. } => {
                         Value::Null
                     }
@@ -2450,6 +2476,9 @@ fn evaluate_joined_ordered(
                 )?;
                 let value = match slot {
                     AggregateSlot::CountStar { .. } => None,
+                    AggregateSlot::CountExpr { .. } => {
+                        return Err(EvaluationError::UnsupportedPlan);
+                    }
                     AggregateSlot::Count { field, .. }
                     | AggregateSlot::SumDecimal { field, .. }
                     | AggregateSlot::AvgDecimal { field, .. } => {
@@ -2512,7 +2541,9 @@ fn evaluate_joined_ordered(
         }
         for (i, slot) in slots.iter().enumerate() {
             values.push(match slot {
-                AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => Value::BigInt(
+                AggregateSlot::CountStar { .. }
+                | AggregateSlot::Count { .. }
+                | AggregateSlot::CountExpr { .. } => Value::BigInt(
                     (if i < 3 { counts[i] } else { extra[i - 3].0 })
                         .to_i128()
                         .and_then(|n| i64::try_from(n).ok())
@@ -2998,9 +3029,9 @@ fn evaluate_node_boundary(
                 let mut values = budget.values(slots.len())?;
                 for slot in slots {
                     values.push(match slot {
-                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
-                            Value::BigInt(0)
-                        }
+                        AggregateSlot::CountStar { .. }
+                        | AggregateSlot::Count { .. }
+                        | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                         AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. } => {
                             Value::Null
                         }
@@ -3044,9 +3075,9 @@ fn evaluate_node_boundary(
                 }
                 for slot in slots {
                     values.push(match slot {
-                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
-                            Value::BigInt(0)
-                        }
+                        AggregateSlot::CountStar { .. }
+                        | AggregateSlot::Count { .. }
+                        | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                         AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. } => {
                             Value::Null
                         }
@@ -3078,27 +3109,34 @@ fn evaluate_node_boundary(
                             .ok_or(EvaluationError::Overflow)?;
                         continue;
                     }
-                    let field = match slot {
-                        AggregateSlot::Count { field, .. }
-                        | AggregateSlot::SumDecimal { field, .. }
-                        | AggregateSlot::AvgDecimal { field, .. } => field,
-                        AggregateSlot::CountStar { .. } => unreachable!(),
-                    };
-                    budget.work(
-                        input
+                    let evaluated;
+                    let value = if let AggregateSlot::CountExpr { expr, .. } = slot {
+                        evaluated = expression(expr, input.schema(), &row, budget, 0)?;
+                        &evaluated
+                    } else {
+                        let field = match slot {
+                            AggregateSlot::Count { field, .. }
+                            | AggregateSlot::SumDecimal { field, .. }
+                            | AggregateSlot::AvgDecimal { field, .. } => field,
+                            _ => unreachable!(),
+                        };
+                        budget.work(
+                            input
+                                .schema
+                                .fields()
+                                .len()
+                                .checked_add(256)
+                                .ok_or(EvaluationError::WorkLimit)?,
+                        )?;
+                        let index = input
                             .schema
                             .fields()
-                            .len()
-                            .checked_add(256)
-                            .ok_or(EvaluationError::WorkLimit)?,
-                    )?;
-                    let index = input
-                        .schema
-                        .fields()
-                        .iter()
-                        .position(|f| f.id == *field)
-                        .expect("validated slot");
-                    let value = &row.values()[index];
+                            .iter()
+                            .position(|f| f.id == *field)
+                            .expect("validated slot");
+                        &row.values()[index]
+                    };
+
                     if *value == Value::Null {
                         continue;
                     }
@@ -3153,12 +3191,12 @@ fn evaluate_node_boundary(
                 }
                 for (i, slot) in slots.iter().enumerate() {
                     values.push(match slot {
-                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
-                            Value::BigInt(
-                                i64::try_from(if i < 3 { counts[i] } else { extra[i - 3].0 })
-                                    .map_err(|_| EvaluationError::Overflow)?,
-                            )
-                        }
+                        AggregateSlot::CountStar { .. }
+                        | AggregateSlot::Count { .. }
+                        | AggregateSlot::CountExpr { .. } => Value::BigInt(
+                            i64::try_from(if i < 3 { counts[i] } else { extra[i - 3].0 })
+                                .map_err(|_| EvaluationError::Overflow)?,
+                        ),
                         AggregateSlot::SumDecimal { field, .. }
                         | AggregateSlot::AvgDecimal { field, .. } => {
                             if (if i < 3 { counts[i] } else { extra[i - 3].0 }) == 0 {

@@ -148,7 +148,6 @@ fn unsupported_multi_aggregate_syntax_stays_fenced() {
     .unwrap();
     for sql in [
         "SELECT COUNT(DISTINCT x), SUM(y) FROM t",
-        "SELECT COUNT(x+1), SUM(y) FROM t",
         "SELECT SUM(x), COUNT(*) FROM t",
         "SELECT COUNT(*) FILTER (WHERE x>1), SUM(y) FROM t",
     ] {
@@ -331,5 +330,65 @@ fn sql_group_key_drop_consolidates_equal_slot_results() {
     assert_eq!(
         e.apply(Epoch(2), RelationId(1), &vec![(b, -1)]).unwrap(),
         &[(out, -1)]
+    );
+}
+
+#[test]
+fn count_expression_with_sum_executes() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(d),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let p = bind(
+        "SELECT COUNT(x+1), SUM(y) FROM t",
+        "t",
+        RelationId(1),
+        s.clone(),
+    )
+    .unwrap();
+    let row = Row::new(
+        &s,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(d, 250).unwrap()),
+        ],
+    )
+    .unwrap();
+    let mut e = CountEngine::new(
+        &p,
+        Limits {
+            input_rows: 8,
+            state_rows: 16,
+            output_rows: 8,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let zero = Row::new(p.schema(), vec![Value::BigInt(0), Value::Null]).unwrap();
+    let one = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::Numeric(ScaledNumeric::new(250.into(), 2).unwrap()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(e.output(), &[(zero.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(row, 1)]).unwrap(),
+        &[(zero, -1), (one, 1)]
     );
 }

@@ -491,7 +491,12 @@ fn bind_aggregate(
             let bound = match unnest(expr) {
                 SqlExpr::Function(function) => {
                     let id = ids.next().ok_or(BindError::ResourceLimit)?;
-                    let arg = aggregate_argument(function, plan.schema(), resolve, false)?;
+                    let arg = aggregate_argument(
+                        function,
+                        plan.schema(),
+                        resolve,
+                        direct_source && is_count_name(function)?,
+                    )?;
                     let slot = if is_count_name(function)? {
                         match arg {
                             None => AggregateSlot::CountStar {
@@ -503,6 +508,17 @@ fn bind_aggregate(
                                 id,
                                 name: name.clone(),
                             },
+                            Some(expr)
+                                if direct_source
+                                    && (matches!(plan.node(), Node::Source(_))
+                                        || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))) =>
+                            {
+                                AggregateSlot::CountExpr {
+                                    expr: Box::new(expr),
+                                    id,
+                                    name: name.clone(),
+                                }
+                            }
                             _ => return Err(BindError::Unsupported),
                         }
                     } else if is_sum_name(function)? {
