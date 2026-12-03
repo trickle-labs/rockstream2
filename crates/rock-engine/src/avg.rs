@@ -207,13 +207,13 @@ pub(super) fn finalize(sum: i256, count: i128) -> Result<ScaledNumeric, Error> {
     ScaledNumeric::new(quotient, scale as i16).ok_or(Error::Overflow)
 }
 
-/// Direct ordered COUNT/DECIMAL AVG slots with representation-aware deltas.
+/// Direct ordered slots including DECIMAL AVG, with representation-aware deltas.
 pub struct OrderedAvgEngine<'a>(CountEngine<'a>);
 impl<'a> OrderedAvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         if !matches!(plan.node(), Node::OrderedAggregates { input, slots, .. }
             if matches!(input.node(), Node::Source(_))
-            && matches!(slots.as_slice(), [rock_algebra::AggregateSlot::Count { .. }, rock_algebra::AggregateSlot::AvgDecimal { .. }]))
+            && slots.iter().take(3).any(|s| matches!(s, rock_algebra::AggregateSlot::AvgDecimal { .. })))
         {
             return Err(Error::UnsupportedPlan);
         }

@@ -2146,9 +2146,10 @@ fn push_output(
 
 fn contains_slot_avg(plan: &Plan) -> bool {
     match plan.node() {
-        Node::OrderedAggregates { slots, .. } => {
-            matches!(slots.get(1), Some(AggregateSlot::AvgDecimal { .. }))
-        }
+        Node::OrderedAggregates { slots, .. } => slots
+            .iter()
+            .take(3)
+            .any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })),
         Node::Project { input, .. } => contains_slot_avg(input),
         _ => false,
     }
