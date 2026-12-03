@@ -412,3 +412,22 @@ fn paired_signed_maximal_replacement_is_consolidated_before_sum() {
         "922337203685477580699999999999999999990776627963145224193"
     );
 }
+
+#[test]
+fn paired_join_sum_still_rejects_key_dropping_projection() {
+    use rock_algebra::{Expr, Projection};
+    let paired = plan(true);
+    let projected = Plan::project(
+        paired,
+        vec![Projection {
+            id: FieldId(8),
+            name: "sum".into(),
+            expr: Expr::Column(FieldId(7)),
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&projected, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

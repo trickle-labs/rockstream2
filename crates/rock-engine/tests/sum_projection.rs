@@ -180,22 +180,7 @@ fn grouped_reordered_repeated_keys_preserve_nulls_and_retractions() {
     );
 }
 #[test]
-fn rejects_key_dropping_computation_filter_and_wrong_engine() {
-    let p = Plan::project(sum(false), vec![]).unwrap();
-    assert!(matches!(
-        SumEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
-    let p = projection(sum(true), &[3]);
-    assert!(matches!(
-        SumEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
-    let p = projection(sum(true), &[1]);
-    assert!(matches!(
-        SumEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+fn rejects_computation_filter_and_wrong_engine() {
     let p = projection(sum(true), &[1, 3]);
     assert!(matches!(
         CountEngine::new(&p, limits()),
@@ -317,4 +302,238 @@ fn projection_work_budget_rejection_preserves_source_and_allows_retry() {
         Err(Error::InvalidMultiplicity)
     );
     assert_eq!(projected.epoch(), Epoch(1));
+}
+
+#[test]
+fn dropped_group_keys_consolidate_sum_and_retract_atomically() {
+    let p = projection(sum(true), &[3]);
+    let mut engine = SumEngine::new(&p, limits()).unwrap();
+    let a = row(Some(1), Some(4));
+    let b = row(Some(2), Some(4));
+    let n = row(None, None);
+    let mut bag = BTreeMap::new();
+    accumulate(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 1), (n.clone(), 1)],
+            )
+            .unwrap(),
+    );
+    check(
+        &p,
+        &bag,
+        vec![(a.clone(), 1), (b.clone(), 1), (n.clone(), 1)],
+        BTreeMap::from([(out(&p, vec![num(4)]), 2), (out(&p, vec![Value::Null]), 1)]),
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(a.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    accumulate(
+        &mut bag,
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+            .unwrap(),
+    );
+    check(
+        &p,
+        &bag,
+        vec![(b.clone(), 1), (n.clone(), 1)],
+        BTreeMap::from([(out(&p, vec![num(4)]), 1), (out(&p, vec![Value::Null]), 1)]),
+    );
+    accumulate(
+        &mut bag,
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(b, -1), (n, -1)])
+            .unwrap(),
+    );
+    check(&p, &bag, vec![], BTreeMap::new());
+}
+
+#[test]
+fn dropped_sum_and_zero_columns_keep_group_multiplicity() {
+    let p = projection(sum(true), &[1]);
+    let mut engine = SumEngine::new(&p, limits()).unwrap();
+    let a = row(Some(1), Some(4));
+    let mut bag = BTreeMap::new();
+    accumulate(
+        &mut bag,
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap(),
+    );
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    check(
+        &p,
+        &bag,
+        vec![(a, 2)],
+        BTreeMap::from([(out(&p, vec![Value::BigInt(1)]), 1)]),
+    );
+    let p = Plan::project(sum(true), vec![]).unwrap();
+    let mut engine = SumEngine::new(&p, limits()).unwrap();
+    let a = row(Some(1), Some(4));
+    let b = row(Some(2), None);
+    let empty = out(&p, vec![]);
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 1)]
+            )
+            .unwrap(),
+        &[(empty.clone(), 2)]
+    );
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(a, -2), (b, -1)])
+            .unwrap(),
+        &[(empty, -2)]
+    );
+    let p = Plan::project(sum(false), vec![]).unwrap();
+    let mut engine = SumEngine::new(&p, limits()).unwrap();
+    assert_eq!(engine.output(), &[(out(&p, vec![]), 1)]);
+    assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(row(Some(1), Some(4)), 1)])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn collapsed_result_peak_rejects_before_commit_and_retries() {
+    let p = projection(sum(true), &[3]);
+    let mut bound = limits();
+    bound.state_rows = 3;
+    bound.work = 2_000_000_000;
+    let mut engine = SumEngine::new(&p, bound).unwrap();
+    let a = row(Some(1), Some(1));
+    let first = out(&p, vec![num(1)]);
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap(),
+        &[(first.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(a.clone(), 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), &[(first, 1)]);
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine.apply(Epoch(2), RelationId(1), &vec![(a, -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+}
+
+#[test]
+fn collapsed_sum_output_limit_failure_keeps_epoch_retryable() {
+    let p = projection(sum(true), &[3]);
+    let mut bound = limits();
+    bound.output_rows = 1;
+    bound.work = 2_000_000_000;
+    let mut engine = SumEngine::new(&p, bound).unwrap();
+    let a = row(Some(1), Some(1));
+    let b = row(Some(2), Some(2));
+    assert_eq!(
+        engine.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 1), (b.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(engine.output().is_empty());
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(a, 1)])
+            .unwrap(),
+        &[(out(&p, vec![num(1)]), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(b, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+}
+
+#[test]
+fn collapsed_sum_byte_and_work_failures_leave_source_uncommitted() {
+    let p = projection(sum(true), &[3]);
+    let a = row(Some(1), Some(4));
+    for is_work in [false, true] {
+        let mut lo = 1usize;
+        let mut hi = if is_work { 2_000_000_000 } else { 5_000_000 };
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let mut bound = limits();
+            if is_work {
+                bound.work = mid;
+            } else {
+                bound.bytes = mid;
+                bound.work = 2_000_000_000;
+            }
+            let ok = SumEngine::new(&p, bound).is_ok_and(|mut e| {
+                e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+                    .is_ok()
+            });
+            if ok {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        let mut bound = limits();
+        if is_work {
+            bound.work = lo - 1;
+        } else {
+            bound.bytes = lo - 1;
+            bound.work = 2_000_000_000;
+        }
+        let mut engine = SumEngine::new(&p, bound).unwrap();
+        let error = if is_work {
+            Error::WorkLimit
+        } else {
+            Error::ByteLimit
+        };
+        assert_eq!(
+            engine.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)]),
+            Err(error)
+        );
+        assert_eq!(engine.epoch(), Epoch(0));
+        assert!(engine.output().is_empty());
+        assert!(
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            engine.apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
 }
