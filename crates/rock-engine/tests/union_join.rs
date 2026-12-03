@@ -34,6 +34,154 @@ fn project(source: Plan, fields: &[(u64, u64)]) -> Plan {
 }
 
 #[test]
+fn fixed_public_limits_reject_then_retry_and_retract() {
+    let l = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt, false),
+        field(2, "id", LogicalType::BigInt, false),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![field(3, "k", LogicalType::BigInt, false)]).unwrap();
+    let branch = project(Plan::source(RelationId(1), l.clone()), &[(10, 1), (11, 2)]);
+    let plan = Plan::inner_join(
+        Plan::union_all(branch.clone(), branch).unwrap(),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(10), FieldId(3))],
+    )
+    .unwrap();
+    let lr = |id| Row::new(&l, vec![Value::BigInt(7), Value::BigInt(id)]).unwrap();
+    let rr = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+    let result = Row::new(
+        plan.schema(),
+        vec![Value::BigInt(7), Value::BigInt(0), Value::BigInt(7)],
+    )
+    .unwrap();
+    let seed_l = vec![(lr(0), 1)];
+    let seed_r = vec![(rr, 1)];
+    let small = vec![(lr(0), 1)];
+    let retract = vec![(lr(0), -2)];
+    let large: Vec<_> = (1..=8).map(|id| (lr(id), 1)).collect();
+    let empty = vec![];
+    let baseline = limits();
+    for kind in 0..4 {
+        let make_bounds = |value| {
+            let mut b = baseline;
+            match kind {
+                0 => b.work = value,
+                1 => b.bytes = value,
+                2 => b.state_rows = value,
+                _ => b.output_rows = value,
+            }
+            b
+        };
+        let passes = |value| {
+            let Ok(mut e) = UnionJoinEngine::new(&plan, make_bounds(value)) else {
+                return false;
+            };
+            e.apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &seed_l), (RelationId(2), &seed_r)],
+            )
+            .is_ok()
+                && e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &small), (RelationId(2), &empty)],
+                )
+                .is_ok()
+                && e.apply_sources(
+                    Epoch(2),
+                    &[(RelationId(1), &retract), (RelationId(2), &empty)],
+                )
+                .is_ok()
+        };
+        let (mut low, mut high) = (
+            0,
+            match kind {
+                0 => baseline.work,
+                1 => baseline.bytes,
+                2 => baseline.state_rows,
+                _ => baseline.output_rows,
+            },
+        );
+        assert!(passes(high));
+        while low < high {
+            let mid = low + (high - low) / 2;
+            if passes(mid) {
+                high = mid;
+            } else {
+                low = mid + 1;
+            }
+        }
+        let bounds = make_bounds(low);
+        eprintln!("fixed-limit case {kind}: minimum successful limit {low}");
+        let mut e = UnionJoinEngine::new(&plan, bounds).unwrap();
+        assert_eq!(
+            e.apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &seed_l), (RelationId(2), &seed_r)]
+            )
+            .unwrap(),
+            &[(result.clone(), 2)]
+        );
+        let expected_error = match kind {
+            0 => Error::WorkLimit,
+            1 => Error::ByteLimit,
+            2 => Error::StateLimit,
+            _ => Error::OutputLimit,
+        };
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &large), (RelationId(2), &empty)]
+            ),
+            Err(expected_error)
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), &[(result.clone(), 2)]);
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &small), (RelationId(2), &empty)]
+            )
+            .unwrap(),
+            &[(result.clone(), 2)]
+        );
+        assert_eq!(
+            e.apply_sources(
+                Epoch(2),
+                &[(RelationId(1), &retract), (RelationId(2), &empty)]
+            )
+            .unwrap(),
+            &[(result.clone(), -4)]
+        );
+        let mut clean = UnionJoinEngine::new(&plan, bounds).unwrap();
+        clean
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &seed_l), (RelationId(2), &seed_r)],
+            )
+            .unwrap();
+        assert_eq!(
+            clean
+                .apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &small), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            &[(result.clone(), 2)]
+        );
+        assert_eq!(
+            clean
+                .apply_sources(
+                    Epoch(2),
+                    &[(RelationId(1), &retract), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            &[(result.clone(), -4)]
+        );
+    }
+}
+
+#[test]
 fn wide_signed_cross_terms_cancel_between_empty_cuts() {
     let left = Schema::new(vec![
         field(1, "k", LogicalType::BigInt, false),
