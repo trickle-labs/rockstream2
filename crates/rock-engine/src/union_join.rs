@@ -149,6 +149,10 @@ impl<'a> UnionJoinEngine<'a> {
                 return Err(Error::UnsupportedPlan);
             }
             if let Some((index, existing)) = sources.iter().enumerate().find(|(_, s)| s.id == id) {
+                // Charge field traversal before measuring backing; its capacity
+                // bounds the bytes examined by structural schema equality.
+                budget.work(schema.fields().len())?;
+                budget.work(schema.allocated_bytes().ok_or(Error::WorkLimit)?)?;
                 if existing.schema != schema {
                     return Err(Error::UnsupportedPlan);
                 }
@@ -527,6 +531,85 @@ mod tests {
             data_type: ty,
             nullable: false,
         }
+    }
+    #[test]
+    fn repeated_source_schema_comparison_charges_long_names() {
+        let plan = |length: usize| {
+            let schema = Schema::new(vec![Field {
+                id: FieldId(1),
+                name: format!("{}z", "a".repeat(length)),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            }])
+            .unwrap();
+            let source = Plan::source(RelationId(1), schema);
+            let union = Plan::union_all(source.clone(), source.clone()).unwrap();
+            let right = Plan::project(
+                source,
+                vec![Projection {
+                    id: FieldId(2),
+                    name: "k".into(),
+                    expr: Expr::Column(FieldId(1)),
+                }],
+            )
+            .unwrap();
+            Plan::inner_join(union, right, vec![(FieldId(1), FieldId(2))]).unwrap()
+        };
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 64,
+            output_rows: 8,
+            bytes: 4_000_000,
+            work: 1_000_000,
+        };
+        let minimum = |p: &Plan| {
+            let (mut lo, mut hi) = (0, limits.work);
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if UnionJoinEngine::new(
+                    p,
+                    Limits {
+                        work: mid,
+                        ..limits
+                    },
+                )
+                .is_ok()
+                {
+                    hi = mid;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            lo
+        };
+        let short = plan(0);
+        let long = plan(4096);
+        let short_work = minimum(&short);
+        let long_work = minimum(&long);
+        assert!(
+            long_work >= short_work + 8192,
+            "short={short_work}, long={long_work}"
+        );
+        assert!(
+            UnionJoinEngine::new(
+                &short,
+                Limits {
+                    work: short_work + 4096,
+                    ..limits
+                }
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            UnionJoinEngine::new(
+                &long,
+                Limits {
+                    work: short_work + 4096,
+                    ..limits
+                }
+            ),
+            Err(Error::WorkLimit)
+        ));
     }
     #[test]
     fn complete_epoch_ignores_excluded_same_key_rows_for_work() {
