@@ -275,7 +275,7 @@ impl Plan {
     }
 
     pub fn filter(input: Self, predicate: Expr) -> Result<Self, PlanError> {
-        if matches!(input.node(), Node::OrderedAggregates { slots, .. } if slots.iter().take(3).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })))
+        if matches!(input.node(), Node::OrderedAggregates { slots, .. } if slots.iter().take(4).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })))
         {
             return Err(PlanError::WrongExpressionType);
         }
@@ -296,7 +296,7 @@ impl Plan {
     }
 
     pub fn project(input: Self, expressions: Vec<Projection>) -> Result<Self, PlanError> {
-        if matches!(input.node(), Node::OrderedAggregates { slots, .. } if slots.iter().take(3).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })))
+        if matches!(input.node(), Node::OrderedAggregates { slots, .. } if slots.iter().take(4).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })))
         {
             return Err(PlanError::WrongExpressionType);
         }
@@ -540,7 +540,7 @@ impl Plan {
         }
         for (i, slot) in slots.iter().enumerate() {
             if matches!(slot, AggregateSlot::AvgDecimal { .. })
-                && (!matches!(input.node(), Node::Source(_)) || slots.len() > 3)
+                && (!matches!(input.node(), Node::Source(_)) || slots.len() > 4)
             {
                 return Err(PlanError::WrongExpressionType);
             }
@@ -2862,7 +2862,7 @@ fn evaluate_representations_inner(
             Node::OrderedAggregates { slots, .. }
                 if slots
                     .iter()
-                    .take(3)
+                    .take(4)
                     .any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })) =>
             {
                 let rows = evaluate_node_boundary(plan, sources, budget, depth + 1, true)?;
@@ -2956,7 +2956,7 @@ fn evaluate_node_boundary(
         && !representation_boundary
         && (matches!(plan.node, Node::AvgDecimal { .. })
             || matches!(plan.node(), Node::OrderedAggregates { slots, .. }
-                if slots.iter().take(3).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. }))))
+                if slots.iter().take(4).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. }))))
     {
         return Err(EvaluationError::UnsupportedPlan);
     }

@@ -213,7 +213,7 @@ impl<'a> OrderedAvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         if !matches!(plan.node(), Node::OrderedAggregates { input, slots, .. }
             if matches!(input.node(), Node::Source(_))
-            && slots.iter().take(3).any(|s| matches!(s, rock_algebra::AggregateSlot::AvgDecimal { .. })))
+            && slots.iter().take(4).any(|s| matches!(s, rock_algebra::AggregateSlot::AvgDecimal { .. })))
         {
             return Err(Error::UnsupportedPlan);
         }

@@ -12,7 +12,7 @@ fn add(bag: &mut BTreeMap<AvgRow, i64>, changes: AvgChanges<'_>) {
     bag.retain(|_, w| *w != 0);
 }
 #[test]
-fn three_ordered_slots_independent_support_scale_and_retry() {
+fn ordered_slots_independent_support_scale_and_retry() {
     let d = DecimalType::new(8, 0).unwrap();
     let field = |id, ty| Field {
         id: FieldId(id),
@@ -52,8 +52,29 @@ fn three_ordered_slots_independent_support_scale_and_retry() {
         bytes: 100_000_000,
         work: 1_000_000_000,
     };
+    let five = (0..5)
+        .map(|i| {
+            if i == 4 {
+                AggregateSlot::AvgDecimal {
+                    field: FieldId(3),
+                    id: FieldId(5 + i),
+                    name: format!("a{i}"),
+                }
+            } else {
+                AggregateSlot::Count {
+                    field: FieldId(2),
+                    id: FieldId(5 + i),
+                    name: format!("n{i}"),
+                }
+            }
+        })
+        .collect();
+    assert!(
+        Plan::ordered_aggregates(Plan::source(RelationId(1), schema.clone()), vec![], five)
+            .is_err()
+    );
     for grouped in [false, true] {
-        for variant in 0..3 {
+        for variant in 0..5 {
             let avg = |field, id| AggregateSlot::AvgDecimal {
                 field: FieldId(field),
                 id: FieldId(id),
@@ -67,7 +88,9 @@ fn three_ordered_slots_independent_support_scale_and_retry() {
             let slots = match variant {
                 0 => vec![avg(3, 5), count(6), avg(4, 7)],
                 1 => vec![avg(4, 5), count(6), avg(3, 7)],
-                _ => vec![avg(3, 5), avg(3, 6), count(7)],
+                2 => vec![avg(3, 5), avg(3, 6), count(7)],
+                3 => vec![count(5), avg(4, 6), count(7), avg(3, 8)],
+                _ => vec![count(5), count(6), count(7), avg(3, 8)],
             };
             let plan = Plan::ordered_aggregates(
                 Plan::source(RelationId(1), schema.clone()),
@@ -102,7 +125,14 @@ fn three_ordered_slots_independent_support_scale_and_retry() {
                             "9.0000000000000000".into(),
                         ],
                         1 => vec!["9.0000000000000000".into(), "1".into(), expected_a.into()],
-                        _ => vec![expected_a.into(), expected_a.into(), "1".into()],
+                        2 => vec![expected_a.into(), expected_a.into(), "1".into()],
+                        3 => vec![
+                            "1".into(),
+                            "9.0000000000000000".into(),
+                            "1".into(),
+                            expected_a.into(),
+                        ],
+                        _ => vec!["1".into(), "1".into(), "1".into(), expected_a.into()],
                     };
                     let strings = fields
                         .iter()
@@ -153,7 +183,11 @@ fn three_ordered_slots_independent_support_scale_and_retry() {
                 .iter()
                 .map(|(r, w)| {
                     let fields = &r.values()[usize::from(grouped)..];
-                    let index = if variant == 1 { 2 } else { 0 };
+                    let index = match variant {
+                        1 => 2,
+                        3 | 4 => 3,
+                        _ => 0,
+                    };
                     let Value::Numeric(v) = &fields[index] else {
                         panic!()
                     };
