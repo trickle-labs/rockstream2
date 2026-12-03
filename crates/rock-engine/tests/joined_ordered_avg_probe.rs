@@ -258,7 +258,25 @@ fn projected_scale_collisions_keep_representation() {
         refs(),
     )
     .unwrap();
-    assert_eq!(reference.len(), 2);
+    let render_reference =
+        |reference: &std::collections::BTreeMap<rock_algebra::RepresentationRow, i64>| {
+            reference
+                .iter()
+                .map(|(r, w)| {
+                    let [Value::Numeric(v)] = r.values() else {
+                        panic!()
+                    };
+                    ((v.to_string(), v.scale()), *w)
+                })
+                .collect::<BTreeMap<_, _>>()
+        };
+    assert_eq!(
+        render_reference(&reference),
+        BTreeMap::from([
+            (("1.00010000000000000000".into(), 20), 1),
+            (("1.0001000000000000".into(), 16), 1)
+        ])
+    );
     for (r, w) in e
         .apply(Epoch(1), &vec![(a.clone(), k - 1)], &vec![])
         .unwrap()
@@ -279,8 +297,10 @@ fn projected_scale_collisions_keep_representation() {
         refs(),
     )
     .unwrap();
-    assert_eq!(reference.len(), 1);
-    assert_eq!(*reference.first_key_value().unwrap().1, 2);
+    assert_eq!(
+        render_reference(&reference),
+        BTreeMap::from([(("1.0001000000000000".into(), 16), 2)])
+    );
 }
 
 #[test]
@@ -456,6 +476,7 @@ fn simultaneous_wide_cross_terms_cancel_and_invalid_sources_retry() {
         )
         .unwrap();
     assert_eq!(out.len(), 2);
+    assert!(out.iter().any(|(r,w)| w == 1 && matches!(r.values(),[Value::BigInt(0),Value::Numeric(v)] if v.scale()==20 && v.to_string()=="1.00000000000000000000")));
     let before = e
         .output()
         .iter()
@@ -512,6 +533,11 @@ fn simultaneous_wide_cross_terms_cancel_and_invalid_sources_retry() {
         .apply(Epoch(2), &vec![(a, -i64::MAX)], &vec![(b, -1)])
         .unwrap();
     assert_eq!(out.len(), 2);
+    assert!(out.iter().any(|(r,w)| w == -1 && matches!(r.values(),[Value::BigInt(0),Value::Numeric(v)] if v.scale()==20 && v.to_string()=="1.00000000000000000000")));
+    assert!(
+        out.iter()
+            .any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(0), Value::Null]))
+    );
 }
 
 #[test]
@@ -658,8 +684,20 @@ fn joined_avg_slot_limits_preserve_both_sources() {
     let mut e = JoinAvgEngine::new(&p, lim).unwrap();
     e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
         .unwrap();
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
     assert_eq!(e.apply(Epoch(1), &dl, &dr), Err(Error::StateLimit));
     assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
     assert_eq!(
         e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
         Err(Error::InvalidMultiplicity)
@@ -668,12 +706,26 @@ fn joined_avg_slot_limits_preserve_both_sources() {
         e.apply(Epoch(1), &vec![], &vec![(dr[0].0.clone(), -1)]),
         Err(Error::InvalidMultiplicity)
     );
+    let retry = e
+        .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+        .unwrap()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    let mut clean = JoinAvgEngine::new(&p, lim).unwrap();
+    clean
+        .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+        .unwrap();
     assert_eq!(
-        e.apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+        retry,
+        clean
+            .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
             .unwrap()
-            .len(),
-        1
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>()
     );
+    assert_eq!(retry.len(), 1);
     let mut lim = limits();
     lim.output_rows = 1;
     let mut e = JoinAvgEngine::new(&p, lim).unwrap();
@@ -687,6 +739,11 @@ fn joined_avg_slot_limits_preserve_both_sources() {
         ],
     )
     .unwrap();
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
     assert_eq!(
         e.apply(
             Epoch(1),
@@ -697,6 +754,13 @@ fn joined_avg_slot_limits_preserve_both_sources() {
     );
     assert_eq!(e.epoch(), Epoch(1));
     assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
         e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
         Err(Error::InvalidMultiplicity)
     );
@@ -704,12 +768,26 @@ fn joined_avg_slot_limits_preserve_both_sources() {
         e.apply(Epoch(1), &vec![], &vec![(replacement, -1)]),
         Err(Error::InvalidMultiplicity)
     );
+    let retry = e
+        .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+        .unwrap()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    let mut clean = JoinAvgEngine::new(&p, lim).unwrap();
+    clean
+        .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+        .unwrap();
     assert_eq!(
-        e.apply(Epoch(1), &vec![(a, -1)], &vec![(b, -1)])
+        retry,
+        clean
+            .apply(Epoch(1), &vec![(a, -1)], &vec![(b, -1)])
             .unwrap()
-            .len(),
-        1
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>()
     );
+    assert_eq!(retry.len(), 1);
 }
 
 #[test]
@@ -781,4 +859,67 @@ fn joined_avg_slots_keep_shape_and_numeric_fences() {
     )
     .unwrap();
     assert!(Plan::ordered_aggregates(filtered, vec![], slots()).is_err());
+}
+
+#[test]
+fn lossy_computed_and_union_roles_remain_fenced() {
+    use rock_algebra::{Expr, Projection};
+    let d = DecimalType::new(8, 0).unwrap();
+    let l = Schema::new(vec![f(1, LogicalType::BigInt), f(2, LogicalType::BigInt)]).unwrap();
+    let r = Schema::new(vec![
+        f(3, LogicalType::BigInt),
+        f(4, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let source = || Plan::source(RelationId(1), l.clone());
+    let right = || Plan::source(RelationId(3), r.clone());
+    let col = |id, field| Projection {
+        id: FieldId(id),
+        name: format!("p{id}"),
+        expr: Expr::Column(FieldId(field)),
+    };
+    let slots = || {
+        vec![AggregateSlot::AvgDecimal {
+            field: FieldId(4),
+            id: FieldId(9),
+            name: "a".into(),
+        }]
+    };
+    let lossy = Plan::project(source(), vec![col(5, 1)]).unwrap();
+    let join = Plan::inner_join(lossy, right(), vec![(FieldId(5), FieldId(3))]).unwrap();
+    assert!(Plan::ordered_aggregates(join, vec![], slots()).is_err());
+    let computed = Plan::project(
+        source(),
+        vec![
+            col(1, 1),
+            col(2, 2),
+            Projection {
+                id: FieldId(5),
+                name: "computed".into(),
+                expr: Expr::Greater(
+                    Box::new(Expr::Column(FieldId(2))),
+                    Box::new(Expr::Literal {
+                        value: Value::BigInt(0),
+                        data_type: LogicalType::BigInt,
+                    }),
+                ),
+            },
+        ],
+    )
+    .unwrap();
+    let bool_schema = Schema::new(vec![
+        f(6, LogicalType::Boolean),
+        f(4, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let computed_join = Plan::inner_join(
+        computed,
+        Plan::source(RelationId(3), bool_schema),
+        vec![(FieldId(5), FieldId(6))],
+    )
+    .unwrap();
+    assert!(Plan::ordered_aggregates(computed_join, vec![], slots()).is_err());
+    let union = Plan::union_all(source(), Plan::source(RelationId(2), l)).unwrap();
+    let join = Plan::inner_join(union, right(), vec![(FieldId(1), FieldId(3))]).unwrap();
+    assert!(Plan::ordered_aggregates(join, vec![], slots()).is_err());
 }
