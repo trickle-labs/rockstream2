@@ -172,6 +172,25 @@ pub struct Projection {
     pub expr: Expr,
 }
 
+/// A bounded direct-source aggregate slot. Slots retain their declared order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AggregateSlot {
+    CountStar {
+        id: FieldId,
+        name: String,
+    },
+    Count {
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    },
+    SumDecimal {
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
     schema: Schema,
@@ -224,6 +243,11 @@ pub enum Node {
         input: Box<Plan>,
         groups: Vec<FieldId>,
         field: FieldId,
+    },
+    OrderedAggregates {
+        input: Box<Plan>,
+        groups: Vec<FieldId>,
+        slots: Vec<AggregateSlot>,
     },
     InnerJoin {
         left: Box<Plan>,
@@ -349,6 +373,248 @@ impl Plan {
                 input: Box::new(input),
                 groups,
                 expr,
+            },
+        })
+    }
+
+    /// Experimental bounded ordered aggregates over a source or one source filter.
+    pub fn ordered_aggregates(
+        input: Self,
+        groups: Vec<FieldId>,
+        slots: Vec<AggregateSlot>,
+    ) -> Result<Self, PlanError> {
+        const MAX_ITEMS: usize = 4096;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
+        let source_input = matches!(input.node(), Node::Source(_))
+            || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
+            || matches!(input.node(), Node::InnerJoin { left, right, .. }
+                if matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b));
+        if !source_input || slots.is_empty() || slots.len() > 3 {
+            return Err(PlanError::WrongExpressionType);
+        }
+        if input.depth >= 128 || groups.len() > MAX_ITEMS || input.schema.fields().len() > MAX_ITEMS
+        {
+            return Err(PlanError::ResourceLimit);
+        }
+        fn predicate_backing(expr: &Expr, depth: usize, nodes: &mut usize) -> Option<usize> {
+            *nodes = nodes.checked_add(1)?;
+            if depth >= 256 || *nodes > 4096 {
+                return None;
+            }
+            match expr {
+                Expr::Literal { value, .. } => value.allocated_bytes(),
+                Expr::Column(_) | Expr::CastDecimal { .. } => Some(0),
+                Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
+                    let left = predicate_backing(left, depth + 1, nodes)?;
+                    let right = predicate_backing(right, depth + 1, nodes)?;
+                    (2usize.checked_mul(std::mem::size_of::<Expr>())?)
+                        .checked_add(left)?
+                        .checked_add(right)
+                }
+            }
+        }
+        let (mut retained, mut output_names) = (0usize, 0usize);
+        retained = retained
+            .checked_add(
+                input
+                    .schema
+                    .allocated_bytes()
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        retained = retained
+            .checked_add(std::mem::size_of::<Plan>())
+            .ok_or(PlanError::ResourceLimit)?;
+        if let Node::Filter {
+            input: source,
+            predicate,
+        } = input.node()
+        {
+            retained = retained
+                .checked_add(std::mem::size_of::<Plan>())
+                .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
+                .and_then(|n| n.checked_add(predicate_backing(predicate, 0, &mut 0)?))
+                .ok_or(PlanError::ResourceLimit)?;
+        }
+        if let Node::InnerJoin { left, right, keys } = input.node() {
+            retained = retained
+                .checked_add(2 * std::mem::size_of::<Plan>())
+                .and_then(|n| n.checked_add(left.schema.allocated_bytes()?))
+                .and_then(|n| n.checked_add(right.schema.allocated_bytes()?))
+                .and_then(|n| {
+                    n.checked_add(
+                        keys.capacity()
+                            .checked_mul(std::mem::size_of::<(FieldId, FieldId)>())?,
+                    )
+                })
+                .ok_or(PlanError::ResourceLimit)?;
+            for role in [left.as_ref(), right.as_ref()] {
+                if let Node::Project {
+                    input: source,
+                    expressions,
+                } = role.node()
+                {
+                    retained = retained
+                        .checked_add(std::mem::size_of::<Plan>())
+                        .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
+                        .and_then(|n| {
+                            n.checked_add(
+                                expressions
+                                    .capacity()
+                                    .checked_mul(std::mem::size_of::<Projection>())?,
+                            )
+                        })
+                        .and_then(|n| {
+                            expressions
+                                .iter()
+                                .try_fold(n, |n, p| n.checked_add(p.name.capacity()))
+                        })
+                        .ok_or(PlanError::ResourceLimit)?;
+                }
+            }
+        }
+        retained = retained
+            .checked_add(
+                groups
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<FieldId>())
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        retained = retained
+            .checked_add(
+                slots
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<AggregateSlot>())
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        for (i, id) in groups.iter().enumerate() {
+            if groups[..i].contains(id) {
+                return Err(PlanError::DuplicateOutput(*id));
+            }
+            let field = input
+                .schema
+                .fields()
+                .iter()
+                .find(|f| f.id == *id)
+                .ok_or(PlanError::UnknownField(*id))?;
+            if field.data_type == LogicalType::Numeric {
+                return Err(PlanError::WrongExpressionType);
+            }
+            output_names = output_names
+                .checked_add(field.name.len())
+                .ok_or(PlanError::ResourceLimit)?;
+        }
+        for (i, slot) in slots.iter().enumerate() {
+            let (field, id, name, sum) = match slot {
+                AggregateSlot::CountStar { id, name } => (None, *id, name, false),
+                AggregateSlot::Count { field, id, name } => (Some(*field), *id, name, false),
+                AggregateSlot::SumDecimal { field, id, name } => (Some(*field), *id, name, true),
+            };
+            retained = retained
+                .checked_add(name.capacity())
+                .ok_or(PlanError::ResourceLimit)?;
+            output_names = output_names
+                .checked_add(name.len())
+                .ok_or(PlanError::ResourceLimit)?;
+            let duplicate = groups.contains(&id)
+                || slots[..i].iter().any(|slot| match slot {
+                    AggregateSlot::CountStar { id: prior, .. }
+                    | AggregateSlot::Count { id: prior, .. }
+                    | AggregateSlot::SumDecimal { id: prior, .. } => *prior == id,
+                });
+            if duplicate {
+                return Err(PlanError::DuplicateOutput(id));
+            }
+            if let Some(field) = field {
+                let descriptor = Expr::Column(field).descriptor(input.schema())?.0;
+                if descriptor == LogicalType::Numeric
+                    || (sum && !matches!(descriptor, LogicalType::Decimal(_)))
+                {
+                    return Err(PlanError::WrongExpressionType);
+                }
+            }
+        }
+        let output_count = groups
+            .len()
+            .checked_add(slots.len())
+            .ok_or(PlanError::ResourceLimit)?;
+        let preflight = retained
+            .checked_add(output_names)
+            .and_then(|n| n.checked_add(output_count.checked_mul(std::mem::size_of::<Field>())?))
+            .ok_or(PlanError::ResourceLimit)?;
+        if preflight > MAX_BYTES {
+            return Err(PlanError::ResourceLimit);
+        }
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(output_count)
+            .map_err(|_| PlanError::ResourceLimit)?;
+        let mut actual = retained
+            .checked_add(
+                fields
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Field>())
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        if actual > MAX_BYTES {
+            return Err(PlanError::ResourceLimit);
+        }
+        let mut copy_name = |name: &str| -> Result<String, PlanError> {
+            let mut copy = String::new();
+            copy.try_reserve_exact(name.len())
+                .map_err(|_| PlanError::ResourceLimit)?;
+            actual = actual
+                .checked_add(copy.capacity())
+                .ok_or(PlanError::ResourceLimit)?;
+            if actual > MAX_BYTES {
+                return Err(PlanError::ResourceLimit);
+            }
+            copy.push_str(name);
+            Ok(copy)
+        };
+        for id in &groups {
+            let field = input
+                .schema
+                .fields()
+                .iter()
+                .find(|f| f.id == *id)
+                .expect("validated group");
+            fields.push(Field {
+                id: *id,
+                name: copy_name(&field.name)?,
+                data_type: field.data_type,
+                nullable: field.nullable,
+            });
+        }
+        for slot in &slots {
+            let (id, name, sum) = match slot {
+                AggregateSlot::CountStar { id, name } | AggregateSlot::Count { id, name, .. } => {
+                    (*id, name, false)
+                }
+                AggregateSlot::SumDecimal { id, name, .. } => (*id, name, true),
+            };
+            fields.push(Field {
+                id,
+                name: copy_name(name)?,
+                data_type: if sum {
+                    LogicalType::Numeric
+                } else {
+                    LogicalType::BigInt
+                },
+                nullable: sum,
+            });
+        }
+        let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
+        Ok(Self {
+            schema,
+            depth: input.depth + 1,
+            node: Node::OrderedAggregates {
+                input: Box::new(input),
+                groups,
+                slots,
             },
         })
     }
@@ -797,6 +1063,7 @@ fn validate_binary_inputs(
             | Node::SumBigInt { input, .. }
             | Node::SumDecimal { input, .. }
             | Node::CountSumDecimal { input, .. }
+            | Node::OrderedAggregates { input, .. }
             | Node::AvgBigInt { input, .. }
             | Node::AvgDecimal { input, .. } => pending.push((input, depth + 1)),
             Node::InnerJoin { left, right, .. } | Node::UnionAll { left, right } => {
@@ -1890,6 +2157,234 @@ mod wide_sum_materialization_tests {
     }
 }
 
+// Independent snapshot Cartesian evaluation; never materialize a narrowed join bag.
+fn evaluate_joined_ordered(
+    plan: &Plan,
+    join: &Plan,
+    groups: &[FieldId],
+    slots: &[AggregateSlot],
+    sources: &Sources,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<SnapshotBag, EvaluationError> {
+    if depth >= 128 {
+        return Err(EvaluationError::WorkLimit);
+    }
+    let Node::InnerJoin { left, right, keys } = join.node() else {
+        return Err(EvaluationError::UnsupportedPlan);
+    };
+    if !matches!((left.node(), right.node()), (Node::Source(a), Node::Source(b)) if a != b) {
+        return Err(EvaluationError::UnsupportedPlan);
+    }
+    let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
+    let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
+    type State = ([NumericInteger; 3], [WideInteger; 3]);
+    // Logical payload allowance: four whole State values cover `empty`, the
+    // entry argument, an entry/output copy and return-value overlap; eight
+    // WideInteger values cover operands, product, accumulator and checked
+    // arithmetic temporaries. Tree nodes and row buffers are charged separately.
+    // This is not a bound on compiler-generated stack or allocator overhead.
+    budget.bytes(4 * std::mem::size_of::<State>() + 8 * std::mem::size_of::<WideInteger>())?;
+    let empty = ([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3]);
+    let mut grouped = BTreeMap::<Row, State>::new();
+    if groups.is_empty() {
+        budget.work(
+            slots
+                .len()
+                .checked_add(1)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        let mut values = budget.values(slots.len())?;
+        for slot in slots {
+            values.push(match slot {
+                AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => Value::BigInt(0),
+                AggregateSlot::SumDecimal { .. } => Value::Null,
+            });
+        }
+        let row = Row::new(plan.schema(), values).expect("validated output");
+        let bytes = budget.row_bytes(&row)?;
+        budget.entry(0, bytes, &row)?;
+        budget.bytes(16 * std::mem::size_of::<State>())?;
+        grouped.insert(row, empty);
+    }
+    budget.work(left_rows.len())?;
+    for (l, lw) in &left_rows {
+        for (r, rw) in &right_rows {
+            let left_bytes = budget.row_bytes(l)?;
+            let right_bytes = budget.row_bytes(r)?;
+            let work = left_bytes
+                .checked_add(right_bytes)
+                .and_then(|n| n.checked_add(left.schema().fields().len()))
+                .and_then(|n| n.checked_add(right.schema().fields().len()))
+                .and_then(|n| n.checked_add(1))
+                .and_then(|n| n.checked_mul(keys.len().checked_add(1)?))
+                .ok_or(EvaluationError::WorkLimit)?;
+            budget.work(work)?;
+            let matches = keys.iter().all(|(a, b)| {
+                let li = left
+                    .schema()
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *a)
+                    .expect("validated key");
+                let ri = right
+                    .schema()
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *b)
+                    .expect("validated key");
+                let x = &l.values()[li];
+                let y = &r.values()[ri];
+                *x != Value::Null && *y != Value::Null && x == y
+            });
+            if !matches {
+                continue;
+            }
+            let weight = i128::from(lw.to_i64().expect("validated source weight"))
+                * i128::from(rw.to_i64().expect("validated source weight"));
+            let value_at = |index: usize| {
+                if index < l.values().len() {
+                    &l.values()[index]
+                } else {
+                    &r.values()[index - l.values().len()]
+                }
+            };
+            let width = groups
+                .len()
+                .checked_add(slots.len())
+                .ok_or(EvaluationError::WorkLimit)?;
+            budget.work(
+                width
+                    .checked_mul(3)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(EvaluationError::WorkLimit)?,
+            )?;
+            let mut values = budget.values(width)?;
+            for id in groups {
+                budget.work(join.schema().fields().len())?;
+                let index = join
+                    .schema()
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *id)
+                    .expect("validated group");
+                values.push(budget.clone_value(value_at(index))?);
+            }
+            for slot in slots {
+                values.push(match slot {
+                    AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                        Value::BigInt(0)
+                    }
+                    AggregateSlot::SumDecimal { .. } => Value::Null,
+                });
+            }
+            let key = Row::new(plan.schema(), values).expect("validated output");
+            let bytes = budget.row_bytes(&key)?;
+            budget.entry(grouped.len(), bytes, &key)?;
+            budget.bytes(16 * std::mem::size_of::<State>())?;
+            let state = grouped.entry(key).or_insert(empty);
+            for (i, slot) in slots.iter().enumerate() {
+                // Pinned crypto-bigint 0.7.11 uses schoolbook multiplication
+                // below 16 limbs. The 384x128-bit case has at most 12x4
+                // multiply-adds and 12 carry/overflow iterations on 32-bit;
+                // 64-bit has half as many limbs. Allow 16 primitive operations
+                // per multiply-add (768), 32 per carry/overflow (384), four
+                // 12-limb compare/add/sub/copy passes at 16 each (768), eight
+                // count limbs at 16 (128), and 512 scalar/selection operations:
+                // 2560 total, below 4096. Final conversion is charged separately.
+                budget.work(
+                    join.schema()
+                        .fields()
+                        .len()
+                        .checked_add(4096)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                let value = match slot {
+                    AggregateSlot::CountStar { .. } => None,
+                    AggregateSlot::Count { field, .. }
+                    | AggregateSlot::SumDecimal { field, .. } => {
+                        let index = join
+                            .schema()
+                            .fields()
+                            .iter()
+                            .position(|f| f.id == *field)
+                            .expect("validated slot");
+                        Some(value_at(index))
+                    }
+                };
+                if value == Some(&Value::Null) {
+                    continue;
+                }
+                state.0[i] = state.0[i]
+                    .checked_add(NumericInteger::from(weight))
+                    .ok_or(EvaluationError::Overflow)?;
+                if let AggregateSlot::SumDecimal { .. } = slot {
+                    let Some(Value::Decimal(v)) = value else {
+                        unreachable!("validated decimal")
+                    };
+                    let term = WideInteger::from_i128(v.coefficient())
+                        .checked_mul_i128(weight)
+                        .ok_or(EvaluationError::Overflow)?;
+                    state.1[i] = state.1[i]
+                        .checked_add(term)
+                        .ok_or(EvaluationError::Overflow)?;
+                }
+            }
+        }
+    }
+    let mut output = BTreeMap::new();
+    budget.work(grouped.len())?;
+    for (key, (counts, sums)) in grouped {
+        let width = groups
+            .len()
+            .checked_add(slots.len())
+            .ok_or(EvaluationError::WorkLimit)?;
+        budget.work(
+            width
+                .checked_mul(2)
+                .and_then(|n| n.checked_add(1))
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        let mut values = budget.values(width)?;
+        for value in &key.values()[..groups.len()] {
+            values.push(budget.clone_value(value)?);
+        }
+        for (i, slot) in slots.iter().enumerate() {
+            values.push(match slot {
+                AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => Value::BigInt(
+                    counts[i]
+                        .to_i128()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or(EvaluationError::Overflow)?,
+                ),
+                AggregateSlot::SumDecimal { field, .. } => {
+                    if counts[i] == NumericInteger::ZERO {
+                        Value::Null
+                    } else {
+                        budget.work(join.schema().fields().len())?;
+                        let index = join
+                            .schema()
+                            .fields()
+                            .iter()
+                            .position(|f| f.id == *field)
+                            .expect("validated slot");
+                        let LogicalType::Decimal(ty) = join.schema().fields()[index].data_type
+                        else {
+                            unreachable!("validated decimal")
+                        };
+                        Value::Numeric(materialize_wide_sum(sums[i], ty.scale(), budget)?)
+                    }
+                }
+            });
+        }
+        let row = Row::new(plan.schema(), values).expect("validated output");
+        let bytes = budget.row_bytes(&row)?;
+        budget.snapshot_entry(output.len(), bytes, &row)?;
+        output.insert(row, Weight::from_u64(1, budget)?);
+    }
+    Ok(output)
+}
+
 // A joined SUM consumes complete source bags directly: intermediate join row
 // multiplicity may exceed i64 even when the final aggregate is representable.
 fn evaluate_join_sum(
@@ -2278,6 +2773,201 @@ fn evaluate_node_boundary(
         return Err(EvaluationError::UnsupportedPlan);
     }
     match &plan.node {
+        Node::OrderedAggregates {
+            input,
+            groups,
+            slots,
+        } => {
+            if matches!(input.node(), Node::InnerJoin { .. }) {
+                return evaluate_joined_ordered(
+                    plan,
+                    input,
+                    groups,
+                    slots,
+                    sources,
+                    budget,
+                    depth + 1,
+                );
+            }
+            // Snapshot reference enumerates physical rows independently of the
+            // incremental prepared-group kernel.
+            let rows = evaluate_node(input, sources, budget, depth + 1)?;
+            let mut grouped: BTreeMap<Row, ([i128; 3], [NumericInteger; 3])> = BTreeMap::new();
+            if groups.is_empty() {
+                budget.work(
+                    slots
+                        .len()
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                let mut values = budget.values(slots.len())?;
+                for slot in slots {
+                    values.push(match slot {
+                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                            Value::BigInt(0)
+                        }
+                        AggregateSlot::SumDecimal { .. } => Value::Null,
+                    });
+                }
+                let key = Row::new(&plan.schema, values).expect("validated aggregate schema");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(0, bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<([i128; 3], [NumericInteger; 3])>())?;
+                grouped.insert(key, ([0; 3], [NumericInteger::ZERO; 3]));
+            }
+            budget.work(rows.len())?;
+            for (row, weight) in rows {
+                let width = groups
+                    .len()
+                    .checked_add(slots.len())
+                    .ok_or(EvaluationError::WorkLimit)?;
+                budget.work(
+                    width
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                let weight = weight.to_i64().ok_or(EvaluationError::Overflow)?;
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(slots.len())
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for id in groups {
+                    budget.work(input.schema.fields().len())?;
+                    let i = input
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *id)
+                        .expect("validated group");
+                    values.push(budget.clone_value(&row.values()[i])?);
+                }
+                for slot in slots {
+                    values.push(match slot {
+                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                            Value::BigInt(0)
+                        }
+                        AggregateSlot::SumDecimal { .. } => Value::Null,
+                    });
+                }
+                let key = Row::new(&plan.schema, values).expect("validated aggregate key");
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(grouped.len(), bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<([i128; 3], [NumericInteger; 3])>())?;
+                let state = grouped
+                    .entry(key)
+                    .or_insert(([0; 3], [NumericInteger::ZERO; 3]));
+                budget.work(slots.len())?;
+                for (i, slot) in slots.iter().enumerate() {
+                    if matches!(slot, AggregateSlot::CountStar { .. }) {
+                        budget.work(1)?;
+                        state.0[i] = state.0[i]
+                            .checked_add(i128::from(weight))
+                            .ok_or(EvaluationError::Overflow)?;
+                        continue;
+                    }
+                    let field = match slot {
+                        AggregateSlot::Count { field, .. }
+                        | AggregateSlot::SumDecimal { field, .. } => field,
+                        AggregateSlot::CountStar { .. } => unreachable!(),
+                    };
+                    budget.work(
+                        input
+                            .schema
+                            .fields()
+                            .len()
+                            .checked_add(256)
+                            .ok_or(EvaluationError::WorkLimit)?,
+                    )?;
+                    let index = input
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *field)
+                        .expect("validated slot");
+                    let value = &row.values()[index];
+                    if *value == Value::Null {
+                        continue;
+                    }
+                    state.0[i] = state.0[i]
+                        .checked_add(i128::from(weight))
+                        .ok_or(EvaluationError::Overflow)?;
+                    if let AggregateSlot::SumDecimal { .. } = slot {
+                        let Value::Decimal(value) = value else {
+                            unreachable!("validated decimal slot")
+                        };
+                        let term = NumericInteger::from(value.coefficient())
+                            .checked_mul(NumericInteger::from(weight))
+                            .ok_or(EvaluationError::Overflow)?;
+                        state.1[i] = state.1[i]
+                            .checked_add(term)
+                            .ok_or(EvaluationError::Overflow)?;
+                    }
+                }
+            }
+            let mut output = BTreeMap::new();
+            budget.work(grouped.len())?;
+            for (key, (counts, sums)) in grouped {
+                let width = groups
+                    .len()
+                    .checked_add(slots.len())
+                    .ok_or(EvaluationError::WorkLimit)?;
+                budget.work(
+                    width
+                        .checked_mul(2)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(slots.len())
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for value in &key.values()[..groups.len()] {
+                    values.push(budget.clone_value(value)?);
+                }
+                for (i, slot) in slots.iter().enumerate() {
+                    values.push(match slot {
+                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                            Value::BigInt(
+                                i64::try_from(counts[i]).map_err(|_| EvaluationError::Overflow)?,
+                            )
+                        }
+                        AggregateSlot::SumDecimal { field, .. } => {
+                            if counts[i] == 0 {
+                                Value::Null
+                            } else {
+                                budget.work(input.schema.fields().len())?;
+                                let index = input
+                                    .schema
+                                    .fields()
+                                    .iter()
+                                    .position(|f| f.id == *field)
+                                    .expect("validated slot");
+                                let LogicalType::Decimal(ty) =
+                                    input.schema.fields()[index].data_type
+                                else {
+                                    unreachable!()
+                                };
+                                Value::Numeric(
+                                    ScaledNumeric::new(sums[i], ty.scale())
+                                        .expect("validated decimal scale"),
+                                )
+                            }
+                        }
+                    });
+                }
+                let row = Row::new(&plan.schema, values).expect("validated aggregate output");
+                let bytes = budget.row_bytes(&row)?;
+                budget.snapshot_entry(output.len(), bytes, &row)?;
+                output.insert(row, Weight::from_u64(1, budget)?);
+            }
+            Ok(output)
+        }
         Node::Source(id) => {
             let rows = sources.get(id).ok_or(EvaluationError::MissingSource(*id))?;
             for (row, count) in rows {

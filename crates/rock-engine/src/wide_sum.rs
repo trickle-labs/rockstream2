@@ -18,6 +18,38 @@ impl Wide {
         negative: false,
         words: [0; 6],
     };
+    pub(crate) fn from_i256(value: arrow_buffer::i256) -> Option<Self> {
+        let negative = value < arrow_buffer::i256::ZERO;
+        let magnitude = if negative {
+            value.checked_neg()?
+        } else {
+            value
+        };
+        let bytes = magnitude.to_le_bytes();
+        let mut words = [0u64; 6];
+        for (word, chunk) in words.iter_mut().zip(bytes.as_chunks::<8>().0) {
+            *word = u64::from_le_bytes(*chunk);
+        }
+        Some(Self { negative, words })
+    }
+    pub(crate) fn to_i256(self) -> Option<arrow_buffer::i256> {
+        if self.words[4..].iter().any(|w| *w != 0) {
+            return None;
+        }
+        let mut bytes = [0u8; 32];
+        for (chunk, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip(self.words) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        let magnitude = arrow_buffer::i256::from_le_bytes(bytes);
+        if magnitude < arrow_buffer::i256::ZERO {
+            return None;
+        }
+        if self.negative {
+            magnitude.checked_neg()
+        } else {
+            Some(magnitude)
+        }
+    }
     pub(crate) fn product(a: i128, b: i128) -> Self {
         let neg = (a < 0) ^ (b < 0);
         let (a, b) = (a.unsigned_abs(), b.unsigned_abs());
@@ -112,6 +144,18 @@ impl Wide {
 #[cfg(test)]
 mod tests {
     use super::Wide;
+    #[test]
+    fn checked_compact_roundtrip_and_overflow() {
+        use arrow_buffer::i256;
+        for value in [i256::ZERO, i256::ONE, -i256::ONE, i256::MAX, -i256::MAX] {
+            assert_eq!(Wide::from_i256(value).unwrap().to_i256(), Some(value));
+        }
+        assert_eq!(Wide::from_i256(i256::MIN), None);
+        let term = Wide::product(i128::MAX, i128::MAX);
+        let overflow = term.add(term).unwrap().add(term).unwrap();
+        assert_eq!(overflow.to_i256(), None);
+    }
+
     #[test]
     fn checked_i64_boundaries() {
         assert_eq!(Wide::ZERO.to_i64(), Some(0));

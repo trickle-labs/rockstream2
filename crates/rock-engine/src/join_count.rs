@@ -51,6 +51,7 @@ impl<'a> JoinCountEngine<'a> {
         };
         let input = match count_plan.node() {
             Node::Count { input, .. }
+            | Node::OrderedAggregates { input, .. }
             | Node::CountSumDecimal { input, .. }
             | Node::SumDecimal { input, .. }
             | Node::SumBigInt { input, .. } => input,
@@ -60,6 +61,7 @@ impl<'a> JoinCountEngine<'a> {
         if matches!(
             count_plan.node(),
             Node::CountSumDecimal { .. }
+                | Node::OrderedAggregates { .. }
                 | Node::SumDecimal { .. }
                 | Node::SumBigInt { .. }
                 | Node::AvgDecimal { .. }
@@ -83,6 +85,7 @@ impl<'a> JoinCountEngine<'a> {
             || (matches!(
                 count_plan.node(),
                 Node::CountSumDecimal { .. }
+                    | Node::OrderedAggregates { .. }
                     | Node::SumDecimal { .. }
                     | Node::SumBigInt { .. }
                     | Node::AvgDecimal { .. }

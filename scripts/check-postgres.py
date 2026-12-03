@@ -1627,3 +1627,6 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-staged-union-count-sq
 
 # Original SQL same-descriptor DECIMAL cast equality and independent controls.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-decimal-cast-equality-sql.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL ordered aggregate slots, complete cuts and binding controls.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-multi-postgres.py')], cwd=root, check=True, env=os.environ)
