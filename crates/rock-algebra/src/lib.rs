@@ -838,6 +838,20 @@ fn positional_source_id(side: &Plan) -> Option<RelationId> {
     }
 }
 
+// The old joined SUM cases are bare sources or full-width positional aliases.
+// On a validated SUM plan, any other role shape is newly admitted and needs
+// physical-source preflight before fallible role evaluation.
+fn simple_sum_source(plan: &Plan) -> bool {
+    match plan.node() {
+        Node::Source(_) => true,
+        Node::Project { input, expressions } => {
+            matches!(input.node(), Node::Source(_))
+                && expressions.len() == input.schema().fields().len()
+        }
+        _ => false,
+    }
+}
+
 // Filters and projections that retain the complete physical prefix preserve
 // each source row's identity, even when later fields are appended or dropped.
 fn source_prefix(plan: &Plan, depth: usize) -> Option<(RelationId, usize)> {
@@ -1895,6 +1909,17 @@ fn evaluate_join_sum(
     let Node::InnerJoin { left, right, keys } = input.node() else {
         unreachable!()
     };
+    // Newly admitted transformed SUM roles validate both physical snapshots
+    // before evaluating either role's fallible expressions. Reuse the existing
+    // source evaluator and charge its complete work and backing cumulatively.
+    if matches!(plan.node(), Node::SumDecimal { .. })
+        && (!simple_sum_source(left) || !simple_sum_source(right))
+    {
+        let left_source = linear_source(left, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
+        let right_source = linear_source(right, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
+        drop(evaluate_node(left_source, sources, budget, depth + 1)?);
+        drop(evaluate_node(right_source, sources, budget, depth + 1)?);
+    }
     let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
     let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
     let mut grouped: BTreeMap<Row, (WideInteger, bool)> = BTreeMap::new();
