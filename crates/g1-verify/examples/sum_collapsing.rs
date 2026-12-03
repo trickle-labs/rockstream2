@@ -8,8 +8,9 @@ use rock_sql::bind;
 use std::collections::BTreeMap;
 
 const SQL: &str = "SELECT SUM(v) FROM items GROUP BY g";
+const EXPR_SQL: &str = "SELECT SUM(v + 1) FROM items GROUP BY g";
 
-fn cuts(decimal: bool) -> Vec<String> {
+fn cuts(decimal: bool, expr: bool) -> Vec<String> {
     let ty = DecimalType::new(8, 2).unwrap();
     let numeric = if decimal {
         LogicalType::Decimal(ty)
@@ -57,7 +58,13 @@ fn cuts(decimal: bool) -> Vec<String> {
         )
         .unwrap()
     };
-    let p = bind(SQL, "items", RelationId(1), schema.clone()).unwrap();
+    let p = bind(
+        if expr { EXPR_SQL } else { SQL },
+        "items",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
     let mut engine = SumEngine::new(
         &p,
         Limits {
@@ -142,9 +149,16 @@ fn main() {
         println!("{SQL}");
         return;
     }
-    for decimal in [false, true] {
-        for line in cuts(decimal) {
-            println!("{}:{line}", usize::from(decimal));
+    if arg.as_deref() == Some("--sql-expr") {
+        println!("{EXPR_SQL}");
+        return;
+    }
+    for (kind, (decimal, expr)) in [(false, false), (true, false), (false, true)]
+        .into_iter()
+        .enumerate()
+    {
+        for line in cuts(decimal, expr) {
+            println!("{kind}:{line}");
         }
     }
 }
@@ -153,12 +167,16 @@ mod tests {
     #[test]
     fn raw_cuts() {
         assert_eq!(
-            super::cuts(false),
+            super::cuts(false, false),
             ["0|", "1|I4:2,N:1", "2|I4:1,I5:1,N:1", "3|"]
         );
         assert_eq!(
-            super::cuts(true),
+            super::cuts(true, false),
             ["0|", "1|I4.00:2,N:1", "2|I4.00:1,I5.00:1,N:1", "3|"]
+        );
+        assert_eq!(
+            super::cuts(false, true),
+            ["0|", "1|I5:2,N:1", "2|I5:1,I6:1,N:1", "3|"]
         );
     }
 }

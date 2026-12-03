@@ -420,12 +420,12 @@ fn bind_aggregate(
                     count_arg = Some(aggregate_argument(function, plan.schema(), resolve, true)?);
                     Expr::Column(count_id)
                 } else if is_sum_name(function)? && sum_field.is_none() {
-                    let Some(Expr::Column(id)) =
-                        aggregate_argument(function, plan.schema(), resolve, false)?
+                    let Some(expr) =
+                        aggregate_argument(function, plan.schema(), resolve, direct_source)?
                     else {
                         return Err(BindError::Unsupported);
                     };
-                    sum_field = Some(id);
+                    sum_field = Some(expr);
                     Expr::Column(sum_id)
                 } else if direct_source && is_avg_name(function)? && avg_field.is_none() {
                     let Some(Expr::Column(id)) =
@@ -453,12 +453,14 @@ fn bind_aggregate(
             expr: bound,
         });
     }
-    let sum_type = sum_field.and_then(|id| {
-        plan.schema()
+    let sum_type = sum_field.as_ref().and_then(|expr| match expr {
+        Expr::Column(id) => plan
+            .schema()
             .fields()
             .iter()
-            .find(|f| f.id == id)
-            .map(|f| f.data_type)
+            .find(|f| f.id == *id)
+            .map(|f| f.data_type),
+        _ => Some(LogicalType::BigInt),
     });
     plan = match (count_arg, sum_field, avg_field, sum_type) {
         (Some(arg), None, None, _) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
@@ -479,7 +481,7 @@ fn bind_aggregate(
                 _ => return Err(BindError::Unsupported),
             }
         }
-        (None, Some(id), None, Some(LogicalType::Decimal(_))) if direct_source => {
+        (None, Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_))) if direct_source => {
             Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
         }
         (None, Some(_), None, Some(LogicalType::SmallInt | LogicalType::Integer))
@@ -487,10 +489,10 @@ fn bind_aggregate(
         {
             return Err(BindError::Unsupported);
         }
-        (None, Some(id), None, _) if direct_source => {
-            Plan::sum_bigint(plan, group_ids, id, sum_id, "sum".into())
+        (None, Some(expr), None, _) if direct_source => {
+            Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
         }
-        (Some(None), Some(id), None, Some(LogicalType::Decimal(_)))
+        (Some(None), Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_)))
             if matches!(plan.node(), Node::InnerJoin { .. }) =>
         {
             Plan::count_sum_decimal(
