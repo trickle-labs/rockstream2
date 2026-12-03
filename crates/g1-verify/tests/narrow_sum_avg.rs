@@ -82,6 +82,27 @@ fn narrow_sum_overflows_but_avg_succeeds_and_retry_is_atomic() {
             .unwrap()
             .is_empty()
         );
+        let plus = row(&s, ty, 1, 3);
+        let minus = row(&s, ty, -1, 4);
+        assert!(
+            se.apply(
+                Epoch(2),
+                RelationId(1),
+                &vec![(plus.clone(), 1), (minus.clone(), 1)]
+            )
+            .unwrap()
+            .is_empty()
+        );
+        let mut reverse = SumEngine::new(&sum, limits()).unwrap();
+        reverse
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), m)])
+            .unwrap();
+        assert!(
+            reverse
+                .apply(Epoch(1), RelationId(1), &vec![(minus, 1), (plus, 1)])
+                .unwrap()
+                .is_empty()
+        );
         let sources = Sources::from([(RelationId(1), vec![(a.clone(), m), (b.clone(), 1)])]);
         let lim = ReferenceLimits {
             rows: 1000,
@@ -101,5 +122,223 @@ fn narrow_sum_overflows_but_avg_succeeds_and_retry_is_atomic() {
         };
         assert_eq!(n.to_string(), "1.00000000000000000000");
         assert_eq!(n.scale(), 20);
+    }
+}
+
+#[test]
+fn narrow_avg_scale_only_replacement_remains_observable() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let s = schema(ty);
+        let p = bind("SELECT AVG(v) FROM t", "t", RelationId(1), s.clone()).unwrap();
+        let one = row(&s, ty, 1, 1);
+        let two = row(&s, ty, 2, 2);
+        let k = 99_999_999i64;
+        let mut e = AvgEngine::new(&p, limits()).unwrap();
+        let d = e
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(one.clone(), 9999), (two.clone(), 1)],
+            )
+            .unwrap();
+        let render = |changes: rock_engine::AvgChanges<'_>| {
+            changes
+                .iter()
+                .map(|(row, w)| {
+                    let value = match row.values() {
+                        [Value::Numeric(n)] => (n.to_string(), n.scale()),
+                        [Value::Null] => ("NULL".into(), 0),
+                        _ => panic!("AVG"),
+                    };
+                    (value, w)
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let first = render(d);
+        assert_eq!(
+            first,
+            std::collections::BTreeMap::from([
+                (("NULL".into(), 0), -1),
+                (("1.00010000000000000000".into(), 20), 1)
+            ])
+        );
+        let d = e
+            .apply(
+                Epoch(1),
+                RelationId(1),
+                &vec![(one.clone(), 9999 * (k - 1)), (two.clone(), k - 1)],
+            )
+            .unwrap();
+        assert_eq!(
+            render(d),
+            std::collections::BTreeMap::from([
+                (("1.00010000000000000000".into(), 20), -1),
+                (("1.0001000000000000".into(), 16), 1)
+            ])
+        );
+        let reference = evaluate_avg_representations(
+            &p,
+            &Sources::from([(RelationId(1), vec![(one, 9999 * k), (two, k)])]),
+            ReferenceLimits {
+                rows: 1000,
+                bytes: 10_000_000,
+                work: 1_000_000_000,
+            },
+        )
+        .unwrap();
+        let (r, w) = reference.iter().next().unwrap();
+        assert_eq!(*w, 1);
+        let [Value::Numeric(n)] = r.values() else {
+            panic!("AVG")
+        };
+        assert_eq!(
+            (n.to_string(), n.scale()),
+            ("1.0001000000000000".into(), 16)
+        );
+    }
+}
+
+#[test]
+fn negative_boundary_and_narrow_endpoints_are_checked_only_at_final_sum() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let s = schema(ty);
+        let p = bind("SELECT SUM(v) FROM t", "t", RelationId(1), s.clone()).unwrap();
+        let mut e = SumEngine::new(&p, limits()).unwrap();
+        let a = row(&s, ty, -1, 1);
+        let b = row(&s, ty, -1, 2);
+        let c = row(&s, ty, -1, 3);
+        let m = i64::MAX;
+        e.apply(Epoch(0), RelationId(1), &vec![(a, m)]).unwrap();
+        let d = e.apply(Epoch(1), RelationId(1), &vec![(b, 1)]).unwrap();
+        assert!(
+            d.iter()
+                .any(|(r, w)| r.values() == [Value::BigInt(i64::MIN)] && *w == 1)
+        );
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(2), RelationId(1), &vec![(c.clone(), 1)]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(e.output(), before);
+        assert_eq!(e.epoch(), Epoch(2));
+        assert_eq!(
+            e.apply(Epoch(2), RelationId(1), &vec![(c, -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let mut e = SumEngine::new(&p, limits()).unwrap();
+        let max = if ty == LogicalType::SmallInt {
+            i64::from(i16::MAX)
+        } else {
+            i64::from(i32::MAX)
+        };
+        let maxrow = row(&s, ty, max, 10);
+        let d = e
+            .apply(Epoch(0), RelationId(1), &vec![(maxrow, 2)])
+            .unwrap();
+        assert!(
+            d.iter()
+                .any(|(r, w)| r.values() == [Value::BigInt(2 * max)] && *w == 1)
+        );
+    }
+}
+
+#[test]
+fn reordered_narrow_group_and_dropped_group_projections() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let s = schema(ty);
+        let a = row(&s, ty, 1, 1);
+        let b = row(&s, ty, 1, 2);
+        let sources = Sources::from([(RelationId(1), vec![(a.clone(), 1), (b.clone(), 1)])]);
+        let rlim = ReferenceLimits {
+            rows: 1000,
+            bytes: 10_000_000,
+            work: 1_000_000_000,
+        };
+        let sum = bind(
+            "SELECT SUM(v), v FROM t GROUP BY v",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let mut se = SumEngine::new(&sum, limits()).unwrap();
+        let d = se
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 1)],
+            )
+            .unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].1, 1);
+        assert_eq!(d[0].0.values(), &[Value::BigInt(2), a.values()[0].clone()]);
+        let reference = evaluate(&sum, &sources, rlim).unwrap();
+        assert_eq!(reference.len(), 1);
+        assert_eq!(reference.keys().next().unwrap(), &d[0].0);
+        let avg = bind(
+            "SELECT AVG(v), v FROM t GROUP BY v",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let mut ae = AvgEngine::new(&avg, limits()).unwrap();
+        let d = ae
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 1)],
+            )
+            .unwrap();
+        let (r, w) = d.iter().next().unwrap();
+        assert_eq!(w, 1);
+        assert_eq!(r.values()[1], a.values()[0]);
+        let Value::Numeric(n) = &r.values()[0] else {
+            panic!("AVG")
+        };
+        assert_eq!(n.to_string(), "1.00000000000000000000");
+        assert_eq!(n.scale(), 20);
+        let refbag = evaluate_avg_representations(&avg, &sources, rlim).unwrap();
+        let (rr, rw) = refbag.iter().next().unwrap();
+        assert_eq!(*rw, 1);
+        assert_eq!(rr.values(), r.values());
+        let collapsed = bind(
+            "SELECT SUM(v) FROM t GROUP BY tag",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let mut ce = SumEngine::new(&collapsed, limits()).unwrap();
+        let d = ce
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![(a.clone(), 1), (b.clone(), 1)],
+            )
+            .unwrap();
+        assert_eq!(d.len(), 1);
+        assert_eq!((d[0].0.values(), d[0].1), (&[Value::BigInt(1)][..], 2));
+        let reference = evaluate(&collapsed, &sources, rlim).unwrap();
+        assert_eq!(reference.values().next(), Some(&2));
+        let collapsed_avg = bind(
+            "SELECT AVG(v) FROM t GROUP BY tag",
+            "t",
+            RelationId(1),
+            s.clone(),
+        )
+        .unwrap();
+        let mut ae = AvgEngine::new(&collapsed_avg, limits()).unwrap();
+        let d = ae
+            .apply(Epoch(0), RelationId(1), &vec![(a, 1), (b, 1)])
+            .unwrap();
+        let (r, w) = d.iter().next().unwrap();
+        assert_eq!(w, 2);
+        let [Value::Numeric(n)] = r.values() else {
+            panic!("AVG")
+        };
+        assert_eq!(n.scale(), 20);
+        let reference = evaluate_avg_representations(&collapsed_avg, &sources, rlim).unwrap();
+        assert_eq!(reference.values().next(), Some(&2));
     }
 }

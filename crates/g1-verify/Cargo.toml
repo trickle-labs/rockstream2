@@ -174,3 +174,7 @@ test = true
 [[example]]
 name = "join_bigint_sum_postgres"
 test = true
+
+[[example]]
+name = "narrow_aggregate_postgres"
+test = true
