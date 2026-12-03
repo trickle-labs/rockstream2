@@ -249,6 +249,137 @@ fn independently_specified_union_join_count_sum_cuts() {
         .unwrap(),
         &[(expected(3, 1200i64), -1)]
     );
+
+    // Fixed output ceiling rejects only after the join producer has prepared
+    // the two affected groups. Both physical inputs remain retryable.
+    let limits = Limits {
+        output_rows: 1,
+        ..limits
+    };
+    let mut tested = JoinCountEngine::new(&p, limits).unwrap();
+    let mut clean = JoinCountEngine::new(&p, limits).unwrap();
+    let make_left = |k| row(k, Value::BigInt(1), 200, Value::Boolean(true));
+    let make_right = |k| Row::new(&r, vec![Value::BigInt(k)]).unwrap();
+    let output = |k| {
+        Row::new(
+            p.schema(),
+            vec![
+                Value::BigInt(k),
+                Value::BigInt(2),
+                Value::Numeric(ScaledNumeric::new(400.into(), 2).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let seed_left = vec![(make_left(10), 1)];
+    let seed_right = vec![(make_right(10), 1)];
+    assert_eq!(
+        tested
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &seed_left), (RelationId(2), &seed_right)]
+            )
+            .unwrap(),
+        &[(output(10), 1)]
+    );
+    clean
+        .apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &seed_left), (RelationId(2), &seed_right)],
+        )
+        .unwrap();
+    let before = tested.output().to_vec();
+    let rejected_left = vec![(make_left(20), 1), (make_left(21), 1)];
+    let rejected_right = vec![(make_right(20), 1), (make_right(21), 1)];
+    assert_eq!(
+        tested.apply_sources(
+            Epoch(1),
+            &[
+                (RelationId(1), &rejected_left),
+                (RelationId(2), &rejected_right)
+            ]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(tested.epoch(), Epoch(1));
+    assert_eq!(tested.output(), before);
+    let absent_left = vec![(make_left(20), -1)];
+    let absent_right = vec![(make_right(20), -1)];
+    let empty = vec![];
+    assert_eq!(
+        tested.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &absent_left), (RelationId(2), &empty)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        tested.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &empty), (RelationId(2), &absent_right)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    let retry_left = vec![(make_left(30), 1)];
+    let retry_right = vec![(make_right(30), 1)];
+    let actual = tested
+        .apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &retry_left), (RelationId(2), &retry_right)],
+        )
+        .unwrap()
+        .to_vec();
+    assert_eq!(actual, vec![(output(30), 1)]);
+    assert_eq!(
+        actual,
+        clean
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &retry_left), (RelationId(2), &retry_right)]
+            )
+            .unwrap()
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), vec![(make_left(10), 1), (make_left(30), 1)]),
+                (
+                    RelationId(2),
+                    vec![(make_right(10), 1), (make_right(30), 1)]
+                )
+            ]),
+            refs
+        )
+        .unwrap(),
+        BTreeMap::from([(output(10), 1), (output(30), 1)])
+    );
+    let remove_left = vec![(make_left(30), -1)];
+    let remove_right = vec![(make_right(30), -1)];
+    assert_eq!(
+        tested
+            .apply_sources(
+                Epoch(2),
+                &[
+                    (RelationId(1), &remove_left),
+                    (RelationId(2), &remove_right)
+                ]
+            )
+            .unwrap(),
+        &[(output(30), -1)]
+    );
+    assert_eq!(
+        tested.output(),
+        clean
+            .apply_sources(
+                Epoch(2),
+                &[
+                    (RelationId(1), &remove_left),
+                    (RelationId(2), &remove_right)
+                ]
+            )
+            .unwrap()
+    );
 }
 
 #[test]
