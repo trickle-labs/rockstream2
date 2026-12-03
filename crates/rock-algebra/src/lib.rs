@@ -2772,12 +2772,18 @@ fn evaluate_join_sum(
     plan: &Plan,
     input: &Plan,
     groups: &[FieldId],
-    field: Option<FieldId>,
     argument: Option<&Expr>,
     sources: &Sources,
     budget: &mut Budget,
     depth: usize,
 ) -> Result<WideJoinSum, EvaluationError> {
+    let field = match plan.node() {
+        Node::SumDecimal { field, .. } | Node::AvgDecimal { field, .. } => Some(*field),
+        _ => match argument {
+            Some(Expr::Column(field)) => Some(*field),
+            _ => None,
+        },
+    };
     const _: () = assert!(usize::BITS <= 64);
     if depth >= 128 {
         return Err(EvaluationError::WorkLimit);
@@ -3763,16 +3769,8 @@ fn evaluate_node_boundary(
                 || (matches!(plan.node(), Node::SumDecimal { .. })
                     && matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))))
             {
-                let (groups_out, supports, scale) = evaluate_join_sum(
-                    plan,
-                    input,
-                    groups,
-                    field,
-                    expr,
-                    sources,
-                    budget,
-                    depth + 1,
-                )?;
+                let (groups_out, supports, scale) =
+                    evaluate_join_sum(plan, input, groups, expr, sources, budget, depth + 1)?;
                 let mut output = BTreeMap::new();
                 for (key, (sum, seen)) in groups_out {
                     let mut values = budget.values(key.values().len())?;
