@@ -212,8 +212,18 @@ fn fourth_sum_slot_preserves_wide_join_support_and_reference() {
             .unwrap(),
         &vec![(empty.clone(), -1), (out.clone(), 1)]
     );
-    let [Value::BigInt(0), Value::Numeric(first), Value::Numeric(_), Value::Numeric(last)] =
-        e.output().iter().find(|(_, weight)| *weight == 1).unwrap().0.values()
+    let [
+        Value::BigInt(0),
+        Value::Numeric(first),
+        Value::Numeric(_),
+        Value::Numeric(last),
+    ] = e
+        .output()
+        .iter()
+        .find(|(_, weight)| *weight == 1)
+        .unwrap()
+        .0
+        .values()
     else {
         panic!("expected both wide SUM slots");
     };
@@ -466,4 +476,154 @@ fn nonempty_overflow_backing_survives_budget_rejection_and_retry() {
             );
         }
     }
+}
+
+#[test]
+fn sixty_four_mixed_slots_share_complete_epochs() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let s = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Decimal(d)),
+        field(3, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let a = Row::new(
+        &s,
+        vec![
+            Value::BigInt(7),
+            Value::Decimal(Decimal::new(d, 250).unwrap()),
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    let b = Row::new(
+        &s,
+        vec![
+            Value::Null,
+            Value::Decimal(Decimal::new(d, -100).unwrap()),
+            Value::Decimal(Decimal::new(d, 300).unwrap()),
+        ],
+    )
+    .unwrap();
+    // Repeated, reordered arguments exercise every overflow entry, not a fixed pair.
+    let slots = (0..64)
+        .map(|i| {
+            let id = FieldId(i + 10);
+            let name = format!("slot{i}");
+            match i % 4 {
+                0 => AggregateSlot::SumDecimal {
+                    field: FieldId(3),
+                    id,
+                    name,
+                },
+                1 => AggregateSlot::CountStar { id, name },
+                2 => AggregateSlot::SumDecimal {
+                    field: FieldId(2),
+                    id,
+                    name,
+                },
+                _ => AggregateSlot::Count {
+                    field: FieldId(1),
+                    id,
+                    name,
+                },
+            }
+        })
+        .collect();
+    let p = Plan::ordered_aggregates(Plan::source(RelationId(1), s), vec![], slots).unwrap();
+    let raw = |count, xcount, y: Option<i64>, z: Option<i64>| {
+        Row::new(
+            p.schema(),
+            (0..64)
+                .map(|i| match i % 4 {
+                    0 => z
+                        .map(|n| {
+                            Value::Numeric(ScaledNumeric::new(NumericInteger::from(n), 2).unwrap())
+                        })
+                        .unwrap_or(Value::Null),
+                    1 => Value::BigInt(count),
+                    2 => y
+                        .map(|n| {
+                            Value::Numeric(ScaledNumeric::new(NumericInteger::from(n), 2).unwrap())
+                        })
+                        .unwrap_or(Value::Null),
+                    _ => Value::BigInt(xcount),
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let empty = raw(0, 0, None, None);
+    let first = raw(3, 2, Some(400), Some(300));
+    let second = raw(1, 1, Some(250), None);
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    assert_eq!(e.output(), &[(empty.clone(), 1)]);
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 2), (b.clone(), 1)]
+        )
+        .unwrap(),
+        &[(empty.clone(), -1), (first.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![(a.clone(), 2), (b.clone(), 1)])]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(first.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1), (b, -1)])
+            .unwrap(),
+        &[(first, -1), (second.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![(a.clone(), 1)])]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(second.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(a, -1)]).unwrap(),
+        &[(second, -1), (empty.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(&p, &Sources::from([(RelationId(1), vec![])]), refs()).unwrap(),
+        BTreeMap::from([(empty, 1)])
+    );
+}
+
+#[test]
+fn descriptor_limit_admits_4096_and_rejects_4097() {
+    use rock_algebra::PlanError;
+    let schema = Schema::new(vec![field(1, LogicalType::BigInt)]).unwrap();
+    let source = || Plan::source(RelationId(1), schema.clone());
+    let slots = |n| {
+        (0..n)
+            .map(|i| AggregateSlot::Count {
+                field: FieldId(1),
+                id: FieldId(i + 2),
+                name: format!("c{i}"),
+            })
+            .collect()
+    };
+    assert_eq!(
+        Plan::ordered_aggregates(source(), vec![], slots(4096))
+            .unwrap()
+            .schema()
+            .fields()
+            .len(),
+        4096
+    );
+    assert!(matches!(
+        Plan::ordered_aggregates(source(), vec![], slots(4097)),
+        Err(PlanError::ResourceLimit)
+    ));
 }
