@@ -1403,8 +1403,7 @@ if (len(narrow_pg) != 9 or narrow_pg[4] != 'smallint|integer' or
     raise AssertionError(f'narrow SQL cuts/types or wrong controls failed: engine={narrow_engine!r}, grouped={narrow_group_engine!r}, postgres={narrow_pg!r}')
 print('PostgreSQL original-SQL narrow projection/filter and grouped COUNT cuts, types and wrong controls passed')
 
-# Typed UNION -> JOIN -> COUNT engine cuts compared with the original SQL.
-# This checks execution only; the SQL binder does not admit this shape.
+# SQL-bound UNION -> JOIN -> COUNT engine cuts compared with the original SQL.
 union_join_count_sql = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'union_join_count_postgres', '--', '--sql'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
@@ -1439,4 +1438,4 @@ if (len(union_join_count_pg) != 7 or
         union_join_count_engine != [union_join_count_pg[i] for i in (0, 1, 5, 6)] or
         any(union_join_count_pg[1] == union_join_count_pg[i] for i in (2, 3, 4))):
     raise AssertionError(f'UNION join COUNT cuts or wrong controls failed: engine={union_join_count_engine!r}, postgres={union_join_count_pg!r}')
-print('PostgreSQL original-SQL UNION join COUNT typed-engine cuts and wrong-branch/key/COUNT controls passed')
+print('PostgreSQL original-SQL UNION join COUNT bound-engine cuts and wrong-branch/key/COUNT controls passed')

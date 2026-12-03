@@ -923,6 +923,9 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
     {
         return Err(BindError::Unsupported);
     }
+    if matches!(&from[0].relation, TableFactor::Derived { .. }) {
+        return bind_union_join(from, projection, selection, groups, relations);
+    }
     let table = &from[0];
     let [join] = table.joins.as_slice() else {
         return Err(BindError::Unsupported);
@@ -1037,4 +1040,184 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
         });
     }
     Plan::project(plan, output).map_err(BindError::InvalidPlan)
+}
+
+// The left UNION stays directly under the join: the incremental role owner
+// needs its two branches and must not see a materializing wrapper projection.
+fn bind_union_join(
+    from: Vec<sqlparser::ast::TableWithJoins>,
+    projection: Vec<SelectItem>,
+    selection: Option<SqlExpr>,
+    groups: Vec<SqlExpr>,
+    relations: &[Relation<'_>],
+) -> Result<Plan, BindError> {
+    let mut largest = 0usize;
+    for relation in relations {
+        if relation.schema.fields().len() > 128 {
+            return Err(BindError::ResourceLimit);
+        }
+        let bytes = relation
+            .schema
+            .allocated_bytes()
+            .ok_or(BindError::ResourceLimit)?;
+        if bytes > 65_536 {
+            return Err(BindError::ResourceLimit);
+        }
+        largest = largest.max(bytes);
+        if relation
+            .schema
+            .fields()
+            .iter()
+            .any(|f| f.data_type == LogicalType::Numeric)
+        {
+            return Err(BindError::Unsupported);
+        }
+    }
+    // Three source occurrences can each clone the largest catalog schema.
+    if largest.checked_mul(3).is_none_or(|bytes| bytes > 196_608) {
+        return Err(BindError::ResourceLimit);
+    }
+    let table = from.into_iter().next().expect("validated single FROM");
+    let [join] = <[_; 1]>::try_from(table.joins).map_err(|_| BindError::Unsupported)?;
+    if join.global {
+        return Err(BindError::Unsupported);
+    }
+    let condition = match &join.join_operator {
+        JoinOperator::Join(JoinConstraint::On(expr))
+        | JoinOperator::Inner(JoinConstraint::On(expr)) => expr,
+        _ => return Err(BindError::Unsupported),
+    };
+    let TableFactor::Derived {
+        lateral: false,
+        subquery,
+        alias: Some(alias),
+        sample: None,
+    } = table.relation
+    else {
+        return Err(BindError::Unsupported);
+    };
+    if !alias.columns.is_empty() || alias.at.is_some() {
+        return Err(BindError::Unsupported);
+    }
+    let qualifier = ident(&alias.name)?;
+    let (right_name, right_qualifier) = table_reference(&join.relation)?;
+    if qualifier == right_qualifier {
+        return Err(BindError::Unsupported);
+    }
+    let relation = relations
+        .iter()
+        .find(|r| r.name == right_name)
+        .ok_or(BindError::UnknownRelation)?;
+    let left = bind_union(query_body(*subquery)?, relations)?;
+    let mut columns = Vec::new();
+    for field in left.schema().fields() {
+        columns.push(JoinColumn {
+            side: 0,
+            qualifier: qualifier.clone(),
+            name: field.name.clone(),
+            id: field.id,
+            source_id: field.id,
+            data_type: field.data_type,
+        });
+    }
+    let mut next_id = left
+        .schema()
+        .fields()
+        .iter()
+        .map(|f| f.id.0)
+        .max()
+        .map_or(Some(0), |id| id.checked_add(1))
+        .ok_or(BindError::ResourceLimit)?;
+    let mut right_projection = Vec::with_capacity(relation.schema.fields().len());
+    for field in relation.schema.fields() {
+        let id = FieldId(next_id);
+        next_id = next_id.checked_add(1).ok_or(BindError::ResourceLimit)?;
+        columns.push(JoinColumn {
+            side: 1,
+            qualifier: right_qualifier.clone(),
+            name: field.name.clone(),
+            id,
+            source_id: field.id,
+            data_type: field.data_type,
+        });
+        right_projection.push(Projection {
+            id,
+            name: field.name.clone(),
+            expr: Expr::Column(field.id),
+        });
+    }
+    let mut projections = [Vec::new(), right_projection];
+    let (keys, computed) = join_keys(condition, &columns, left.schema(), &mut projections)?;
+    if computed {
+        return Err(BindError::Unsupported);
+    }
+    let Node::UnionAll {
+        left: first,
+        right: second,
+    } = left.node()
+    else {
+        unreachable!("validated UNION")
+    };
+    for (key, _) in &keys {
+        let position = left
+            .schema()
+            .fields()
+            .iter()
+            .position(|field| field.id == *key)
+            .ok_or(BindError::Unsupported)?;
+        if !union_key_is_column(first, position, 0)? || !union_key_is_column(second, position, 0)? {
+            return Err(BindError::Unsupported);
+        }
+    }
+    let right = Plan::project(
+        Plan::source(relation.id, relation.schema.clone()),
+        std::mem::take(&mut projections[1]),
+    )
+    .map_err(BindError::InvalidPlan)?;
+    let mut joined = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
+    if let Some(predicate) = selection {
+        let (expr, _) = join_expression(&predicate, &columns, joined.schema())?;
+        joined = Plan::filter(joined, expr).map_err(BindError::InvalidPlan)?;
+    }
+    if !has_function(&projection) {
+        return Err(BindError::Unsupported);
+    }
+    let aggregate = bind_aggregate(
+        joined,
+        &projection,
+        &groups,
+        &|expr, schema| join_expression(expr, &columns, schema),
+        false,
+    )?;
+    if !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }))
+    {
+        return Err(BindError::Unsupported);
+    }
+    Ok(aggregate)
+}
+
+// Trace an output position through the admitted linear UNION branch without
+// inventing an intermediate key expression the incremental path rejects.
+fn union_key_is_column(plan: &Plan, index: usize, depth: usize) -> Result<bool, BindError> {
+    if depth >= 128 {
+        return Err(BindError::ResourceLimit);
+    }
+    match plan.node() {
+        Node::Source(_) => Ok(index < plan.schema().fields().len()),
+        Node::Filter { input, .. } => union_key_is_column(input, index, depth + 1),
+        Node::Project { input, expressions } => {
+            let Some(Projection {
+                expr: Expr::Column(id),
+                ..
+            }) = expressions.get(index)
+            else {
+                return Ok(false);
+            };
+            let Some(source) = input.schema().fields().iter().position(|f| f.id == *id) else {
+                return Ok(false);
+            };
+            union_key_is_column(input, source, depth + 1)
+        }
+        _ => Ok(false),
+    }
 }
