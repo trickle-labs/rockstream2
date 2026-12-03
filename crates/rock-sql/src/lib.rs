@@ -490,7 +490,9 @@ fn bind_aggregate(
                 _ => return Err(BindError::Unsupported),
             }
         }
-        (None, Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_))) if direct_source => {
+        (None, Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_)))
+            if direct_source || matches!(plan.node(), Node::InnerJoin { .. }) =>
+        {
             Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
         }
         (None, Some(_), None, Some(LogicalType::SmallInt | LogicalType::Integer))
@@ -1014,13 +1016,19 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
-        return bind_aggregate(
+        let aggregate = bind_aggregate(
             plan,
             &projection,
             &groups,
             &|expr, schema| join_expression(expr, &columns, schema),
             false,
-        );
+        )?;
+        if source_ids[0] == source_ids[1]
+            && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. }))
+        {
+            return Err(BindError::Unsupported);
+        }
+        return Ok(aggregate);
     }
     let mut output = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {

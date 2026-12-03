@@ -373,18 +373,7 @@ impl Plan {
             return Err(PlanError::WrongExpressionType);
         };
         // SQL joins give every source column a fresh ID while preserving its position.
-        let direct_source = |side: &Plan| match side.node() {
-            Node::Source(_) => true,
-            Node::Project { input, expressions } => {
-                matches!(input.node(), Node::Source(_))
-                    && expressions.len() == input.schema.fields().len()
-                    && expressions.iter().zip(input.schema.fields()).all(
-                        |(item, field)| matches!(item.expr, Expr::Column(id) if id == field.id),
-                    )
-            }
-            _ => false,
-        };
-        if !direct_source(left) || !direct_source(right) {
+        if !positional_source(left) || !positional_source(right) {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(
@@ -564,7 +553,8 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !sum_input(&input) {
+        let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
+        if !sum_input(&input) && !positional_join {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(
@@ -788,6 +778,22 @@ fn validate_binary_inputs(
         }
     }
     Ok(())
+}
+
+// A positional rename preserves each physical source-row identity and weight.
+fn positional_source(side: &Plan) -> bool {
+    match side.node() {
+        Node::Source(_) => true,
+        Node::Project { input, expressions } => {
+            matches!(input.node(), Node::Source(_))
+                && expressions.len() == input.schema.fields().len()
+                && expressions
+                    .iter()
+                    .zip(input.schema.fields())
+                    .all(|(item, field)| matches!(item.expr, Expr::Column(id) if id == field.id))
+        }
+        _ => false,
+    }
 }
 
 fn sum_input(input: &Plan) -> bool {

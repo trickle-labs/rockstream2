@@ -213,6 +213,49 @@ if (len(join_sum_pg) != 5 or join_sum_ref != join_sum_pg[:2] + join_sum_pg[3:]
     raise AssertionError(f'joined SUM cuts or wrong-column control failed: reference={join_sum_ref!r}, postgres={join_sum_pg!r}')
 print('PostgreSQL original joined DECIMAL SUM reference cuts and wrong-column control passed')
 
+# Compare SQL-bound incremental SUM cuts against independent original SQL. Each
+# two-source cut is one PostgreSQL transaction; this does not test concurrency.
+join_sum_global = 'SELECT SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k'
+join_sum_projected = 'SELECT SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
+def sql_sum_grouped(label, query):
+    return f"SELECT '{label}|grouped|' || COALESCE(string_agg(g::text || ':' || COALESCE(total::text,'NULL'), ',' ORDER BY g), '') FROM ({query}) x;"
+def sql_sum_global(label):
+    return f"SELECT '{label}|ungrouped|' || COALESCE(total::text,'NULL') FROM ({join_sum_global}) x;"
+def sql_sum_projected(label):
+    return f"SELECT '{label}|projected|' || COALESCE(string_agg(v || ':' || n::text, ',' ORDER BY v COLLATE \"C\"), '') FROM (SELECT COALESCE(total::text,'NULL') v, count(*) n FROM ({join_sum_projected}) x GROUP BY total) y;"
+def sql_sum_cut(label):
+    return [sql_sum_grouped(label, join_sum_query), sql_sum_global(label), sql_sum_projected(label)]
+sql_sum_commands = [
+    'CREATE TEMP TABLE left_items (k bigint, g bigint);',
+    'CREATE TEMP TABLE right_items (k bigint, amount numeric(18,2), other numeric(18,2));',
+    *sql_sum_cut('0'),
+    'BEGIN;',
+    'INSERT INTO left_items VALUES (1,10),(1,10),(2,20),(3,40);',
+    'INSERT INTO right_items VALUES (1,2.50,9.00),(1,NULL,8.00),(2,5.00,7.00),(3,NULL,6.00);',
+    'COMMIT;', *sql_sum_cut('1'), sql_sum_grouped('wrong', join_sum_wrong),
+    'BEGIN;', 'UPDATE left_items SET g=30 WHERE k=1;',
+    'UPDATE right_items SET amount=-1.25 WHERE k=1 AND amount IS NOT NULL;',
+    'COMMIT;', *sql_sum_cut('2'),
+    'BEGIN;', 'DELETE FROM left_items; DELETE FROM right_items;', 'COMMIT;', *sql_sum_cut('3'),
+    'BEGIN;', 'INSERT INTO left_items VALUES (5,50);',
+    'INSERT INTO right_items VALUES (5,0.00,1.00),(5,NULL,2.00);', 'COMMIT;',
+    sql_sum_grouped('zero', join_sum_query),
+    'DELETE FROM right_items WHERE k=5 AND amount=0.00;', sql_sum_grouped('null', join_sum_query),
+    'BEGIN;', 'DELETE FROM left_items WHERE k=5; DELETE FROM right_items WHERE k=5;', 'COMMIT;',
+    sql_sum_grouped('absent', join_sum_query),
+]
+sql_sum_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(sql_sum_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+sql_sum_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_sum_sql_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if len(sql_sum_pg) != 16 or sql_sum_engine != sql_sum_pg or sql_sum_pg[3].split('|', 2)[2] == sql_sum_pg[6].split('|', 2)[2]:
+    raise AssertionError(f'SQL-bound joined SUM cuts or wrong-column control failed: engine={sql_sum_engine!r}, postgres={sql_sum_pg!r}')
+print('PostgreSQL original SQL-bound joined SUM cuts and wrong-column control passed')
+
 # Run the bound SQL through the engine and compare its emitted changes at each
 # complete cut with the original SQL independently replayed in PostgreSQL.
 observed = subprocess.run(
