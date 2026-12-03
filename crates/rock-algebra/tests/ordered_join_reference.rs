@@ -265,11 +265,11 @@ fn paired_wide_same_result_after_simultaneous_swap() {
 }
 
 #[test]
-fn positional_aliases_remain_outside_joined_reference_slice() {
+fn positional_aliases_preserve_empty_global_count() {
     use rock_algebra::{Expr, Projection};
     let (_, l, r) = setup(false, false);
     let left = Plan::project(
-        Plan::source(RelationId(1), l),
+        Plan::source(RelationId(1), l.clone()),
         (1..=3)
             .map(|id| Projection {
                 id: FieldId(id),
@@ -281,7 +281,7 @@ fn positional_aliases_remain_outside_joined_reference_slice() {
     .unwrap();
     let join = Plan::inner_join(
         left,
-        Plan::source(RelationId(2), r),
+        Plan::source(RelationId(2), r.clone()),
         vec![(FieldId(1), FieldId(4))],
     )
     .unwrap();
@@ -295,10 +295,64 @@ fn positional_aliases_remain_outside_joined_reference_slice() {
     )
     .unwrap();
     let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    let zero = Row::new(plan.schema(), vec![Value::BigInt(0)]).unwrap();
     assert_eq!(
-        evaluate(&plan, &sources, lim()),
-        Err(EvaluationError::UnsupportedPlan)
+        evaluate(&plan, &sources, lim()).unwrap(),
+        BTreeMap::from([(zero, 1)])
     );
+    let lrow = Row::new(&l, vec![Value::BigInt(1), Value::BigInt(2), Value::Null]).unwrap();
+    let rrow = Row::new(&r, vec![Value::BigInt(1), Value::Null]).unwrap();
+    let bad_right = Sources::from([
+        (RelationId(1), vec![(lrow.clone(), 1)]),
+        (RelationId(2), vec![(rrow.clone(), -1)]),
+    ]);
+    assert_eq!(
+        evaluate(&plan, &bad_right, lim()),
+        Err(EvaluationError::InvalidMultiplicity)
+    );
+    let bad_left = Sources::from([
+        (RelationId(1), vec![(lrow.clone(), -1)]),
+        (RelationId(2), vec![(rrow.clone(), 1)]),
+    ]);
+    assert_eq!(
+        evaluate(&plan, &bad_left, lim()),
+        Err(EvaluationError::InvalidMultiplicity)
+    );
+    let valid = Sources::from([
+        (RelationId(1), vec![(lrow.clone(), 1)]),
+        (RelationId(2), vec![(rrow.clone(), 1)]),
+    ]);
+    let max = Row::new(plan.schema(), vec![Value::BigInt(i64::MAX)]).unwrap();
+    for (a, b) in [(1, i64::MAX), (i64::MAX, 1)] {
+        let snapshot = Sources::from([
+            (RelationId(1), vec![(lrow.clone(), a)]),
+            (RelationId(2), vec![(rrow.clone(), b)]),
+        ]);
+        assert_eq!(
+            evaluate(&plan, &snapshot, lim()).unwrap(),
+            BTreeMap::from([(max.clone(), 1)])
+        );
+    }
+    let overflow = Sources::from([
+        (RelationId(1), vec![(lrow, i64::MAX)]),
+        (RelationId(2), vec![(rrow, i64::MAX)]),
+    ]);
+    assert_eq!(
+        evaluate(&plan, &overflow, lim()),
+        Err(EvaluationError::Overflow)
+    );
+    assert!(matches!(
+        evaluate(&plan, &valid, ReferenceLimits { work: 0, ..lim() }),
+        Err(EvaluationError::WorkLimit)
+    ));
+    assert!(matches!(
+        evaluate(&plan, &valid, ReferenceLimits { bytes: 0, ..lim() }),
+        Err(EvaluationError::ByteLimit)
+    ));
+    assert!(matches!(
+        evaluate(&plan, &valid, ReferenceLimits { rows: 0, ..lim() }),
+        Err(EvaluationError::RowLimit)
+    ));
 }
 
 #[test]
@@ -339,5 +393,44 @@ fn empty_right_charges_left_snapshot_iteration() {
             }
         )
         .is_ok()
+    );
+}
+
+#[test]
+fn aliased_numeric_payload_remains_fenced() {
+    use rock_algebra::{Expr, Projection};
+    let left_schema =
+        Schema::new(vec![f(1, LogicalType::BigInt), f(2, LogicalType::Numeric)]).unwrap();
+    let right_schema = Schema::new(vec![f(3, LogicalType::BigInt)]).unwrap();
+    let left = Plan::project(
+        Plan::source(RelationId(1), left_schema),
+        (1..=2)
+            .map(|id| Projection {
+                id: FieldId(id),
+                name: format!("a{id}"),
+                expr: Expr::Column(FieldId(id)),
+            })
+            .collect(),
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        left,
+        Plan::source(RelationId(2), right_schema),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let plan = Plan::ordered_aggregates(
+        join,
+        vec![],
+        vec![AggregateSlot::CountStar {
+            id: FieldId(4),
+            name: "n".into(),
+        }],
+    )
+    .unwrap();
+    let empty = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    assert_eq!(
+        evaluate(&plan, &empty, lim()),
+        Err(EvaluationError::UnsupportedPlan)
     );
 }

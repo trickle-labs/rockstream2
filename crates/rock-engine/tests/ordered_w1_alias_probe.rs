@@ -1,5 +1,5 @@
 //! W1-G complete cuts through the paired join aggregate.
-use rock_algebra::{AggregateSlot, Expr, Plan, Projection};
+use rock_algebra::{AggregateSlot, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -84,6 +84,31 @@ fn aliased_slots_and_projection_match_w1_raw_cuts() {
         ],
     )
     .unwrap();
+    let wrong_join = Plan::inner_join(
+        alias(1, customer.clone(), &[11, 12]),
+        alias(2, order.clone(), &[13, 14, 15]),
+        vec![(FieldId(11), FieldId(13))],
+    )
+    .unwrap();
+    let wrong = Plan::ordered_aggregates(
+        wrong_join,
+        vec![FieldId(12)],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(16),
+                name: "count".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(15),
+                id: FieldId(17),
+                name: "sum".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let mut saw_wrong_key = false;
+    let mut left_snapshot = BTreeMap::<Row, i64>::new();
+    let mut right_snapshot = BTreeMap::<Row, i64>::new();
     let limits = Limits {
         input_rows: 128,
         state_rows: 1024,
@@ -94,6 +119,13 @@ fn aliased_slots_and_projection_match_w1_raw_cuts() {
     let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
     assert!(engine.output().is_empty());
     let mut output = BTreeMap::<Row, i64>::new();
+    let empty = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    let reference_limits = ReferenceLimits {
+        rows: 100_000,
+        bytes: 100_000_000,
+        work: 500_000_000,
+    };
+    assert_eq!(evaluate(&plan, &empty, reference_limits).unwrap(), output);
     let mut expected: [BTreeMap<String, (i64, i128)>; 5] = std::array::from_fn(|_| BTreeMap::new());
     for line in include_str!("../../../fixtures/w1g/expected.csv")
         .lines()
@@ -144,6 +176,39 @@ fn aliased_slots_and_projection_match_w1_raw_cuts() {
             *output.entry(r.clone()).or_default() += w;
         }
         output.retain(|_, w| *w != 0);
+        for (batch, snapshot) in [(&lc, &mut left_snapshot), (&rc, &mut right_snapshot)] {
+            for (row, weight) in batch {
+                *snapshot.entry(row.clone()).or_default() += weight;
+            }
+            snapshot.retain(|_, weight| *weight != 0);
+        }
+        let sources = Sources::from([
+            (
+                RelationId(1),
+                left_snapshot
+                    .iter()
+                    .map(|(row, weight)| (row.clone(), *weight))
+                    .collect(),
+            ),
+            (
+                RelationId(2),
+                right_snapshot
+                    .iter()
+                    .map(|(row, weight)| (row.clone(), *weight))
+                    .collect(),
+            ),
+        ]);
+        let refs = ReferenceLimits {
+            rows: 100_000,
+            bytes: 100_000_000,
+            work: 500_000_000,
+        };
+        assert_eq!(
+            evaluate(&plan, &sources, refs).unwrap(),
+            output,
+            "reference epoch {epoch}"
+        );
+        saw_wrong_key |= evaluate(&wrong, &sources, refs).unwrap() != output;
         let mut actual = BTreeMap::new();
         let mut donor_bag = BTreeMap::new();
         for (r, w) in &output {
@@ -172,6 +237,7 @@ fn aliased_slots_and_projection_match_w1_raw_cuts() {
             donor[epoch + 1]
         );
     }
+    assert!(saw_wrong_key, "wrong join key must change a cut");
 }
 
 #[test]
