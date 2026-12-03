@@ -92,13 +92,13 @@ fn joined_sum_sql_fences_unproved_shapes() {
         "SELECT SUM(r.amount) FROM l JOIN r ON l.k + 1 = r.k",
         "SELECT SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
         "SELECT SUM(r.amount + 1) FROM l JOIN r ON l.k = r.k",
-        "SELECT AVG(r.amount) FROM l JOIN r ON l.k = r.k",
         "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k",
         "SELECT SUM(y.amount) FROM r x JOIN r y ON x.k = y.k",
     ];
     for sql in cases {
         assert!(bind_join(sql, &rel).is_err(), "unexpectedly admitted {sql}");
     }
+    assert!(bind_join("SELECT AVG(r.amount) FROM l JOIN r ON l.k = r.k", &rel).is_ok());
     assert!(bind_join("SELECT SUM(k) FROM l JOIN r ON l.k = r.k", &rel).is_err());
     let plan = bind_join("SELECT SUM(r.k) FROM l JOIN r ON l.k = r.k", &rel).unwrap();
     let mut engine = JoinCountEngine::new(

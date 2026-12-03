@@ -434,8 +434,9 @@ fn bind_aggregate(
                     };
                     sum_field = Some(expr);
                     Expr::Column(sum_id)
-                } else if direct_source && is_avg_name(function)? && avg_field.is_none() {
-                    let Some(expr) = aggregate_argument(function, plan.schema(), resolve, true)?
+                } else if is_avg_name(function)? && avg_field.is_none() {
+                    let Some(expr) =
+                        aggregate_argument(function, plan.schema(), resolve, direct_source)?
                     else {
                         return Err(BindError::Unsupported);
                     };
@@ -496,6 +497,12 @@ fn bind_aggregate(
                 } => Plan::avg_bigint_expr(plan, group_ids, expr, count_id, "avg".into()),
                 _ => return Err(BindError::Unsupported),
             }
+        }
+        (None, None, Some(Expr::Column(id)), _)
+            if !direct_source && matches!(plan.node(), Node::InnerJoin { .. })
+                && plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_))) =>
+        {
+            Plan::avg_decimal(plan, group_ids, id, count_id, "avg".into())
         }
         (None, Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_)))
             if direct_source || matches!(plan.node(), Node::InnerJoin { .. }) =>
