@@ -1633,3 +1633,9 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-multi-postgre
 
 # Original SQL joined ordered aggregate pair and wrong-column control.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-join-two-postgres.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL four-slot direct aggregate and wrong-column control.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-four-postgres.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL filtered joined ordered aggregates and wrong-predicate control.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-filtered-join-postgres.py')], cwd=root, check=True, env=os.environ)

@@ -212,8 +212,44 @@ fn paired_w1_binding_stays_on_legacy_path_and_fences_remain() {
     assert!(
         matches!(p.node(),Node::Project{input,..} if matches!(input.node(),Node::CountSumDecimal{..}))
     );
+    let filtered = bind_join("SELECT COUNT(*), COUNT(c.customer_id), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE c.customer_id>0", &rel).unwrap();
+    let mut engine = JoinCountEngine::new(
+        &filtered,
+        Limits {
+            input_rows: 32,
+            state_rows: 128,
+            output_rows: 32,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    let customer = Row::new(&l, vec![Value::BigInt(1), Value::Null]).unwrap();
+    let order = Row::new(
+        &r,
+        vec![
+            Value::BigInt(8),
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(ty, 300).unwrap()),
+        ],
+    )
+    .unwrap();
+    let expected = Row::new(
+        filtered.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(1),
+            Value::Numeric(ScaledNumeric::new(300.into(), 2).unwrap()),
+        ],
+    )
+    .unwrap();
+    assert!(
+        engine
+            .apply(Epoch(0), &vec![(customer, 1)], &vec![(order, 1)])
+            .unwrap()
+            .contains(&(expected, 1))
+    );
     for sql in [
-        "SELECT COUNT(*), COUNT(c.customer_id), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE c.customer_id>0",
         "SELECT COUNT(*), COUNT(c.customer_id), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id+1=o.customer_id",
         "SELECT COUNT(DISTINCT c.customer_id), COUNT(*), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id",
         "SELECT COUNT(*), COUNT(a.order_id), SUM(b.amount) FROM orders a JOIN orders b ON a.customer_id=b.customer_id",

@@ -66,8 +66,10 @@ impl<'a> JoinCountEngine<'a> {
                 | Node::SumBigInt { .. }
                 | Node::AvgDecimal { .. }
         ) && !matches!(input.node(), Node::InnerJoin { .. })
-            && !(matches!(count_plan.node(), Node::SumDecimal { .. })
-                && matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))
+            && !(matches!(
+                count_plan.node(),
+                Node::SumDecimal { .. } | Node::OrderedAggregates { .. }
+            ) && matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))
         {
             return Err(Error::UnsupportedPlan);
         }
@@ -115,8 +117,10 @@ impl<'a> JoinCountEngine<'a> {
             remaining_work = validation.remaining_work;
         }
         let mut underlying = input.as_ref();
-        let mut staged = matches!(count_plan.node(), Node::SumDecimal { .. })
-            && matches!(input.node(), Node::Filter { .. });
+        let mut staged = matches!(
+            count_plan.node(),
+            Node::SumDecimal { .. } | Node::OrderedAggregates { .. }
+        ) && matches!(input.node(), Node::Filter { .. });
         loop {
             remaining_work = remaining_work.checked_sub(1).ok_or(Error::WorkLimit)?;
             match underlying.node() {

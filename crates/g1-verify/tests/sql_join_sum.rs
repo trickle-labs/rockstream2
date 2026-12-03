@@ -93,7 +93,6 @@ fn joined_sum_sql_fences_unproved_shapes() {
         "SELECT SUM(r.amount) FROM l JOIN r ON l.k + 1 = r.k WHERE l.g > 0",
         "SELECT SUM(r.k) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
         "SELECT AVG(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
-        "SELECT COUNT(*), SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
         "SELECT SUM(DISTINCT r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
         "SELECT SUM(y.amount) FROM r x JOIN r y ON x.k = y.k WHERE x.k > 0",
         "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k WHERE l.g > 0",
@@ -146,6 +145,76 @@ fn joined_sum_sql_fences_unproved_shapes() {
         ],
     )
     .unwrap();
+    // This formerly fenced pair now uses ordered slots above the post-join filter.
+    use rock_algebra::{ReferenceLimits, Sources, evaluate};
+    use rock_core::scaled_numeric::ScaledNumeric;
+    use std::collections::BTreeMap;
+    let pair = bind_join(
+        "SELECT COUNT(*), SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
+        &rel,
+    )
+    .unwrap();
+    let limits = Limits {
+        input_rows: 16,
+        state_rows: 128,
+        output_rows: 16,
+        bytes: 1_000_000,
+        work: 100_000_000,
+    };
+    let refs = ReferenceLimits {
+        rows: 1000,
+        bytes: 1_000_000,
+        work: 100_000_000,
+    };
+    let mut paired = JoinCountEngine::new(&pair, limits).unwrap();
+    let zero = Row::new(pair.schema(), vec![Value::BigInt(0), Value::Null]).unwrap();
+    let two = Row::new(
+        pair.schema(),
+        vec![
+            Value::BigInt(2),
+            Value::Numeric(ScaledNumeric::new(200.into(), 2).unwrap()),
+        ],
+    )
+    .unwrap();
+    let empty = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    assert_eq!(paired.output(), &[(zero.clone(), 1)]);
+    assert_eq!(
+        evaluate(&pair, &empty, refs).unwrap(),
+        BTreeMap::from([(zero.clone(), 1)])
+    );
+    let hidden = Row::new(&l, vec![Value::BigInt(3), Value::BigInt(0)]).unwrap();
+    let left_batch = vec![(left.clone(), 2), (hidden.clone(), 1)];
+    let right_batch = vec![(right.clone(), 1)];
+    assert_eq!(
+        paired.apply(Epoch(0), &left_batch, &right_batch).unwrap(),
+        &[(zero.clone(), -1), (two.clone(), 1)]
+    );
+    let Value::Numeric(actual) = &paired.output()[1].0.values()[1] else {
+        panic!("SUM")
+    };
+    assert_eq!(
+        (actual.scale(), actual.display_scale(), actual.to_string()),
+        (2, 2, "2.00".into())
+    );
+    let sources = Sources::from([(RelationId(1), left_batch), (RelationId(2), right_batch)]);
+    assert_eq!(
+        evaluate(&pair, &sources, refs).unwrap(),
+        BTreeMap::from([(two.clone(), 1)])
+    );
+    assert_eq!(
+        paired
+            .apply(
+                Epoch(1),
+                &vec![(left.clone(), -2), (hidden, -1)],
+                &vec![(right.clone(), -1)]
+            )
+            .unwrap(),
+        &[(two, -1), (zero.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(&pair, &empty, refs).unwrap(),
+        BTreeMap::from([(zero, 1)])
+    );
     let union = bind_join(
         "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k", &rel
     ).unwrap();
