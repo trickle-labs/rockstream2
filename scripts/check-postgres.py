@@ -1548,3 +1548,4 @@ print('PostgreSQL original-SQL key-dropping COUNT cuts and wrong-group control p
 
 # Compare original narrow-width SQL to both independent raw bags and actual engine cuts.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-join-postgres.py')], cwd=root, check=True, env=os.environ)
+subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-union-join-postgres.py')], cwd=root, check=True, env=os.environ)
