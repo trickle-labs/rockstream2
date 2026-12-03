@@ -110,6 +110,14 @@ fn raw(plan: &Plan, left: &Source, right: &Source, null_as_zero: bool) -> BTreeM
         })
         .collect()
 }
+fn sum_scale_is_two(row: &Row) -> bool {
+    match &row.values()[2] {
+        Value::Null => true,
+        Value::Numeric(value) => value.scale() == 2,
+        _ => false,
+    }
+}
+
 fn config(seed: u64) -> Config {
     Config {
         cases: 96,
@@ -197,6 +205,11 @@ fn run(history: &History, drop_first: bool) -> Result<(), TestCaseError> {
         let prior = raw(&plan, &left, &right, false);
         let mut emitted = BTreeMap::<Row, i64>::new();
         for (index, (row, weight)) in engine.apply(epoch, &dl, &dr).unwrap().iter().enumerate() {
+            prop_assert!(
+                sum_scale_is_two(row),
+                "emitted SUM has incorrect scale: {:?}",
+                row
+            );
             if !(drop_first && index == 0) {
                 *output.entry(row.clone()).or_default() += weight;
                 *emitted.entry(row.clone()).or_default() += weight;
@@ -343,4 +356,58 @@ fn wrong_null_sum_control_is_detected_and_shrunk() {
     assert!(check(&history).is_err());
     assert!(run(&history, false).is_ok());
     eprintln!("seed=0x14500717 rng=ChaCha minimized={history:?}");
+}
+
+#[test]
+fn equal_numeric_rows_with_wrong_scale_are_distinguished() {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "n".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(3),
+            name: "sum".into(),
+            data_type: LogicalType::Numeric,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let result = |coefficient, scale| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(1),
+                Value::BigInt(1),
+                Value::Numeric(ScaledNumeric::new(coefficient, scale).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let correct = result(100.into(), 2);
+    let wrong = result(10.into(), 1);
+    assert_eq!(correct, wrong);
+    assert!(sum_scale_is_two(&correct));
+    assert!(!sum_scale_is_two(&wrong));
+}
+
+#[test]
+fn nonnull_sum_scale_check_runs_on_insert_and_drain() {
+    let history = vec![
+        (
+            vec![(Some(1), Some(2), 1)],
+            vec![(Some(1), Some(-1), 1)],
+            false,
+        ),
+        (vec![], vec![], false),
+    ];
+    run(&history, false).unwrap();
 }
