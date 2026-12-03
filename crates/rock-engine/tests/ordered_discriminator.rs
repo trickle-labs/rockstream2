@@ -650,3 +650,169 @@ fn four_ordered_stages_preserve_empty_epochs() {
     assert!(e.apply(Epoch(2), &vec![], &vec![]).unwrap().is_empty());
     assert_eq!(e.epoch(), Epoch(3));
 }
+
+#[test]
+fn ordered_output_limit_rejects_after_join_and_retries_cleanly() {
+    let p = count(project(join(), col(4)), true, Some(col(12)));
+    let (ls, rs) = (schema(1), schema(3));
+    let a = row(&ls, 1, Some(1));
+    let b = row(&ls, 1, Some(2));
+    let y = row(&rs, 1, Some(10));
+    let mut bound = limits();
+    bound.output_rows = 1;
+    let mut e = JoinCountEngine::new(&p, bound).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(y.clone(), 1)])
+            .unwrap(),
+        &[(out(&p, Some(1), 1), 1)]
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(b.clone(), 1)], &vec![]),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(b, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let actual = e
+        .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![])
+        .unwrap()
+        .to_vec();
+    assert_eq!(actual, vec![(out(&p, Some(1), 1), -1)]);
+    let mut clean = JoinCountEngine::new(&p, bound).unwrap();
+    clean
+        .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(y, 1)])
+        .unwrap();
+    assert_eq!(
+        actual,
+        clean.apply(Epoch(1), &vec![(a, -1)], &vec![]).unwrap()
+    );
+}
+
+#[test]
+fn ordered_state_limit_rejection_preserves_both_sources() {
+    let p = count(project(join(), col(4)), true, Some(col(12)));
+    let (ls, rs) = (schema(1), schema(3));
+    let a = row(&ls, 1, Some(1));
+    let y = row(&rs, 1, Some(10));
+    let b = row(&ls, 2, Some(2));
+    let z = row(&rs, 2, Some(20));
+    let mut bound = limits();
+    bound.state_rows = 5;
+    let mut e = JoinCountEngine::new(&p, bound).unwrap();
+    e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(y.clone(), 1)])
+        .unwrap();
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(b.clone(), 1)], &vec![(z.clone(), 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(b, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(z, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let actual = e
+        .apply(Epoch(1), &vec![], &vec![(y.clone(), -1)])
+        .unwrap()
+        .to_vec();
+    assert_eq!(actual, vec![(out(&p, Some(1), 1), -1)]);
+    let mut clean = JoinCountEngine::new(&p, bound).unwrap();
+    clean
+        .apply(Epoch(0), &vec![(a, 1)], &vec![(y.clone(), 1)])
+        .unwrap();
+    assert_eq!(
+        actual,
+        clean.apply(Epoch(1), &vec![], &vec![(y, -1)]).unwrap()
+    );
+}
+
+#[test]
+fn ordered_calibrated_byte_and_work_failures_preserve_seed_and_retry() {
+    let p = count(project(join(), col(4)), true, Some(col(12)));
+    let (ls, rs) = (schema(1), schema(3));
+    let a = row(&ls, 1, Some(1));
+    let y = row(&rs, 1, Some(10));
+    let large: Vec<_> = (20..30).map(|i| (row(&rs, 1, Some(i)), 1)).collect();
+    for work in [true, false] {
+        let high = if work { 1_000_000_000 } else { 100_000_000 };
+        let trial = |n| {
+            let mut bound = limits();
+            if work {
+                bound.work = n;
+            } else {
+                bound.bytes = n;
+            }
+            let Ok(mut e) = JoinCountEngine::new(&p, bound) else {
+                return false;
+            };
+            if e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(y.clone(), 1)])
+                .is_err()
+            {
+                return false;
+            }
+            e.apply(Epoch(1), &vec![], &large).is_ok()
+        };
+        assert!(trial(high));
+        let (mut low, mut hi) = (0, high);
+        while low + 1 < hi {
+            let mid = low + (hi - low) / 2;
+            if trial(mid) {
+                hi = mid;
+            } else {
+                low = mid;
+            }
+        }
+        eprintln!(
+            "ordered {}: fails {low}, succeeds {hi}",
+            if work { "work" } else { "bytes" }
+        );
+        let mut bound = limits();
+        if work {
+            bound.work = low;
+        } else {
+            bound.bytes = low;
+        }
+        let mut e = JoinCountEngine::new(&p, bound).unwrap();
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(y.clone(), 1)])
+            .unwrap();
+        let before = e.output().to_vec();
+        let expected = if work {
+            Error::WorkLimit
+        } else {
+            Error::ByteLimit
+        };
+        assert_eq!(e.apply(Epoch(1), &vec![], &large), Err(expected));
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(large[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        let actual = e
+            .apply(Epoch(1), &vec![], &vec![(y.clone(), -1)])
+            .unwrap()
+            .to_vec();
+        assert_eq!(actual, vec![(out(&p, Some(1), 1), -1)]);
+        let mut clean = JoinCountEngine::new(&p, bound).unwrap();
+        clean
+            .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(y.clone(), 1)])
+            .unwrap();
+        assert_eq!(
+            actual,
+            clean
+                .apply(Epoch(1), &vec![], &vec![(y.clone(), -1)])
+                .unwrap()
+        );
+    }
+}
