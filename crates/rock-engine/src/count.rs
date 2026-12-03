@@ -879,6 +879,11 @@ impl<'a> CountEngine<'a> {
                     | AggregateSlot::AvgDecimal { .. }
                     | AggregateSlot::SumInteger { .. }
             ) {
+                // For a direct integer input on <=64-bit targets, each old/new
+                // physical multiplicity is <= i64::MAX, at most usize::MAX rows
+                // are retained or changed, and each coefficient magnitude is
+                // <= 2^63. Old state plus any signed epoch prefix is below 2^191.
+                // Accumulate in Wide and narrow only the completed visible SUM.
                 let coefficient = match value {
                     Value::Decimal(v) => v.coefficient(),
                     Value::SmallInt(v) => i128::from(*v),
