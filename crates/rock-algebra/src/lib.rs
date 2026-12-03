@@ -41,7 +41,8 @@ pub enum PlanError {
 }
 
 impl Expr {
-    fn descriptor(&self, schema: &Schema) -> Result<(LogicalType, bool), PlanError> {
+    /// Return the checked result type and nullability of an expression.
+    pub fn descriptor(&self, schema: &Schema) -> Result<(LogicalType, bool), PlanError> {
         self.descriptor_at(schema, 0, &mut 0)
     }
 

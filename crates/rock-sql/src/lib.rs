@@ -648,6 +648,12 @@ fn bind_aggregate(
                     else {
                         return Err(BindError::Unsupported);
                     };
+                    if !direct_source
+                        && !matches!(expr, Expr::Column(_))
+                        && !matches!(expr.descriptor(plan.schema()), Ok((LogicalType::BigInt, _)))
+                    {
+                        return Err(BindError::Unsupported);
+                    }
                     sum_field = Some(expr);
                     Expr::Column(sum_id)
                 } else if is_avg_name(function)? && avg_field.is_none() {
