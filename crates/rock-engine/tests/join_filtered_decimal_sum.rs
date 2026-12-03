@@ -63,7 +63,8 @@ fn raw(p: &Plan, n: Option<i128>) -> Row {
     .unwrap()
 }
 fn scalar_deltas(rows: &[(Row, i64)]) -> BTreeMap<String, i64> {
-    rows.iter()
+    let result: BTreeMap<_, _> = rows
+        .iter()
         .map(|(row, weight)| {
             let value = match row.values() {
                 [Value::Null] => "NULL".into(),
@@ -72,7 +73,14 @@ fn scalar_deltas(rows: &[(Row, i64)]) -> BTreeMap<String, i64> {
             };
             (value, *weight)
         })
-        .collect()
+        .collect();
+    assert_eq!(result.len(), rows.len(), "duplicate scalar output rows");
+    result
+}
+fn exact_deltas(rows: &[(Row, i64)]) -> BTreeMap<Row, i64> {
+    let result: BTreeMap<_, _> = rows.iter().cloned().collect();
+    assert_eq!(result.len(), rows.len(), "duplicate output rows");
+    result
 }
 
 #[test]
@@ -121,7 +129,7 @@ fn source_filter_retains_physical_rows_and_atomic_retry() {
         )
         .unwrap();
     assert_eq!(
-        delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+        exact_deltas(delta),
         BTreeMap::from([(raw(&p, None), -1), (raw(&p, Some(1200)), 1)])
     );
     let before = e.output().to_vec();
@@ -139,7 +147,7 @@ fn source_filter_retains_physical_rows_and_atomic_retry() {
         )
         .unwrap();
     assert_eq!(
-        delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+        exact_deltas(delta),
         BTreeMap::from([(raw(&p, Some(1200)), -1), (raw(&p, Some(800)), 1)])
     );
     assert_eq!(
@@ -383,7 +391,7 @@ fn prefix_preserving_filter_and_projection_chain_reuses_raw_identity() {
         .apply(Epoch(0), &vec![(a.clone(), 2)], &vec![(b.clone(), 3)])
         .unwrap();
     assert_eq!(
-        delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+        exact_deltas(delta),
         BTreeMap::from([(raw(&p, None), -1), (raw(&p, Some(1200)), 1)])
     );
     let want = BTreeMap::from([(raw(&p, Some(1200)), 1)]);
@@ -405,7 +413,7 @@ fn prefix_preserving_filter_and_projection_chain_reuses_raw_identity() {
     );
     let delta = e.apply(Epoch(1), &vec![(a, -2)], &vec![]).unwrap();
     assert_eq!(
-        delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+        exact_deltas(delta),
         BTreeMap::from([(raw(&p, None), 1), (raw(&p, Some(1200)), -1)])
     );
 }
@@ -714,7 +722,7 @@ fn fixed_resource_rejection_keeps_filtered_join_sources_retryable() {
             )
             .unwrap();
         assert_eq!(
-            delta.iter().cloned().collect::<BTreeMap<_, _>>(),
+            exact_deltas(delta),
             BTreeMap::from([(raw(&p, None), 1), (raw(&p, Some(200)), -1)])
         );
         assert_eq!(
@@ -785,25 +793,11 @@ fn filtered_join_sum_carries_coefficient_beyond_i256() {
             )
         })
         .collect();
-    let render = |rows: &[(Row, i64)]| -> BTreeMap<String, i64> {
-        rows.iter()
-            .map(|(row, w)| {
-                (
-                    match row.values() {
-                        [Value::Null] => "NULL".into(),
-                        [Value::Numeric(v)] => v.to_string(),
-                        _ => panic!("SUM"),
-                    },
-                    *w,
-                )
-            })
-            .collect()
-    };
     let expected = "850705917302346158473969077842325012481492940826976538415260309221576749875100";
     let mut e = JoinCountEngine::new(&p, limits()).unwrap();
     let delta = e.apply(Epoch(0), &left, &right).unwrap();
     assert_eq!(
-        render(delta),
+        scalar_deltas(delta),
         BTreeMap::from([("NULL".into(), -1), (expected.into(), 1)])
     );
     let reference = evaluate(
@@ -820,13 +814,13 @@ fn filtered_join_sum_carries_coefficient_beyond_i256() {
     )
     .unwrap();
     assert_eq!(
-        render(&reference.into_iter().collect::<Vec<_>>()),
+        scalar_deltas(&reference.into_iter().collect::<Vec<_>>()),
         BTreeMap::from([(expected.into(), 1)])
     );
     let remove_l: Vec<_> = left.into_iter().map(|(r, w)| (r, -w)).collect();
     let remove_r: Vec<_> = right.into_iter().map(|(r, w)| (r, -w)).collect();
     assert_eq!(
-        render(e.apply(Epoch(1), &remove_l, &remove_r).unwrap()),
+        scalar_deltas(e.apply(Epoch(1), &remove_l, &remove_r).unwrap()),
         BTreeMap::from([("NULL".into(), 1), (expected.into(), -1)])
     );
 }
