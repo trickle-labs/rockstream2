@@ -98,7 +98,6 @@ fn joined_sum_sql_fences_unproved_shapes() {
         "SELECT SUM(y.amount) FROM r x JOIN r y ON x.k = y.k WHERE x.k > 0",
         "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k WHERE l.g > 0",
         "SELECT SUM(r.amount + 1) FROM l JOIN r ON l.k = r.k",
-        "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k",
         "SELECT SUM(y.amount) FROM r x JOIN r y ON x.k = y.k",
     ];
     for sql in cases {
@@ -147,6 +146,39 @@ fn joined_sum_sql_fences_unproved_shapes() {
         ],
     )
     .unwrap();
+    let union = bind_join(
+        "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k", &rel
+    ).unwrap();
+    let mut union_engine = JoinCountEngine::new(
+        &union,
+        Limits {
+            input_rows: 16,
+            state_rows: 128,
+            output_rows: 16,
+            bytes: 1_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let union_delta = union_engine
+        .apply_sources(
+            Epoch(0),
+            &[
+                (RelationId(1), &vec![(left.clone(), 2)]),
+                (RelationId(2), &vec![(right.clone(), 1)]),
+            ],
+        )
+        .unwrap();
+    assert_eq!(union_delta.len(), 2);
+    assert!(
+        union_delta
+            .iter()
+            .any(|(row, weight)| row.values() == [Value::Null] && *weight == -1)
+    );
+    assert!(union_delta.iter().any(
+        |(row, weight)| matches!(&row.values()[0], Value::Numeric(n) if n.to_string() == "4.00")
+            && *weight == 1
+    ));
     let delta = engine
         .apply(Epoch(0), &vec![(left, 2)], &vec![(right, 1)])
         .unwrap();
