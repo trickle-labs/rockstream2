@@ -138,6 +138,26 @@ fn matched_predicate_and_both_source_rollback() {
             .unwrap(),
         &[(zero.clone(), -1), (one.clone(), 1)]
     );
+    let [
+        Value::BigInt(1),
+        Value::BigInt(1),
+        Value::Numeric(first),
+        Value::Numeric(last),
+    ] = e
+        .output()
+        .iter()
+        .find(|(_, weight)| *weight == 1)
+        .unwrap()
+        .0
+        .values()
+    else {
+        panic!("expected both SUM slots");
+    };
+    for actual in [first, last] {
+        assert_eq!(actual.scale(), 2);
+        assert_eq!(actual.display_scale(), 2);
+        assert_eq!(actual.to_string(), "3.00");
+    }
     assert_eq!(
         evaluate(
             &p,
