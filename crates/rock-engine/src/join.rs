@@ -111,11 +111,32 @@ pub(super) struct Prepared {
     pub(super) charge: usize,
 }
 
-struct PreparedResult {
-    row: Row,
-    old: i64,
-    new: i64,
-    charge: usize,
+pub(super) struct PreparedResult {
+    pub(super) row: Row,
+    pub(super) old: i64,
+    pub(super) new: i64,
+    pub(super) charge: usize,
+}
+
+pub(super) fn commit_results(result: &mut BTreeMap<Row, Stored>, changes: Vec<PreparedResult>) {
+    for item in changes {
+        if item.new == 0 {
+            result.remove(&item.row).expect("prepared result");
+        } else if item.old == 0 {
+            result.insert(
+                item.row,
+                Stored {
+                    count: item.new,
+                    charge: item.charge,
+                },
+            );
+        } else {
+            result.get_mut(&item.row).expect("prepared result").count = item.new;
+        }
+    }
+    if result.is_empty() {
+        *result = BTreeMap::new();
+    }
 }
 
 pub(super) struct JoinEpoch {
@@ -837,27 +858,7 @@ impl<'a> JoinEngine<'a> {
         }
         commit(&mut self.left, l);
         commit(&mut self.right, r);
-        for item in prepared_result {
-            if item.new == 0 {
-                self.result.remove(&item.row).expect("prepared result");
-            } else if item.old == 0 {
-                self.result.insert(
-                    item.row,
-                    Stored {
-                        count: item.new,
-                        charge: item.charge,
-                    },
-                );
-            } else {
-                self.result
-                    .get_mut(&item.row)
-                    .expect("prepared result")
-                    .count = item.new;
-            }
-        }
-        if self.result.is_empty() {
-            self.result = BTreeMap::new();
-        }
+        commit_results(&mut self.result, prepared_result);
         self.state_rows = state_rows;
         self.state_bytes = state_bytes;
         self.output = output;

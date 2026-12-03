@@ -1,5 +1,5 @@
 //! Indexed physical preimages and role indexes for a UNION feeding a join.
-use crate::join::{self, RESULT_NODE, Store, Stored};
+use crate::join::{self, PreparedResult, RESULT_NODE, Store, Stored};
 use crate::{
     Budget, Change, Error, Limits, clone_value, inspect_linear_source, sort_changes, transform,
 };
@@ -18,12 +18,6 @@ struct Role<'a> {
     source: usize,
     keys: Vec<usize>,
     store: Store,
-}
-struct ResultChange {
-    row: Row,
-    old: i64,
-    new: i64,
-    charge: usize,
 }
 
 /// A UNION ALL feeding one inner join. NUMERIC source representation is not admitted.
@@ -398,7 +392,7 @@ impl<'a> UnionJoinEngine<'a> {
                 .checked_add(output_row.allocated_bytes().ok_or(Error::ByteLimit)?)
                 .ok_or(Error::ByteLimit)?;
             output.push((output_row, delta));
-            result_changes.push(ResultChange {
+            result_changes.push(PreparedResult {
                 row,
                 old,
                 new,
@@ -423,27 +417,7 @@ impl<'a> UnionJoinEngine<'a> {
         for (role, pending) in self.roles.iter_mut().zip(role_pending) {
             role.store.commit(pending);
         }
-        for change in result_changes {
-            if change.new == 0 {
-                self.result.remove(&change.row).expect("prepared result");
-            } else if change.old == 0 {
-                self.result.insert(
-                    change.row,
-                    Stored {
-                        count: change.new,
-                        charge: change.charge,
-                    },
-                );
-            } else {
-                self.result
-                    .get_mut(&change.row)
-                    .expect("prepared result")
-                    .count = change.new;
-            }
-        }
-        if self.result.is_empty() {
-            self.result = BTreeMap::new();
-        }
+        join::commit_results(&mut self.result, result_changes);
         self.result_bytes = result_bytes;
         self.output = output;
         self.output_bytes = output_bytes;
