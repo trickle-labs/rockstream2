@@ -201,11 +201,11 @@ pub enum Node {
         groups: Vec<FieldId>,
         expr: Option<Expr>,
     },
-    /// Direct-source SUM of a BIGINT column, producing scale-zero NUMERIC.
+    /// SUM of a BIGINT expression, producing scale-zero NUMERIC.
     SumBigInt {
         input: Box<Plan>,
         groups: Vec<FieldId>,
-        field: FieldId,
+        expr: Expr,
     },
     /// Direct-source AVG of a BIGINT column.
     AvgBigInt {
@@ -461,13 +461,26 @@ impl Plan {
         id: FieldId,
         name: String,
     ) -> Result<Self, PlanError> {
+        Self::sum_bigint_expr(input, groups, Expr::Column(field), id, name)
+    }
+
+    /// BIGINT expression SUM over a source or filtered source.
+    pub fn sum_bigint_expr(
+        input: Self,
+        groups: Vec<FieldId>,
+        expr: Expr,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !sum_input(&input) {
+        if !sum_input(&input)
+            || (matches!(input.node(), Node::InnerJoin { .. }) && !matches!(expr, Expr::Column(_)))
+        {
             return Err(PlanError::WrongExpressionType);
         }
-        if Expr::Column(field).descriptor(&input.schema)?.0 != LogicalType::BigInt {
+        if expr.descriptor(&input.schema)?.0 != LogicalType::BigInt {
             return Err(PlanError::WrongExpressionType);
         }
         let count = Self::count(input, groups, None, id, name)?;
@@ -484,7 +497,7 @@ impl Plan {
             node: Node::SumBigInt {
                 input,
                 groups,
-                field,
+                expr,
             },
             depth: count.depth,
         })
@@ -513,7 +526,7 @@ impl Plan {
         let Node::SumBigInt {
             input,
             groups,
-            field,
+            expr: Expr::Column(field),
         } = sum.node
         else {
             unreachable!()
@@ -2068,33 +2081,52 @@ fn evaluate_node_boundary(
             }
             Ok(output)
         }
-        Node::SumBigInt {
-            input,
-            groups,
-            field,
-        }
-        | Node::SumDecimal {
-            input,
-            groups,
-            field,
-        }
-        | Node::AvgBigInt {
-            input,
-            groups,
-            field,
-        }
-        | Node::AvgDecimal {
-            input,
-            groups,
-            field,
-        } => {
+        Node::SumBigInt { .. }
+        | Node::SumDecimal { .. }
+        | Node::AvgBigInt { .. }
+        | Node::AvgDecimal { .. } => {
+            let (input, groups, field, expr) = match plan.node() {
+                Node::SumBigInt {
+                    input,
+                    groups,
+                    expr,
+                } => (input, groups, None, Some(expr)),
+                Node::SumDecimal {
+                    input,
+                    groups,
+                    field,
+                }
+                | Node::AvgBigInt {
+                    input,
+                    groups,
+                    field,
+                }
+                | Node::AvgDecimal {
+                    input,
+                    groups,
+                    field,
+                } => (input, groups, Some(*field), None),
+                _ => unreachable!(),
+            };
+            let field = match (field, expr) {
+                (Some(field), _) => Some(field),
+                (None, Some(Expr::Column(field))) => Some(*field),
+                _ => None,
+            };
             if matches!(
                 plan.node(),
                 Node::SumBigInt { .. } | Node::SumDecimal { .. }
             ) && matches!(input.node(), Node::InnerJoin { .. })
             {
-                let (groups_out, scale) =
-                    evaluate_join_sum(plan, input, groups, *field, sources, budget, depth + 1)?;
+                let (groups_out, scale) = evaluate_join_sum(
+                    plan,
+                    input,
+                    groups,
+                    field.expect("validated join SUM column"),
+                    sources,
+                    budget,
+                    depth + 1,
+                )?;
                 let mut output = BTreeMap::new();
                 for (key, (sum, seen)) in groups_out {
                     let mut values = budget.values(key.values().len())?;
@@ -2129,15 +2161,17 @@ fn evaluate_node_boundary(
                 grouped.insert(key, (NumericInteger::ZERO, 0));
             }
             budget.work(input.schema.fields().len())?;
-            let index = input
-                .schema
-                .fields()
-                .iter()
-                .position(|f| f.id == *field)
-                .expect("validated sum field");
-            let scale = match input.schema.fields()[index].data_type {
-                LogicalType::BigInt => 0,
-                LogicalType::Decimal(ty) => ty.scale(),
+            let index = field.map(|field| {
+                input
+                    .schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == field)
+                    .expect("validated sum field")
+            });
+            let scale = match index.map(|index| input.schema.fields()[index].data_type) {
+                None | Some(LogicalType::BigInt) => 0,
+                Some(LogicalType::Decimal(ty)) => ty.scale(),
                 _ => unreachable!("validated sum type"),
             };
             budget.work(rows.len())?;
@@ -2167,7 +2201,23 @@ fn evaluate_node_boundary(
                 budget.entry(grouped.len(), bytes, &key)?;
                 budget.bytes(16 * std::mem::size_of::<(NumericInteger, i128)>())?;
                 let state = grouped.entry(key).or_insert((NumericInteger::ZERO, 0));
-                match row.values()[index] {
+                let evaluated = if index.is_none() {
+                    Some(expression(
+                        expr.expect("validated SUM expression"),
+                        &input.schema,
+                        &row,
+                        budget,
+                        0,
+                    )?)
+                } else {
+                    None
+                };
+                let argument = match (index, evaluated.as_ref()) {
+                    (Some(index), _) => &row.values()[index],
+                    (None, Some(value)) => value,
+                    _ => unreachable!(),
+                };
+                match *argument {
                     Value::Null => (),
                     Value::BigInt(value) => {
                         let term = NumericInteger::from(value)
