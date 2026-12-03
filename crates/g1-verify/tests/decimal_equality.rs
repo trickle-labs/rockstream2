@@ -375,12 +375,24 @@ fn output_limit_rejection_keeps_state_for_same_epoch_retry() {
         engine.apply(Epoch(1), RelationId(1), &vec![(no, -1)]),
         Err(Error::InvalidMultiplicity)
     );
+    let expected = Row::new(plan.schema(), vec![Value::Boolean(true)]).unwrap();
+    let mut clean = Engine::new(&plan, lim).unwrap();
+    assert_eq!(
+        clean
+            .apply(Epoch(0), RelationId(1), &vec![(yes.clone(), 1)])
+            .unwrap(),
+        &vec![(expected.clone(), 1)]
+    );
+    let clean_delta = clean
+        .apply(Epoch(1), RelationId(1), &vec![(yes.clone(), -1)])
+        .unwrap()
+        .to_vec();
+    assert_eq!(clean_delta, vec![(expected, -1)]);
     assert_eq!(
         engine
             .apply(Epoch(1), RelationId(1), &vec![(yes, -1)])
-            .unwrap()
-            .len(),
-        1
+            .unwrap(),
+        &clean_delta
     );
 }
 
@@ -427,5 +439,148 @@ fn equality_cast_work_limit_rejects_without_commit() {
             .apply(Epoch(0), RelationId(1), &vec![])
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn cast_equality_on_repeated_union_stages_evaluates_once_per_output_row() {
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::Decimal(source),
+        nullable: true,
+    }])
+    .unwrap();
+    let row = |v| {
+        Row::new(
+            &schema,
+            vec![Value::Decimal(Decimal::new(source, v).unwrap())],
+        )
+        .unwrap()
+    };
+    let branch = Plan::source(RelationId(1), schema.clone());
+    let plan = Plan::filter(
+        Plan::union_all(branch.clone(), branch).unwrap(),
+        Expr::Equal(
+            Box::new(Expr::CastDecimal {
+                field: FieldId(1),
+                target,
+            }),
+            Box::new(Expr::Literal {
+                value: Value::Decimal(Decimal::new(target, 13).unwrap()),
+                data_type: LogicalType::Decimal(target),
+            }),
+        ),
+    )
+    .unwrap();
+    let yes = row(125);
+    let no = row(124);
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let changes = vec![(yes.clone(), 1), (no, 1)];
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &changes).unwrap(),
+        &vec![(yes.clone(), 2)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), changes)]),
+            ReferenceLimits {
+                work: 1_000_000,
+                rows: 100,
+                bytes: 1_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(yes.clone(), 2)])
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(row(9995), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(yes.clone(), -1)])
+            .unwrap(),
+        &vec![(yes, -2)]
+    );
+}
+
+#[test]
+fn cast_equality_filters_decimal_sum_with_raw_expected_total() {
+    use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+    use rock_engine::SumEngine;
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(target),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let row = |x, y| {
+        Row::new(
+            &schema,
+            vec![
+                Value::Decimal(Decimal::new(source, x).unwrap()),
+                Value::Decimal(Decimal::new(target, y).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let yes = row(125, 13);
+    let no = row(124, 13);
+    let plan = bind(
+        "SELECT SUM(x) FROM t WHERE y = CAST(x AS DECIMAL(3,1))",
+        "t",
+        RelationId(1),
+        schema,
+    )
+    .unwrap();
+    let mut sum_limits = limits();
+    sum_limits.work = 50_000_000;
+    let mut engine = SumEngine::new(&plan, sum_limits).unwrap();
+    let input = vec![(yes.clone(), 2), (no, 1)];
+    let expected = Row::new(
+        plan.schema(),
+        vec![Value::Numeric(
+            ScaledNumeric::new(NumericInteger::from(250), 2).unwrap(),
+        )],
+    )
+    .unwrap();
+    let old = Row::new(plan.schema(), vec![Value::Null]).unwrap();
+    let out = engine.apply(Epoch(0), RelationId(1), &input).unwrap();
+    assert_eq!(out.len(), 2);
+    assert_eq!(
+        out.iter().cloned().collect::<BTreeMap<_, _>>(),
+        BTreeMap::from([(old, -1), (expected.clone(), 1)])
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), input)]),
+            ReferenceLimits {
+                work: 1_000_000,
+                rows: 100,
+                bytes: 1_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected, 1)])
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(yes, -3)]),
+        Err(Error::InvalidMultiplicity)
     );
 }
