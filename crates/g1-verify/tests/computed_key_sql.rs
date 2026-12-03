@@ -447,3 +447,81 @@ fn computed_keys_do_not_open_numeric_sources_or_paired_sum() {
         Err(rock_sql::BindError::Unsupported)
     );
 }
+
+#[test]
+fn grouped_count_both_computed_sides_and_where_match_raw_reference() {
+    let (l, r) = (left(), right());
+    let rel = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let sql = "SELECT l.id, COUNT(r.id) AS n FROM lefts l JOIN rights r ON (r.id > 0) = (l.v > 0) WHERE r.enabled GROUP BY l.id";
+    let p = bind_join(sql, &rel).unwrap();
+    let out = |id, n| Row::new(p.schema(), vec![Value::BigInt(id), Value::BigInt(n)]).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    add(&mut bag, e.output());
+    assert!(bag.is_empty());
+    let a = lr(1, Some(1));
+    let b = lr(2, Some(-1));
+    let x = rr(1, Some(true));
+    let y = rr(2, Some(false));
+    let z = rr(-2, Some(true));
+    let first = vec![(a.clone(), 2), (b.clone(), 1)];
+    let right_first = vec![(x.clone(), 3), (y.clone(), 1)];
+    add(&mut bag, e.apply(Epoch(0), &first, &right_first).unwrap());
+    let expected = BTreeMap::from([(out(1, 6), 1)]);
+    assert_eq!(bag, expected);
+    let ref_limits = ReferenceLimits {
+        rows: 1000,
+        bytes: 10_000_000,
+        work: 100_000_000,
+    };
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), first), (RelationId(2), right_first)]),
+            ref_limits
+        )
+        .unwrap(),
+        expected
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(lr(99, Some(1)), -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    add(
+        &mut bag,
+        e.apply(
+            Epoch(1),
+            &vec![(a.clone(), -1)],
+            &vec![(y, -1), (z.clone(), 1)],
+        )
+        .unwrap(),
+    );
+    let expected = BTreeMap::from([(out(1, 3), 1), (out(2, 1), 1)]);
+    assert_eq!(bag, expected);
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), vec![(a, 1), (b, 1)]),
+                (RelationId(2), vec![(x, 3), (z, 1)])
+            ]),
+            ref_limits
+        )
+        .unwrap(),
+        expected
+    );
+}
