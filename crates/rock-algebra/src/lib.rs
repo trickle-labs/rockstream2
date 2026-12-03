@@ -253,6 +253,7 @@ pub enum Node {
         input: Box<Plan>,
         groups: Vec<FieldId>,
         slots: Vec<AggregateSlot>,
+        has_avg: bool,
     },
     InnerJoin {
         left: Box<Plan>,
@@ -275,8 +276,7 @@ impl Plan {
     }
 
     pub fn filter(input: Self, predicate: Expr) -> Result<Self, PlanError> {
-        if matches!(input.node(), Node::OrderedAggregates { slots, .. } if slots.iter().take(4).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })))
-        {
+        if matches!(input.node(), Node::OrderedAggregates { has_avg: true, .. }) {
             return Err(PlanError::WrongExpressionType);
         }
         if input.depth >= 128 {
@@ -296,8 +296,7 @@ impl Plan {
     }
 
     pub fn project(input: Self, expressions: Vec<Projection>) -> Result<Self, PlanError> {
-        if matches!(input.node(), Node::OrderedAggregates { slots, .. } if slots.iter().take(4).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })))
-        {
+        if matches!(input.node(), Node::OrderedAggregates { has_avg: true, .. }) {
             return Err(PlanError::WrongExpressionType);
         }
         if input.depth >= 128 {
@@ -538,11 +537,13 @@ impl Plan {
                 .checked_add(field.name.len())
                 .ok_or(PlanError::ResourceLimit)?;
         }
+        let mut has_avg = false;
         for (i, slot) in slots.iter().enumerate() {
-            if matches!(slot, AggregateSlot::AvgDecimal { .. })
-                && (!matches!(input.node(), Node::Source(_)) || slots.len() > 4)
-            {
-                return Err(PlanError::WrongExpressionType);
+            if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
+                if !matches!(input.node(), Node::Source(_)) {
+                    return Err(PlanError::WrongExpressionType);
+                }
+                has_avg = true;
             }
             let (field, id, name, sum) = match slot {
                 AggregateSlot::CountStar { id, name } => (None, *id, name, false),
@@ -651,6 +652,7 @@ impl Plan {
                 input: Box::new(input),
                 groups,
                 slots,
+                has_avg,
             },
         })
     }
@@ -2859,12 +2861,7 @@ fn evaluate_representations_inner(
                 }
                 Ok(output)
             }
-            Node::OrderedAggregates { slots, .. }
-                if slots
-                    .iter()
-                    .take(4)
-                    .any(|s| matches!(s, AggregateSlot::AvgDecimal { .. })) =>
-            {
+            Node::OrderedAggregates { has_avg: true, .. } => {
                 let rows = evaluate_node_boundary(plan, sources, budget, depth + 1, true)?;
                 let mut output = BTreeMap::new();
                 for (row, count) in rows {
@@ -2955,8 +2952,7 @@ fn evaluate_node_boundary(
     if depth != 0
         && !representation_boundary
         && (matches!(plan.node, Node::AvgDecimal { .. })
-            || matches!(plan.node(), Node::OrderedAggregates { slots, .. }
-                if slots.iter().take(4).any(|s| matches!(s, AggregateSlot::AvgDecimal { .. }))))
+            || matches!(plan.node(), Node::OrderedAggregates { has_avg: true, .. }))
     {
         return Err(EvaluationError::UnsupportedPlan);
     }
@@ -2965,6 +2961,7 @@ fn evaluate_node_boundary(
             input,
             groups,
             slots,
+            ..
         } => {
             if matches!(input.node(), Node::InnerJoin { .. })
                 || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))

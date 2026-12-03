@@ -103,3 +103,62 @@ fn joined_ordered_avg_cannot_lose_scale_at_outer_projection() {
         Err(EvaluationError::UnsupportedPlan)
     );
 }
+
+#[test]
+fn far_end_ordered_avg_is_fenced_through_join() {
+    let d = DecimalType::new(8, 0).unwrap();
+    let source = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let right = Schema::new(vec![field(3, LogicalType::BigInt)]).unwrap();
+    let slots = (0..64)
+        .map(|i| {
+            if i == 63 {
+                AggregateSlot::AvgDecimal {
+                    field: FieldId(2),
+                    id: FieldId(10 + i),
+                    name: format!("a{i}"),
+                }
+            } else {
+                AggregateSlot::Count {
+                    field: FieldId(1),
+                    id: FieldId(10 + i),
+                    name: format!("c{i}"),
+                }
+            }
+        })
+        .collect();
+    let avg =
+        Plan::ordered_aggregates(Plan::source(RelationId(1), source), vec![FieldId(1)], slots)
+            .unwrap();
+    let join = Plan::inner_join(
+        avg,
+        Plan::source(RelationId(2), right),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let projected = Plan::project(
+        join,
+        vec![Projection {
+            id: FieldId(100),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(73)),
+        }],
+    )
+    .unwrap();
+    let sources = Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]);
+    assert_eq!(
+        evaluate(
+            &projected,
+            &sources,
+            ReferenceLimits {
+                rows: 1000,
+                bytes: 100_000_000,
+                work: 1_000_000_000
+            }
+        ),
+        Err(EvaluationError::UnsupportedPlan)
+    );
+}

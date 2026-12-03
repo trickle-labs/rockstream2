@@ -211,9 +211,8 @@ pub(super) fn finalize(sum: i256, count: i128) -> Result<ScaledNumeric, Error> {
 pub struct OrderedAvgEngine<'a>(CountEngine<'a>);
 impl<'a> OrderedAvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        if !matches!(plan.node(), Node::OrderedAggregates { input, slots, .. }
-            if matches!(input.node(), Node::Source(_))
-            && slots.iter().take(4).any(|s| matches!(s, rock_algebra::AggregateSlot::AvgDecimal { .. })))
+        if !matches!(plan.node(), Node::OrderedAggregates { input, has_avg: true, .. }
+            if matches!(input.node(), Node::Source(_)))
         {
             return Err(Error::UnsupportedPlan);
         }

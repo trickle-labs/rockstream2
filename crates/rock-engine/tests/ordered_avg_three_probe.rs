@@ -52,27 +52,6 @@ fn ordered_slots_independent_support_scale_and_retry() {
         bytes: 100_000_000,
         work: 1_000_000_000,
     };
-    let five = (0..5)
-        .map(|i| {
-            if i == 4 {
-                AggregateSlot::AvgDecimal {
-                    field: FieldId(3),
-                    id: FieldId(5 + i),
-                    name: format!("a{i}"),
-                }
-            } else {
-                AggregateSlot::Count {
-                    field: FieldId(2),
-                    id: FieldId(5 + i),
-                    name: format!("n{i}"),
-                }
-            }
-        })
-        .collect();
-    assert!(
-        Plan::ordered_aggregates(Plan::source(RelationId(1), schema.clone()), vec![], five)
-            .is_err()
-    );
     for grouped in [false, true] {
         for variant in 0..5 {
             let avg = |field, id| AggregateSlot::AvgDecimal {
