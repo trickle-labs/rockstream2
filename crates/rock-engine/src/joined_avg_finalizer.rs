@@ -398,6 +398,8 @@ mod tests {
                 raw_input_scale,
                 raw_scale,
                 expected,
+                _,
+                _,
             ] = fields.as_slice()
             else {
                 panic!("invalid oracle row")

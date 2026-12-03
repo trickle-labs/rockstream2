@@ -7,7 +7,6 @@ an exact integer quotient half away from zero. This generates expectations, not
 proof that a database can physically materialize these enormous supports.
 """
 from fractions import Fraction
-import json
 
 def lead(value):
     assert value >= 0
@@ -65,4 +64,5 @@ cases = [
  ('wide_987654321_123457_scale19', ((m-1)*987654321)//123457, m-1, 19),
 ]
 for name,n,d,s in cases:
-    print(json.dumps({'case':name,'sum':str(n),'count':str(d),'input_scale':s,**evaluate(n,d,s)},separators=(',',':')))
+    result = evaluate(n, d, s)
+    print('|'.join(map(str, (name, n, d, s, result['scale'], result['coefficient'], result['old_i256_double_overflow'], result['remainder_relation']))))

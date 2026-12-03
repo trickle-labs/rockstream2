@@ -2049,7 +2049,7 @@ fn avg_join_decimal_value(
         }
     }
     // For each decimal digit, remainder < denominator; 10*remainder
-    // plus the digit is < 2^258 and needs at most nine subtractions.
+    // plus the digit is < 2^259 and needs at most nine subtractions.
     let mut den_bytes = [0u8; 48];
     den_bytes[..32].copy_from_slice(&denominator.to_le_bytes());
     let den = U384::from_le_slice(&den_bytes);
@@ -2294,6 +2294,8 @@ mod joined_average_bound_tests {
                 raw_input_scale,
                 raw_scale,
                 expected,
+                _,
+                _,
             ] = fields.as_slice()
             else {
                 panic!("invalid oracle row")
