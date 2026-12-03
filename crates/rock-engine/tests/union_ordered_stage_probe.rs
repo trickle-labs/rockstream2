@@ -601,3 +601,121 @@ fn staged_output_limit_preserves_both_sources_and_allows_retry() {
         delta
     );
 }
+
+#[test]
+fn staged_calibrated_work_byte_state_failures_are_atomic() {
+    let s = Schema::new(vec![field(1)]).unwrap();
+    let r = Plan::source(RelationId(1), s.clone());
+    let t = Plan::source(RelationId(2), s.clone());
+    let p = Plan::filter(Plan::union_all(r, t).unwrap(), pred(Value::Boolean(true))).unwrap();
+    let row = |v| Row::new(&s, vec![Value::BigInt(v)]).unwrap();
+    let seed = row(1);
+    let initial = vec![(seed.clone(), 1)];
+    let empty = vec![];
+    let big_r: Vec<_> = (10..16).map(|i| (row(i), 1)).collect();
+    let big_s: Vec<_> = (20..26).map(|i| (row(i), 1)).collect();
+    for kind in 0..3 {
+        let trial = |n| {
+            let mut l = bounds();
+            match kind {
+                0 => l.work = n,
+                1 => l.bytes = n,
+                _ => l.state_rows = n,
+            };
+            let Ok(mut e) = Engine::new(&p, l) else {
+                return false;
+            };
+            if e.apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &initial), (RelationId(2), &empty)],
+            )
+            .is_err()
+            {
+                return false;
+            };
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &big_r), (RelationId(2), &big_s)],
+            )
+            .is_ok()
+        };
+        let mut high = match kind {
+            0 => 1_000_000_000,
+            1 => 100_000_000,
+            _ => 128,
+        };
+        assert!(trial(high));
+        let mut low = 0;
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if trial(mid) { high = mid } else { low = mid }
+        }
+        let mut l = bounds();
+        match kind {
+            0 => l.work = low,
+            1 => l.bytes = low,
+            _ => l.state_rows = low,
+        };
+        let mut e = Engine::new(&p, l).unwrap();
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &initial), (RelationId(2), &empty)],
+        )
+        .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &big_r), (RelationId(2), &big_s)]
+            ),
+            Err(match kind {
+                0 => Error::WorkLimit,
+                1 => Error::ByteLimit,
+                _ => Error::StateLimit,
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        for (r, s) in [
+            (vec![(big_r[0].0.clone(), -1)], vec![]),
+            (vec![], vec![(big_s[0].0.clone(), -1)]),
+        ] {
+            assert_eq!(
+                e.apply_sources(Epoch(1), &[(RelationId(1), &r), (RelationId(2), &s)]),
+                Err(Error::InvalidMultiplicity)
+            );
+        }
+        let remove = vec![(seed.clone(), -1)];
+        let delta = e
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(delta, vec![(seed.clone(), -1)]);
+        let mut clean = Engine::new(&p, l).unwrap();
+        clean
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &initial), (RelationId(2), &empty)],
+            )
+            .unwrap();
+        assert_eq!(
+            clean
+                .apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &remove), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            delta
+        );
+        assert_eq!(
+            e.apply_sources(
+                Epoch(2),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
+}
