@@ -627,3 +627,49 @@ fn descriptor_limit_admits_4096_and_rejects_4097() {
         Err(PlanError::ResourceLimit)
     ));
 }
+
+#[test]
+fn full_descriptor_ceiling_executes_and_drains() {
+    let schema = Schema::new(vec![field(1, LogicalType::BigInt)]).unwrap();
+    let input = Row::new(&schema, vec![Value::BigInt(7)]).unwrap();
+    let slots = (0..4096)
+        .map(|i| AggregateSlot::Count {
+            field: FieldId(1),
+            id: FieldId(i + 2),
+            name: format!("c{i}"),
+        })
+        .collect();
+    let plan =
+        Plan::ordered_aggregates(Plan::source(RelationId(1), schema), vec![], slots).unwrap();
+    let raw = |n| Row::new(plan.schema(), vec![Value::BigInt(n); 4096]).unwrap();
+    let empty = raw(0);
+    let one = raw(1);
+    // Existing limits explicitly bound all 4096 slot backing, result rows and work.
+    let mut engine = CountEngine::new(&plan, limits()).unwrap();
+    assert_eq!(engine.output(), &[(empty.clone(), 1)]);
+    assert_eq!(
+        evaluate(&plan, &Sources::from([(RelationId(1), vec![])]), refs()).unwrap(),
+        BTreeMap::from([(empty.clone(), 1)])
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(input.clone(), 1)])
+            .unwrap(),
+        &[(empty.clone(), -1), (one.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), vec![(input.clone(), 1)])]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(one.clone(), 1)])
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(input, -1)])
+            .unwrap(),
+        &[(one, -1), (empty, 1)]
+    );
+}
