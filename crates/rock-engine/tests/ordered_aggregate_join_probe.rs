@@ -1,4 +1,4 @@
-use rock_algebra::{AggregateSlot, EvaluationError, Plan, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{AggregateSlot, Plan, ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -132,7 +132,7 @@ fn joined_slots_match_raw_cuts_and_cancel_wide_changes() {
                 bytes: 100_000_000
             }
         ),
-        Err(EvaluationError::UnsupportedPlan)
+        Ok(std::collections::BTreeMap::from([(out(1), 1)]))
     );
 }
 
