@@ -61,6 +61,16 @@ fn ordered_stages_fail_atomically_and_retry() {
             .unwrap()
             .is_empty()
     );
+    let mut clean = JoinCountEngine::new(&plan, limits()).unwrap();
+    clean
+        .apply_sources(
+            Epoch(0),
+            &[
+                (RelationId(1), &vec![(negative.clone(), 1)]),
+                (RelationId(2), &vec![(overflow.clone(), 1)]),
+            ],
+        )
+        .unwrap();
     let before = engine.output().to_vec();
     assert_eq!(
         engine.apply_sources(
@@ -77,17 +87,19 @@ fn ordered_stages_fail_atomically_and_retry() {
     );
     assert_eq!(engine.epoch(), Epoch(1));
     assert_eq!(engine.output(), before);
-    assert!(
-        engine
-            .apply_sources(
-                Epoch(1),
-                &[
-                    (RelationId(1), &vec![(negative, -1), (positive, 1)]),
-                    (RelationId(2), &vec![(overflow, -1), (safe, 1)])
-                ]
-            )
-            .is_ok()
-    );
+    let r = vec![(negative, -1), (positive, 1)];
+    let s = vec![(overflow, -1), (safe.clone(), 1)];
+    let batches = [(RelationId(1), &r), (RelationId(2), &s)];
+    let output = |n| Row::new(plan.schema(), vec![Value::BigInt(n)]).unwrap();
+    let retry = engine.apply_sources(Epoch(1), &batches).unwrap().to_vec();
+    assert_eq!(retry, vec![(output(0), -1), (output(2), 1)]);
+    assert_eq!(retry, clean.apply_sources(Epoch(1), &batches).unwrap());
+    let r = vec![];
+    let s = vec![(safe, -1)];
+    let batches = [(RelationId(1), &r), (RelationId(2), &s)];
+    let delta = engine.apply_sources(Epoch(2), &batches).unwrap().to_vec();
+    assert_eq!(delta, vec![(output(2), -1), (output(1), 1)]);
+    assert_eq!(delta, clean.apply_sources(Epoch(2), &batches).unwrap());
 
     let sql = SQL.replace("WHERE t.x > 1", "WHERE false");
     let plan = bind_join(&sql, &relations).unwrap();
