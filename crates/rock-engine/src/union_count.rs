@@ -20,6 +20,12 @@ impl<'a> UnionCountEngine<'a> {
         let Node::Count { input, .. } = count_plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
+        if !matches!(
+            input.node(),
+            Node::UnionAll { .. } | Node::Filter { .. } | Node::Project { .. }
+        ) {
+            return Err(Error::UnsupportedPlan);
+        }
         let source = Engine::new_inner(input, limits, false)?;
         if source.union.is_none() {
             return Err(Error::UnsupportedPlan);

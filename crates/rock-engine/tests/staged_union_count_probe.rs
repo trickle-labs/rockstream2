@@ -459,3 +459,198 @@ fn staged_numeric_source_remains_fenced() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn nonunion_count_keeps_unsupported_precedence_under_zero_work() {
+    let schema = Schema::new(vec![f(1, false)]).unwrap();
+    let source = Plan::source(RelationId(1), schema);
+    let p = Plan::count(source, vec![], None, FieldId(2), "n".into()).unwrap();
+    let mut l = bounds();
+    l.work = 0;
+    assert!(matches!(
+        UnionCountEngine::new(&p, l),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn staged_count_resource_failures_preserve_both_sources_and_retry() {
+    let schema = Schema::new(vec![f(1, false)]).unwrap();
+    let u = Plan::union_all(
+        Plan::source(RelationId(1), schema.clone()),
+        Plan::source(RelationId(2), schema.clone()),
+    )
+    .unwrap();
+    let stage = Plan::filter(
+        u,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let p = Plan::count(stage, vec![FieldId(1)], None, FieldId(2), "n".into()).unwrap();
+    let row = |v| Row::new(&schema, vec![Value::BigInt(v)]).unwrap();
+    let seed = row(1);
+    let a = row(2);
+    let b = row(3);
+    let initial = vec![(seed.clone(), 1)];
+    let empty = vec![];
+    let replace_r = vec![(seed.clone(), -1), (a.clone(), 1)];
+    let replace_s = vec![(b.clone(), 1)];
+    let big_r: Vec<_> = (10..16).map(|v| (row(v), 1)).collect();
+    let big_s: Vec<_> = (20..26).map(|v| (row(v), 1)).collect();
+    for kind in 0..4 {
+        let mut l = bounds();
+        if kind == 0 {
+            l.output_rows = 1
+        } else {
+            let trial = |n| {
+                let mut l = bounds();
+                match kind {
+                    1 => l.work = n,
+                    2 => l.bytes = n,
+                    _ => l.state_rows = n,
+                };
+                let Ok(mut e) = UnionCountEngine::new(&p, l) else {
+                    return false;
+                };
+                if e.apply_sources(
+                    Epoch(0),
+                    &[(RelationId(1), &initial), (RelationId(2), &empty)],
+                )
+                .is_err()
+                {
+                    return false;
+                };
+                e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &big_r), (RelationId(2), &big_s)],
+                )
+                .is_ok()
+            };
+            let mut high = match kind {
+                1 => 1_000_000_000,
+                2 => 100_000_000,
+                _ => 128,
+            };
+            assert!(trial(high));
+            let mut low = 0;
+            while low + 1 < high {
+                let mid = low + (high - low) / 2;
+                if trial(mid) { high = mid } else { low = mid }
+            }
+            match kind {
+                1 => l.work = low,
+                2 => l.bytes = low,
+                _ => l.state_rows = low,
+            }
+        }
+        let mut e = UnionCountEngine::new(&p, l).unwrap();
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &initial), (RelationId(2), &empty)],
+        )
+        .unwrap();
+        let before = e.output().to_vec();
+        let (r, s) = if kind == 0 {
+            (&replace_r, &replace_s)
+        } else {
+            (&big_r, &big_s)
+        };
+        assert_eq!(
+            e.apply_sources(Epoch(1), &[(RelationId(1), r), (RelationId(2), s)]),
+            Err(match kind {
+                0 => Error::OutputLimit,
+                1 => Error::WorkLimit,
+                2 => Error::ByteLimit,
+                _ => Error::StateLimit,
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        for (x, y) in [
+            (vec![(r.last().unwrap().0.clone(), -1)], vec![]),
+            (vec![], vec![(s[0].0.clone(), -1)]),
+        ] {
+            assert_eq!(
+                e.apply_sources(Epoch(1), &[(RelationId(1), &x), (RelationId(2), &y)]),
+                Err(Error::InvalidMultiplicity)
+            );
+        }
+        let remove = vec![(seed.clone(), -1)];
+        let delta = e
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)],
+            )
+            .unwrap()
+            .to_vec();
+        let expected = Row::new(p.schema(), vec![Value::BigInt(1), Value::BigInt(1)]).unwrap();
+        assert_eq!(delta, vec![(expected, -1)]);
+        let mut clean = UnionCountEngine::new(&p, l).unwrap();
+        clean
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &initial), (RelationId(2), &empty)],
+            )
+            .unwrap();
+        assert_eq!(
+            clean
+                .apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &remove), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            delta
+        );
+        assert_eq!(
+            e.apply_sources(
+                Epoch(2),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
+}
+
+#[test]
+fn unary_discovery_is_bounded_and_charged_before_following_plan() {
+    let schema = Schema::new(vec![f(1, false)]).unwrap();
+    let source = Plan::source(RelationId(1), schema);
+    let pred = || Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    let invalid = Plan::count(
+        Plan::filter(source.clone(), pred()).unwrap(),
+        vec![],
+        None,
+        FieldId(2),
+        "n".into(),
+    )
+    .unwrap();
+    let mut zero = bounds();
+    zero.work = 0;
+    assert!(matches!(
+        UnionCountEngine::new(&invalid, zero),
+        Err(Error::WorkLimit)
+    ));
+    assert!(matches!(
+        UnionCountEngine::new(&invalid, bounds()),
+        Err(Error::UnsupportedPlan)
+    ));
+    let valid = Plan::count(
+        Plan::filter(Plan::union_all(source.clone(), source).unwrap(), pred()).unwrap(),
+        vec![],
+        None,
+        FieldId(2),
+        "n".into(),
+    )
+    .unwrap();
+    assert!(matches!(
+        UnionCountEngine::new(&valid, zero),
+        Err(Error::WorkLimit)
+    ));
+    assert!(UnionCountEngine::new(&valid, bounds()).is_ok());
+}
