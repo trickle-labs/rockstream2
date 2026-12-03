@@ -213,3 +213,241 @@ fn expression_slot_work_and_byte_rejection_preserves_seed() {
         assert_eq!(retry.len(), 1);
     }
 }
+
+#[test]
+fn zero_net_suppresses_overflow_but_zero_weight_rows_are_validated() {
+    use rock_core::{Epoch, Row};
+    use rock_engine::{CountEngine, Error, Limits};
+    let source = source();
+    let schema = source.schema().clone();
+    let p = Plan::ordered_aggregates(source, vec![], vec![slot(0)]).unwrap();
+    let mut e = CountEngine::new(
+        &p,
+        Limits {
+            input_rows: 8,
+            state_rows: 16,
+            output_rows: 8,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let bad = Row::new(&schema, vec![Value::BigInt(i64::MAX)]).unwrap();
+    assert!(
+        e.apply(Epoch(0), RelationId(1), &vec![(bad.clone(), 1), (bad, -1)])
+            .unwrap()
+            .is_empty()
+    );
+    let wrong = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::BinaryUtf8V1,
+        nullable: true,
+    }])
+    .unwrap();
+    let malformed = Row::new(&wrong, vec![Value::Text("bad".into())]).unwrap();
+    assert!(matches!(
+        e.apply(Epoch(1), RelationId(1), &vec![(malformed, 0)]),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), Epoch(1));
+}
+
+#[test]
+fn avg_and_expression_slots_use_representation_aware_facade() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate_avg_representations};
+    use rock_core::{
+        Epoch, Row,
+        decimal::{Decimal, DecimalType},
+    };
+    use rock_engine::{CountEngine, Error, Limits, OrderedAvgEngine};
+    let d = DecimalType::new(8, 2).unwrap();
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(d),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), s.clone()),
+        vec![],
+        vec![
+            slot(0),
+            AggregateSlot::AvgDecimal {
+                field: FieldId(2),
+                id: FieldId(3),
+                name: "avg".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let lim = Limits {
+        input_rows: 8,
+        state_rows: 16,
+        output_rows: 8,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    assert!(matches!(
+        CountEngine::new(&p, lim),
+        Err(Error::UnsupportedPlan)
+    ));
+    let row = Row::new(
+        &s,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(d, 250).unwrap()),
+        ],
+    )
+    .unwrap();
+    let mut e = OrderedAvgEngine::new(&p, lim).unwrap();
+    let out = e
+        .apply(Epoch(0), RelationId(1), &vec![(row.clone(), 1)])
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().any(|(r,w)|w==1 && matches!(r.values(),[Value::BigInt(1),Value::Numeric(v)] if v.to_string()=="2.5000000000000000")));
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), vec![(row, 1)])]),
+        ReferenceLimits {
+            rows: 16,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(reference.len(), 1);
+    assert!(
+        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(1),Value::Numeric(v)] if v.to_string()=="2.5000000000000000")
+    );
+}
+
+#[test]
+fn expression_slots_evaluate_in_declared_order() {
+    use rock_core::{Epoch, Row};
+    use rock_engine::{CountEngine, Error, Limits};
+    let s = source();
+    let schema = s.schema().clone();
+    let add = Expr::Add(
+        Box::new(Expr::Column(FieldId(1))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let text = || Expr::Literal {
+        value: Value::Text("x".repeat(100_000)),
+        data_type: LogicalType::BinaryUtf8V1,
+    };
+    let equal = Expr::Equal(Box::new(text()), Box::new(text()));
+    let make = |first: Expr, second: Expr| {
+        Plan::ordered_aggregates(
+            s.clone(),
+            vec![],
+            vec![
+                AggregateSlot::CountExpr {
+                    expr: Box::new(first),
+                    id: FieldId(2),
+                    name: "a".into(),
+                },
+                AggregateSlot::CountExpr {
+                    expr: Box::new(second),
+                    id: FieldId(3),
+                    name: "b".into(),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let first = make(add.clone(), equal.clone());
+    let reversed = make(equal, add);
+    let row = Row::new(&schema, vec![Value::BigInt(i64::MAX)]).unwrap();
+    let run = |p: &Plan, work| {
+        let lim = Limits {
+            input_rows: 8,
+            state_rows: 16,
+            output_rows: 8,
+            bytes: 10_000_000,
+            work,
+        };
+        match CountEngine::new(p, lim) {
+            Ok(mut e) => e
+                .apply(Epoch(0), RelationId(1), &vec![(row.clone(), 1)])
+                .map(|_| ()),
+            Err(e) => Err(e),
+        }
+    };
+    let (mut lo, mut hi) = (0, 100_000_000);
+    assert_eq!(run(&first, hi), Err(Error::Overflow));
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if run(&first, mid) == Err(Error::Overflow) {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    assert_eq!(run(&first, lo), Err(Error::Overflow));
+    assert_eq!(run(&reversed, lo), Err(Error::WorkLimit));
+}
+
+#[test]
+fn expression_slot_output_limit_preserves_seed_and_retry() {
+    use rock_core::{Epoch, Row};
+    use rock_engine::{CountEngine, Error, Limits};
+    let s = source();
+    let schema = s.schema().clone();
+    let p = Plan::ordered_aggregates(s, vec![FieldId(1)], vec![slot(0)]).unwrap();
+    let row = |n| Row::new(&schema, vec![Value::BigInt(n)]).unwrap();
+    let a = row(1);
+    let fresh = row(2);
+    let lim = Limits {
+        input_rows: 8,
+        state_rows: 16,
+        output_rows: 1,
+        bytes: 10_000_000,
+        work: 100_000_000,
+    };
+    let mut e = CountEngine::new(&p, lim).unwrap();
+    e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+        .unwrap();
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(a.clone(), 1), (fresh.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(fresh, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let retry = e
+        .apply(Epoch(1), RelationId(1), &vec![(a.clone(), -1)])
+        .unwrap()
+        .to_vec();
+    let mut clean = CountEngine::new(&p, lim).unwrap();
+    clean
+        .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+        .unwrap();
+    assert_eq!(
+        retry,
+        clean
+            .apply(Epoch(1), RelationId(1), &vec![(a, -1)])
+            .unwrap()
+    );
+    assert_eq!(retry.len(), 1);
+}
