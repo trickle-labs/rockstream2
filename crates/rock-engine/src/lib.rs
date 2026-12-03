@@ -119,6 +119,7 @@ pub struct Engine<'a> {
     source_has_numeric: bool,
     result_has_numeric: bool,
     union: Option<UnionInputs<'a>>,
+    union_staged: bool,
     plan_bytes: usize,
     plan_work: usize,
     limits: Limits,
@@ -145,6 +146,7 @@ impl<'a> Engine<'a> {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
         };
+        let mut union_staged = false;
         let union_plan = match plan.node() {
             Node::Project { input, expressions }
                 if matches!(input.node(), Node::UnionAll { .. }) =>
@@ -161,7 +163,7 @@ impl<'a> Engine<'a> {
                 for item in expressions {
                     plan_budget.bytes(item.name.capacity())?;
                     if !matches!(item.expr, Expr::Column(_)) {
-                        return Err(Error::UnsupportedPlan);
+                        union_staged = true;
                     }
                     inspect_expr(&item.expr, &mut plan_budget, 0)?;
                 }
@@ -169,7 +171,7 @@ impl<'a> Engine<'a> {
             }
             _ => plan,
         };
-        let union_roles = match union_plan.node() {
+        let mut union_roles = match union_plan.node() {
             Node::UnionAll { left, right } => {
                 plan_budget.work(
                     union_plan
@@ -191,12 +193,31 @@ impl<'a> Engine<'a> {
             _ => None,
         };
         let first_plan = union_roles.map_or(plan, |roles| roles[0]);
-        let (source, source_schema, source_has_numeric) =
-            inspect_linear_source(first_plan, &mut plan_budget)?;
+        let first = inspect_linear_root(first_plan, &mut plan_budget, union_roles.is_none())?;
+        let (source, source_schema, source_has_numeric) = match first {
+            LinearInspection::Source(id, schema, numeric) => (id, schema, numeric),
+            LinearInspection::Union(anchor) => {
+                let Node::UnionAll { left, right } = anchor.node() else {
+                    unreachable!()
+                };
+                union_staged = true;
+                union_roles = Some([left.as_ref(), right.as_ref()]);
+                match inspect_linear_root(left, &mut plan_budget, false)? {
+                    LinearInspection::Source(id, schema, numeric) => (id, schema, numeric),
+                    LinearInspection::Union(_) => unreachable!(),
+                }
+            }
+        };
         let second_info = match union_roles {
-            Some(roles) => Some(inspect_linear_source(roles[1], &mut plan_budget)?),
+            Some(roles) => match inspect_linear_root(roles[1], &mut plan_budget, false)? {
+                LinearInspection::Source(id, schema, numeric) => Some((id, schema, numeric)),
+                LinearInspection::Union(_) => unreachable!(),
+            },
             None => None,
         };
+        if union_staged {
+            inspect_union_numeric_schemas(plan, &mut plan_budget, 0)?;
+        }
         plan_budget.work(plan.schema().fields().len())?;
         let result_has_numeric = plan
             .schema()
@@ -270,6 +291,7 @@ impl<'a> Engine<'a> {
             source_has_numeric,
             result_has_numeric,
             union,
+            union_staged,
             plan_bytes,
             plan_work,
             limits,
@@ -404,7 +426,10 @@ impl<'a> Engine<'a> {
                 }
             }
         }
-        if let Node::Project { input, expressions } = self.plan.node()
+        if self.union_staged {
+            result_changes =
+                crate::ordered_stages::apply_union(self.plan, result_changes, &mut budget)?;
+        } else if let Node::Project { input, expressions } = self.plan.node()
             && matches!(input.node(), Node::UnionAll { .. })
         {
             for change in &mut result_changes {
@@ -591,10 +616,15 @@ impl<'a> Engine<'a> {
     }
 }
 
-fn inspect_linear_source<'a>(
+enum LinearInspection<'a> {
+    Source(RelationId, &'a Schema, bool),
+    Union(&'a Plan),
+}
+fn inspect_linear_root<'a>(
     mut plan: &'a Plan,
     budget: &mut Budget,
-) -> Result<(RelationId, &'a Schema, bool), Error> {
+    allow_union: bool,
+) -> Result<LinearInspection<'a>, Error> {
     let mut depth = 0usize;
     loop {
         if depth >= MAX_DEPTH {
@@ -618,7 +648,7 @@ fn inspect_linear_source<'a>(
                     .fields()
                     .iter()
                     .any(|field| field.data_type == LogicalType::Numeric);
-                return Ok((*source, plan.schema(), numeric));
+                return Ok(LinearInspection::Source(*source, plan.schema(), numeric));
             }
             Node::Filter { input, predicate } => {
                 inspect_expr(predicate, budget, 0)?;
@@ -638,8 +668,53 @@ fn inspect_linear_source<'a>(
                 }
                 plan = input;
             }
+            Node::UnionAll { .. } if allow_union => return Ok(LinearInspection::Union(plan)),
             _ => return Err(Error::UnsupportedPlan),
         }
+    }
+}
+fn inspect_linear_source<'a>(
+    plan: &'a Plan,
+    budget: &mut Budget,
+) -> Result<(RelationId, &'a Schema, bool), Error> {
+    match inspect_linear_root(plan, budget, false)? {
+        LinearInspection::Source(id, schema, numeric) => Ok((id, schema, numeric)),
+        LinearInspection::Union(_) => unreachable!(),
+    }
+}
+fn inspect_union_numeric_schemas(
+    plan: &Plan,
+    budget: &mut Budget,
+    depth: usize,
+) -> Result<(), Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
+    budget.work(
+        plan.schema()
+            .fields()
+            .len()
+            .checked_add(1)
+            .ok_or(Error::WorkLimit)?,
+    )?;
+    if plan
+        .schema()
+        .fields()
+        .iter()
+        .any(|f| f.data_type == LogicalType::Numeric)
+    {
+        return Err(Error::UnsupportedPlan);
+    }
+    match plan.node() {
+        Node::Source(_) => Ok(()),
+        Node::Filter { input, .. } | Node::Project { input, .. } => {
+            inspect_union_numeric_schemas(input, budget, depth + 1)
+        }
+        Node::UnionAll { left, right } => {
+            inspect_union_numeric_schemas(left, budget, depth + 1)?;
+            inspect_union_numeric_schemas(right, budget, depth + 1)
+        }
+        _ => Err(Error::UnsupportedPlan),
     }
 }
 

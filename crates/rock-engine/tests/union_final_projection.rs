@@ -161,9 +161,9 @@ fn repeated_source_zero_columns_and_visible_overflow() {
     assert_eq!(delta[0].1, -4);
 }
 #[test]
-fn computed_or_nested_projection_remains_fenced() {
+fn computed_and_nested_projection_emit_exact_results() {
     let s = schema(false);
-    let src = Plan::source(RelationId(1), s);
+    let src = Plan::source(RelationId(1), s.clone());
     let union = Plan::union_all(src.clone(), src).unwrap();
     let computed = Plan::project(
         union.clone(),
@@ -177,14 +177,18 @@ fn computed_or_nested_projection_remains_fenced() {
         }],
     )
     .unwrap();
-    assert!(matches!(
-        Engine::new(&computed, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
-    assert!(matches!(
-        Engine::new(&project(project(union, &[1]), &[10]), limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let nested = project(project(union, &[1]), &[10]);
+    let input = Row::new(&s, vec![Value::BigInt(1), Value::BigInt(2)]).unwrap();
+    for (plan, value) in [(&computed, 3), (&nested, 1)] {
+        let mut engine = Engine::new(plan, limits()).unwrap();
+        let expected = Row::new(plan.schema(), vec![Value::BigInt(value)]).unwrap();
+        assert_eq!(
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![(input.clone(), 1)])
+                .unwrap(),
+            &[(expected, 2)]
+        );
+    }
 }
 
 #[test]
