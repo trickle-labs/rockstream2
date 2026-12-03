@@ -505,7 +505,8 @@ fn bind_aggregate(
             Plan::avg_decimal(plan, group_ids, id, count_id, "avg".into())
         }
         (None, Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_)))
-            if direct_source || matches!(plan.node(), Node::InnerJoin { .. }) =>
+            if direct_source || matches!(plan.node(), Node::InnerJoin { .. })
+                || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })) =>
         {
             Plan::sum_decimal(plan, group_ids, id, sum_id, "sum".into())
         }
@@ -1060,7 +1061,7 @@ fn bind_join_parts(
             &|expr, schema| join_expression(expr, &columns, schema),
             false,
         )?;
-        if source_ids[0] == source_ids[1]
+        if (source_ids[0] == source_ids[1] || computed)
             && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
         {
             return Err(BindError::Unsupported);

@@ -194,3 +194,7 @@ test = true
 [[example]]
 name = "join_avg_incremental_postgres"
 test = true
+
+[[example]]
+name = "postjoin_sum_sql_independent"
+test = true
