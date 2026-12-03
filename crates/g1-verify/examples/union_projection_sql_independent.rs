@@ -1,4 +1,4 @@
-//! Original SQL for projected UNION-role joins; currently binder-fenced.
+//! Original SQL for projected UNION-role joins.
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, Limits, UnionJoinEngine};
