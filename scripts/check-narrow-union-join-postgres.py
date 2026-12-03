@@ -7,8 +7,15 @@ import sys
 cargo = ['cargo', 'run', '--quiet', '--locked', '--offline', '-p', 'g1-verify', '--example', 'narrow_union_join_postgres']
 def run(args):
     return subprocess.run(args, text=True, capture_output=True, check=True, env=os.environ).stdout.splitlines()
-queries = run(cargo + ['--', '--sql'])
-assert len(queries) == 6
+queries = [
+    'SELECT COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujs) u JOIN ujr t ON u.k = t.k',
+    'SELECT u.k, COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujs) u JOIN ujr t ON u.k = t.k GROUP BY u.k',
+    'SELECT COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujr) u JOIN ujr t ON u.k = t.k',
+    'SELECT u.k, COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujr) u JOIN ujr t ON u.k = t.k GROUP BY u.k',
+    'SELECT COUNT(*) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujs) u JOIN ujr t ON u.k = t.k',
+    'SELECT COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujs) u JOIN ujr t ON u.k = t.id',
+]
+assert run(cargo + ['--', '--sql']) == queries
 frozen = [
     ('0', 'empty', '0', 'empty', '0', '0'), ('1', '1', '2', '2', '2', '0'),
     ('4', '4', '8', '8', '6', '0'), ('1', '1', '2', '2', '1', '0'),
