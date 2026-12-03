@@ -295,7 +295,6 @@ fn decimal_avg_sql_unsupported_shapes_and_reference_boundary_remain_closed() {
     use rock_algebra::{EvaluationError, ReferenceLimits, Sources, evaluate};
     use rock_sql::BindError;
     for sql in [
-        "SELECT AVG(v) FROM items WHERE g > 0",
         "SELECT AVG(DISTINCT v) FROM items",
         "SELECT AVG(v + 1) FROM items",
         "SELECT AVG(v) FILTER (WHERE g > 0) FROM items",

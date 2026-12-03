@@ -130,3 +130,7 @@ test = true
 [[example]]
 name = "union_distinct_sql"
 test = true
+
+[[example]]
+name = "avg_where_postgres"
+test = true

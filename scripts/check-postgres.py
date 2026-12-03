@@ -909,6 +909,48 @@ if (len(collapsed_sum_pg) != 15 or
     raise AssertionError(f'collapsed SUM cuts or wrong-column control failed: engine={collapsed_sum_engine!r}, postgres={collapsed_sum_pg!r}')
 print('PostgreSQL original-SQL key-dropping BIGINT/DECIMAL and BIGINT expression SUM cuts and wrong-column controls passed')
 
+# SQL-bound filtered AVG: compare original SQL complete cuts and wrong controls.
+avg_where_queries = [subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_where_postgres', '--', f'--sql-{index}'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip() for index in range(2)]
+def avg_where_cut(kind, cut, query):
+    return (
+        f"SELECT '{kind}:{cut}|' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
+        f"FROM (SELECT COALESCE('I' || value::text, 'N') || ':' || count(*)::text AS record "
+        f"FROM ({query}) AS result(value) GROUP BY value) AS grouped;"
+    )
+avg_where_commands = []
+for kind, ty in enumerate(['bigint', 'numeric(8,2)']):
+    wrong_filter = ('SELECT AVG(v + 1) FROM items WHERE NOT flag GROUP BY g' if kind == 0
+                    else 'SELECT AVG(v) FROM items WHERE NOT flag GROUP BY g')
+    wrong_arg = ('SELECT AVG(other + 1) FROM items WHERE flag GROUP BY g' if kind == 0
+                 else 'SELECT AVG(other) FROM items WHERE flag GROUP BY g')
+    avg_where_commands.extend([
+        f'CREATE TEMP TABLE items (g bigint NOT NULL, v {ty}, other {ty}, flag boolean);',
+        avg_where_cut(kind, 0, avg_where_queries[kind]),
+        'INSERT INTO items VALUES (1,1,8,true),(2,1,9,true),(3,NULL,7,true),(4,99,6,false),(5,99,5,NULL);',
+        avg_where_cut(kind, 1, avg_where_queries[kind]),
+        avg_where_cut(kind, 1, wrong_filter),
+        avg_where_cut(kind, 1, wrong_arg),
+        "DO $$ BEGIN DELETE FROM items WHERE g=1; IF NOT FOUND THEN RAISE EXCEPTION 'missing AVG preimage'; END IF; END $$;",
+        avg_where_cut(kind, 2, avg_where_queries[kind]),
+        'DROP TABLE items;',
+    ])
+avg_where_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_where_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_where_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_where_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(avg_where_pg) != 10 or
+    avg_where_engine != [line for i, line in enumerate(avg_where_pg) if i not in (2, 3, 7, 8)] or
+    any(avg_where_pg[i] == avg_where_pg[j] for i, j in [(1, 2), (1, 3), (6, 7), (6, 8)])):
+    raise AssertionError(f'filtered AVG cuts or wrong controls failed: engine={avg_where_engine!r}, postgres={avg_where_pg!r}')
+print('PostgreSQL original-SQL filtered AVG cuts and wrong-filter/argument controls passed')
+
 # Direct COUNT(expression): submit the exact SQL bound by the Rust transcript.
 count_expr_sql = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_expression', '--', '--sql'],

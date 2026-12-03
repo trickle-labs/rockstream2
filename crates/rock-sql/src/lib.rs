@@ -463,7 +463,9 @@ fn bind_aggregate(
     });
     plan = match (count_arg, sum_field, avg_field, sum_type) {
         (Some(arg), None, None, _) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
-        (None, None, Some(expr), _) if direct_source && matches!(plan.node(), Node::Source(_)) => {
+        (None, None, Some(expr), _)
+            if direct_source && matches!(plan.node(), Node::Source(_) | Node::Filter { .. }) =>
+        {
             match &expr {
                 Expr::Column(id) => match plan
                     .schema()

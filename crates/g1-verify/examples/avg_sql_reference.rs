@@ -311,7 +311,6 @@ mod tests {
     #[test]
     fn unsupported_avg_shapes_remain_closed() {
         for sql in [
-            "SELECT AVG(v) FROM items WHERE g > 0",
             "SELECT AVG(*) FROM items",
             "SELECT AVG(DISTINCT v) FROM items",
             "SELECT AVG(v), SUM(v) FROM items",
