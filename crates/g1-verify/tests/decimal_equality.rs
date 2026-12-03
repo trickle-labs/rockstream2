@@ -383,3 +383,49 @@ fn output_limit_rejection_keeps_state_for_same_epoch_retry() {
         1
     );
 }
+
+#[test]
+fn equality_cast_work_limit_rejects_without_commit() {
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::Decimal(source),
+        nullable: false,
+    }])
+    .unwrap();
+    let row = Row::new(
+        &schema,
+        vec![Value::Decimal(Decimal::new(source, 125).unwrap())],
+    )
+    .unwrap();
+    let plan = Plan::filter(
+        Plan::source(RelationId(1), schema),
+        Expr::Equal(
+            Box::new(Expr::CastDecimal {
+                field: FieldId(1),
+                target,
+            }),
+            Box::new(Expr::Literal {
+                value: Value::Decimal(Decimal::new(target, 13).unwrap()),
+                data_type: LogicalType::Decimal(target),
+            }),
+        ),
+    )
+    .unwrap();
+    let mut lim = limits();
+    lim.work = rock_core::decimal::CAST_WORK - 1;
+    let mut engine = Engine::new(&plan, lim).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &vec![(row, 1)]),
+        Err(Error::WorkLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
