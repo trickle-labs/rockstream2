@@ -880,16 +880,16 @@ fn transform_wide_groups(
                 .ok_or(Error::Overflow)?;
             end += 1;
         }
-        if weight != i256::ZERO {
-            if let Some(row) = transform(plan, &changes[start].row, budget)? {
-                for item in &changes[start..end] {
-                    output.push(Change {
-                        row: budget.copy_row(&row)?,
-                        weight: item.weight,
-                    });
-                }
-                budget.work(row.allocated_bytes().ok_or(Error::WorkLimit)?)?;
+        if weight != i256::ZERO
+            && let Some(row) = transform(plan, &changes[start].row, budget)?
+        {
+            for item in &changes[start..end] {
+                output.push(Change {
+                    row: budget.copy_row(&row)?,
+                    weight: item.weight,
+                });
             }
+            budget.work(row.allocated_bytes().ok_or(Error::WorkLimit)?)?;
         }
         start = end;
     }
