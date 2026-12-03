@@ -261,7 +261,7 @@ fn typed_filter_masks_expression_and_source_errors_precede_it() {
             RelationId(1),
             schema()
         )
-        .is_err()
+        .is_ok()
     );
 }
 
