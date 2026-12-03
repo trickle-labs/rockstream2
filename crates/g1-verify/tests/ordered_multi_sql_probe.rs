@@ -146,9 +146,17 @@ fn unsupported_multi_aggregate_syntax_stays_fenced() {
         },
     ])
     .unwrap();
+    assert!(
+        bind(
+            "SELECT SUM(x), COUNT(*) FROM t",
+            "t",
+            RelationId(1),
+            schema.clone()
+        )
+        .is_ok()
+    );
     for sql in [
         "SELECT COUNT(DISTINCT x), SUM(y) FROM t",
-        "SELECT SUM(x), COUNT(*) FROM t",
         "SELECT COUNT(*) FILTER (WHERE x>1), SUM(y) FROM t",
     ] {
         assert!(
