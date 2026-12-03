@@ -575,7 +575,10 @@ impl Plan {
             return Err(PlanError::ResourceLimit);
         }
         let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
-        if !sum_input(&input) && !positional_join {
+        if !sum_input(&input)
+            && !positional_join
+            && !matches!(input.node(), Node::InnerJoin { left, right, .. } if matches!((source_prefix(left, 0), source_prefix(right, 0)), (Some((a, _)), Some((b, _))) if a != b))
+        {
             return Err(PlanError::WrongExpressionType);
         }
         if !matches!(
@@ -831,6 +834,31 @@ fn positional_source_id(side: &Plan) -> Option<RelationId> {
             Node::Source(id) => Some(*id),
             _ => None,
         },
+        _ => None,
+    }
+}
+
+// Filters and projections that retain the complete physical prefix preserve
+// each source row's identity, even when later fields are appended or dropped.
+fn source_prefix(plan: &Plan, depth: usize) -> Option<(RelationId, usize)> {
+    if depth >= 128 {
+        return None;
+    }
+    match plan.node() {
+        Node::Source(id) => Some((*id, plan.schema().fields().len())),
+        Node::Filter { input, .. } => source_prefix(input, depth + 1),
+        Node::Project { input, expressions } => {
+            let (id, width) = source_prefix(input, depth + 1)?;
+            if expressions.len() < width {
+                return None;
+            }
+            for (item, field) in expressions.iter().zip(input.schema().fields()).take(width) {
+                if !matches!(item.expr, Expr::Column(id) if id == field.id) {
+                    return None;
+                }
+            }
+            Some((id, width))
+        }
         _ => None,
     }
 }
