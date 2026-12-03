@@ -282,3 +282,124 @@ fn projected_scale_collisions_keep_representation() {
     assert_eq!(reference.len(), 1);
     assert_eq!(*reference.first_key_value().unwrap().1, 2);
 }
+
+#[test]
+fn distinct_null_supports_and_signed_cancellation() {
+    let d = DecimalType::new(8, 0).unwrap();
+    let l = Schema::new(vec![
+        f(1, LogicalType::BigInt),
+        f(2, LogicalType::BigInt),
+        f(3, LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        f(4, LogicalType::BigInt),
+        f(5, LogicalType::Decimal(d)),
+        f(6, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(4))],
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        join,
+        vec![FieldId(2)],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(3),
+                id: FieldId(7),
+                name: "x".into(),
+            },
+            AggregateSlot::AvgDecimal {
+                field: FieldId(5),
+                id: FieldId(8),
+                name: "a".into(),
+            },
+            AggregateSlot::AvgDecimal {
+                field: FieldId(6),
+                id: FieldId(9),
+                name: "b".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let left = |key, x| Row::new(&l, vec![Value::BigInt(key), Value::BigInt(key), x]).unwrap();
+    let right = |key, a: Option<i128>, b: Option<i128>| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(key),
+                a.map_or(Value::Null, |v| Value::Decimal(Decimal::new(d, v).unwrap())),
+                b.map_or(Value::Null, |v| Value::Decimal(Decimal::new(d, v).unwrap())),
+            ],
+        )
+        .unwrap()
+    };
+    let ls = vec![(left(1, Value::Null), 1), (left(2, Value::BigInt(8)), 1)];
+    let rs = vec![
+        (right(1, Some(5), None), 1),
+        (right(1, Some(-5), Some(9)), 1),
+        (right(2, None, None), 1),
+    ];
+    let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    let out = e.apply(Epoch(0), &ls, &rs).unwrap();
+    assert_eq!(out.len(), 2);
+    let raw = out
+        .iter()
+        .map(|(r, w)| {
+            let [Value::BigInt(g), Value::BigInt(c), a, b] = r.values() else {
+                panic!()
+            };
+            let text = |v: &Value| match v {
+                Value::Null => "NULL".into(),
+                Value::Numeric(n) => n.to_string(),
+                _ => panic!(),
+            };
+            (*g, (*c, text(a), text(b), w))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(
+        raw,
+        std::collections::BTreeMap::from([
+            (
+                1,
+                (
+                    0,
+                    "0.00000000000000000000".into(),
+                    "9.0000000000000000".into(),
+                    1
+                )
+            ),
+            (2, (1, "NULL".into(), "NULL".into(), 1))
+        ])
+    );
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), ls.clone()), (RelationId(2), rs.clone())]),
+        refs(),
+    )
+    .unwrap();
+    let reference_raw = reference
+        .iter()
+        .map(|(r, w)| {
+            let [Value::BigInt(g), Value::BigInt(c), a, b] = r.values() else {
+                panic!()
+            };
+            let text = |v: &Value| match v {
+                Value::Null => "NULL".to_owned(),
+                Value::Numeric(n) => n.to_string(),
+                _ => panic!(),
+            };
+            (*g, (*c, text(a), text(b), *w))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    assert_eq!(reference_raw, raw);
+    let drain_l = ls.iter().map(|(r, _)| (r.clone(), -1)).collect();
+    let drain_r = rs.iter().map(|(r, _)| (r.clone(), -1)).collect();
+    let out = e.apply(Epoch(1), &drain_l, &drain_r).unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().all(|(_, w)| w == -1));
+}
