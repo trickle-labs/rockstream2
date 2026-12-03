@@ -989,6 +989,21 @@ fn consolidate_wide(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<()
     let mut result = Vec::new();
     budget.reserve(&mut result, changes.len())?;
     let mut iter = std::mem::take(changes).into_iter().peekable();
+    while let Some((row, weight)) = next_wide_group(&mut iter, budget)? {
+        result.push(Change {
+            row,
+            weight: weight.to_i128().ok_or(Error::Overflow)?,
+        });
+    }
+    *changes = result;
+    Ok(())
+}
+
+// The iterator is sorted by row. Keep i256 until the caller's visible boundary.
+pub(super) fn next_wide_group(
+    iter: &mut std::iter::Peekable<std::vec::IntoIter<Change>>,
+    budget: &mut Budget,
+) -> Result<Option<(Row, i256)>, Error> {
     while let Some(first) = iter.next() {
         let row = first.row;
         let mut weight = i256::from(first.weight);
@@ -1003,14 +1018,10 @@ fn consolidate_wide(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<()
                 .ok_or(Error::Overflow)?;
         }
         if weight != i256::ZERO {
-            result.push(Change {
-                row,
-                weight: weight.to_i128().ok_or(Error::Overflow)?,
-            });
+            return Ok(Some((row, weight)));
         }
     }
-    *changes = result;
-    Ok(())
+    Ok(None)
 }
 
 pub(super) fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {

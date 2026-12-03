@@ -536,23 +536,7 @@ impl<'a> join::JoinEngine<'a> {
         let mut output_bytes = 0usize;
         let mut result_bytes = self.result_bytes;
         let mut iter = changes.into_iter().peekable();
-        while let Some(first) = iter.next() {
-            let row = first.row;
-            let mut weight = i256::from(first.weight);
-            while let Some(other) = iter.peek() {
-                join::charge_result_probe(budget, &row)?;
-                if other.row != row {
-                    break;
-                }
-                let item = iter.next().expect("peeked change");
-                budget.work(32)?;
-                weight = weight
-                    .checked_add(i256::from(item.weight))
-                    .ok_or(Error::Overflow)?;
-            }
-            if weight == i256::ZERO {
-                continue;
-            }
+        while let Some((row, weight)) = join::next_wide_group(&mut iter, budget)? {
             join::charge_result_probe(budget, &row)?;
             let stored = self.result.get(&row);
             let old = stored.map_or(0, |s| s.count);
