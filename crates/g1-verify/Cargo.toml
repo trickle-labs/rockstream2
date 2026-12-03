@@ -190,3 +190,7 @@ test = true
 [[example]]
 name = "join_avg_reference_postgres"
 test = true
+
+[[example]]
+name = "join_avg_incremental_postgres"
+test = true
