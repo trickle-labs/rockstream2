@@ -545,3 +545,85 @@ fn paired_count_sum_keeps_computed_key_fence() {
         Err(rock_algebra::PlanError::WrongExpressionType)
     ));
 }
+
+#[test]
+fn calibrated_work_and_byte_rejection_preserves_nonempty_join_and_retries() {
+    let p = Plan::count(plan(), vec![], None, FieldId(30), "n".into()).unwrap();
+    let first = row(&schema(1), 1, Some(2));
+    let next = row(&schema(1), 2, Some(2));
+    let right = row(&schema(3), 1, Some(2));
+    let seed_left = vec![(first.clone(), 1)];
+    let seed_right = vec![(right.clone(), 1)];
+    let small = vec![(next.clone(), 1)];
+    let remove = vec![(first, -1), (next, -1)];
+    let large: Vec<_> = (2..18).map(|i| (row(&schema(1), i, Some(2)), 1)).collect();
+
+    for byte_limit in [false, true] {
+        let make_limits = |n| {
+            let mut bound = limits();
+            if byte_limit {
+                bound.bytes = n;
+            } else {
+                bound.work = n;
+            }
+            bound
+        };
+        let fits_small = |n| {
+            let Ok(mut e) = JoinCountEngine::new(&p, make_limits(n)) else {
+                return false;
+            };
+            e.apply(Epoch(0), &seed_left, &seed_right).is_ok()
+                && e.apply(Epoch(1), &small, &vec![]).is_ok()
+                && e.apply(Epoch(2), &remove, &vec![]).is_ok()
+        };
+        let mut low = 0;
+        let mut high = if byte_limit {
+            limits().bytes
+        } else {
+            limits().work
+        };
+        assert!(fits_small(high));
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if fits_small(mid) {
+                high = mid;
+            } else {
+                low = mid;
+            }
+        }
+        let mut engine = JoinCountEngine::new(&p, make_limits(high)).unwrap();
+        let mut clean = JoinCountEngine::new(&p, make_limits(high)).unwrap();
+        let out = |n| Row::new(p.schema(), vec![Value::BigInt(n)]).unwrap();
+        let mut bag = BTreeMap::new();
+        add(&mut bag, engine.output());
+        assert_eq!(bag, BTreeMap::from([(out(0), 1)]));
+        assert_eq!(
+            engine.apply(Epoch(0), &seed_left, &seed_right).unwrap(),
+            clean.apply(Epoch(0), &seed_left, &seed_right).unwrap()
+        );
+        let before = engine.output().to_vec();
+        add(&mut bag, &before);
+        assert_eq!(bag, BTreeMap::from([(out(1), 1)]));
+        let expected = if byte_limit {
+            Error::ByteLimit
+        } else {
+            Error::WorkLimit
+        };
+        assert_eq!(engine.apply(Epoch(1), &large, &vec![]), Err(expected));
+        assert_eq!(engine.epoch(), Epoch(1));
+        assert_eq!(engine.output(), before);
+        assert_eq!(
+            engine.apply(Epoch(1), &small, &vec![]).unwrap(),
+            clean.apply(Epoch(1), &small, &vec![]).unwrap()
+        );
+        add(&mut bag, engine.output());
+        assert_eq!(bag, BTreeMap::from([(out(2), 1)]));
+        assert_eq!(
+            engine.apply(Epoch(2), &remove, &vec![]).unwrap(),
+            clean.apply(Epoch(2), &remove, &vec![]).unwrap()
+        );
+        add(&mut bag, engine.output());
+        assert_eq!(bag, BTreeMap::from([(out(0), 1)]));
+        assert_eq!(engine.epoch(), Epoch(3));
+    }
+}
