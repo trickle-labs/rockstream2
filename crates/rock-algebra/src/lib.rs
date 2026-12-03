@@ -411,7 +411,7 @@ impl Plan {
             _ => &input,
         };
         let union_join = matches!(aggregate_input.node(), Node::InnerJoin { left, right, .. }
-            if matches!(left.node(), Node::UnionAll { .. }) && matches!(right.node(), Node::Source(_)));
+            if matches!(left.node(), Node::UnionAll { .. }) && positional_source(right));
         if union_join {
             let Node::InnerJoin { left, right, .. } = aggregate_input.node() else {
                 unreachable!()

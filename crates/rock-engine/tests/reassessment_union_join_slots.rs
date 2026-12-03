@@ -420,8 +420,16 @@ fn lossy_repeated_roles_keep_wide_null_count_and_zero_sum() {
     };
     let join = Plan::inner_join(
         Plan::union_all(role(), role()).unwrap(),
-        Plan::source(RelationId(2), r.clone()),
-        vec![(FieldId(11), FieldId(5))],
+        Plan::project(
+            Plan::source(RelationId(2), r.clone()),
+            vec![Projection {
+                id: FieldId(15),
+                name: "rk".into(),
+                expr: Expr::Column(FieldId(5)),
+            }],
+        )
+        .unwrap(),
+        vec![(FieldId(11), FieldId(15))],
     )
     .unwrap();
     let over = vec![

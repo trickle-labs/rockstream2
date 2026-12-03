@@ -152,6 +152,11 @@ fn count_and_integer_sum_types_complete_epochs_and_retry() {
     clean
         .apply_sources(Epoch(0), &[(RelationId(1), &seed), (RelationId(2), &rr)])
         .unwrap();
+    let mut observed = BTreeMap::new();
+    for (row, weight) in e.output() {
+        *observed.entry(row.clone()).or_default() += weight;
+    }
+    assert_eq!(observed, BTreeMap::from([(out(6, 4, 10, 12, 2), 1)]));
     assert_eq!(
         evaluate(
             &p,
@@ -202,10 +207,16 @@ fn count_and_integer_sum_types_complete_epochs_and_retry() {
         )
         .unwrap()
         .to_vec();
+    assert_eq!(actual.len(), 2);
     assert!(
         actual.contains(&(out(6, 4, 10, 12, 2), -1))
             && actual.contains(&(out(6, 6, 14, 26, 10), 1))
     );
+    for (row, weight) in &actual {
+        *observed.entry(row.clone()).or_default() += weight;
+    }
+    observed.retain(|_, weight| *weight != 0);
+    assert_eq!(observed, BTreeMap::from([(out(6, 6, 14, 26, 10), 1)]));
     assert_eq!(
         actual,
         clean
