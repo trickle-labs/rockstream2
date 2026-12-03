@@ -575,8 +575,13 @@ impl Plan {
             return Err(PlanError::ResourceLimit);
         }
         let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
+        let union_join = matches!(input.node(), Node::InnerJoin { left, right, .. }
+            if matches!(left.node(), Node::UnionAll { left: a, right: b }
+                if matches!((positional_source_id(a), positional_source_id(b), positional_source_id(right)),
+                    (Some(a), Some(b), Some(c)) if a == b || a == c || b == c)));
         if !sum_input(&input)
             && !positional_join
+            && !union_join
             && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { left, right, .. } if matches!((source_prefix(left, 0), source_prefix(right, 0)), (Some((a, _)), Some((b, _))) if a != b)))
             && !matches!(input.node(), Node::InnerJoin { left, right, .. } if matches!((source_prefix(left, 0), source_prefix(right, 0)), (Some((a, _)), Some((b, _))) if a != b))
         {
@@ -1915,18 +1920,43 @@ fn evaluate_join_sum(
     let Node::InnerJoin { left, right, keys } = join.node() else {
         return Err(EvaluationError::UnsupportedPlan);
     };
-    // Newly admitted transformed SUM roles validate both physical snapshots
-    // before evaluating either role's fallible expressions. Reuse the existing
-    // source evaluator and charge its complete work and backing cumulatively.
+    let (first, second) = match left.node() {
+        Node::UnionAll { left: a, right: b } if matches!(plan.node(), Node::SumDecimal { .. }) => {
+            (a.as_ref(), Some(b.as_ref()))
+        }
+        _ => (left.as_ref(), None),
+    };
+    // Validate distinct physical inputs before any fallible role evaluation.
+    // Separate branches preserve each source weight without narrowing UNION.
     if matches!(plan.node(), Node::SumDecimal { .. })
-        && (predicate.is_some() || !simple_sum_source(left) || !simple_sum_source(right))
+        && (predicate.is_some()
+            || second.is_some()
+            || !simple_sum_source(left)
+            || !simple_sum_source(right))
     {
-        let left_source = linear_source(left, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
-        let right_source = linear_source(right, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
-        drop(evaluate_node(left_source, sources, budget, depth + 1)?);
-        drop(evaluate_node(right_source, sources, budget, depth + 1)?);
+        let mut seen = [None; 3];
+        let mut seen_len = 0;
+        for role in [Some(first), second, Some(right.as_ref())]
+            .into_iter()
+            .flatten()
+        {
+            let source = linear_source(role, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
+            let Node::Source(id) = source.node() else {
+                return Err(EvaluationError::UnsupportedPlan);
+            };
+            budget.work(seen_len + 1)?;
+            if !seen[..seen_len].contains(&Some(*id)) {
+                drop(evaluate_node(source, sources, budget, depth + 1)?);
+                seen[seen_len] = Some(*id);
+                seen_len += 1;
+            }
+        }
     }
-    let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
+    let left_rows = evaluate_node(first, sources, budget, depth + 1)?;
+    let second_rows = match second {
+        Some(role) => Some(evaluate_node(role, sources, budget, depth + 1)?),
+        None => None,
+    };
     let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
     let mut grouped: BTreeMap<Row, (WideInteger, bool)> = BTreeMap::new();
     let mut supports: BTreeMap<Row, NumericInteger> = BTreeMap::new();
@@ -1959,117 +1989,121 @@ fn evaluate_join_sum(
         LogicalType::Decimal(ty) => ty.scale(),
         _ => unreachable!("validated sum type"),
     };
-    for (left_row, left_weight) in &left_rows {
-        for (right_row, right_weight) in &right_rows {
-            let left_bytes = budget.row_bytes(left_row)?;
-            let right_bytes = budget.row_bytes(right_row)?;
-            let pair_work = left_bytes
-                .checked_add(right_bytes)
-                .and_then(|n| n.checked_add(left.schema.fields().len()))
-                .and_then(|n| n.checked_add(right.schema.fields().len()))
-                .and_then(|n| n.checked_mul(keys.len().checked_add(1)?))
-                .and_then(|n| n.checked_add(1))
-                .ok_or(EvaluationError::WorkLimit)?;
-            budget.work(pair_work)?;
-            let matches = keys.iter().all(|(left_id, right_id)| {
-                let li = left
-                    .schema
-                    .fields()
-                    .iter()
-                    .position(|f| f.id == *left_id)
-                    .expect("validated join field");
-                let ri = right
-                    .schema
-                    .fields()
-                    .iter()
-                    .position(|f| f.id == *right_id)
-                    .expect("validated join field");
-                let a = &left_row.values()[li];
-                let b = &right_row.values()[ri];
-                *a != Value::Null && *b != Value::Null && a == b
-            });
-            if !matches {
-                continue;
-            }
-            if let Some(predicate) = predicate {
-                let count = left_row
-                    .values()
-                    .len()
-                    .checked_add(right_row.values().len())
-                    .ok_or(EvaluationError::ByteLimit)?;
-                let mut values = budget.values(count)?;
-                for value in left_row.values().iter().chain(right_row.values()) {
-                    values.push(budget.clone_value(value)?);
-                }
-                budget.work(count)?;
-                let row = Row::new(join.schema(), values).expect("validated joined schema");
-                if expression(predicate, join.schema(), &row, budget, 0)? != Value::Boolean(true) {
+    for left_rows in [Some(left_rows), second_rows].into_iter().flatten() {
+        for (left_row, left_weight) in &left_rows {
+            for (right_row, right_weight) in &right_rows {
+                let left_bytes = budget.row_bytes(left_row)?;
+                let right_bytes = budget.row_bytes(right_row)?;
+                let pair_work = left_bytes
+                    .checked_add(right_bytes)
+                    .and_then(|n| n.checked_add(left.schema.fields().len()))
+                    .and_then(|n| n.checked_add(right.schema.fields().len()))
+                    .and_then(|n| n.checked_mul(keys.len().checked_add(1)?))
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(EvaluationError::WorkLimit)?;
+                budget.work(pair_work)?;
+                let matches = keys.iter().all(|(left_id, right_id)| {
+                    let li = left
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *left_id)
+                        .expect("validated join field");
+                    let ri = right
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *right_id)
+                        .expect("validated join field");
+                    let a = &left_row.values()[li];
+                    let b = &right_row.values()[ri];
+                    *a != Value::Null && *b != Value::Null && a == b
+                });
+                if !matches {
                     continue;
                 }
-            }
-            let joined_value = |index: usize| {
-                if index < left_row.values().len() {
-                    &left_row.values()[index]
-                } else {
-                    &right_row.values()[index - left_row.values().len()]
+                if let Some(predicate) = predicate {
+                    let count = left_row
+                        .values()
+                        .len()
+                        .checked_add(right_row.values().len())
+                        .ok_or(EvaluationError::ByteLimit)?;
+                    let mut values = budget.values(count)?;
+                    for value in left_row.values().iter().chain(right_row.values()) {
+                        values.push(budget.clone_value(value)?);
+                    }
+                    budget.work(count)?;
+                    let row = Row::new(join.schema(), values).expect("validated joined schema");
+                    if expression(predicate, join.schema(), &row, budget, 0)?
+                        != Value::Boolean(true)
+                    {
+                        continue;
+                    }
                 }
-            };
-            let mut values = budget.values(
-                groups
-                    .len()
-                    .checked_add(1)
-                    .ok_or(EvaluationError::WorkLimit)?,
-            )?;
-            for id in groups {
-                budget.work(input.schema.fields().len())?;
-                let i = input
-                    .schema
-                    .fields()
-                    .iter()
-                    .position(|f| f.id == *id)
-                    .expect("validated group field");
-                values.push(budget.clone_value(joined_value(i))?);
-            }
-            values.push(Value::Null);
-            let key = Row::new(&plan.schema, values).expect("validated sum group");
-            let bytes = budget.row_bytes(&key)?;
-            budget.entry(grouped.len(), bytes, &key)?;
-            budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
-            let support_key = if is_avg && *joined_value(field_index) != Value::Null {
-                Some(budget.clone_row(&key)?)
-            } else {
-                None
-            };
-            let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
-            let coefficient = match joined_value(field_index) {
-                Value::Null => continue,
-                Value::SmallInt(v) => i128::from(*v),
-                Value::Integer(v) => i128::from(*v),
-                Value::BigInt(v) => i128::from(*v),
-                Value::Decimal(v) => v.coefficient(),
-                _ => unreachable!("validated sum argument"),
-            };
-            // Fixed-width multiplication and signed sum; AVG support is charged below.
-            budget.work(2048)?;
-            let weight = i128::from(left_weight.to_i64().expect("direct source weight"))
-                .checked_mul(i128::from(
-                    right_weight.to_i64().expect("direct source weight"),
-                ))
-                .ok_or(EvaluationError::Overflow)?;
-            let term = WideInteger::from_i128(coefficient)
-                .checked_mul_i128(weight)
-                .ok_or(EvaluationError::Overflow)?;
-            state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
-            state.1 = true;
-            if let Some(key) = support_key {
+                let joined_value = |index: usize| {
+                    if index < left_row.values().len() {
+                        &left_row.values()[index]
+                    } else {
+                        &right_row.values()[index - left_row.values().len()]
+                    }
+                };
+                let mut values = budget.values(
+                    groups
+                        .len()
+                        .checked_add(1)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                for id in groups {
+                    budget.work(input.schema.fields().len())?;
+                    let i = input
+                        .schema
+                        .fields()
+                        .iter()
+                        .position(|f| f.id == *id)
+                        .expect("validated group field");
+                    values.push(budget.clone_value(joined_value(i))?);
+                }
+                values.push(Value::Null);
+                let key = Row::new(&plan.schema, values).expect("validated sum group");
                 let bytes = budget.row_bytes(&key)?;
-                budget.entry(supports.len(), bytes, &key)?;
-                budget.bytes(16 * std::mem::size_of::<NumericInteger>())?;
-                budget.work(64)?;
-                let count = supports.entry(key).or_insert(NumericInteger::ZERO);
-                *count = count
-                    .checked_add(NumericInteger::from(weight))
+                budget.entry(grouped.len(), bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
+                let support_key = if is_avg && *joined_value(field_index) != Value::Null {
+                    Some(budget.clone_row(&key)?)
+                } else {
+                    None
+                };
+                let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
+                let coefficient = match joined_value(field_index) {
+                    Value::Null => continue,
+                    Value::SmallInt(v) => i128::from(*v),
+                    Value::Integer(v) => i128::from(*v),
+                    Value::BigInt(v) => i128::from(*v),
+                    Value::Decimal(v) => v.coefficient(),
+                    _ => unreachable!("validated sum argument"),
+                };
+                // Fixed-width multiplication and signed sum; AVG support is charged below.
+                budget.work(2048)?;
+                let weight = i128::from(left_weight.to_i64().expect("direct source weight"))
+                    .checked_mul(i128::from(
+                        right_weight.to_i64().expect("direct source weight"),
+                    ))
                     .ok_or(EvaluationError::Overflow)?;
+                let term = WideInteger::from_i128(coefficient)
+                    .checked_mul_i128(weight)
+                    .ok_or(EvaluationError::Overflow)?;
+                state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
+                state.1 = true;
+                if let Some(key) = support_key {
+                    let bytes = budget.row_bytes(&key)?;
+                    budget.entry(supports.len(), bytes, &key)?;
+                    budget.bytes(16 * std::mem::size_of::<NumericInteger>())?;
+                    budget.work(64)?;
+                    let count = supports.entry(key).or_insert(NumericInteger::ZERO);
+                    *count = count
+                        .checked_add(NumericInteger::from(weight))
+                        .ok_or(EvaluationError::Overflow)?;
+                }
             }
         }
     }

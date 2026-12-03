@@ -71,7 +71,12 @@ impl<'a> JoinCountEngine<'a> {
         }
         let join = JoinEngine::new_for_count(input, limits, true)?;
         let role_join = !join.role_state.is_empty();
-        if role_join && !matches!(count_plan.node(), Node::Count { .. }) {
+        if role_join
+            && !matches!(
+                count_plan.node(),
+                Node::Count { .. } | Node::SumDecimal { .. }
+            )
+        {
             return Err(Error::UnsupportedPlan);
         }
         if join.count_computed_unsupported
@@ -81,7 +86,8 @@ impl<'a> JoinCountEngine<'a> {
                     | Node::SumDecimal { .. }
                     | Node::SumBigInt { .. }
                     | Node::AvgDecimal { .. }
-            ) && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
+            ) && !role_join
+                && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
         {
             return Err(Error::UnsupportedPlan);
         }
