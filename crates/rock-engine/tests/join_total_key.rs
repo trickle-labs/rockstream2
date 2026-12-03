@@ -356,7 +356,7 @@ fn numeric_computed_keys_are_rejected_by_the_typed_join_contract() {
 }
 
 #[test]
-fn computed_key_rejects_numeric_payloads_on_either_input_only_for_new_shape() {
+fn numeric_physical_payloads_and_numeric_computed_outputs_fail_closed() {
     let source = |relation: u64, id: u64, numeric_source: bool, numeric_append: bool| {
         let mut fields = vec![Field {
             id: FieldId(id),
@@ -447,7 +447,10 @@ fn computed_key_rejects_numeric_payloads_on_either_input_only_for_new_shape() {
         vec![(FieldId(1), FieldId(3))],
     )
     .unwrap();
-    assert!(JoinEngine::new(&direct, limits()).is_ok());
+    assert!(matches!(
+        JoinEngine::new(&direct, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
     let renamed = Plan::project(
         Plan::source(RelationId(1), numeric_schema),
         vec![
@@ -465,7 +468,10 @@ fn computed_key_rejects_numeric_payloads_on_either_input_only_for_new_shape() {
     )
     .unwrap();
     let positional = Plan::inner_join(renamed, right, vec![(FieldId(11), FieldId(3))]).unwrap();
-    assert!(JoinEngine::new(&positional, limits()).is_ok());
+    assert!(matches!(
+        JoinEngine::new(&positional, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
 }
 
 #[test]
