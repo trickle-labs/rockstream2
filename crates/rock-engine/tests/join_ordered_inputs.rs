@@ -363,6 +363,42 @@ fn multiple_renames_preserve_source_prefix_and_reject_lossy_or_self() {
         JoinEngine::new(&p, limits()),
         Err(Error::UnsupportedPlan)
     ));
+    let reordered = Plan::project(
+        role.as_ref().clone(),
+        vec![
+            Projection {
+                id: FieldId(41),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(12)),
+            },
+            Projection {
+                id: FieldId(42),
+                name: "id".into(),
+                expr: Expr::Column(FieldId(11)),
+            },
+            Projection {
+                id: FieldId(43),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(13)),
+            },
+            Projection {
+                id: FieldId(44),
+                name: "flag".into(),
+                expr: Expr::Column(FieldId(14)),
+            },
+        ],
+    )
+    .unwrap();
+    let p = Plan::inner_join(
+        reordered,
+        right.as_ref().clone(),
+        vec![(FieldId(41), FieldId(5))],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
     let self_join = Plan::inner_join(
         chain,
         Plan::project(
@@ -398,4 +434,522 @@ fn multiple_renames_preserve_source_prefix_and_reject_lossy_or_self() {
         JoinEngine::new(&self_join, limits()),
         Err(Error::UnsupportedPlan)
     ));
+}
+
+#[test]
+fn unmatched_errors_nulls_and_malformed_inputs_preserve_epoch() {
+    let p = plan();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let bad = lr(1, 7, Some(i64::MAX), Some(true));
+    let hidden = lr(2, 7, Some(i64::MAX), Some(false));
+    let unknown = lr(3, 7, Some(i64::MAX), None);
+    let absent = rr(7, "absent");
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(bad.clone(), 1)], &vec![(absent, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.output(), before);
+    assert_eq!(e.epoch(), Epoch(0));
+    assert!(matches!(
+        e.apply(
+            Epoch(0),
+            &vec![(bad.clone(), 1)],
+            &vec![(lr(99, 1, Some(0), Some(true)), 0)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(bad, 1)], &vec![]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(e.output(), before);
+    assert!(
+        e.apply(
+            Epoch(0),
+            &vec![(hidden.clone(), 1), (unknown.clone(), 1)],
+            &vec![]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(unknown.clone(), -2)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(
+        e.apply(Epoch(1), &vec![(hidden, -1), (unknown, -1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn filter_after_fallible_projection_cannot_hide_error() {
+    use rock_algebra::Node;
+    let original = plan();
+    let Node::Count { input, .. } = original.node() else {
+        panic!()
+    };
+    let Node::InnerJoin {
+        left: role, right, ..
+    } = input.node()
+    else {
+        panic!()
+    };
+    let Node::Filter { input: project, .. } = role.node() else {
+        panic!()
+    };
+    let always_false = Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let filtered = Plan::filter(project.as_ref().clone(), always_false).unwrap();
+    let joined = Plan::inner_join(
+        filtered,
+        right.as_ref().clone(),
+        vec![(FieldId(12), FieldId(5))],
+    )
+    .unwrap();
+    let p = Plan::count(joined, vec![], None, FieldId(30), "n".into()).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(lr(1, 7, Some(i64::MAX), Some(true)), 1)],
+            &vec![]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(e.output(), before);
+    assert!(
+        e.apply(
+            Epoch(0),
+            &vec![(lr(2, 7, Some(i64::MAX), Some(false)), 1)],
+            &vec![]
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn fixed_work_admits_equal_delta_across_unrelated_keys() {
+    for background in [1usize, 10, 100] {
+        let p = plan();
+        let mut b = limits();
+        b.state_rows = 512;
+        b.work = 5_000_000;
+        let mut e = JoinCountEngine::new(&p, b).unwrap();
+        assert!(
+            e.apply(Epoch(0), &vec![], &vec![(rr(7, "North"), 1)])
+                .unwrap()
+                .is_empty()
+        );
+        for i in 0..background {
+            assert!(
+                e.apply(
+                    Epoch(i as u64 + 1),
+                    &vec![(lr(1000 + i as i64, 1000 + i as i64, Some(0), Some(true)), 1)],
+                    &vec![]
+                )
+                .unwrap()
+                .is_empty()
+            );
+        }
+        let out = Row::new(
+            p.schema(),
+            vec![Value::Text("North".into()), Value::BigInt(2)],
+        )
+        .unwrap();
+        assert_eq!(
+            e.apply(
+                Epoch(background as u64 + 1),
+                &vec![(lr(1, 7, Some(0), Some(true)), 2)],
+                &vec![]
+            )
+            .unwrap(),
+            &[(out, 1)]
+        );
+    }
+}
+
+#[test]
+fn dropped_fallible_suffix_still_errors_before_later_false_filter() {
+    use rock_algebra::Node;
+    let p = plan();
+    let Node::Count { input, .. } = p.node() else {
+        panic!()
+    };
+    let Node::InnerJoin {
+        left: role, right, ..
+    } = input.node()
+    else {
+        panic!()
+    };
+    let Node::Filter { input: project, .. } = role.node() else {
+        panic!()
+    };
+    let dropped = Plan::project(
+        project.as_ref().clone(),
+        vec![
+            Projection {
+                id: FieldId(21),
+                name: "id".into(),
+                expr: Expr::Column(FieldId(11)),
+            },
+            Projection {
+                id: FieldId(22),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(12)),
+            },
+            Projection {
+                id: FieldId(23),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(13)),
+            },
+            Projection {
+                id: FieldId(24),
+                name: "flag".into(),
+                expr: Expr::Column(FieldId(14)),
+            },
+        ],
+    )
+    .unwrap();
+    let no = Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let role = Plan::filter(dropped, no).unwrap();
+    let joined = Plan::inner_join(
+        role,
+        right.as_ref().clone(),
+        vec![(FieldId(22), FieldId(5))],
+    )
+    .unwrap();
+    let p = Plan::count(joined, vec![], None, FieldId(30), "n".into()).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(lr(1, 7, Some(i64::MAX), Some(true)), 1)],
+            &vec![]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(e.output(), before);
+    assert!(
+        e.apply(
+            Epoch(0),
+            &vec![(lr(2, 7, Some(i64::MAX), Some(false)), 1)],
+            &vec![]
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn reversed_role_source_validation_precedes_fallible_transform() {
+    use rock_algebra::Node;
+    let p = plan();
+    let Node::Count { input, .. } = p.node() else {
+        panic!()
+    };
+    let Node::InnerJoin {
+        left: role, right, ..
+    } = input.node()
+    else {
+        panic!()
+    };
+    let joined = Plan::inner_join(
+        right.as_ref().clone(),
+        role.as_ref().clone(),
+        vec![(FieldId(5), FieldId(12))],
+    )
+    .unwrap();
+    let p = Plan::count(joined, vec![], None, FieldId(30), "n".into()).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let before = e.output().to_vec();
+    let bad = lr(1, 7, Some(i64::MAX), Some(true));
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(rr(7, "absent"), -1)],
+            &vec![(bad.clone(), 1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(e.output(), before);
+    assert!(matches!(
+        e.apply(Epoch(0), &vec![(bad.clone(), 0)], &vec![(bad.clone(), 1)]),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        e.apply(Epoch(0), &vec![], &vec![(bad, 1)]),
+        Err(Error::Overflow)
+    );
+    assert!(
+        e.apply(
+            Epoch(0),
+            &vec![],
+            &vec![(lr(2, 7, Some(i64::MAX), Some(false)), 1)]
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn ordered_source_depth_is_bounded() {
+    use rock_engine::JoinEngine;
+    let yes = Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    let mut role = Plan::source(RelationId(1), left());
+    for _ in 0..126 {
+        role = Plan::filter(role, yes.clone()).unwrap();
+    }
+    let p = Plan::inner_join(
+        role.clone(),
+        Plan::source(RelationId(2), right()),
+        vec![(FieldId(2), FieldId(5))],
+    )
+    .unwrap();
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(lr(1, 7, Some(0), Some(true)), 1)],
+            &vec![(rr(7, "North"), 1)]
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    let too_deep = Plan::filter(role, yes).unwrap();
+    assert!(matches!(
+        Plan::inner_join(
+            too_deep,
+            Plan::source(RelationId(2), right()),
+            vec![(FieldId(2), FieldId(5))]
+        ),
+        Err(rock_algebra::PlanError::ResourceLimit)
+    ));
+}
+
+#[test]
+fn fixed_limits_reject_after_established_ordered_join_and_retry() {
+    let p = plan();
+    let a = lr(1, 7, Some(0), Some(true));
+    let north = rr(7, "North");
+    let south = rr(7, "South");
+    let left = vec![(a.clone(), 1)];
+    let first = vec![(north, 1)];
+    let small = vec![(south.clone(), 1)];
+    let remove_south = vec![(south, -1)];
+    let remove_left = vec![(a, -1)];
+    let large: Vec<_> = (0..16).map(|i| (rr(7, &format!("region{i}")), 1)).collect();
+    for kind in 0..4 {
+        let bound = |n| {
+            let mut b = limits();
+            match kind {
+                0 => b.work = n,
+                1 => b.bytes = n,
+                2 => b.state_rows = n,
+                _ => b.output_rows = n,
+            };
+            b
+        };
+        let fits = |n| {
+            let Ok(mut e) = JoinCountEngine::new(&p, bound(n)) else {
+                return false;
+            };
+            e.apply(Epoch(0), &left, &first).is_ok()
+                && e.apply(Epoch(1), &vec![], &small).is_ok()
+                && e.apply(Epoch(2), &vec![], &remove_south).is_ok()
+                && e.apply(Epoch(3), &remove_left, &vec![]).is_ok()
+        };
+        let mut low = 0;
+        let mut high = match kind {
+            0 => limits().work,
+            1 => limits().bytes,
+            2 => limits().state_rows,
+            _ => limits().output_rows,
+        };
+        assert!(fits(high));
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if fits(mid) { high = mid } else { low = mid }
+        }
+        let mut e = JoinCountEngine::new(&p, bound(high)).unwrap();
+        let mut clean = JoinCountEngine::new(&p, bound(high)).unwrap();
+        let out = |name: &str| {
+            Row::new(p.schema(), vec![Value::Text(name.into()), Value::BigInt(1)]).unwrap()
+        };
+        let mut bag = BTreeMap::new();
+        add(&mut bag, e.output());
+        assert_eq!(
+            e.apply(Epoch(0), &left, &first).unwrap(),
+            clean.apply(Epoch(0), &left, &first).unwrap()
+        );
+        add(&mut bag, e.output());
+        assert_eq!(bag, BTreeMap::from([(out("North"), 1)]));
+        let before = e.output().to_vec();
+        let err = match kind {
+            0 => Error::WorkLimit,
+            1 => Error::ByteLimit,
+            2 => Error::StateLimit,
+            _ => Error::OutputLimit,
+        };
+        assert_eq!(e.apply(Epoch(1), &vec![], &large), Err(err));
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &small).unwrap(),
+            clean.apply(Epoch(1), &vec![], &small).unwrap()
+        );
+        add(&mut bag, e.output());
+        assert_eq!(bag, BTreeMap::from([(out("North"), 1), (out("South"), 1)]));
+        let rejected = large.last().unwrap().0.clone();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(2), &vec![], &vec![(rejected, -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(e.epoch(), Epoch(2));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(2), &vec![], &remove_south).unwrap(),
+            clean.apply(Epoch(2), &vec![], &remove_south).unwrap()
+        );
+        add(&mut bag, e.output());
+        assert_eq!(bag, BTreeMap::from([(out("North"), 1)]));
+        assert_eq!(
+            e.apply(Epoch(3), &remove_left, &vec![]).unwrap(),
+            clean.apply(Epoch(3), &remove_left, &vec![]).unwrap()
+        );
+        add(&mut bag, e.output());
+        assert!(bag.is_empty());
+    }
+}
+
+#[test]
+fn diagnostic_same_key_excluded_rows_report_fixed_work_admission() {
+    let p = plan();
+    let mut measures = Vec::new();
+    for background in [1usize, 10, 100] {
+        let fits = |work| {
+            let mut b = limits();
+            b.state_rows = 512;
+            b.work = work;
+            let Ok(mut e) = JoinCountEngine::new(&p, b) else {
+                return false;
+            };
+            for i in 0..background {
+                if e.apply(
+                    Epoch(i as u64),
+                    &vec![(lr(1000 + i as i64, 7, Some(i64::MAX), Some(false)), 1)],
+                    &vec![],
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
+            if e.apply(
+                Epoch(background as u64),
+                &vec![(lr(1, 7, Some(0), Some(true)), 1)],
+                &vec![],
+            )
+            .is_err()
+            {
+                return false;
+            }
+            let expected = Row::new(
+                p.schema(),
+                vec![Value::Text("North".into()), Value::BigInt(1)],
+            )
+            .unwrap();
+            e.apply(
+                Epoch(background as u64 + 1),
+                &vec![],
+                &vec![(rr(7, "North"), 1)],
+            )
+            .is_ok_and(|delta| delta == [(expected, 1)])
+        };
+        let mut low = 0;
+        let mut high = limits().work;
+        assert!(fits(high));
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if fits(mid) { high = mid } else { low = mid }
+        }
+        measures.push((background, high));
+    }
+    eprintln!("same-key excluded rows, fixed work admission: {measures:?}");
+}
+
+#[test]
+fn measured_unrelated_keys_keep_fixed_epoch_work_bound() {
+    let p = plan();
+    let mut measures = Vec::new();
+    for background in [1usize, 10, 100] {
+        let fits = |work| {
+            let mut b = limits();
+            b.state_rows = 512;
+            b.work = work;
+            let Ok(mut e) = JoinCountEngine::new(&p, b) else {
+                return false;
+            };
+            if e.apply(Epoch(0), &vec![], &vec![(rr(7, "North"), 1)])
+                .is_err()
+            {
+                return false;
+            }
+            for i in 0..background {
+                if e.apply(
+                    Epoch(i as u64 + 1),
+                    &vec![(lr(1000 + i as i64, 1000 + i as i64, Some(0), Some(true)), 1)],
+                    &vec![],
+                )
+                .is_err()
+                {
+                    return false;
+                }
+            }
+            let out = Row::new(
+                p.schema(),
+                vec![Value::Text("North".into()), Value::BigInt(2)],
+            )
+            .unwrap();
+            e.apply(
+                Epoch(background as u64 + 1),
+                &vec![(lr(1, 7, Some(0), Some(true)), 2)],
+                &vec![],
+            )
+            .is_ok_and(|delta| delta == [(out, 1)])
+        };
+        let mut low = 0;
+        let mut high = limits().work;
+        assert!(fits(high));
+        while low + 1 < high {
+            let mid = low + (high - low) / 2;
+            if fits(mid) { high = mid } else { low = mid }
+        }
+        measures.push((background, high));
+    }
+    eprintln!("unrelated keys, fixed work admission: {measures:?}");
+    assert_eq!(measures[0].1, measures[1].1);
+    assert_eq!(measures[1].1, measures[2].1);
 }
