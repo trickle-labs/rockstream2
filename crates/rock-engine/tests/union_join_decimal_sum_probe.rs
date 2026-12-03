@@ -713,3 +713,182 @@ fn wrong_branch_key_and_argument_controls_are_distinct() {
         assert_eq!(out, expected);
     }
 }
+
+#[test]
+fn union_sum_resource_rejections_preserve_both_sources_and_retry() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |k, n| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(k),
+                Value::Decimal(Decimal::new(d, n).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let r = Plan::source(RelationId(1), schema.clone());
+    let s = Plan::source(RelationId(2), schema.clone());
+    let u = Plan::union_all(r.clone(), s).unwrap();
+    let alias = Plan::project(
+        r,
+        vec![
+            Projection {
+                id: FieldId(3),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(4),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let j = Plan::inner_join(u, alias, vec![(FieldId(1), FieldId(3))]).unwrap();
+    let p = Plan::sum_decimal(j, vec![FieldId(1)], FieldId(4), FieldId(5), "sum".into()).unwrap();
+    let seed = row(1, 200);
+    let new = row(1, 400);
+    let fresh_s = row(9, 100);
+    let empty = vec![];
+    let seed_batch = vec![(seed.clone(), 1)];
+    let change_r = vec![(seed.clone(), -1), (new.clone(), 1)];
+    let change_s = vec![(fresh_s.clone(), 1)];
+    let large_r: Vec<_> = (10..16).map(|k| (row(k, 200), 1)).collect();
+    let large_s: Vec<_> = (10..16).map(|k| (row(k, 100), 1)).collect();
+    for kind in 0..3 {
+        let mut l = limits();
+        if kind == 0 {
+            l.output_rows = 1;
+        } else {
+            let trial = |n| {
+                let mut l = limits();
+                if kind == 1 {
+                    l.work = n;
+                } else {
+                    l.bytes = n;
+                }
+                let Ok(mut e) = JoinCountEngine::new(&p, l) else {
+                    return false;
+                };
+                if e.apply_sources(
+                    Epoch(0),
+                    &[(RelationId(1), &seed_batch), (RelationId(2), &empty)],
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &large_r), (RelationId(2), &large_s)],
+                )
+                .is_ok()
+            };
+            let mut hi = if kind == 1 {
+                1_000_000_000
+            } else {
+                100_000_000
+            };
+            assert!(trial(hi));
+            let mut low = 0;
+            while low + 1 < hi {
+                let mid = low + (hi - low) / 2;
+                if trial(mid) {
+                    hi = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            if kind == 1 {
+                l.work = low;
+            } else {
+                l.bytes = low;
+            }
+        }
+        let mut e = JoinCountEngine::new(&p, l).unwrap();
+        let seeded = e
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &seed_batch), (RelationId(2), &empty)],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(seeded.len(), 1);
+        let before = e.output().to_vec();
+        let (bad_r, bad_s) = if kind == 0 {
+            (&change_r, &change_s)
+        } else {
+            (&large_r, &large_s)
+        };
+        let expected = match kind {
+            0 => Error::OutputLimit,
+            1 => Error::WorkLimit,
+            _ => Error::ByteLimit,
+        };
+        assert_eq!(
+            e.apply_sources(Epoch(1), &[(RelationId(1), bad_r), (RelationId(2), bad_s)]),
+            Err(expected)
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[
+                    (RelationId(1), &vec![(bad_r.last().unwrap().0.clone(), -1)]),
+                    (RelationId(2), &empty)
+                ]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[
+                    (RelationId(1), &empty),
+                    (RelationId(2), &vec![(bad_s[0].0.clone(), -1)])
+                ]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+        let remove = vec![(seed.clone(), -1)];
+        let delta = e
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(delta, vec![(before[0].0.clone(), -1)]);
+        let mut clean = JoinCountEngine::new(&p, l).unwrap();
+        clean
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &seed_batch), (RelationId(2), &empty)],
+            )
+            .unwrap();
+        assert_eq!(
+            clean
+                .apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &remove), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            delta
+        );
+        assert_eq!(
+            e.apply_sources(
+                Epoch(2),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
+}
