@@ -928,10 +928,20 @@ join_avg_reference = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_avg_reference_postgres'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if (join_avg_pg != join_avg_expected or join_avg_reference != join_avg_expected
+join_avg_incremental_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_avg_incremental_postgres', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if join_avg_incremental_sql != [join_avg_grouped, join_avg_global, join_avg_wrong]:
+    raise AssertionError(f'joined AVG incremental SQL mismatch: {join_avg_incremental_sql!r}')
+join_avg_incremental = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_avg_incremental_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (join_avg_pg != join_avg_expected or join_avg_reference != join_avg_expected or join_avg_incremental != join_avg_expected
         or join_avg_pg[2].split('|', 2)[2] == join_avg_pg[4].split('|', 2)[2]
         or [line.replace('@20', '@16') for line in join_avg_reference] == join_avg_pg):
-    raise AssertionError(f'joined AVG raw, PostgreSQL or negative control mismatch: reference={join_avg_reference!r}, postgres={join_avg_pg!r}')
+    raise AssertionError(f'joined AVG raw, PostgreSQL or negative control mismatch: reference={join_avg_reference!r}, incremental={join_avg_incremental!r}, postgres={join_avg_pg!r}')
 print('PostgreSQL original-SQL joined DECIMAL AVG reference cuts and controls passed')
 
 # BIGINT AVG finalization: small real AVG and weighted scale-boundary division.

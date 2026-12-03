@@ -5,7 +5,7 @@ use rock_engine::{AvgEngine, Engine, Error, JoinAvgEngine, JoinCountEngine, Limi
 use rock_sql::{Relation, bind_join};
 
 #[test]
-fn joined_decimal_avg_uses_dedicated_runtime_and_remains_sql_fenced() {
+fn joined_decimal_avg_uses_dedicated_runtime_and_sql_binder() {
     let field = |id, name: &str, data_type| Field {
         id: FieldId(id),
         name: name.into(),
@@ -58,5 +58,18 @@ fn joined_decimal_avg_uses_dedicated_runtime_and_remains_sql_fenced() {
             schema: &right,
         },
     ];
-    assert!(bind_join("SELECT AVG(r.v) FROM l JOIN r ON l.k = r.k", &rel).is_err());
+    let sql = bind_join("SELECT AVG(r.v) FROM l JOIN r ON l.k = r.k", &rel).unwrap();
+    assert!(JoinAvgEngine::new(&sql, limits).is_ok());
+    for unsupported in [
+        "SELECT AVG(l.k) FROM l JOIN r ON l.k = r.k",
+        "SELECT AVG(r.v) FROM l JOIN r ON l.k + 1 = r.k",
+        "SELECT AVG(r.v) FROM l JOIN r ON l.k = r.k WHERE l.k > 0",
+        "SELECT AVG(r.v), COUNT(*) FROM l JOIN r ON l.k = r.k",
+        "SELECT AVG(DISTINCT r.v) FROM l JOIN r ON l.k = r.k",
+        "SELECT AVG(a.k) FROM l a JOIN l b ON a.k = b.k",
+        "SELECT AVG(a.v) FROM r a JOIN r b ON a.k = b.k",
+        "SELECT AVG(r.v + 1) FROM l JOIN r ON l.k = r.k",
+    ] {
+        assert!(bind_join(unsupported, &rel).is_err(), "{unsupported}");
+    }
 }
