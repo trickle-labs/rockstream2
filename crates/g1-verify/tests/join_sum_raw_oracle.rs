@@ -104,7 +104,9 @@ fn rendered(bag: &BTreeMap<Row, i64>) -> Vec<(String, i64)> {
         .collect()
 }
 fn bag_of(delta: &[(Row, i64)]) -> BTreeMap<Row, i64> {
-    delta.iter().cloned().collect()
+    let mut bag = BTreeMap::new();
+    accumulate(&mut bag, delta);
+    bag
 }
 fn accumulate(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
     for (row, w) in delta {
@@ -115,6 +117,12 @@ fn accumulate(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
 #[test]
 fn complete_cuts_match_frozen_raw_values_and_reject_invalid_bags() {
     let (plan, left, right) = setup();
+    let probe = l(&left);
+    assert_eq!(
+        bag_of(&[(probe.clone(), 1), (probe.clone(), 1)]),
+        BTreeMap::from([(probe.clone(), 2)])
+    );
+    assert!(bag_of(&[(probe.clone(), 1), (probe, -1)]).is_empty());
     let one = vec![(l(&left), M)];
     let positive: Vec<_> = (0..10).map(|i| (r(&right, i, Some(D)), M)).collect();
     let negative: Vec<_> = (10..20).map(|i| (r(&right, i, Some(-D)), M)).collect();
@@ -262,9 +270,7 @@ fn filtered_projected_sum_preserves_duplicate_outputs_and_source_identity() {
     }
 }
 
-// The pinned baseline intentionally rejects this plan; enable on the candidate.
 #[test]
-#[ignore = "baseline JoinCountEngine does not yet admit SUM-only joins"]
 fn candidate_incremental_history_matches_raw_cuts_and_retries() {
     use rock_engine::{Error, JoinCountEngine};
     let (plan, left, right) = setup();
@@ -327,4 +333,95 @@ fn candidate_incremental_history_matches_raw_cuts_and_retries() {
         engine.apply(Epoch(4), &vec![], &vec![(null, -M)]).unwrap(),
     );
     assert!(bag.is_empty());
+}
+
+#[test]
+fn candidate_negative_first_and_ungrouped_empty() {
+    use rock_algebra::Node;
+    use rock_engine::JoinCountEngine;
+    let (grouped, left, right) = setup();
+    let Node::SumDecimal { input, field, .. } = grouped.node() else {
+        panic!()
+    };
+    let p = Plan::sum_decimal((**input).clone(), vec![], *field, FieldId(6), "s".into()).unwrap();
+    let mut e = JoinCountEngine::new(&p, engine_limits()).unwrap();
+    assert_eq!(rendered(&bag_of(e.output())), vec![("NULL".into(), 1)]);
+    let negative: Vec<_> = (0..10).map(|i| (r(&right, i, Some(-D)), M)).collect();
+    let positive: Vec<_> = (10..20).map(|i| (r(&right, i, Some(D)), M)).collect();
+    let mut both = negative;
+    both.extend(positive);
+    let delta = e.apply(Epoch(0), &vec![(l(&left), M)], &both).unwrap();
+    assert_eq!(
+        rendered(&bag_of(delta)),
+        vec![("NULL".into(), -1), ("0".into(), 1)]
+    );
+}
+
+#[test]
+fn candidate_extra_group_state_limit_rolls_back_and_retries() {
+    use rock_engine::{Error, JoinCountEngine};
+    let (p, left, right) = setup();
+    let mut limit = engine_limits();
+    limit.state_rows = 7;
+    let mut e = JoinCountEngine::new(&p, limit).unwrap();
+    e.apply(
+        Epoch(0),
+        &vec![(l(&left), 1)],
+        &vec![(r(&right, 0, Some(2)), 1)],
+    )
+    .unwrap();
+    let before = e.output().to_vec();
+    let l2 = Row::new(&left, vec![Value::BigInt(2), Value::BigInt(10)]).unwrap();
+    let ty = DecimalType::new(38, 0).unwrap();
+    let r2 = Row::new(
+        &right,
+        vec![
+            Value::BigInt(2),
+            Value::BigInt(100),
+            Value::Decimal(Decimal::new(ty, 3).unwrap()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l2.clone(), 1)], &vec![(r2.clone(), 1)]),
+        Err(Error::StateLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l2, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    e.apply(Epoch(1), &vec![], &vec![(r(&right, 0, Some(2)), -1)])
+        .unwrap();
+    assert_eq!(rendered(&bag_of(e.output())), vec![("9:2".into(), -1)]);
+}
+
+#[test]
+fn candidate_projected_groups_consolidate_equal_results() {
+    use rock_algebra::{Expr, Projection};
+    use rock_engine::JoinCountEngine;
+    let (p, left, right) = setup();
+    let p = Plan::project(
+        p,
+        vec![Projection {
+            id: FieldId(20),
+            name: "s".into(),
+            expr: Expr::Column(FieldId(6)),
+        }],
+    )
+    .unwrap();
+    let mut e = JoinCountEngine::new(&p, engine_limits()).unwrap();
+    let l2 = Row::new(&left, vec![Value::BigInt(1), Value::BigInt(10)]).unwrap();
+    let delta = e
+        .apply(
+            Epoch(0),
+            &vec![(l(&left), 1), (l2.clone(), 1)],
+            &vec![(r(&right, 0, Some(2)), 1)],
+        )
+        .unwrap();
+    assert_eq!(rendered(&bag_of(delta)), vec![("2".into(), 2)]);
+    let delta = e.apply(Epoch(1), &vec![(l2, -1)], &vec![]).unwrap();
+    assert_eq!(rendered(&bag_of(delta)), vec![("2".into(), -1)]);
 }
