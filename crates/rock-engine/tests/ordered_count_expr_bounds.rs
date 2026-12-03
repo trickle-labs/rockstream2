@@ -133,3 +133,83 @@ fn multiple_count_expressions_keep_separate_null_support() {
         BTreeMap::from([(one, 1)])
     );
 }
+
+#[test]
+fn expression_slot_work_and_byte_rejection_preserves_seed() {
+    use rock_core::{Epoch, Row};
+    use rock_engine::{CountEngine, Error, Limits};
+    let s = source();
+    let schema = s.schema().clone();
+    let p = Plan::ordered_aggregates(s, vec![FieldId(1)], vec![slot(0)]).unwrap();
+    let row = |n| Row::new(&schema, vec![Value::BigInt(n)]).unwrap();
+    let seed = row(0);
+    let batch = (1..=8).map(|n| (row(n), 1)).collect::<Vec<_>>();
+    let base = Limits {
+        input_rows: 32,
+        state_rows: 64,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    for bytes in [false, true] {
+        let fits = |n| {
+            let mut lim = base;
+            if bytes {
+                lim.bytes = n
+            } else {
+                lim.work = n
+            };
+            CountEngine::new(&p, lim).is_ok_and(|mut e| {
+                e.apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+                    .is_ok()
+                    && e.apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                        .is_ok()
+            })
+        };
+        let (mut lo, mut hi) = (0, if bytes { base.bytes } else { base.work });
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        let mut lim = base;
+        if bytes {
+            lim.bytes = lo
+        } else {
+            lim.work = lo
+        };
+        let mut e = CountEngine::new(&p, lim).unwrap();
+        e.apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &batch),
+            Err(if bytes {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(batch[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let retry = e
+            .apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+            .unwrap()
+            .to_vec();
+        let mut clean = CountEngine::new(&p, lim).unwrap();
+        clean
+            .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap();
+        assert_eq!(
+            retry,
+            clean
+                .apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                .unwrap()
+        );
+        assert_eq!(retry.len(), 1);
+    }
+}
