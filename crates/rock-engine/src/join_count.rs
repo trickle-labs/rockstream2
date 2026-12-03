@@ -93,7 +93,7 @@ impl<'a> JoinCountEngine<'a> {
         if role_join
             && !matches!(
                 count_plan.node(),
-                Node::Count { .. } | Node::SumDecimal { .. }
+                Node::Count { .. } | Node::SumDecimal { .. } | Node::OrderedAggregates { .. }
             )
         {
             return Err(Error::UnsupportedPlan);

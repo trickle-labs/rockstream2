@@ -519,7 +519,13 @@ impl<'a> CountEngine<'a> {
         match control() {
             Control::Indexed | Control::Scan | Control::Copy => (),
             Control::AggregateScan => {
-                for key in self.groups.keys().chain(self.wide_groups.keys()) {
+                for key in self
+                    .groups
+                    .keys()
+                    .chain(self.wide_groups.keys())
+                    .chain(self.slot_groups.keys())
+                    .chain(self.compact_slot_groups.keys())
+                {
                     observe!(visits, 1);
                     std::hint::black_box(key);
                 }
@@ -527,7 +533,13 @@ impl<'a> CountEngine<'a> {
             Control::AggregateCopy => {
                 let groups: Vec<_> = self.groups.keys().cloned().collect();
                 let wide: Vec<_> = self.wide_groups.keys().cloned().collect();
-                std::hint::black_box((groups, wide));
+                let slots: Vec<_> = self
+                    .slot_groups
+                    .keys()
+                    .chain(self.compact_slot_groups.keys())
+                    .cloned()
+                    .collect();
+                std::hint::black_box((groups, wide, slots));
             }
         }
     }

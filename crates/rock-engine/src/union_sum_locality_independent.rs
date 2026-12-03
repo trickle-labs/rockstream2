@@ -338,3 +338,246 @@ fn calibrated_work_and_bytes_keep_sources_and_retry() {
         eprintln!("work={work} failed={low} success={hi}");
     }
 }
+
+// Ordered COUNT and SUM over a repeated UNION role and a distinct right source.
+fn ordered_fixture(compact: bool, filtered: bool) -> (Plan, Schema, Schema) {
+    use rock_algebra::{AggregateSlot, Expr};
+    let d = DecimalType::new(8, 2).unwrap();
+    let field = |id, ty| Field {
+        id: FieldId(id),
+        name: format!("f{id}"),
+        data_type: ty,
+        nullable: false,
+    };
+    let mut fields = vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+    ];
+    if filtered {
+        fields.push(field(5, LogicalType::BigInt));
+    }
+    let left = Schema::new(fields).unwrap();
+    let right = Schema::new(vec![field(4, LogicalType::BigInt)]).unwrap();
+    let source = Plan::source(RelationId(1), left.clone());
+    let role = |threshold| {
+        let input = Plan::filter(
+            source.clone(),
+            Expr::Greater(
+                Box::new(Expr::Column(FieldId(2))),
+                Box::new(Expr::Literal {
+                    value: Value::BigInt(threshold),
+                    data_type: LogicalType::BigInt,
+                }),
+            ),
+        )
+        .unwrap();
+        Plan::project(
+            input,
+            (1..=3)
+                .map(|id| Projection {
+                    id: FieldId(id),
+                    name: format!("f{id}"),
+                    expr: Expr::Column(FieldId(id)),
+                })
+                .collect(),
+        )
+        .unwrap()
+    };
+    let union = if filtered {
+        Plan::union_all(role(0), role(1)).unwrap()
+    } else {
+        Plan::union_all(source.clone(), source).unwrap()
+    };
+    let join = Plan::inner_join(
+        union,
+        Plan::source(RelationId(2), right.clone()),
+        vec![(FieldId(1), FieldId(4))],
+    )
+    .unwrap();
+    let mut slots = vec![
+        AggregateSlot::CountExpr {
+            expr: Box::new(Expr::Column(FieldId(2))),
+            id: FieldId(6),
+            name: "c".into(),
+        },
+        AggregateSlot::SumDecimal {
+            field: FieldId(3),
+            id: FieldId(7),
+            name: "s".into(),
+        },
+    ];
+    if compact {
+        slots.insert(
+            0,
+            AggregateSlot::CountStar {
+                id: FieldId(5),
+                name: "n".into(),
+            },
+        );
+    }
+    let plan = Plan::ordered_aggregates(join, vec![FieldId(1)], slots).unwrap();
+    (plan, left, right)
+}
+fn ordered_output(p: &Plan, k: i64, n: i64, cents: i128) -> Row {
+    let mut values = vec![Value::BigInt(k)];
+    if p.schema().fields().len() == 4 {
+        values.push(Value::BigInt(n));
+    }
+    values.push(Value::BigInt(n));
+    values.push(Value::Numeric(ScaledNumeric::new(cents.into(), 2).unwrap()));
+    Row::new(p.schema(), values).unwrap()
+}
+fn ordered_run(
+    n: usize,
+    control: Control,
+    compact: bool,
+    filtered: bool,
+) -> [(usize, usize, usize, usize, u64); 3] {
+    let (p, l, r) = ordered_fixture(compact, filtered);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty(), "grouped Q(empty) must be empty");
+    let right = |key| Row::new(&r, vec![Value::BigInt(key)]).unwrap();
+    let left = |key, id, cents| {
+        if filtered {
+            Row::new(
+                &l,
+                vec![
+                    Value::BigInt(key),
+                    Value::BigInt(id),
+                    Value::Decimal(Decimal::new(DecimalType::new(8, 2).unwrap(), cents).unwrap()),
+                    Value::BigInt(id),
+                ],
+            )
+            .unwrap()
+        } else {
+            row(&l, key, id, cents)
+        }
+    };
+    let add = |bag: &mut std::collections::BTreeMap<Row, i64>, delta: &[(Row, i64)]| {
+        for (row, weight) in delta {
+            *bag.entry(row.clone()).or_default() += weight;
+        }
+        bag.retain(|_, w| *w != 0);
+    };
+    let mut actual = std::collections::BTreeMap::<Row, i64>::new();
+    let mut expected = std::collections::BTreeMap::<Row, i64>::new();
+    for key in 0..n {
+        let a = vec![(left(key as i64, 1, 100), 1)];
+        let b = vec![(right(key as i64), 1)];
+        let delta = e
+            .apply_sources(
+                Epoch(key as u64),
+                &[(RelationId(1), &a), (RelationId(2), &b)],
+            )
+            .unwrap();
+        let literal = ordered_output(
+            &p,
+            key as i64,
+            if filtered { 1 } else { 2 },
+            if filtered { 100 } else { 200 },
+        );
+        assert_eq!(delta, &[(literal.clone(), 1)]);
+        add(&mut actual, delta);
+        expected.insert(literal, 1);
+        assert_eq!(actual, expected);
+    }
+    let a = left(1000, 1, 100);
+    let b = left(1000, 2, 200);
+    let r0 = right(1000);
+    let seed = vec![(a.clone(), 1)];
+    let rr = vec![(r0.clone(), 1)];
+    let update = vec![(b.clone(), 1)];
+    let empty = vec![];
+    let drain = vec![(a, -1), (b, -1)];
+    let rdrop = vec![(r0, -1)];
+    let first = ordered_output(
+        &p,
+        1000,
+        if filtered { 1 } else { 2 },
+        if filtered { 100 } else { 200 },
+    );
+    let second = ordered_output(
+        &p,
+        1000,
+        if filtered { 3 } else { 4 },
+        if filtered { 500 } else { 600 },
+    );
+    let mut measurements = [(0, 0, 0, 0, 0); 3];
+    set_control(control);
+    for (index, (lc, rc)) in [(&seed, &rr), (&update, &empty), (&drain, &rdrop)]
+        .into_iter()
+        .enumerate()
+    {
+        reset();
+        let allocation = allocation_counter::measure(|| {
+            e.apply_sources(
+                Epoch(n as u64 + index as u64),
+                &[(RelationId(1), lc), (RelationId(2), rc)],
+            )
+            .unwrap();
+        });
+        let counts = snapshot();
+        measurements[index] = (
+            e.last_work,
+            counts.visits,
+            counts.probes,
+            counts.matches,
+            allocation.bytes_total,
+        );
+        match index {
+            0 => assert_eq!(e.output(), &[(first.clone(), 1)]),
+            1 => assert_eq!(e.output(), &[(first.clone(), -1), (second.clone(), 1)]),
+            _ => assert_eq!(e.output(), &[(second.clone(), -1)]),
+        }
+        add(&mut actual, e.output());
+        match index {
+            0 => {
+                expected.insert(first.clone(), 1);
+            }
+            1 => {
+                expected.remove(&first);
+                expected.insert(second.clone(), 1);
+            }
+            _ => {
+                expected.remove(&second);
+            }
+        }
+        assert_eq!(actual, expected, "complete bag after cut {index}");
+    }
+    set_control(Control::Indexed);
+    measurements
+}
+#[test]
+fn ordered_count_sum_fixed_delta_and_full_state_controls() {
+    for (compact, filtered) in [(false, false), (true, false), (false, true), (true, true)] {
+        let base = ordered_run(1, Control::Indexed, compact, filtered);
+        let within = |actual: &[(usize, usize, usize, usize, u64); 3]| {
+            base.iter().zip(actual).all(|(b, a)| {
+                a.0 == b.0 && a.1 <= b.1 + 50 && a.2 <= b.2 + 50 && a.3 == b.3 && a.4 <= b.4 + 4096
+            })
+        };
+        for n in [10, 100] {
+            let actual = ordered_run(n, Control::Indexed, compact, filtered);
+            eprintln!("ordered compact={compact} filtered={filtered} indexed {n}: {actual:?}");
+            assert!(
+                within(&actual),
+                "indexed {compact} {n}: {actual:?} base={base:?}"
+            );
+        }
+        for control in [
+            Control::Scan,
+            Control::Copy,
+            Control::AggregateScan,
+            Control::AggregateCopy,
+        ] {
+            let mutant = ordered_run(100, control, compact, filtered);
+            eprintln!("ordered compact={compact} filtered={filtered} {control:?}: {mutant:?}");
+            assert!(
+                !within(&mutant),
+                "undetected {compact} {control:?}: {mutant:?} base={base:?}"
+            );
+        }
+        eprintln!("ordered compact={compact} filtered={filtered} base={base:?}");
+    }
+}

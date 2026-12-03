@@ -32,3 +32,50 @@ assert engine==EXPECTED,(engine,EXPECTED)
 pg=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert pg==EXPECTED[:3]+['branch|1:3.00,2:NULL']+EXPECTED[3:]+['numeric'],pg
 print('UNION SUM original SQL, PostgreSQL cuts and controls passed')
+
+Q2_SQL = [
+    'SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k GROUP BY u.k',
+    'SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.other GROUP BY u.k',
+    'SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>1) u JOIN r t ON u.k=t.k GROUP BY u.k',
+    'SELECT u.k, COUNT(u.amount) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k GROUP BY u.k',
+]
+Q2_EXPECTED = [
+    '0||||',
+    '1|1:2:4.00||1:1:2.00|1:2:4.00',
+    '2|1:0:6.00||1:0:6.00|1:2:6.00',
+    '3|1:3:12.00||1:3:12.00|1:3:12.00',
+    '4||||',
+]
+def q2_bag(query):
+    return "COALESCE((SELECT string_agg(k::text||':'||n::text||':'||total::text,',' ORDER BY k) FROM (" + query + ") q),'')"
+def q2_cut(i):
+    return "SELECT '" + str(i) + "|' || " + " || '|' || ".join(map(q2_bag,Q2_SQL)) + ';'
+q2_commands = [
+    'CREATE TEMP TABLE s(k bigint,x bigint,amount numeric(8,2),enabled boolean);',
+    'CREATE TEMP TABLE r(k bigint,other bigint);', q2_cut(0),
+    'BEGIN;', 'INSERT INTO s VALUES (1,1,2.00,true),(2,4,5.00,true);', 'INSERT INTO r VALUES (1,9);', 'COMMIT;', q2_cut(1),
+    'BEGIN;', 'DELETE FROM s WHERE k=1 AND x=1;', 'INSERT INTO s VALUES (1,NULL,3.00,true);', 'INSERT INTO r VALUES (1,9);', 'COMMIT;', q2_cut(2),
+    'BEGIN;', 'DELETE FROM s WHERE k=1 AND x IS NULL;', 'INSERT INTO s VALUES (1,0,4.00,true);', 'INSERT INTO r VALUES (1,9);', 'COMMIT;', q2_cut(3),
+    'BEGIN;', 'DELETE FROM s;', 'DELETE FROM r;', 'COMMIT;', q2_cut(4),
+]
+q2_cargo=['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','q2_union_ordered_postgres']
+assert subprocess.run(q2_cargo+['--','--sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()==Q2_SQL
+q2_engine=subprocess.run(q2_cargo,cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert q2_engine==Q2_EXPECTED,(q2_engine,Q2_EXPECTED)
+q2_pg=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(q2_commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert q2_pg==Q2_EXPECTED,q2_pg
+print('Q2 ordered UNION join original SQL, PostgreSQL cuts and wrong key/branch/argument controls passed')
+# Independent counterexample for omitting the simultaneous-change cross term.
+# A contributes twice before the cut; N contributes once after it.
+def join_q2(left, right):
+    return {row: weight * right for row, weight in left.items()}
+old_u = {('A', 1, 200): 2}
+delta_u = {('A', 1, 200): -2, ('N', None, 300): 1}
+wrong = join_q2(old_u, 1)
+for terms in (join_q2(delta_u, 1), join_q2(old_u, 1)):
+    for row, weight in terms.items(): wrong[row] = wrong.get(row, 0) + weight
+wrong_count = sum(weight for (_, x, _), weight in wrong.items() if x is not None)
+wrong_sum = sum(weight * cents for (_, _, cents), weight in wrong.items())
+assert (wrong_count, wrong_sum) == (2, 700)
+assert (wrong_count, wrong_sum) != (0, 600)
+print('Q2 omitted join cross-term control detected')

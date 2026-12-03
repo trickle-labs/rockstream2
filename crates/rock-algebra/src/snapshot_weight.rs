@@ -46,6 +46,29 @@ impl Weight {
     pub(super) fn to_i64(&self) -> Option<i64> {
         i64::try_from(self.to_u64()?).ok()
     }
+    pub(super) fn to_i256(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<rock_core::NumericInteger, EvaluationError> {
+        budget.work(
+            self.0
+                .len()
+                .checked_add(65)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        budget.bytes(64)?;
+        if self.0.len() > 8 {
+            return Err(EvaluationError::Overflow);
+        }
+        let mut bytes = [0u8; 32];
+        for (i, limb) in self.0.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&limb.to_le_bytes());
+        }
+        if bytes[31] & 0x80 != 0 {
+            return Err(EvaluationError::Overflow);
+        }
+        Ok(rock_core::NumericInteger::from_le_bytes(bytes))
+    }
     pub(super) fn from_u64(n: u64, budget: &mut Budget) -> Result<Self, EvaluationError> {
         if n == 0 {
             return Ok(Self(Vec::new()));
@@ -231,4 +254,52 @@ fn source_weight_validation_scan_is_precharged_for_each_distinct_row() {
             Err(EvaluationError::WorkLimit)
         );
     }
+}
+
+#[test]
+fn wide_integer_conversion_checks_sign_and_work() {
+    let mut b = budget(1_000_000, 1_000_000);
+    assert_eq!(
+        Weight::zero().to_i256(&mut b).unwrap(),
+        rock_core::NumericInteger::ZERO
+    );
+    let m = Weight::from_u64(i64::MAX as u64, &mut b).unwrap();
+    assert_eq!(
+        m.to_i256(&mut b).unwrap(),
+        rock_core::NumericInteger::from(i64::MAX)
+    );
+    let above = Weight::from_u64(i64::MAX as u64 + 1, &mut b).unwrap();
+    assert_eq!(
+        above.to_i256(&mut b).unwrap(),
+        rock_core::NumericInteger::from(i128::from(i64::MAX) + 1)
+    );
+    let high = Weight(vec![0, 0, 0, 0, 0, 0, 0, 0x4000_0000]);
+    let mut expected = [0u8; 32];
+    expected[31] = 0x40;
+    assert_eq!(
+        high.to_i256(&mut b).unwrap(),
+        rock_core::NumericInteger::from_le_bytes(expected)
+    );
+    let overflow = Weight(vec![0, 0, 0, 0, 0, 0, 0, 0x8000_0000]);
+    assert_eq!(overflow.to_i256(&mut b), Err(EvaluationError::Overflow));
+    assert_eq!(
+        Weight(vec![0; 9]).to_i256(&mut b),
+        Err(EvaluationError::Overflow)
+    );
+    assert_eq!(
+        m.to_i256(&mut budget(64, 67)).unwrap(),
+        rock_core::NumericInteger::from(i64::MAX)
+    );
+    assert_eq!(
+        m.to_i256(&mut budget(64, 66)),
+        Err(EvaluationError::WorkLimit)
+    );
+    assert_eq!(
+        m.to_i256(&mut budget(63, 67)),
+        Err(EvaluationError::ByteLimit)
+    );
+    assert_eq!(
+        m.to_i256(&mut budget(1_000_000, 0)),
+        Err(EvaluationError::WorkLimit)
+    );
 }

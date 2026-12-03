@@ -288,6 +288,14 @@ fn mixed_filter_masks_errors_preserves_scales_and_retries() {
             ("1.0001000000000000".into(), 1)
         ])
     );
+    // Value-only equality would collapse the two distinct output representations.
+    let mut value_only = BTreeMap::<Value, i64>::new();
+    for (row, weight) in &bag {
+        *value_only.entry(row.values()[0].clone()).or_default() += weight;
+    }
+    assert_eq!(value_only.len(), 1);
+    assert_eq!(*value_only.values().next().unwrap(), 2);
+    assert_ne!(value_only.len(), bag.len());
     let check = |bag: &BTreeMap<AvgRow, i64>, ls: Vec<(Row, i64)>, rs: Vec<(Row, i64)>| {
         let refbag = evaluate_avg_representations(
             &p,

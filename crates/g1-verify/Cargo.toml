@@ -198,3 +198,7 @@ test = true
 [[example]]
 name = "postjoin_sum_sql_independent"
 test = true
+
+[[example]]
+name = "q2_union_ordered_postgres"
+test = true
