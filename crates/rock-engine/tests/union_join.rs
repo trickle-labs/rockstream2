@@ -155,6 +155,14 @@ fn source_validation_precedes_unmatched_role_errors_and_filters_mask_in_order() 
         ),
         Err(Error::InvalidRow(_))
     ));
+    let invalid = vec![(Row::new(&r, vec![Value::BigInt(7)]).unwrap(), -1)];
+    assert_eq!(
+        engine.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &input), (RelationId(2), &invalid)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
     assert_eq!(
         engine.apply_sources(
             Epoch(0),
