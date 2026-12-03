@@ -6,38 +6,62 @@ use rock_core::{
     decimal::{Decimal, DecimalType},
 };
 
-fn run(background: usize, control: Control, bigint: bool) -> [(usize, usize, u64); 3] {
+fn types() -> [LogicalType; 4] {
+    [
+        LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        LogicalType::BigInt,
+        LogicalType::SmallInt,
+        LogicalType::Integer,
+    ]
+}
+fn argument(ty: LogicalType, n: i64) -> Value {
+    match ty {
+        LogicalType::Decimal(decimal) => {
+            Value::Decimal(Decimal::new(decimal, i128::from(n)).unwrap())
+        }
+        LogicalType::BigInt => Value::BigInt(n),
+        LogicalType::SmallInt => Value::SmallInt(i16::try_from(n).unwrap()),
+        LogicalType::Integer => Value::Integer(i32::try_from(n).unwrap()),
+        _ => unreachable!(),
+    }
+}
+fn sum_value(ty: LogicalType, n: i64) -> Value {
+    if matches!(ty, LogicalType::SmallInt | LogicalType::Integer) {
+        Value::BigInt(n)
+    } else {
+        Value::Numeric(
+            rock_core::scaled_numeric::ScaledNumeric::new(
+                arrow_buffer::i256::from(n),
+                if matches!(ty, LogicalType::Decimal(_)) {
+                    2
+                } else {
+                    0
+                },
+            )
+            .unwrap(),
+        )
+    }
+}
+fn run(background: usize, control: Control, ty: LogicalType) -> [(usize, usize, u64); 3] {
     let field = |id, ty| Field {
         id: FieldId(id),
         name: format!("f{id}"),
         data_type: ty,
         nullable: false,
     };
-    let decimal = DecimalType::new(8, 2).unwrap();
     let l = Schema::new(vec![
         field(1, LogicalType::BigInt),
         field(2, LogicalType::BigInt),
     ])
     .unwrap();
-    let r = Schema::new(vec![
-        field(3, LogicalType::BigInt),
-        field(
-            4,
-            if bigint {
-                LogicalType::BigInt
-            } else {
-                LogicalType::Decimal(decimal)
-            },
-        ),
-    ])
-    .unwrap();
+    let r = Schema::new(vec![field(3, LogicalType::BigInt), field(4, ty)]).unwrap();
     let j = Plan::inner_join(
         Plan::source(RelationId(1), l.clone()),
         Plan::source(RelationId(2), r.clone()),
         vec![(FieldId(1), FieldId(3))],
     )
     .unwrap();
-    let p = if bigint {
+    let p = if !matches!(ty, LogicalType::Decimal(_)) {
         Plan::sum_bigint(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap()
     } else {
         Plan::sum_decimal(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap()
@@ -51,20 +75,7 @@ fn run(background: usize, control: Control, bigint: bool) -> [(usize, usize, u64
     };
     let mut e = JoinCountEngine::new(&p, limits).unwrap();
     let left = |k| Row::new(&l, vec![Value::BigInt(k), Value::BigInt(k)]).unwrap();
-    let right = |k| {
-        Row::new(
-            &r,
-            vec![
-                Value::BigInt(k),
-                if bigint {
-                    Value::BigInt(200)
-                } else {
-                    Value::Decimal(Decimal::new(decimal, 200).unwrap())
-                },
-            ],
-        )
-        .unwrap()
-    };
+    let right = |k| Row::new(&r, vec![Value::BigInt(k), argument(ty, 200)]).unwrap();
     for i in 0..background {
         e.apply(
             Epoch(i as u64),
@@ -84,35 +95,10 @@ fn run(background: usize, control: Control, bigint: bool) -> [(usize, usize, u64
     let counts = snapshot();
     let work = e.last_work;
     let first = (work, counts.visits, allocations.bytes_total);
-    let expected = Row::new(
-        p.schema(),
-        vec![
-            Value::BigInt(k),
-            Value::Numeric(
-                rock_core::scaled_numeric::ScaledNumeric::new(
-                    arrow_buffer::i256::from(200),
-                    if bigint { 0 } else { 2 },
-                )
-                .unwrap(),
-            ),
-        ],
-    )
-    .unwrap();
+    let expected = Row::new(p.schema(), vec![Value::BigInt(k), sum_value(ty, 200)]).unwrap();
     assert_eq!(e.output(), &[(expected.clone(), 1)]);
-    let expected_updated = Row::new(
-        p.schema(),
-        vec![
-            Value::BigInt(k),
-            Value::Numeric(
-                rock_core::scaled_numeric::ScaledNumeric::new(
-                    arrow_buffer::i256::from(400),
-                    if bigint { 0 } else { 2 },
-                )
-                .unwrap(),
-            ),
-        ],
-    )
-    .unwrap();
+    let expected_updated =
+        Row::new(p.schema(), vec![Value::BigInt(k), sum_value(ty, 400)]).unwrap();
     let update = vec![(right(k), 1)];
     reset();
     let alloc = allocation_counter::measure(|| {
@@ -138,19 +124,19 @@ fn run(background: usize, control: Control, bigint: bool) -> [(usize, usize, u64
 }
 #[test]
 fn fixed_delta_ignores_unrelated_state_and_detects_scans() {
-    for bigint in [false, true] {
-        let base = run(1, Control::Indexed, bigint);
+    for ty in types() {
+        let base = run(1, Control::Indexed, ty);
         for n in [10, 100] {
-            for (a, observed) in base.iter().zip(run(n, Control::Indexed, bigint)) {
+            for (a, observed) in base.iter().zip(run(n, Control::Indexed, ty)) {
                 assert_eq!(a.0, observed.0);
                 assert_eq!(a.1, observed.1);
                 assert!(observed.2 <= a.2 + 8192);
             }
         }
-        let scan = run(100, Control::Scan, bigint);
-        let copy = run(100, Control::Copy, bigint);
-        let group_scan = run(100, Control::AggregateScan, bigint);
-        let group_copy = run(100, Control::AggregateCopy, bigint);
+        let scan = run(100, Control::Scan, ty);
+        let copy = run(100, Control::Copy, ty);
+        let group_scan = run(100, Control::AggregateScan, ty);
+        let group_copy = run(100, Control::AggregateCopy, ty);
         for ((((a, s), c), gs), gc) in base
             .iter()
             .zip(scan)
@@ -171,38 +157,26 @@ fn fixed_delta_ignores_unrelated_state_and_detects_scans() {
 
 #[test]
 fn true_fanout_increases_work_and_preserves_sum() {
-    for bigint in [false, true] {
+    for ty in types() {
         let field = |id, ty| Field {
             id: FieldId(id),
             name: format!("f{id}"),
             data_type: ty,
             nullable: false,
         };
-        let decimal = DecimalType::new(8, 2).unwrap();
         let l = Schema::new(vec![
             field(1, LogicalType::BigInt),
             field(2, LogicalType::BigInt),
         ])
         .unwrap();
-        let r = Schema::new(vec![
-            field(3, LogicalType::BigInt),
-            field(
-                4,
-                if bigint {
-                    LogicalType::BigInt
-                } else {
-                    LogicalType::Decimal(decimal)
-                },
-            ),
-        ])
-        .unwrap();
+        let r = Schema::new(vec![field(3, LogicalType::BigInt), field(4, ty)]).unwrap();
         let j = Plan::inner_join(
             Plan::source(RelationId(1), l.clone()),
             Plan::source(RelationId(2), r.clone()),
             vec![(FieldId(1), FieldId(3))],
         )
         .unwrap();
-        let p = if bigint {
+        let p = if !matches!(ty, LogicalType::Decimal(_)) {
             Plan::sum_bigint(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap()
         } else {
             Plan::sum_decimal(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap()
@@ -218,18 +192,8 @@ fn true_fanout_increases_work_and_preserves_sum() {
         for n in [1usize, 10, 100] {
             let mut e = JoinCountEngine::new(&p, limits).unwrap();
             for i in 0..n {
-                let row = Row::new(
-                    &r,
-                    vec![
-                        Value::BigInt(1),
-                        if bigint {
-                            Value::BigInt((i + 1) as i64)
-                        } else {
-                            Value::Decimal(Decimal::new(decimal, (i + 1) as i128).unwrap())
-                        },
-                    ],
-                )
-                .unwrap();
+                let row =
+                    Row::new(&r, vec![Value::BigInt(1), argument(ty, (i + 1) as i64)]).unwrap();
                 assert!(
                     e.apply(Epoch(i as u64), &vec![], &vec![(row, 1)])
                         .unwrap()
@@ -245,16 +209,7 @@ fn true_fanout_increases_work_and_preserves_sum() {
             let sum = (n * (n + 1) / 2) as i128;
             let expected = Row::new(
                 p.schema(),
-                vec![
-                    Value::BigInt(9),
-                    Value::Numeric(
-                        rock_core::scaled_numeric::ScaledNumeric::new(
-                            arrow_buffer::i256::from(sum),
-                            if bigint { 0 } else { 2 },
-                        )
-                        .unwrap(),
-                    ),
-                ],
+                vec![Value::BigInt(9), sum_value(ty, i64::try_from(sum).unwrap())],
             )
             .unwrap();
             assert_eq!(e.output(), &[(expected.clone(), 1)]);

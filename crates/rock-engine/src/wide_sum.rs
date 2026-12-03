@@ -1,7 +1,9 @@
-//! Bounded signed coefficient for distinct-direct-source joined DECIMAL SUM.
+//! Bounded signed coefficient for distinct-direct-source joined integer/DECIMAL SUM.
 //!
 //! Each source has at most usize::MAX rows of weight at most i64::MAX.
-//! A retained absolute coefficient is below 2^381. Each epoch has at most
+//! SMALLINT and INTEGER retained sums are below 2^269 and 2^285; their
+//! old-plus-prefix bounds are below 2^270 and 2^286.
+//! A DECIMAL retained absolute coefficient is below 2^381. Each epoch has at most
 //! usize::MAX pair terms, each below 2^126 times a coefficient below 2^127,
 //! so any old-plus-prefix is below 2^382. This proof excludes lossy roles,
 //! UNION, nested joins, and coefficients outside DECIMAL's bound.
@@ -71,6 +73,21 @@ impl Wide {
             })
         }
     }
+    pub(crate) fn to_i64(self) -> Option<i64> {
+        if self.words[1..].iter().any(|word| *word != 0) {
+            return None;
+        }
+        let magnitude = self.words[0];
+        if self.negative {
+            if magnitude == 1u64 << 63 {
+                Some(i64::MIN)
+            } else {
+                i64::try_from(magnitude).ok().map(|n| -n)
+            }
+        } else {
+            i64::try_from(magnitude).ok()
+        }
+    }
     pub(crate) fn decimal(self) -> ([u32; 13], usize) {
         let mut words = self.words;
         let mut digits = [0; 13];
@@ -92,6 +109,15 @@ impl Wide {
 #[cfg(test)]
 mod tests {
     use super::Wide;
+    #[test]
+    fn checked_i64_boundaries() {
+        assert_eq!(Wide::ZERO.to_i64(), Some(0));
+        assert_eq!(Wide::product(i64::MAX as i128, 1).to_i64(), Some(i64::MAX));
+        assert_eq!(Wide::product(i64::MIN as i128, 1).to_i64(), Some(i64::MIN));
+        assert_eq!(Wide::product(i64::MAX as i128 + 1, 1).to_i64(), None);
+        assert_eq!(Wide::product(i64::MIN as i128 - 1, 1).to_i64(), None);
+        assert_eq!(Wide::product(i128::MAX, 1).to_i64(), None);
+    }
     #[test]
     fn extreme_terms_cancel_and_decimal_limbs_are_exact() {
         let m = i64::MAX as i128;

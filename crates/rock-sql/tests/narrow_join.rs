@@ -75,10 +75,11 @@ fn narrow_join_expressions_keep_existing_type_fences() {
         ] {
             assert!(bind_join(sql, &relations).is_ok(), "{sql}");
         }
+        let sum = bind_join("SELECT SUM(a.k) FROM l a JOIN r b ON a.k = b.k", &relations).unwrap();
+        assert_eq!(sum.schema().fields()[0].data_type, LogicalType::BigInt);
         for sql in [
             "SELECT a.k + 1 FROM l a JOIN r b ON a.k = b.k",
             "SELECT a.k FROM l a JOIN r b ON a.k = b.k WHERE a.k > a.v",
-            "SELECT SUM(a.k) FROM l a JOIN r b ON a.k = b.k",
             "SELECT AVG(a.k) FROM l a JOIN r b ON a.k = b.k",
             "SELECT CAST(a.k AS BIGINT) FROM l a JOIN r b ON a.k = b.k",
             "SELECT k FROM l a JOIN r b ON a.k = b.k",
