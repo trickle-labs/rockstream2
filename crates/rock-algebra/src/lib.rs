@@ -1751,7 +1751,11 @@ pub fn evaluate(
 }
 
 // The final field of each group key is NULL until the SUM is materialized.
-type WideJoinSum = (BTreeMap<Row, (WideInteger, NumericInteger)>, i16);
+type WideJoinSum = (
+    BTreeMap<Row, (WideInteger, bool)>,
+    BTreeMap<Row, NumericInteger>,
+    i16,
+);
 
 fn materialize_wide_sum(
     sum: WideInteger,
@@ -1850,15 +1854,17 @@ fn evaluate_join_sum(
     };
     let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
     let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
-    let mut grouped: BTreeMap<Row, (WideInteger, NumericInteger)> = BTreeMap::new();
+    let mut grouped: BTreeMap<Row, (WideInteger, bool)> = BTreeMap::new();
+    let mut supports: BTreeMap<Row, NumericInteger> = BTreeMap::new();
+    let is_avg = matches!(plan.node(), Node::AvgDecimal { .. });
     if groups.is_empty() {
         let mut values = budget.values(1)?;
         values.push(Value::Null);
         let key = Row::new(&plan.schema, values).expect("validated sum schema");
         let bytes = budget.row_bytes(&key)?;
         budget.entry(grouped.len(), bytes, &key)?;
-        budget.bytes(16 * std::mem::size_of::<(WideInteger, NumericInteger)>())?;
-        grouped.insert(key, (WideInteger::ZERO, NumericInteger::ZERO));
+        budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
+        grouped.insert(key, (WideInteger::ZERO, false));
     }
     budget.work(
         input
@@ -1938,10 +1944,13 @@ fn evaluate_join_sum(
             let key = Row::new(&plan.schema, values).expect("validated sum group");
             let bytes = budget.row_bytes(&key)?;
             budget.entry(grouped.len(), bytes, &key)?;
-            budget.bytes(16 * std::mem::size_of::<(WideInteger, NumericInteger)>())?;
-            let state = grouped
-                .entry(key)
-                .or_insert((WideInteger::ZERO, NumericInteger::ZERO));
+            budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
+            let support_key = if is_avg && *joined_value(field_index) != Value::Null {
+                Some(budget.clone_row(&key)?)
+            } else {
+                None
+            };
+            let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
             let coefficient = match joined_value(field_index) {
                 Value::Null => continue,
                 Value::SmallInt(v) => i128::from(*v),
@@ -1950,7 +1959,7 @@ fn evaluate_join_sum(
                 Value::Decimal(v) => v.coefficient(),
                 _ => unreachable!("validated sum argument"),
             };
-            // Fixed-width multiplication, signed sum and non-NULL count additions.
+            // Fixed-width multiplication and signed sum; AVG support is charged below.
             budget.work(2048)?;
             let weight = i128::from(left_weight.to_i64().expect("direct source weight"))
                 .checked_mul(i128::from(
@@ -1961,13 +1970,20 @@ fn evaluate_join_sum(
                 .checked_mul_i128(weight)
                 .ok_or(EvaluationError::Overflow)?;
             state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
-            state.1 = state
-                .1
-                .checked_add(NumericInteger::from(weight))
-                .ok_or(EvaluationError::Overflow)?;
+            state.1 = true;
+            if let Some(key) = support_key {
+                let bytes = budget.row_bytes(&key)?;
+                budget.entry(supports.len(), bytes, &key)?;
+                budget.bytes(16 * std::mem::size_of::<NumericInteger>())?;
+                budget.work(64)?;
+                let count = supports.entry(key).or_insert(NumericInteger::ZERO);
+                *count = count
+                    .checked_add(NumericInteger::from(weight))
+                    .ok_or(EvaluationError::Overflow)?;
+            }
         }
     }
-    Ok((grouped, scale))
+    Ok((grouped, supports, scale))
 }
 
 /// Evaluate direct BIGINT/DECIMAL AVG and column-only projection chains without losing
@@ -2417,7 +2433,7 @@ fn evaluate_node_boundary(
                 Node::SumBigInt { .. } | Node::SumDecimal { .. } | Node::AvgDecimal { .. }
             ) && matches!(input.node(), Node::InnerJoin { .. })
             {
-                let (groups_out, scale) = evaluate_join_sum(
+                let (groups_out, supports, scale) = evaluate_join_sum(
                     plan,
                     input,
                     groups,
@@ -2432,9 +2448,15 @@ fn evaluate_node_boundary(
                     for value in &key.values()[..groups.len()] {
                         values.push(budget.clone_value(value)?);
                     }
-                    values.push(if seen != NumericInteger::ZERO {
+                    values.push(if seen {
                         if matches!(plan.node(), Node::AvgDecimal { .. }) {
-                            Value::Numeric(avg_join_decimal_value(sum, seen, scale, budget)?)
+                            let bytes = budget.row_bytes(&key)?;
+                            budget.entry(supports.len(), bytes, &key)?;
+                            let count = supports
+                                .get(&key)
+                                .copied()
+                                .ok_or(EvaluationError::InvalidMultiplicity)?;
+                            Value::Numeric(avg_join_decimal_value(sum, count, scale, budget)?)
                         } else if plan
                             .schema
                             .fields()
