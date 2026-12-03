@@ -516,3 +516,155 @@ fn disappearing_left_and_new_right_do_not_evaluate_phantom_overflow() {
     );
     assert_eq!(e.epoch(), Epoch(2));
 }
+
+#[test]
+fn output_limit_rolls_back_staged_role_epoch() {
+    let (r, s) = (schema(true), schema(true));
+    let p = counted(
+        post(join(&r, &s, true, false), false),
+        Some(Expr::Column(FieldId(52))),
+    );
+    let a = keyrow(&r, 7, 1);
+    let b = keyrow(&s, 7, 1);
+    let rejected = keyrow(&s, 7, 2);
+    let mut lim = bounds();
+    lim.output_rows = 1;
+    let mut e = JoinCountEngine::new(&p, lim).unwrap();
+    let aa = vec![(a.clone(), 1)];
+    let bb = vec![(b.clone(), 1)];
+    let empty = vec![];
+    assert_eq!(
+        e.apply_sources(Epoch(0), &[(RelationId(1), &aa), (RelationId(2), &bb)])
+            .unwrap(),
+        &[(result(&p, 2), 1)]
+    );
+    let before = e.output().to_vec();
+    let bad = vec![(rejected.clone(), 1)];
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &empty), (RelationId(2), &bad)]),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.output(), before);
+    assert_eq!(e.epoch(), Epoch(1));
+    let probe = vec![(rejected, -1)];
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &empty), (RelationId(2), &probe)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    let remove = vec![(b, -1)];
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &empty), (RelationId(2), &remove)]
+        )
+        .unwrap(),
+        &[(result(&p, 2), -1)]
+    );
+}
+
+#[test]
+fn calibrated_work_and_bytes_reject_and_retry() {
+    let (r, s) = (schema(true), schema(true));
+    let p = counted(
+        post(join(&r, &s, true, false), false),
+        Some(Expr::Column(FieldId(52))),
+    );
+    let a = vec![(keyrow(&r, 7, 1), 1)];
+    let b = vec![(keyrow(&s, 7, 1), 1)];
+    let empty = vec![];
+    let large: Vec<_> = (20..30).map(|id| (keyrow(&s, 7, id), 1)).collect();
+    for work in [true, false] {
+        let high = if work { 1_000_000_000 } else { 100_000_000 };
+        let trial = |n| {
+            let mut lim = bounds();
+            if work {
+                lim.work = n;
+            } else {
+                lim.bytes = n;
+            }
+            let Ok(mut e) = JoinCountEngine::new(&p, lim) else {
+                return false;
+            };
+            if e.apply_sources(Epoch(0), &[(RelationId(1), &a), (RelationId(2), &b)])
+                .is_err()
+            {
+                return false;
+            }
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &empty), (RelationId(2), &large)],
+            )
+            .is_ok()
+        };
+        assert!(trial(high));
+        let (mut low, mut hi) = (0, high);
+        while low + 1 < hi {
+            let mid = low + (hi - low) / 2;
+            if trial(mid) {
+                hi = mid;
+            } else {
+                low = mid;
+            }
+        }
+        eprintln!(
+            "{} failure {low}, success {hi}",
+            if work { "work" } else { "bytes" }
+        );
+        let mut lim = bounds();
+        if work {
+            lim.work = low;
+        } else {
+            lim.bytes = low;
+        }
+        let mut e = JoinCountEngine::new(&p, lim).unwrap();
+        e.apply_sources(Epoch(0), &[(RelationId(1), &a), (RelationId(2), &b)])
+            .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &empty), (RelationId(2), &large)]
+            ),
+            Err(if work {
+                Error::WorkLimit
+            } else {
+                Error::ByteLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        let probe = vec![(large[0].0.clone(), -1)];
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &empty), (RelationId(2), &probe)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+        let remove = vec![(b[0].0.clone(), -1)];
+        let actual = e
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &empty), (RelationId(2), &remove)],
+            )
+            .unwrap()
+            .to_vec();
+        let mut clean = JoinCountEngine::new(&p, lim).unwrap();
+        clean
+            .apply_sources(Epoch(0), &[(RelationId(1), &a), (RelationId(2), &b)])
+            .unwrap();
+        assert_eq!(
+            actual,
+            clean
+                .apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &empty), (RelationId(2), &remove)]
+                )
+                .unwrap()
+        );
+        assert_eq!(actual, vec![(result(&p, 2), -1)]);
+    }
+}
