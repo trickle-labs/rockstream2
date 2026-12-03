@@ -38,8 +38,8 @@ pub struct UnionJoinEngine<'a> {
     #[cfg(test)]
     last_bytes: usize,
 }
-impl<'a> UnionJoinEngine<'a> {
-    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+impl<'a> RoleState<'a> {
+    pub(super) fn new(plan: &'a Plan, limits: Limits) -> Result<(Self, usize, usize), Error> {
         let Node::InnerJoin { left, right, keys } = plan.node() else {
             return Err(Error::UnsupportedPlan);
         };
@@ -148,14 +148,25 @@ impl<'a> UnionJoinEngine<'a> {
                 store: Store::new(),
             },
         ];
+        Ok((
+            RoleState { sources, roles },
+            limits.bytes - budget.remaining_bytes,
+            limits.work - budget.remaining_work,
+        ))
+    }
+}
+
+impl<'a> UnionJoinEngine<'a> {
+    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        let (role_state, plan_bytes, _) = RoleState::new(plan, limits)?;
         Ok(Self {
             plan,
-            role_state: RoleState { sources, roles },
+            role_state,
             result: BTreeMap::new(),
             result_bytes: 0,
             output: Vec::new(),
             output_bytes: 0,
-            plan_bytes: limits.bytes - budget.remaining_bytes,
+            plan_bytes,
             limits,
             epoch: Epoch(0),
             #[cfg(test)]
