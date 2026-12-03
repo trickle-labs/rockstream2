@@ -364,7 +364,7 @@ fn smallint_sum_only_cancels_and_rejects_overflow() {
 }
 
 #[test]
-fn integer_sum_slot_rejects_wrong_types_and_join_roles() {
+fn integer_sum_slot_rejects_wrong_types_and_accepts_direct_join() {
     use rock_algebra::PlanError;
     use rock_core::decimal::DecimalType;
     let d = DecimalType::new(8, 2).unwrap();
@@ -393,18 +393,18 @@ fn integer_sum_slot_rejects_wrong_types_and_join_roles() {
         vec![(FieldId(1), FieldId(4))],
     )
     .unwrap();
-    assert!(matches!(
+    assert!(
         Plan::ordered_aggregates(
             join,
             vec![],
             vec![AggregateSlot::SumInteger {
                 field: FieldId(4),
                 id: FieldId(5),
-                name: "fenced".into()
+                name: "joined".into()
             }]
-        ),
-        Err(PlanError::WrongExpressionType)
-    ));
+        )
+        .is_ok()
+    );
 }
 
 #[test]

@@ -883,6 +883,9 @@ impl<'a> CountEngine<'a> {
                 // physical multiplicity is <= i64::MAX, at most usize::MAX rows
                 // are retained or changed, and each coefficient magnitude is
                 // <= 2^63. Old state plus any signed epoch prefix is below 2^191.
+                // For distinct positional join roles, snapshot support is below
+                // (U*M)^2, and a checked epoch vector contributes at most U*M^2,
+                // so the coefficient sum and all prefixes fit 384 bits.
                 // Accumulate in Wide and narrow only the completed visible SUM.
                 let coefficient = match value {
                     Value::Decimal(v) => v.coefficient(),
