@@ -347,3 +347,61 @@ fn grouped_avg_keeps_null_group_presence_and_reference() {
     assert_eq!(delta.len(), 2);
     assert!(delta.iter().all(|(_, w)| w == -1));
 }
+
+#[test]
+fn sum_and_avg_slots_share_nullable_support_without_losing_scale() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "v".into(),
+        data_type: LogicalType::Decimal(d),
+        nullable: true,
+    }])
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![],
+        vec![
+            AggregateSlot::SumDecimal {
+                field: FieldId(1),
+                id: FieldId(2),
+                name: "sum".into(),
+            },
+            AggregateSlot::AvgDecimal {
+                field: FieldId(1),
+                id: FieldId(3),
+                name: "avg".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let limits = Limits {
+        input_rows: 8,
+        state_rows: 16,
+        output_rows: 16,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut e = OrderedAvgEngine::new(&p, limits).unwrap();
+    let null = Row::new(&schema, vec![Value::Null]).unwrap();
+    let value = Row::new(&schema, vec![Value::Decimal(Decimal::new(d, 250).unwrap())]).unwrap();
+    let delta = e
+        .apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(null.clone(), 1), (value.clone(), 2)],
+        )
+        .unwrap();
+    assert!(delta.iter().any(|(r,w)| w == 1 && matches!(r.values(), [Value::Numeric(s),Value::Numeric(a)] if s.to_string()=="5.00" && a.to_string()=="2.5000000000000000")));
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), vec![(null, 1), (value, 2)])]),
+        ReferenceLimits {
+            rows: 100,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    assert!(reference.keys().any(|r| matches!(r.values(), [Value::Numeric(s),Value::Numeric(a)] if s.to_string()=="5.00" && a.to_string()=="2.5000000000000000")));
+}
