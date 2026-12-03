@@ -90,3 +90,62 @@ fn direct_integer_slots_keep_output_types_and_reject_noncolumns() {
         .is_err()
     );
 }
+
+#[test]
+fn missing_aggregate_arguments_follow_select_order() {
+    use rock_sql::BindError;
+    let left = Schema::new(vec![field(1, "k", LogicalType::BigInt)]).unwrap();
+    let right = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "i", LogicalType::Integer),
+        field(
+            3,
+            "d",
+            LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        ),
+    ])
+    .unwrap();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &right,
+        },
+    ];
+    for (q, expected) in [
+        (
+            "SELECT COUNT(r.first_missing), SUM(r.second_missing) FROM l JOIN r ON l.k=r.k",
+            "first_missing",
+        ),
+        (
+            "SELECT SUM(r.second_missing), COUNT(r.first_missing) FROM l JOIN r ON l.k=r.k",
+            "second_missing",
+        ),
+        (
+            "SELECT COUNT(*), SUM(r.second_missing) FROM l JOIN r ON l.k=r.k",
+            "second_missing",
+        ),
+        (
+            "SELECT r.first_missing, COUNT(*), SUM(r.second_missing) FROM l JOIN r ON l.k=r.k",
+            "first_missing",
+        ),
+    ] {
+        assert_eq!(
+            bind_join(q, &rel),
+            Err(BindError::UnknownField(expected.into())),
+            "{q}"
+        );
+    }
+    assert_eq!(
+        bind_join(
+            "SELECT COUNT(DISTINCT r.i), SUM(r.second_missing) FROM l JOIN r ON l.k=r.k",
+            &rel
+        ),
+        Err(BindError::Unsupported)
+    );
+}

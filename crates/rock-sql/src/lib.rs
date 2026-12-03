@@ -455,7 +455,11 @@ fn bind_aggregate(
                 count_star = true;
             }
             if is_sum_name(function)? {
-                let argument = aggregate_argument(function, plan.schema(), resolve, false)?;
+                // Selection is speculative: the normal projection pass must
+                // report any error in SQL order, including errors before SUM.
+                let argument = aggregate_argument(function, plan.schema(), resolve, false)
+                    .ok()
+                    .flatten();
                 sum |= matches!(argument, Some(Expr::Column(field)) if plan.schema().fields().iter().any(|f| f.id == field && matches!(f.data_type, LogicalType::Decimal(_))));
             }
         }
