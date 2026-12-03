@@ -196,15 +196,22 @@ fn later_false_filter_cannot_mask_earlier_unmatched_projection_error() {
         },
     )
     .unwrap();
-    assert_eq!(
-        engine.apply(Epoch(0), &vec![(bad, 1)], &vec![]),
-        Err(Error::Overflow)
-    );
-    assert_eq!(engine.epoch(), Epoch(0));
-    let good = left(&l, 12, Some(1), Some(false));
+    let good = left(&l, 11, Some(1), Some(false));
+    let right = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
     assert!(
         engine
-            .apply(Epoch(0), &vec![(good, 1)], &vec![])
+            .apply(Epoch(0), &vec![(good.clone(), 1)], &vec![(right, 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(bad, 1)], &vec![]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert!(
+        engine
+            .apply(Epoch(1), &vec![(good, -1)], &vec![])
             .unwrap()
             .is_empty()
     );

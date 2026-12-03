@@ -163,6 +163,8 @@ pub struct JoinEngine<'a> {
     pub(super) count_computed_unsupported: bool,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
+    #[cfg(test)]
+    last_work: usize,
 }
 
 impl<'a> JoinEngine<'a> {
@@ -337,13 +339,21 @@ impl<'a> JoinEngine<'a> {
             count_computed_unsupported: count_computed_unsupported || lossy,
             output: Vec::new(),
             output_bytes: 0,
+            #[cfg(test)]
+            last_work: 0,
         })
     }
     #[cfg(any(test, rockstream_w1_ladder))]
     pub(super) fn scan_rows(&self, copy: bool) {
         // Use the ordinary multiplicity access on the scan-only control. The second
         // control deliberately bypasses our copy counters to exercise the allocator.
-        for bucket in self.left.values().chain(self.right.values()) {
+        for bucket in self
+            .left
+            .values()
+            .chain(self.right.values())
+            .chain(self.physical_left.entries.values())
+            .chain(self.physical_right.entries.values())
+        {
             for (row, stored) in bucket {
                 if copy {
                     std::hint::black_box(row.clone());
@@ -371,7 +381,13 @@ impl<'a> JoinEngine<'a> {
             remaining_work: self.limits.work,
         };
         let prepared = self.prepare_epoch(epoch, left, right, &mut budget)?;
+        #[cfg(test)]
+        {
+            self.last_work = self.limits.work - budget.remaining_work;
+        }
         self.commit_epoch(prepared);
+        #[cfg(test)]
+        crate::w1_observe::scan_if_enabled(self);
         Ok(&self.output)
     }
 
@@ -1613,3 +1629,7 @@ mod numeric_source_admission_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "noninjective_work.rs"]
+mod noninjective_work;
