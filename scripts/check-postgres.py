@@ -951,6 +951,40 @@ if (len(avg_where_pg) != 10 or
     raise AssertionError(f'filtered AVG cuts or wrong controls failed: engine={avg_where_engine!r}, postgres={avg_where_pg!r}')
 print('PostgreSQL original-SQL filtered AVG cuts and wrong-filter/argument controls passed')
 
+# Original SQL with a total computed join key, plus wrong-key controls.
+computed_key_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'computed_key_postgres', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+wrong_threshold = 'SELECT COUNT(*) FROM lefts l JOIN rights r ON (l.v > 1) = r.enabled'
+wrong_column = 'SELECT COUNT(*) FROM lefts l JOIN rights r ON (l.id > 0) = r.enabled'
+def computed_key_cut(cut, query):
+    return f"SELECT '{cut}|' || n::text || ':1' FROM ({query}) AS result(n);"
+computed_key_commands = [
+    'CREATE TEMP TABLE lefts (id bigint NOT NULL, v bigint);',
+    'CREATE TEMP TABLE rights (id bigint NOT NULL, enabled boolean);',
+    computed_key_cut(0, computed_key_sql),
+    'INSERT INTO lefts VALUES (1,1),(1,1),(2,-1),(3,NULL);',
+    'INSERT INTO rights VALUES (1,true),(1,true),(1,true),(2,false);',
+    computed_key_cut(1, computed_key_sql),
+    computed_key_cut(1, wrong_threshold),
+    computed_key_cut(1, wrong_column),
+    "DO $$ BEGIN DELETE FROM lefts WHERE ctid=(SELECT ctid FROM lefts WHERE id=1 LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing left preimage'; END IF; DELETE FROM rights WHERE ctid=(SELECT ctid FROM rights WHERE id=1 LIMIT 1); IF NOT FOUND THEN RAISE EXCEPTION 'missing right preimage'; END IF; END $$;",
+    computed_key_cut(2, computed_key_sql),
+]
+computed_key_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(computed_key_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+computed_key_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'computed_key_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(computed_key_pg) != 5 or computed_key_engine != [computed_key_pg[i] for i in (0, 1, 4)] or
+    computed_key_pg[1] in (computed_key_pg[2], computed_key_pg[3])):
+    raise AssertionError(f'computed-key COUNT or wrong-key controls failed: engine={computed_key_engine!r}, postgres={computed_key_pg!r}')
+print('PostgreSQL original-SQL computed-key COUNT and wrong-key controls passed')
+
 # Direct COUNT(expression): submit the exact SQL bound by the Rust transcript.
 count_expr_sql = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_expression', '--', '--sql'],

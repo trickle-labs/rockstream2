@@ -703,6 +703,7 @@ struct JoinColumn {
     qualifier: String,
     name: String,
     id: FieldId,
+    source_id: FieldId,
     data_type: LogicalType,
 }
 
@@ -786,45 +787,77 @@ fn join_expression(
     columns: &[JoinColumn],
     schema: &Schema,
 ) -> Result<(Expr, Option<LogicalType>), BindError> {
+    let (expr, ty, _) = join_expression_scoped(expr, columns, schema, false)?;
+    Ok((expr, ty))
+}
+
+// One resolver handles output expressions and source-local join keys. The
+// provenance mask is computed during the same bounded AST traversal.
+fn join_expression_scoped(
+    expr: &SqlExpr,
+    columns: &[JoinColumn],
+    schema: &Schema,
+    source_keys: bool,
+) -> Result<(Expr, Option<LogicalType>, u8), BindError> {
     match expr {
         SqlExpr::Cast { .. } => Err(BindError::Unsupported),
         SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
             let column = join_column(expr, columns)?;
-            Ok((Expr::Column(column.id), Some(column.data_type)))
+            Ok((
+                Expr::Column(if source_keys {
+                    column.source_id
+                } else {
+                    column.id
+                }),
+                Some(column.data_type),
+                1 << column.side,
+            ))
         }
-        SqlExpr::Nested(inner) => join_expression(inner, columns, schema),
+        SqlExpr::Nested(inner) => join_expression_scoped(inner, columns, schema, source_keys),
         SqlExpr::BinaryOp { left, op, right } => {
-            let (left, left_type) = join_expression(left, columns, schema)?;
-            let (right, right_type) = join_expression(right, columns, schema)?;
+            let (left, left_type, left_side) =
+                join_expression_scoped(left, columns, schema, source_keys)?;
+            let (right, right_type, right_side) =
+                join_expression_scoped(right, columns, schema, source_keys)?;
             if (left_type.is_none() && right_type != Some(LogicalType::BigInt))
                 || (right_type.is_none() && left_type != Some(LogicalType::BigInt))
             {
                 return Err(BindError::Unsupported);
             }
             let (left, right) = (Box::new(left), Box::new(right));
-            match op {
-                BinaryOperator::Plus => Ok((Expr::Add(left, right), Some(LogicalType::BigInt))),
+            let (result, ty) = match op {
+                BinaryOperator::Plus if !source_keys => {
+                    (Expr::Add(left, right), Some(LogicalType::BigInt))
+                }
                 BinaryOperator::Eq | BinaryOperator::Gt
                     if matches!(left_type, Some(LogicalType::Decimal(_)))
                         || matches!(right_type, Some(LogicalType::Decimal(_))) =>
                 {
-                    Err(BindError::Unsupported)
+                    return Err(BindError::Unsupported);
                 }
-                BinaryOperator::Eq => Ok((Expr::Equal(left, right), Some(LogicalType::Boolean))),
-                BinaryOperator::Gt => Ok((Expr::Greater(left, right), Some(LogicalType::Boolean))),
-                _ => Err(BindError::Unsupported),
-            }
+                BinaryOperator::Eq => (Expr::Equal(left, right), Some(LogicalType::Boolean)),
+                BinaryOperator::Gt => (Expr::Greater(left, right), Some(LogicalType::Boolean)),
+                _ => return Err(BindError::Unsupported),
+            };
+            Ok((result, ty, left_side | right_side))
         }
-        _ => expression(expr, schema, ""),
+        _ => {
+            let (result, ty) = expression(expr, schema, "")?;
+            Ok((result, ty, 0))
+        }
     }
 }
 
 fn join_keys(
     condition: &SqlExpr,
     columns: &[JoinColumn],
-) -> Result<Vec<(FieldId, FieldId)>, BindError> {
+    schema: &Schema,
+    projections: &mut [Vec<Projection>],
+) -> Result<(Vec<(FieldId, FieldId)>, bool), BindError> {
     let mut pending = vec![condition];
     let mut keys = Vec::new();
+    let mut next_id = columns.len();
+    let mut computed = false;
     while let Some(term) = pending.pop() {
         match unnest(term) {
             SqlExpr::BinaryOp {
@@ -840,17 +873,43 @@ fn join_keys(
                 op: BinaryOperator::Eq,
                 right,
             } => {
-                let (a, b) = (join_column(left, columns)?, join_column(right, columns)?);
-                keys.push(match (a.side, b.side) {
-                    (0, 1) => (a.id, b.id),
-                    (1, 0) => (b.id, a.id),
+                let mut bound = Vec::new();
+                for operand in [left.as_ref(), right.as_ref()] {
+                    let (expr, _, sides) = join_expression_scoped(operand, columns, schema, true)?;
+                    let side = match sides {
+                        1 => 0,
+                        2 => 1,
+                        _ => return Err(BindError::Unsupported),
+                    };
+                    let id = match unnest(operand) {
+                        SqlExpr::Identifier(_) | SqlExpr::CompoundIdentifier(_) => {
+                            join_column(operand, columns)?.id
+                        }
+                        _ => {
+                            computed = true;
+                            let id = FieldId(
+                                u64::try_from(next_id).map_err(|_| BindError::ResourceLimit)?,
+                            );
+                            next_id = next_id.checked_add(1).ok_or(BindError::ResourceLimit)?;
+                            projections[side].push(Projection {
+                                id,
+                                name: "__join_key".into(),
+                                expr,
+                            });
+                            id
+                        }
+                    };
+                    bound.push((side, id));
+                }
+                keys.push(match (bound[0], bound[1]) {
+                    ((0, a), (1, b)) | ((1, b), (0, a)) => (a, b),
                     _ => return Err(BindError::Unsupported),
                 });
             }
             _ => return Err(BindError::Unsupported),
         }
     }
-    Ok(keys)
+    Ok((keys, computed))
 }
 
 /// Bind exactly one inner equi-join, without claiming incremental execution.
@@ -877,7 +936,9 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
         _ => return Err(BindError::Unsupported),
     };
     let mut columns = Vec::new();
-    let mut plans = Vec::new();
+    let mut sources = Vec::new();
+    let mut source_ids = Vec::new();
+    let mut projections = Vec::new();
     let mut qualifiers = Vec::new();
     for (side, factor) in [&table.relation, &join.relation].into_iter().enumerate() {
         let (name, qualifier) = table_reference(factor)?;
@@ -905,7 +966,7 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
         {
             return Err(BindError::Unsupported);
         }
-        let projections = relation
+        let projection = relation
             .schema
             .fields()
             .iter()
@@ -916,6 +977,7 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
                     qualifier: qualifier.clone(),
                     name: field.name.clone(),
                     id,
+                    source_id: field.id,
                     data_type: field.data_type,
                 });
                 Projection {
@@ -925,17 +987,24 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
                 }
             })
             .collect();
-        plans.push(
-            Plan::project(
-                Plan::source(relation.id, relation.schema.clone()),
-                projections,
-            )
-            .map_err(BindError::InvalidPlan)?,
-        );
+        source_ids.push(relation.id);
+        sources.push(Plan::source(relation.id, relation.schema.clone()));
+        projections.push(projection);
     }
-    let keys = join_keys(condition, &columns)?;
-    let right = plans.pop().expect("two inputs");
-    let left = plans.pop().expect("two inputs");
+    let (keys, computed) = join_keys(condition, &columns, sources[0].schema(), &mut projections)?;
+    if computed && source_ids[0] == source_ids[1] {
+        return Err(BindError::Unsupported);
+    }
+    let right = Plan::project(
+        sources.pop().expect("two inputs"),
+        projections.pop().expect("two projections"),
+    )
+    .map_err(BindError::InvalidPlan)?;
+    let left = Plan::project(
+        sources.pop().expect("two inputs"),
+        projections.pop().expect("two projections"),
+    )
+    .map_err(BindError::InvalidPlan)?;
     let mut plan = Plan::inner_join(left, right, keys).map_err(BindError::InvalidPlan)?;
     if let Some(predicate) = selection {
         let (expr, _) = join_expression(&predicate, &columns, plan.schema())?;
