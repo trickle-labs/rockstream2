@@ -428,12 +428,11 @@ fn bind_aggregate(
                     sum_field = Some(expr);
                     Expr::Column(sum_id)
                 } else if direct_source && is_avg_name(function)? && avg_field.is_none() {
-                    let Some(Expr::Column(id)) =
-                        aggregate_argument(function, plan.schema(), resolve, false)?
+                    let Some(expr) = aggregate_argument(function, plan.schema(), resolve, true)?
                     else {
                         return Err(BindError::Unsupported);
                     };
-                    avg_field = Some(id);
+                    avg_field = Some(expr);
                     Expr::Column(count_id)
                 } else {
                     return Err(BindError::Unsupported);
@@ -464,20 +463,28 @@ fn bind_aggregate(
     });
     plan = match (count_arg, sum_field, avg_field, sum_type) {
         (Some(arg), None, None, _) => Plan::count(plan, group_ids, arg, count_id, "count".into()),
-        (None, None, Some(id), _) if direct_source && matches!(plan.node(), Node::Source(_)) => {
-            match plan
-                .schema()
-                .fields()
-                .iter()
-                .find(|field| field.id == id)
-                .map(|field| field.data_type)
-            {
-                Some(LogicalType::BigInt) => {
-                    Plan::avg_bigint(plan, group_ids, id, count_id, "avg".into())
-                }
-                Some(LogicalType::Decimal(_)) => {
-                    Plan::avg_decimal(plan, group_ids, id, count_id, "avg".into())
-                }
+        (None, None, Some(expr), _) if direct_source && matches!(plan.node(), Node::Source(_)) => {
+            match &expr {
+                Expr::Column(id) => match plan
+                    .schema()
+                    .fields()
+                    .iter()
+                    .find(|field| field.id == *id)
+                    .map(|field| field.data_type)
+                {
+                    Some(LogicalType::BigInt) => {
+                        Plan::avg_bigint_expr(plan, group_ids, expr, count_id, "avg".into())
+                    }
+                    Some(LogicalType::Decimal(_)) => {
+                        Plan::avg_decimal(plan, group_ids, *id, count_id, "avg".into())
+                    }
+                    _ => return Err(BindError::Unsupported),
+                },
+                Expr::Add(..)
+                | Expr::Literal {
+                    data_type: LogicalType::BigInt,
+                    ..
+                } => Plan::avg_bigint_expr(plan, group_ids, expr, count_id, "avg".into()),
                 _ => return Err(BindError::Unsupported),
             }
         }
