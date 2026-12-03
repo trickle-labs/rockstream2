@@ -593,3 +593,221 @@ fn ordered_slots_seeded_limits_reject_atomically_and_retry() {
         );
     }
 }
+
+#[test]
+fn three_slots_output_rejection_rolls_back_each_argument() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::BigInt),
+        field(4, LogicalType::Decimal(d)),
+        field(5, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id, x, y, z| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(10),
+                Value::BigInt(id),
+                Value::BigInt(x),
+                Value::Decimal(Decimal::new(d, y).unwrap()),
+                Value::Decimal(Decimal::new(d, z).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let seed = row(1, 7, 250, 500);
+    let replacement = row(2, 8, 100, 300);
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema),
+        vec![FieldId(1)],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(3),
+                id: FieldId(6),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(4),
+                id: FieldId(7),
+                name: "y".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(5),
+                id: FieldId(8),
+                name: "z".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let numeric = |n| Value::Numeric(ScaledNumeric::new(NumericInteger::from(n), 2).unwrap());
+    let old = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(10),
+            Value::BigInt(1),
+            numeric(250),
+            numeric(500),
+        ],
+    )
+    .unwrap();
+    let mut l = limits();
+    l.output_rows = 1;
+    let mut e = CountEngine::new(&plan, l).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap(),
+        &vec![(old.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(seed.clone(), -1), (replacement.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.output(), &vec![(old.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(replacement, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let mut clean = CountEngine::new(&plan, l).unwrap();
+    clean
+        .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+        .unwrap();
+    let expected = clean
+        .apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+        .unwrap()
+        .to_vec();
+    assert_eq!(expected, vec![(old, -1)]);
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(seed, -1)]).unwrap(),
+        expected
+    );
+}
+
+#[test]
+fn ordered_descriptor_bounds_and_field_fences() {
+    use rock_algebra::PlanError;
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let source = || Plan::source(RelationId(1), schema.clone());
+    let count = |field, id| AggregateSlot::Count {
+        field: FieldId(field),
+        id: FieldId(id),
+        name: format!("c{id}"),
+    };
+    let sum = |field, id| AggregateSlot::SumDecimal {
+        field: FieldId(field),
+        id: FieldId(id),
+        name: format!("s{id}"),
+    };
+    assert_eq!(
+        Plan::ordered_aggregates(source(), vec![], vec![]),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert!(Plan::ordered_aggregates(source(), vec![], vec![count(1, 3)]).is_ok());
+    assert!(
+        Plan::ordered_aggregates(source(), vec![], vec![count(1, 3), sum(2, 4), sum(2, 5)]).is_ok()
+    );
+    assert_eq!(
+        Plan::ordered_aggregates(
+            source(),
+            vec![],
+            vec![count(1, 3), sum(2, 4), sum(2, 5), sum(2, 6)]
+        ),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert_eq!(
+        Plan::ordered_aggregates(source(), vec![], vec![count(99, 3)]),
+        Err(PlanError::UnknownField(FieldId(99)))
+    );
+    assert_eq!(
+        Plan::ordered_aggregates(source(), vec![], vec![sum(1, 3)]),
+        Err(PlanError::WrongExpressionType)
+    );
+    assert_eq!(
+        Plan::ordered_aggregates(source(), vec![], vec![count(1, 3), sum(2, 3)]),
+        Err(PlanError::DuplicateOutput(FieldId(3)))
+    );
+    assert_eq!(
+        Plan::ordered_aggregates(source(), vec![FieldId(1)], vec![count(1, 1)]),
+        Err(PlanError::DuplicateOutput(FieldId(1)))
+    );
+}
+
+#[test]
+fn count_slot_overflow_is_atomic_and_same_epoch_retry_succeeds() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id| {
+        Row::new(
+            &schema,
+            vec![Value::BigInt(id), Value::BigInt(7), Value::Null],
+        )
+        .unwrap()
+    };
+    let a = row(1);
+    let b = row(2);
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(2),
+                id: FieldId(4),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(3),
+                id: FieldId(5),
+                name: "s".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let out = |count| Row::new(plan.schema(), vec![Value::BigInt(count), Value::Null]).unwrap();
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
+            .unwrap()
+            .len(),
+        2
+    );
+    let prior = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(a.clone(), i64::MAX - 1), (b.clone(), 1)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.output(), prior);
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(b, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let delta = e
+        .apply(Epoch(1), RelationId(1), &vec![(a.clone(), i64::MAX - 1)])
+        .unwrap();
+    assert_eq!(delta, &vec![(out(1), -1), (out(i64::MAX), 1)]);
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(a, -i64::MAX)])
+            .unwrap(),
+        &vec![(out(i64::MAX), -1), (out(0), 1)]
+    );
+}
