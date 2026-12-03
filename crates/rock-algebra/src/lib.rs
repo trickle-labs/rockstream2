@@ -389,8 +389,11 @@ impl Plan {
             || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
             || matches!(input.node(), Node::InnerJoin { left, right, .. }
                 if matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b));
-        if !source_input || slots.is_empty() || slots.len() > 3 {
+        if !source_input || slots.is_empty() {
             return Err(PlanError::WrongExpressionType);
+        }
+        if slots.len() > MAX_ITEMS {
+            return Err(PlanError::ResourceLimit);
         }
         if input.depth >= 128 || groups.len() > MAX_ITEMS || input.schema.fields().len() > MAX_ITEMS
         {
@@ -540,6 +543,9 @@ impl Plan {
             .len()
             .checked_add(slots.len())
             .ok_or(PlanError::ResourceLimit)?;
+        if output_count > MAX_ITEMS {
+            return Err(PlanError::ResourceLimit);
+        }
         let preflight = retained
             .checked_add(output_names)
             .and_then(|n| n.checked_add(output_count.checked_mul(std::mem::size_of::<Field>())?))
@@ -2157,6 +2163,39 @@ mod wide_sum_materialization_tests {
     }
 }
 
+fn reference_extra<T: Copy>(
+    budget: &mut Budget,
+    count: usize,
+    zero: T,
+) -> Result<Vec<T>, EvaluationError> {
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    let bytes = count
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or(EvaluationError::ByteLimit)?;
+    budget.bytes(bytes)?;
+    budget.work(
+        count
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(EvaluationError::WorkLimit)?,
+    )?;
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| EvaluationError::Allocation)?;
+    let extra = values
+        .capacity()
+        .saturating_sub(count)
+        .checked_mul(std::mem::size_of::<T>())
+        .ok_or(EvaluationError::ByteLimit)?;
+    budget.bytes(extra)?;
+    budget.work(extra)?;
+    values.resize(count, zero);
+    Ok(values)
+}
+
 // Independent snapshot Cartesian evaluation; never materialize a narrowed join bag.
 fn evaluate_joined_ordered(
     plan: &Plan,
@@ -2178,14 +2217,18 @@ fn evaluate_joined_ordered(
     }
     let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
     let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
-    type State = ([NumericInteger; 3], [WideInteger; 3]);
+    type State = (
+        [NumericInteger; 3],
+        [WideInteger; 3],
+        Vec<(NumericInteger, WideInteger)>,
+    );
     // Logical payload allowance: four whole State values cover `empty`, the
     // entry argument, an entry/output copy and return-value overlap; eight
     // WideInteger values cover operands, product, accumulator and checked
     // arithmetic temporaries. Tree nodes and row buffers are charged separately.
     // This is not a bound on compiler-generated stack or allocator overhead.
     budget.bytes(4 * std::mem::size_of::<State>() + 8 * std::mem::size_of::<WideInteger>())?;
-    let empty = ([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3]);
+    let extra_len = slots.len().saturating_sub(3);
     let mut grouped = BTreeMap::<Row, State>::new();
     if groups.is_empty() {
         budget.work(
@@ -2205,7 +2248,11 @@ fn evaluate_joined_ordered(
         let bytes = budget.row_bytes(&row)?;
         budget.entry(0, bytes, &row)?;
         budget.bytes(16 * std::mem::size_of::<State>())?;
-        grouped.insert(row, empty);
+        let extra = reference_extra(budget, extra_len, (NumericInteger::ZERO, WideInteger::ZERO))?;
+        grouped.insert(
+            row,
+            ([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3], extra),
+        );
     }
     budget.work(left_rows.len())?;
     for (l, lw) in &left_rows {
@@ -2282,7 +2329,17 @@ fn evaluate_joined_ordered(
             let bytes = budget.row_bytes(&key)?;
             budget.entry(grouped.len(), bytes, &key)?;
             budget.bytes(16 * std::mem::size_of::<State>())?;
-            let state = grouped.entry(key).or_insert(empty);
+            let state = match grouped.entry(key) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let extra = reference_extra(
+                        budget,
+                        extra_len,
+                        (NumericInteger::ZERO, WideInteger::ZERO),
+                    )?;
+                    entry.insert(([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3], extra))
+                }
+            };
             for (i, slot) in slots.iter().enumerate() {
                 // Pinned crypto-bigint 0.7.11 uses schoolbook multiplication
                 // below 16 limbs. The 384x128-bit case has at most 12x4
@@ -2315,7 +2372,12 @@ fn evaluate_joined_ordered(
                 if value == Some(&Value::Null) {
                     continue;
                 }
-                state.0[i] = state.0[i]
+                let count = if i < 3 {
+                    &mut state.0[i]
+                } else {
+                    &mut state.2[i - 3].0
+                };
+                *count = count
                     .checked_add(NumericInteger::from(weight))
                     .ok_or(EvaluationError::Overflow)?;
                 if let AggregateSlot::SumDecimal { .. } = slot {
@@ -2325,16 +2387,19 @@ fn evaluate_joined_ordered(
                     let term = WideInteger::from_i128(v.coefficient())
                         .checked_mul_i128(weight)
                         .ok_or(EvaluationError::Overflow)?;
-                    state.1[i] = state.1[i]
-                        .checked_add(term)
-                        .ok_or(EvaluationError::Overflow)?;
+                    let sum = if i < 3 {
+                        &mut state.1[i]
+                    } else {
+                        &mut state.2[i - 3].1
+                    };
+                    *sum = sum.checked_add(term).ok_or(EvaluationError::Overflow)?;
                 }
             }
         }
     }
     let mut output = BTreeMap::new();
     budget.work(grouped.len())?;
-    for (key, (counts, sums)) in grouped {
+    for (key, (counts, sums, extra)) in grouped {
         let width = groups
             .len()
             .checked_add(slots.len())
@@ -2352,13 +2417,13 @@ fn evaluate_joined_ordered(
         for (i, slot) in slots.iter().enumerate() {
             values.push(match slot {
                 AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => Value::BigInt(
-                    counts[i]
+                    (if i < 3 { counts[i] } else { extra[i - 3].0 })
                         .to_i128()
                         .and_then(|n| i64::try_from(n).ok())
                         .ok_or(EvaluationError::Overflow)?,
                 ),
                 AggregateSlot::SumDecimal { field, .. } => {
-                    if counts[i] == NumericInteger::ZERO {
+                    if (if i < 3 { counts[i] } else { extra[i - 3].0 }) == NumericInteger::ZERO {
                         Value::Null
                     } else {
                         budget.work(join.schema().fields().len())?;
@@ -2372,7 +2437,11 @@ fn evaluate_joined_ordered(
                         else {
                             unreachable!("validated decimal")
                         };
-                        Value::Numeric(materialize_wide_sum(sums[i], ty.scale(), budget)?)
+                        Value::Numeric(materialize_wide_sum(
+                            if i < 3 { sums[i] } else { extra[i - 3].1 },
+                            ty.scale(),
+                            budget,
+                        )?)
                     }
                 }
             });
@@ -2792,7 +2861,9 @@ fn evaluate_node_boundary(
             // Snapshot reference enumerates physical rows independently of the
             // incremental prepared-group kernel.
             let rows = evaluate_node(input, sources, budget, depth + 1)?;
-            let mut grouped: BTreeMap<Row, ([i128; 3], [NumericInteger; 3])> = BTreeMap::new();
+            type State = ([i128; 3], [NumericInteger; 3], Vec<(i128, NumericInteger)>);
+            let extra_len = slots.len().saturating_sub(3);
+            let mut grouped: BTreeMap<Row, State> = BTreeMap::new();
             if groups.is_empty() {
                 budget.work(
                     slots
@@ -2813,8 +2884,9 @@ fn evaluate_node_boundary(
                 let key = Row::new(&plan.schema, values).expect("validated aggregate schema");
                 let bytes = budget.row_bytes(&key)?;
                 budget.entry(0, bytes, &key)?;
-                budget.bytes(16 * std::mem::size_of::<([i128; 3], [NumericInteger; 3])>())?;
-                grouped.insert(key, ([0; 3], [NumericInteger::ZERO; 3]));
+                budget.bytes(16 * std::mem::size_of::<State>())?;
+                let extra = reference_extra(budget, extra_len, (0i128, NumericInteger::ZERO))?;
+                grouped.insert(key, ([0; 3], [NumericInteger::ZERO; 3], extra));
             }
             budget.work(rows.len())?;
             for (row, weight) in rows {
@@ -2856,15 +2928,25 @@ fn evaluate_node_boundary(
                 let key = Row::new(&plan.schema, values).expect("validated aggregate key");
                 let bytes = budget.row_bytes(&key)?;
                 budget.entry(grouped.len(), bytes, &key)?;
-                budget.bytes(16 * std::mem::size_of::<([i128; 3], [NumericInteger; 3])>())?;
-                let state = grouped
-                    .entry(key)
-                    .or_insert(([0; 3], [NumericInteger::ZERO; 3]));
+                budget.bytes(16 * std::mem::size_of::<State>())?;
+                let state = match grouped.entry(key) {
+                    std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        let extra =
+                            reference_extra(budget, extra_len, (0i128, NumericInteger::ZERO))?;
+                        entry.insert(([0; 3], [NumericInteger::ZERO; 3], extra))
+                    }
+                };
                 budget.work(slots.len())?;
                 for (i, slot) in slots.iter().enumerate() {
                     if matches!(slot, AggregateSlot::CountStar { .. }) {
                         budget.work(1)?;
-                        state.0[i] = state.0[i]
+                        let count = if i < 3 {
+                            &mut state.0[i]
+                        } else {
+                            &mut state.2[i - 3].0
+                        };
+                        *count = count
                             .checked_add(i128::from(weight))
                             .ok_or(EvaluationError::Overflow)?;
                         continue;
@@ -2892,7 +2974,12 @@ fn evaluate_node_boundary(
                     if *value == Value::Null {
                         continue;
                     }
-                    state.0[i] = state.0[i]
+                    let count = if i < 3 {
+                        &mut state.0[i]
+                    } else {
+                        &mut state.2[i - 3].0
+                    };
+                    *count = count
                         .checked_add(i128::from(weight))
                         .ok_or(EvaluationError::Overflow)?;
                     if let AggregateSlot::SumDecimal { .. } = slot {
@@ -2902,15 +2989,18 @@ fn evaluate_node_boundary(
                         let term = NumericInteger::from(value.coefficient())
                             .checked_mul(NumericInteger::from(weight))
                             .ok_or(EvaluationError::Overflow)?;
-                        state.1[i] = state.1[i]
-                            .checked_add(term)
-                            .ok_or(EvaluationError::Overflow)?;
+                        let sum = if i < 3 {
+                            &mut state.1[i]
+                        } else {
+                            &mut state.2[i - 3].1
+                        };
+                        *sum = sum.checked_add(term).ok_or(EvaluationError::Overflow)?;
                     }
                 }
             }
             let mut output = BTreeMap::new();
             budget.work(grouped.len())?;
-            for (key, (counts, sums)) in grouped {
+            for (key, (counts, sums, extra)) in grouped {
                 let width = groups
                     .len()
                     .checked_add(slots.len())
@@ -2934,11 +3024,12 @@ fn evaluate_node_boundary(
                     values.push(match slot {
                         AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
                             Value::BigInt(
-                                i64::try_from(counts[i]).map_err(|_| EvaluationError::Overflow)?,
+                                i64::try_from(if i < 3 { counts[i] } else { extra[i - 3].0 })
+                                    .map_err(|_| EvaluationError::Overflow)?,
                             )
                         }
                         AggregateSlot::SumDecimal { field, .. } => {
-                            if counts[i] == 0 {
+                            if (if i < 3 { counts[i] } else { extra[i - 3].0 }) == 0 {
                                 Value::Null
                             } else {
                                 budget.work(input.schema.fields().len())?;
@@ -2954,8 +3045,11 @@ fn evaluate_node_boundary(
                                     unreachable!()
                                 };
                                 Value::Numeric(
-                                    ScaledNumeric::new(sums[i], ty.scale())
-                                        .expect("validated decimal scale"),
+                                    ScaledNumeric::new(
+                                        if i < 3 { sums[i] } else { extra[i - 3].1 },
+                                        ty.scale(),
+                                    )
+                                    .expect("validated decimal scale"),
                                 )
                             }
                         }
