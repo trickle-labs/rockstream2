@@ -668,3 +668,65 @@ fn calibrated_work_and_bytes_reject_and_retry() {
         assert_eq!(actual, vec![(result(&p, 2), -1)]);
     }
 }
+
+#[test]
+fn distinct_union_preimages_cancel_before_nonfallible_stage() {
+    let (r, s) = (schema(true), schema(true));
+    let union = Plan::union_all(role(1, &r, 11, 12), role(2, &s, 21, 22)).unwrap();
+    let filtered = Plan::filter(
+        Plan::source(RelationId(1), r.clone()),
+        Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(literal(0))),
+    )
+    .unwrap();
+    let right = Plan::project(
+        filtered,
+        vec![
+            Projection {
+                id: FieldId(31),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(32),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+        ],
+    )
+    .unwrap();
+    let j = Plan::inner_join(union, right, vec![(FieldId(11), FieldId(31))]).unwrap();
+    let p = counted(post(j, false), Some(Expr::Column(FieldId(52))));
+    let fixed = row(&r, 1, Some(1));
+    let old = row(&r, -1, Some(1));
+    let new = row(&s, 2, Some(1));
+    let want = BTreeMap::from([(result(&p, 2), 1)]);
+    assert_eq!(
+        snap(&p, vec![(fixed.clone(), 1), (old.clone(), 1)], vec![]),
+        Ok(want.clone())
+    );
+    assert_eq!(
+        snap(&p, vec![(fixed.clone(), 1)], vec![(new.clone(), 1)]),
+        Ok(want.clone())
+    );
+    let mut e = JoinCountEngine::new(&p, bounds()).unwrap();
+    let first = vec![(fixed, 1), (old.clone(), 1)];
+    let empty = vec![];
+    assert_eq!(
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &first), (RelationId(2), &empty)]
+        )
+        .unwrap(),
+        &[(result(&p, 2), 1)]
+    );
+    let remove = vec![(old, -1)];
+    let insert = vec![(new, 1)];
+    assert!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &remove), (RelationId(2), &insert)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
