@@ -344,7 +344,7 @@ fn projected_group_collisions_remain_correct_for_filtered_self_count() {
 }
 
 #[test]
-fn filtered_self_count_rejects_two_input_filters_in_both_orders() {
+fn filtered_self_count_accepts_two_input_filters_in_both_orders() {
     let source = Plan::source(RelationId(1), schema());
     let rename = |input| {
         Plan::project(
@@ -391,9 +391,14 @@ fn filtered_self_count_rejects_two_input_filters_in_both_orders() {
         let joined =
             Plan::inner_join(source.clone(), input, vec![(FieldId(1), FieldId(3))]).unwrap();
         let p = Plan::count(joined, vec![], None, FieldId(5), "n".into()).unwrap();
-        assert!(matches!(
-            JoinCountEngine::new(&p, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
+        let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
+        let zero = Row::new(p.schema(), vec![Value::BigInt(0)]).unwrap();
+        let four = Row::new(p.schema(), vec![Value::BigInt(4)]).unwrap();
+        let input = row((Some(1), Some(2)));
+        assert_eq!(engine.output(), &[(zero.clone(), 1)]);
+        assert_eq!(
+            engine.apply_self(Epoch(0), &vec![(input, 2)]).unwrap(),
+            &[(zero, -1), (four, 1)]
+        );
     }
 }
