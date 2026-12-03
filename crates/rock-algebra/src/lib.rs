@@ -2958,7 +2958,12 @@ fn evaluate_node_boundary(
     budget.work(1)?;
     // A Bag compares NUMERIC by value, so an outer operation can collapse
     // equal AVG values whose display scales differ.
-    if depth != 0 && !representation_boundary && matches!(plan.node, Node::AvgDecimal { .. }) {
+    if depth != 0
+        && !representation_boundary
+        && (matches!(plan.node, Node::AvgDecimal { .. })
+            || matches!(plan.node(), Node::OrderedAggregates { slots, .. }
+                if matches!(slots.get(1), Some(AggregateSlot::AvgDecimal { .. }))))
+    {
         return Err(EvaluationError::UnsupportedPlan);
     }
     match &plan.node {
