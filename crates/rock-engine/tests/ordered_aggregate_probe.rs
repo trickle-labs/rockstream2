@@ -1,0 +1,283 @@
+use rock_algebra::{AggregateSlot, Plan, ReferenceLimits, Sources, evaluate};
+use rock_core::{
+    Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
+    decimal::{Decimal, DecimalType},
+    scaled_numeric::ScaledNumeric,
+};
+use rock_engine::{CountEngine, Error, Limits};
+use std::collections::BTreeMap;
+fn field(id: u64, ty: LogicalType) -> Field {
+    Field {
+        id: FieldId(id),
+        name: format!("f{id}"),
+        data_type: ty,
+        nullable: true,
+    }
+}
+fn limits() -> Limits {
+    Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    }
+}
+fn add(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
+    for (r, w) in delta {
+        *bag.entry(r.clone()).or_default() += w;
+    }
+    bag.retain(|_, w| *w != 0);
+}
+#[test]
+fn ordered_three_arguments_raw_cuts_and_retry() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::BigInt),
+        field(4, LogicalType::Decimal(d)),
+        field(5, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |g, id, x: Option<i64>, y: Option<i128>, z: Option<i128>| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(g),
+                Value::BigInt(id),
+                x.map_or(Value::Null, Value::BigInt),
+                y.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+                z.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, b, c, dr, e, f) = (
+        row(10, 1, Some(7), None, Some(100)),
+        row(10, 2, None, Some(250), None),
+        row(10, 3, Some(9), Some(-250), Some(300)),
+        row(20, 4, None, None, Some(400)),
+        row(30, 5, Some(0), None, None),
+        row(10, 6, None, Some(500), Some(-100)),
+    );
+    for grouped in [false, true] {
+        let plan = Plan::ordered_aggregates(
+            Plan::source(RelationId(1), schema.clone()),
+            if grouped { vec![FieldId(1)] } else { vec![] },
+            vec![
+                AggregateSlot::Count {
+                    field: FieldId(3),
+                    id: FieldId(6),
+                    name: "count".into(),
+                },
+                AggregateSlot::SumDecimal {
+                    field: FieldId(4),
+                    id: FieldId(7),
+                    name: "sum_y".into(),
+                },
+                AggregateSlot::SumDecimal {
+                    field: FieldId(5),
+                    id: FieldId(8),
+                    name: "sum_z".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let out = |g: Option<i64>, count: i64, y: Option<i128>, z: Option<i128>| {
+            let mut v = Vec::new();
+            if let Some(g) = g {
+                v.push(Value::BigInt(g));
+            }
+            v.push(Value::BigInt(count));
+            for v0 in [y, z] {
+                v.push(v0.map_or(Value::Null, |n| {
+                    Value::Numeric(ScaledNumeric::new(NumericInteger::from(n), 2).unwrap())
+                }));
+            }
+            Row::new(plan.schema(), v).unwrap()
+        };
+        let mut engine = CountEngine::new(&plan, limits()).unwrap();
+        let mut bag = BTreeMap::new();
+        add(&mut bag, engine.output());
+        assert_eq!(
+            bag,
+            if grouped {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([(out(None, 0, None, None), 1)])
+            }
+        );
+        let mut source_bag = BTreeMap::new();
+        let cuts = vec![
+            vec![
+                (a.clone(), 2),
+                (b.clone(), 1),
+                (c.clone(), 1),
+                (dr.clone(), 1),
+                (e.clone(), 1),
+            ],
+            vec![(a.clone(), -1), (b.clone(), -1), (f.clone(), 1)],
+            vec![(c.clone(), -1), (f.clone(), -1)],
+            vec![(a.clone(), -1), (dr.clone(), -1), (e.clone(), -1)],
+        ];
+        for (epoch, batch) in cuts.into_iter().enumerate() {
+            if epoch == 1 {
+                assert_eq!(
+                    engine.apply(
+                        Epoch(1),
+                        RelationId(1),
+                        &vec![(dr.clone(), -2), (f.clone(), 1)]
+                    ),
+                    Err(Error::InvalidMultiplicity)
+                );
+            }
+            add(
+                &mut bag,
+                engine
+                    .apply(Epoch(epoch as u64), RelationId(1), &batch)
+                    .unwrap(),
+            );
+            let exp = if grouped {
+                match epoch {
+                    0 => vec![
+                        (10, 3, Some(0), Some(500)),
+                        (20, 0, None, Some(400)),
+                        (30, 1, None, None),
+                    ],
+                    1 => vec![
+                        (10, 2, Some(250), Some(300)),
+                        (20, 0, None, Some(400)),
+                        (30, 1, None, None),
+                    ],
+                    2 => vec![
+                        (10, 1, None, Some(100)),
+                        (20, 0, None, Some(400)),
+                        (30, 1, None, None),
+                    ],
+                    _ => vec![],
+                }
+                .into_iter()
+                .map(|(g, c, y, z)| (out(Some(g), c, y, z), 1))
+                .collect()
+            } else {
+                let (c, y, z) = match epoch {
+                    0 => (4, Some(0), Some(900)),
+                    1 => (3, Some(250), Some(700)),
+                    2 => (2, None, Some(500)),
+                    _ => (0, None, None),
+                };
+                BTreeMap::from([(out(None, c, y, z), 1)])
+            };
+            add(&mut source_bag, &batch);
+            let sources = Sources::from([(
+                RelationId(1),
+                source_bag.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+            )]);
+            let reference = evaluate(
+                &plan,
+                &sources,
+                ReferenceLimits {
+                    work: 1_000_000_000,
+                    rows: 128,
+                    bytes: 100_000_000,
+                },
+            )
+            .unwrap();
+            assert_eq!(bag, exp, "grouped={grouped} epoch={epoch}");
+            assert_eq!(reference, exp, "reference grouped={grouped} epoch={epoch}");
+        }
+    }
+}
+
+#[test]
+fn variable_pair_reordered_duplicate_and_wide_null_support() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+        field(4, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id, x: Option<i64>, y: Option<i128>, z: Option<i128>| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(id),
+                x.map_or(Value::Null, Value::BigInt),
+                y.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+                z.map_or(Value::Null, |n| Value::Decimal(Decimal::new(d, n).unwrap())),
+            ],
+        )
+        .unwrap()
+    };
+    let c = || AggregateSlot::Count {
+        field: FieldId(2),
+        id: FieldId(5),
+        name: "c".into(),
+    };
+    let sy = || AggregateSlot::SumDecimal {
+        field: FieldId(3),
+        id: FieldId(6),
+        name: "y".into(),
+    };
+    let sz = |id| AggregateSlot::SumDecimal {
+        field: FieldId(4),
+        id: FieldId(id),
+        name: format!("z{id}"),
+    };
+    for (slots, expected) in [
+        (
+            vec![c(), sy()],
+            vec![
+                Value::BigInt(2),
+                Value::Numeric(ScaledNumeric::new(NumericInteger::from(250), 2).unwrap()),
+            ],
+        ),
+        (
+            vec![sz(7), c(), sz(8)],
+            vec![
+                Value::Numeric(ScaledNumeric::new(NumericInteger::from(500), 2).unwrap()),
+                Value::BigInt(2),
+                Value::Numeric(ScaledNumeric::new(NumericInteger::from(500), 2).unwrap()),
+            ],
+        ),
+    ] {
+        let plan =
+            Plan::ordered_aggregates(Plan::source(RelationId(1), schema.clone()), vec![], slots)
+                .unwrap();
+        let expected = Row::new(plan.schema(), expected).unwrap();
+        let mut e = CountEngine::new(&plan, limits()).unwrap();
+        let a = row(1, Some(7), None, Some(100));
+        let b = row(2, None, Some(250), Some(300));
+        let delta = e
+            .apply(Epoch(0), RelationId(1), &vec![(a, 2), (b, 1)])
+            .unwrap();
+        assert_eq!(delta.len(), 2);
+        assert_eq!(delta[1], (expected, 1));
+    }
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![],
+        vec![c(), sy(), sz(7)],
+    )
+    .unwrap();
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    let a = row(1, None, None, None);
+    let b = row(2, None, None, None);
+    assert!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), i64::MAX), (b.clone(), 1)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a, -i64::MAX), (b, -1)])
+            .unwrap()
+            .is_empty()
+    );
+}
