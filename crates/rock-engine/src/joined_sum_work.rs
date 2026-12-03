@@ -6,7 +6,7 @@ use rock_core::{
     decimal::{Decimal, DecimalType},
 };
 
-fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
+fn run(background: usize, control: Control, bigint: bool) -> [(usize, usize, u64); 3] {
     let field = |id, ty| Field {
         id: FieldId(id),
         name: format!("f{id}"),
@@ -21,7 +21,14 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
     .unwrap();
     let r = Schema::new(vec![
         field(3, LogicalType::BigInt),
-        field(4, LogicalType::Decimal(decimal)),
+        field(
+            4,
+            if bigint {
+                LogicalType::BigInt
+            } else {
+                LogicalType::Decimal(decimal)
+            },
+        ),
     ])
     .unwrap();
     let j = Plan::inner_join(
@@ -30,7 +37,11 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
         vec![(FieldId(1), FieldId(3))],
     )
     .unwrap();
-    let p = Plan::sum_decimal(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap();
+    let p = if bigint {
+        Plan::sum_bigint(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap()
+    } else {
+        Plan::sum_decimal(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap()
+    };
     let limits = Limits {
         input_rows: 8,
         state_rows: 1000,
@@ -45,7 +56,11 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
             &r,
             vec![
                 Value::BigInt(k),
-                Value::Decimal(Decimal::new(decimal, 200).unwrap()),
+                if bigint {
+                    Value::BigInt(200)
+                } else {
+                    Value::Decimal(Decimal::new(decimal, 200).unwrap())
+                },
             ],
         )
         .unwrap()
@@ -74,8 +89,11 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
         vec![
             Value::BigInt(k),
             Value::Numeric(
-                rock_core::scaled_numeric::ScaledNumeric::new(arrow_buffer::i256::from(200), 2)
-                    .unwrap(),
+                rock_core::scaled_numeric::ScaledNumeric::new(
+                    arrow_buffer::i256::from(200),
+                    if bigint { 0 } else { 2 },
+                )
+                .unwrap(),
             ),
         ],
     )
@@ -86,8 +104,11 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
         vec![
             Value::BigInt(k),
             Value::Numeric(
-                rock_core::scaled_numeric::ScaledNumeric::new(arrow_buffer::i256::from(400), 2)
-                    .unwrap(),
+                rock_core::scaled_numeric::ScaledNumeric::new(
+                    arrow_buffer::i256::from(400),
+                    if bigint { 0 } else { 2 },
+                )
+                .unwrap(),
             ),
         ],
     )
@@ -117,33 +138,35 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
 }
 #[test]
 fn fixed_delta_ignores_unrelated_state_and_detects_scans() {
-    let base = run(1, Control::Indexed);
-    for n in [10, 100] {
-        for (a, observed) in base.iter().zip(run(n, Control::Indexed)) {
-            assert_eq!(a.0, observed.0);
-            assert_eq!(a.1, observed.1);
-            assert!(observed.2 <= a.2 + 8192);
+    for bigint in [false, true] {
+        let base = run(1, Control::Indexed, bigint);
+        for n in [10, 100] {
+            for (a, observed) in base.iter().zip(run(n, Control::Indexed, bigint)) {
+                assert_eq!(a.0, observed.0);
+                assert_eq!(a.1, observed.1);
+                assert!(observed.2 <= a.2 + 8192);
+            }
         }
+        let scan = run(100, Control::Scan, bigint);
+        let copy = run(100, Control::Copy, bigint);
+        let group_scan = run(100, Control::AggregateScan, bigint);
+        let group_copy = run(100, Control::AggregateCopy, bigint);
+        for ((((a, s), c), gs), gc) in base
+            .iter()
+            .zip(scan)
+            .zip(copy)
+            .zip(group_scan)
+            .zip(group_copy)
+        {
+            assert!(s.1 > a.1 + 50);
+            assert!(c.2 > a.2 + 8192);
+            assert!(gs.1 > a.1 + 50);
+            assert!(gc.2 > a.2 + 8192);
+        }
+        eprintln!(
+            "joined SUM indexed={base:?} source_scan={scan:?} source_copy={copy:?} group_scan={group_scan:?} group_copy={group_copy:?}"
+        );
     }
-    let scan = run(100, Control::Scan);
-    let copy = run(100, Control::Copy);
-    let group_scan = run(100, Control::AggregateScan);
-    let group_copy = run(100, Control::AggregateCopy);
-    for ((((a, s), c), gs), gc) in base
-        .iter()
-        .zip(scan)
-        .zip(copy)
-        .zip(group_scan)
-        .zip(group_copy)
-    {
-        assert!(s.1 > a.1 + 50);
-        assert!(c.2 > a.2 + 8192);
-        assert!(gs.1 > a.1 + 50);
-        assert!(gc.2 > a.2 + 8192);
-    }
-    eprintln!(
-        "joined SUM indexed={base:?} source_scan={scan:?} source_copy={copy:?} group_scan={group_scan:?} group_copy={group_copy:?}"
-    );
 }
 
 #[test]

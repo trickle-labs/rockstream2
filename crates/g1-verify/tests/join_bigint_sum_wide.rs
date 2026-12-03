@@ -281,3 +281,96 @@ fn projected_equal_group_results_keep_multiplicity() {
     };
     assert_eq!(n.to_string(), "7");
 }
+
+#[test]
+fn calibrated_work_and_byte_limits_retry_after_established_sum() {
+    let l = Schema::new(vec![field(1, "k", false), field(2, "g", false)]).unwrap();
+    let r = Schema::new(vec![field(3, "k", false), field(4, "v", true)]).unwrap();
+    let j = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let p = Plan::sum_bigint(j, vec![FieldId(2)], FieldId(4), FieldId(5), "s".into()).unwrap();
+    let a = Row::new(&l, vec![Value::BigInt(1), Value::BigInt(9)]).unwrap();
+    let row = |v| Row::new(&r, vec![Value::BigInt(1), Value::BigInt(v)]).unwrap();
+    let b = row(1);
+    let large: Vec<_> = (2..12).map(|i| (row(i), 1)).collect();
+    for work in [true, false] {
+        let high = if work { 1_000_000_000 } else { 100_000_000 };
+        let limits = |n| {
+            let mut lim = Limits {
+                input_rows: 16,
+                state_rows: 128,
+                output_rows: 16,
+                bytes: 100_000_000,
+                work: 1_000_000_000,
+            };
+            if work {
+                lim.work = n;
+            } else {
+                lim.bytes = n;
+            }
+            lim
+        };
+        let trial = |n| {
+            let Ok(mut e) = JoinCountEngine::new(&p, limits(n)) else {
+                return false;
+            };
+            if e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                .is_err()
+            {
+                return false;
+            }
+            e.apply(Epoch(1), &vec![], &large).is_ok()
+        };
+        assert!(trial(high));
+        let (mut lo, mut hi) = (0, high);
+        while lo + 1 < hi {
+            let mid = lo + (hi - lo) / 2;
+            if trial(mid) {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        eprintln!(
+            "{} failure={lo}, success={hi}",
+            if work { "work" } else { "bytes" }
+        );
+        let mut e = JoinCountEngine::new(&p, limits(lo)).unwrap();
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+            .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &large),
+            Err(if work {
+                Error::WorkLimit
+            } else {
+                Error::ByteLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(large[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let actual = e
+            .apply(Epoch(1), &vec![], &vec![(b.clone(), -1)])
+            .unwrap()
+            .to_vec();
+        let mut clean = JoinCountEngine::new(&p, limits(lo)).unwrap();
+        clean
+            .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+            .unwrap();
+        assert_eq!(
+            actual,
+            clean
+                .apply(Epoch(1), &vec![], &vec![(b.clone(), -1)])
+                .unwrap()
+        );
+        assert_eq!((value(&actual[0].0), actual[0].1), ("1".into(), -1));
+    }
+}
