@@ -648,7 +648,7 @@ impl<'a> JoinEngine<'a> {
     }
 }
 
-fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {
+pub(super) fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {
     budget.work(
         plan.schema()
             .fields()
@@ -832,7 +832,7 @@ pub(super) fn key_accounting(key: &Key) -> Result<(usize, usize), Error> {
     ))
 }
 
-fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
+pub(super) fn charge_compare(budget: &mut Budget, key: &Key, row: &Row) -> Result<(), Error> {
     budget.work(
         key.len()
             .checked_add(row.values().len())
@@ -890,7 +890,7 @@ pub(super) fn prepare(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn prepare_impl(
+pub(super) fn prepare_impl(
     batch: &[(Row, i64)],
     schema: &Schema,
     indices: &[usize],

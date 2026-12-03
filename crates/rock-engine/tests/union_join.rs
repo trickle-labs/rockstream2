@@ -1,0 +1,248 @@
+use rock_algebra::{Expr, Plan, Projection};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
+use rock_engine::{Engine, Error, JoinEngine, Limits, UnionJoinEngine};
+fn field(id: u64, name: &str, ty: LogicalType, nullable: bool) -> Field {
+    Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: ty,
+        nullable,
+    }
+}
+fn limits() -> Limits {
+    Limits {
+        input_rows: 256,
+        state_rows: 2048,
+        output_rows: 64,
+        bytes: 50_000_000,
+        work: 500_000_000,
+    }
+}
+fn project(source: Plan, fields: &[(u64, u64)]) -> Plan {
+    Plan::project(
+        source,
+        fields
+            .iter()
+            .map(|(id, src)| Projection {
+                id: FieldId(*id),
+                name: format!("f{id}"),
+                expr: Expr::Column(FieldId(*src)),
+            })
+            .collect(),
+    )
+    .unwrap()
+}
+#[test]
+fn projected_three_max_preimages_null_then_visible_overflow_retry() {
+    let s = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt, true),
+        field(2, "v", LogicalType::BigInt, true),
+        field(3, "id", LogicalType::BigInt, false),
+    ])
+    .unwrap();
+    let source = Plan::source(RelationId(1), s.clone());
+    let a = project(source.clone(), &[(10, 1), (11, 2)]);
+    let u = Plan::union_all(a.clone(), a).unwrap();
+    let right = project(source, &[(20, 1), (21, 3)]);
+    let p = Plan::inner_join(u, right, vec![(FieldId(10), FieldId(20))]).unwrap();
+    let row = |key: Option<i64>, id| {
+        Row::new(
+            &s,
+            vec![
+                key.map_or(Value::Null, Value::BigInt),
+                Value::Null,
+                Value::BigInt(id),
+            ],
+        )
+        .unwrap()
+    };
+    let mut e = UnionJoinEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty());
+    let nulls: Vec<_> = (1..=3).map(|id| (row(None, id), i64::MAX)).collect();
+    assert!(
+        e.apply_sources(Epoch(0), &[(RelationId(1), &nulls)])
+            .unwrap()
+            .is_empty()
+    );
+    let mut changes: Vec<_> = (1..=3).map(|id| (row(None, id), -i64::MAX)).collect();
+    changes.extend((1..=3).map(|id| (row(Some(1), id), i64::MAX)));
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &changes)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(e.output().is_empty());
+    let one = vec![(row(Some(1), 9), 1)];
+    let expected = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::Null,
+            Value::BigInt(1),
+            Value::BigInt(9),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &one)]).unwrap(),
+        &[(expected.clone(), 2)]
+    );
+    let plus = vec![(row(Some(1), 9), 2)];
+    assert_eq!(
+        e.apply_sources(Epoch(2), &[(RelationId(1), &plus)])
+            .unwrap(),
+        &[(expected, 16)]
+    );
+}
+#[test]
+fn distinct_sources_filtered_role_widens_nullable_and_retries() {
+    let l = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt, false),
+        field(2, "active", LogicalType::Boolean, false),
+        field(3, "v", LogicalType::BigInt, false),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        field(4, "k", LogicalType::BigInt, false),
+        field(5, "active", LogicalType::Boolean, false),
+        field(6, "v", LogicalType::BigInt, true),
+    ])
+    .unwrap();
+    let lsource = Plan::source(RelationId(1), l.clone());
+    let rsource = Plan::source(RelationId(2), r.clone());
+    let active = Plan::filter(lsource, Expr::Column(FieldId(2))).unwrap();
+    let union = Plan::union_all(active, rsource.clone()).unwrap();
+    assert!(union.schema().fields()[2].nullable);
+    let right = project(rsource, &[(10, 4), (11, 5), (12, 6)]);
+    let p = Plan::inner_join(union, right, vec![(FieldId(1), FieldId(10))]).unwrap();
+    let lr = |active, v| {
+        Row::new(
+            &l,
+            vec![Value::BigInt(7), Value::Boolean(active), Value::BigInt(v)],
+        )
+        .unwrap()
+    };
+    let rr = |v: Option<i64>| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(7),
+                Value::Boolean(true),
+                v.map_or(Value::Null, Value::BigInt),
+            ],
+        )
+        .unwrap()
+    };
+    let mut e = UnionJoinEngine::new(&p, limits()).unwrap();
+    let l0 = vec![(lr(false, 9), 1)];
+    let r0 = vec![(rr(None), 1)];
+    let first = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::Boolean(true),
+            Value::Null,
+            Value::BigInt(7),
+            Value::Boolean(true),
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        e.apply_sources(Epoch(0), &[(RelationId(1), &l0), (RelationId(2), &r0)])
+            .unwrap(),
+        &[(first.clone(), 1)]
+    );
+    let invalid = vec![(lr(false, 9), -2)];
+    let empty = vec![];
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &invalid), (RelationId(2), &empty)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(first.clone(), 1)]);
+    let malformed_schema = Schema::new(vec![
+        field(4, "k", LogicalType::BigInt, false),
+        field(5, "active", LogicalType::Boolean, false),
+        field(6, "v", LogicalType::BinaryUtf8V1, true),
+    ])
+    .unwrap();
+    let malformed = Row::new(
+        &malformed_schema,
+        vec![
+            Value::BigInt(7),
+            Value::Boolean(true),
+            Value::Text("wrong".into()),
+        ],
+    )
+    .unwrap();
+    assert!(matches!(
+        e.apply_sources(
+            Epoch(1),
+            &[
+                (RelationId(1), &empty),
+                (RelationId(2), &vec![(malformed, 0)])
+            ]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), &[(first.clone(), 1)]);
+    let l1 = vec![(lr(true, 20), 2)];
+    let r1 = vec![(rr(None), 1)];
+    let second = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::Boolean(true),
+            Value::BigInt(20),
+            Value::BigInt(7),
+            Value::Boolean(true),
+            Value::Null,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        e.apply_sources(Epoch(1), &[(RelationId(1), &l1), (RelationId(2), &r1)])
+            .unwrap(),
+        &[(first, 3), (second, 4)]
+    );
+}
+#[test]
+fn numeric_physical_sources_fail_closed_without_affecting_existing_engines() {
+    let n = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt, false),
+        field(2, "v", LogicalType::Numeric, true),
+    ])
+    .unwrap();
+    let p = Schema::new(vec![field(3, "k", LogicalType::BigInt, false)]).unwrap();
+    for numeric_first in [false, true] {
+        let ns = Plan::source(RelationId(1), n.clone());
+        let ps = Plan::source(RelationId(2), p.clone());
+        let nr = project(ns.clone(), &[(10, 1)]);
+        let pr = project(ps.clone(), &[(11, 3)]);
+        let union = if numeric_first {
+            Plan::union_all(nr, pr).unwrap()
+        } else {
+            Plan::union_all(pr, nr).unwrap()
+        };
+        assert!(Engine::new(&union, limits()).is_ok());
+        let left_id = union.schema().fields()[0].id;
+        let right = project(ps, &[(20, 3)]);
+        let plan = Plan::inner_join(union, right, vec![(left_id, FieldId(20))]).unwrap();
+        assert!(matches!(
+            UnionJoinEngine::new(&plan, limits()),
+            Err(Error::UnsupportedPlan)
+        ));
+        let plain = Plan::inner_join(
+            ns,
+            Plan::source(RelationId(2), p.clone()),
+            vec![(FieldId(1), FieldId(3))],
+        )
+        .unwrap();
+        assert!(JoinEngine::new(&plain, limits()).is_ok());
+    }
+}

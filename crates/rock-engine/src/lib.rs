@@ -22,12 +22,14 @@ mod join;
 mod join_count;
 mod sum;
 mod union_count;
+mod union_join;
 pub use avg::{AvgChanges, AvgEngine, AvgRow, AvgRowRef};
 pub use count::CountEngine;
 pub use join::JoinEngine;
 pub use join_count::JoinCountEngine;
 pub use sum::SumEngine;
 pub use union_count::UnionCountEngine;
+pub use union_join::UnionJoinEngine;
 
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, LogicalType, RelationId, Row, RowError, Schema, Value};
