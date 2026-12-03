@@ -1630,3 +1630,6 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-decimal-cast-equality
 
 # Original SQL ordered aggregate slots, complete cuts and binding controls.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-multi-postgres.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL joined ordered aggregate pair and wrong-column control.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-join-two-postgres.py')], cwd=root, check=True, env=os.environ)

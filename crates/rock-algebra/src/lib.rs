@@ -2215,8 +2215,46 @@ fn evaluate_joined_ordered(
     let Node::InnerJoin { left, right, keys } = join.node() else {
         return Err(EvaluationError::UnsupportedPlan);
     };
-    if !matches!((left.node(), right.node()), (Node::Source(a), Node::Source(b)) if a != b) {
+    for role in [left.as_ref(), right.as_ref()] {
+        if let Node::Project { expressions, .. } = role.node() {
+            budget.work(
+                expressions
+                    .len()
+                    .checked_add(1)
+                    .ok_or(EvaluationError::WorkLimit)?,
+            )?;
+        }
+    }
+    if !matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b)
+    {
         return Err(EvaluationError::UnsupportedPlan);
+    }
+    // Validate both physical inputs before evaluating either positional role.
+    if matches!(left.node(), Node::Project { .. }) || matches!(right.node(), Node::Project { .. }) {
+        for role in [left.as_ref(), right.as_ref()] {
+            let source = match role.node() {
+                Node::Source(_) => role,
+                Node::Project { input, .. } => input.as_ref(),
+                _ => unreachable!("validated positional role"),
+            };
+            budget.work(
+                source
+                    .schema()
+                    .fields()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(EvaluationError::WorkLimit)?,
+            )?;
+            if source
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.data_type == LogicalType::Numeric)
+            {
+                return Err(EvaluationError::UnsupportedPlan);
+            }
+            drop(evaluate_node(source, sources, budget, depth + 1)?);
+        }
     }
     let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
     let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
