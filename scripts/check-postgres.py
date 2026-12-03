@@ -1402,3 +1402,41 @@ if (len(narrow_pg) != 9 or narrow_pg[4] != 'smallint|integer' or
         narrow_group_engine != [narrow_pg[1], narrow_pg[5], narrow_pg[8]] or narrow_pg[5] == narrow_pg[6]):
     raise AssertionError(f'narrow SQL cuts/types or wrong controls failed: engine={narrow_engine!r}, grouped={narrow_group_engine!r}, postgres={narrow_pg!r}')
 print('PostgreSQL original-SQL narrow projection/filter and grouped COUNT cuts, types and wrong controls passed')
+
+# Typed UNION -> JOIN -> COUNT engine cuts compared with the original SQL.
+# This checks execution only; the SQL binder does not admit this shape.
+union_join_count_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'union_join_count_postgres', '--', '--sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
+union_join_count_wrong_branch = 'SELECT COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujr) u JOIN ujr t ON u.k = t.k'
+union_join_count_wrong_key = 'SELECT COUNT(u.v) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujs) u JOIN ujr t ON u.k = t.id'
+union_join_count_wrong_count = 'SELECT COUNT(*) FROM (SELECT k, v FROM ujr UNION ALL SELECT k, v FROM ujs) u JOIN ujr t ON u.k = t.k'
+def union_join_count_cut(cut, query):
+    return f"SELECT '{cut}|' || n::text FROM ({query}) result(n);"
+union_join_count_commands = [
+    'CREATE TEMP TABLE ujr (k bigint, id bigint, v bigint);',
+    'CREATE TEMP TABLE ujs (k bigint, id bigint, v bigint);',
+    union_join_count_cut(0, union_join_count_sql),
+    'INSERT INTO ujr VALUES (7,1,1); INSERT INTO ujs VALUES (7,2,NULL);',
+    union_join_count_cut(1, union_join_count_sql),
+    union_join_count_cut(1, union_join_count_wrong_branch),
+    union_join_count_cut(1, union_join_count_wrong_key),
+    union_join_count_cut(1, union_join_count_wrong_count),
+    'INSERT INTO ujr VALUES (7,1,1);', union_join_count_cut(2, union_join_count_sql),
+    'DELETE FROM ujr WHERE ctid IN (SELECT ctid FROM ujr WHERE k=7 AND id=1 AND v=1 LIMIT 1); DELETE FROM ujs;',
+    union_join_count_cut(3, union_join_count_sql),
+]
+union_join_count_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(union_join_count_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+union_join_count_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'union_join_count_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (len(union_join_count_pg) != 7 or
+        union_join_count_engine != [union_join_count_pg[i] for i in (0, 1, 5, 6)] or
+        any(union_join_count_pg[1] == union_join_count_pg[i] for i in (2, 3, 4))):
+    raise AssertionError(f'UNION join COUNT cuts or wrong controls failed: engine={union_join_count_engine!r}, postgres={union_join_count_pg!r}')
+print('PostgreSQL original-SQL UNION join COUNT typed-engine cuts and wrong-branch/key/COUNT controls passed')
