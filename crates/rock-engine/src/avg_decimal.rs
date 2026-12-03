@@ -192,3 +192,6 @@ mod tests {
         assert_eq!(value.to_string(), "3".repeat(1000));
     }
 }
+
+#[path = "joined_avg_finalizer.rs"]
+pub(super) mod joined_avg_finalizer;
