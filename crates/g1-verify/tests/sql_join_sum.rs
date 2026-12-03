@@ -90,7 +90,13 @@ fn joined_sum_sql_fences_unproved_shapes() {
     ];
     let cases = [
         "SELECT SUM(r.amount) FROM l JOIN r ON l.k + 1 = r.k",
-        "SELECT SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
+        "SELECT SUM(r.amount) FROM l JOIN r ON l.k + 1 = r.k WHERE l.g > 0",
+        "SELECT SUM(r.k) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
+        "SELECT AVG(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
+        "SELECT COUNT(*), SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
+        "SELECT SUM(DISTINCT r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
+        "SELECT SUM(y.amount) FROM r x JOIN r y ON x.k = y.k WHERE x.k > 0",
+        "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k WHERE l.g > 0",
         "SELECT SUM(r.amount + 1) FROM l JOIN r ON l.k = r.k",
         "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k",
         "SELECT SUM(y.amount) FROM r x JOIN r y ON x.k = y.k",
@@ -98,6 +104,24 @@ fn joined_sum_sql_fences_unproved_shapes() {
     for sql in cases {
         assert!(bind_join(sql, &rel).is_err(), "unexpectedly admitted {sql}");
     }
+    let filtered = bind_join(
+        "SELECT SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
+        &rel,
+    )
+    .unwrap();
+    assert!(
+        JoinCountEngine::new(
+            &filtered,
+            Limits {
+                input_rows: 16,
+                state_rows: 128,
+                output_rows: 16,
+                bytes: 1_000_000,
+                work: 100_000_000
+            }
+        )
+        .is_ok()
+    );
     assert!(bind_join("SELECT AVG(r.amount) FROM l JOIN r ON l.k = r.k", &rel).is_ok());
     assert!(bind_join("SELECT SUM(k) FROM l JOIN r ON l.k = r.k", &rel).is_err());
     let plan = bind_join("SELECT SUM(r.k) FROM l JOIN r ON l.k = r.k", &rel).unwrap();
@@ -205,5 +229,120 @@ fn bound_positional_sources_preserve_wide_join_sum() {
     assert_eq!(
         sum.to_string(),
         "85070591730234615847396907784232501248149294082697653841526030922157674987510"
+    );
+}
+
+#[test]
+fn bound_postjoin_sum_masks_unmatched_errors_and_retries_matched_error() {
+    use rock_core::{Epoch, Row, Value, decimal::Decimal};
+    use rock_engine::Error;
+    let f = |id, name: &str, ty| Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: ty,
+        nullable: false,
+    };
+    let d = DecimalType::new(8, 2).unwrap();
+    let l = Schema::new(vec![
+        f(1, "k", LogicalType::BigInt),
+        f(2, "flag", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        f(1, "k", LogicalType::BigInt),
+        f(2, "amount", LogicalType::Decimal(d)),
+        f(3, "threshold", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let relations = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let p = bind_join(
+        "SELECT SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.flag + 1 > r.threshold",
+        &relations,
+    )
+    .unwrap();
+    let lim = Limits {
+        input_rows: 16,
+        state_rows: 64,
+        output_rows: 16,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut e = JoinCountEngine::new(&p, lim).unwrap();
+    assert_eq!(e.sources(), (RelationId(1), RelationId(2)));
+    let left = |k, flag| Row::new(&l, vec![Value::BigInt(k), Value::BigInt(flag)]).unwrap();
+    let right = |k| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(k),
+                Value::Decimal(Decimal::new(d, 200).unwrap()),
+                Value::BigInt(0),
+            ],
+        )
+        .unwrap()
+    };
+    let (bad, good, fresh, unmatched, matched) = (
+        left(7, i64::MAX),
+        left(7, 1),
+        left(9, 1),
+        right(8),
+        right(7),
+    );
+    assert!(
+        e.apply(Epoch(0), &vec![(bad.clone(), 1)], &vec![(unmatched, 1)])
+            .unwrap()
+            .is_empty()
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(fresh.clone(), 1)],
+            &vec![(matched.clone(), 1)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(fresh, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(matched.clone(), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let delta = e
+        .apply(Epoch(1), &vec![(bad, -1), (good, 1)], &vec![(matched, 1)])
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    let rendered: std::collections::BTreeMap<_, _> = delta
+        .iter()
+        .map(|(row, w)| {
+            (
+                match row.values() {
+                    [Value::Null] => "NULL".to_owned(),
+                    [Value::Numeric(v)] => v.to_string(),
+                    _ => panic!("SUM"),
+                },
+                *w,
+            )
+        })
+        .collect();
+    assert_eq!(rendered.len(), delta.len());
+    assert_eq!(
+        rendered,
+        std::collections::BTreeMap::from([("NULL".into(), -1), ("2.00".into(), 1)])
     );
 }
