@@ -140,7 +140,10 @@ impl<'a> JoinAvgEngine<'a> {
             Node::Project { input, .. } => input.as_ref(),
             _ => plan,
         };
-        if !matches!(input.node(), Node::AvgDecimal { .. }) {
+        if !matches!(
+            input.node(),
+            Node::AvgDecimal { .. } | Node::OrderedAggregates { has_avg: true, .. }
+        ) {
             return Err(Error::UnsupportedPlan);
         }
         Ok(Self(JoinCountEngine::new_for_avg(plan, limits)?))
@@ -216,7 +219,8 @@ impl<'a> OrderedAvgEngine<'a> {
             _ => plan,
         };
         if !matches!(aggregate.node(), Node::OrderedAggregates { input, has_avg: true, .. }
-            if matches!(input.node(), Node::Source(_)))
+            if matches!(input.node(), Node::Source(_))
+                || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_))))
         {
             return Err(Error::UnsupportedPlan);
         }

@@ -225,7 +225,6 @@ fn ordered_avg_sql_weighted_group_projection_and_retry() {
         schema: &schema,
     }];
     for q in [
-        "SELECT COUNT(x), AVG(y) FROM t WHERE g>0",
         "SELECT COUNT(x), AVG(x) FROM t",
         "SELECT COUNT(x), AVG(y+1) FROM t",
         "SELECT COUNT(x), AVG(DISTINCT y) FROM t",

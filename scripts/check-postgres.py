@@ -1642,3 +1642,6 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-filtered-join
 
 # Original SQL direct ordered AVG and wrong-argument control.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-avg-sql-postgres.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL filtered ordered AVG and wrong-predicate control.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-avg-filter-sql-postgres.py')], cwd=root, check=True, env=os.environ)

@@ -220,7 +220,8 @@ fn avg_slot_output_limit_retries_and_fences() {
         data_type: LogicalType::Boolean,
     };
     assert!(Plan::filter(p.clone(), pred.clone()).is_err());
-    assert!(Plan::ordered_aggregates(Plan::filter(source, pred).unwrap(), vec![], slots).is_err());
+    let filtered =
+        Plan::ordered_aggregates(Plan::filter(source, pred).unwrap(), vec![], slots).unwrap();
     let limits = Limits {
         input_rows: 16,
         state_rows: 16,
@@ -235,6 +236,13 @@ fn avg_slot_output_limit_retries_and_fences() {
     )
     .unwrap();
     let null = Row::new(&schema, vec![Value::Null, Value::Null]).unwrap();
+    let mut filtered_limits = limits;
+    filtered_limits.output_rows = 2;
+    let mut filtered_engine = OrderedAvgEngine::new(&filtered, filtered_limits).unwrap();
+    let delta = filtered_engine
+        .apply(Epoch(0), RelationId(1), &vec![(yes.clone(), 1)])
+        .unwrap();
+    assert!(delta.iter().any(|(r, w)| w == 1 && matches!(r.values(), [Value::BigInt(0), Value::Numeric(v)] if v.to_string() == "1.00000000000000000000")));
     assert!(matches!(
         e.apply(Epoch(0), RelationId(1), &vec![(yes.clone(), 1)]),
         Err(Error::OutputLimit)

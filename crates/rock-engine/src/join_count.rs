@@ -49,6 +49,13 @@ impl<'a> JoinCountEngine<'a> {
             Node::Project { input, .. } => input.as_ref(),
             _ => plan,
         };
+        if matches!(
+            count_plan.node(),
+            Node::OrderedAggregates { has_avg: true, .. }
+        ) && !allow_avg
+        {
+            return Err(Error::UnsupportedPlan);
+        }
         let input = match count_plan.node() {
             Node::Count { input, .. }
             | Node::OrderedAggregates { input, .. }
@@ -70,6 +77,13 @@ impl<'a> JoinCountEngine<'a> {
                 count_plan.node(),
                 Node::SumDecimal { .. } | Node::OrderedAggregates { .. }
             ) && matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))
+        {
+            return Err(Error::UnsupportedPlan);
+        }
+        if matches!(
+            count_plan.node(),
+            Node::OrderedAggregates { has_avg: true, .. }
+        ) && !matches!(input.node(), Node::InnerJoin { .. })
         {
             return Err(Error::UnsupportedPlan);
         }
