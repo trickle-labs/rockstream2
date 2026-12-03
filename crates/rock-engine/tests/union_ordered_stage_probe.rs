@@ -108,6 +108,37 @@ fn wide_invisible_and_visible_union_and_canceling_physical_swap() {
         Err(Error::Overflow)
     );
     assert_eq!(e.epoch(), Epoch(0));
+    for (r, s) in [
+        (vec![(a.clone(), -1)], vec![]),
+        (vec![], vec![(a.clone(), -1)]),
+    ] {
+        assert_eq!(
+            e.apply_sources(Epoch(0), &[(RelationId(1), &r), (RelationId(2), &s)]),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
+    assert_eq!(
+        e.apply_sources(
+            Epoch(0),
+            &[
+                (RelationId(1), &vec![(a.clone(), i64::MAX - 1)]),
+                (RelationId(2), &vec![(a.clone(), 1)])
+            ]
+        )
+        .unwrap(),
+        &[(a.clone(), i64::MAX)]
+    );
+    assert_eq!(
+        e.apply_sources(
+            Epoch(1),
+            &[
+                (RelationId(1), &vec![(a.clone(), -(i64::MAX - 1))]),
+                (RelationId(2), &vec![(a.clone(), -1)])
+            ]
+        )
+        .unwrap(),
+        &[(a.clone(), -i64::MAX)]
+    );
     let mut e = Engine::new(&visible, bounds()).unwrap();
     let empty = vec![];
     assert_eq!(
@@ -146,7 +177,7 @@ fn wide_invisible_and_visible_union_and_canceling_physical_swap() {
 }
 
 #[test]
-fn canceling_transfer_is_consolidated_before_fallible_projection() {
+fn valid_transfer_cancels_after_projection() {
     let s = Schema::new(vec![field(1)]).unwrap();
     let r = Plan::source(RelationId(1), s.clone());
     let t = Plan::source(RelationId(2), s.clone());
