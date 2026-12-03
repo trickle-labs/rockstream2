@@ -443,7 +443,7 @@ fn equality_cast_work_limit_rejects_without_commit() {
 }
 
 #[test]
-fn cast_equality_on_repeated_union_stages_evaluates_once_per_output_row() {
+fn cast_equality_on_repeated_union_stages_matches_results_and_retries() {
     let source = DecimalType::new(4, 2).unwrap();
     let target = DecimalType::new(3, 1).unwrap();
     let schema = Schema::new(vec![Field {
@@ -566,6 +566,12 @@ fn cast_equality_filters_decimal_sum_with_raw_expected_total() {
         out.iter().cloned().collect::<BTreeMap<_, _>>(),
         BTreeMap::from([(old, -1), (expected.clone(), 1)])
     );
+    let observed = out.iter().find(|(_, weight)| *weight == 1).unwrap();
+    let [Value::Numeric(value)] = observed.0.values() else {
+        panic!("expected numeric SUM");
+    };
+    assert_eq!(value.scale(), 2);
+
     assert_eq!(
         evaluate(
             &plan,
@@ -582,5 +588,105 @@ fn cast_equality_filters_decimal_sum_with_raw_expected_total() {
     assert_eq!(
         engine.apply(Epoch(1), RelationId(1), &vec![(yes, -3)]),
         Err(Error::InvalidMultiplicity)
+    );
+}
+
+#[test]
+fn join_input_cast_equality_preserves_source_validation_and_retry() {
+    use rock_engine::JoinEngine;
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let left_schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "x".into(),
+            data_type: LogicalType::Decimal(source),
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let right_schema = Schema::new(vec![Field {
+        id: FieldId(3),
+        name: "k2".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let left = |n| {
+        Row::new(
+            &left_schema,
+            vec![
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(source, n).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let right = Row::new(&right_schema, vec![Value::BigInt(1)]).unwrap();
+    let filter = Expr::Equal(
+        Box::new(Expr::CastDecimal {
+            field: FieldId(2),
+            target,
+        }),
+        Box::new(Expr::Literal {
+            value: Value::Decimal(Decimal::new(target, 13).unwrap()),
+            data_type: LogicalType::Decimal(target),
+        }),
+    );
+    let p = Plan::inner_join(
+        Plan::filter(Plan::source(RelationId(1), left_schema.clone()), filter).unwrap(),
+        Plan::source(RelationId(2), right_schema),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let yes = left(125);
+    let no = left(124);
+    let bad = left(9995);
+    let joined = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(source, 125).unwrap()),
+            Value::BigInt(1),
+        ],
+    )
+    .unwrap();
+    let mut lim = limits();
+    lim.work = 100_000_000;
+    lim.bytes = 10_000_000;
+    let mut engine = JoinEngine::new(&p, lim).unwrap();
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(yes.clone(), 1), (no.clone(), 1)],
+                &vec![(right.clone(), 2)]
+            )
+            .unwrap(),
+        &vec![(joined.clone(), 2)]
+    );
+    assert_eq!(
+        engine.apply(
+            Epoch(1),
+            &vec![(bad.clone(), 1)],
+            &vec![(right.clone(), -3)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(bad, 1)], &vec![]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), &vec![(yes, -1), (no, -1)], &vec![(right, -1)])
+            .unwrap(),
+        &vec![(joined, -2)]
     );
 }
