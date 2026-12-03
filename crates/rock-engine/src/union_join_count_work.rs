@@ -172,15 +172,31 @@ fn true_join_fanout_increases_actual_work() {
                 )
                 .unwrap();
         }
-        let target = vec![(rr(&r, 10000, true), 1)];
+        let target_row = rr(&r, 10000, true);
+        let target = vec![(target_row.clone(), 1)];
+        let old = Row::new(p.schema(), vec![Value::BigInt((n * n) as i64)]).unwrap();
+        let new = Row::new(p.schema(), vec![Value::BigInt((n * n + n) as i64)]).unwrap();
         reset();
-        engine
-            .apply_sources(
-                Epoch(n as u64),
-                &[(RelationId(1), &target), (RelationId(2), &empty)],
-            )
-            .unwrap();
+        assert_eq!(
+            engine
+                .apply_sources(
+                    Epoch(n as u64),
+                    &[(RelationId(1), &target), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            &[(old.clone(), -1), (new.clone(), 1)]
+        );
         measured.push((snapshot().matches, engine.last_work));
+        let drain = vec![(target_row, -1)];
+        assert_eq!(
+            engine
+                .apply_sources(
+                    Epoch(n as u64 + 1),
+                    &[(RelationId(1), &drain), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            &[(new, -1), (old, 1)]
+        );
     }
     assert!(measured[0].0 < measured[1].0 && measured[1].0 < measured[2].0);
     assert!(measured[0].1 < measured[1].1 && measured[1].1 < measured[2].1);

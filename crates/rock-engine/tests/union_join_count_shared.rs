@@ -556,3 +556,203 @@ fn fixed_public_limits_reject_and_retry_after_seeded_state() {
         eprintln!("fixed resource kind {kind}: {lo}");
     }
 }
+
+#[test]
+fn named_source_validation_is_atomic_and_computed_keys_remain_fenced() {
+    let (r, s) = (schema(true), schema(true));
+    let p = plan(&r, &s, false, true, None, true);
+    let mut e = JoinCountEngine::new(&p, bounds()).unwrap();
+    let (a, b) = (
+        vec![(row(&r, 1, Some(1)), 1)],
+        vec![(row(&s, 2, Some(1)), 1)],
+    );
+    assert_eq!(
+        e.apply_sources(
+            rock_core::Epoch(0),
+            &[(RelationId(1), &a), (RelationId(1), &a)]
+        ),
+        Err(Error::WrongSource)
+    );
+    assert_eq!(e.epoch(), rock_core::Epoch(0));
+    assert!(e.output().is_empty());
+    let wrong_schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::Boolean,
+        nullable: false,
+    }])
+    .unwrap();
+    let malformed = vec![(
+        Row::new(&wrong_schema, vec![Value::Boolean(true)]).unwrap(),
+        0,
+    )];
+    assert!(matches!(
+        e.apply_sources(
+            rock_core::Epoch(0),
+            &[(RelationId(1), &a), (RelationId(2), &malformed)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), rock_core::Epoch(0));
+    assert!(
+        !e.apply_sources(
+            rock_core::Epoch(0),
+            &[(RelationId(1), &a), (RelationId(2), &b)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    let computed = Plan::project(
+        Plan::source(RelationId(1), r.clone()),
+        vec![
+            Projection {
+                id: FieldId(11),
+                name: "k".into(),
+                expr: Expr::Add(
+                    Box::new(Expr::Column(FieldId(1))),
+                    Box::new(Expr::Literal {
+                        value: Value::BigInt(1),
+                        data_type: LogicalType::BigInt,
+                    }),
+                ),
+            },
+            Projection {
+                id: FieldId(12),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+        ],
+    )
+    .unwrap();
+    let other = role(2, &s, 21, 22);
+    let right = role(1, &r, 31, 32);
+    let joined = Plan::inner_join(
+        Plan::union_all(computed, other).unwrap(),
+        right,
+        vec![(FieldId(11), FieldId(31))],
+    )
+    .unwrap();
+    let count = Plan::count(joined, vec![], None, FieldId(40), "n".into()).unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&count, bounds()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn numeric_physical_source_remains_fenced_even_when_projected_out() {
+    let numeric = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let plain = Schema::new(vec![Field {
+        id: FieldId(3),
+        name: "k".into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    }])
+    .unwrap();
+    let project_key = |source: Plan, from, to| {
+        Plan::project(
+            source,
+            vec![Projection {
+                id: FieldId(to),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(from)),
+            }],
+        )
+        .unwrap()
+    };
+    let left = project_key(Plan::source(RelationId(1), numeric), 1, 11);
+    let other = project_key(Plan::source(RelationId(2), plain.clone()), 3, 21);
+    let right = project_key(Plan::source(RelationId(2), plain), 3, 31);
+    let joined = Plan::inner_join(
+        Plan::union_all(left, other).unwrap(),
+        right,
+        vec![(FieldId(11), FieldId(31))],
+    )
+    .unwrap();
+    let p = Plan::count(joined, vec![], None, FieldId(40), "n".into()).unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&p, bounds()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn invalid_other_source_precedes_fallible_count_argument_and_retry() {
+    let (r, s) = (schema(true), schema(true));
+    let expr = Expr::Add(
+        Box::new(Expr::Column(FieldId(12))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let p = plan(&r, &s, true, false, Some(expr), false);
+    let mut e = JoinCountEngine::new(&p, bounds()).unwrap();
+    let bad = vec![(row(&r, 1, Some(i64::MAX)), 1)];
+    let other = row(&s, 1, Some(1));
+    let invalid = vec![(other.clone(), -1)];
+    assert_eq!(
+        e.apply_sources(
+            rock_core::Epoch(0),
+            &[(RelationId(1), &bad), (RelationId(2), &invalid)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    let wrong_schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "wrong".into(),
+        data_type: LogicalType::Boolean,
+        nullable: false,
+    }])
+    .unwrap();
+    let malformed = vec![(
+        Row::new(&wrong_schema, vec![Value::Boolean(true)]).unwrap(),
+        0,
+    )];
+    assert!(matches!(
+        e.apply_sources(
+            rock_core::Epoch(0),
+            &[(RelationId(1), &bad), (RelationId(2), &malformed)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    let valid = vec![(other, 1)];
+    assert_eq!(
+        e.apply_sources(
+            rock_core::Epoch(0),
+            &[(RelationId(1), &bad), (RelationId(2), &valid)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), rock_core::Epoch(0));
+    assert_eq!(
+        e.output(),
+        out(&p, false, 0).into_iter().collect::<Vec<_>>()
+    );
+    let good = vec![(row(&r, 1, Some(1)), 1)];
+    let mut bag = out(&p, false, 0);
+    add(
+        &mut bag,
+        e.apply_sources(
+            rock_core::Epoch(0),
+            &[(RelationId(1), &good), (RelationId(2), &valid)],
+        )
+        .unwrap(),
+    );
+    assert_eq!(bag, out(&p, false, 2));
+}
