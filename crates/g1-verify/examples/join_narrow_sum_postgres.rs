@@ -45,6 +45,18 @@ fn cuts(ty: LogicalType, minimum: i64, maximum: i64) -> Vec<String> {
         },
     ];
     let plans: Vec<_> = SQL.iter().map(|q| bind_join(q, &rel).unwrap()).collect();
+    assert_eq!(
+        plans[0].schema().fields().last().unwrap().data_type,
+        LogicalType::BigInt
+    );
+    assert_eq!(
+        plans[1].schema().fields().last().unwrap().data_type,
+        LogicalType::BigInt
+    );
+    assert_eq!(
+        plans[2].schema().fields().last().unwrap().data_type,
+        LogicalType::Numeric
+    );
     let lim = Limits {
         input_rows: 32,
         state_rows: 256,

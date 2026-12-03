@@ -1,7 +1,9 @@
-//! Bounded signed coefficient for distinct-direct-source joined DECIMAL SUM.
+//! Bounded signed coefficient for distinct-direct-source joined integer/DECIMAL SUM.
 //!
 //! Each source has at most usize::MAX rows of weight at most i64::MAX.
-//! A retained absolute coefficient is below 2^381. Each epoch has at most
+//! SMALLINT and INTEGER retained sums are below 2^269 and 2^285; their
+//! old-plus-prefix bounds are below 2^270 and 2^286.
+//! A DECIMAL retained absolute coefficient is below 2^381. Each epoch has at most
 //! usize::MAX pair terms, each below 2^126 times a coefficient below 2^127,
 //! so any old-plus-prefix is below 2^382. This proof excludes lossy roles,
 //! UNION, nested joins, and coefficients outside DECIMAL's bound.

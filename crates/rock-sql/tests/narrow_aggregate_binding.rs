@@ -45,8 +45,6 @@ fn narrow_aggregate_computed_and_join_avg_arguments_stay_unsupported() {
         ];
         let sum = bind_join("SELECT SUM(a.v) FROM l a JOIN r b ON a.v = b.v", &relations).unwrap();
         assert_eq!(sum.schema().fields()[0].data_type, LogicalType::BigInt);
-        for sql in ["SELECT AVG(a.v) FROM l a JOIN r b ON a.v = b.v"] {
-            assert!(bind_join(sql, &relations).is_err(), "{sql}");
-        }
+        assert!(bind_join("SELECT AVG(a.v) FROM l a JOIN r b ON a.v = b.v", &relations).is_err());
     }
 }
