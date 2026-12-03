@@ -172,19 +172,28 @@ pub(super) fn commit_results(result: &mut BTreeMap<Row, Stored>, changes: Vec<Pr
     }
 }
 
+pub(super) enum EpochInputs {
+    Direct {
+        left: Vec<Prepared>,
+        right: Vec<Prepared>,
+        physical_left: Option<Pending>,
+        physical_right: Option<Pending>,
+    },
+    Roles {
+        physical: Vec<Pending>,
+        roles: Vec<Pending>,
+    },
+}
 pub(super) struct JoinEpoch {
-    left: Vec<Prepared>,
-    right: Vec<Prepared>,
-    physical_left: Option<Pending>,
-    physical_right: Option<Pending>,
-    result: Vec<PreparedResult>,
-    state_rows: usize,
+    pub(super) inputs: EpochInputs,
+    pub(super) result: Vec<PreparedResult>,
+    pub(super) state_rows: usize,
     pub(super) peak_rows: usize,
-    state_bytes: usize,
+    pub(super) state_bytes: usize,
     pub(super) output: Vec<(Row, i64)>,
     pub(super) reducer_delta: Vec<Change>,
-    output_bytes: usize,
-    next: Epoch,
+    pub(super) output_bytes: usize,
+    pub(super) next: Epoch,
 }
 
 /// A direct-source join with optional projection/filter above it. Both inputs and the returned delta belong to one cut.
@@ -732,10 +741,12 @@ impl<'a> JoinEngine<'a> {
                 )?;
             }
             return Ok(JoinEpoch {
-                left: l,
-                right: prepared_right,
-                physical_left,
-                physical_right,
+                inputs: EpochInputs::Direct {
+                    left: l,
+                    right: prepared_right,
+                    physical_left,
+                    physical_right,
+                },
                 result: Vec::new(),
                 state_rows,
                 peak_rows,
@@ -834,10 +845,12 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::StateLimit);
         }
         Ok(JoinEpoch {
-            left: l,
-            right: prepared_right,
-            physical_left,
-            physical_right,
+            inputs: EpochInputs::Direct {
+                left: l,
+                right: prepared_right,
+                physical_left,
+                physical_right,
+            },
             result: prepared_result,
             state_rows,
             peak_rows,
@@ -850,10 +863,7 @@ impl<'a> JoinEngine<'a> {
     }
     pub(super) fn commit_epoch(&mut self, prepared: JoinEpoch) {
         let JoinEpoch {
-            left: l,
-            right: r,
-            physical_left,
-            physical_right,
+            inputs,
             result: prepared_result,
             state_rows,
             state_bytes,
@@ -862,6 +872,15 @@ impl<'a> JoinEngine<'a> {
             next: next_epoch,
             ..
         } = prepared;
+        let EpochInputs::Direct {
+            left: l,
+            right: r,
+            physical_left,
+            physical_right,
+        } = inputs
+        else {
+            unreachable!("direct join owns direct input roles");
+        };
         if let Some(pending) = physical_left {
             self.physical_left.commit(pending);
         }

@@ -1,5 +1,5 @@
 //! Indexed physical preimages and role indexes for a UNION feeding a join.
-use crate::join::{self, PreparedResult, RESULT_NODE, Store, Stored};
+use crate::join::{self, EpochInputs, JoinEpoch, PreparedResult, RESULT_NODE, Store, Stored};
 use crate::{Budget, Change, Error, Limits, inspect_linear_source, sort_changes};
 use arrow_buffer::i256;
 use rock_algebra::{Node, Plan};
@@ -173,6 +173,25 @@ impl<'a> UnionJoinEngine<'a> {
         epoch: Epoch,
         batches: &[(RelationId, &Vec<(Row, i64)>)],
     ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let prepared = self.prepare_sources(epoch, batches, &mut budget)?;
+        #[cfg(test)]
+        {
+            self.last_work = self.limits.work - budget.remaining_work;
+            self.last_bytes = self.limits.bytes - budget.remaining_bytes;
+        }
+        self.commit_sources(prepared);
+        Ok(&self.output)
+    }
+    fn prepare_sources(
+        &self,
+        epoch: Epoch,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+        budget: &mut Budget,
+    ) -> Result<JoinEpoch, Error> {
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
@@ -196,10 +215,6 @@ impl<'a> UnionJoinEngine<'a> {
         }
         let mut ordered: Vec<&Vec<(Row, i64)>> = Vec::new();
         // At most two caller-owned batch references; backing is admitted below.
-        let mut budget = Budget {
-            remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
-        };
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.result_bytes)?;
         budget.bytes(self.output_bytes)?;
@@ -244,7 +259,7 @@ impl<'a> UnionJoinEngine<'a> {
             physical.push(
                 source
                     .store
-                    .prepare(batch, source.schema, &[], None, &mut budget)?,
+                    .prepare(batch, source.schema, &[], None, budget)?,
             );
         }
         let mut role_pending = Vec::new();
@@ -253,13 +268,13 @@ impl<'a> UnionJoinEngine<'a> {
             let source = &self.sources[role.source];
             let source_pending = &physical[role.source];
             // Evaluate unmatched changes before preparing this role.
-            let eligible = join::eligible_changes(source_pending, role.plan, &mut budget)?;
+            let eligible = join::eligible_changes(source_pending, role.plan, budget)?;
             role_pending.push(role.store.prepare(
                 &eligible,
                 source.schema,
                 &role.keys,
                 Some(role.plan),
-                &mut budget,
+                budget,
             )?);
         }
         let mut peak = self.result.len();
@@ -278,7 +293,7 @@ impl<'a> UnionJoinEngine<'a> {
                 &role_pending[2].items,
                 &left_role.store.entries,
                 &right_role.store.entries,
-                &mut budget,
+                budget,
                 |p, other, counts, left_change, budget| {
                     join::emit_role_pair::<true>(
                         self.plan,
@@ -298,7 +313,7 @@ impl<'a> UnionJoinEngine<'a> {
         }
         // Each raw pair term is at most M². A checked Vec can hold at most
         // usize::MAX terms, so signed prefixes fit i256 (<2^190 on <=64-bit).
-        sort_changes(&mut changes, &mut budget, false)?;
+        sort_changes(&mut changes, budget, false)?;
         let mut result_changes = Vec::new();
         budget.reserve(&mut result_changes, changes.len())?;
         let mut output = Vec::new();
@@ -310,7 +325,7 @@ impl<'a> UnionJoinEngine<'a> {
             let row = first.row;
             let mut weight = i256::from(first.weight);
             while let Some(other) = iter.peek() {
-                join::charge_result_probe(&mut budget, &row)?;
+                join::charge_result_probe(budget, &row)?;
                 if other.row != row {
                     break;
                 }
@@ -323,7 +338,7 @@ impl<'a> UnionJoinEngine<'a> {
             if weight == i256::ZERO {
                 continue;
             }
-            join::charge_result_probe(&mut budget, &row)?;
+            join::charge_result_probe(budget, &row)?;
             let stored = self.result.get(&row);
             let old = stored.map_or(0, |s| s.count);
             let new = i256::from(old).checked_add(weight).ok_or(Error::Overflow)?;
@@ -354,7 +369,7 @@ impl<'a> UnionJoinEngine<'a> {
                 }
                 charge
             };
-            join::charge_result_probe(&mut budget, &row)?;
+            join::charge_result_probe(budget, &row)?;
             let output_row = budget.copy_row(&row)?;
             output_bytes = output_bytes
                 .checked_add(output_row.allocated_bytes().ok_or(Error::ByteLimit)?)
@@ -373,24 +388,45 @@ impl<'a> UnionJoinEngine<'a> {
         if peak > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
-        #[cfg(test)]
-        {
-            self.last_work = self.limits.work - budget.remaining_work;
-            self.last_bytes = self.limits.bytes - budget.remaining_bytes;
-        }
-        // All fallible preparation and peak admission completes before publication.
+        Ok(JoinEpoch {
+            inputs: EpochInputs::Roles {
+                physical,
+                roles: role_pending,
+            },
+            result: result_changes,
+            state_rows: 0,
+            peak_rows: peak,
+            state_bytes: result_bytes,
+            output,
+            reducer_delta: Vec::new(),
+            output_bytes,
+            next,
+        })
+    }
+    fn commit_sources(&mut self, prepared: JoinEpoch) {
+        let JoinEpoch {
+            inputs,
+            result,
+            state_bytes,
+            output,
+            output_bytes,
+            next,
+            ..
+        } = prepared;
+        let EpochInputs::Roles { physical, roles } = inputs else {
+            unreachable!("role join owns role inputs")
+        };
         for (source, pending) in self.sources.iter_mut().zip(physical) {
             source.store.commit(pending);
         }
-        for (role, pending) in self.roles.iter_mut().zip(role_pending) {
+        for (role, pending) in self.roles.iter_mut().zip(roles) {
             role.store.commit(pending);
         }
-        join::commit_results(&mut self.result, result_changes);
-        self.result_bytes = result_bytes;
+        join::commit_results(&mut self.result, result);
+        self.result_bytes = state_bytes;
         self.output = output;
         self.output_bytes = output_bytes;
         self.epoch = next;
-        Ok(&self.output)
     }
 }
 
