@@ -262,3 +262,255 @@ fn projection_and_filter_order() {
         JoinCountEngine::new(&after, limits()).expect("constructor filter before fallible project");
     assert!(e.apply(Epoch(0), &l, &r).unwrap().is_empty());
 }
+
+#[test]
+fn numeric_intermediate_schema_rejected_even_if_projected_away() {
+    let n = Plan::project(
+        join(),
+        vec![Projection {
+            id: FieldId(30),
+            name: "n".into(),
+            expr: Expr::Literal {
+                value: Value::Null,
+                data_type: LogicalType::Numeric,
+            },
+        }],
+    )
+    .unwrap();
+    let p = Plan::project(
+        n,
+        vec![Projection {
+            id: FieldId(31),
+            name: "v".into(),
+            expr: Expr::Literal {
+                value: Value::BigInt(1),
+                data_type: LogicalType::BigInt,
+            },
+        }],
+    )
+    .unwrap();
+    let p = Plan::count(p, vec![], None, FieldId(32), "n".into()).unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
+fn fixed_decimal_and_binary_text_stages_collapse_and_retract() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let t = DecimalType::new(8, 2).unwrap();
+    let ls = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "text".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let rs = Schema::new(vec![
+        Field {
+            id: FieldId(3),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(4),
+            name: "d".into(),
+            data_type: LogicalType::Decimal(t),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let j = Plan::inner_join(
+        Plan::source(RelationId(1), ls.clone()),
+        Plan::source(RelationId(2), rs.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let stage = Plan::project(
+        j,
+        vec![
+            Projection {
+                id: FieldId(10),
+                name: "text".into(),
+                expr: col(2),
+            },
+            Projection {
+                id: FieldId(11),
+                name: "d".into(),
+                expr: col(4),
+            },
+        ],
+    )
+    .unwrap();
+    let p = Plan::count(
+        stage,
+        vec![FieldId(10)],
+        Some(col(11)),
+        FieldId(12),
+        "n".into(),
+    )
+    .unwrap();
+    let l = Row::new(&ls, vec![Value::BigInt(1), Value::Text("ø".into())]).unwrap();
+    let r = Row::new(
+        &rs,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(t, 123).unwrap()),
+        ],
+    )
+    .unwrap();
+    let null = Row::new(&rs, vec![Value::BigInt(1), Value::Null]).unwrap();
+    let expected = Row::new(p.schema(), vec![Value::Text("ø".into()), Value::BigInt(2)]).unwrap();
+    assert_eq!(
+        eval(
+            &p,
+            vec![(l.clone(), 2)],
+            vec![(r.clone(), 1), (null.clone(), 1)]
+        ),
+        Ok(BTreeMap::from([(expected.clone(), 1)]))
+    );
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(l.clone(), 2)],
+            &vec![(r.clone(), 1), (null, 1)]
+        )
+        .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l, -2)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
+}
+
+#[test]
+fn lossy_input_preimages_feed_ordered_project_without_narrowing() {
+    let (ls, rs) = (schema(1), schema(3));
+    let m = i64::MAX;
+    let physical = Plan::source(RelationId(1), ls.clone());
+    let lossy = Plan::project(
+        physical,
+        vec![Projection {
+            id: FieldId(1),
+            name: "k".into(),
+            expr: col(1),
+        }],
+    )
+    .unwrap();
+    let joined = Plan::inner_join(
+        lossy,
+        Plan::source(RelationId(2), rs.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let stage = project(joined, col(4));
+    let p = count(stage.clone(), true, Some(col(12)));
+    let star = count(stage, true, None);
+    let left: Vec<_> = (1..=3).map(|v| (row(&ls, 1, Some(v)), m)).collect();
+    let right = vec![(row(&rs, 1, None), m)];
+    let expected = out(&p, Some(1), 0);
+    assert_eq!(
+        eval(&p, left.clone(), right.clone()),
+        Ok(BTreeMap::from([(expected.clone(), 1)]))
+    );
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &left, &right).unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert!(
+        e.apply(Epoch(1), &vec![(left[0].0.clone(), -m)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(left[0].0.clone(), -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert!(
+        e.apply(Epoch(2), &vec![], &vec![(right[0].0.clone(), -m)])
+            .unwrap()
+            .iter()
+            .any(|(r, w)| r == &expected && *w == -1)
+    );
+    let mut overflow = JoinCountEngine::new(&star, limits()).unwrap();
+    assert_eq!(
+        overflow.apply(Epoch(0), &left, &right),
+        Err(Error::Overflow)
+    );
+    assert_eq!(overflow.epoch(), Epoch(0));
+}
+
+#[test]
+fn self_aliases_share_one_physical_batch_through_postjoin_project() {
+    let s = schema(1);
+    let source = Plan::source(RelationId(1), s.clone());
+    let right = Plan::project(
+        source.clone(),
+        vec![
+            Projection {
+                id: FieldId(3),
+                name: "k".into(),
+                expr: col(1),
+            },
+            Projection {
+                id: FieldId(4),
+                name: "v".into(),
+                expr: col(2),
+            },
+        ],
+    )
+    .unwrap();
+    let j = Plan::inner_join(source, right, vec![(FieldId(1), FieldId(3))]).unwrap();
+    let p = count(project(j, col(4)), true, Some(col(12)));
+    let a = row(&s, 1, Some(1));
+    let b = row(&s, 1, Some(2));
+    let expected = BTreeMap::from([(out(&p, Some(1), 4), 1)]);
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![(a.clone(), 1), (b.clone(), 1)])]),
+            refs()
+        ),
+        Ok(expected.clone())
+    );
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    add(
+        &mut bag,
+        e.apply_self(Epoch(0), &vec![(a.clone(), 1), (b, 1)])
+            .unwrap(),
+    );
+    assert_eq!(bag, expected);
+    add(&mut bag, e.apply_self(Epoch(1), &vec![(a, -1)]).unwrap());
+    assert_eq!(bag, BTreeMap::from([(out(&p, Some(1), 1), 1)]));
+}
+
+#[test]
+fn staged_union_role_owner_remains_fenced() {
+    let l = Plan::source(RelationId(1), schema(1));
+    let u = Plan::union_all(l.clone(), l).unwrap();
+    let j = Plan::inner_join(
+        u,
+        Plan::source(RelationId(2), schema(3)),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let p = count(project(j, col(4)), true, Some(col(12)));
+    assert!(matches!(
+        JoinCountEngine::new(&p, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}

@@ -25,6 +25,7 @@ pub struct JoinCountEngine<'a> {
     join: JoinEngine<'a>,
     count: CountEngine<'a>,
     input: &'a Plan,
+    staged: bool,
     limits: Limits,
     #[cfg(test)]
     last_work: usize,
@@ -83,12 +84,47 @@ impl<'a> JoinCountEngine<'a> {
             remaining_work = validation.remaining_work;
         }
         let mut underlying = input.as_ref();
+        let mut staged = false;
         loop {
             remaining_work = remaining_work.checked_sub(1).ok_or(Error::WorkLimit)?;
             match underlying.node() {
                 Node::Filter { input, .. } => underlying = input,
+                Node::Project { input, .. } => {
+                    staged = true;
+                    underlying = input;
+                }
                 Node::InnerJoin { .. } => break,
                 _ => return Err(Error::UnsupportedPlan),
+            }
+        }
+        if staged {
+            if role_join {
+                return Err(Error::UnsupportedPlan);
+            }
+            let mut node = input.as_ref();
+            loop {
+                remaining_work = remaining_work
+                    .checked_sub(
+                        node.schema()
+                            .fields()
+                            .len()
+                            .checked_add(1)
+                            .ok_or(Error::WorkLimit)?,
+                    )
+                    .ok_or(Error::WorkLimit)?;
+                if node
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|field| field.data_type == rock_core::LogicalType::Numeric)
+                {
+                    return Err(Error::UnsupportedPlan);
+                }
+                match node.node() {
+                    Node::Filter { input, .. } | Node::Project { input, .. } => node = input,
+                    Node::InnerJoin { .. } => break,
+                    _ => unreachable!("admitted ordered stages"),
+                }
             }
         }
         let count_limits = Limits {
@@ -104,6 +140,7 @@ impl<'a> JoinCountEngine<'a> {
             join,
             count,
             input,
+            staged,
             limits,
             #[cfg(test)]
             last_work: 0,
@@ -171,13 +208,25 @@ impl<'a> JoinCountEngine<'a> {
     fn finish_epoch(
         &mut self,
         epoch: Epoch,
-        joined: crate::join::JoinEpoch,
+        mut joined: crate::join::JoinEpoch,
         budget: &mut Budget,
     ) -> Result<&[(Row, i64)], Error> {
+        if self.staged {
+            joined.reducer_delta = crate::ordered_stages::apply(
+                self.input,
+                std::mem::take(&mut joined.reducer_delta),
+                budget,
+            )?;
+        }
+        let reducer_input = if self.staged {
+            self.join.join
+        } else {
+            self.input
+        };
         let counted = self.count.prepare_contribution_epoch(
             epoch,
             &joined.reducer_delta,
-            self.input,
+            reducer_input,
             budget,
         )?;
         if joined
