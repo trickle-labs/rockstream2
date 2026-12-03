@@ -453,3 +453,185 @@ fn joined_count_expression_and_avg_share_representation_and_retry() {
         matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(1),Value::Numeric(v)] if v.scale()==20&&v.to_string()=="1.00000000000000000000")
     );
 }
+
+#[test]
+fn count_expression_and_avg_share_filtered_join_epoch() {
+    use rock_algebra::evaluate_avg_representations;
+    use rock_engine::{AvgChanges, AvgRow, JoinAvgEngine};
+    let d = DecimalType::new(8, 0).unwrap();
+    let f = |id, name: &str, t| Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: t,
+        nullable: true,
+    };
+    let l = Schema::new(vec![
+        f(1, "id", LogicalType::BigInt),
+        f(2, "enabled", LogicalType::Boolean),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        f(1, "id", LogicalType::BigInt),
+        f(2, "score", LogicalType::BigInt),
+        f(3, "amount", LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "o",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let p = bind_join(
+        "SELECT COUNT(o.score+1), AVG(o.amount) FROM l JOIN o ON l.id=o.id WHERE l.enabled",
+        &rel,
+    )
+    .unwrap();
+    let lim = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 16,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let refs = ReferenceLimits {
+        rows: 1000,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let left = |k, v| Row::new(&l, vec![Value::BigInt(k), v]).unwrap();
+    let right = |k, score, n| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(k),
+                score,
+                Value::Decimal(Decimal::new(d, n).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let yes = left(1, Value::Boolean(true));
+    let no = left(2, Value::Boolean(false));
+    let unknown = left(3, Value::Null);
+    let a = right(1, Value::BigInt(2), 1);
+    let b = right(1, Value::Null, 2);
+    let masked = right(2, Value::BigInt(i64::MAX), 9);
+    let null_masked = right(3, Value::BigInt(i64::MAX), 9);
+    let unmatched = right(4, Value::BigInt(i64::MAX), 9);
+    let ls = vec![(yes.clone(), 1), (no.clone(), 1), (unknown.clone(), 1)];
+    let rs = vec![
+        (a.clone(), 1),
+        (b.clone(), 1),
+        (masked.clone(), 1),
+        (null_masked.clone(), 1),
+        (unmatched.clone(), 1),
+    ];
+    fn add(bag: &mut BTreeMap<AvgRow, i64>, d: AvgChanges<'_>) {
+        for (r, w) in d.iter() {
+            *bag.entry(r.to_owned()).or_default() += w
+        }
+        bag.retain(|_, w| *w != 0)
+    }
+    let render = |bag: &BTreeMap<AvgRow, i64>| {
+        bag.iter()
+            .map(|(r, w)| {
+                let [Value::BigInt(c), value] = r.values() else {
+                    panic!()
+                };
+                let v = match value {
+                    Value::Null => "NULL".to_owned(),
+                    Value::Numeric(n) => n.to_string(),
+                    _ => panic!(),
+                };
+                ((*c, v), *w)
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+    let mut bag = BTreeMap::new();
+    add(&mut bag, e.output());
+    assert_eq!(render(&bag), BTreeMap::from([((0, "NULL".into()), 1)]));
+    let delta = e.apply(Epoch(0), &ls, &rs).unwrap();
+    assert_eq!(delta.len(), 2);
+    add(&mut bag, delta);
+    assert_eq!(
+        render(&bag),
+        BTreeMap::from([((1, "1.5000000000000000".into()), 1)])
+    );
+    let refbag = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), ls.clone()), (RelationId(2), rs.clone())]),
+        refs,
+    )
+    .unwrap();
+    assert_eq!(refbag.len(), 1);
+    let (rr, w) = refbag.first_key_value().unwrap();
+    assert_eq!(*w, 1);
+    assert!(
+        matches!(rr.values(),[Value::BigInt(1),Value::Numeric(v)] if v.scale()==16 && v.to_string()=="1.5000000000000000")
+    );
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(no.clone(), -2)], &vec![(b.clone(), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    let delta = e
+        .apply(Epoch(1), &vec![(no.clone(), -1)], &vec![(b.clone(), -1)])
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    add(&mut bag, delta);
+    assert_eq!(
+        render(&bag),
+        BTreeMap::from([((1, "1.00000000000000000000".into()), 1)])
+    );
+    let refbag = evaluate_avg_representations(
+        &p,
+        &Sources::from([
+            (RelationId(1), vec![(yes.clone(), 1), (unknown.clone(), 1)]),
+            (
+                RelationId(2),
+                vec![
+                    (a.clone(), 1),
+                    (masked.clone(), 1),
+                    (null_masked.clone(), 1),
+                    (unmatched.clone(), 1),
+                ],
+            ),
+        ]),
+        refs,
+    )
+    .unwrap();
+    assert_eq!(refbag.len(), 1);
+    assert!(
+        matches!(refbag.first_key_value().unwrap().0.values(),[Value::BigInt(1),Value::Numeric(v)] if v.scale()==20 && v.to_string()=="1.00000000000000000000")
+    );
+    add(
+        &mut bag,
+        e.apply(
+            Epoch(2),
+            &vec![(yes, -1), (unknown, -1)],
+            &vec![(a, -1), (masked, -1), (null_masked, -1), (unmatched, -1)],
+        )
+        .unwrap(),
+    );
+    assert_eq!(render(&bag), BTreeMap::from([((0, "NULL".into()), 1)]));
+}
