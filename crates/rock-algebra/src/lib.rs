@@ -1658,7 +1658,7 @@ fn evaluate_join_sum(
     Ok((grouped, scale))
 }
 
-/// Evaluate direct BIGINT AVG and column-only projection chains without losing
+/// Evaluate direct BIGINT/DECIMAL AVG and column-only projection chains without losing
 /// distinct NUMERIC display scales. Other shapes fail closed.
 pub fn evaluate_avg_representations(
     plan: &Plan,
@@ -1668,7 +1668,7 @@ pub fn evaluate_avg_representations(
     evaluate_representations_inner(plan, sources, limits, false)
 }
 
-/// Evaluate source, filter, column-only projection and direct BIGINT AVG plans
+/// Evaluate source, filter, column-only projection and direct BIGINT/DECIMAL AVG plans
 /// without discarding distinct NUMERIC representations.
 pub fn evaluate_representations(
     plan: &Plan,
@@ -1736,8 +1736,10 @@ fn evaluate_representations_inner(
                 }
                 Ok(output)
             }
-            Node::AvgBigInt { .. } => {
-                let rows = evaluate_node(plan, sources, budget, depth + 1)?;
+            Node::AvgBigInt { .. } | Node::AvgDecimal { .. } => {
+                // The aggregate output still includes its group keys here, so
+                // scale-distinct values have not been collapsed by projection.
+                let rows = evaluate_node_boundary(plan, sources, budget, depth + 1, true)?;
                 let mut output = BTreeMap::new();
                 for (row, count) in rows {
                     let bytes = budget.row_bytes(&row)?;
@@ -1808,13 +1810,23 @@ fn evaluate_node(
     budget: &mut Budget,
     depth: usize,
 ) -> Result<SnapshotBag, EvaluationError> {
+    evaluate_node_boundary(plan, sources, budget, depth, false)
+}
+
+fn evaluate_node_boundary(
+    plan: &Plan,
+    sources: &Sources,
+    budget: &mut Budget,
+    depth: usize,
+    representation_boundary: bool,
+) -> Result<SnapshotBag, EvaluationError> {
     if depth >= 128 {
         return Err(EvaluationError::WorkLimit);
     }
     budget.work(1)?;
     // A Bag compares NUMERIC by value, so an outer operation can collapse
     // equal AVG values whose display scales differ.
-    if depth != 0 && matches!(plan.node, Node::AvgDecimal { .. }) {
+    if depth != 0 && !representation_boundary && matches!(plan.node, Node::AvgDecimal { .. }) {
         return Err(EvaluationError::UnsupportedPlan);
     }
     match &plan.node {

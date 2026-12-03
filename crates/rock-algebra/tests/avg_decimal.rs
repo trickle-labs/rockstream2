@@ -298,12 +298,16 @@ fn equal_averages_with_different_scales_cannot_be_projected_into_a_bag() {
         .collect();
     assert_eq!(actual, ["1.00010000000000000000", "1.0001000000000000"]);
     assert_eq!(
-        rock_algebra::evaluate_avg_representations(&aggregate, &src, limits()),
-        Err(EvaluationError::UnsupportedRepresentationPlan)
+        rock_algebra::evaluate_avg_representations(&aggregate, &src, limits())
+            .unwrap()
+            .len(),
+        2
     );
     assert_eq!(
-        rock_algebra::evaluate_representations(&aggregate, &src, limits()),
-        Err(EvaluationError::UnsupportedRepresentationPlan)
+        rock_algebra::evaluate_representations(&aggregate, &src, limits())
+            .unwrap()
+            .len(),
+        2
     );
     let projected = Plan::project(
         aggregate,
@@ -319,11 +323,133 @@ fn equal_averages_with_different_scales_cannot_be_projected_into_a_bag() {
         Err(EvaluationError::UnsupportedPlan)
     );
     assert_eq!(
-        rock_algebra::evaluate_avg_representations(&projected, &src, limits()),
-        Err(EvaluationError::UnsupportedRepresentationPlan)
+        rock_algebra::evaluate_avg_representations(&projected, &src, limits())
+            .unwrap()
+            .len(),
+        2
     );
     assert_eq!(
-        rock_algebra::evaluate_representations(&projected, &src, limits()),
-        Err(EvaluationError::UnsupportedRepresentationPlan)
+        rock_algebra::evaluate_representations(&projected, &src, limits())
+            .unwrap()
+            .len(),
+        2
     );
+}
+
+#[test]
+fn representation_aware_decimal_avg_preserves_projected_scales_and_empty_groups() {
+    use rock_algebra::{Expr, Projection, evaluate_avg_representations, evaluate_representations};
+    let ty = DecimalType::new(1, 0).unwrap();
+    let avg = plan(ty, true);
+    let projected = Plan::project(
+        avg,
+        vec![Projection {
+            id: FieldId(4),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    let k = 99_999_999;
+    let sources = Sources::from([(
+        RelationId(1),
+        vec![
+            (row(ty, 1, Some(1)), 9999),
+            (row(ty, 1, Some(2)), 1),
+            (row(ty, 2, Some(1)), 9999 * k),
+            (row(ty, 2, Some(2)), k),
+        ],
+    )]);
+    let observed = |rows: std::collections::BTreeMap<rock_algebra::RepresentationRow, i64>| {
+        rows.iter()
+            .map(|(r, w)| {
+                let [Value::Numeric(n)] = r.values() else {
+                    panic!("numeric AVG")
+                };
+                ((n.to_string(), n.scale()), *w)
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let expected = std::collections::BTreeMap::from([
+        (("1.0001000000000000".into(), 16), 1),
+        (("1.00010000000000000000".into(), 20), 1),
+    ]);
+    assert_eq!(
+        observed(evaluate_avg_representations(&projected, &sources, limits()).unwrap()),
+        expected
+    );
+    assert_eq!(
+        observed(evaluate_representations(&projected, &sources, limits()).unwrap()),
+        expected
+    );
+    let collapsed = Plan::project(projected.clone(), vec![]).unwrap();
+    let empty_columns = evaluate_avg_representations(&collapsed, &sources, limits()).unwrap();
+    assert_eq!(empty_columns.len(), 1);
+    assert_eq!(*empty_columns.values().next().unwrap(), 2);
+    assert!(
+        evaluate_avg_representations(
+            &projected,
+            &Sources::from([(RelationId(1), vec![])]),
+            limits()
+        )
+        .unwrap()
+        .is_empty()
+    );
+}
+
+#[test]
+fn projected_decimal_avg_empty_extreme_and_resource_retries() {
+    use rock_algebra::{Expr, Projection, evaluate_avg_representations};
+    let ty = DecimalType::new(1, -1000).unwrap();
+    let aggregate = plan(ty, false);
+    let projected = Plan::project(
+        aggregate,
+        vec![Projection {
+            id: FieldId(4),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(3)),
+        }],
+    )
+    .unwrap();
+    let empty = Sources::from([(RelationId(1), vec![])]);
+    let result = evaluate_avg_representations(&projected, &empty, limits()).unwrap();
+    assert_eq!(result.len(), 1);
+    let (initial, weight) = result.iter().next().unwrap();
+    assert_eq!(initial.values(), &[Value::Null]);
+    assert_eq!(*weight, 1);
+    let sources = Sources::from([(
+        RelationId(1),
+        vec![(row(ty, 1, Some(1)), 1), (row(ty, 2, Some(0)), 2)],
+    )]);
+    let result = evaluate_avg_representations(&projected, &sources, limits()).unwrap();
+    let (r, w) = result.iter().next().unwrap();
+    let [Value::Numeric(n)] = r.values() else {
+        panic!("numeric AVG")
+    };
+    assert_eq!(*w, 1);
+    assert_eq!(n.scale(), 0);
+    assert_eq!(n.to_string(), "3".repeat(1000));
+    let invalid = Sources::from([(RelationId(1), vec![(row(ty, 1, Some(1)), -1)])]);
+    assert_eq!(
+        evaluate_avg_representations(&projected, &invalid, limits()),
+        Err(EvaluationError::InvalidMultiplicity)
+    );
+    for (rows, bytes, work, expected) in [
+        (0, 10_000_000, 2_000_000_000, EvaluationError::RowLimit),
+        (10_000, 0, 2_000_000_000, EvaluationError::ByteLimit),
+        (10_000, 10_000_000, 0, EvaluationError::WorkLimit),
+    ] {
+        assert_eq!(
+            evaluate_avg_representations(
+                &projected,
+                &sources,
+                ReferenceLimits { rows, bytes, work }
+            ),
+            Err(expected)
+        );
+        assert_eq!(
+            evaluate_avg_representations(&projected, &sources, limits()).unwrap(),
+            result
+        );
+    }
 }
