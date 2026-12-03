@@ -170,3 +170,7 @@ test = true
 [[example]]
 name = "narrow_union_join_postgres"
 test = true
+
+[[example]]
+name = "ordered_union_join_postgres"
+test = true

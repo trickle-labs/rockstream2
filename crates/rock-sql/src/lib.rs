@@ -139,13 +139,10 @@ fn bind_select(
             let plan = match body {
                 SetExpr::Select(select) => {
                     let inner = select_parts(*select)?;
-                    if has_function(&inner.1)
-                        || !inner.3.is_empty()
-                        || !matches!(inner.0[0].relation, TableFactor::Table { .. })
-                    {
+                    if has_function(&inner.1) || !inner.3.is_empty() {
                         return Err(BindError::Unsupported);
                     }
-                    bind_join_parts(inner, relations)?
+                    bind_join_parts(inner, relations, true)?
                 }
                 union if selection.is_none() => bind_union(union, relations)?,
                 _ => return Err(BindError::Unsupported),
@@ -929,10 +926,14 @@ pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindErro
         }
         return bind_select(parts, relations, true);
     }
-    bind_join_parts(parts, relations)
+    bind_join_parts(parts, relations, false)
 }
 
-fn bind_join_parts(parts: ParsedSelect, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
+fn bind_join_parts(
+    parts: ParsedSelect,
+    relations: &[Relation<'_>],
+    derived_projection: bool,
+) -> Result<Plan, BindError> {
     let (from, projection, selection, groups) = parts;
     if relations.is_empty() || relations.len() > 2 {
         return Err(BindError::Unsupported);
@@ -943,7 +944,14 @@ fn bind_join_parts(parts: ParsedSelect, relations: &[Relation<'_>]) -> Result<Pl
         return Err(BindError::Unsupported);
     }
     if matches!(&from[0].relation, TableFactor::Derived { .. }) {
-        return bind_union_join(from, projection, selection, groups, relations);
+        return bind_union_join(
+            from,
+            projection,
+            selection,
+            groups,
+            relations,
+            derived_projection,
+        );
     }
     let table = &from[0];
     let [join] = table.joins.as_slice() else {
@@ -1047,6 +1055,14 @@ fn bind_join_parts(parts: ParsedSelect, relations: &[Relation<'_>]) -> Result<Pl
         }
         return Ok(aggregate);
     }
+    project_join(plan, &projection, &columns)
+}
+
+fn project_join(
+    plan: Plan,
+    projection: &[SelectItem],
+    columns: &[JoinColumn],
+) -> Result<Plan, BindError> {
     let mut output = Vec::with_capacity(projection.len());
     for (index, item) in projection.iter().enumerate() {
         let (expr, name) = match item {
@@ -1054,7 +1070,7 @@ fn bind_join_parts(parts: ParsedSelect, relations: &[Relation<'_>]) -> Result<Pl
             SelectItem::ExprWithAlias { expr, alias } => (expr, ident(alias)?),
             _ => return Err(BindError::Unsupported),
         };
-        let (expr, data_type) = join_expression(expr, &columns, plan.schema())?;
+        let (expr, data_type) = join_expression(expr, columns, plan.schema())?;
         if data_type.is_none() {
             return Err(BindError::Unsupported);
         }
@@ -1075,6 +1091,7 @@ fn bind_union_join(
     selection: Option<SqlExpr>,
     groups: Vec<SqlExpr>,
     relations: &[Relation<'_>],
+    derived_projection: bool,
 ) -> Result<Plan, BindError> {
     let mut largest = 0usize;
     for relation in relations {
@@ -1205,7 +1222,10 @@ fn bind_union_join(
         joined = Plan::filter(joined, expr).map_err(BindError::InvalidPlan)?;
     }
     if !has_function(&projection) {
-        return Err(BindError::Unsupported);
+        if !derived_projection || !groups.is_empty() {
+            return Err(BindError::Unsupported);
+        }
+        return project_join(joined, &projection, &columns);
     }
     let aggregate = bind_aggregate(
         joined,
