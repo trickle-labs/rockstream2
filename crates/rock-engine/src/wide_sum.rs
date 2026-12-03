@@ -88,6 +88,9 @@ impl Wide {
             i64::try_from(magnitude).ok()
         }
     }
+    pub(super) fn words(self) -> [u64; 6] {
+        self.words
+    }
     pub(crate) fn decimal(self) -> ([u32; 13], usize) {
         let mut words = self.words;
         let mut digits = [0; 13];

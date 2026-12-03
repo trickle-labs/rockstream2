@@ -25,7 +25,7 @@ mod sum;
 mod union_count;
 mod union_join;
 mod wide_sum;
-pub use avg::{AvgChanges, AvgEngine, AvgRow, AvgRowRef};
+pub use avg::{AvgChanges, AvgEngine, AvgRow, AvgRowRef, JoinAvgEngine};
 pub use count::CountEngine;
 pub use join::JoinEngine;
 pub use join_count::JoinCountEngine;
