@@ -460,7 +460,10 @@ fn candidate_output_limit_preserves_wide_state_and_epoch() {
     assert_eq!(e.epoch(), Epoch(1));
     e.apply(Epoch(1), &vec![], &vec![(positive, -M)]).unwrap();
     assert_eq!(e.epoch(), Epoch(2));
-    assert!(e.output().iter().all(|(_, w)| *w == -1));
+    assert_eq!(
+        rendered(&bag_of(e.output())),
+        vec![(format!("9:{}", &TEN_T[..TEN_T.len() - 1]), -1)]
+    );
 }
 
 #[test]
@@ -472,6 +475,8 @@ fn candidate_minimum_weight_is_valid_only_after_full_batch_consolidation() {
     let r = r(&right, 0, Some(1));
     e.apply(Epoch(0), &vec![(l.clone(), M)], &vec![(r.clone(), M)])
         .unwrap();
+    let expected = "9:85070591730234615847396907784232501249";
+    assert_eq!(rendered(&bag_of(e.output())), vec![(expected.into(), 1)]);
     let before = e.output().to_vec();
     assert_eq!(
         e.apply(Epoch(1), &vec![(l.clone(), i64::MIN)], &vec![]),
@@ -489,8 +494,11 @@ fn candidate_minimum_weight_is_valid_only_after_full_batch_consolidation() {
         &vec![],
     )
     .unwrap();
+    assert_eq!(rendered(&bag_of(e.output())), vec![(expected.into(), -1)]);
     e.apply(Epoch(2), &vec![(l, M)], &vec![]).unwrap();
+    assert_eq!(rendered(&bag_of(e.output())), vec![(expected.into(), 1)]);
     e.apply(Epoch(3), &vec![], &vec![(r.clone(), i64::MIN), (r, 1)])
         .unwrap();
+    assert_eq!(rendered(&bag_of(e.output())), vec![(expected.into(), -1)]);
     assert_eq!(e.epoch(), Epoch(4));
 }
