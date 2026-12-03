@@ -213,7 +213,7 @@ fn avg_slot_output_limit_retries_and_fences() {
                 expr: Expr::Column(FieldId(4))
             }]
         )
-        .is_err()
+        .is_ok()
     );
     let pred = Expr::Literal {
         value: Value::Boolean(true),

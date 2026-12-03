@@ -296,9 +296,6 @@ impl Plan {
     }
 
     pub fn project(input: Self, expressions: Vec<Projection>) -> Result<Self, PlanError> {
-        if matches!(input.node(), Node::OrderedAggregates { has_avg: true, .. }) {
-            return Err(PlanError::WrongExpressionType);
-        }
         if input.depth >= 128 {
             return Err(PlanError::ResourceLimit);
         }

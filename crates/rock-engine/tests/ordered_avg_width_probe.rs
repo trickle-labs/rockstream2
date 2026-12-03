@@ -117,7 +117,7 @@ fn far_end_avg_64_and_4096_slots_keep_representation() {
                     expr: Expr::Column(FieldId(9 + width as u64))
                 }]
             )
-            .is_err()
+            .is_ok()
         );
         assert!(
             Plan::filter(

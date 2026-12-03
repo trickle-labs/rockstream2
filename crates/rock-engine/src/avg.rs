@@ -211,7 +211,11 @@ pub(super) fn finalize(sum: i256, count: i128) -> Result<ScaledNumeric, Error> {
 pub struct OrderedAvgEngine<'a>(CountEngine<'a>);
 impl<'a> OrderedAvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        if !matches!(plan.node(), Node::OrderedAggregates { input, has_avg: true, .. }
+        let aggregate = match plan.node() {
+            Node::Project { input, .. } => input.as_ref(),
+            _ => plan,
+        };
+        if !matches!(aggregate.node(), Node::OrderedAggregates { input, has_avg: true, .. }
             if matches!(input.node(), Node::Source(_)))
         {
             return Err(Error::UnsupportedPlan);
