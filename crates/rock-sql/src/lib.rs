@@ -131,20 +131,27 @@ fn bind_select(
             alias: Some(alias),
             sample: None,
         } if allow_derived => {
-            if !alias.columns.is_empty() || alias.at.is_some() || !has_function(&projection) {
+            if !alias.columns.is_empty() || alias.at.is_some() {
                 return Err(BindError::Unsupported);
             }
             let qualifier = ident(&alias.name)?;
             let body = query_body(*subquery)?;
             let plan = match body {
                 SetExpr::Select(select) => {
+                    if !has_function(&projection) {
+                        return Err(BindError::Unsupported);
+                    }
                     let inner = select_parts(*select)?;
                     if has_function(&inner.1) || !inner.3.is_empty() {
                         return Err(BindError::Unsupported);
                     }
                     bind_join_parts(inner, relations, true)?
                 }
-                union if selection.is_none() => bind_union(union, relations)?,
+                union
+                    if selection.is_none() && (has_function(&projection) || groups.is_empty()) =>
+                {
+                    bind_union(union, relations)?
+                }
                 _ => return Err(BindError::Unsupported),
             };
             (plan, qualifier, true)
@@ -197,6 +204,14 @@ fn bind_select(
             name,
             expr: bound,
         });
+    }
+    if derived
+        && (!matches!(plan.node(), Node::UnionAll { .. })
+            || expressions
+                .iter()
+                .any(|p| !matches!(p.expr, Expr::Column(_))))
+    {
+        return Err(BindError::Unsupported);
     }
     Plan::project(plan, expressions).map_err(BindError::InvalidPlan)
 }

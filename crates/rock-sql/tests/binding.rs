@@ -910,13 +910,40 @@ fn union_rejects_unsupported_sets_derived_forms_and_wrong_qualifiers() {
         "SELECT COUNT(w.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
         "SELECT COUNT(v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders LIMIT 1) u",
         "SELECT COUNT(v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE v > 0",
-        "SELECT v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
     ] {
         assert!(
             bind(sql, "orders", RelationId(7), schema()).is_err(),
             "{sql}"
         );
     }
+    for sql in [
+        "SELECT u.v+1 FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+        "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u WHERE u.v>0",
+        "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u GROUP BY u.v",
+        "SELECT SUM(u.v) FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+        "SELECT u.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders UNION ALL SELECT amount FROM orders) u",
+        "SELECT w.v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+        "SELECT u.v FROM (SELECT amount AS v FROM orders) u",
+    ] {
+        assert!(
+            bind(sql, "orders", RelationId(7), schema()).is_err(),
+            "{sql}"
+        );
+    }
+    let source = schema();
+    let plan = bind(
+        "SELECT v FROM (SELECT amount AS v FROM orders UNION ALL SELECT amount FROM orders) u",
+        "orders",
+        RelationId(7),
+        source.clone(),
+    )
+    .unwrap();
+    let row = Row::new(&source, vec![Value::Text("A".into()), Value::BigInt(4)]).unwrap();
+    let result = Row::new(plan.schema(), vec![Value::BigInt(4)]).unwrap();
+    assert_eq!(
+        evaluate(&plan, &BTreeMap::from([(RelationId(7), vec![(row, 1)])])),
+        Ok(BTreeMap::from([(result, 2)]))
+    );
 }
 
 #[test]

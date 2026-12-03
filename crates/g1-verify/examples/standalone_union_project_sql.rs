@@ -1,4 +1,4 @@
-//! Independent original SQL Project(UNION ALL); current binder is fenced.
+//! Independent original SQL Project(UNION ALL).
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Engine, Error, Limits};
