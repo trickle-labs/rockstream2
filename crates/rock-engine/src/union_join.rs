@@ -1,5 +1,5 @@
 //! Indexed physical preimages and role indexes for a UNION feeding a join.
-use crate::join::{self, Arrangement, Prepared, RESULT_NODE, Stored};
+use crate::join::{self, RESULT_NODE, Store, Stored};
 use crate::{
     Budget, Change, Error, Limits, clone_value, inspect_linear_source, sort_changes, transform,
 };
@@ -8,73 +8,6 @@ use rock_algebra::{Node, Plan};
 use rock_core::{Epoch, FieldId, LogicalType, RelationId, Row, Schema};
 use std::{collections::BTreeMap, mem::size_of};
 
-struct Store {
-    rows: usize,
-    bytes: usize,
-    entries: Arrangement,
-}
-struct Pending {
-    items: Vec<Prepared>,
-    rows: usize,
-    peak: usize,
-    bytes: usize,
-}
-impl Store {
-    fn new() -> Self {
-        Self {
-            rows: 0,
-            bytes: 0,
-            entries: Arrangement::new(),
-        }
-    }
-    fn prepare(
-        &self,
-        batch: &[(Row, i64)],
-        schema: &Schema,
-        keys: &[usize],
-        role: Option<&Plan>,
-        budget: &mut Budget,
-    ) -> Result<Pending, Error> {
-        let mut deferred = false;
-        let items = join::prepare_impl(
-            batch,
-            schema,
-            keys,
-            role,
-            &self.entries,
-            budget,
-            role.map(|_| &mut deferred),
-        )?;
-        if deferred {
-            return Err(Error::Overflow);
-        }
-        let (mut rows, mut peak, mut bytes) = (self.rows, self.rows, self.bytes);
-        for p in &items {
-            join::charge_probe(budget, &p.key, &p.row)?;
-            if p.old == 0 && p.new != 0 {
-                rows = rows.checked_add(1).ok_or(Error::StateLimit)?;
-                peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
-                bytes = bytes.checked_add(p.charge).ok_or(Error::ByteLimit)?;
-                budget.bytes(p.charge)?;
-            } else if p.old != 0 && p.new == 0 {
-                rows = rows.checked_sub(1).ok_or(Error::StateLimit)?;
-                bytes = bytes.checked_sub(p.charge).ok_or(Error::ByteLimit)?;
-                budget.work(p.charge)?;
-            }
-        }
-        Ok(Pending {
-            items,
-            rows,
-            peak,
-            bytes,
-        })
-    }
-    fn commit(&mut self, pending: Pending) {
-        join::commit(&mut self.entries, pending.items);
-        self.rows = pending.rows;
-        self.bytes = pending.bytes;
-    }
-}
 struct Source<'a> {
     id: RelationId,
     schema: &'a Schema,

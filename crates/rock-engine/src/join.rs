@@ -22,6 +22,74 @@ impl Stored {
 
 pub(super) type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
 
+pub(super) struct Store {
+    pub(super) rows: usize,
+    pub(super) bytes: usize,
+    pub(super) entries: Arrangement,
+}
+pub(super) struct Pending {
+    pub(super) items: Vec<Prepared>,
+    pub(super) rows: usize,
+    pub(super) peak: usize,
+    pub(super) bytes: usize,
+}
+impl Store {
+    pub(super) fn new() -> Self {
+        Self {
+            rows: 0,
+            bytes: 0,
+            entries: Arrangement::new(),
+        }
+    }
+    pub(super) fn prepare(
+        &self,
+        batch: &[(Row, i64)],
+        schema: &Schema,
+        keys: &[usize],
+        role: Option<&Plan>,
+        budget: &mut Budget,
+    ) -> Result<Pending, Error> {
+        let mut deferred = false;
+        let items = prepare_impl(
+            batch,
+            schema,
+            keys,
+            role,
+            &self.entries,
+            budget,
+            role.map(|_| &mut deferred),
+        )?;
+        if deferred {
+            return Err(Error::Overflow);
+        }
+        let (mut rows, mut peak, mut bytes) = (self.rows, self.rows, self.bytes);
+        for p in &items {
+            charge_probe(budget, &p.key, &p.row)?;
+            if p.old == 0 && p.new != 0 {
+                rows = rows.checked_add(1).ok_or(Error::StateLimit)?;
+                peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
+                bytes = bytes.checked_add(p.charge).ok_or(Error::ByteLimit)?;
+                budget.bytes(p.charge)?;
+            } else if p.old != 0 && p.new == 0 {
+                rows = rows.checked_sub(1).ok_or(Error::StateLimit)?;
+                bytes = bytes.checked_sub(p.charge).ok_or(Error::ByteLimit)?;
+                budget.work(p.charge)?;
+            }
+        }
+        Ok(Pending {
+            items,
+            rows,
+            peak,
+            bytes,
+        })
+    }
+    pub(super) fn commit(&mut self, pending: Pending) {
+        commit(&mut self.entries, pending.items);
+        self.rows = pending.rows;
+        self.bytes = pending.bytes;
+    }
+}
+
 // Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
 // pointers. Each nonempty tree has at most one node per entry. Charge two
 // maximal internal nodes for each of the two map levels, covering transient
