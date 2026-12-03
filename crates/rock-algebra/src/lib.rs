@@ -1928,12 +1928,7 @@ fn evaluate_join_sum(
     };
     // Validate distinct physical inputs before any fallible role evaluation.
     // Separate branches preserve each source weight without narrowing UNION.
-    if matches!(plan.node(), Node::SumDecimal { .. })
-        && (predicate.is_some()
-            || second.is_some()
-            || !simple_sum_source(left)
-            || !simple_sum_source(right))
-    {
+    if second.is_some() {
         let mut seen = [None; 3];
         let mut seen_len = 0;
         for role in [Some(first), second, Some(right.as_ref())]
@@ -1951,6 +1946,13 @@ fn evaluate_join_sum(
                 seen_len += 1;
             }
         }
+    } else if matches!(plan.node(), Node::SumDecimal { .. })
+        && (predicate.is_some() || !simple_sum_source(left) || !simple_sum_source(right))
+    {
+        let left_source = linear_source(left, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
+        let right_source = linear_source(right, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
+        drop(evaluate_node(left_source, sources, budget, depth + 1)?);
+        drop(evaluate_node(right_source, sources, budget, depth + 1)?);
     }
     let left_rows = evaluate_node(first, sources, budget, depth + 1)?;
     let second_rows = match second {
