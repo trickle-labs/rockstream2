@@ -1040,3 +1040,70 @@ fn one_filtered_source_reuses_slot_kernel_and_validates_excluded_rows() {
         BTreeMap::from([(new, 1)])
     );
 }
+
+#[test]
+fn filtered_slot_constructor_counts_both_schemas_and_predicate_backing() {
+    use rock_algebra::{Expr, PlanError};
+    const MIB: usize = 1024 * 1024;
+    let count = || {
+        vec![AggregateSlot::Count {
+            field: FieldId(1),
+            id: FieldId(3),
+            name: "c".into(),
+        }]
+    };
+    let bool_lit = || Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    let schema_with_name = |len| {
+        Schema::new(vec![
+            field(1, LogicalType::BigInt),
+            Field {
+                id: FieldId(2),
+                name: "x".repeat(len),
+                data_type: LogicalType::BinaryUtf8V1,
+                nullable: true,
+            },
+        ])
+        .unwrap()
+    };
+    let small = Plan::filter(
+        Plan::source(RelationId(1), schema_with_name(MIB)),
+        bool_lit(),
+    )
+    .unwrap();
+    assert!(Plan::ordered_aggregates(small, vec![], count()).is_ok());
+    let duplicated = Plan::filter(
+        Plan::source(RelationId(1), schema_with_name(9 * MIB)),
+        bool_lit(),
+    )
+    .unwrap();
+    assert!(matches!(
+        Plan::ordered_aggregates(duplicated, vec![], count()),
+        Err(PlanError::ResourceLimit)
+    ));
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BinaryUtf8V1),
+    ])
+    .unwrap();
+    let predicate = |capacity| {
+        let mut text = String::with_capacity(capacity);
+        text.push('x');
+        Expr::Equal(
+            Box::new(Expr::Column(FieldId(2))),
+            Box::new(Expr::Literal {
+                value: Value::Text(text),
+                data_type: LogicalType::BinaryUtf8V1,
+            }),
+        )
+    };
+    let small = Plan::filter(Plan::source(RelationId(1), schema.clone()), predicate(MIB)).unwrap();
+    assert!(Plan::ordered_aggregates(small, vec![], count()).is_ok());
+    let large = Plan::filter(Plan::source(RelationId(1), schema), predicate(16 * MIB + 1)).unwrap();
+    assert!(matches!(
+        Plan::ordered_aggregates(large, vec![], count()),
+        Err(PlanError::ResourceLimit)
+    ));
+}

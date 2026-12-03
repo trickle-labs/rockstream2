@@ -396,6 +396,23 @@ impl Plan {
         {
             return Err(PlanError::ResourceLimit);
         }
+        fn predicate_backing(expr: &Expr, depth: usize, nodes: &mut usize) -> Option<usize> {
+            *nodes = nodes.checked_add(1)?;
+            if depth >= 256 || *nodes > 4096 {
+                return None;
+            }
+            match expr {
+                Expr::Literal { value, .. } => value.allocated_bytes(),
+                Expr::Column(_) | Expr::CastDecimal { .. } => Some(0),
+                Expr::Add(left, right) | Expr::Equal(left, right) | Expr::Greater(left, right) => {
+                    let left = predicate_backing(left, depth + 1, nodes)?;
+                    let right = predicate_backing(right, depth + 1, nodes)?;
+                    (2usize.checked_mul(std::mem::size_of::<Expr>())?)
+                        .checked_add(left)?
+                        .checked_add(right)
+                }
+            }
+        }
         let (mut retained, mut output_names) = (0usize, 0usize);
         retained = retained
             .checked_add(
@@ -405,6 +422,20 @@ impl Plan {
                     .ok_or(PlanError::ResourceLimit)?,
             )
             .ok_or(PlanError::ResourceLimit)?;
+        retained = retained
+            .checked_add(std::mem::size_of::<Plan>())
+            .ok_or(PlanError::ResourceLimit)?;
+        if let Node::Filter {
+            input: source,
+            predicate,
+        } = input.node()
+        {
+            retained = retained
+                .checked_add(std::mem::size_of::<Plan>())
+                .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
+                .and_then(|n| n.checked_add(predicate_backing(predicate, 0, &mut 0)?))
+                .ok_or(PlanError::ResourceLimit)?;
+        }
         retained = retained
             .checked_add(
                 groups
