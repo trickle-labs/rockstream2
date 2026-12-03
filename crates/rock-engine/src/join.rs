@@ -64,19 +64,7 @@ impl Store {
             return Err(Error::Overflow);
         }
         let (mut rows, mut peak, mut bytes) = (self.rows, self.rows, self.bytes);
-        for p in &items {
-            charge_probe(budget, &p.key, &p.row)?;
-            if p.old == 0 && p.new != 0 {
-                rows = rows.checked_add(1).ok_or(Error::StateLimit)?;
-                peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
-                bytes = bytes.checked_add(p.charge).ok_or(Error::ByteLimit)?;
-                budget.bytes(p.charge)?;
-            } else if p.old != 0 && p.new == 0 {
-                rows = rows.checked_sub(1).ok_or(Error::StateLimit)?;
-                bytes = bytes.checked_sub(p.charge).ok_or(Error::ByteLimit)?;
-                budget.work(p.charge)?;
-            }
-        }
+        account_prepared(items.iter(), &mut rows, &mut peak, &mut bytes, budget)?;
         Ok(Pending {
             items,
             rows,
@@ -89,6 +77,30 @@ impl Store {
         self.rows = pending.rows;
         self.bytes = pending.bytes;
     }
+}
+
+// Charge the same prepared-entry transitions for both physical and role stores.
+fn account_prepared<'a>(
+    items: impl Iterator<Item = &'a Prepared>,
+    rows: &mut usize,
+    peak: &mut usize,
+    bytes: &mut usize,
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    for p in items {
+        charge_probe(budget, &p.key, &p.row)?;
+        if p.old == 0 && p.new != 0 {
+            *rows = rows.checked_add(1).ok_or(Error::StateLimit)?;
+            *peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
+            *bytes = bytes.checked_add(p.charge).ok_or(Error::ByteLimit)?;
+            budget.bytes(p.charge)?;
+        } else if p.old != 0 && p.new == 0 {
+            *rows = rows.checked_sub(1).ok_or(Error::StateLimit)?;
+            *bytes = bytes.checked_sub(p.charge).ok_or(Error::ByteLimit)?;
+            budget.work(p.charge)?;
+        }
+    }
+    Ok(())
 }
 
 // Prepare one role from already-validated physical changes. The weights are
@@ -662,21 +674,13 @@ impl<'a> JoinEngine<'a> {
                     .ok_or(Error::ByteLimit)?;
             }
         }
-        for p in l.iter().chain(&prepared_right) {
-            // Precharge the tree searches and node shifts in commit.
-            charge_probe(budget, &p.key, &p.row)?;
-            let charge = p.charge;
-            if p.old == 0 && p.new != 0 {
-                state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
-                peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
-                state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
-                budget.bytes(charge)?;
-            } else if p.old != 0 && p.new == 0 {
-                state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
-                state_bytes = state_bytes.checked_sub(charge).ok_or(Error::ByteLimit)?;
-                budget.work(charge)?;
-            }
-        }
+        account_prepared(
+            l.iter().chain(&prepared_right),
+            &mut state_rows,
+            &mut peak_rows,
+            &mut state_bytes,
+            budget,
+        )?;
         // Commit applies left and right separately. Charge the union of old
         // and newly inserted entries before either side changes.
         if peak_rows > self.limits.state_rows {
