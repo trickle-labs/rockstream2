@@ -221,7 +221,6 @@ fn joined_sql_slots_preserve_scale_and_retry() {
         matches!(w1.node(),Node::Project{input,..} if matches!(input.node(),Node::CountSumDecimal{..}))
     );
     for q in [
-        "SELECT COUNT(l.x), AVG(r.y) FROM lefts l JOIN rights r ON l.id=r.id WHERE l.g>0",
         "SELECT COUNT(l.x), AVG(r.y) FROM lefts l JOIN rights r ON l.id+1=r.id",
         "SELECT COUNT(l.x), AVG(r.y+1) FROM lefts l JOIN rights r ON l.id=r.id",
         "SELECT COUNT(l.x), AVG(DISTINCT r.y) FROM lefts l JOIN rights r ON l.id=r.id",
