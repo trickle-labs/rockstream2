@@ -14,7 +14,15 @@ pub(super) fn apply(
     changes: Vec<Change>,
     budget: &mut Budget,
 ) -> Result<Vec<Change>, Error> {
-    let changes = apply_inner(plan, changes, budget, 0)?;
+    let changes = apply_inner(plan, changes, budget, 0, false)?;
+    group(changes, None, budget)
+}
+pub(super) fn apply_union(
+    plan: &Plan,
+    changes: Vec<Change>,
+    budget: &mut Budget,
+) -> Result<Vec<Change>, Error> {
+    let changes = apply_inner(plan, changes, budget, 0, true)?;
     group(changes, None, budget)
 }
 fn apply_inner(
@@ -22,17 +30,19 @@ fn apply_inner(
     changes: Vec<Change>,
     budget: &mut Budget,
     depth: usize,
+    union_anchor: bool,
 ) -> Result<Vec<Change>, Error> {
     if depth >= MAX_DEPTH {
         return Err(Error::WorkLimit);
     }
     budget.work(1)?;
     let input = match plan.node() {
-        Node::InnerJoin { .. } => return Ok(changes),
+        Node::InnerJoin { .. } if !union_anchor => return Ok(changes),
+        Node::UnionAll { .. } if union_anchor => return Ok(changes),
         Node::Project { input, .. } | Node::Filter { input, .. } => input,
         _ => unreachable!("admitted ordered stages"),
     };
-    let changes = apply_inner(input, changes, budget, depth + 1)?;
+    let changes = apply_inner(input, changes, budget, depth + 1, union_anchor)?;
     group(changes, Some(plan), budget)
 }
 fn group(
