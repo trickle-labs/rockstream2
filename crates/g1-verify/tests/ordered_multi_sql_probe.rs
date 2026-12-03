@@ -232,3 +232,106 @@ fn grouped_duplicate_slots_keep_aliases_and_order() {
         &[(expected, -1)]
     );
 }
+
+#[test]
+fn former_count_pair_rejection_now_executes() {
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "amount".into(),
+        data_type: LogicalType::BigInt,
+        nullable: true,
+    }])
+    .unwrap();
+    let plan = bind(
+        "SELECT COUNT(*), COUNT(amount) FROM orders",
+        "orders",
+        RelationId(7),
+        schema.clone(),
+    )
+    .unwrap();
+    let a = Row::new(&schema, vec![Value::Null]).unwrap();
+    let b = Row::new(&schema, vec![Value::BigInt(5)]).unwrap();
+    let out = |all, n| Row::new(plan.schema(), vec![Value::BigInt(all), Value::BigInt(n)]).unwrap();
+    let lim = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut e = CountEngine::new(&plan, lim).unwrap();
+    assert_eq!(e.output(), &[(out(0, 0), 1)]);
+    let changes = vec![(a, 2), (b, 1)];
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(7), &changes).unwrap(),
+        &[(out(0, 0), -1), (out(3, 1), 1)]
+    );
+    let refs = ReferenceLimits {
+        rows: 128,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    assert_eq!(
+        evaluate(&plan, &Sources::from([(RelationId(7), changes)]), refs).unwrap(),
+        BTreeMap::from([(out(3, 1), 1)])
+    );
+}
+
+#[test]
+fn sql_group_key_drop_consolidates_equal_slot_results() {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "g".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "x".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let plan = bind(
+        "SELECT COUNT(*) AS a, COUNT(x) AS b FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    let row = |g| Row::new(&schema, vec![Value::BigInt(g), Value::BigInt(8)]).unwrap();
+    let (a, b) = (row(1), row(2));
+    let out = Row::new(plan.schema(), vec![Value::BigInt(1), Value::BigInt(1)]).unwrap();
+    let lim = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut e = CountEngine::new(&plan, lim).unwrap();
+    let changes = vec![(a.clone(), 1), (b.clone(), 1)];
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &changes).unwrap(),
+        &[(out.clone(), 2)]
+    );
+    let refs = ReferenceLimits {
+        rows: 128,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    assert_eq!(
+        evaluate(&plan, &Sources::from([(RelationId(1), changes)]), refs).unwrap(),
+        BTreeMap::from([(out.clone(), 2)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a, -1)]).unwrap(),
+        &[(out.clone(), -1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(b, -1)]).unwrap(),
+        &[(out, -1)]
+    );
+}
