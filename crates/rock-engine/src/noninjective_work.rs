@@ -13,7 +13,7 @@ fn field(id: u64, ty: LogicalType) -> Field {
         nullable: false,
     }
 }
-fn schemas() -> (Schema, Schema) {
+pub(crate) fn schemas() -> (Schema, Schema) {
     (
         Schema::new(vec![
             field(1, LogicalType::BigInt),
@@ -24,7 +24,7 @@ fn schemas() -> (Schema, Schema) {
         Schema::new(vec![field(5, LogicalType::BigInt)]).unwrap(),
     )
 }
-fn plan(l: &Schema, r: &Schema) -> Plan {
+pub(crate) fn plan(l: &Schema, r: &Schema) -> Plan {
     let filtered = Plan::filter(
         Plan::source(RelationId(1), l.clone()),
         Expr::Column(FieldId(3)),
@@ -46,14 +46,14 @@ fn plan(l: &Schema, r: &Schema) -> Plan {
     )
     .unwrap()
 }
-fn left(s: &Schema, id: i64, enabled: bool) -> Row {
+pub(crate) fn left(s: &Schema, id: i64, enabled: bool) -> Row {
     Row::new(
         s,
         vec![Value::BigInt(7), Value::BigInt(id), Value::Boolean(enabled)],
     )
     .unwrap()
 }
-fn limits() -> Limits {
+pub(crate) fn limits() -> Limits {
     Limits {
         input_rows: 32,
         state_rows: 512,
