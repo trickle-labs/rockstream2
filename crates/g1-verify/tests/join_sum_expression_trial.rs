@@ -102,12 +102,33 @@ fn joined_expression_wide_simultaneous_and_retry() {
         BTreeMap::from([(expected.clone(), 1)])
     );
     let before = engine.output().to_vec();
+    let wrong_schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "k".into(),
+        data_type: LogicalType::Boolean,
+        nullable: false,
+    }])
+    .unwrap();
+    let malformed = Row::new(&wrong_schema, vec![Value::Boolean(true)]).unwrap();
+    assert!(matches!(
+        engine.apply(Epoch(2), &vec![(malformed, 0)], &vec![(bad.clone(), 1)]),
+        Err(Error::InvalidRow(_))
+    ));
+    let rejected_left = Row::new(&l, vec![Value::BigInt(3)]).unwrap();
     assert_eq!(
-        engine.apply(Epoch(2), &vec![(lr.clone(), -1)], &vec![(bad.clone(), 1)]),
+        engine.apply(
+            Epoch(2),
+            &vec![(lr.clone(), -1), (rejected_left.clone(), 1)],
+            &vec![(bad.clone(), 1)]
+        ),
         Err(Error::Overflow)
     );
     assert_eq!(engine.output(), before);
     assert_eq!(engine.epoch(), Epoch(2));
+    assert_eq!(
+        engine.apply(Epoch(2), &vec![(rejected_left, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
     assert_eq!(
         engine.apply(Epoch(2), &vec![], &vec![(bad, -1)]),
         Err(Error::InvalidMultiplicity)
@@ -216,4 +237,109 @@ fn grouped_expression_simultaneous_changes_and_wrong_argument() {
         evaluate(&wrong, &sources, refs).unwrap(),
         BTreeMap::from([(out(10), 1)])
     );
+}
+
+#[test]
+fn joined_sum_expression_work_and_byte_rejection_retries() {
+    let f = |id, name: &str| Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: LogicalType::BigInt,
+        nullable: false,
+    };
+    let l = Schema::new(vec![f(1, "k")]).unwrap();
+    let r = Schema::new(vec![f(1, "k"), f(2, "v")]).unwrap();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let p = bind_join(
+        "SELECT l.k, SUM(r.v+1) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+        &rel,
+    )
+    .unwrap();
+    let left = |i| Row::new(&l, vec![Value::BigInt(i)]).unwrap();
+    let right = |i| Row::new(&r, vec![Value::BigInt(i), Value::BigInt(1)]).unwrap();
+    let (a, b) = (left(0), right(0));
+    let dl = (1..7).map(|i| (left(i), 1)).collect::<Vec<_>>();
+    let dr = (1..7).map(|i| (right(i), 1)).collect::<Vec<_>>();
+    let bounds = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    for byte in [false, true] {
+        let fits = |n| {
+            let mut lim = bounds;
+            if byte {
+                lim.bytes = n
+            } else {
+                lim.work = n
+            }
+            JoinCountEngine::new(&p, lim).is_ok_and(|mut e| {
+                e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                    .is_ok()
+                    && e.apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+                        .is_ok()
+            })
+        };
+        let (mut lo, mut hi) = (0, if byte { bounds.bytes } else { bounds.work });
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        let mut lim = bounds;
+        if byte {
+            lim.bytes = lo
+        } else {
+            lim.work = lo
+        }
+        let mut e = JoinCountEngine::new(&p, lim).unwrap();
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+            .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), &dl, &dr),
+            Err(if byte {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(dr[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let actual = e
+            .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+            .unwrap()
+            .to_vec();
+        let mut clean = JoinCountEngine::new(&p, lim).unwrap();
+        clean
+            .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+            .unwrap();
+        assert_eq!(
+            actual,
+            clean
+                .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+                .unwrap()
+        );
+    }
 }
