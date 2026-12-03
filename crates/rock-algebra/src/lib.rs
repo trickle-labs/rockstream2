@@ -1941,7 +1941,7 @@ fn avg_decimal_value(
     Ok(numeric)
 }
 
-// Valid completed groups satisfy 0 < count < 2^254 and
+// Valid completed groups satisfy 0 < count < 2^255 and
 // |sum| <= count * (10^38 - 1). This bounds the rounded result below
 // 10^2039; arbitrary sum/count pairs are outside this reference contract.
 // At most 235 base-10^9 limbs encode 2115 numerator decimal digits.
@@ -1969,7 +1969,7 @@ fn avg_join_decimal_value(
     // On 64-bit targets each U384 has only six limbs.
     budget.bytes(JOIN_AVG_SCRATCH)?;
     budget.work(JOIN_AVG_WORK)?;
-    if count <= NumericInteger::ZERO || count >= (NumericInteger::ONE << 254) {
+    if count <= NumericInteger::ZERO {
         return Err(EvaluationError::InvalidMultiplicity);
     }
     use crypto_bigint::{CheckedAdd, CheckedSub, U384};
@@ -2049,7 +2049,7 @@ fn avg_join_decimal_value(
         }
     }
     // For each decimal digit, remainder < denominator; 10*remainder
-    // plus the digit is < 2^258 and needs at most nine subtractions.
+    // plus the digit is < 2^259 and needs at most nine subtractions.
     let mut den_bytes = [0u8; 48];
     den_bytes[..32].copy_from_slice(&denominator.to_le_bytes());
     let den = U384::from_le_slice(&den_bytes);
@@ -2129,6 +2129,206 @@ mod joined_average_bound_tests {
     use super::*;
 
     #[test]
+    fn q2_wide_denominator_reference_regression() {
+        let limit = ReferenceLimits {
+            rows: 100,
+            bytes: 20_000_000,
+            work: 100_000_000,
+        };
+        for count in [
+            (NumericInteger::ONE << 254) + NumericInteger::ONE,
+            (NumericInteger::ONE << 254) + NumericInteger::from(2),
+            NumericInteger::MAX,
+        ] {
+            for sign in [1i64, -1] {
+                let n = if sign == 1 {
+                    count
+                } else {
+                    count.checked_neg().unwrap()
+                };
+                let value = avg_join_decimal_value(
+                    WideInteger::from(n),
+                    count,
+                    0,
+                    &mut Budget { remaining: limit },
+                )
+                .unwrap();
+                assert_eq!(value.scale(), 20);
+                assert_eq!(
+                    value.try_coefficient().unwrap(),
+                    NumericInteger::from(sign)
+                        * NumericInteger::from(10i64.pow(10))
+                        * NumericInteger::from(10i64.pow(10))
+                );
+                let floor = count.checked_div(NumericInteger::from(2)).unwrap();
+                let odd = count
+                    .checked_sub(floor.checked_add(floor).unwrap())
+                    .unwrap();
+                for (numerator, expected) in [
+                    (floor, i64::from(odd == NumericInteger::ZERO)),
+                    (floor + odd, 1),
+                ] {
+                    let n = if sign == 1 {
+                        numerator
+                    } else {
+                        numerator.checked_neg().unwrap()
+                    };
+                    let value = avg_join_decimal_value(
+                        WideInteger::from(n),
+                        count,
+                        1000,
+                        &mut Budget { remaining: limit },
+                    )
+                    .unwrap();
+                    assert_eq!(value.scale(), 1000);
+                    assert_eq!(
+                        value.try_coefficient().unwrap(),
+                        NumericInteger::from(sign * expected)
+                    );
+                }
+            }
+        }
+        for count in [
+            (NumericInteger::ONE << 254) + NumericInteger::ONE,
+            NumericInteger::MAX,
+        ] {
+            for sign in [1i64, -1] {
+                let n = if sign == 1 {
+                    count
+                } else {
+                    count.checked_neg().unwrap()
+                };
+                let magnitude = WideInteger::from(n);
+                let twice = magnitude.checked_add(magnitude).unwrap();
+                let value =
+                    avg_join_decimal_value(twice, count, 0, &mut Budget { remaining: limit })
+                        .unwrap();
+                assert_eq!(value.scale(), 16);
+                assert_eq!(
+                    value.try_coefficient().unwrap(),
+                    NumericInteger::from(sign) * NumericInteger::from(20_000_000_000_000_000i64)
+                );
+                let third = count.checked_div(NumericInteger::from(3)).unwrap();
+                let signed = if sign == 1 {
+                    third
+                } else {
+                    third.checked_neg().unwrap()
+                };
+                let value = avg_join_decimal_value(
+                    WideInteger::from(signed),
+                    count,
+                    0,
+                    &mut Budget { remaining: limit },
+                )
+                .unwrap();
+                assert_eq!(value.scale(), 20);
+                assert_eq!(
+                    value.try_coefficient().unwrap(),
+                    NumericInteger::from(sign)
+                        * NumericInteger::from(33_333_333_333_333_333_333i128)
+                );
+            }
+        }
+        let exact = ReferenceLimits {
+            rows: 100,
+            bytes: JOIN_AVG_SCRATCH,
+            work: JOIN_AVG_WORK,
+        };
+        assert!(
+            avg_join_decimal_value(
+                WideInteger::ZERO,
+                NumericInteger::MAX,
+                0,
+                &mut Budget { remaining: exact }
+            )
+            .is_ok()
+        );
+        let mut no_work = exact;
+        no_work.work -= 1;
+        assert_eq!(
+            avg_join_decimal_value(
+                WideInteger::ZERO,
+                NumericInteger::MAX,
+                0,
+                &mut Budget { remaining: no_work }
+            ),
+            Err(EvaluationError::WorkLimit)
+        );
+        let mut no_bytes = exact;
+        no_bytes.bytes -= 1;
+        assert_eq!(
+            avg_join_decimal_value(
+                WideInteger::ZERO,
+                NumericInteger::MAX,
+                0,
+                &mut Budget {
+                    remaining: no_bytes
+                }
+            ),
+            Err(EvaluationError::ByteLimit)
+        );
+        let max = NumericInteger::MAX;
+        let high_scale = avg_join_decimal_value(
+            WideInteger::from(max),
+            max,
+            -1000,
+            &mut Budget { remaining: limit },
+        )
+        .unwrap();
+        assert_eq!(high_scale.scale(), 0);
+        assert_eq!(high_scale.to_string(), format!("1{}", "0".repeat(1000)));
+    }
+    #[test]
+    fn independent_fraction_oracle_wide_cases() {
+        let limit = ReferenceLimits {
+            rows: 100,
+            bytes: 20_000_000,
+            work: 100_000_000,
+        };
+        for line in include_str!("../../../fixtures/g1-q2-avg/expected.tsv").lines() {
+            let fields: Vec<_> = line.split('|').collect();
+            let [
+                case,
+                raw_sum,
+                raw_count,
+                raw_input_scale,
+                raw_scale,
+                expected,
+                _,
+                _,
+            ] = fields.as_slice()
+            else {
+                panic!("invalid oracle row")
+            };
+            let sign = if raw_sum.starts_with('-') { -1 } else { 1 };
+            let mut sum = WideInteger::ZERO;
+            for digit in raw_sum.trim_start_matches('-').bytes() {
+                sum = sum
+                    .checked_mul_i128(10)
+                    .unwrap()
+                    .checked_add(WideInteger::from_i128(sign * i128::from(digit - b'0')))
+                    .unwrap();
+            }
+            let count = raw_count.parse::<NumericInteger>().unwrap();
+            let input_scale = raw_input_scale.parse::<i16>().unwrap();
+            let value =
+                avg_join_decimal_value(sum, count, input_scale, &mut Budget { remaining: limit })
+                    .unwrap_or_else(|error| panic!("{case}: {error:?}"));
+            assert_eq!(value.scale(), raw_scale.parse::<i16>().unwrap(), "{case}");
+            let display = value.to_string();
+            let digits: String = display.chars().filter(char::is_ascii_digit).collect();
+            let digits = digits.trim_start_matches('0');
+            let coefficient = if digits.is_empty() {
+                "0".into()
+            } else if display.starts_with('-') {
+                format!("-{digits}")
+            } else {
+                digits.to_owned()
+            };
+            assert_eq!(coefficient, *expected, "{case}");
+        }
+    }
+    #[test]
     fn widened_division_and_admission() {
         let magnitude = WideInteger::from_i128(10_i128.pow(38) - 1)
             .checked_mul_i128(1_i128 << 126)
@@ -2155,7 +2355,7 @@ mod joined_average_bound_tests {
         .unwrap();
         assert_eq!(zero.scale(), 96);
         assert_eq!(zero.try_coefficient().unwrap(), NumericInteger::ZERO);
-        for invalid in [NumericInteger::ZERO, NumericInteger::ONE << 254] {
+        for invalid in [NumericInteger::ZERO, NumericInteger::from(-1)] {
             assert_eq!(
                 avg_join_decimal_value(
                     WideInteger::ZERO,
