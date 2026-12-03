@@ -858,7 +858,10 @@ collapsed_sum_query = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_collapsing', '--', '--sql'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.strip()
-wrong_collapsed_sum_query = 'SELECT SUM(other) FROM items GROUP BY g'
+collapsed_sum_expr_query = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_collapsing', '--', '--sql-expr'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.strip()
 def collapsed_sum_cut(kind, cut, query):
     return (
         f"SELECT '{kind}:{cut}|' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
@@ -866,24 +869,26 @@ def collapsed_sum_cut(kind, cut, query):
         f"FROM ({query}) AS result(total) GROUP BY total) AS grouped;"
     )
 collapsed_sum_commands = []
-for kind, ty in enumerate(['bigint', 'numeric(8,2)']):
+for kind, ty in enumerate(['bigint', 'numeric(8,2)', 'bigint']):
+    query = collapsed_sum_expr_query if kind == 2 else collapsed_sum_query
+    wrong_query = 'SELECT SUM(other + 1) FROM items GROUP BY g' if kind == 2 else 'SELECT SUM(other) FROM items GROUP BY g'
     collapsed_sum_commands.extend([
         f'CREATE TEMP TABLE items (g bigint, v {ty}, other {ty});',
-        collapsed_sum_cut(kind, 0, collapsed_sum_query),
+        collapsed_sum_cut(kind, 0, query),
         'BEGIN;',
         'INSERT INTO items VALUES (1,4,8),(2,4,9),(NULL,NULL,7);',
         'COMMIT;',
-        collapsed_sum_cut(kind, 1, collapsed_sum_query),
-        collapsed_sum_cut(kind, 1, wrong_collapsed_sum_query),
+        collapsed_sum_cut(kind, 1, query),
+        collapsed_sum_cut(kind, 1, wrong_query),
         'BEGIN;',
         "DO $$ DECLARE n bigint; BEGIN DELETE FROM items WHERE g=1 AND v=4 AND other=8; GET DIAGNOSTICS n = ROW_COUNT; IF n <> 1 THEN RAISE EXCEPTION 'missing SUM preimage'; END IF; END $$;",
         'INSERT INTO items VALUES (1,5,6);',
         'COMMIT;',
-        collapsed_sum_cut(kind, 2, collapsed_sum_query),
+        collapsed_sum_cut(kind, 2, query),
         'BEGIN;',
         "DO $$ DECLARE n bigint; BEGIN DELETE FROM items WHERE (g=1 AND v=5 AND other=6) OR (g=2 AND v=4 AND other=9) OR (g IS NULL AND v IS NULL AND other=7); GET DIAGNOSTICS n = ROW_COUNT; IF n <> 3 THEN RAISE EXCEPTION 'missing SUM preimages'; END IF; END $$;",
         'COMMIT;',
-        collapsed_sum_cut(kind, 3, collapsed_sum_query),
+        collapsed_sum_cut(kind, 3, query),
         'DROP TABLE items;',
     ])
 collapsed_sum_pg = subprocess.run(
@@ -894,11 +899,11 @@ collapsed_sum_engine = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_collapsing'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if (len(collapsed_sum_pg) != 10 or
-    collapsed_sum_engine != [line for i, line in enumerate(collapsed_sum_pg) if i not in (2, 7)] or
-    any(collapsed_sum_pg[i] == collapsed_sum_pg[i + 1] for i in (1, 6))):
+if (len(collapsed_sum_pg) != 15 or
+    collapsed_sum_engine != [line for i, line in enumerate(collapsed_sum_pg) if i not in (2, 7, 12)] or
+    any(collapsed_sum_pg[i] == collapsed_sum_pg[i + 1] for i in (1, 6, 11))):
     raise AssertionError(f'collapsed SUM cuts or wrong-column control failed: engine={collapsed_sum_engine!r}, postgres={collapsed_sum_pg!r}')
-print('PostgreSQL original-SQL key-dropping BIGINT/DECIMAL SUM cuts and wrong-column controls passed')
+print('PostgreSQL original-SQL key-dropping BIGINT/DECIMAL and BIGINT expression SUM cuts and wrong-column controls passed')
 
 # Direct COUNT(expression): submit the exact SQL bound by the Rust transcript.
 count_expr_sql = subprocess.run(
