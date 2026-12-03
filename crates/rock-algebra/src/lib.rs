@@ -2161,7 +2161,11 @@ fn evaluate_joined_ordered(
     let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
     let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
     type State = ([NumericInteger; 3], [WideInteger; 3]);
-    // Logical scratch for simultaneous state copies and fixed wide arithmetic.
+    // Logical payload allowance: four whole State values cover `empty`, the
+    // entry argument, an entry/output copy and return-value overlap; eight
+    // WideInteger values cover operands, product, accumulator and checked
+    // arithmetic temporaries. Tree nodes and row buffers are charged separately.
+    // This is not a bound on compiler-generated stack or allocator overhead.
     budget.bytes(4 * std::mem::size_of::<State>() + 8 * std::mem::size_of::<WideInteger>())?;
     let empty = ([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3]);
     let mut grouped = BTreeMap::<Row, State>::new();
@@ -2262,13 +2266,19 @@ fn evaluate_joined_ordered(
             budget.bytes(16 * std::mem::size_of::<State>())?;
             let state = grouped.entry(key).or_insert(empty);
             for (i, slot) in slots.iter().enumerate() {
-                // A 384-bit multiply/add spans at most 12 32-bit limbs;
-                // 2048 covers its bounded limb products, carries and copies.
+                // Pinned crypto-bigint 0.7.11 uses schoolbook multiplication
+                // below 16 limbs. The 384x128-bit case has at most 12x4
+                // multiply-adds and 12 carry/overflow iterations on 32-bit;
+                // 64-bit has half as many limbs. Allow 16 primitive operations
+                // per multiply-add (768), 32 per carry/overflow (384), four
+                // 12-limb compare/add/sub/copy passes at 16 each (768), eight
+                // count limbs at 16 (128), and 512 scalar/selection operations:
+                // 2560 total, below 4096. Final conversion is charged separately.
                 budget.work(
                     join.schema()
                         .fields()
                         .len()
-                        .checked_add(2048)
+                        .checked_add(4096)
                         .ok_or(EvaluationError::WorkLimit)?,
                 )?;
                 let value = match slot {
