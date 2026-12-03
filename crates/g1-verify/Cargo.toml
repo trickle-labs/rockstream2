@@ -172,6 +172,10 @@ name = "narrow_union_join_postgres"
 test = true
 
 [[example]]
+name = "ordered_union_join_postgres"
+test = true
+
+[[example]]
 name = "join_bigint_sum_postgres"
 test = true
 
