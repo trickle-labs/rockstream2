@@ -171,12 +171,12 @@ fn deterministic_complete_cut_histories() {
                 for epoch in 0..80 {
                     let li = (step(&mut seed) >> 32) as usize % 4;
                     let ri = (step(&mut seed) >> 32) as usize % 6;
-                    let dl = if l[li] == 0 || step(&mut seed) % 2 == 0 {
+                    let dl = if l[li] == 0 || step(&mut seed).is_multiple_of(2) {
                         1
                     } else {
                         -1
                     };
-                    let dr = if r[ri] == 0 || step(&mut seed) % 2 == 0 {
+                    let dr = if r[ri] == 0 || step(&mut seed).is_multiple_of(2) {
                         1
                     } else {
                         -1
