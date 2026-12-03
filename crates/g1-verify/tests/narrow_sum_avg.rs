@@ -422,3 +422,40 @@ fn narrow_output_limit_rolls_back_both_aggregate_engines() {
         assert_eq!(n.scale(), 20);
     }
 }
+
+#[test]
+fn all_null_support_above_i64_stays_null_and_drains() {
+    for ty in [LogicalType::SmallInt, LogicalType::Integer] {
+        let s = schema(ty);
+        let sum = bind("SELECT SUM(v) FROM t", "t", RelationId(1), s.clone()).unwrap();
+        let avg = bind("SELECT AVG(v) FROM t", "t", RelationId(1), s.clone()).unwrap();
+        let null = |tag| Row::new(&s, vec![Value::Null, Value::BigInt(tag)]).unwrap();
+        let a = null(1);
+        let b = null(2);
+        let m = i64::MAX;
+        let mut se = SumEngine::new(&sum, limits()).unwrap();
+        let mut ae = AvgEngine::new(&avg, limits()).unwrap();
+        let insert = vec![(a.clone(), m), (b.clone(), 1)];
+        assert!(
+            se.apply(Epoch(0), RelationId(1), &insert)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ae.apply(Epoch(0), RelationId(1), &insert)
+                .unwrap()
+                .is_empty()
+        );
+        let remove = vec![(a, -m), (b, -1)];
+        assert!(
+            se.apply(Epoch(1), RelationId(1), &remove)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            ae.apply(Epoch(1), RelationId(1), &remove)
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
