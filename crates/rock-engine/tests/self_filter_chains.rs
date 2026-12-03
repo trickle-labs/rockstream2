@@ -667,3 +667,80 @@ fn unmatched_unmasked_predicate_error_rejects_then_retries() {
             .is_empty()
     );
 }
+
+#[test]
+fn distinct_key_modes_select_different_cross_value_pairs() {
+    use rock_algebra::Projection;
+    let s = schema(1, 2);
+    let a = row(&s, 1, Some(2));
+    let b = row(&s, 2, Some(1));
+    for different_keys in [false, true] {
+        let left = nested(s.clone(), 1, 1, 2);
+        let right = Plan::project(
+            Plan::source(RelationId(1), s.clone()),
+            vec![
+                Projection {
+                    id: FieldId(3),
+                    name: "k".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(4),
+                    name: "v".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap();
+        let right = Plan::filter(
+            right,
+            Expr::Greater(Box::new(Expr::Column(FieldId(4))), Box::new(lit(0))),
+        )
+        .unwrap();
+        let right = Plan::filter(
+            right,
+            Expr::Greater(Box::new(Expr::Column(FieldId(3))), Box::new(lit(1))),
+        )
+        .unwrap();
+        let right = Plan::filter(
+            right,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                data_type: LogicalType::Boolean,
+            },
+        )
+        .unwrap();
+        let p = Plan::inner_join(
+            left,
+            right,
+            vec![(FieldId(1), FieldId(if different_keys { 4 } else { 3 }))],
+        )
+        .unwrap();
+        let values = if different_keys {
+            vec![1, 2, 2, 1]
+        } else {
+            vec![2, 1, 2, 1]
+        };
+        let expected =
+            Row::new(p.schema(), values.into_iter().map(Value::BigInt).collect()).unwrap();
+        let mut e = JoinEngine::new(&p, limits()).unwrap();
+        let batch = vec![(a.clone(), 1), (b.clone(), 1)];
+        assert_eq!(
+            e.apply_self(Epoch(0), &batch).unwrap(),
+            &[(expected.clone(), 1)]
+        );
+        assert_eq!(
+            evaluate(
+                &p,
+                &Sources::from([(RelationId(1), batch)]),
+                ReferenceLimits {
+                    rows: 1000,
+                    bytes: 10_000_000,
+                    work: 100_000_000
+                }
+            )
+            .unwrap(),
+            BTreeMap::from([(expected, 1)])
+        );
+    }
+}
