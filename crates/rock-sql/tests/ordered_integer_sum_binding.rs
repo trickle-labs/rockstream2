@@ -1,0 +1,92 @@
+use rock_algebra::Node;
+use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
+use rock_sql::{Relation, bind, bind_join};
+fn field(id: u64, name: &str, ty: LogicalType) -> Field {
+    Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: ty,
+        nullable: true,
+    }
+}
+#[test]
+fn integer_pair_uses_ordered_slots_and_decimal_pair_keeps_legacy_path() {
+    let left = Schema::new(vec![field(1, "k", LogicalType::BigInt)]).unwrap();
+    let right = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "i", LogicalType::Integer),
+        field(
+            3,
+            "d",
+            LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        ),
+    ])
+    .unwrap();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &left,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &right,
+        },
+    ];
+    let integer = bind_join("SELECT COUNT(*), SUM(r.i) FROM l JOIN r ON l.k=r.k", &rel).unwrap();
+    let Node::Project { input, .. } = integer.node() else {
+        panic!("projection")
+    };
+    assert!(matches!(input.node(), Node::OrderedAggregates { .. }));
+    assert_eq!(integer.schema().fields()[1].data_type, LogicalType::BigInt);
+    let decimal = bind_join("SELECT COUNT(*), SUM(r.d) FROM l JOIN r ON l.k=r.k", &rel).unwrap();
+    let Node::Project { input, .. } = decimal.node() else {
+        panic!("projection")
+    };
+    assert!(matches!(input.node(), Node::CountSumDecimal { .. }));
+    for q in [
+        "SELECT COUNT(*), SUM(r.i) FROM l JOIN r ON l.k=r.k WHERE r.i>0",
+        "SELECT COUNT(*), SUM(r.i+1) FROM l JOIN r ON l.k=r.k",
+    ] {
+        assert!(bind_join(q, &rel).is_err(), "{q}");
+    }
+}
+#[test]
+fn direct_integer_slots_keep_output_types_and_reject_noncolumns() {
+    let schema = Schema::new(vec![
+        field(1, "s", LogicalType::SmallInt),
+        field(2, "i", LogicalType::Integer),
+        field(3, "v", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let p = bind(
+        "SELECT COUNT(*), SUM(s), SUM(i), SUM(v) FROM t",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        p.schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type)
+            .collect::<Vec<_>>(),
+        vec![
+            LogicalType::BigInt,
+            LogicalType::BigInt,
+            LogicalType::BigInt,
+            LogicalType::Numeric
+        ]
+    );
+    assert!(
+        bind(
+            "SELECT COUNT(*), SUM(i+1) FROM t",
+            "t",
+            RelationId(1),
+            schema
+        )
+        .is_err()
+    );
+}

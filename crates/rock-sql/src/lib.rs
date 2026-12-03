@@ -454,7 +454,10 @@ fn bind_aggregate(
             {
                 count_star = true;
             }
-            sum |= is_sum_name(function).unwrap_or(false);
+            if is_sum_name(function)? {
+                let argument = aggregate_argument(function, plan.schema(), resolve, false)?;
+                sum |= matches!(argument, Some(Expr::Column(field)) if plan.schema().fields().iter().any(|f| f.id == field && matches!(f.data_type, LogicalType::Decimal(_))));
+            }
         }
         count_star && sum
     } else {
@@ -532,6 +535,25 @@ fn bind_aggregate(
                                 }) =>
                             {
                                 AggregateSlot::SumDecimal {
+                                    field,
+                                    id,
+                                    name: name.clone(),
+                                }
+                            }
+                            Some(Expr::Column(field))
+                                if (direct_source
+                                    || matches!(plan.node(), Node::InnerJoin { .. }))
+                                    && plan.schema().fields().iter().any(|f| {
+                                        f.id == field
+                                            && matches!(
+                                                f.data_type,
+                                                LogicalType::SmallInt
+                                                    | LogicalType::Integer
+                                                    | LogicalType::BigInt
+                                            )
+                                    }) =>
+                            {
+                                AggregateSlot::SumInteger {
                                     field,
                                     id,
                                     name: name.clone(),
