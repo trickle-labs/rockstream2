@@ -43,12 +43,13 @@ impl<'a> JoinCountEngine<'a> {
         let input = match count_plan.node() {
             Node::Count { input, .. }
             | Node::CountSumDecimal { input, .. }
-            | Node::SumDecimal { input, .. } => input,
+            | Node::SumDecimal { input, .. }
+            | Node::SumBigInt { input, .. } => input,
             _ => return Err(Error::UnsupportedPlan),
         };
         if matches!(
             count_plan.node(),
-            Node::CountSumDecimal { .. } | Node::SumDecimal { .. }
+            Node::CountSumDecimal { .. } | Node::SumDecimal { .. } | Node::SumBigInt { .. }
         ) && !matches!(input.node(), Node::InnerJoin { .. })
         {
             return Err(Error::UnsupportedPlan);
@@ -61,7 +62,7 @@ impl<'a> JoinCountEngine<'a> {
         if join.count_computed_unsupported
             || (matches!(
                 count_plan.node(),
-                Node::CountSumDecimal { .. } | Node::SumDecimal { .. }
+                Node::CountSumDecimal { .. } | Node::SumDecimal { .. } | Node::SumBigInt { .. }
             ) && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
         {
             return Err(Error::UnsupportedPlan);

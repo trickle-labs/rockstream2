@@ -510,7 +510,9 @@ fn bind_aggregate(
         {
             return Err(BindError::Unsupported);
         }
-        (None, Some(expr), None, _) if direct_source => {
+        (None, Some(expr), None, Some(LogicalType::BigInt))
+            if direct_source || matches!(plan.node(), Node::InnerJoin { .. }) =>
+        {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
         }
         (Some(None), Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_)))
@@ -1041,7 +1043,7 @@ fn bind_join_parts(parts: ParsedSelect, relations: &[Relation<'_>]) -> Result<Pl
             false,
         )?;
         if source_ids[0] == source_ids[1]
-            && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. }))
+            && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
         {
             return Err(BindError::Unsupported);
         }

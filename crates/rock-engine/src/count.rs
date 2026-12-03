@@ -137,7 +137,9 @@ impl<'a> CountEngine<'a> {
                 input,
                 groups,
                 expr,
-            } if !allow_join => (input, groups, Some(expr), None),
+            } if !allow_join || matches!(expr, Expr::Column(_)) => {
+                (input, groups, Some(expr), None)
+            }
             Node::SumDecimal {
                 input,
                 groups,
@@ -611,7 +613,10 @@ impl<'a> CountEngine<'a> {
                 .checked_add(self.output_bytes)
                 .ok_or(Error::WorkLimit)?,
         )?;
-        let wide_mode = matches!(self.plan.node(), Node::SumDecimal { .. });
+        let wide_mode = matches!(
+            self.plan.node(),
+            Node::SumDecimal { .. } | Node::SumBigInt { .. }
+        );
         let mut wide_changes: Vec<WideChange> = Vec::new();
         if wide_mode {
             budget.reserve(&mut wide_changes, changes.len())?;
@@ -697,12 +702,12 @@ impl<'a> CountEngine<'a> {
                     .checked_add(i256::from(weight))
                     .ok_or(Error::Overflow)?;
                 if self.sum_mode {
-                    let Value::Decimal(amount) =
-                        &row.values()[self.counted.expect("paired SUM field")]
-                    else {
-                        unreachable!("validated decimal argument")
+                    let coefficient = match &row.values()[self.counted.expect("SUM field")] {
+                        Value::BigInt(value) => i128::from(*value),
+                        Value::Decimal(value) => value.coefficient(),
+                        _ => unreachable!("validated SUM argument"),
                     };
-                    sum_terms.push((i, amount.coefficient(), weight));
+                    sum_terms.push((i, coefficient, weight));
                 }
             }
         }
