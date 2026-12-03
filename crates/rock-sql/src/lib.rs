@@ -148,7 +148,8 @@ fn bind_select(
                     bind_join_parts(inner, relations, true)?
                 }
                 union
-                    if selection.is_none() && (has_function(&projection) || groups.is_empty()) =>
+                    if (selection.is_none() || !has_function(&projection))
+                        && (has_function(&projection) || groups.is_empty()) =>
                 {
                     bind_union(union, relations)?
                 }
@@ -206,10 +207,8 @@ fn bind_select(
         });
     }
     if derived
-        && (!matches!(plan.node(), Node::UnionAll { .. })
-            || expressions
-                .iter()
-                .any(|p| !matches!(p.expr, Expr::Column(_))))
+        && !matches!(plan.node(), Node::UnionAll { .. })
+        && !matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::UnionAll { .. }))
     {
         return Err(BindError::Unsupported);
     }
