@@ -45,10 +45,6 @@ impl<'a> JoinCountEngine<'a> {
         Self::new_inner(plan, limits, true)
     }
     fn new_inner(plan: &'a Plan, limits: Limits, allow_avg: bool) -> Result<Self, Error> {
-        if matches!(plan.node(), Node::Project { input, .. } if matches!(input.node(), Node::OrderedAggregates { .. }))
-        {
-            return Err(Error::UnsupportedPlan);
-        }
         let count_plan = match plan.node() {
             Node::Project { input, .. } => input.as_ref(),
             _ => plan,

@@ -222,7 +222,7 @@ fn nullable_count_does_not_limit_joined_wide_decimal_sum() {
 }
 
 #[test]
-fn projected_ordered_join_is_fenced_until_collision_handling_is_shared() {
+fn projected_ordered_join_initializes_and_emits_projected_results() {
     use rock_algebra::{Expr, Projection};
     let d = DecimalType::new(8, 2).unwrap();
     let l = Schema::new(vec![field(1, LogicalType::BigInt)]).unwrap();
@@ -232,8 +232,8 @@ fn projected_ordered_join_is_fenced_until_collision_handling_is_shared() {
     ])
     .unwrap();
     let join = Plan::inner_join(
-        Plan::source(RelationId(1), l),
-        Plan::source(RelationId(2), r),
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
         vec![(FieldId(1), FieldId(2))],
     )
     .unwrap();
@@ -262,8 +262,39 @@ fn projected_ordered_join_is_fenced_until_collision_handling_is_shared() {
         }],
     )
     .unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&projected, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let left = Row::new(&l, vec![Value::BigInt(1)]).unwrap();
+    let right = Row::new(
+        &r,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(d, 250).unwrap()),
+        ],
+    )
+    .unwrap();
+    let empty = Row::new(projected.schema(), vec![Value::Null]).unwrap();
+    let value = Row::new(
+        projected.schema(),
+        vec![Value::Numeric(
+            ScaledNumeric::new(NumericInteger::from(250), 2).unwrap(),
+        )],
+    )
+    .unwrap();
+    let mut engine = JoinCountEngine::new(&projected, limits()).unwrap();
+    assert_eq!(engine.output(), &vec![(empty.clone(), 1)]);
+    assert_eq!(
+        engine
+            .apply(
+                Epoch(0),
+                &vec![(left.clone(), 1)],
+                &vec![(right.clone(), 1)]
+            )
+            .unwrap(),
+        &vec![(empty.clone(), -1), (value.clone(), 1)]
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), &vec![(left, -1)], &vec![(right, -1)])
+            .unwrap(),
+        &vec![(empty, 1), (value, -1)]
+    );
 }

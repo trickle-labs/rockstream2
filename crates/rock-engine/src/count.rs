@@ -82,6 +82,15 @@ pub(super) struct CountEpoch {
     next: Epoch,
 }
 
+struct PreparedOutput {
+    output: Vec<(Row, i64)>,
+    output_bytes: usize,
+    results: Vec<ResultChange>,
+    state_rows: usize,
+    peak_rows: usize,
+    state_bytes: usize,
+}
+
 struct ResultChange {
     row: Row,
     old: i64,
@@ -123,7 +132,14 @@ impl<'a> CountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         match plan.node() {
             Node::Count { .. } | Node::OrderedAggregates { .. } => (),
-            Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }) => (),
+            Node::Project { input, .. }
+                if matches!(
+                    input.node(),
+                    Node::Count { .. } | Node::OrderedAggregates { .. }
+                ) =>
+            {
+                ()
+            }
             _ => return Err(Error::UnsupportedPlan),
         }
         Self::new_inner(plan, limits, false)
@@ -853,18 +869,31 @@ impl<'a> CountEngine<'a> {
                 }
             }
         }
-        if output.len() > self.limits.output_rows {
+        if !self.collapsing && output.len() > self.limits.output_rows {
             return Err(Error::OutputLimit);
         }
         if peak_rows > self.limits.state_rows {
             return Err(Error::StateLimit);
         }
+        let PreparedOutput {
+            output,
+            output_bytes,
+            results,
+            state_rows,
+            peak_rows,
+            state_bytes,
+        } = self.prepare_result_output(
+            output,
+            output_bytes,
+            (state_rows, peak_rows, state_bytes),
+            budget,
+        )?;
         Ok(CountEpoch {
             input,
             groups: Vec::new(),
             slot_groups: groups,
             wide_groups: Vec::new(),
-            results: Vec::new(),
+            results,
             state_rows,
             peak_rows,
             state_bytes,
@@ -1362,6 +1391,40 @@ impl<'a> CountEngine<'a> {
                 }
             }
         }
+        let PreparedOutput {
+            output,
+            output_bytes,
+            results,
+            state_rows,
+            peak_rows,
+            state_bytes,
+        } = self.prepare_result_output(
+            output,
+            output_bytes,
+            (state_rows, peak_rows, state_bytes),
+            budget,
+        )?;
+        Ok(CountEpoch {
+            input,
+            groups,
+            slot_groups: Vec::new(),
+            wide_groups,
+            results,
+            state_rows,
+            peak_rows,
+            state_bytes,
+            output,
+            output_bytes,
+            next,
+        })
+    }
+    fn prepare_result_output(
+        &self,
+        mut output: Vec<(Row, i64)>,
+        mut output_bytes: usize,
+        (mut state_rows, mut peak_rows, mut state_bytes): (usize, usize, usize),
+        budget: &mut Budget,
+    ) -> Result<PreparedOutput, Error> {
         if let Some(outer) = self.output_plan {
             (output, output_bytes) = project_output(outer, &self.projection, output, budget)?;
         }
@@ -1439,18 +1502,13 @@ impl<'a> CountEngine<'a> {
                 return Err(Error::StateLimit);
             }
         }
-        Ok(CountEpoch {
-            input,
-            groups,
-            slot_groups: Vec::new(),
-            wide_groups,
+        Ok(PreparedOutput {
+            output,
+            output_bytes,
             results,
             state_rows,
             peak_rows,
             state_bytes,
-            output,
-            output_bytes,
-            next,
         })
     }
     pub(super) fn commit_epoch(&mut self, prepared: CountEpoch) {
