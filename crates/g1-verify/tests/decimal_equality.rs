@@ -690,3 +690,81 @@ fn join_input_cast_equality_preserves_source_validation_and_retry() {
         &vec![(joined, -2)]
     );
 }
+
+#[test]
+fn equality_byte_limit_keeps_seeded_state_for_retry() {
+    let source = DecimalType::new(4, 2).unwrap();
+    let target = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "x".into(),
+        data_type: LogicalType::Decimal(source),
+        nullable: false,
+    }])
+    .unwrap();
+    let row = |n| {
+        Row::new(
+            &schema,
+            vec![Value::Decimal(Decimal::new(source, n).unwrap())],
+        )
+        .unwrap()
+    };
+    let yes = row(125);
+    let plan = Plan::filter(
+        Plan::source(RelationId(1), schema.clone()),
+        Expr::Equal(
+            Box::new(Expr::CastDecimal {
+                field: FieldId(1),
+                target,
+            }),
+            Box::new(Expr::Literal {
+                value: Value::Decimal(Decimal::new(target, 13).unwrap()),
+                data_type: LogicalType::Decimal(target),
+            }),
+        ),
+    )
+    .unwrap();
+    let seed_fits = |bytes| {
+        let mut l = limits();
+        l.bytes = bytes;
+        Engine::new(&plan, l).is_ok_and(|mut e| {
+            e.apply(Epoch(0), RelationId(1), &vec![(yes.clone(), 1)])
+                .is_ok()
+                && e.apply(Epoch(1), RelationId(1), &vec![(yes.clone(), -1)])
+                    .is_ok()
+        })
+    };
+    let mut lo = 0;
+    let mut hi = limits().bytes;
+    assert!(seed_fits(hi));
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if seed_fits(mid) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let mut lim = limits();
+    lim.bytes = lo;
+    let mut e = Engine::new(&plan, lim).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(yes.clone(), 1)])
+            .unwrap(),
+        &vec![(yes.clone(), 1)]
+    );
+    let extra: Vec<_> = (200..215).map(|n| (row(n), 1)).collect();
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &extra),
+        Err(Error::ByteLimit)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(row(200), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(yes.clone(), -1)])
+            .unwrap(),
+        &vec![(yes, -1)]
+    );
+}
