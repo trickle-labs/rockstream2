@@ -394,7 +394,7 @@ impl Plan {
         let source_input = matches!(input.node(), Node::Source(_))
             || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
             || matches!(input.node(), Node::InnerJoin { left, right, .. }
-                if matches!((left.node(), right.node()), (Node::Source(a), Node::Source(b)) if a != b));
+                if matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b));
         if !source_input || slots.is_empty() || slots.len() > 3 {
             return Err(PlanError::WrongExpressionType);
         }
@@ -454,6 +454,30 @@ impl Plan {
                     )
                 })
                 .ok_or(PlanError::ResourceLimit)?;
+            for role in [left.as_ref(), right.as_ref()] {
+                if let Node::Project {
+                    input: source,
+                    expressions,
+                } = role.node()
+                {
+                    retained = retained
+                        .checked_add(std::mem::size_of::<Plan>())
+                        .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
+                        .and_then(|n| {
+                            n.checked_add(
+                                expressions
+                                    .capacity()
+                                    .checked_mul(std::mem::size_of::<Projection>())?,
+                            )
+                        })
+                        .and_then(|n| {
+                            expressions
+                                .iter()
+                                .try_fold(n, |n, p| n.checked_add(p.name.capacity()))
+                        })
+                        .ok_or(PlanError::ResourceLimit)?;
+                }
+            }
         }
         retained = retained
             .checked_add(
