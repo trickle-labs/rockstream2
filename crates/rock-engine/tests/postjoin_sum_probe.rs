@@ -106,6 +106,7 @@ fn unmatched_fallible_predicate_is_masked_then_matched_error_retries() {
     )
     .unwrap();
     let null = Row::new(p.schema(), vec![Value::Null]).unwrap();
+    assert_eq!(delta.len(), 2, "duplicate or missing output rows");
     assert_eq!(
         delta
             .iter()
@@ -794,6 +795,204 @@ fn postjoin_reference_enforces_work_and_byte_limits() {
         assert!(trial(high).is_ok());
         eprintln!(
             "postjoin reference {} rejection={low}, success={high}",
+            if work { "work" } else { "bytes" }
+        );
+    }
+}
+
+#[test]
+fn postjoin_output_limit_rolls_back_both_sources_and_retries() {
+    use rock_algebra::Node;
+    let (base, l, r, d) = setup(Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    });
+    let Node::SumDecimal { input, field, .. } = base.node() else {
+        panic!("SUM")
+    };
+    let p = Plan::sum_decimal(
+        (**input).clone(),
+        vec![FieldId(2)],
+        *field,
+        FieldId(5),
+        "sum".into(),
+    )
+    .unwrap();
+    let left = |key, group| Row::new(&l, vec![Value::BigInt(key), Value::BigInt(group)]).unwrap();
+    let right = |key, n| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(key),
+                Value::Decimal(Decimal::new(d, n).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, fresh, old, new) = (left(7, 9), left(8, 10), right(7, 200), right(7, 400));
+    let mut limits = lim();
+    limits.output_rows = 1;
+    let mut e = JoinCountEngine::new(&p, limits).unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(old.clone(), 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(fresh.clone(), 1)],
+            &vec![(old.clone(), -1), (new.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(fresh, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(new, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let delta = e
+        .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(old.clone(), -1)])
+        .unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].0, before[0].0);
+    assert_eq!(delta[0].1, -1);
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(a.clone(), 1)], &vec![(old.clone(), 1)])
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        e.apply(Epoch(3), &vec![(a, -1)], &vec![(old, -1)])
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn postjoin_work_and_byte_limits_roll_back_both_sources() {
+    let (p, l, r, d) = setup(Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    });
+    let left = |k| Row::new(&l, vec![Value::BigInt(k), Value::BigInt(1)]).unwrap();
+    let right = |k| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(k),
+                Value::Decimal(Decimal::new(d, 200).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let (seed_l, seed_r) = (left(0), right(0));
+    let dl: Vec<_> = (1..=6).map(|k| (left(k), 1)).collect();
+    let dr: Vec<_> = (1..=6).map(|k| (right(k), 1)).collect();
+    for work in [true, false] {
+        let high = if work { 1_000_000_000 } else { 100_000_000 };
+        let trial = |n| {
+            let mut limits = lim();
+            if work {
+                limits.work = n
+            } else {
+                limits.bytes = n
+            };
+            let Ok(mut e) = JoinCountEngine::new(&p, limits) else {
+                return false;
+            };
+            if e.apply(
+                Epoch(0),
+                &vec![(seed_l.clone(), 1)],
+                &vec![(seed_r.clone(), 1)],
+            )
+            .is_err()
+            {
+                return false;
+            }
+            e.apply(Epoch(1), &dl, &dr).is_ok()
+        };
+        assert!(trial(high));
+        let (mut low, mut hi) = (0, high);
+        while low + 1 < hi {
+            let mid = low + (hi - low) / 2;
+            if trial(mid) { hi = mid } else { low = mid }
+        }
+        let mut limits = lim();
+        if work {
+            limits.work = low
+        } else {
+            limits.bytes = low
+        };
+        let mut e = JoinCountEngine::new(&p, limits).unwrap();
+        e.apply(
+            Epoch(0),
+            &vec![(seed_l.clone(), 1)],
+            &vec![(seed_r.clone(), 1)],
+        )
+        .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), &dl, &dr),
+            Err(if work {
+                Error::WorkLimit
+            } else {
+                Error::ByteLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(dr[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let retry = e
+            .apply(
+                Epoch(1),
+                &vec![(seed_l.clone(), -1)],
+                &vec![(seed_r.clone(), -1)],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            scalar_deltas(&retry),
+            std::collections::BTreeMap::from([("NULL".into(), 1), ("2.00".into(), -1)])
+        );
+        let mut clean = JoinCountEngine::new(&p, limits).unwrap();
+        clean
+            .apply(
+                Epoch(0),
+                &vec![(seed_l.clone(), 1)],
+                &vec![(seed_r.clone(), 1)],
+            )
+            .unwrap();
+        let replay = clean
+            .apply(
+                Epoch(1),
+                &vec![(seed_l.clone(), -1)],
+                &vec![(seed_r.clone(), -1)],
+            )
+            .unwrap();
+        assert_eq!(scalar_deltas(replay), scalar_deltas(&retry));
+        assert_eq!(
+            e.apply(Epoch(2), &vec![(seed_l.clone(), -1)], &vec![]),
+            Err(Error::InvalidMultiplicity)
+        );
+        eprintln!(
+            "postjoin runtime {} rejection={low}, success={hi}",
             if work { "work" } else { "bytes" }
         );
     }
