@@ -20,6 +20,7 @@ mod avg_decimal;
 mod count;
 mod join;
 mod join_count;
+mod ordered_stages;
 mod sum;
 mod union_count;
 mod union_join;
