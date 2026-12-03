@@ -302,10 +302,10 @@ impl<'a> JoinEngine<'a> {
         }
         if left_id == right_id
             && (lossy
-                || left_chain
-                || right_chain
-                || input_has_appended(left)
-                || input_has_appended(right))
+                || left_source.projects > 1
+                || right_source.projects > 1
+                || left.schema().fields().len() != left_schema.fields().len()
+                || right.schema().fields().len() != right_schema.fields().len())
         {
             return Err(Error::UnsupportedPlan);
         }

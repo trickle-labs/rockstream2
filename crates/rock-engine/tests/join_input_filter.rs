@@ -217,7 +217,7 @@ fn input_filter_state_exhaustion_is_atomic() {
 }
 
 #[test]
-fn nested_filtered_self_join_remains_rejected() {
+fn nested_filtered_self_join_preserves_role_predicates() {
     let schema = schema(1, 2);
     let left = Plan::filter(
         filter(schema.clone(), 1, 2, 0),
@@ -228,7 +228,7 @@ fn nested_filtered_self_join_remains_rejected() {
     )
     .unwrap();
     let right = Plan::project(
-        Plan::source(RelationId(1), schema),
+        Plan::source(RelationId(1), schema.clone()),
         vec![
             rock_algebra::Projection {
                 id: FieldId(3),
@@ -244,10 +244,22 @@ fn nested_filtered_self_join_remains_rejected() {
     )
     .unwrap();
     let plan = Plan::inner_join(left, right, vec![(FieldId(1), FieldId(3))]).unwrap();
-    assert!(matches!(
-        JoinEngine::new(&plan, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let source = row(&schema, 1, Some(2));
+    let expected = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(2),
+            Value::BigInt(1),
+            Value::BigInt(2),
+        ],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine.apply_self(Epoch(0), &vec![(source, 2)]).unwrap(),
+        &[(expected, 4)]
+    );
 }
 
 #[test]
