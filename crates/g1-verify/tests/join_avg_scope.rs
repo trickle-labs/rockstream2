@@ -5,7 +5,7 @@ use rock_engine::{AvgEngine, Engine, Error, JoinAvgEngine, JoinCountEngine, Limi
 use rock_sql::{Relation, bind_join};
 
 #[test]
-fn joined_decimal_avg_is_not_admitted_by_runtime_or_sql() {
+fn joined_decimal_avg_uses_dedicated_runtime_and_remains_sql_fenced() {
     let field = |id, name: &str, data_type| Field {
         id: FieldId(id),
         name: name.into(),
