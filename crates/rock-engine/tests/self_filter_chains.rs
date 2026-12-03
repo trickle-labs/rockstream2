@@ -486,3 +486,184 @@ fn self_chain_still_rejects_lossy_appended_and_numeric_sources() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn both_alias_filter_chains_keep_distinct_role_predicates() {
+    use rock_algebra::Projection;
+    let s = schema(1, 2);
+    for different_keys in [false, true] {
+        let left = nested(s.clone(), 1, 1, 2);
+        let right = Plan::project(
+            Plan::source(RelationId(1), s.clone()),
+            vec![
+                Projection {
+                    id: FieldId(3),
+                    name: "k".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(4),
+                    name: "v".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap();
+        let right = Plan::filter(
+            right,
+            Expr::Greater(Box::new(Expr::Column(FieldId(4))), Box::new(lit(0))),
+        )
+        .unwrap();
+        let right = Plan::filter(
+            right,
+            Expr::Greater(Box::new(Expr::Column(FieldId(3))), Box::new(lit(1))),
+        )
+        .unwrap();
+        let right = Plan::filter(
+            right,
+            Expr::Literal {
+                value: Value::Boolean(true),
+                data_type: LogicalType::Boolean,
+            },
+        )
+        .unwrap();
+        let p = Plan::inner_join(
+            left,
+            right,
+            vec![(FieldId(1), FieldId(if different_keys { 4 } else { 3 }))],
+        )
+        .unwrap();
+        let (a, b, hidden) = (
+            row(&s, 1, Some(1)),
+            row(&s, 2, Some(2)),
+            row(&s, 0, Some(i64::MAX)),
+        );
+        let expected = Row::new(
+            p.schema(),
+            vec![
+                Value::BigInt(2),
+                Value::BigInt(2),
+                Value::BigInt(2),
+                Value::BigInt(2),
+            ],
+        )
+        .unwrap();
+        let mut e = JoinEngine::new(&p, limits()).unwrap();
+        assert_eq!(
+            e.apply_self(
+                Epoch(0),
+                &vec![(a.clone(), 1), (b.clone(), 2), (hidden.clone(), 1)]
+            )
+            .unwrap(),
+            &[(expected.clone(), 4)]
+        );
+        assert_eq!(
+            evaluate(
+                &p,
+                &Sources::from([(
+                    RelationId(1),
+                    vec![(a.clone(), 1), (b.clone(), 2), (hidden.clone(), 1)]
+                )]),
+                ReferenceLimits {
+                    rows: 1000,
+                    bytes: 10_000_000,
+                    work: 100_000_000
+                }
+            )
+            .unwrap(),
+            BTreeMap::from([(expected.clone(), 4)])
+        );
+        let counted = Plan::count(p.clone(), vec![], None, FieldId(10), "n".into()).unwrap();
+        let output = |n| Row::new(counted.schema(), vec![Value::BigInt(n)]).unwrap();
+        let mut count = JoinCountEngine::new(&counted, limits()).unwrap();
+        assert_eq!(
+            count
+                .apply_self(Epoch(0), &vec![(a, 1), (b.clone(), 2), (hidden.clone(), 1)])
+                .unwrap(),
+            &[(output(0), -1), (output(4), 1)]
+        );
+        assert_eq!(
+            count.apply_self(Epoch(1), &vec![(hidden.clone(), -2)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(count.epoch(), Epoch(1));
+        assert_eq!(
+            count
+                .apply_self(Epoch(1), &vec![(b.clone(), -1), (hidden.clone(), -1)])
+                .unwrap(),
+            &[(output(4), -1), (output(1), 1)]
+        );
+        assert_eq!(
+            e.apply_self(Epoch(1), &vec![(hidden.clone(), -2)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(
+            e.apply_self(Epoch(1), &vec![(b, -1), (hidden, -1)])
+                .unwrap(),
+            &[(expected, -3)]
+        );
+    }
+}
+
+#[test]
+fn unmatched_unmasked_predicate_error_rejects_then_retries() {
+    use rock_algebra::Projection;
+    let s = schema(1, 2);
+    let left = nested(s.clone(), 1, 1, 2);
+    let right = Plan::project(
+        Plan::source(RelationId(1), s.clone()),
+        vec![
+            Projection {
+                id: FieldId(3),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(4),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let right = Plan::filter(
+        right,
+        Expr::Literal {
+            value: Value::Boolean(false),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let right = Plan::filter(
+        right,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let p = Plan::inner_join(left, right, vec![(FieldId(1), FieldId(3))]).unwrap();
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    let bad = row(&s, 2, Some(i64::MAX));
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(bad.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert_eq!(
+        e.apply_self(Epoch(0), &vec![(bad, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let good = row(&s, 2, Some(1));
+    assert!(
+        e.apply_self(Epoch(0), &vec![(good.clone(), 1)])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        e.apply_self(Epoch(1), &vec![(good, -1)])
+            .unwrap()
+            .is_empty()
+    );
+}
