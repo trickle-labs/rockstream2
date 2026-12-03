@@ -766,3 +766,39 @@ fn paired_decimal_sum_constructor_rejects_lossy_input() {
         Err(rock_algebra::PlanError::WrongExpressionType)
     ));
 }
+
+#[test]
+fn wide_phantom_group_cancels_before_fallible_count_argument() {
+    let (l, r) = schemas();
+    let plus = Expr::Add(
+        Box::new(Expr::Column(FieldId(12))),
+        Box::new(Expr::Literal {
+            value: Value::BigInt(1),
+            data_type: LogicalType::BigInt,
+        }),
+    );
+    let p = count(&l, &r, false, Some(plus));
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let rows: Vec<_> = (1..=3)
+        .map(|i| (left(&l, i, Some(i64::MAX)), i64::MAX))
+        .collect();
+    let y = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+    assert_eq!(e.output(), &[(result(&p, None, 0), 1)]);
+    assert!(
+        e.apply(Epoch(0), &vec![], &vec![(y.clone(), i64::MAX)])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        e.apply(Epoch(1), &rows, &vec![(y.clone(), -i64::MAX)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![], &vec![(y, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(2));
+    let remove = rows.into_iter().map(|(row, n)| (row, -n)).collect();
+    assert!(e.apply(Epoch(2), &remove, &vec![]).unwrap().is_empty());
+}
