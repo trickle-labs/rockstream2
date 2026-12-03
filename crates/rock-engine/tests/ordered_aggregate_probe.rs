@@ -445,3 +445,151 @@ fn decimal_sum_slot_preserves_declared_representation_and_display() {
         assert_eq!(reference.to_string(), raw);
     }
 }
+
+#[test]
+fn ordered_slots_seeded_limits_reject_atomically_and_retry() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(id),
+                Value::BigInt(id),
+                Value::Decimal(Decimal::new(d, i128::from(id)).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let seed = row(1);
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![FieldId(1)],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(2),
+                id: FieldId(4),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(3),
+                id: FieldId(5),
+                name: "s".into(),
+            },
+        ],
+    )
+    .unwrap();
+    for byte_mode in [false, true] {
+        let fits = |n| {
+            let mut l = limits();
+            if byte_mode {
+                l.bytes = n;
+            } else {
+                l.work = n;
+            }
+            CountEngine::new(&plan, l).is_ok_and(|mut e| {
+                e.apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+                    .is_ok()
+                    && e.apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                        .is_ok()
+            })
+        };
+        let (mut lo, mut hi) = (
+            0,
+            if byte_mode {
+                limits().bytes
+            } else {
+                limits().work
+            },
+        );
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        let mut l = limits();
+        if byte_mode {
+            l.bytes = lo;
+        } else {
+            l.work = lo;
+        }
+        let mut e = CountEngine::new(&plan, l).unwrap();
+        let first = e
+            .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap()
+            .to_vec();
+        let batch = (2..12).map(|id| (row(id), 1)).collect::<Vec<_>>();
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &batch),
+            Err(if byte_mode {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), first);
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(row(2), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let mut clean = CountEngine::new(&plan, l).unwrap();
+        clean
+            .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap();
+        let expected = clean
+            .apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                .unwrap(),
+            expected
+        );
+    }
+    for expected_error in [Error::StateLimit, Error::OutputLimit] {
+        let mut l = limits();
+        if expected_error == Error::StateLimit {
+            l.state_rows = 2;
+        } else {
+            l.output_rows = 1;
+        }
+        let mut e = CountEngine::new(&plan, l).unwrap();
+        let first = e
+            .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap()
+            .to_vec();
+        let changes = if expected_error == Error::StateLimit {
+            vec![(row(2), 1)]
+        } else {
+            vec![(seed.clone(), -1), (row(2), 1)]
+        };
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &changes),
+            Err(expected_error)
+        );
+        assert_eq!(e.output(), first);
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(row(2), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let mut clean = CountEngine::new(&plan, l).unwrap();
+        clean
+            .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap();
+        let expected = clean
+            .apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                .unwrap(),
+            expected
+        );
+    }
+}
