@@ -181,6 +181,10 @@ pub struct Projection {
 /// A bounded direct-source aggregate slot. Slots retain their declared order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AggregateSlot {
+    CountStar {
+        id: FieldId,
+        name: String,
+    },
     Count {
         field: FieldId,
         id: FieldId,
@@ -471,8 +475,9 @@ impl Plan {
         }
         for (i, slot) in slots.iter().enumerate() {
             let (field, id, name, sum) = match slot {
-                AggregateSlot::Count { field, id, name } => (*field, *id, name, false),
-                AggregateSlot::SumDecimal { field, id, name } => (*field, *id, name, true),
+                AggregateSlot::CountStar { id, name } => (None, *id, name, false),
+                AggregateSlot::Count { field, id, name } => (Some(*field), *id, name, false),
+                AggregateSlot::SumDecimal { field, id, name } => (Some(*field), *id, name, true),
             };
             retained = retained
                 .checked_add(name.capacity())
@@ -482,17 +487,20 @@ impl Plan {
                 .ok_or(PlanError::ResourceLimit)?;
             let duplicate = groups.contains(&id)
                 || slots[..i].iter().any(|slot| match slot {
-                    AggregateSlot::Count { id: prior, .. }
+                    AggregateSlot::CountStar { id: prior, .. }
+                    | AggregateSlot::Count { id: prior, .. }
                     | AggregateSlot::SumDecimal { id: prior, .. } => *prior == id,
                 });
             if duplicate {
                 return Err(PlanError::DuplicateOutput(id));
             }
-            let descriptor = Expr::Column(field).descriptor(input.schema())?.0;
-            if descriptor == LogicalType::Numeric
-                || (sum && !matches!(descriptor, LogicalType::Decimal(_)))
-            {
-                return Err(PlanError::WrongExpressionType);
+            if let Some(field) = field {
+                let descriptor = Expr::Column(field).descriptor(input.schema())?.0;
+                if descriptor == LogicalType::Numeric
+                    || (sum && !matches!(descriptor, LogicalType::Decimal(_)))
+                {
+                    return Err(PlanError::WrongExpressionType);
+                }
             }
         }
         let output_count = groups
@@ -550,7 +558,9 @@ impl Plan {
         }
         for slot in &slots {
             let (id, name, sum) = match slot {
-                AggregateSlot::Count { id, name, .. } => (*id, name, false),
+                AggregateSlot::CountStar { id, name } | AggregateSlot::Count { id, name, .. } => {
+                    (*id, name, false)
+                }
                 AggregateSlot::SumDecimal { id, name, .. } => (*id, name, true),
             };
             fields.push(Field {
@@ -2522,7 +2532,9 @@ fn evaluate_node_boundary(
                 let mut values = budget.values(slots.len())?;
                 for slot in slots {
                     values.push(match slot {
-                        AggregateSlot::Count { .. } => Value::BigInt(0),
+                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                            Value::BigInt(0)
+                        }
                         AggregateSlot::SumDecimal { .. } => Value::Null,
                     });
                 }
@@ -2563,7 +2575,9 @@ fn evaluate_node_boundary(
                 }
                 for slot in slots {
                     values.push(match slot {
-                        AggregateSlot::Count { .. } => Value::BigInt(0),
+                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                            Value::BigInt(0)
+                        }
                         AggregateSlot::SumDecimal { .. } => Value::Null,
                     });
                 }
@@ -2574,10 +2588,19 @@ fn evaluate_node_boundary(
                 let state = grouped
                     .entry(key)
                     .or_insert(([0; 3], [NumericInteger::ZERO; 3]));
+                budget.work(slots.len())?;
                 for (i, slot) in slots.iter().enumerate() {
+                    if matches!(slot, AggregateSlot::CountStar { .. }) {
+                        budget.work(1)?;
+                        state.0[i] = state.0[i]
+                            .checked_add(i128::from(weight))
+                            .ok_or(EvaluationError::Overflow)?;
+                        continue;
+                    }
                     let field = match slot {
                         AggregateSlot::Count { field, .. }
                         | AggregateSlot::SumDecimal { field, .. } => field,
+                        AggregateSlot::CountStar { .. } => unreachable!(),
                     };
                     budget.work(
                         input
@@ -2637,9 +2660,11 @@ fn evaluate_node_boundary(
                 }
                 for (i, slot) in slots.iter().enumerate() {
                     values.push(match slot {
-                        AggregateSlot::Count { .. } => Value::BigInt(
-                            i64::try_from(counts[i]).map_err(|_| EvaluationError::Overflow)?,
-                        ),
+                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                            Value::BigInt(
+                                i64::try_from(counts[i]).map_err(|_| EvaluationError::Overflow)?,
+                            )
+                        }
                         AggregateSlot::SumDecimal { field, .. } => {
                             if counts[i] == 0 {
                                 Value::Null

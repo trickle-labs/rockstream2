@@ -1107,3 +1107,210 @@ fn filtered_slot_constructor_counts_both_schemas_and_predicate_backing() {
         Err(PlanError::ResourceLimit)
     ));
 }
+
+#[test]
+fn count_star_and_nullable_slots_keep_independent_support() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id, x: Option<i64>, n| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(id),
+                x.map_or(Value::Null, Value::BigInt),
+                Value::Decimal(Decimal::new(d, n).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let a = row(1, None, 100);
+    let b = row(2, Some(7), -100);
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(4),
+                name: "all".into(),
+            },
+            AggregateSlot::Count {
+                field: FieldId(2),
+                id: FieldId(5),
+                name: "nonnull".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(3),
+                id: FieldId(6),
+                name: "sum".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let out = |all, c, sum: Option<i128>| {
+        Row::new(
+            plan.schema(),
+            vec![
+                Value::BigInt(all),
+                Value::BigInt(c),
+                sum.map_or(Value::Null, |n| {
+                    Value::Numeric(ScaledNumeric::new(NumericInteger::from(n), 2).unwrap())
+                }),
+            ],
+        )
+        .unwrap()
+    };
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    assert_eq!(e.output(), &vec![(out(0, 0, None), 1)]);
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(a.clone(), 1), (b.clone(), 1)]
+        )
+        .unwrap(),
+        &vec![(out(0, 0, None), -1), (out(2, 1, Some(0)), 1)]
+    );
+    let prior = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a.clone(), i64::MAX - 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.output(), prior);
+    assert_eq!(e.epoch(), Epoch(1));
+    let sum = (i64::MAX as i128 - 2) * 100;
+    let change = vec![(a.clone(), i64::MAX - 2)];
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &change).unwrap(),
+        &vec![(out(2, 1, Some(0)), -1), (out(i64::MAX, 1, Some(sum)), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(
+                RelationId(1),
+                vec![(a.clone(), i64::MAX - 1), (b.clone(), 1)]
+            )]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(out(i64::MAX, 1, Some(sum)), 1)])
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(2),
+            RelationId(1),
+            &vec![(a, -(i64::MAX - 1)), (b, -1)]
+        )
+        .unwrap(),
+        &vec![(out(i64::MAX, 1, Some(sum)), -1), (out(0, 0, None), 1)]
+    );
+}
+
+#[test]
+fn sum_nonnull_support_above_i64_survives_signed_replacement() {
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id, n| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(id),
+                Value::Null,
+                Value::Decimal(Decimal::new(d, n).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let a = row(1, 3);
+    let b = row(2, -3);
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(2),
+                id: FieldId(4),
+                name: "null_count".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(3),
+                id: FieldId(5),
+                name: "sum".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let magnitude = (i64::MAX as i128 - 1) * 3;
+    let out = |n: Option<i128>| {
+        Row::new(
+            plan.schema(),
+            vec![
+                Value::BigInt(0),
+                n.map_or(Value::Null, |v| {
+                    Value::Numeric(ScaledNumeric::new(NumericInteger::from(v), 2).unwrap())
+                }),
+            ],
+        )
+        .unwrap()
+    };
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    let initial = vec![(a.clone(), i64::MAX), (b.clone(), 1)];
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &initial).unwrap(),
+        &vec![(out(None), -1), (out(Some(magnitude)), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), initial)]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(out(Some(magnitude)), 1)])
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(a.clone(), -(i64::MAX - 1)), (b.clone(), i64::MAX - 1)]
+        )
+        .unwrap(),
+        &vec![(out(Some(magnitude)), -1), (out(Some(-magnitude)), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), vec![(a.clone(), 1), (b.clone(), i64::MAX)])]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(out(Some(-magnitude)), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(a, -1), (b, -i64::MAX)])
+            .unwrap(),
+        &vec![(out(Some(-magnitude)), -1), (out(None), 1)]
+    );
+}

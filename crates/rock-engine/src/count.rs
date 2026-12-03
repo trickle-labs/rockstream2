@@ -337,9 +337,9 @@ impl<'a> CountEngine<'a> {
             budget.work(slots.len())?;
             for slot in slots {
                 let name = match slot {
-                    AggregateSlot::Count { name, .. } | AggregateSlot::SumDecimal { name, .. } => {
-                        name
-                    }
+                    AggregateSlot::CountStar { name, .. }
+                    | AggregateSlot::Count { name, .. }
+                    | AggregateSlot::SumDecimal { name, .. } => name,
                 };
                 budget.bytes(name.capacity())?;
                 budget.work(
@@ -378,7 +378,9 @@ impl<'a> CountEngine<'a> {
                 budget.reserve(&mut values, slots.len())?;
                 for slot in slots {
                     values.push(match slot {
-                        AggregateSlot::Count { .. } => Value::BigInt(0),
+                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
+                            Value::BigInt(0)
+                        }
                         AggregateSlot::SumDecimal { .. } => Value::Null,
                     });
                 }
@@ -711,10 +713,16 @@ impl<'a> CountEngine<'a> {
             let delta = i128::from(item.new) - i128::from(item.old);
             let group = &mut groups[i].new;
             group.total = group.total.checked_add(delta).ok_or(Error::Overflow)?;
+            budget.work(slots.len())?;
             for (j, slot) in slots.iter().enumerate() {
+                if matches!(slot, AggregateSlot::CountStar { .. }) {
+                    budget.work(1)?;
+                    continue;
+                }
                 let field = match slot {
                     AggregateSlot::Count { field, .. }
                     | AggregateSlot::SumDecimal { field, .. } => *field,
+                    AggregateSlot::CountStar { .. } => unreachable!(),
                 };
                 budget.work(
                     self.schema
@@ -863,6 +871,9 @@ impl<'a> CountEngine<'a> {
         }
         for (i, slot) in slots.iter().enumerate() {
             match slot {
+                AggregateSlot::CountStar { .. } => values.push(Value::BigInt(
+                    i64::try_from(state.total).map_err(|_| Error::Overflow)?,
+                )),
                 AggregateSlot::Count { .. } => values.push(Value::BigInt(
                     i64::try_from(state.counts[i]).map_err(|_| Error::Overflow)?,
                 )),
