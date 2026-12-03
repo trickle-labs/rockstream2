@@ -1624,3 +1624,6 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-union-projection-inde
 subprocess.run(['python3', '-B', str(root / 'scripts/check-standalone-union-project-sql.py')], cwd=root, check=True, env=os.environ)
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-union-sql-independent.py')], cwd=root, check=True, env=os.environ)
 subprocess.run(['python3', '-B', str(root / 'scripts/check-staged-union-count-sql-independent.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL same-descriptor DECIMAL cast equality and independent controls.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-decimal-cast-equality-sql.py')], cwd=root, check=True, env=os.environ)
