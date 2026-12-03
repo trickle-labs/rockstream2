@@ -447,20 +447,21 @@ impl Plan {
             || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
             || matches!(aggregate_input.node(), Node::InnerJoin { left, right, .. }
                 if matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b));
-        if !source_input
-            || slots.is_empty()
-            || (union_join
-                && slots.iter().any(|slot| {
-                    !matches!(
-                        slot,
-                        AggregateSlot::CountExpr { .. } | AggregateSlot::SumDecimal { .. }
-                    )
-                }))
-        {
+        if !source_input || slots.is_empty() {
             return Err(PlanError::WrongExpressionType);
         }
         if slots.len() > MAX_ITEMS {
             return Err(PlanError::ResourceLimit);
+        }
+        if union_join
+            && slots.iter().any(|slot| {
+                !matches!(
+                    slot,
+                    AggregateSlot::CountExpr { .. } | AggregateSlot::SumDecimal { .. }
+                )
+            })
+        {
+            return Err(PlanError::WrongExpressionType);
         }
         if input.depth >= 128 || groups.len() > MAX_ITEMS || input.schema.fields().len() > MAX_ITEMS
         {
@@ -2647,10 +2648,11 @@ fn evaluate_joined_ordered(
                         Some(Value::BigInt(v)) => i128::from(*v),
                         _ => unreachable!("validated sum argument"),
                     };
-                    let coefficient = WideInteger::from_i128(coefficient);
                     let term = match small_weight {
-                        Some(weight) => coefficient.checked_mul_i128(weight),
-                        None => coefficient.checked_mul_nonnegative_i256(weight),
+                        Some(weight) => {
+                            WideInteger::from_i128(coefficient).checked_mul_i128(weight)
+                        }
+                        None => WideInteger::from(weight).checked_mul_i128(coefficient),
                     }
                     .ok_or(EvaluationError::Overflow)?;
                     let sum = if i < 3 {

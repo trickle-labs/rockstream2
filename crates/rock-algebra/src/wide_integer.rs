@@ -1,6 +1,6 @@
 //! Fixed-width sign-magnitude integer for bounded joined SUM coefficients.
 use core::{cmp::Ordering, fmt};
-use crypto_bigint::{CheckedAdd, CheckedSub, Limb, NonZero, U128, U256, U384};
+use crypto_bigint::{CheckedAdd, CheckedSub, Limb, NonZero, U128, U384};
 use rock_core::NumericInteger as i256;
 
 /// Exact signed magnitude with 384 magnitude bits; zero has one encoding.
@@ -49,19 +49,6 @@ impl WideInteger {
         )?;
         Some(Self {
             negative: magnitude != U384::ZERO && (self.negative ^ (factor < 0)),
-            magnitude,
-        })
-    }
-    pub fn checked_mul_nonnegative_i256(self, factor: i256) -> Option<Self> {
-        if factor < i256::ZERO {
-            return None;
-        }
-        let magnitude = Option::<U384>::from(
-            self.magnitude
-                .checked_mul(&U256::from_le_slice(&factor.to_le_bytes())),
-        )?;
-        Some(Self {
-            negative: self.negative && magnitude != U384::ZERO,
             magnitude,
         })
     }
