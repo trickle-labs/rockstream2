@@ -370,3 +370,73 @@ fn same_key_filtered_alias_wide_pair_drains_and_retries() {
         Err(Error::InvalidMultiplicity)
     );
 }
+
+#[test]
+fn filtered_input_keeps_excluded_rows_during_wide_fallback() {
+    let l = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "key".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "enabled".into(),
+            data_type: LogicalType::Boolean,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let r = input(3);
+    let left = Plan::filter(
+        Plan::source(RelationId(1), l.clone()),
+        Expr::Column(FieldId(2)),
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        left,
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let p = Plan::filter(
+        join,
+        Expr::Literal {
+            value: Value::Boolean(false),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let left_row = |enabled| Row::new(&l, vec![Value::BigInt(7), Value::Boolean(enabled)]).unwrap();
+    let (included, excluded, right) = (
+        left_row(true),
+        left_row(false),
+        Row::new(&r, vec![Value::BigInt(7)]).unwrap(),
+    );
+    let mut e = JoinEngine::new(&p, limits()).unwrap();
+    let m = i64::MAX;
+    assert!(
+        e.apply(
+            Epoch(0),
+            &vec![(included.clone(), m), (excluded.clone(), m)],
+            &vec![(right.clone(), m)]
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert!(
+        e.apply(Epoch(1), &vec![(excluded.clone(), -m)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![(excluded, -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert!(
+        e.apply(Epoch(2), &vec![(included, -m)], &vec![(right, -m)])
+            .unwrap()
+            .is_empty()
+    );
+}
