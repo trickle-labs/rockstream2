@@ -84,6 +84,7 @@ pub struct JoinEngine<'a> {
     pub(super) plan_bytes: usize,
     pub(super) plan_work: usize,
     pub(super) has_computed_key: bool,
+    pub(super) count_computed_unsupported: bool,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
@@ -162,10 +163,15 @@ impl<'a> JoinEngine<'a> {
             left_keys.push(left_key);
             right_keys.push(right_key);
         }
+        let mut count_computed_unsupported = false;
         if computed_key {
             budget.work(2)?;
-            left_derived |= left_computed && input_filter(left).is_some();
-            right_derived |= right_computed && input_filter(right).is_some();
+            let left_filtered = input_filter(left).is_some();
+            let right_filtered = input_filter(right).is_some();
+            count_computed_unsupported =
+                left_derived || right_derived || left_filtered || right_filtered;
+            left_derived |= left_computed && left_filtered;
+            right_derived |= right_computed && right_filtered;
             budget.work(
                 left.schema()
                     .fields()
@@ -218,6 +224,7 @@ impl<'a> JoinEngine<'a> {
             plan_bytes: limits.bytes - budget.remaining_bytes,
             plan_work: limits.work - budget.remaining_work,
             has_computed_key: computed_key,
+            count_computed_unsupported,
             output: Vec::new(),
             output_bytes: 0,
         })

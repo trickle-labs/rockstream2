@@ -187,10 +187,11 @@ fn computed_key_shapes_fail_closed_and_zero_weight_is_validated() {
         Err(Error::UnsupportedPlan)
     ));
     let count = Plan::count(p, vec![], None, FieldId(30), "n".into()).unwrap();
-    assert!(matches!(
-        JoinCountEngine::new(&count, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let engine = JoinCountEngine::new(&count, limits()).unwrap();
+    assert_eq!(
+        engine.output(),
+        &[(Row::new(count.schema(), vec![Value::BigInt(0)]).unwrap(), 1)]
+    );
 }
 
 #[test]
@@ -422,7 +423,7 @@ fn computed_keys_with_filtered_inputs_are_admitted_but_count_is_rejected() {
 }
 
 #[test]
-fn computed_key_count_is_rejected_for_either_input() {
+fn computed_key_count_accepts_either_input() {
     for computed_left in [false, true] {
         let (computed, bool_relation, bool_id) = if computed_left {
             (input(1, 1, 11, 0), 2, 3)
@@ -436,7 +437,7 @@ fn computed_key_count_is_rejected_for_either_input() {
             nullable: true,
         }])
         .unwrap();
-        let other = Plan::source(RelationId(bool_relation), s);
+        let other = Plan::source(RelationId(bool_relation), s.clone());
         let (left, right, key) = if computed_left {
             (computed, other, (FieldId(13), FieldId(bool_id)))
         } else {
@@ -445,9 +446,21 @@ fn computed_key_count_is_rejected_for_either_input() {
         let join = Plan::inner_join(left, right, vec![key]).unwrap();
         assert!(JoinEngine::new(&join, limits()).is_ok());
         let count = Plan::count(join, vec![], None, FieldId(30), "n".into()).unwrap();
-        assert!(matches!(
-            JoinCountEngine::new(&count, limits()),
-            Err(Error::UnsupportedPlan)
-        ));
+        let computed_row = row(&schema(if computed_left { 1 } else { 3 }), 1, Some(2));
+        let other_row = Row::new(&s, vec![Value::Boolean(true)]).unwrap();
+        let (l, r) = if computed_left {
+            (computed_row, other_row)
+        } else {
+            (other_row, computed_row)
+        };
+        let result = |n| Row::new(count.schema(), vec![Value::BigInt(n)]).unwrap();
+        let mut engine = JoinCountEngine::new(&count, limits()).unwrap();
+        assert_eq!(engine.output(), &[(result(0), 1)]);
+        assert_eq!(
+            engine
+                .apply(Epoch(0), &vec![(l, 2)], &vec![(r, 3)])
+                .unwrap(),
+            &[(result(0), -1), (result(6), 1)]
+        );
     }
 }
