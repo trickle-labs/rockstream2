@@ -56,7 +56,12 @@ fn expression_literal_capacity_counts_toward_plan_limit() {
 }
 
 #[test]
-fn joined_expression_slot_is_fenced() {
+fn joined_expression_slot_executes_and_nested_join_stays_fenced() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate};
+    use rock_core::{Epoch, Row};
+    use rock_engine::{JoinCountEngine, Limits};
+    use std::collections::BTreeMap;
+    let left = source();
     let other = Plan::source(
         RelationId(2),
         Schema::new(vec![Field {
@@ -67,11 +72,58 @@ fn joined_expression_slot_is_fenced() {
         }])
         .unwrap(),
     );
-    let join = Plan::inner_join(source(), other, vec![(FieldId(1), FieldId(10))]).unwrap();
+    let lrow = Row::new(left.schema(), vec![Value::BigInt(1)]).unwrap();
+    let rrow = Row::new(other.schema(), vec![Value::BigInt(1)]).unwrap();
+    let join = Plan::inner_join(left, other, vec![(FieldId(1), FieldId(10))]).unwrap();
+    let extra = Plan::source(
+        RelationId(3),
+        Schema::new(vec![Field {
+            id: FieldId(11),
+            name: "k2".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        }])
+        .unwrap(),
+    );
+    let nested = Plan::inner_join(join.clone(), extra, vec![(FieldId(1), FieldId(11))]).unwrap();
     assert!(matches!(
-        Plan::ordered_aggregates(join, vec![], vec![slot(0)]),
+        Plan::ordered_aggregates(nested, vec![], vec![slot(0)]),
         Err(PlanError::WrongExpressionType)
     ));
+    let p = Plan::ordered_aggregates(join, vec![], vec![slot(0)]).unwrap();
+    let limits = Limits {
+        input_rows: 8,
+        state_rows: 16,
+        output_rows: 8,
+        bytes: 10_000_000,
+        work: 100_000_000,
+    };
+    let refs = ReferenceLimits {
+        rows: 16,
+        bytes: 10_000_000,
+        work: 100_000_000,
+    };
+    let zero = Row::new(p.schema(), vec![Value::BigInt(0)]).unwrap();
+    let two = Row::new(p.schema(), vec![Value::BigInt(2)]).unwrap();
+    let mut e = JoinCountEngine::new(&p, limits).unwrap();
+    assert_eq!(e.output(), &[(zero.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(lrow.clone(), 1)], &vec![(rrow.clone(), 2)])
+            .unwrap(),
+        &[(zero, -1), (two.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), vec![(lrow, 1)]),
+                (RelationId(2), vec![(rrow, 2)])
+            ]),
+            refs
+        )
+        .unwrap(),
+        BTreeMap::from([(two, 1)])
+    );
 }
 
 #[test]

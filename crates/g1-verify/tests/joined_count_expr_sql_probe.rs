@@ -339,3 +339,117 @@ fn joined_expression_resource_rejection_retries() {
         1
     );
 }
+#[test]
+fn joined_count_expression_and_avg_share_representation_and_retry() {
+    use rock_algebra::evaluate_avg_representations;
+    use rock_engine::JoinAvgEngine;
+    let d = DecimalType::new(8, 0).unwrap();
+    let f = |id, name: &str, t| Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: t,
+        nullable: true,
+    };
+    let l = Schema::new(vec![
+        f(1, "id", LogicalType::BigInt),
+        f(2, "enabled", LogicalType::Boolean),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        f(1, "id", LogicalType::BigInt),
+        f(2, "score", LogicalType::BigInt),
+        f(3, "amount", LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "o",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let p = bind_join(
+        "SELECT COUNT(o.score+1), AVG(o.amount) FROM l JOIN o ON l.id=o.id",
+        &rel,
+    )
+    .unwrap();
+    let lim = Limits {
+        input_rows: 16,
+        state_rows: 64,
+        output_rows: 16,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let refs = ReferenceLimits {
+        rows: 1000,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let left = |id, enabled| Row::new(&l, vec![Value::BigInt(id), enabled]).unwrap();
+    let right = |id, score, amount| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(id),
+                score,
+                Value::Decimal(Decimal::new(d, amount).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let yes = left(1, Value::Boolean(true));
+    let hidden = left(2, Value::Boolean(false));
+    let absent = left(8, Value::Boolean(true));
+    let a = right(1, Value::BigInt(2), 1);
+    let b = right(1, Value::Null, 2);
+    let masked = right(3, Value::BigInt(i64::MAX), 9);
+    let extra = right(7, Value::BigInt(0), 1);
+    let ls = vec![(yes.clone(), 1), (hidden.clone(), 1)];
+    let rs = vec![(a.clone(), 1), (b.clone(), 1), (masked.clone(), 1)];
+    let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+    assert!(matches!(
+        e.output().iter().next().unwrap().0.values(),
+        [Value::BigInt(0), Value::Null]
+    ));
+    let delta = e.apply(Epoch(0), &ls, &rs).unwrap();
+    assert_eq!(delta.len(), 2);
+    assert!(delta.iter().any(|(r,w)|w==1&&matches!(r.values(),[Value::BigInt(1),Value::Numeric(v)] if v.scale()==16&&v.to_string()=="1.5000000000000000")));
+    let src = |a, b| Sources::from([(RelationId(1), a), (RelationId(2), b)]);
+    let reference = evaluate_avg_representations(&p, &src(ls.clone(), rs.clone()), refs).unwrap();
+    assert!(
+        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(1),Value::Numeric(v)] if v.scale()==16&&v.to_string()=="1.5000000000000000")
+    );
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    assert!(matches!(
+        e.apply(Epoch(1), &vec![(absent, -1)], &vec![(extra.clone(), 1)]),
+        Err(Error::InvalidMultiplicity)
+    ));
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert!(matches!(
+        e.apply(Epoch(1), &vec![], &vec![(extra, -1)]),
+        Err(Error::InvalidMultiplicity)
+    ));
+    let delta = e.apply(Epoch(1), &vec![], &vec![(b.clone(), -1)]).unwrap();
+    assert!(delta.iter().any(|(r,w)|w==1&&matches!(r.values(),[Value::BigInt(1),Value::Numeric(v)] if v.scale()==20&&v.to_string()=="1.00000000000000000000")));
+    let reference =
+        evaluate_avg_representations(&p, &src(ls, vec![(a, 1), (masked, 1)]), refs).unwrap();
+    assert!(
+        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(1),Value::Numeric(v)] if v.scale()==20&&v.to_string()=="1.00000000000000000000")
+    );
+}
