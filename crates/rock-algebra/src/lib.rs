@@ -615,9 +615,10 @@ impl Plan {
         let supported = match input.node() {
             Node::Source(_) => true,
             Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
-            Node::InnerJoin { left, right, .. } => {
-                matches!((left.node(), right.node()), (Node::Source(a), Node::Source(b)) if a != b)
-            }
+            Node::InnerJoin { left, right, .. } => matches!(
+                (positional_source_id(left), positional_source_id(right)),
+                (Some(a), Some(b)) if a != b
+            ),
             _ => false,
         };
         if !supported {
@@ -817,6 +818,20 @@ fn positional_source(side: &Plan) -> bool {
                     .all(|(item, field)| matches!(item.expr, Expr::Column(id) if id == field.id))
         }
         _ => false,
+    }
+}
+
+fn positional_source_id(side: &Plan) -> Option<RelationId> {
+    if !positional_source(side) {
+        return None;
+    }
+    match side.node() {
+        Node::Source(id) => Some(*id),
+        Node::Project { input, .. } => match input.node() {
+            Node::Source(id) => Some(*id),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
