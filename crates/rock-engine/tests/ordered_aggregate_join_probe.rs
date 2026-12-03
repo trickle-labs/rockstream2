@@ -220,3 +220,50 @@ fn nullable_count_does_not_limit_joined_wide_decimal_sum() {
         &vec![(result, -1), (empty, 1)]
     );
 }
+
+#[test]
+fn projected_ordered_join_is_fenced_until_collision_handling_is_shared() {
+    use rock_algebra::{Expr, Projection};
+    let d = DecimalType::new(8, 2).unwrap();
+    let l = Schema::new(vec![field(1, LogicalType::BigInt)]).unwrap();
+    let r = Schema::new(vec![
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), l),
+        Plan::source(RelationId(2), r),
+        vec![(FieldId(1), FieldId(2))],
+    )
+    .unwrap();
+    let aggregate = Plan::ordered_aggregates(
+        join,
+        vec![],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(4),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(3),
+                id: FieldId(5),
+                name: "s".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let projected = Plan::project(
+        aggregate,
+        vec![Projection {
+            id: FieldId(6),
+            name: "s".into(),
+            expr: Expr::Column(FieldId(5)),
+        }],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinCountEngine::new(&projected, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
