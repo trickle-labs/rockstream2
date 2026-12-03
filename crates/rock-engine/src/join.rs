@@ -148,7 +148,7 @@ pub struct JoinEngine<'a> {
     right_derived: bool,
     left_chain: bool,
     right_chain: bool,
-    lossy: bool,
+    pub(super) lossy: bool,
     physical_left: Store,
     physical_right: Store,
     limits: Limits,
@@ -223,6 +223,7 @@ impl<'a> JoinEngine<'a> {
         let mut right_derived = false;
         let mut left_computed = false;
         let mut right_computed = false;
+        let mut lossy_keys_are_columns = true;
         budget.reserve(&mut left_keys, keys.len())?;
         budget.reserve(&mut right_keys, keys.len())?;
         for &(l, r) in keys {
@@ -235,6 +236,10 @@ impl<'a> JoinEngine<'a> {
             )?;
             let left_key = field_index(left.schema(), l);
             let right_key = field_index(right.schema(), r);
+            if lossy {
+                lossy_keys_are_columns &= column_key(left, left_key, &mut budget, 0)?
+                    && column_key(right, right_key, &mut budget, 0)?;
+            }
             // A chained derived key needs the complete ordered transform. Its
             // transitive totality is not yet established for JoinCount.
             let left_total =
@@ -336,7 +341,11 @@ impl<'a> JoinEngine<'a> {
             plan_bytes: limits.bytes - budget.remaining_bytes,
             plan_work: limits.work - budget.remaining_work,
             has_computed_key: computed_key,
-            count_computed_unsupported: count_computed_unsupported || lossy,
+            count_computed_unsupported: if lossy {
+                !lossy_keys_are_columns
+            } else {
+                count_computed_unsupported
+            },
             output: Vec::new(),
             output_bytes: 0,
             #[cfg(test)]
@@ -669,6 +678,11 @@ impl<'a> JoinEngine<'a> {
             consolidate(&mut delta, budget)?;
         }
         if for_reducer {
+            if self.lossy {
+                // Suppress exact zero joined rows before COUNT filters/arguments.
+                // Nonzero groups retain original bounded i128 terms for i256 reduction.
+                delta = transform_wide_groups(self.join, delta, budget)?;
+            }
             budget.work(
                 delta
                     .capacity()
@@ -1073,6 +1087,33 @@ fn field_index(schema: &Schema, id: FieldId) -> usize {
 
 // Checked addition and decimal casts can fail for validated inputs.
 // All other validated computed expressions use source-identity preparation.
+// Follow only positional column provenance for lossy JoinCount keys.
+// Fallible or computed key expressions retain the existing admission fence.
+fn column_key(plan: &Plan, index: usize, budget: &mut Budget, depth: usize) -> Result<bool, Error> {
+    if depth >= MAX_DEPTH {
+        return Err(Error::WorkLimit);
+    }
+    budget.work(1)?;
+    match plan.node() {
+        Node::Source(_) => Ok(index < plan.schema().fields().len()),
+        Node::Filter { input, .. } => column_key(input, index, budget, depth + 1),
+        Node::Project { input, expressions } => {
+            let Some(projection) = expressions.get(index) else {
+                return Ok(false);
+            };
+            let Expr::Column(id) = &projection.expr else {
+                return Ok(false);
+            };
+            budget.work(input.schema().fields().len())?;
+            let Some(next) = input.schema().fields().iter().position(|f| f.id == *id) else {
+                return Ok(false);
+            };
+            column_key(input, next, budget, depth + 1)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn key_is_total(
     plan: &Plan,
     index: usize,

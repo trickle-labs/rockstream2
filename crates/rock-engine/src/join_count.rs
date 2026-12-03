@@ -33,7 +33,7 @@ impl<'a> JoinCountEngine<'a> {
         let join = JoinEngine::new(input, limits)?;
         if join.count_computed_unsupported
             || (matches!(count_plan.node(), Node::CountSumDecimal { .. })
-                && (join.has_computed_key || join.sources().0 == join.sources().1))
+                && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
         {
             return Err(Error::UnsupportedPlan);
         }
