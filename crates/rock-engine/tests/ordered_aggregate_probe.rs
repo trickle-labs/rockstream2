@@ -874,3 +874,34 @@ fn one_slot_uses_same_aggregate_kernel() {
         &vec![(out(2), -1), (out(0), 1)]
     );
 }
+
+#[test]
+fn ordered_descriptor_constructor_bounds_combined_owned_capacities() {
+    use rock_algebra::PlanError;
+    const MIB: usize = 1024 * 1024;
+    let make = |group_cap: usize, slot_cap: usize| {
+        let mut group_name = String::with_capacity(group_cap);
+        group_name.push('g');
+        let mut slot_name = String::with_capacity(slot_cap);
+        slot_name.push('s');
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: group_name,
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        }])
+        .unwrap();
+        Plan::ordered_aggregates(
+            Plan::source(RelationId(1), schema),
+            vec![FieldId(1)],
+            vec![AggregateSlot::Count {
+                field: FieldId(1),
+                id: FieldId(2),
+                name: slot_name,
+            }],
+        )
+    };
+    assert!(make(7 * MIB, 8 * MIB).is_ok());
+    assert_eq!(make(9 * MIB, 8 * MIB), Err(PlanError::ResourceLimit));
+    assert_eq!(make(1, 16 * MIB + 1), Err(PlanError::ResourceLimit));
+}
