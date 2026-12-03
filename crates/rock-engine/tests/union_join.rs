@@ -1,4 +1,4 @@
-use rock_algebra::{Expr, Plan, Projection};
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Engine, Error, JoinEngine, Limits, UnionJoinEngine};
 fn field(id: u64, name: &str, ty: LogicalType, nullable: bool) -> Field {
@@ -31,6 +31,149 @@ fn project(source: Plan, fields: &[(u64, u64)]) -> Plan {
             .collect(),
     )
     .unwrap()
+}
+
+#[test]
+fn wide_signed_cross_terms_cancel_between_empty_cuts() {
+    let left = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt, false),
+        field(2, "id", LogicalType::BigInt, false),
+    ])
+    .unwrap();
+    let right = Schema::new(vec![field(3, "k", LogicalType::BigInt, false)]).unwrap();
+    let branch = project(Plan::source(RelationId(1), left.clone()), &[(10, 1)]);
+    let union = Plan::union_all(branch.clone(), branch).unwrap();
+    let plan = Plan::inner_join(
+        union,
+        Plan::source(RelationId(2), right.clone()),
+        vec![(FieldId(10), FieldId(3))],
+    )
+    .unwrap();
+    let r = Row::new(&right, vec![Value::BigInt(7)]).unwrap();
+    let rows: Vec<_> = (0..3)
+        .map(|id| {
+            (
+                Row::new(&left, vec![Value::BigInt(7), Value::BigInt(id)]).unwrap(),
+                i64::MAX,
+            )
+        })
+        .collect();
+    let empty = vec![];
+    let initial = vec![(r.clone(), i64::MAX)];
+    let mut engine = UnionJoinEngine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &empty), (RelationId(2), &initial)]
+            )
+            .unwrap(),
+        &[]
+    );
+    let remove = vec![(r, -i64::MAX)];
+    assert_eq!(
+        engine
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &rows), (RelationId(2), &remove)]
+            )
+            .unwrap(),
+        &[]
+    );
+    let refs = ReferenceLimits {
+        rows: 1000,
+        bytes: 50_000_000,
+        work: 500_000_000,
+    };
+    for sources in [
+        std::collections::BTreeMap::from([
+            (RelationId(1), empty.clone()),
+            (RelationId(2), initial),
+        ]),
+        std::collections::BTreeMap::from([(RelationId(1), rows), (RelationId(2), empty)]),
+    ] {
+        assert_eq!(
+            evaluate(&plan, &sources, refs),
+            Ok(std::collections::BTreeMap::new())
+        );
+    }
+}
+
+#[test]
+fn source_validation_precedes_unmatched_role_errors_and_filters_mask_in_order() {
+    let l = Schema::new(vec![field(1, "k", LogicalType::BigInt, false)]).unwrap();
+    let r = Schema::new(vec![field(2, "k", LogicalType::BigInt, false)]).unwrap();
+    let source = || Plan::source(RelationId(1), l.clone());
+    let other = || Plan::source(RelationId(2), r.clone());
+    let false_predicate = || Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let projection = |input| {
+        Plan::project(
+            input,
+            vec![Projection {
+                id: FieldId(10),
+                name: "derived".into(),
+                expr: Expr::Add(
+                    Box::new(Expr::Column(FieldId(1))),
+                    Box::new(Expr::Literal {
+                        value: Value::BigInt(1),
+                        data_type: LogicalType::BigInt,
+                    }),
+                ),
+            }],
+        )
+        .unwrap()
+    };
+    let make = |left| {
+        let union = Plan::union_all(left, project(other(), &[(11, 2)])).unwrap();
+        Plan::inner_join(
+            union,
+            project(other(), &[(20, 2)]),
+            vec![(FieldId(10), FieldId(20))],
+        )
+        .unwrap()
+    };
+    let eager = make(Plan::filter(projection(source()), false_predicate()).unwrap());
+    let masked = make(projection(
+        Plan::filter(source(), false_predicate()).unwrap(),
+    ));
+    let input = vec![(Row::new(&l, vec![Value::BigInt(i64::MAX)]).unwrap(), 1)];
+    let empty = vec![];
+    let malformed_schema =
+        Schema::new(vec![field(2, "k", LogicalType::BinaryUtf8V1, false)]).unwrap();
+    let malformed = vec![(
+        Row::new(&malformed_schema, vec![Value::Text("bad".into())]).unwrap(),
+        0,
+    )];
+    let mut engine = UnionJoinEngine::new(&eager, limits()).unwrap();
+    assert!(matches!(
+        engine.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &input), (RelationId(2), &malformed)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(
+        engine.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &input), (RelationId(2), &empty)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(engine.output().is_empty());
+    assert_eq!(
+        UnionJoinEngine::new(&masked, limits())
+            .unwrap()
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &input), (RelationId(2), &empty)]
+            )
+            .unwrap(),
+        &[]
+    );
 }
 #[test]
 fn projected_three_max_preimages_null_then_visible_overflow_retry() {
