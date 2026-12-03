@@ -577,6 +577,7 @@ impl Plan {
         let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
         if !sum_input(&input)
             && !positional_join
+            && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))
             && !matches!(input.node(), Node::InnerJoin { left, right, .. } if matches!((source_prefix(left, 0), source_prefix(right, 0)), (Some((a, _)), Some((b, _))) if a != b))
         {
             return Err(PlanError::WrongExpressionType);
@@ -2552,6 +2553,13 @@ fn evaluate_node_boundary(
                     output.insert(row, Weight::from_u64(1, budget)?);
                 }
                 return Ok(output);
+            }
+            // Probe only: do not use the direct-source accumulator for an
+            // unqualified wide joined snapshot.
+            if matches!(plan.node(), Node::SumDecimal { .. })
+                && matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))
+            {
+                return Err(EvaluationError::UnsupportedPlan);
             }
             // With at most U distinct rows, each multiplicity <= i64::MAX,
             // every prefix has magnitude <= U * i64::MAX * (10^38-1)
