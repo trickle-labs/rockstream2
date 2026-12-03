@@ -268,3 +268,76 @@ fn joined_output_limit_preserves_both_sources_and_retry() {
     let drain = e.apply(Epoch(2), &vec![(b, -1)], &vec![(x, -1)]).unwrap();
     assert_eq!(drain, &[(expected, -1)]);
 }
+
+#[test]
+fn positional_alias_join_uses_physical_sources_and_reference() {
+    use rock_algebra::{Expr, Projection};
+    let l = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::SmallInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![field(3, LogicalType::BigInt)]).unwrap();
+    let alias = |id, schema: Schema, ids: &[u64]| {
+        let exprs = schema
+            .fields()
+            .iter()
+            .zip(ids)
+            .map(|(f, id)| Projection {
+                id: FieldId(*id),
+                name: format!("a{id}"),
+                expr: Expr::Column(f.id),
+            })
+            .collect();
+        Plan::project(Plan::source(RelationId(id), schema), exprs).unwrap()
+    };
+    let join = Plan::inner_join(
+        alias(1, l.clone(), &[11, 12]),
+        alias(2, r.clone(), &[13]),
+        vec![(FieldId(11), FieldId(13))],
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        join,
+        vec![],
+        vec![AggregateSlot::SumInteger {
+            field: FieldId(12),
+            id: FieldId(14),
+            name: "s".into(),
+        }],
+    )
+    .unwrap();
+    let a = Row::new(&l, vec![Value::BigInt(7), Value::SmallInt(-3)]).unwrap();
+    let b = Row::new(&r, vec![Value::BigInt(7)]).unwrap();
+    let expected = Row::new(p.schema(), vec![Value::BigInt(-12)]).unwrap();
+    let mut engine = JoinCountEngine::new(&p, limits()).unwrap();
+    let initial = engine.output()[0].0.clone();
+    let delta = engine
+        .apply(Epoch(0), &vec![(a.clone(), 2)], &vec![(b.clone(), 2)])
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    assert!(delta.contains(&(initial.clone(), -1)));
+    assert!(delta.contains(&(expected.clone(), 1)));
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), vec![(a.clone(), 2)]),
+                (RelationId(2), vec![(b.clone(), 2)])
+            ]),
+            ReferenceLimits {
+                rows: 100,
+                bytes: 100_000_000,
+                work: 1_000_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(expected.clone(), 1)])
+    );
+    let delta = engine
+        .apply(Epoch(1), &vec![(a, -2)], &vec![(b, -2)])
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    assert!(delta.contains(&(expected, -1)));
+    assert!(delta.contains(&(initial, 1)));
+}
