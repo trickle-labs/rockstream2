@@ -257,3 +257,63 @@ fn direct_source_projected_groups_consolidate_and_retry() {
         &vec![(out, -1)]
     );
 }
+
+#[test]
+fn ungrouped_slot_projection_obeys_constructor_work_limit() {
+    use rock_engine::CountEngine;
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let agg = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(1),
+                id: FieldId(3),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(2),
+                id: FieldId(4),
+                name: "s".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let plan = Plan::project(
+        agg,
+        vec![Projection {
+            id: FieldId(5),
+            name: "s".into(),
+            expr: Expr::Column(FieldId(4)),
+        }],
+    )
+    .unwrap();
+    let fits = |n| {
+        let mut l = limits();
+        l.work = n;
+        CountEngine::new(&plan, l).is_ok()
+    };
+    let (mut lo, mut hi) = (0, 1_000_000);
+    assert!(fits(hi));
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if fits(mid) { hi = mid } else { lo = mid + 1 }
+    }
+    assert!(lo > 0);
+    let mut low = limits();
+    low.work = lo - 1;
+    assert!(matches!(
+        CountEngine::new(&plan, low),
+        Err(Error::WorkLimit)
+    ));
+    let mut enough = limits();
+    enough.work = lo;
+    let e = CountEngine::new(&plan, enough).unwrap();
+    let expected = Row::new(plan.schema(), vec![Value::Null]).unwrap();
+    assert_eq!(e.output(), &vec![(expected, 1)]);
+}

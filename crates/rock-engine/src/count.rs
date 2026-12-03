@@ -424,6 +424,17 @@ impl<'a> CountEngine<'a> {
                 return Err(Error::StateLimit);
             }
             let row = &output[0].0;
+            if matches!(plan.node(), Node::OrderedAggregates { .. }) {
+                // Result backing scan and copied-row validation/metadata are
+                // separate from the charged map probe.
+                budget.work(
+                    row.values()
+                        .len()
+                        .checked_mul(3)
+                        .and_then(|n| n.checked_add(1))
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+            }
             charge_projected_result_probe(&mut budget, row, avg_mode)?;
             let charge = RESULT_NODE
                 .checked_add(row.allocated_bytes().ok_or(Error::ByteLimit)?)
