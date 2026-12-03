@@ -811,3 +811,120 @@ fn unfiltered_join_preserves_existing_work_boundary() {
         );
     }
 }
+
+// Recovered from independently reviewed PR #285.
+#[test]
+fn large_cancelling_source_changes_are_order_independent_and_atomic() {
+    let plan = plan();
+    let left = row(&schema(1, 2), Some(7), 10);
+    let right_old = row(&schema(3, 4), Some(7), 20);
+    let right_new = row(&schema(3, 4), Some(7), 21);
+    let joined = |right| {
+        Row::new(
+            plan.schema(),
+            vec![
+                Value::BigInt(7),
+                Value::BigInt(10),
+                Value::BigInt(7),
+                Value::BigInt(right),
+            ],
+        )
+        .unwrap()
+    };
+    let max = i64::MAX;
+    for weights in [
+        [max, max, -max, -max, 1],
+        [-max, -max, max, max, 1],
+        [1, max, -max, max, -max],
+    ] {
+        let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(left.clone(), max - 2)],
+                    &vec![(right_old.clone(), 1)]
+                )
+                .unwrap(),
+            &[(joined(20), max - 2)]
+        );
+        let changes: Vec<_> = weights.into_iter().map(|n| (left.clone(), n)).collect();
+        let delta = engine
+            .apply(
+                Epoch(1),
+                &changes,
+                &vec![(right_new.clone(), 1), (right_old.clone(), -1)],
+            )
+            .unwrap();
+        let mut observed = BTreeMap::from([(joined(20), max - 2)]);
+        apply_output(&mut observed, delta);
+        assert_eq!(observed, BTreeMap::from([(joined(21), max - 1)]));
+        assert_eq!(
+            engine.apply(
+                Epoch(2),
+                &vec![(left.clone(), 2)],
+                &vec![(right_new.clone(), -1)]
+            ),
+            Err(Error::Overflow)
+        );
+        assert_eq!(engine.epoch(), Epoch(2));
+        assert_eq!(
+            engine
+                .apply(Epoch(2), &vec![(left.clone(), 1)], &vec![])
+                .unwrap(),
+            &[(joined(21), 1)]
+        );
+    }
+}
+
+#[test]
+fn simultaneous_max_weight_swap_cancels_wide_join_terms() {
+    let plan = plan();
+    let left = row(&schema(1, 2), Some(7), 10);
+    let right = row(&schema(3, 4), Some(7), 20);
+    let joined = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(10),
+            Value::BigInt(7),
+            Value::BigInt(20),
+        ],
+    )
+    .unwrap();
+    let max = i64::MAX;
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    let initial = engine
+        .apply(
+            Epoch(0),
+            &vec![(left.clone(), 1)],
+            &vec![(right.clone(), max)],
+        )
+        .unwrap();
+    apply_output(&mut observed, initial);
+    assert_eq!(observed, BTreeMap::from([(joined.clone(), max)]));
+
+    let replacement = engine
+        .apply(
+            Epoch(1),
+            &vec![(left.clone(), max - 1)],
+            &vec![(right.clone(), -(max - 1))],
+        )
+        .unwrap();
+    assert!(replacement.is_empty());
+    apply_output(&mut observed, replacement);
+    assert_eq!(observed, BTreeMap::from([(joined.clone(), max)]));
+
+    assert_eq!(
+        engine.apply(Epoch(2), &vec![], &vec![(right.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    let retry = engine
+        .apply(Epoch(2), &vec![(left, -(max - 1))], &vec![(right, max - 1)])
+        .unwrap();
+    assert!(retry.is_empty());
+    apply_output(&mut observed, retry);
+    assert_eq!(observed, BTreeMap::from([(joined, max)]));
+}
