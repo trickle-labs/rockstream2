@@ -142,12 +142,16 @@ fn wide_filter_true_false_null_and_drain() {
             refs(),
         )
         .unwrap();
+        assert_eq!(reference.len(), 1);
         let (rr, rw) = reference.first_key_value().unwrap();
         assert_eq!(*rw, 1);
-        assert_eq!(
-            format!("{:?}", rr.values()),
-            format!("{:?}", actual.values())
-        );
+        if pred == Value::Boolean(true) {
+            assert!(
+                matches!(rr.values(), [Value::BigInt(0), Value::Numeric(v)] if v.scale() == 0 && v.display_scale() == 0 && v.to_string() == "99999999999999999999999999999999999999")
+            );
+        } else {
+            assert!(matches!(rr.values(), [Value::BigInt(0), Value::Null]));
+        }
         let drain = left.iter().map(|(r, _)| (r.clone(), -i64::MAX)).collect();
         add(
             &mut bag,
@@ -361,4 +365,266 @@ fn mixed_filter_masks_errors_preserves_scales_and_retries() {
         e.apply(Epoch(2), &vec![], &vec![(bad_right, -1)]),
         Err(Error::InvalidMultiplicity)
     );
+}
+
+#[test]
+fn filtered_joined_avg_limits_preserve_both_sources() {
+    let d = DecimalType::new(8, 0).unwrap();
+    let l = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        field(3, LogicalType::BigInt),
+        field(4, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let filtered = Plan::filter(
+        join,
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        filtered,
+        vec![FieldId(2)],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(5),
+                name: "n".into(),
+            },
+            AggregateSlot::AvgDecimal {
+                field: FieldId(4),
+                id: FieldId(6),
+                name: "a".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let left = |k| Row::new(&l, vec![Value::BigInt(k), Value::BigInt(k)]).unwrap();
+    let right = |k| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(k),
+                Value::Decimal(Decimal::new(d, 1).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, b) = (left(0), right(0));
+    let dl: Vec<_> = (1..=6).map(|k| (left(k), 1)).collect();
+    let dr: Vec<_> = (1..=6).map(|k| (right(k), 1)).collect();
+    for byte_mode in [false, true] {
+        let mut hi = if byte_mode {
+            limits().bytes
+        } else {
+            limits().work
+        };
+        let fits = |n| {
+            let mut lim = limits();
+            if byte_mode {
+                lim.bytes = n
+            } else {
+                lim.work = n
+            };
+            let Ok(mut e) = JoinAvgEngine::new(&p, lim) else {
+                return false;
+            };
+            e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                .is_ok()
+                && e.apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+                    .is_ok()
+        };
+        assert!(fits(hi));
+        let mut lo = 0;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        let mut lim = limits();
+        if byte_mode {
+            lim.bytes = lo
+        } else {
+            lim.work = lo
+        };
+        let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+        e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+            .unwrap();
+        let before = e
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            e.apply(Epoch(1), &dl, &dr),
+            Err(if byte_mode {
+                Error::ByteLimit
+            } else {
+                Error::WorkLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(
+            e.output()
+                .iter()
+                .map(|(r, w)| (r.to_owned(), w))
+                .collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(
+            e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(dr[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let retry = e
+            .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        let mut clean = JoinAvgEngine::new(&p, lim).unwrap();
+        clean
+            .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+            .unwrap();
+        let expected = clean
+            .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(retry, expected);
+        assert_eq!(retry.len(), 1);
+    }
+    let min_state = (1..=limits().state_rows)
+        .find(|n| {
+            let mut lim = limits();
+            lim.state_rows = *n;
+            JoinAvgEngine::new(&p, lim).is_ok_and(|mut e| {
+                e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+                    .is_ok()
+            })
+        })
+        .unwrap();
+    let mut lim = limits();
+    lim.state_rows = min_state;
+    let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+    e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+        .unwrap();
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    assert_eq!(e.apply(Epoch(1), &dl, &dr), Err(Error::StateLimit));
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(dr[0].0.clone(), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let retry = e
+        .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+        .unwrap()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    let mut clean = JoinAvgEngine::new(&p, lim).unwrap();
+    clean
+        .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+        .unwrap();
+    assert_eq!(
+        retry,
+        clean
+            .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(retry.len(), 1);
+    let mut lim = limits();
+    lim.output_rows = 1;
+    let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+    e.apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+        .unwrap();
+    let replacement = Row::new(
+        &r,
+        vec![
+            Value::BigInt(0),
+            Value::Decimal(Decimal::new(d, 2).unwrap()),
+        ],
+    )
+    .unwrap();
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(dl[0].0.clone(), 1)],
+            &vec![(b.clone(), -1), (replacement.clone(), 1)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(replacement, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let retry = e
+        .apply(Epoch(1), &vec![(a.clone(), -1)], &vec![(b.clone(), -1)])
+        .unwrap()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    let mut clean = JoinAvgEngine::new(&p, lim).unwrap();
+    clean
+        .apply(Epoch(0), &vec![(a.clone(), 1)], &vec![(b.clone(), 1)])
+        .unwrap();
+    assert_eq!(
+        retry,
+        clean
+            .apply(Epoch(1), &vec![(a, -1)], &vec![(b, -1)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(retry.len(), 1);
 }
