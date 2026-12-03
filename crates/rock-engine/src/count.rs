@@ -170,7 +170,12 @@ impl<'a> CountEngine<'a> {
         };
         let (source, predicate) = match input.node() {
             Node::Source(source) => (*source, None),
-            Node::InnerJoin { .. } | Node::Filter { .. } | Node::UnionAll { .. } if allow_join => {
+            Node::InnerJoin { .. }
+            | Node::Filter { .. }
+            | Node::Project { .. }
+            | Node::UnionAll { .. }
+                if allow_join =>
+            {
                 (RelationId(0), None)
             }
             Node::Filter {
