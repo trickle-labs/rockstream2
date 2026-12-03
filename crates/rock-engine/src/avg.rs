@@ -76,7 +76,7 @@ impl AvgRowRef<'_> {
 }
 /// Complete-epoch AVG deltas with representation-aware row keys.
 #[derive(Clone, Copy, Debug)]
-pub struct AvgChanges<'a>(&'a [(Row, i64)]);
+pub struct AvgChanges<'a>(pub(super) &'a [(Row, i64)]);
 impl PartialEq for AvgChanges<'_> {
     fn eq(&self, other: &Self) -> bool {
         self.0.len() == other.0.len()
@@ -205,6 +205,38 @@ pub(super) fn finalize(sum: i256, count: i128) -> Result<ScaledNumeric, Error> {
         quotient = quotient.checked_neg().ok_or(Error::Overflow)?;
     }
     ScaledNumeric::new(quotient, scale as i16).ok_or(Error::Overflow)
+}
+
+/// Direct ordered slots including DECIMAL AVG, with representation-aware deltas.
+pub struct OrderedAvgEngine<'a>(CountEngine<'a>);
+impl<'a> OrderedAvgEngine<'a> {
+    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        let aggregate = match plan.node() {
+            Node::Project { input, .. } => input.as_ref(),
+            _ => plan,
+        };
+        if !matches!(aggregate.node(), Node::OrderedAggregates { input, has_avg: true, .. }
+            if matches!(input.node(), Node::Source(_)))
+        {
+            return Err(Error::UnsupportedPlan);
+        }
+        Ok(Self(CountEngine::new_inner(plan, limits, false)?))
+    }
+    pub fn output(&self) -> AvgChanges<'_> {
+        AvgChanges(self.0.output())
+    }
+    pub fn epoch(&self) -> Epoch {
+        self.0.epoch()
+    }
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        source: RelationId,
+        changes: &Vec<(Row, i64)>,
+    ) -> Result<AvgChanges<'_>, Error> {
+        self.0.apply(epoch, source, changes).map(AvgChanges)
+    }
 }
 
 #[cfg(test)]

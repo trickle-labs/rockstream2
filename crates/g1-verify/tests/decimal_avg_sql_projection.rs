@@ -298,13 +298,28 @@ fn decimal_avg_sql_unsupported_shapes_and_reference_boundary_remain_closed() {
         "SELECT AVG(DISTINCT v) FROM items",
         "SELECT AVG(v + 1) FROM items",
         "SELECT AVG(v) FILTER (WHERE g > 0) FROM items",
-        "SELECT AVG(v), COUNT(*) FROM items",
     ] {
         assert!(
             bind(sql, "items", RelationId(1), schema()).is_err(),
             "{sql}"
         );
     }
+    let paired = bind(
+        "SELECT AVG(v), COUNT(*) FROM items",
+        "items",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let mut paired_engine = rock_engine::OrderedAvgEngine::new(&paired, limits()).unwrap();
+    let changes = paired_engine
+        .apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(row(1, Some(1)), 1), (row(2, Some(2)), 1)],
+        )
+        .unwrap();
+    assert!(changes.iter().any(|(r, w)| w == 1 && matches!(r.values(), [Value::Numeric(v), Value::BigInt(2)] if v.to_string() == "1.5000000000000000")));
     assert_eq!(
         bind(
             "SELECT AVG(v) FROM items JOIN items b ON items.g = b.g",

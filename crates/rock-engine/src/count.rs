@@ -147,6 +147,9 @@ pub struct CountEngine<'a> {
 
 impl<'a> CountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        if contains_slot_avg(plan) {
+            return Err(Error::UnsupportedPlan);
+        }
         match plan.node() {
             Node::Count { .. } | Node::OrderedAggregates { .. } => (),
             Node::Project { input, .. }
@@ -211,7 +214,7 @@ impl<'a> CountEngine<'a> {
         let avg_mode = matches!(
             count_plan.node(),
             Node::AvgBigInt { .. } | Node::AvgDecimal { .. }
-        );
+        ) || contains_slot_avg(count_plan);
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
@@ -375,7 +378,8 @@ impl<'a> CountEngine<'a> {
                 let name = match slot {
                     AggregateSlot::CountStar { name, .. }
                     | AggregateSlot::Count { name, .. }
-                    | AggregateSlot::SumDecimal { name, .. } => name,
+                    | AggregateSlot::SumDecimal { name, .. }
+                    | AggregateSlot::AvgDecimal { name, .. } => name,
                 };
                 budget.bytes(name.capacity())?;
                 budget.work(
@@ -417,7 +421,9 @@ impl<'a> CountEngine<'a> {
                         AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
                             Value::BigInt(0)
                         }
-                        AggregateSlot::SumDecimal { .. } => Value::Null,
+                        AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. } => {
+                            Value::Null
+                        }
                     });
                 }
             } else {
@@ -838,9 +844,9 @@ impl<'a> CountEngine<'a> {
                 continue;
             }
             let field = match slot {
-                AggregateSlot::Count { field, .. } | AggregateSlot::SumDecimal { field, .. } => {
-                    *field
-                }
+                AggregateSlot::Count { field, .. }
+                | AggregateSlot::SumDecimal { field, .. }
+                | AggregateSlot::AvgDecimal { field, .. } => *field,
                 AggregateSlot::CountStar { .. } => unreachable!(),
             };
             budget.work(
@@ -854,7 +860,10 @@ impl<'a> CountEngine<'a> {
             if *value == Value::Null {
                 continue;
             }
-            if let AggregateSlot::SumDecimal { .. } = slot {
+            if matches!(
+                slot,
+                AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. }
+            ) {
                 let Value::Decimal(value) = value else {
                     unreachable!("validated decimal slot")
                 };
@@ -965,7 +974,18 @@ impl<'a> CountEngine<'a> {
                     rock_core::numeric_comparison_work(row.values()).ok_or(Error::WorkLimit)?,
                 )?;
             }
-            if old != new {
+            let changed = if self.avg_mode {
+                match (&old, &new) {
+                    (Some(a), Some(b)) => {
+                        crate::avg::representation_cmp(a, b) != std::cmp::Ordering::Equal
+                    }
+                    (None, None) => false,
+                    _ => true,
+                }
+            } else {
+                old != new
+            };
+            if changed {
                 for (row, weight) in [(old, -1), (new, 1)] {
                     if let Some(row) = row {
                         budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
@@ -1111,7 +1131,8 @@ impl<'a> CountEngine<'a> {
                     .and_then(|n| i64::try_from(n).ok())
                     .ok_or(Error::Overflow)?,
                 )),
-                AggregateSlot::SumDecimal { field, .. } => {
+                AggregateSlot::SumDecimal { field, .. }
+                | AggregateSlot::AvgDecimal { field, .. } => {
                     budget.work(self.schema.fields().len())?;
                     let LogicalType::Decimal(ty) =
                         self.schema.fields()[field_index(self.schema, *field)].data_type
@@ -1123,7 +1144,20 @@ impl<'a> CountEngine<'a> {
                     } else {
                         state.extra[i - 3]
                     };
-                    values.push(wide_value(ty.scale(), count, sum, budget)?);
+                    values.push(if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
+                        // A direct snapshot has at most usize::MAX rows of weight i64::MAX:
+                        // support < 2^127 and |sum| < 2^254 on <=64-bit targets.
+                        // Charge fixed-width conversions before finalization.
+                        budget.work(256)?;
+                        decimal_value(
+                            ty.scale(),
+                            count.to_i128().ok_or(Error::Overflow)?,
+                            sum.to_i256().ok_or(Error::Overflow)?,
+                            budget,
+                        )?
+                    } else {
+                        wide_value(ty.scale(), count, sum, budget)?
+                    });
                 }
             }
         }
@@ -2108,6 +2142,14 @@ fn push_output(
         .ok_or(Error::ByteLimit)?;
     output.push((row, weight));
     Ok(())
+}
+
+fn contains_slot_avg(plan: &Plan) -> bool {
+    match plan.node() {
+        Node::OrderedAggregates { has_avg, .. } => *has_avg,
+        Node::Project { input, .. } => contains_slot_avg(input),
+        _ => false,
+    }
 }
 
 #[cfg(test)]

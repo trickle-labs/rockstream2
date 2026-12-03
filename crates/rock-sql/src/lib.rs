@@ -520,6 +520,24 @@ fn bind_aggregate(
                             }
                             _ => return Err(BindError::Unsupported),
                         }
+                    } else if is_avg_name(function)? {
+                        match arg {
+                            Some(Expr::Column(field))
+                                if direct_source
+                                    && matches!(plan.node(), Node::Source(_))
+                                    && plan.schema().fields().iter().any(|f| {
+                                        f.id == field
+                                            && matches!(f.data_type, LogicalType::Decimal(_))
+                                    }) =>
+                            {
+                                AggregateSlot::AvgDecimal {
+                                    field,
+                                    id,
+                                    name: name.clone(),
+                                }
+                            }
+                            _ => return Err(BindError::Unsupported),
+                        }
                     } else {
                         return Err(BindError::Unsupported);
                     };
