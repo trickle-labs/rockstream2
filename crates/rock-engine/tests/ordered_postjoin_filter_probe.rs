@@ -244,3 +244,111 @@ fn excluded_wide_pair_never_narrows() {
         );
     }
 }
+
+#[test]
+fn staged_slots_limits_preserve_both_sources_and_retry() {
+    let (p, l, r, d) = plan(Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    });
+    let left = |k| Row::new(&l, vec![Value::BigInt(k), Value::BigInt(1)]).unwrap();
+    let right = |k| {
+        Row::new(
+            &r,
+            vec![
+                Value::BigInt(k),
+                Value::Decimal(Decimal::new(d, 200).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let (seed_l, seed_r) = (left(0), right(0));
+    let dl: Vec<_> = (1..=6).map(|k| (left(k), 1)).collect();
+    let dr: Vec<_> = (1..=6).map(|k| (right(k), 1)).collect();
+    for work in [true, false] {
+        let mut hi = if work { 1_000_000_000 } else { 100_000_000 };
+        let trial = |n| {
+            let mut lim = limits();
+            if work {
+                lim.work = n
+            } else {
+                lim.bytes = n
+            }
+            let Ok(mut e) = JoinCountEngine::new(&p, lim) else {
+                return false;
+            };
+            e.apply(
+                Epoch(0),
+                &vec![(seed_l.clone(), 1)],
+                &vec![(seed_r.clone(), 1)],
+            )
+            .is_ok()
+                && e.apply(Epoch(1), &dl, &dr).is_ok()
+        };
+        assert!(trial(hi));
+        let mut low = 0;
+        while low + 1 < hi {
+            let mid = low + (hi - low) / 2;
+            if trial(mid) { hi = mid } else { low = mid }
+        }
+        let mut lim = limits();
+        if work {
+            lim.work = low
+        } else {
+            lim.bytes = low
+        }
+        let mut e = JoinCountEngine::new(&p, lim).unwrap();
+        e.apply(
+            Epoch(0),
+            &vec![(seed_l.clone(), 1)],
+            &vec![(seed_r.clone(), 1)],
+        )
+        .unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(1), &dl, &dr),
+            Err(if work {
+                Error::WorkLimit
+            } else {
+                Error::ByteLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), &vec![(dl[0].0.clone(), -1)], &vec![]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(dr[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        let retry = e
+            .apply(
+                Epoch(1),
+                &vec![(seed_l.clone(), -1)],
+                &vec![(seed_r.clone(), -1)],
+            )
+            .unwrap()
+            .to_vec();
+        let mut clean = JoinCountEngine::new(&p, lim).unwrap();
+        clean
+            .apply(
+                Epoch(0),
+                &vec![(seed_l.clone(), 1)],
+                &vec![(seed_r.clone(), 1)],
+            )
+            .unwrap();
+        assert_eq!(
+            retry,
+            clean
+                .apply(
+                    Epoch(1),
+                    &vec![(seed_l.clone(), -1)],
+                    &vec![(seed_r.clone(), -1)]
+                )
+                .unwrap()
+        );
+        assert_eq!(retry.len(), 2);
+    }
+}
