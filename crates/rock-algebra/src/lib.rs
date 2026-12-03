@@ -577,6 +577,7 @@ impl Plan {
         let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
         if !sum_input(&input)
             && !positional_join
+            && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { left, right, .. } if matches!((source_prefix(left, 0), source_prefix(right, 0)), (Some((a, _)), Some((b, _))) if a != b)))
             && !matches!(input.node(), Node::InnerJoin { left, right, .. } if matches!((source_prefix(left, 0), source_prefix(right, 0)), (Some((a, _)), Some((b, _))) if a != b))
         {
             return Err(PlanError::WrongExpressionType);
@@ -1906,14 +1907,19 @@ fn evaluate_join_sum(
         return Err(EvaluationError::WorkLimit);
     }
     budget.work(1)?;
-    let Node::InnerJoin { left, right, keys } = input.node() else {
-        unreachable!()
+    let (join, predicate) = match input.node() {
+        Node::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
+        Node::InnerJoin { .. } => (input, None),
+        _ => return Err(EvaluationError::UnsupportedPlan),
+    };
+    let Node::InnerJoin { left, right, keys } = join.node() else {
+        return Err(EvaluationError::UnsupportedPlan);
     };
     // Newly admitted transformed SUM roles validate both physical snapshots
     // before evaluating either role's fallible expressions. Reuse the existing
     // source evaluator and charge its complete work and backing cumulatively.
     if matches!(plan.node(), Node::SumDecimal { .. })
-        && (!simple_sum_source(left) || !simple_sum_source(right))
+        && (predicate.is_some() || !simple_sum_source(left) || !simple_sum_source(right))
     {
         let left_source = linear_source(left, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
         let right_source = linear_source(right, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
@@ -1984,6 +1990,22 @@ fn evaluate_join_sum(
             });
             if !matches {
                 continue;
+            }
+            if let Some(predicate) = predicate {
+                let count = left_row
+                    .values()
+                    .len()
+                    .checked_add(right_row.values().len())
+                    .ok_or(EvaluationError::ByteLimit)?;
+                let mut values = budget.values(count)?;
+                for value in left_row.values().iter().chain(right_row.values()) {
+                    values.push(budget.clone_value(value)?);
+                }
+                budget.work(count)?;
+                let row = Row::new(join.schema(), values).expect("validated joined schema");
+                if expression(predicate, join.schema(), &row, budget, 0)? != Value::Boolean(true) {
+                    continue;
+                }
             }
             let joined_value = |index: usize| {
                 if index < left_row.values().len() {
@@ -2499,7 +2521,9 @@ fn evaluate_node_boundary(
             if matches!(
                 plan.node(),
                 Node::SumBigInt { .. } | Node::SumDecimal { .. } | Node::AvgDecimal { .. }
-            ) && matches!(input.node(), Node::InnerJoin { .. })
+            ) && (matches!(input.node(), Node::InnerJoin { .. })
+                || (matches!(plan.node(), Node::SumDecimal { .. })
+                    && matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))))
             {
                 let (groups_out, supports, scale) = evaluate_join_sum(
                     plan,
