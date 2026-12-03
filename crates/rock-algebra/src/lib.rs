@@ -472,11 +472,7 @@ impl Plan {
         }
         let argument_type = expr.descriptor(&input.schema)?.0;
         let narrow = matches!(argument_type, LogicalType::SmallInt | LogicalType::Integer);
-        if argument_type != LogicalType::BigInt
-            && !(narrow
-                && matches!(expr, Expr::Column(_))
-                && !matches!(input.node(), Node::InnerJoin { .. }))
-        {
+        if argument_type != LogicalType::BigInt && !(narrow && matches!(expr, Expr::Column(_))) {
             return Err(PlanError::WrongExpressionType);
         }
         let count = Self::count(input, groups, None, id, name)?;
@@ -1625,7 +1621,7 @@ fn evaluate_join_sum(
         .position(|f| f.id == field)
         .expect("validated sum field");
     let scale = match input.schema.fields()[field_index].data_type {
-        LogicalType::BigInt => 0,
+        LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt => 0,
         LogicalType::Decimal(ty) => ty.scale(),
         _ => unreachable!("validated sum type"),
     };
@@ -1692,6 +1688,8 @@ fn evaluate_join_sum(
             let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
             let coefficient = match joined_value(field_index) {
                 Value::Null => continue,
+                Value::SmallInt(v) => i128::from(*v),
+                Value::Integer(v) => i128::from(*v),
                 Value::BigInt(v) => i128::from(*v),
                 Value::Decimal(v) => v.coefficient(),
                 _ => unreachable!("validated sum argument"),
@@ -2176,7 +2174,24 @@ fn evaluate_node_boundary(
                         values.push(budget.clone_value(value)?);
                     }
                     values.push(if seen {
-                        Value::Numeric(materialize_wide_sum(sum, scale, budget)?)
+                        if plan
+                            .schema
+                            .fields()
+                            .last()
+                            .expect("aggregate field")
+                            .data_type
+                            == LogicalType::BigInt
+                        {
+                            budget.work(96)?;
+                            Value::BigInt(
+                                sum.to_i256()
+                                    .and_then(|n| n.to_i128())
+                                    .and_then(|n| i64::try_from(n).ok())
+                                    .ok_or(EvaluationError::Overflow)?,
+                            )
+                        } else {
+                            Value::Numeric(materialize_wide_sum(sum, scale, budget)?)
+                        }
                     } else {
                         Value::Null
                     });

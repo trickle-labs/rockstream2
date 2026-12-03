@@ -707,6 +707,8 @@ impl<'a> CountEngine<'a> {
                     .ok_or(Error::Overflow)?;
                 if self.sum_mode {
                     let coefficient = match &row.values()[self.counted.expect("SUM field")] {
+                        Value::SmallInt(value) => i128::from(*value),
+                        Value::Integer(value) => i128::from(*value),
                         Value::BigInt(value) => i128::from(*value),
                         Value::Decimal(value) => value.coefficient(),
                         _ => unreachable!("validated SUM argument"),
@@ -843,17 +845,31 @@ impl<'a> CountEngine<'a> {
                 let w = &wide_groups[index];
                 charge_wide_group(budget, &w.key)?;
                 let old = self.wide_groups.get(&w.key);
+                let narrow = self
+                    .plan
+                    .schema()
+                    .fields()
+                    .last()
+                    .expect("aggregate field")
+                    .data_type
+                    == rock_core::LogicalType::BigInt;
+                let finalize = |support, sum, budget: &mut Budget| {
+                    if narrow {
+                        narrow_wide_value(support, sum, budget)
+                    } else {
+                        wide_value(self.sum_scale, support, sum, budget)
+                    }
+                };
                 (
                     (
                         None,
-                        wide_value(
-                            self.sum_scale,
+                        finalize(
                             old.map_or(i256::ZERO, |v| v.support),
                             old.map_or(Wide::ZERO, |v| v.sum),
                             budget,
                         )?,
                     ),
-                    (None, wide_value(self.sum_scale, w.support, w.sum, budget)?),
+                    (None, finalize(w.support, w.sum, budget)?),
                 )
             } else if decimal_mode {
                 (
@@ -1243,6 +1259,13 @@ fn charge_wide_group(budget: &mut Budget, key: &Key) -> Result<(), Error> {
         .and_then(|n| n.checked_add(rock_core::numeric_comparison_work_for_count(numeric_count)?))
         .ok_or(Error::WorkLimit)?;
     budget.work(bytes.checked_mul(PROBE_STEPS).ok_or(Error::WorkLimit)?)
+}
+fn narrow_wide_value(support: i256, sum: Wide, budget: &mut Budget) -> Result<Value, Error> {
+    if support == i256::ZERO {
+        return Ok(Value::Null);
+    }
+    budget.work(48)?;
+    Ok(Value::BigInt(sum.to_i64().ok_or(Error::Overflow)?))
 }
 fn wide_value(scale: i16, support: i256, sum: Wide, budget: &mut Budget) -> Result<Value, Error> {
     if support == i256::ZERO {

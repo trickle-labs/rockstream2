@@ -18,7 +18,7 @@ fn narrow_sum_and_avg_bind_with_distinct_result_types() {
 }
 
 #[test]
-fn narrow_aggregate_computed_and_join_arguments_stay_unsupported() {
+fn narrow_aggregate_computed_and_join_avg_arguments_stay_unsupported() {
     use rock_sql::{Relation, bind_join};
     for ty in [LogicalType::SmallInt, LogicalType::Integer] {
         let s = Schema::new(vec![Field {
@@ -43,11 +43,8 @@ fn narrow_aggregate_computed_and_join_arguments_stay_unsupported() {
                 schema: &s,
             },
         ];
-        for sql in [
-            "SELECT SUM(a.v) FROM l a JOIN r b ON a.v = b.v",
-            "SELECT AVG(a.v) FROM l a JOIN r b ON a.v = b.v",
-        ] {
-            assert!(bind_join(sql, &relations).is_err(), "{sql}");
-        }
+        let sum = bind_join("SELECT SUM(a.v) FROM l a JOIN r b ON a.v = b.v", &relations).unwrap();
+        assert_eq!(sum.schema().fields()[0].data_type, LogicalType::BigInt);
+        assert!(bind_join("SELECT AVG(a.v) FROM l a JOIN r b ON a.v = b.v", &relations).is_err());
     }
 }

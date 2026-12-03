@@ -1560,3 +1560,6 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-join-bigint-sum.py')]
 
 # Original narrow SUM/AVG SQL against independent raw and engine cuts.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-aggregate.py')], cwd=root, check=True, env=os.environ)
+
+# Original joined narrow SUM SQL against independent raw and engine cuts.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-join-narrow-sum.py')], cwd=root, check=True, env=os.environ)
