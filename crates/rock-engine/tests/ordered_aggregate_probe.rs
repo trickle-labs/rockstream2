@@ -905,3 +905,138 @@ fn ordered_descriptor_constructor_bounds_combined_owned_capacities() {
     assert_eq!(make(9 * MIB, 8 * MIB), Err(PlanError::ResourceLimit));
     assert_eq!(make(1, 16 * MIB + 1), Err(PlanError::ResourceLimit));
 }
+
+#[test]
+fn one_filtered_source_reuses_slot_kernel_and_validates_excluded_rows() {
+    use rock_algebra::Expr;
+    let d = DecimalType::new(8, 2).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::BigInt),
+        field(3, LogicalType::BigInt),
+        field(4, LogicalType::Decimal(d)),
+        field(5, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id, flag: Option<i64>, y, z| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(10),
+                Value::BigInt(id),
+                flag.map_or(Value::Null, Value::BigInt),
+                Value::Decimal(Decimal::new(d, y).unwrap()),
+                Value::Decimal(Decimal::new(d, z).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let enabled = row(1, Some(0), 250, 500);
+    let excluded = row(2, Some(-1), 900, 800);
+    let unknown = row(3, None, 700, 600);
+    let bad = row(4, Some(i64::MAX), 1, 2);
+    let replacement = row(5, Some(1), 100, 300);
+    let lit = |n| Expr::Literal {
+        value: Value::BigInt(n),
+        data_type: LogicalType::BigInt,
+    };
+    let predicate = Expr::Greater(
+        Box::new(Expr::Add(
+            Box::new(Expr::Column(FieldId(3))),
+            Box::new(lit(1)),
+        )),
+        Box::new(lit(0)),
+    );
+    let input = Plan::filter(Plan::source(RelationId(1), schema.clone()), predicate).unwrap();
+    let plan = Plan::ordered_aggregates(
+        input,
+        vec![FieldId(1)],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(3),
+                id: FieldId(6),
+                name: "c".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(4),
+                id: FieldId(7),
+                name: "y".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(5),
+                id: FieldId(8),
+                name: "z".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let numeric = |v| Value::Numeric(ScaledNumeric::new(NumericInteger::from(v), 2).unwrap());
+    let output = |count, y, z| {
+        Row::new(
+            plan.schema(),
+            vec![
+                Value::BigInt(10),
+                Value::BigInt(count),
+                numeric(y),
+                numeric(z),
+            ],
+        )
+        .unwrap()
+    };
+    let old = output(1, 250, 500);
+    let new = output(1, 100, 300);
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    let initial = vec![
+        (enabled.clone(), 1),
+        (excluded.clone(), 1),
+        (unknown.clone(), 1),
+    ];
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &initial).unwrap(),
+        &vec![(old.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), initial)]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(old.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(excluded.clone(), -2), (bad.clone(), 1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(bad, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.output(), &vec![(old.clone(), 1)]);
+    let retry = vec![(enabled, -1), (excluded, -1), (replacement.clone(), 1)];
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &retry).unwrap(),
+        &vec![(old, -1), (new.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), vec![(unknown, 1), (replacement, 1)])]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(new, 1)])
+    );
+}

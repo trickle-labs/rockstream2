@@ -379,7 +379,7 @@ impl Plan {
         })
     }
 
-    /// Experimental bounded ordered aggregates over one direct source.
+    /// Experimental bounded ordered aggregates over a source or one source filter.
     pub fn ordered_aggregates(
         input: Self,
         groups: Vec<FieldId>,
@@ -387,7 +387,9 @@ impl Plan {
     ) -> Result<Self, PlanError> {
         const MAX_ITEMS: usize = 4096;
         const MAX_BYTES: usize = 16 * 1024 * 1024;
-        if !matches!(input.node(), Node::Source(_)) || slots.is_empty() || slots.len() > 3 {
+        let source_input = matches!(input.node(), Node::Source(_))
+            || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)));
+        if !source_input || slots.is_empty() || slots.len() > 3 {
             return Err(PlanError::WrongExpressionType);
         }
         if input.depth >= 128 || groups.len() > MAX_ITEMS || input.schema.fields().len() > MAX_ITEMS

@@ -682,6 +682,11 @@ impl<'a> CountEngine<'a> {
         budget.reserve(&mut groups, prepared.len())?;
         budget.work(prepared.len())?;
         for item in &prepared {
+            if let Some(predicate) = self.predicate
+                && expression(predicate, self.schema, &item.row, budget, 0)? != Value::Boolean(true)
+            {
+                continue;
+            }
             let mut index = None;
             for (i, group) in groups.iter().enumerate() {
                 charge_slot_group(budget, &item.key)?;
