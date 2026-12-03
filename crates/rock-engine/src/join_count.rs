@@ -84,6 +84,7 @@ impl<'a> JoinCountEngine<'a> {
             count_plan.node(),
             Node::OrderedAggregates { has_avg: true, .. }
         ) && !matches!(input.node(), Node::InnerJoin { .. })
+            && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))
         {
             return Err(Error::UnsupportedPlan);
         }

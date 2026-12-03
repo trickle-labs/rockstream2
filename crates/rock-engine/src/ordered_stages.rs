@@ -9,6 +9,10 @@ use rock_core::{Row, Value};
 // The join producer has already validated all physical batches. Every pair
 // term is at most M² and a Vec has at most usize::MAX terms; i256 therefore
 // contains each signed prefix (<2^190). Retain the original i128 terms.
+// One filter emits at most one copy per incoming term; multiplied by a
+// DECIMAL coefficient below 2^127, each signed coefficient prefix is <2^317.
+// The input and output Vec capacities and each copied row are charged to the
+// same epoch budget, including their overlap; this is logical, not physical peak.
 pub(super) fn apply(
     plan: &Plan,
     changes: Vec<Change>,
