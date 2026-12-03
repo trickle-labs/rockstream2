@@ -5,7 +5,7 @@
 ## 1. The smallest exceptional Rockstream
 
 Build toward the ultimate cloud-native IVM through a narrow, production-worthy first product: exact durable SQL results, one binary with zero external coordination dependencies, economical object-backed state and fast qualified warm reads. Shared and factorized maintenance, independent serving and distributed scale remain goals; their adoption follows real workload requirements and evidence ([ADR 0013](../adr/0013-minimum-mechanisms-and-independent-qualification.md)). The [implementation plan](implementation-plan.md) is the single roadmap authority; this is a summary. Build **step by step**:
-- **G0 foundation:** `G0.1` workspace/CI/oracle and a new independently reviewed `G0.4` native semantic/progress/ownership feasibility verdict satisfy the foundation dependency; complete the [pre-G1 baseline refresh (#148)](implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) before starting G1. Historical inconclusive evidence remains unchanged.
+- **G0 foundation:** `G0.1` workspace/CI/oracle and a new independently reviewed `G0.4` native semantic/progress/ownership feasibility verdict satisfy the foundation dependency; the [pre-G1 baseline refresh (#148)](implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) was completed before G1. Historical inconclusive evidence remains unchanged.
 - **G0 durability physics:** `G0.2` storage probe and `G0.3` Quint model run in parallel with G1 and unlock G2. The timebox bounds scope, not delivery date.
 - **G1:** Pure in-memory semantic kernel with independent PostgreSQL/batch oracle verification.
 - **G2 (developer preview):** Single-node durable MVP—one binary, 5-minute local quickstart, standard `pgwire` clients, single-node object-store durability, crash recovery, view-level fault quarantine, and warm in-process reads.
@@ -20,7 +20,7 @@ Follow the [incremental build sequence](implementation-plan.md#incremental-build
 
 ### Target user journey (G2 MVP)
 
-Obtain one binary (or container image), start an isolated local database with one documented command, connect with `psql` or standard PostgreSQL drivers, create tables and a maintained view, commit a transaction, wait for publication under the declared consistency policy, and query the exact result. Kill and restart the binary to verify durable state. Moving to cloud mode uses the exact same binary pointed at a qualified object-store bucket—zero external etcd, ZooKeeper, or metadata DB required.
+Obtain one binary (or container image), start an isolated local database with one documented command, connect with `psql` or standard PostgreSQL drivers, create tables and a maintained view, commit a transaction, wait for publication under the declared consistency policy, and query the exact result. Kill and restart the binary to verify durable state. The portable deployment uses the same binary in an OCI image installed by Helm on Kubernetes with a qualified object-store endpoint—no separately operated etcd, ZooKeeper or metadata DB required.
 
 Aim for **five minutes from a clean supported environment with the binary and client available to the first correct maintained view and observed update**. Essential control and diagnostic operations should be accessible through SQL and the CLI. A native read-only Arrow Flight SQL adapter with upstream ADBC drivers qualifies independently after G2 when selected. It is not a prerequisite for this quickstart or the G3a baseline. See the [adapter work item](implementation-plan.md#independently-qualified-client-adapters).
 
@@ -31,9 +31,9 @@ Aim for **five minutes from a clean supported environment with the binary and cl
 | Development | Linux canonical CI/agent environment; macOS supported for local development |
 | Server | One Linux target (`x86_64` starting candidate) |
 | Local persistence | One specified POSIX filesystem (`fsync`-capable) |
-| Cloud persistence | Azure Blob Storage as first real provider; record the actual test profile; Silo is the default for local development and routine tests ([ADR 0015](../adr/0015-azure-first-object-storage.md)) |
+| Object persistence | Qualified object-store endpoint through a portable interface; record the actual backend/API/configuration. Azure is a bounded G0.2 test, Silo the local/routine-test backend, not production preferences ([ADR 0015](../adr/0015-azure-first-object-storage.md), [ADR 0016](../adr/0016-kubernetes-production-deployment.md)) |
 | Client | PostgreSQL wire (`pgwire`), named driver versions, declared SQL subset |
-| Packaging | Standalone binary + container image; no mandatory Kubernetes |
+| Packaging | Standalone binary for local development/test; OCI image + minimal Helm chart at G2; Kubernetes only for supported production |
 
 ## 2. Canonical golden workload W1-G
 
@@ -85,7 +85,7 @@ Do not extend the throwaway native spike into a production allocator or runtime 
 
 ## 4. Start with three parallel lanes (WIP ≤ 3)
 
-Start immediately after design approval with three clean, non-overlapping lanes (one issue per lane):
+The initial G0 plan used three clean, non-overlapping lanes:
 
 | Lane | First issue | Unblocks |
 | --- | --- | --- |
@@ -93,4 +93,4 @@ Start immediately after design approval with three clean, non-overlapping lanes 
 | **Lane B** | **G0.2** — Silo tests and bounded Azure SlateDB integration | G2 together with G0.3 |
 | **Lane C** | **G0.3** — Concise Quint model | G2 together with G0.2 |
 
-G1 starts after the foundation lane passes under the revised, independently reviewed criteria and the owner-selected #148 dependency refresh is accepted and integrated. The refresh is maintenance, not a new gate or permission to bypass integration policy. G2 starts when the durability-physics lane passes; it records and qualifies the applicable storage, metadata and runtime choices before the durable-preview claim; P2.5 must close the selected profile’s physical resource gaps before a G2 preview is published. Keep design-partner engagement parallel; do not make G1 wait for storage physics or launch another speculative design phase. Existing inconclusive verdicts and local probe evidence retain their recorded limits; this sequence promotes no gate.
+G1 starts after the foundation lane passes under the revised, independently reviewed criteria and the owner-selected #148 maintenance prerequisite (now integrated). Use the current [integration procedure](../../DEVELOPMENT.md#3-risk-based-required-checks). G2 starts when the durability-physics lane passes; it records and qualifies the applicable storage, metadata and runtime choices before the durable-preview claim; P2.5 must close the selected profile’s physical resource gaps before a G2 preview is published. Keep design-partner engagement parallel; do not make G1 wait for storage physics or launch another speculative design phase. Existing inconclusive verdicts and local probe evidence retain their recorded limits; this sequence promotes no gate.

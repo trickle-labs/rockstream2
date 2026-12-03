@@ -1,0 +1,15 @@
+[package]
+name = "rock-core"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-buffer = "=60.2.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

@@ -1,8 +1,7 @@
 # Dependency maintenance
 
-The separate Rust advisories workflow installs `cargo-audit` 0.22.2 with its
-locked dependencies and checks both Cargo lockfiles on pull requests, main and
-weekly. It updates the RustSec database when it runs. A scanner or database
+The separate Rust advisories workflow installs the official `cargo-audit` 0.22.2
+Linux x86-64 release executable (archive SHA-256 pinned to [release asset 439291614](https://api.github.com/repos/rustsec/rustsec/releases/assets/439291614), checked before extraction) instead of recompiling the same scanner on each run. The upstream release workflow builds with `--locked`; the pinned official binary replaces the local source build. It checks both Cargo lockfiles on pull requests, main and weekly; no scan or trigger is removed. It updates the RustSec database when it runs. A scanner or database
 failure, a vulnerability, an unsound finding, an unrecognized informational
 warning, or an expired disposition fails the job. The checker runs with a fresh temporary Cargo home and working directory,
 fetches the official RustSec database, records its revision, validates the

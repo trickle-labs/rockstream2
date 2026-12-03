@@ -1,0 +1,25 @@
+[package]
+name = "rock-sql"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rock-core = { path = "../rock-core" }
+rock-algebra = { path = "../rock-algebra" }
+sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+
+[[example]]
+name = "sum"
+test = true
+
+[[example]]
+name = "sum_decimal"
+test = true

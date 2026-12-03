@@ -1,14 +1,14 @@
 # ADR 0010: single binary, stateless compute scale-to-zero, and workload-eligible hibernation
 
-**Status:** Proposed operational architecture; qualified progressively in G2, G6-S and G4/G6-D under [ADR 0013](0013-minimum-mechanisms-and-independent-qualification.md). **Date:** 2026-11-26. **Owners:** runtime, storage, connectors, and operations roles.
+**Status:** Proposed operational architecture; qualified progressively in G2, G6-S and G4/G6-D under [ADR 0013](0013-minimum-mechanisms-and-independent-qualification.md). **Date:** 2026-11-26. **Owners:** runtime, storage, connectors, and operations roles. The deployment-platform portion is superseded by [ADR 0016](0016-kubernetes-production-deployment.md): Kubernetes only for supported production; the execution and hibernation contracts below remain binding.
 
 ## Context
 
-Rockstream should be effortless to run locally and in the cloud, with one binary and no mandatory external etcd, ZooKeeper, Redis, SQL catalog, or Kubernetes. At the same time, **forcing zero-process full hibernation onto every online workload distorts read latency and metadata design** for workloads that cannot sleep anyway (continuous PostgreSQL CDC holding replication slots, interactive reads with an unmeasured sub-5 ms target, active subscriptions, and Kafka sinks).
+Rockstream should be effortless to run locally and in the cloud, with one binary and no separately operated external etcd, ZooKeeper, Redis or SQL catalog. Local development does not require Kubernetes; supported production does. At the same time, **forcing zero-process full hibernation onto every online workload distorts read latency and metadata design** for workloads that cannot sleep anyway (continuous PostgreSQL CDC holding replication slots, interactive reads with an unmeasured sub-5 ms target, active subscriptions, and Kafka sinks).
 
 ## Decision
 
-Ship **one binary with composable roles** across three simple topologies: embedded local process, single-process cloud (binary + object store), and distributed cloud (multiple instances of the same binary). Separate two distinct elasticity capabilities so neither distorts the other:
+Ship **one binary with composable roles** across three simple topologies: embedded local development/test process, single-process Kubernetes deployment (one active owner + qualified object store), and distributed Kubernetes deployment (multiple instances of the same binary). Separate two distinct elasticity capabilities so neither distorts the other:
 
 1. **Stateless compute scale-to-zero (all cloud profiles):** Maintenance and serving worker pools hold no authoritative state and scale down to zero whenever their workload is idle, while required ingestion or optional Raft voters remain active.
 2. **Full zero-process hibernation (`Active → Draining → Dormant → Restoring → Active`, Object-Native profile only):** Supported for **eligible workloads**—scheduled, intermittent, dev/staging, or batch-replayed pipelines that have no live continuous-ingestion slot, due timer, active subscription, or tight cold-read latency SLA, and have a documented manual or external platform activation trigger.

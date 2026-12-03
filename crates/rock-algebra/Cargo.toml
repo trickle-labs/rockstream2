@@ -1,0 +1,19 @@
+[package]
+name = "rock-algebra"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rock-core = { path = "../rock-core" }
+crypto-bigint = { version = "=0.7.11", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"
+
+[dev-dependencies]
+proptest = { version = "=1.11.0", default-features = false, features = ["std"] }

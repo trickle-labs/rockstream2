@@ -1,6 +1,7 @@
 """Verify scoped advisory dispositions and failure propagation without network."""
 import contextlib
 import datetime
+import hashlib
 import importlib.util
 import io
 import json
@@ -8,6 +9,10 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
+import tarfile
+import textwrap
+import subprocess
+import re
 import unittest
 from unittest.mock import patch
 
@@ -116,6 +121,54 @@ class AdvisoryWorkflow(unittest.TestCase):
             self.assertNotEqual(Path(call.kwargs['cwd']), ROOT)
         self.assertIn('run: python3 scripts/audit-dependencies.py',
                       (ROOT / '.github/workflows/advisories.yml').read_text())
+
+    def test_scanner_download_and_digest_must_pass_before_extraction(self):
+        workflow = (ROOT / '.github/workflows/advisories.yml').read_text()
+        step = workflow.split('      - name: Install pinned advisory scanner\n', 1)[1]
+        step = step.split('      - name: Audit both lockfiles\n', 1)[0]
+        command = textwrap.dedent(step.split('        run: |\n', 1)[1])
+        pin = re.search(r'\b[0-9a-f]{64}\b', command)
+        self.assertIsNotNone(pin)
+        release = 'cargo-audit-x86_64-unknown-linux-gnu-v0.22.2'
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'cargo-audit'
+            source.write_text('#!/bin/sh\nexit 0\n')
+            source.chmod(0o755)
+            archive = root / 'fixture.tgz'
+            with tarfile.open(archive, 'w:gz') as tar:
+                tar.add(source, arcname=f'{release}/cargo-audit')
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            curl = root / 'curl'
+            curl.write_text('#!/bin/sh\n'
+                            '[ "$DOWNLOAD_FAIL" = no ] || exit 42\n'
+                            'while [ "$#" -gt 0 ]; do\n'
+                            '  if [ "$1" = --output ]; then shift; cp "$FIXTURE" "$1"; exit $?; fi\n'
+                            '  shift\n'
+                            'done\nexit 1\n')
+            curl.chmod(0o755)
+            for name, expected, fail in (
+                ('valid', digest, 'no'),
+                ('wrong-digest', '0' * 64, 'no'),
+                ('failed-download', digest, 'yes'),
+            ):
+                with self.subTest(name=name):
+                    runner = root / name
+                    runner.mkdir()
+                    env = dict(os.environ, RUNNER_TEMP=str(runner),
+                               PATH=str(root) + os.pathsep + os.environ['PATH'],
+                               FIXTURE=str(archive), DOWNLOAD_FAIL=fail)
+                    result = subprocess.run(['bash', '-eo', 'pipefail', '-c',
+                                             command.replace(pin.group(), expected)],
+                                            env=env, capture_output=True, text=True)
+                    installed = runner / 'audit-tool/cargo-audit'
+                    if name == 'valid':
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        self.assertEqual(installed.read_bytes(), source.read_bytes())
+                        self.assertTrue(os.access(installed, os.X_OK))
+                    else:
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertFalse(installed.exists())
 
 
 if __name__ == '__main__':

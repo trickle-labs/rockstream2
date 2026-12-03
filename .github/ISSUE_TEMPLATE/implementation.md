@@ -4,18 +4,12 @@ about: A small independently verifiable Rockstream change
 title: ""
 ---
 
-## Objective and scope
+## Outcome and scope
 
-Problem, expected behavior, out of scope, gate/work ID, dependencies.
+Runnable outcome, problem, owning contract/invariants, applicable RockStyle constraints, gate/work ID, actual dependencies and accountable responsibility. Name material risks or compatibility/resource/security impact; justify any extra mechanism against the simplest complete path.
 
-## Contract and risk
+## Acceptance
 
-Owning specification, affected invariants/capabilities, risk tier and reason, compatibility/resource/security/diagnostic impact (or not applicable).
+Observable positive and negative cases, independent expected result, applicable work/resource or performance limits, affected checks and any separate qualification obligation. For an experiment, name the frozen baseline, falsifying observation and proceed/narrow/stop decision. Link existing contract or evidence rather than duplicating it.
 
-## Acceptance evidence
-
-Exact positive and negative cases, lowest effective test layer, required pre-merge checks, any separate qualification/promotion issue.
-
-## Coordination
-
-Owner, related work/affected modules, blockers or human decision needed. Link the PR and actual evidence at completion.
+<!-- Claim through issue ownership/branch; use the PR for actual results and review. -->

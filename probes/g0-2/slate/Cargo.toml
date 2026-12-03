@@ -1,6 +1,7 @@
 [package]
 name = "g0-2-slate-probe"
 version = "0.1.0"
+license = "Apache-2.0"
 edition = "2021"
 default-run = "g0-2-slate-probe"
 
@@ -22,5 +23,5 @@ w1g-oracle = { path = "../../../crates/w1g-oracle" }
 uuid = "1"
 
 [dev-dependencies]
-bytes = "=1.12.1"
+bytes = "=1.12.2"
 http-body = "=1.1.0"
