@@ -6,7 +6,7 @@ use rock_core::{
     decimal::{Decimal, DecimalType},
 };
 
-fn run(background: usize, control: Control) -> (usize, usize, u64) {
+fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
     let field = |id, ty| Field {
         id: FieldId(id),
         name: format!("f{id}"),
@@ -68,7 +68,7 @@ fn run(background: usize, control: Control) -> (usize, usize, u64) {
     });
     let counts = snapshot();
     let work = e.last_work;
-    set_control(Control::Indexed);
+    let first = (work, counts.visits, allocations.bytes_total);
     let expected = Row::new(
         p.schema(),
         vec![
@@ -80,23 +80,70 @@ fn run(background: usize, control: Control) -> (usize, usize, u64) {
         ],
     )
     .unwrap();
-    assert_eq!(e.output(), &[(expected, 1)]);
-    (work, counts.visits, allocations.bytes_total)
+    assert_eq!(e.output(), &[(expected.clone(), 1)]);
+    let expected_updated = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(k),
+            Value::Numeric(
+                rock_core::scaled_numeric::ScaledNumeric::new(arrow_buffer::i256::from(400), 2)
+                    .unwrap(),
+            ),
+        ],
+    )
+    .unwrap();
+    let update = vec![(right(k), 1)];
+    reset();
+    let alloc = allocation_counter::measure(|| {
+        e.apply(Epoch(background as u64 + 1), &vec![], &update)
+            .unwrap();
+    });
+    let second = (e.last_work, snapshot().visits, alloc.bytes_total);
+    assert_eq!(
+        e.output(),
+        &[(expected.clone(), -1), (expected_updated.clone(), 1)]
+    );
+    let remove_left = vec![(left(k), -1)];
+    let remove_right = vec![(right(k), -2)];
+    reset();
+    let alloc = allocation_counter::measure(|| {
+        e.apply(Epoch(background as u64 + 2), &remove_left, &remove_right)
+            .unwrap();
+    });
+    let third = (e.last_work, snapshot().visits, alloc.bytes_total);
+    set_control(Control::Indexed);
+    assert_eq!(e.output(), &[(expected_updated, -1)]);
+    [first, second, third]
 }
 #[test]
 fn fixed_delta_ignores_unrelated_state_and_detects_scans() {
     let base = run(1, Control::Indexed);
     for n in [10, 100] {
-        let observed = run(n, Control::Indexed);
-        assert_eq!(base.0, observed.0);
-        assert_eq!(base.1, observed.1);
-        assert!(observed.2 <= base.2 + 8192);
+        for (a, observed) in base.iter().zip(run(n, Control::Indexed)) {
+            assert_eq!(a.0, observed.0);
+            assert_eq!(a.1, observed.1);
+            assert!(observed.2 <= a.2 + 8192);
+        }
     }
     let scan = run(100, Control::Scan);
     let copy = run(100, Control::Copy);
-    assert!(scan.1 > base.1 + 50);
-    assert!(copy.2 > base.2 + 8192);
-    eprintln!("joined SUM indexed={base:?} scan={scan:?} copy={copy:?}");
+    let group_scan = run(100, Control::AggregateScan);
+    let group_copy = run(100, Control::AggregateCopy);
+    for ((((a, s), c), gs), gc) in base
+        .iter()
+        .zip(scan)
+        .zip(copy)
+        .zip(group_scan)
+        .zip(group_copy)
+    {
+        assert!(s.1 > a.1 + 50);
+        assert!(c.2 > a.2 + 8192);
+        assert!(gs.1 > a.1 + 50);
+        assert!(gc.2 > a.2 + 8192);
+    }
+    eprintln!(
+        "joined SUM indexed={base:?} source_scan={scan:?} source_copy={copy:?} group_scan={group_scan:?} group_copy={group_copy:?}"
+    );
 }
 
 #[test]

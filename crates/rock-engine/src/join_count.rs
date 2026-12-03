@@ -195,6 +195,8 @@ impl<'a> JoinCountEngine<'a> {
         self.count.commit_epoch(counted);
         #[cfg(any(test, rockstream_w1_ladder))]
         crate::w1_observe::scan_if_enabled(&self.join);
+        #[cfg(test)]
+        self.count.test_scan_groups();
         Ok(self.count.output())
     }
 }

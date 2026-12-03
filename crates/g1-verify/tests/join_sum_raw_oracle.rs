@@ -502,3 +502,73 @@ fn candidate_minimum_weight_is_valid_only_after_full_batch_consolidation() {
     assert_eq!(rendered(&bag_of(e.output())), vec![(expected.into(), -1)]);
     assert_eq!(e.epoch(), Epoch(4));
 }
+
+#[test]
+fn candidate_calibrated_work_and_byte_rejections_preserve_seed_and_retry() {
+    use rock_engine::{Error, JoinCountEngine};
+    let (p, left, right) = setup();
+    let l = l(&left);
+    let seed = r(&right, 0, Some(1));
+    let large: Vec<_> = (1..=10)
+        .map(|i| (r(&right, i, Some(i as i128)), 1))
+        .collect();
+    for work in [true, false] {
+        let high = if work { 100_000_000 } else { 4_000_000 };
+        let trial = |n| {
+            let mut limits = engine_limits();
+            if work {
+                limits.work = n;
+            } else {
+                limits.bytes = n;
+            }
+            let Ok(mut e) = JoinCountEngine::new(&p, limits) else {
+                return false;
+            };
+            if e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(seed.clone(), 1)])
+                .is_err()
+            {
+                return false;
+            }
+            e.apply(Epoch(1), &vec![], &large).is_ok()
+        };
+        assert!(trial(high));
+        let (mut low, mut hi) = (0, high);
+        while low + 1 < hi {
+            let mid = low + (hi - low) / 2;
+            if trial(mid) {
+                hi = mid;
+            } else {
+                low = mid;
+            }
+        }
+        eprintln!(
+            "{} fixed limit: seed succeeds and large epoch fails at {low}, succeeds at {hi}",
+            if work { "work" } else { "bytes" }
+        );
+        let mut limits = engine_limits();
+        if work {
+            limits.work = low;
+        } else {
+            limits.bytes = low;
+        }
+        let mut e = JoinCountEngine::new(&p, limits).unwrap();
+        e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(seed.clone(), 1)])
+            .unwrap();
+        let before = e.output().to_vec();
+        let expected = if work {
+            Error::WorkLimit
+        } else {
+            Error::ByteLimit
+        };
+        assert_eq!(e.apply(Epoch(1), &vec![], &large), Err(expected));
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(1), &vec![], &vec![(large[0].0.clone(), -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        e.apply(Epoch(1), &vec![], &vec![(seed.clone(), -1)])
+            .unwrap();
+        assert_eq!(rendered(&bag_of(e.output())), vec![("9:1".into(), -1)]);
+    }
+}

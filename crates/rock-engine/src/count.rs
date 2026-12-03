@@ -378,6 +378,24 @@ impl<'a> CountEngine<'a> {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn test_scan_groups(&self) {
+        use crate::w1_observe::{Control, control};
+        match control() {
+            Control::Indexed | Control::Scan | Control::Copy => (),
+            Control::AggregateScan => {
+                for key in self.groups.keys().chain(self.wide_groups.keys()) {
+                    observe!(visits, 1);
+                    std::hint::black_box(key);
+                }
+            }
+            Control::AggregateCopy => {
+                let groups: Vec<_> = self.groups.keys().cloned().collect();
+                let wide: Vec<_> = self.wide_groups.keys().cloned().collect();
+                std::hint::black_box((groups, wide));
+            }
+        }
+    }
     pub fn epoch(&self) -> Epoch {
         self.epoch
     }
