@@ -297,3 +297,44 @@ fn positional_aliases_remain_outside_joined_reference_slice() {
         Err(PlanError::WrongExpressionType)
     );
 }
+
+#[test]
+fn empty_right_charges_left_snapshot_iteration() {
+    let (plan, left, _) = setup(false, false);
+    let rows = (0..3)
+        .map(|id| {
+            (
+                Row::new(
+                    &left,
+                    vec![Value::BigInt(1), Value::BigInt(id), Value::Null],
+                )
+                .unwrap(),
+                1,
+            )
+        })
+        .collect();
+    let sources = Sources::from([(RelationId(1), rows), (RelationId(2), vec![])]);
+    // Fixed after measuring this input; removing the three-row scan makes 2842 pass.
+    assert_eq!(
+        evaluate(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                work: 2842,
+                ..lim()
+            }
+        ),
+        Err(EvaluationError::WorkLimit)
+    );
+    assert!(
+        evaluate(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                work: 2843,
+                ..lim()
+            }
+        )
+        .is_ok()
+    );
+}
