@@ -8,26 +8,36 @@ Rockstream 2 maintains exact SQL materialized views over changing data, shares c
 
 Existing streaming databases typically force a painful trade-off between operational complexity (running external ZooKeeper/etcd/catalog clusters), single-view duplication (maintaining separate state per view), or weak cloud economics. Rockstream 2 targets a distinct design point:
 
-1. **Single binary, zero external dependencies:** Run locally with one command, or in the cloud with the Rockstream binary and an object store—no etcd, ZooKeeper, Redis, SQL catalog, or Kubernetes required.
+1. **Single binary, portable Kubernetes production:** Run locally with one command. Kubernetes is the sole supported production deployment platform, using one OCI image, a Helm chart and qualified object storage. No separately operated etcd, ZooKeeper, Redis, SQL catalog or proprietary cloud service is required by Rockstream. See [ADR 0016](docs/adr/0016-kubernetes-production-deployment.md).
 2. **Workload-wide shared and factorized IVM:** DBSP semantics over Apache Arrow and DataFusion with shared canonical arrangements and algebraically verified partial aggregation/factorization (F-IVM) where it cuts lifetime cost.
-3. **Cloud-native durability with a measured storage choice:** Object-backed authority, atomic publication and exact-parent recovery are fixed contracts. Immutable delta traces plus SlateDB working indexes and bounded overlays are the current candidate; G2 selects and qualifies one layout against the applicable correctness, recovery, resource and cost limits; the bounded G0.2 integration does not make that choice. [ADR 0015](docs/adr/0015-azure-first-object-storage.md) proposes Azure Blob Storage as the first real cloud target and Silo for local development and routine tests; neither is qualified by that decision.
+3. **Cloud-native durability with a measured storage choice:** Object-backed authority, atomic publication and exact-parent recovery are fixed contracts. Immutable delta traces plus SlateDB working indexes and bounded overlays are the current candidate; G2 selects and qualifies one layout against the applicable correctness, recovery, resource and cost limits; the bounded G0.2 integration does not make that choice. [ADR 0015](docs/adr/0015-azure-first-object-storage.md) records the bounded Azure storage experiment and Silo for local development and routine tests; neither establishes a production provider preference or qualification.
 4. **Honest cloud latency profiles:** An **Object-Native** default (zero resident coordination, pre-allocated owner-generation namespaces, scale-to-zero eligible) and an optional G4+ **Low-Latency Cloud** profile (embedded OpenRaft metadata tier and optional cross-AZ fast WAL tier, adopted only on measured evidence). Latency targets are hypotheses until G0/G4.0 measure them: sub-5 ms warm cached reads, ~150 ms–1.5 s object-store freshness (prior S3-derived target, not an Azure prediction), `<10 ms` strict-latest and `≤100 ms` end-to-end freshness for the optional profile.
 5. **Exact, independently verified SQL semantics:** Checked widened integer/decimal arithmetic, retractions, `Q(empty)` initialization, and independent PostgreSQL/batch oracle verification from day one.
 
-**Repository status: architecture, implementation plan and early G0 experiments; no production engine or qualified deployment profile.** The Rust workspace, independent W1-G oracle, native-kernel spike and bounded Quint model have scoped evidence records. Public API/deployment capabilities and performance targets remain proposals; those experiments do not establish a gate pass or production result. Baseline audit was prepared against Rockstream commit [`d3f973a`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478) (`0.72.0`).
+**Repository status:** [G0 complete; G1 implementation ongoing](docs/planning/implementation-plan.md#1-delivery-strategy). No production engine or qualified deployment profile. The Rust workspace, independent W1-G oracle, native-kernel spike and bounded Quint model have scoped evidence records. G0 completion does not qualify G1, the G2 storage/runtime profile or public API/deployment capabilities; performance targets remain unmeasured hypotheses. Baseline audit was prepared against Rockstream commit [`d3f973a`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478) (`0.72.0`).
 
-**Immediate execution order:** finish the [pre-G1 dependency baseline refresh (#148)](https://github.com/trickle-labs/rockstream2/issues/148), then start G1 under the [implementation plan](docs/planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) and applicable integration policy. PostgreSQL 18.7 is the owner-selected baseline. These are target pins, not evidence that the upgrade or G1 is complete.
+**Immediate execution order:** the [pre-G1 dependency baseline refresh (#148)](https://github.com/trickle-labs/rockstream2/issues/148) is integrated. Implement G1 under the [implementation plan](docs/planning/implementation-plan.md#pre-g1-dependency-baseline-and-upstream-reuse) and [procedural integration policy](DEVELOPMENT.md#3-risk-based-required-checks). PostgreSQL 18.7 is the selected oracle baseline. This does not claim G1 or G2 qualification.
 
 ## Start here
 
-| Read | Purpose |
+For external contributors, start with [CONTRIBUTING.md](CONTRIBUTING.md) for the issue-first contribution process and development guidance.
+
+For coding agents, [AGENTS.md](AGENTS.md) is the mandatory entry point. It requires the four foundational policies below; detailed specifications and planning remain scoped to the task.
+
+| Foundational document | Purpose |
 | --- | --- |
-| [Design](DESIGN.md) | Integrated architecture, dual cloud profiles, invariants, storage/metadata model, and transaction walkthrough |
+| [AGENTS.md](AGENTS.md) | Agent entry point and task operating instructions |
+| [DESIGN.md](DESIGN.md) | Architecture, product contracts and invariants |
+| [ROCK_STYLE.md](ROCK_STYLE.md) | Engineering principles and enforceable constraints |
+| [VERIFICATION.md](VERIFICATION.md) | Verification architecture and correctness evidence |
+| [DEVELOPMENT.md](DEVELOPMENT.md) | Workflow, CI and integration policy |
+
+| Further reading | Purpose |
+| --- | --- |
 | [Requirements](docs/planning/requirements.md) | Product thesis, guarantees, target workloads, and honest profile SLOs |
 | [Implementation plan](docs/planning/implementation-plan.md) | The single roadmap: gate ladder, work IDs, exit evidence, and stop/pivot signals (`G0 → G1 → G2 → G3a`, independent IVM capabilities, and profile-based `G6-S`/`G6-D`) |
 | [Implementation start](docs/planning/implementation-start.md) | Two-track G0 kill-switch probes, canonical `W1-G` golden workload, and initial issue seeds |
 | [Decision records](docs/adr/README.md) | Architectural commitments, alternatives, and decision gates (`ADR 0001`–`0014`) |
-| [RockStyle](ROCK_STYLE.md) | Engineering constraints: types, release safety checks, bounds, and a small verification stack |
 | [Current-system audit](docs/research/current-system-audit.md) | Evidence-based comparison with Rockstream v1 |
 | [Implementation experience report](docs/research/implementation-experience-report.md) | Lessons from Rockstream v1's delivery history, verification, and CI |
 
@@ -38,8 +48,6 @@ Existing streaming databases typically force a painful trade-off between operati
 | [Semantics and compiler](docs/design/semantics-and-compiler.md) | What does a query mean, how is it incrementalized, and what makes a rewrite safe? |
 | [Consistency and storage](docs/design/consistency-and-storage.md) | What is durable, how do single-root metadata CAS, measured batching, immutable deltas, SlateDB indexes, logical MVCC, reader leases (G4), and grace-window GC work? |
 | [Runtime and operations](docs/design/runtime-and-operations.md) | How do execution, memory/spill, connectors, view fault isolation, elasticity, suspension, and DR work? |
-| [Testing and verification](docs/design/testing-and-verification.md) | How do we verify semantics and protocols pragmatically at the lowest effective layer? |
-| [Development workflow](docs/design/development-workflow.md) | How do we keep PR CI fast (<5 min) while running deep verification asynchronously? |
 | [Agent-first development](docs/design/agent-development.md) | How do autonomous agents and human maintainers collaborate without turning review into a bottleneck? |
 | [SQL and API contract](docs/reference/sql-and-apis.md) | Which capabilities arrive when, and what do reads, writes, subscriptions, and errors mean? |
 | [Qualification](docs/planning/qualification.md) | How are correctness, resilience, economics, and performance proved before promotion? |
@@ -57,17 +65,19 @@ Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 001
 | --- | --- | --- |
 | **G0** | Contributors | Two parallel tracks. Foundation (`G0.1`, `G0.4`): Rust workspace, fast CI, `W1-G` golden workload with an independent PostgreSQL/batch oracle, scoped native feasibility decision; unlocks G1 only after independent review. Complete physical runtime resource evidence remains a blocker to G2 preview qualification, not to starting P2.2/P2.5. Durability physics (`G0.2`, `G0.3`): pinned SlateDB on Silo and a bounded Azure read/write/process-restart test, one concise Quint model; unlocks G2 |
 | **G1** | Contributors | Typed IR, exact Z-set operators, DataFusion SQL adapter, checked widened numeric/NULL/`Q(empty)` semantics, property tests; no network or cloud |
-| **G2** | Design-partner developer preview | One binary, `pgwire`, durable single-node object-store state using the one selected layout, per-view fault quarantine, crash recovery, 5-minute local quickstart |
+| **G2** | Design-partner developer preview | One binary, `pgwire`, durable single-node object-store state using the one selected layout, per-view fault quarantine, crash recovery, 5-minute local quickstart, OCI image and minimal Kubernetes Helm installation |
 | **G3a** | First public single-node preview | `LEFT OUTER JOIN`, `DISTINCT`, semi/anti joins, delete-safe `MIN`/`MAX`, online view lifecycle, PostgreSQL CDC and resumable subscriptions; Kafka source/sink independently qualifies when selected |
 | **G3b-S/F/I/P** | Independently qualified IVM capabilities | Same-group/cadence sharing; eligible factorization; independent schedules with arbitrary-cut MVCC and online isolation; evidence-triggered depth-one pipelining. Measure each selected capability and combination |
 | **G4** | Distributed preview | Multi-node execution, reader leases and grace-window GC, independent serving pools, cross-domain imports, distributed suspension/wake, optional Embedded OpenRaft |
-| **G5** | Independent | `FULL OUTER JOIN`, Top-K, windows, temporal SQL, bounded recursion, broader F-IVM and cost advisory graduate individually |
-| **G6-S** | Single-node Object-Native production | After G3a plus selected capabilities; full applicable security, resource, backup/restore, upgrade/rollback, eligible suspension, 72-hour soak and two-partner economic evidence; no mandatory G4 |
-| **G6-D** | Distributed production | After G4 plus selected capabilities; the same production contract applied to the distributed topology and advertised guarantees |
+| **G5** | Independent | `FULL OUTER JOIN`, Top-K, windows, temporal SQL, full recursive SQL (P5.5a–f), broader F-IVM and cost advisory graduate individually |
+| **G6-S** | Single-node Object-Native production on Kubernetes | After G3a plus selected capabilities; full applicable security, resource, backup/restore, upgrade/rollback, eligible suspension, 72-hour soak and two-partner economic evidence; no mandatory G4 |
+| **G6-D** | Distributed production on Kubernetes | After G4 plus selected capabilities; the same production contract applied to the distributed topology and advertised guarantees |
+
+**Committed future capability:** [full PostgreSQL-compatible read-only recursive SQL](docs/adr/0017-full-recursive-sql.md), including durable recursive materialized views under inserts, updates and deletes. G1 and the initial G2/G3a path remain unchanged; restricted recursive subsets are intermediate gates, and initial production profiles may qualify without claiming full recursion.
 
 **Interface direction:** prioritize SQL/pgwire, the single-binary CLI and core diagnostics in G2, then PostgreSQL CDC and resumable subscriptions in G3a. Qualify native Arrow Flight SQL with upstream ADBC drivers independently after G2, without requiring distribution or a proprietary driver. See the [interface priorities](docs/reference/sql-and-apis.md#interface-priorities) and [adapter work item](docs/planning/implementation-plan.md#independently-qualified-client-adapters). All remain planned.
 
-The project uses the [Apache-2.0 license](LICENSE). Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
+The project uses the [Apache-2.0 license](LICENSE). See [NOTICE](NOTICE), [contribution guidelines](CONTRIBUTING.md) and the [IP and open-source safeguards](IP_POLICY.md) for contribution rights, reuse, attribution and patent-risk handling. Migration from Rockstream v1 is an explicit, verified logical-replay workflow rather than implicit on-disk compatibility.
 
 **Reactive application direction (planned):** separate maintained relations from delivery subscriptions. P3.4 provides bounded resumable consumption of committed results; optional equality-key routing over existing views and workload-driven shared-result maintenance may let many consumers reuse a small number of computations. Neither is required for the first production profile. See the [implementation plan](docs/planning/implementation-plan.md#6-g3a-real-world-single-node-sql-and-live-connectors) and [subscription contract](docs/reference/sql-and-apis.md#5-subscriptions-and-external-delivery).
 
@@ -154,8 +164,9 @@ override label or an unavailable label lookup run it. A reviewer can add
 the `full-probe` label to request the probe. Verify the resulting Actions run
 was created after the label was added, tested the current integration revision,
 reported `Storage probe: run`, and passed both the probe tests and Silo smoke;
-a green status from an earlier or concurrent run is insufficient. Repeat the
-review if the head, base or label changes. Main always runs the probe.
+a green status from an earlier or concurrent run is insufficient. Revalidate the current integration and reviewer-requested scope if the head, base
+or label changes; independently review material changes or reconciliation rather
+than repeating unchanged review work. Main always runs the probe.
 
 With Rust 1.100.1, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and

@@ -1,28 +1,15 @@
-## What changes and why
+## Change and risk
 
-<!-- Lead with the observable difference or design decision and why it matters. A sentence is enough.
-If order or ownership is the point, show a small diff sketch or state transition instead of listing files. -->
+<!-- Link the issue (Refs for partial work, Closes only when acceptance is complete). Explain the observable change, affected contract/invariants, risk tier and blast radius. Link the owning policy/contract sections and applicable RockStyle constraints; reuse existing scope rather than copying it. For applicable safety/resource changes, identify enforcement, controlled failure, accounting/limits and independent evidence. Note compatibility, rollback or RockStyle departures when relevant. -->
 
-**Issue and scope:** <!-- Refs #<issue> for a partial step; Closes #<issue> only when all acceptance criteria are met. Name the gate/work ID if applicable. -->
+## Evidence
 
-**Contract:** <!-- Link the owning spec or ADR and name affected invariants. For a safety change, identify the owning boundary, enforcement mechanism, controlled failure action and independent positive/negative evidence (link the existing ledger/tests). For changed resource or work bounds, identify units, limits, accounting, exhaustion/reclamation and applicable work evidence. Explain any departure from a RockStyle SHOULD here or in the linked issue. -->
+<!-- Link actual commands/results, CI and acceptance cases. For correctness fixes, show failing-before/passing-after against independent expectations and minimized replay. Use the lowest effective test layer; justify added expensive checks. Record relevant gaps, including required evidence not yet run, and useful timings. For policy changes compare old/new rules and affected docs. -->
 
-## Acceptance evidence
+## Contribution rights / IP (when applicable)
 
-<!-- Pair each affected acceptance case with evidence. For a correctness fix, show the same case failing before and passing after;
-identify the independent expected result (e.g. W1-G rows at the affected cut) and include the seed or replay link when relevant.
-For design-only work, compare the old and proposed rule and cite the sections checked for consistency. -->
+<!-- Routine authorized changes: omit this section; no additional IP report or approval. External human contributions: own DCO 1.1 sign-offs or contributor confirmation per CONTRIBUTING.md. For changed third-party material or new IP-sensitive mechanisms, link meaningful source/permission/notice and targeted screening evidence as applicable; record scoped blockers or alternatives in the existing review. No additional human approval or mandatory counsel. Never fabricate sign-offs, publish confidential legal analysis or claim patent clearance. -->
 
-**Verified:** <!-- Exact command or manual check, observed result, and CI run or artifact link if available. For new tests, name the lowest effective layer and why any expensive integration/E2E coverage is needed. Record measured feedback duration or slowest affected suite when available. -->
+## Integration
 
-**Not verified:** <!-- What was not run and why? Distinguish outstanding required pre-merge checks from background or release qualification. -->
-
-## Merge risk
-
-**Tier and blast radius:** <!-- Low / Medium / High / Architectural or Release. Justify by contract impact: who or what could break?
-Call out affected APIs, durable formats, dependencies, security boundaries, resource limits or diagnostics. -->
-
-**Rollback:** <!-- Is reverting the diff enough? If not, explain the migration, recovery or rollout constraint. -->
-
-**Review and follow-up:** <!-- Name any required independent review or maintainer decision. For affected RockStyle constraints, reviewers inspect actual enforcement and evidence, including skipped or weakened checks, not compliance declarations. Link affected ADR, capability or invariant ledger updates
-and any unfinished work. Merge is not release qualification. -->
+<!-- Independent reviewer checks the actual diff and evidence against applicable policies (not a read receipt), then records identity, findings, exact reviewed and tested integration revision/parents, applicable successful checks and requested scope here or in the review thread. Link affected contract/ledger/capability updates and follow-up only where relevant. No self-approval; merge is not qualification. -->

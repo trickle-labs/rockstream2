@@ -6,6 +6,10 @@ on:
   schedule:
     - cron: '21 4 * * 1'
   workflow_dispatch:
+# Cancel superseded first-attempt PR runs; preserve main, scheduled/manual runs and reruns.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 permissions:
   contents: read
 jobs:
@@ -16,9 +20,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned Rust and advisory scanner
+      - name: Install pinned advisory scanner
+        timeout-minutes: 2
+        shell: bash
         run: |
-          rustup toolchain install 1.100.1 --profile minimal
-          cargo +1.100.1 install cargo-audit --version 0.22.2 --locked --root "$RUNNER_TEMP/audit-tool"
+          # Official RustSec release asset 439291614 (cargo-audit/v0.22.2).
+          release=cargo-audit-x86_64-unknown-linux-gnu-v0.22.2
+          archive="$RUNNER_TEMP/$release.tgz"
+          curl --fail --location --silent --show-error --max-time 60 --max-filesize 7000000 --output "$archive" "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.22.2/$release.tgz"
+          python3 -c 'import hashlib, sys; sys.exit("cargo-audit archive SHA-256 mismatch" if hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest() != sys.argv[2] else 0)' "$archive" ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39
+          mkdir "$RUNNER_TEMP/audit-tool"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/audit-tool" --strip-components=1 "$release/cargo-audit"
+          test -x "$RUNNER_TEMP/audit-tool/cargo-audit"
       - name: Audit both lockfiles
-        run: python3 scripts/audit-dependencies.py "$RUNNER_TEMP/audit-tool/bin/cargo-audit"
+        run: python3 scripts/audit-dependencies.py "$RUNNER_TEMP/audit-tool/cargo-audit"

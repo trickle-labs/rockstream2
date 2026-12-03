@@ -1,0 +1,22 @@
+[package]
+name = "rock-engine"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+arrow-buffer = "=60.2.0"
+rock-core = { path = "../rock-core" }
+rock-algebra = { path = "../rock-algebra" }
+
+[lints.rust]
+unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(rockstream_w1_ladder)'] }
+
+[lints.clippy]
+all = "deny"
+
+[dev-dependencies]
+proptest = { version = "=1.11.0", default-features = false, features = ["std"] }
+allocation-counter = "=0.8.1"

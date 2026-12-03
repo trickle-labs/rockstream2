@@ -19,7 +19,7 @@ DEPENDENCIES = {
     'scripts/check-cross-term.py': 'd9b864abe34af1719a1a1831ce1e84e72a9cf9be',
     'scripts/check-postgres.py': '37715ac9d6aa87852864f1ace52ad3873de9133b',
     'tests': '1f59e12c331ca06060a62759f37fa46b6d002dc1',
-    '.github/workflows/fast.yml': 'ca47df36360f7ba6f78163d34271839498759362',
+    '.github/workflows/fast.yml': 'a916536147184f43d678ed091f3abb8de8c91a33',
 }
 
 
