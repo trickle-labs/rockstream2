@@ -131,16 +131,26 @@ fn bind_select(
             alias: Some(alias),
             sample: None,
         } if allow_derived => {
-            if !alias.columns.is_empty()
-                || alias.at.is_some()
-                || selection.is_some()
-                || !has_function(&projection)
-            {
+            if !alias.columns.is_empty() || alias.at.is_some() || !has_function(&projection) {
                 return Err(BindError::Unsupported);
             }
             let qualifier = ident(&alias.name)?;
             let body = query_body(*subquery)?;
-            (bind_union(body, relations)?, qualifier, true)
+            let plan = match body {
+                SetExpr::Select(select) => {
+                    let inner = select_parts(*select)?;
+                    if has_function(&inner.1)
+                        || !inner.3.is_empty()
+                        || !matches!(inner.0[0].relation, TableFactor::Table { .. })
+                    {
+                        return Err(BindError::Unsupported);
+                    }
+                    bind_join_parts(inner, relations)?
+                }
+                union if selection.is_none() => bind_union(union, relations)?,
+                _ => return Err(BindError::Unsupported),
+            };
+            (plan, qualifier, true)
         }
         relation => {
             let (name, qualifier) = table_reference(&relation)?;
@@ -910,7 +920,20 @@ fn join_keys(
 
 /// Bind exactly one inner equi-join, without claiming incremental execution.
 pub fn bind_join(sql: &str, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
-    let (from, projection, selection, groups) = parse_select(sql)?;
+    let parts = parse_select(sql)?;
+    if let TableFactor::Derived { subquery, .. } = &parts.0[0].relation
+        && parts.0[0].joins.is_empty()
+    {
+        if !matches!(subquery.body.as_ref(), SetExpr::Select(_)) {
+            return Err(BindError::Unsupported);
+        }
+        return bind_select(parts, relations, true);
+    }
+    bind_join_parts(parts, relations)
+}
+
+fn bind_join_parts(parts: ParsedSelect, relations: &[Relation<'_>]) -> Result<Plan, BindError> {
+    let (from, projection, selection, groups) = parts;
     if relations.is_empty() || relations.len() > 2 {
         return Err(BindError::Unsupported);
     }
