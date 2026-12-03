@@ -121,6 +121,10 @@ fn joined_key_dropping_collisions_and_late_output_retry() {
         Err(Error::OutputLimit)
     );
     assert_eq!(e.output(), &vec![(output.clone(), 2)]);
+    let [Value::BigInt(1), Value::Numeric(sum)] = e.output()[0].0.values() else {
+        panic!("expected projected sum")
+    };
+    assert_eq!(sum.scale(), 2);
     assert_eq!(
         e.apply(Epoch(1), &vec![(a.clone(), -2)], &vec![]),
         Err(Error::InvalidMultiplicity)
@@ -223,6 +227,10 @@ fn direct_source_projected_groups_consolidate_and_retry() {
         e.apply(Epoch(0), RelationId(1), &input).unwrap(),
         &vec![(out.clone(), 2)]
     );
+    let [Value::BigInt(1), Value::Numeric(sum)] = e.output()[0].0.values() else {
+        panic!("expected projected sum")
+    };
+    assert_eq!(sum.scale(), 2);
     assert_eq!(
         evaluate(
             &plan,

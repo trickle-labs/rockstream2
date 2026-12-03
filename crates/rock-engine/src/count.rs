@@ -410,6 +410,9 @@ impl<'a> CountEngine<'a> {
             output.push((row, 1));
         }
         if let Some(outer) = output_plan {
+            if matches!(plan.node(), Node::OrderedAggregates { .. }) {
+                charge_slot_projection_scans(&mut budget, output.len(), projection.len())?;
+            }
             (output, output_bytes) = project_output(outer, &projection, output, &mut budget)?;
         }
         let mut results = BTreeMap::new();
@@ -1425,7 +1428,11 @@ impl<'a> CountEngine<'a> {
         (mut state_rows, mut peak_rows, mut state_bytes): (usize, usize, usize),
         budget: &mut Budget,
     ) -> Result<PreparedOutput, Error> {
+        let slot_mode = matches!(self.plan.node(), Node::OrderedAggregates { .. });
         if let Some(outer) = self.output_plan {
+            if slot_mode {
+                charge_slot_projection_scans(budget, output.len(), self.projection.len())?;
+            }
             (output, output_bytes) = project_output(outer, &self.projection, output, budget)?;
         }
         let mut results = Vec::new();
@@ -1441,6 +1448,19 @@ impl<'a> CountEngine<'a> {
             consolidate_with_representation(&mut changes, budget, self.avg_mode)?;
             if changes.len() > self.limits.output_rows {
                 return Err(Error::OutputLimit);
+            }
+            if slot_mode {
+                let width = self
+                    .output_plan
+                    .expect("collapsing projection")
+                    .schema()
+                    .fields()
+                    .len();
+                let per_row = width
+                    .checked_mul(3)
+                    .and_then(|n| n.checked_add(1))
+                    .ok_or(Error::WorkLimit)?;
+                budget.work(changes.len().checked_mul(per_row).ok_or(Error::WorkLimit)?)?;
             }
             budget.reserve(&mut results, changes.len())?;
             output = Vec::new();
@@ -1633,6 +1653,19 @@ impl<'a> CountEngine<'a> {
         self.output_bytes = output_bytes;
         self.epoch = next;
     }
+}
+
+// New slot mode explicitly covers Row::new validation and allocated-byte scans.
+fn charge_slot_projection_scans(
+    budget: &mut Budget,
+    rows: usize,
+    fields: usize,
+) -> Result<(), Error> {
+    let per_row = fields
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(1))
+        .ok_or(Error::WorkLimit)?;
+    budget.work(rows.checked_mul(per_row).ok_or(Error::WorkLimit)?)
 }
 
 fn project_output(
