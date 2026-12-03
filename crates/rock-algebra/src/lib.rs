@@ -385,56 +385,144 @@ impl Plan {
         groups: Vec<FieldId>,
         slots: Vec<AggregateSlot>,
     ) -> Result<Self, PlanError> {
+        const MAX_ITEMS: usize = 4096;
+        const MAX_BYTES: usize = 16 * 1024 * 1024;
         if !matches!(input.node(), Node::Source(_)) || slots.is_empty() || slots.len() > 3 {
             return Err(PlanError::WrongExpressionType);
         }
-        let slot_bytes = slots
-            .capacity()
-            .checked_mul(std::mem::size_of::<AggregateSlot>())
-            .and_then(|n| {
-                slots.iter().try_fold(n, |n, slot| {
-                    let name = match slot {
-                        AggregateSlot::Count { name, .. }
-                        | AggregateSlot::SumDecimal { name, .. } => name,
-                    };
-                    n.checked_add(name.capacity())
-                })
-            })
-            .and_then(|n| n.checked_add(input.schema.allocated_bytes()?))
-            .and_then(|n| {
-                n.checked_add(
-                    groups
-                        .capacity()
-                        .checked_mul(std::mem::size_of::<FieldId>())?,
-                )
-            });
-        if slot_bytes.is_none_or(|n| n > 16 * 1024 * 1024) {
+        if input.depth >= 128 || groups.len() > MAX_ITEMS || input.schema.fields().len() > MAX_ITEMS
+        {
             return Err(PlanError::ResourceLimit);
         }
-        let (first_id, first_name) = match &slots[0] {
-            AggregateSlot::Count { id, name, .. } | AggregateSlot::SumDecimal { id, name, .. } => {
-                (*id, name.clone())
+        let (mut retained, mut output_names) = (0usize, 0usize);
+        retained = retained
+            .checked_add(
+                input
+                    .schema
+                    .allocated_bytes()
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        retained = retained
+            .checked_add(
+                groups
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<FieldId>())
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        retained = retained
+            .checked_add(
+                slots
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<AggregateSlot>())
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        for (i, id) in groups.iter().enumerate() {
+            if groups[..i].contains(id) {
+                return Err(PlanError::DuplicateOutput(*id));
             }
-        };
-        let checked = Self::count(input, groups, None, first_id, first_name)?;
-        let Node::Count { input, groups, .. } = checked.node else {
-            unreachable!()
-        };
-        let mut fields = checked.schema.fields()[..groups.len()].to_vec();
-        for slot in &slots {
+            let field = input
+                .schema
+                .fields()
+                .iter()
+                .find(|f| f.id == *id)
+                .ok_or(PlanError::UnknownField(*id))?;
+            if field.data_type == LogicalType::Numeric {
+                return Err(PlanError::WrongExpressionType);
+            }
+            output_names = output_names
+                .checked_add(field.name.len())
+                .ok_or(PlanError::ResourceLimit)?;
+        }
+        for (i, slot) in slots.iter().enumerate() {
             let (field, id, name, sum) = match slot {
                 AggregateSlot::Count { field, id, name } => (*field, *id, name, false),
                 AggregateSlot::SumDecimal { field, id, name } => (*field, *id, name, true),
             };
+            retained = retained
+                .checked_add(name.capacity())
+                .ok_or(PlanError::ResourceLimit)?;
+            output_names = output_names
+                .checked_add(name.len())
+                .ok_or(PlanError::ResourceLimit)?;
+            let duplicate = groups.contains(&id)
+                || slots[..i].iter().any(|slot| match slot {
+                    AggregateSlot::Count { id: prior, .. }
+                    | AggregateSlot::SumDecimal { id: prior, .. } => *prior == id,
+                });
+            if duplicate {
+                return Err(PlanError::DuplicateOutput(id));
+            }
             let descriptor = Expr::Column(field).descriptor(input.schema())?.0;
             if descriptor == LogicalType::Numeric
                 || (sum && !matches!(descriptor, LogicalType::Decimal(_)))
             {
                 return Err(PlanError::WrongExpressionType);
             }
+        }
+        let output_count = groups
+            .len()
+            .checked_add(slots.len())
+            .ok_or(PlanError::ResourceLimit)?;
+        let preflight = retained
+            .checked_add(output_names)
+            .and_then(|n| n.checked_add(output_count.checked_mul(std::mem::size_of::<Field>())?))
+            .ok_or(PlanError::ResourceLimit)?;
+        if preflight > MAX_BYTES {
+            return Err(PlanError::ResourceLimit);
+        }
+        let mut fields = Vec::new();
+        fields
+            .try_reserve_exact(output_count)
+            .map_err(|_| PlanError::ResourceLimit)?;
+        let mut actual = retained
+            .checked_add(
+                fields
+                    .capacity()
+                    .checked_mul(std::mem::size_of::<Field>())
+                    .ok_or(PlanError::ResourceLimit)?,
+            )
+            .ok_or(PlanError::ResourceLimit)?;
+        if actual > MAX_BYTES {
+            return Err(PlanError::ResourceLimit);
+        }
+        let mut copy_name = |name: &str| -> Result<String, PlanError> {
+            let mut copy = String::new();
+            copy.try_reserve_exact(name.len())
+                .map_err(|_| PlanError::ResourceLimit)?;
+            actual = actual
+                .checked_add(copy.capacity())
+                .ok_or(PlanError::ResourceLimit)?;
+            if actual > MAX_BYTES {
+                return Err(PlanError::ResourceLimit);
+            }
+            copy.push_str(name);
+            Ok(copy)
+        };
+        for id in &groups {
+            let field = input
+                .schema
+                .fields()
+                .iter()
+                .find(|f| f.id == *id)
+                .expect("validated group");
+            fields.push(Field {
+                id: *id,
+                name: copy_name(&field.name)?,
+                data_type: field.data_type,
+                nullable: field.nullable,
+            });
+        }
+        for slot in &slots {
+            let (id, name, sum) = match slot {
+                AggregateSlot::Count { id, name, .. } => (*id, name, false),
+                AggregateSlot::SumDecimal { id, name, .. } => (*id, name, true),
+            };
             fields.push(Field {
                 id,
-                name: name.clone(),
+                name: copy_name(name)?,
                 data_type: if sum {
                     LogicalType::Numeric
                 } else {
@@ -446,9 +534,9 @@ impl Plan {
         let schema = Schema::new(fields).map_err(PlanError::DuplicateOutput)?;
         Ok(Self {
             schema,
-            depth: checked.depth,
+            depth: input.depth + 1,
             node: Node::OrderedAggregates {
-                input,
+                input: Box::new(input),
                 groups,
                 slots,
             },

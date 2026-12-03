@@ -605,21 +605,21 @@ fn three_slots_output_rejection_rolls_back_each_argument() {
         field(5, LogicalType::Decimal(d)),
     ])
     .unwrap();
-    let row = |id, x, y, z| {
+    let row = |id, x: Option<i64>, y, z| {
         Row::new(
             &schema,
             vec![
                 Value::BigInt(10),
                 Value::BigInt(id),
-                Value::BigInt(x),
+                x.map_or(Value::Null, Value::BigInt),
                 Value::Decimal(Decimal::new(d, y).unwrap()),
                 Value::Decimal(Decimal::new(d, z).unwrap()),
             ],
         )
         .unwrap()
     };
-    let seed = row(1, 7, 250, 500);
-    let replacement = row(2, 8, 100, 300);
+    let seed = row(1, Some(7), 250, 500);
+    let replacement = row(2, None, 100, 300);
     let plan = Plan::ordered_aggregates(
         Plan::source(RelationId(1), schema),
         vec![FieldId(1)],
@@ -653,6 +653,28 @@ fn three_slots_output_rejection_rolls_back_each_argument() {
         ],
     )
     .unwrap();
+    let new = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(10),
+            Value::BigInt(0),
+            numeric(100),
+            numeric(300),
+        ],
+    )
+    .unwrap();
+    let mut unrestricted = CountEngine::new(&plan, limits()).unwrap();
+    unrestricted
+        .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+        .unwrap();
+    let all_slots = unrestricted
+        .apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(seed.clone(), -1), (replacement.clone(), 1)],
+        )
+        .unwrap();
+    assert_eq!(all_slots, &vec![(old.clone(), -1), (new, 1)]);
     let mut l = limits();
     l.output_rows = 1;
     let mut e = CountEngine::new(&plan, l).unwrap();
@@ -809,5 +831,46 @@ fn count_slot_overflow_is_atomic_and_same_epoch_retry_succeeds() {
         e.apply(Epoch(2), RelationId(1), &vec![(a, -i64::MAX)])
             .unwrap(),
         &vec![(out(i64::MAX), -1), (out(0), 1)]
+    );
+}
+
+#[test]
+fn one_slot_uses_same_aggregate_kernel() {
+    let schema = Schema::new(vec![field(1, LogicalType::BigInt)]).unwrap();
+    let row = Row::new(&schema, vec![Value::BigInt(7)]).unwrap();
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema),
+        vec![],
+        vec![AggregateSlot::Count {
+            field: FieldId(1),
+            id: FieldId(2),
+            name: "c".into(),
+        }],
+    )
+    .unwrap();
+    let out = |n| Row::new(plan.schema(), vec![Value::BigInt(n)]).unwrap();
+    let mut e = CountEngine::new(&plan, limits()).unwrap();
+    assert_eq!(e.output(), &vec![(out(0), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &vec![(row.clone(), 2)])
+            .unwrap(),
+        &vec![(out(0), -1), (out(2), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), vec![(row.clone(), 2)])]),
+            ReferenceLimits {
+                work: 1_000_000_000,
+                rows: 128,
+                bytes: 100_000_000
+            }
+        )
+        .unwrap(),
+        BTreeMap::from([(out(2), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(row, -2)]).unwrap(),
+        &vec![(out(2), -1), (out(0), 1)]
     );
 }
