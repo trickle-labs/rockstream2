@@ -46,6 +46,28 @@ impl Weight {
     pub(super) fn to_i64(&self) -> Option<i64> {
         i64::try_from(self.to_u64()?).ok()
     }
+    pub(super) fn to_i256(
+        &self,
+        budget: &mut Budget,
+    ) -> Result<rock_core::NumericInteger, EvaluationError> {
+        budget.work(
+            self.0
+                .len()
+                .checked_add(1)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        if self.0.len() > 8 {
+            return Err(EvaluationError::Overflow);
+        }
+        let mut bytes = [0u8; 32];
+        for (i, limb) in self.0.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&limb.to_le_bytes());
+        }
+        if bytes[31] & 0x80 != 0 {
+            return Err(EvaluationError::Overflow);
+        }
+        Ok(rock_core::NumericInteger::from_le_bytes(bytes))
+    }
     pub(super) fn from_u64(n: u64, budget: &mut Budget) -> Result<Self, EvaluationError> {
         if n == 0 {
             return Ok(Self(Vec::new()));
