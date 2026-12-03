@@ -250,10 +250,6 @@ fn names_and_unsupported_join_shapes_fail_closed() {
             BindError::Unsupported,
         ),
         (
-            "SELECT SUM(r.value) FROM lefts l JOIN rights r ON l.id = r.id",
-            BindError::Unsupported,
-        ),
-        (
             "SELECT l.id, COUNT(*) FROM lefts l JOIN rights r ON l.id = r.id GROUP BY l.id, l.id",
             BindError::Unsupported,
         ),

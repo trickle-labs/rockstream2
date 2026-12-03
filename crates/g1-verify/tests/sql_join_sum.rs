@@ -92,7 +92,6 @@ fn joined_sum_sql_fences_unproved_shapes() {
         "SELECT SUM(r.amount) FROM l JOIN r ON l.k + 1 = r.k",
         "SELECT SUM(r.amount) FROM l JOIN r ON l.k = r.k WHERE l.g > 0",
         "SELECT SUM(r.amount + 1) FROM l JOIN r ON l.k = r.k",
-        "SELECT SUM(r.k) FROM l JOIN r ON l.k = r.k",
         "SELECT AVG(r.amount) FROM l JOIN r ON l.k = r.k",
         "SELECT SUM(u.amount) FROM (SELECT k, amount FROM r UNION ALL SELECT k, amount FROM r) u JOIN l ON u.k = l.k",
         "SELECT SUM(y.amount) FROM r x JOIN r y ON x.k = y.k",
@@ -101,6 +100,39 @@ fn joined_sum_sql_fences_unproved_shapes() {
         assert!(bind_join(sql, &rel).is_err(), "unexpectedly admitted {sql}");
     }
     assert!(bind_join("SELECT SUM(k) FROM l JOIN r ON l.k = r.k", &rel).is_err());
+    let plan = bind_join("SELECT SUM(r.k) FROM l JOIN r ON l.k = r.k", &rel).unwrap();
+    let mut engine = JoinCountEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 128,
+            output_rows: 16,
+            bytes: 1_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    use rock_core::{Epoch, Row, Value, decimal::Decimal};
+    let left = Row::new(&l, vec![Value::BigInt(3), Value::BigInt(1)]).unwrap();
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let right = Row::new(
+        &r,
+        vec![
+            Value::BigInt(3),
+            Value::Decimal(Decimal::new(decimal, 100).unwrap()),
+        ],
+    )
+    .unwrap();
+    let delta = engine
+        .apply(Epoch(0), &vec![(left, 2)], &vec![(right, 1)])
+        .unwrap();
+    assert_eq!(delta.len(), 2);
+    assert!(
+        delta
+            .iter()
+            .any(|(row, weight)| row.values() == [Value::Null] && *weight == -1)
+    );
+    assert!(delta.iter().any(|(row, weight)| matches!(&row.values()[0], Value::Numeric(n) if n.to_string() == "6" && n.scale() == 0) && *weight == 1));
 }
 
 #[test]

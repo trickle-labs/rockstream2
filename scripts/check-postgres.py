@@ -1552,3 +1552,6 @@ subprocess.run(['python3', str(root / 'scripts' / 'check-derived-join-sql.py')],
 # Compare original narrow-width SQL to both independent raw bags and actual engine cuts.
 subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-join-postgres.py')], cwd=root, check=True, env=os.environ)
 subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-union-join-postgres.py')], cwd=root, check=True, env=os.environ)
+
+# Original SQL joined BIGINT SUM against raw and incremental cuts.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-join-bigint-sum.py')], cwd=root, check=True, env=os.environ)

@@ -464,7 +464,8 @@ impl Plan {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
-        if !sum_input(&input)
+        let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
+        if (!sum_input(&input) && !positional_join)
             || (matches!(input.node(), Node::InnerJoin { .. }) && !matches!(expr, Expr::Column(_)))
         {
             return Err(PlanError::WrongExpressionType);
