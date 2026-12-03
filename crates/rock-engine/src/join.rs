@@ -182,6 +182,7 @@ pub(super) enum EpochInputs {
     Roles {
         physical: Vec<Pending>,
         roles: Vec<Pending>,
+        result_bytes: usize,
     },
 }
 pub(super) struct JoinEpoch {

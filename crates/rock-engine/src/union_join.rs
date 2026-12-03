@@ -278,8 +278,22 @@ impl<'a> UnionJoinEngine<'a> {
             )?);
         }
         let mut peak = self.result.len();
+        let mut state_rows = self.result.len();
+        let mut state_bytes = 0usize;
+        budget.work(
+            physical
+                .len()
+                .checked_add(role_pending.len())
+                .ok_or(Error::WorkLimit)?,
+        )?;
         for pending in physical.iter().chain(&role_pending) {
             peak = peak.checked_add(pending.peak).ok_or(Error::StateLimit)?;
+            state_rows = state_rows
+                .checked_add(pending.rows)
+                .ok_or(Error::StateLimit)?;
+            state_bytes = state_bytes
+                .checked_add(pending.bytes)
+                .ok_or(Error::ByteLimit)?;
         }
         if peak > self.limits.state_rows {
             return Err(Error::StateLimit);
@@ -360,11 +374,13 @@ impl<'a> UnionJoinEngine<'a> {
                 budget.bytes(charge)?;
                 result_bytes = result_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
                 peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
+                state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
                 charge
             } else {
                 let charge = stored.expect("existing result").charge;
                 if new == 0 {
                     result_bytes = result_bytes.checked_sub(charge).ok_or(Error::ByteLimit)?;
+                    state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
                     budget.work(charge)?;
                 }
                 charge
@@ -392,11 +408,14 @@ impl<'a> UnionJoinEngine<'a> {
             inputs: EpochInputs::Roles {
                 physical,
                 roles: role_pending,
+                result_bytes,
             },
             result: result_changes,
-            state_rows: 0,
+            state_rows,
             peak_rows: peak,
-            state_bytes: result_bytes,
+            state_bytes: state_bytes
+                .checked_add(result_bytes)
+                .ok_or(Error::ByteLimit)?,
             output,
             reducer_delta: Vec::new(),
             output_bytes,
@@ -407,13 +426,17 @@ impl<'a> UnionJoinEngine<'a> {
         let JoinEpoch {
             inputs,
             result,
-            state_bytes,
             output,
             output_bytes,
             next,
             ..
         } = prepared;
-        let EpochInputs::Roles { physical, roles } = inputs else {
+        let EpochInputs::Roles {
+            physical,
+            roles,
+            result_bytes,
+        } = inputs
+        else {
             unreachable!("role join owns role inputs")
         };
         for (source, pending) in self.sources.iter_mut().zip(physical) {
@@ -423,7 +446,7 @@ impl<'a> UnionJoinEngine<'a> {
             role.store.commit(pending);
         }
         join::commit_results(&mut self.result, result);
-        self.result_bytes = state_bytes;
+        self.result_bytes = result_bytes;
         self.output = output;
         self.output_bytes = output_bytes;
         self.epoch = next;
@@ -703,6 +726,84 @@ mod tests {
 mod eligible_invariant_tests {
     use super::*;
     use rock_core::{Field, Value};
+    #[test]
+    fn role_epoch_totals_cover_physical_roles_and_result() {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let source = Plan::source(RelationId(1), schema.clone());
+        let union = Plan::union_all(source.clone(), source.clone()).unwrap();
+        let right = Plan::project(
+            source,
+            vec![rock_algebra::Projection {
+                id: FieldId(2),
+                name: "k".into(),
+                expr: rock_algebra::Expr::Column(FieldId(1)),
+            }],
+        )
+        .unwrap();
+        let plan = Plan::inner_join(union, right, vec![(FieldId(1), FieldId(2))]).unwrap();
+        let limits = Limits {
+            input_rows: 8,
+            state_rows: 64,
+            output_rows: 8,
+            bytes: 10_000_000,
+            work: 100_000_000,
+        };
+        let mut engine = UnionJoinEngine::new(&plan, limits).unwrap();
+        let row = Row::new(&schema, vec![Value::BigInt(1)]).unwrap();
+        let batch = vec![(row.clone(), 1)];
+        let mut budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let prepared = engine
+            .prepare_sources(Epoch(0), &[(RelationId(1), &batch)], &mut budget)
+            .unwrap();
+        let EpochInputs::Roles {
+            physical,
+            roles,
+            result_bytes,
+        } = &prepared.inputs
+        else {
+            panic!("role epoch")
+        };
+        assert_eq!(prepared.state_rows, 5);
+        assert_eq!(prepared.peak_rows, 5);
+        assert_eq!(
+            prepared.state_bytes,
+            *result_bytes + physical.iter().chain(roles).map(|p| p.bytes).sum::<usize>()
+        );
+        let expected_bytes = prepared.state_bytes;
+        engine.commit_sources(prepared);
+        assert_eq!(
+            expected_bytes,
+            engine.result_bytes
+                + engine.sources.iter().map(|s| s.store.bytes).sum::<usize>()
+                + engine.roles.iter().map(|r| r.store.bytes).sum::<usize>()
+        );
+        let remove = vec![(row, -1)];
+        let mut budget = Budget {
+            remaining_bytes: limits.bytes,
+            remaining_work: limits.work,
+        };
+        let prepared = engine
+            .prepare_sources(Epoch(1), &[(RelationId(1), &remove)], &mut budget)
+            .unwrap();
+        assert_eq!(
+            (
+                prepared.state_rows,
+                prepared.state_bytes,
+                prepared.peak_rows
+            ),
+            (0, 0, 5)
+        );
+        engine.commit_sources(prepared);
+    }
     #[test]
     #[should_panic(expected = "prepared eligible left role")]
     fn corrupted_eligible_role_does_not_silently_disappear() {
