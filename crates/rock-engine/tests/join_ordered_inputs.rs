@@ -266,7 +266,7 @@ fn ordered_chains_preflight_unmatched_errors_and_computed_keys() {
 }
 
 #[test]
-fn multiple_renames_preserve_source_prefix_and_reject_lossy_or_self() {
+fn multiple_renames_preserve_raw_preimages_and_reject_self() {
     use rock_algebra::Node;
     use rock_engine::JoinEngine;
     let count = plan();
@@ -359,10 +359,28 @@ fn multiple_renames_preserve_source_prefix_and_reject_lossy_or_self() {
         vec![(FieldId(22), FieldId(5))],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    let raw = lr(1, 7, Some(0), Some(true));
+    let right_row = rr(7, "North");
+    let expected = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(7),
+            Value::Text("North".into()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(raw.clone(), 1)], &vec![(right_row, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(raw, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
     let reordered = Plan::project(
         role.as_ref().clone(),
         vec![
@@ -395,10 +413,31 @@ fn multiple_renames_preserve_source_prefix_and_reject_lossy_or_self() {
         vec![(FieldId(41), FieldId(5))],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&p, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinEngine::new(&p, limits()).unwrap();
+    let raw = lr(1, 7, Some(0), Some(true));
+    let right_row = rr(7, "North");
+    let expected = Row::new(
+        p.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(1),
+            Value::BigInt(0),
+            Value::Boolean(true),
+            Value::BigInt(7),
+            Value::Text("North".into()),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(raw.clone(), 1)], &vec![(right_row, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(raw, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
     let self_join = Plan::inner_join(
         chain,
         Plan::project(

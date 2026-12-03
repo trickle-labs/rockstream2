@@ -461,7 +461,7 @@ fn exhausted_input_work_and_bytes_are_retryable() {
 }
 
 #[test]
-fn complex_projected_inputs_are_unsupported() {
+fn complex_projected_inputs_retain_raw_preimages() {
     let project = |input: Plan, key: u64, payload: u64, old_key: u64, old_payload: u64| {
         Plan::project(
             input,
@@ -495,10 +495,24 @@ fn complex_projected_inputs_are_unsupported() {
     )
     .unwrap();
     let join = Plan::inner_join(left, right, vec![(FieldId(1), FieldId(5))]).unwrap();
-    assert!(matches!(
-        JoinEngine::new(&join, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinEngine::new(&join, limits()).unwrap();
+    let l = row(&schema(1, 2), Some(1), 2);
+    let r = row(&schema(3, 4), Some(1), 9);
+    let expected = Row::new(
+        join.schema(),
+        vec![Value::BigInt(1), Value::BigInt(2), Value::BigInt(1)],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(l, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
     let reordered = Plan::project(
         Plan::source(RelationId(2), schema(3, 4)),
         vec![
@@ -521,10 +535,29 @@ fn complex_projected_inputs_are_unsupported() {
         vec![(FieldId(2), FieldId(5))],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&join, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinEngine::new(&join, limits()).unwrap();
+    let l = row(&schema(1, 2), Some(1), 2);
+    let r = row(&schema(3, 4), Some(1), 2);
+    let expected = Row::new(
+        join.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(2),
+            Value::BigInt(2),
+            Value::BigInt(1),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(l, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
 }
 
 #[test]

@@ -2,8 +2,9 @@
 
 use crate::{
     Budget, Change, Error, Limits, MAX_DEPTH, clone_value, consolidate, expression, inspect_expr,
-    transform,
+    sort_changes, transform,
 };
+use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
 use rock_core::{Epoch, FieldId, RelationId, Row, Schema, Value};
 use std::{collections::BTreeMap, mem::size_of};
@@ -21,6 +22,74 @@ impl Stored {
 }
 
 pub(super) type Arrangement = BTreeMap<Key, BTreeMap<Row, Stored>>;
+
+pub(super) struct Store {
+    pub(super) rows: usize,
+    pub(super) bytes: usize,
+    pub(super) entries: Arrangement,
+}
+pub(super) struct Pending {
+    pub(super) items: Vec<Prepared>,
+    pub(super) rows: usize,
+    pub(super) peak: usize,
+    pub(super) bytes: usize,
+}
+impl Store {
+    pub(super) fn new() -> Self {
+        Self {
+            rows: 0,
+            bytes: 0,
+            entries: Arrangement::new(),
+        }
+    }
+    pub(super) fn prepare(
+        &self,
+        batch: &[(Row, i64)],
+        schema: &Schema,
+        keys: &[usize],
+        role: Option<&Plan>,
+        budget: &mut Budget,
+    ) -> Result<Pending, Error> {
+        let mut deferred = false;
+        let items = prepare_impl(
+            batch,
+            schema,
+            keys,
+            role,
+            &self.entries,
+            budget,
+            role.map(|_| &mut deferred),
+        )?;
+        if deferred {
+            return Err(Error::Overflow);
+        }
+        let (mut rows, mut peak, mut bytes) = (self.rows, self.rows, self.bytes);
+        for p in &items {
+            charge_probe(budget, &p.key, &p.row)?;
+            if p.old == 0 && p.new != 0 {
+                rows = rows.checked_add(1).ok_or(Error::StateLimit)?;
+                peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
+                bytes = bytes.checked_add(p.charge).ok_or(Error::ByteLimit)?;
+                budget.bytes(p.charge)?;
+            } else if p.old != 0 && p.new == 0 {
+                rows = rows.checked_sub(1).ok_or(Error::StateLimit)?;
+                bytes = bytes.checked_sub(p.charge).ok_or(Error::ByteLimit)?;
+                budget.work(p.charge)?;
+            }
+        }
+        Ok(Pending {
+            items,
+            rows,
+            peak,
+            bytes,
+        })
+    }
+    pub(super) fn commit(&mut self, pending: Pending) {
+        commit(&mut self.entries, pending.items);
+        self.rows = pending.rows;
+        self.bytes = pending.bytes;
+    }
+}
 
 // Rust 1.100.1 BTreeMap nodes contain at most 11 entries and 12 child
 // pointers. Each nonempty tree has at most one node per entry. Charge two
@@ -52,6 +121,8 @@ struct PreparedResult {
 pub(super) struct JoinEpoch {
     left: Vec<Prepared>,
     right: Vec<Prepared>,
+    physical_left: Option<Pending>,
+    physical_right: Option<Pending>,
     result: Vec<PreparedResult>,
     state_rows: usize,
     pub(super) peak_rows: usize,
@@ -77,6 +148,9 @@ pub struct JoinEngine<'a> {
     right_derived: bool,
     left_chain: bool,
     right_chain: bool,
+    lossy: bool,
+    physical_left: Store,
+    physical_right: Store,
     limits: Limits,
     epoch: Epoch,
     left: Arrangement,
@@ -89,6 +163,8 @@ pub struct JoinEngine<'a> {
     pub(super) count_computed_unsupported: bool,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
+    #[cfg(test)]
+    last_work: usize,
 }
 
 impl<'a> JoinEngine<'a> {
@@ -136,8 +212,10 @@ impl<'a> JoinEngine<'a> {
         let right_source = source(right, &mut budget)?;
         let (left_id, left_schema) = (left_source.id, left_source.schema);
         let (right_id, right_schema) = (right_source.id, right_source.schema);
-        let left_chain = left_source.filters > 1 || left_source.projects > 1;
-        let right_chain = right_source.filters > 1 || right_source.projects > 1;
+        let lossy = left_source.lossy || right_source.lossy;
+        let left_chain = left_source.filters > 1 || left_source.projects > 1 || left_source.lossy;
+        let right_chain =
+            right_source.filters > 1 || right_source.projects > 1 || right_source.lossy;
         let mut left_keys = Vec::new();
         let mut right_keys = Vec::new();
         let mut computed_key = false;
@@ -159,18 +237,21 @@ impl<'a> JoinEngine<'a> {
             let right_key = field_index(right.schema(), r);
             // A chained derived key needs the complete ordered transform. Its
             // transitive totality is not yet established for JoinCount.
-            let left_total = if left_chain && left_key >= left_schema.fields().len() {
-                false
-            } else {
-                key_is_total(left, left_key, left_schema, &mut budget)?
-            };
-            let right_total = if right_chain && right_key >= right_schema.fields().len() {
+            let left_total =
+                if left_source.lossy || (left_chain && left_key >= left_schema.fields().len()) {
+                    false
+                } else {
+                    key_is_total(left, left_key, left_schema, &mut budget)?
+                };
+            let right_total = if right_source.lossy
+                || (right_chain && right_key >= right_schema.fields().len())
+            {
                 false
             } else {
                 key_is_total(right, right_key, right_schema, &mut budget)?
             };
-            let lc = left_key >= left_schema.fields().len();
-            let rc = right_key >= right_schema.fields().len();
+            let lc = left_source.lossy || left_key >= left_schema.fields().len();
+            let rc = right_source.lossy || right_key >= right_schema.fields().len();
             left_derived |= lc && !left_total;
             right_derived |= rc && !right_total;
             left_computed |= lc;
@@ -215,7 +296,11 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         if left_id == right_id
-            && (left_chain || right_chain || input_has_appended(left) || input_has_appended(right))
+            && (lossy
+                || left_chain
+                || right_chain
+                || input_has_appended(left)
+                || input_has_appended(right))
         {
             return Err(Error::UnsupportedPlan);
         }
@@ -239,6 +324,9 @@ impl<'a> JoinEngine<'a> {
             right_derived,
             left_chain,
             right_chain,
+            lossy,
+            physical_left: Store::new(),
+            physical_right: Store::new(),
             limits,
             epoch: Epoch(0),
             left: Arrangement::new(),
@@ -248,16 +336,24 @@ impl<'a> JoinEngine<'a> {
             plan_bytes: limits.bytes - budget.remaining_bytes,
             plan_work: limits.work - budget.remaining_work,
             has_computed_key: computed_key,
-            count_computed_unsupported,
+            count_computed_unsupported: count_computed_unsupported || lossy,
             output: Vec::new(),
             output_bytes: 0,
+            #[cfg(test)]
+            last_work: 0,
         })
     }
     #[cfg(any(test, rockstream_w1_ladder))]
     pub(super) fn scan_rows(&self, copy: bool) {
         // Use the ordinary multiplicity access on the scan-only control. The second
         // control deliberately bypasses our copy counters to exercise the allocator.
-        for bucket in self.left.values().chain(self.right.values()) {
+        for bucket in self
+            .left
+            .values()
+            .chain(self.right.values())
+            .chain(self.physical_left.entries.values())
+            .chain(self.physical_right.entries.values())
+        {
             for (row, stored) in bucket {
                 if copy {
                     std::hint::black_box(row.clone());
@@ -285,7 +381,13 @@ impl<'a> JoinEngine<'a> {
             remaining_work: self.limits.work,
         };
         let prepared = self.prepare_epoch(epoch, left, right, &mut budget)?;
+        #[cfg(test)]
+        {
+            self.last_work = self.limits.work - budget.remaining_work;
+        }
         self.commit_epoch(prepared);
+        #[cfg(test)]
+        crate::w1_observe::scan_if_enabled(self);
         Ok(&self.output)
     }
 
@@ -420,9 +522,39 @@ impl<'a> JoinEngine<'a> {
         else {
             unreachable!()
         };
+        let mut physical_left = None;
+        let mut physical_right = None;
+        let mut left_eligible = Vec::new();
+        let mut right_eligible = Vec::new();
+        if self.lossy {
+            // Validate both physical sources before evaluating either role.
+            let lp = self
+                .physical_left
+                .prepare(left, self.left_schema, &[], None, budget)?;
+            let rp = self
+                .physical_right
+                .prepare(right, self.right_schema, &[], None, budget)?;
+            for (pending, plan, eligible) in [
+                (&lp, left_plan.as_ref(), &mut left_eligible),
+                (&rp, right_plan.as_ref(), &mut right_eligible),
+            ] {
+                budget.reserve(eligible, pending.items.len())?;
+                for item in &pending.items {
+                    if transform(plan, &item.row, budget)?.is_some() {
+                        let weight = i128::from(item.new) - i128::from(item.old);
+                        eligible.push((
+                            budget.copy_row(&item.row)?,
+                            i64::try_from(weight).map_err(|_| Error::Overflow)?,
+                        ));
+                    }
+                }
+            }
+            physical_left = Some(lp);
+            physical_right = Some(rp);
+        }
         let mut deferred_overflow = false;
         let l = prepare_impl(
-            left,
+            if self.lossy { &left_eligible } else { left },
             self.left_schema,
             &self.left_keys,
             Some(left_plan),
@@ -434,7 +566,7 @@ impl<'a> JoinEngine<'a> {
             Vec::new()
         } else {
             prepare_impl(
-                right,
+                if self.lossy { &right_eligible } else { right },
                 self.right_schema,
                 &self.right_keys,
                 Some(right_plan),
@@ -474,6 +606,24 @@ impl<'a> JoinEngine<'a> {
         let mut state_rows = self.state_rows;
         let mut peak_rows = self.state_rows;
         let mut state_bytes = self.state_bytes;
+        for (pending, store) in [
+            (&physical_left, &self.physical_left),
+            (&physical_right, &self.physical_right),
+        ] {
+            if let Some(pending) = pending {
+                peak_rows = peak_rows
+                    .checked_add(pending.peak - store.rows)
+                    .ok_or(Error::StateLimit)?;
+                state_rows = state_rows
+                    .checked_sub(store.rows)
+                    .and_then(|n| n.checked_add(pending.rows))
+                    .ok_or(Error::StateLimit)?;
+                state_bytes = state_bytes
+                    .checked_sub(store.bytes)
+                    .and_then(|n| n.checked_add(pending.bytes))
+                    .ok_or(Error::ByteLimit)?;
+            }
+        }
         for p in l.iter().chain(&prepared_right) {
             // Precharge the tree searches and node shifts in commit.
             charge_probe(budget, &p.key, &p.row)?;
@@ -510,12 +660,14 @@ impl<'a> JoinEngine<'a> {
                     left_change,
                     &mut delta,
                     budget,
-                    for_reducer,
+                    for_reducer || self.lossy,
                     (self.left_chain, self.right_chain),
                 )
             },
         )?;
-        consolidate(&mut delta, budget)?;
+        if !self.lossy {
+            consolidate(&mut delta, budget)?;
+        }
         if for_reducer {
             budget.work(
                 delta
@@ -535,6 +687,8 @@ impl<'a> JoinEngine<'a> {
             return Ok(JoinEpoch {
                 left: l,
                 right: prepared_right,
+                physical_left,
+                physical_right,
                 result: Vec::new(),
                 state_rows,
                 peak_rows,
@@ -545,8 +699,11 @@ impl<'a> JoinEngine<'a> {
                 next: next_epoch,
             });
         }
-        let composed = !std::ptr::eq(self.plan, self.join);
-        if composed {
+        let outer_composed = !std::ptr::eq(self.plan, self.join);
+        let composed = outer_composed || self.lossy;
+        if outer_composed && self.lossy {
+            delta = transform_wide_groups(self.plan, delta, budget)?;
+        } else if outer_composed {
             let mut transformed = Vec::new();
             budget.reserve(&mut transformed, delta.len())?;
             for change in delta {
@@ -557,8 +714,13 @@ impl<'a> JoinEngine<'a> {
                     });
                 }
             }
-            consolidate(&mut transformed, budget)?;
+            if !self.lossy {
+                consolidate(&mut transformed, budget)?;
+            }
             delta = transformed;
+        }
+        if self.lossy {
+            consolidate_wide(&mut delta, budget)?;
         }
         if delta.len() > self.limits.output_rows {
             return Err(Error::OutputLimit);
@@ -627,6 +789,8 @@ impl<'a> JoinEngine<'a> {
         Ok(JoinEpoch {
             left: l,
             right: prepared_right,
+            physical_left,
+            physical_right,
             result: prepared_result,
             state_rows,
             peak_rows,
@@ -641,6 +805,8 @@ impl<'a> JoinEngine<'a> {
         let JoinEpoch {
             left: l,
             right: r,
+            physical_left,
+            physical_right,
             result: prepared_result,
             state_rows,
             state_bytes,
@@ -649,6 +815,12 @@ impl<'a> JoinEngine<'a> {
             next: next_epoch,
             ..
         } = prepared;
+        if let Some(pending) = physical_left {
+            self.physical_left.commit(pending);
+        }
+        if let Some(pending) = physical_right {
+            self.physical_right.commit(pending);
+        }
         commit(&mut self.left, l);
         commit(&mut self.right, r);
         for item in prepared_result {
@@ -683,6 +855,78 @@ impl<'a> JoinEngine<'a> {
     }
 }
 
+// Consolidate each exact joined row before evaluating its parent. Keep the
+// original bounded i128 terms so a wide invisible weight is never narrowed.
+fn transform_wide_groups(
+    plan: &Plan,
+    mut changes: Vec<Change>,
+    budget: &mut Budget,
+) -> Result<Vec<Change>, Error> {
+    sort_changes(&mut changes, budget, false)?;
+    let mut output = Vec::new();
+    budget.reserve(&mut output, changes.len())?;
+    let mut start = 0;
+    while start < changes.len() {
+        let mut end = start + 1;
+        let mut weight = i256::from(changes[start].weight);
+        while end < changes.len() {
+            charge_result_probe(budget, &changes[start].row)?;
+            if changes[start].row != changes[end].row {
+                break;
+            }
+            budget.work(32)?;
+            weight = weight
+                .checked_add(i256::from(changes[end].weight))
+                .ok_or(Error::Overflow)?;
+            end += 1;
+        }
+        if weight != i256::ZERO
+            && let Some(row) = transform(plan, &changes[start].row, budget)?
+        {
+            for item in &changes[start..end] {
+                output.push(Change {
+                    row: budget.copy_row(&row)?,
+                    weight: item.weight,
+                });
+            }
+            budget.work(row.allocated_bytes().ok_or(Error::WorkLimit)?)?;
+        }
+        start = end;
+    }
+    Ok(output)
+}
+
+// Each term is at most M²; a checked Vec on <=64-bit targets bounds
+// the absolute sum of its terms by usize::MAX * M² < 2^190.
+fn consolidate_wide(changes: &mut Vec<Change>, budget: &mut Budget) -> Result<(), Error> {
+    sort_changes(changes, budget, false)?;
+    let mut result = Vec::new();
+    budget.reserve(&mut result, changes.len())?;
+    let mut iter = std::mem::take(changes).into_iter().peekable();
+    while let Some(first) = iter.next() {
+        let row = first.row;
+        let mut weight = i256::from(first.weight);
+        while let Some(next) = iter.peek() {
+            charge_result_probe(budget, &row)?;
+            if next.row != row {
+                break;
+            }
+            budget.work(32)?;
+            weight = weight
+                .checked_add(i256::from(iter.next().expect("peeked").weight))
+                .ok_or(Error::Overflow)?;
+        }
+        if weight != i256::ZERO {
+            result.push(Change {
+                row,
+                weight: weight.to_i128().ok_or(Error::Overflow)?,
+            });
+        }
+    }
+    *changes = result;
+    Ok(())
+}
+
 pub(super) fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<(), Error> {
     budget.work(
         plan.schema()
@@ -695,12 +939,13 @@ pub(super) fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<
     budget.bytes(plan.schema().allocated_bytes().ok_or(Error::ByteLimit)?)
 }
 
-// Every admitted projection keeps the full physical row in its prefix.
+// Track whether every projection preserves the physical source prefix.
 struct RoleSource<'a> {
     id: RelationId,
     schema: &'a Schema,
     filters: usize,
     projects: usize,
+    lossy: bool,
 }
 
 fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<RoleSource<'a>, Error> {
@@ -733,6 +978,7 @@ fn source_at<'a>(
                 schema: plan.schema(),
                 filters: 0,
                 projects: 0,
+                lossy: false,
             })
         }
         Node::Filter { input, predicate } => {
@@ -749,12 +995,7 @@ fn source_at<'a>(
                     .ok_or(Error::ByteLimit)?,
             )?;
             budget.work(expressions.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
-            // Preserve the historical early rejection for the original shallow path.
-            let shallow = matches!(input.node(), Node::Source(_))
-                || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)));
-            if shallow && expressions.len() < input.schema().fields().len() {
-                return Err(Error::UnsupportedPlan);
-            }
+            // A broken source prefix requires separate raw-preimage state.
             let mut prefix = 0usize;
             for (index, projection) in expressions.iter().enumerate() {
                 budget.bytes(projection.name.capacity())?;
@@ -765,16 +1006,11 @@ fn source_at<'a>(
                 {
                     prefix += 1;
                 } else {
-                    if shallow && index < input.schema().fields().len() {
-                        return Err(Error::UnsupportedPlan);
-                    }
                     inspect_expr(&projection.expr, budget, 0)?;
                 }
             }
             let mut result = source_at(input, budget, depth + 1)?;
-            if prefix < result.schema.fields().len() {
-                return Err(Error::UnsupportedPlan);
-            }
+            result.lossy |= prefix < result.schema.fields().len();
             result.projects += 1;
             Ok(result)
         }
@@ -1393,3 +1629,7 @@ mod numeric_source_admission_tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "noninjective_work.rs"]
+mod noninjective_work;
