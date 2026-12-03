@@ -608,7 +608,7 @@ impl Plan {
         })
     }
 
-    /// Homogeneous DECIMAL AVG over a source or filtered source.
+    /// Homogeneous DECIMAL AVG over a source, filtered source, or direct distinct-source join.
     pub fn avg_decimal(
         input: Self,
         groups: Vec<FieldId>,
@@ -619,6 +619,9 @@ impl Plan {
         let supported = match input.node() {
             Node::Source(_) => true,
             Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+            Node::InnerJoin { left, right, .. } => {
+                matches!((left.node(), right.node()), (Node::Source(a), Node::Source(b)) if a != b)
+            }
             _ => false,
         };
         if !supported {
@@ -1481,6 +1484,257 @@ fn avg_decimal_value(
     Ok(numeric)
 }
 
+// Valid completed groups satisfy 0 < count < 2^254 and
+// |sum| <= count * (10^38 - 1). This bounds the rounded result below
+// 10^2039; arbitrary sum/count pairs are outside this reference contract.
+// At most 235 base-10^9 limbs encode 2115 numerator decimal digits.
+const JOIN_AVG_SCRATCH: usize = 235 * 4 + 13 * 4 + 2 * 48 + 32 * 48 + 16 * 32 + 128 * 16;
+const JOIN_AVG_WORK: usize = 2115 * 30 * 1024 + 8_000_000;
+
+fn avg_join_decimal_value(
+    sum: WideInteger,
+    count: NumericInteger,
+    input_scale: i16,
+    budget: &mut Budget,
+) -> Result<ScaledNumeric, EvaluationError> {
+    const LIMBS: usize = 235;
+    const BASE: u64 = 1_000_000_000;
+    // Logical scratch: 235 and 13 u32 limbs; magnitude and denominator byte
+    // arrays; 32 U384, 16 i256, and 128 u128-sized scalar/copy slots. Output
+    // backing is charged separately before allocation; this is not a physical
+    // stack or allocator peak claim.
+    // At most 2115 digit steps; each uses at most 10 additions, 9
+    // subtractions and 11 comparisons on at most 12 32-bit limbs. Charge
+    // 1024 per fixed operation, including copies. The 8M reserve covers
+    // 384*13 conversion visits at 128, 2115 decimal digit operations at
+    // 512, four 235-limb scans at 1024, 20 denominator-leading divisions at
+    // 8192 and 231 NUMERIC construction steps at 8192, plus fixed setup.
+    // On 64-bit targets each U384 has only six limbs.
+    budget.bytes(JOIN_AVG_SCRATCH)?;
+    budget.work(JOIN_AVG_WORK)?;
+    if count <= NumericInteger::ZERO || count >= (NumericInteger::ONE << 254) {
+        return Err(EvaluationError::InvalidMultiplicity);
+    }
+    use crypto_bigint::{CheckedAdd, CheckedSub, U384};
+    let negative = sum.is_negative();
+    let magnitude = sum.magnitude_bytes();
+    let mut initial = [0u32; 13];
+    for bit in (0..384).rev() {
+        let mut carry = u64::from((magnitude[bit / 8] >> (bit % 8)) & 1);
+        for limb in &mut initial {
+            let value = u64::from(*limb) * 2 + carry;
+            *limb = (value % BASE) as u32;
+            carry = value / BASE;
+        }
+        if carry != 0 {
+            return Err(EvaluationError::Overflow);
+        }
+    }
+    let mut len = initial.len();
+    while len != 0 && initial[len - 1] == 0 {
+        len -= 1;
+    }
+    let mut limbs = [0u32; LIMBS];
+    limbs[..len].copy_from_slice(&initial[..len]);
+    let denominator = count;
+    let (w1, d1) = if len == 0 {
+        (0, 0)
+    } else {
+        let top = limbs[len - 1];
+        let top_digits = top.ilog10() as usize + 1;
+        let digits = (len - 1) * 9 + top_digits;
+        let exponent = i32::try_from(digits - 1).map_err(|_| EvaluationError::Overflow)?
+            - i32::from(input_scale);
+        let leading = (exponent.rem_euclid(4) + 1) as usize;
+        // Extract the leading one to four decimal digits, adding zeros when
+        // the declared negative scale extends beyond the coefficient.
+        let mut first = top as u64;
+        let mut available = top_digits;
+        if available < leading && len > 1 {
+            first = first * BASE + u64::from(limbs[len - 2]);
+            available += 9;
+        }
+        if available >= leading {
+            first /= 10u64.pow((available - leading) as u32);
+        } else {
+            first *= 10u64.pow((leading - available) as u32);
+        }
+        (exponent.div_euclid(4), first as i128)
+    };
+    let (w2, d2) = avg_leading(denominator)?;
+    let quotient_weight = w1 - w2 - i32::from(d1 <= d2);
+    let result_scale = (16 - 4 * quotient_weight)
+        .max(i32::from(input_scale))
+        .clamp(0, 1000);
+    let shift = usize::try_from(result_scale - i32::from(input_scale))
+        .map_err(|_| EvaluationError::Overflow)?;
+    if len != 0 {
+        let words = shift / 9;
+        if len + words > LIMBS {
+            return Err(EvaluationError::Overflow);
+        }
+        limbs.copy_within(..len, words);
+        limbs[..words].fill(0);
+        len += words;
+        let multiplier = 10u64.pow((shift % 9) as u32);
+        let mut carry = 0u64;
+        for limb in &mut limbs[..len] {
+            let product = u64::from(*limb) * multiplier + carry;
+            *limb = (product % BASE) as u32;
+            carry = product / BASE;
+        }
+        if carry != 0 {
+            if len == LIMBS {
+                return Err(EvaluationError::Overflow);
+            }
+            limbs[len] = carry as u32;
+            len += 1;
+        }
+    }
+    // For each decimal digit, remainder < denominator; 10*remainder
+    // plus the digit is < 2^258 and needs at most nine subtractions.
+    let mut den_bytes = [0u8; 48];
+    den_bytes[..32].copy_from_slice(&denominator.to_le_bytes());
+    let den = U384::from_le_slice(&den_bytes);
+    let mut remainder = U384::ZERO;
+    for limb in limbs[..len].iter_mut().rev() {
+        let source = *limb;
+        let mut quotient = 0u32;
+        for power in (0..9).rev() {
+            let mut partial = remainder;
+            for _ in 0..9 {
+                partial = Option::<U384>::from(partial.checked_add(&remainder))
+                    .ok_or(EvaluationError::Overflow)?;
+            }
+            let digit = (source / 10u32.pow(power)) % 10;
+            partial = Option::<U384>::from(partial.checked_add(&U384::from(digit)))
+                .ok_or(EvaluationError::Overflow)?;
+            let mut q = 0u32;
+            while partial >= den && q < 9 {
+                partial = Option::<U384>::from(partial.checked_sub(&den))
+                    .ok_or(EvaluationError::Overflow)?;
+                q += 1;
+            }
+            if partial >= den {
+                return Err(EvaluationError::Overflow);
+            }
+            quotient = quotient * 10 + q;
+            remainder = partial;
+        }
+        *limb = quotient;
+    }
+    if Option::<U384>::from(remainder.checked_add(&remainder)).ok_or(EvaluationError::Overflow)?
+        >= den
+    {
+        let mut index = 0;
+        loop {
+            if index == LIMBS {
+                return Err(EvaluationError::Overflow);
+            }
+            if index == len {
+                len += 1;
+            }
+            if limbs[index] + 1 < BASE as u32 {
+                limbs[index] += 1;
+                break;
+            }
+            limbs[index] = 0;
+            index += 1;
+        }
+    }
+    while len != 0 && limbs[len - 1] == 0 {
+        len -= 1;
+    }
+    let requested = len
+        .checked_mul(std::mem::size_of::<u32>())
+        .ok_or(EvaluationError::ByteLimit)?;
+    budget.bytes(requested)?;
+    let numeric = ScaledNumeric::try_from_limbs(&limbs[..len], negative, result_scale as i16)
+        .map_err(|e| match e {
+            NumericError::Allocation => EvaluationError::Allocation,
+            _ => EvaluationError::Overflow,
+        })?;
+    let actual = numeric
+        .allocated_bytes()
+        .ok_or(EvaluationError::ByteLimit)?;
+    budget.bytes(actual.saturating_sub(requested))?;
+    budget.work(
+        actual
+            .saturating_sub(requested)
+            .checked_mul(2)
+            .ok_or(EvaluationError::WorkLimit)?,
+    )?;
+    Ok(numeric)
+}
+
+#[cfg(test)]
+mod joined_average_bound_tests {
+    use super::*;
+
+    #[test]
+    fn widened_division_and_admission() {
+        let magnitude = WideInteger::from_i128(10_i128.pow(38) - 1)
+            .checked_mul_i128(1_i128 << 126)
+            .unwrap()
+            .checked_mul_i128(1_i128 << 126)
+            .unwrap();
+        let count = NumericInteger::ONE << 253;
+        let limit = ReferenceLimits {
+            rows: 100,
+            bytes: 20_000_000,
+            work: 100_000_000,
+        };
+        let value =
+            avg_join_decimal_value(magnitude, count, 0, &mut Budget { remaining: limit }).unwrap();
+        assert_eq!(value.scale(), 0);
+        assert_eq!(value.to_string(), format!("5{}", "0".repeat(37)));
+        let max_count = (NumericInteger::ONE << 254) - NumericInteger::ONE;
+        let zero = avg_join_decimal_value(
+            WideInteger::ZERO,
+            max_count,
+            0,
+            &mut Budget { remaining: limit },
+        )
+        .unwrap();
+        assert_eq!(zero.scale(), 96);
+        assert_eq!(zero.try_coefficient().unwrap(), NumericInteger::ZERO);
+        for invalid in [NumericInteger::ZERO, NumericInteger::ONE << 254] {
+            assert_eq!(
+                avg_join_decimal_value(
+                    WideInteger::ZERO,
+                    invalid,
+                    0,
+                    &mut Budget { remaining: limit }
+                ),
+                Err(EvaluationError::InvalidMultiplicity)
+            );
+        }
+        let mut short = limit;
+        short.work = JOIN_AVG_WORK - 1;
+        assert_eq!(
+            avg_join_decimal_value(magnitude, count, 0, &mut Budget { remaining: short }),
+            Err(EvaluationError::WorkLimit)
+        );
+        let mut short = limit;
+        short.bytes = JOIN_AVG_SCRATCH - 1;
+        assert_eq!(
+            avg_join_decimal_value(magnitude, count, 0, &mut Budget { remaining: short }),
+            Err(EvaluationError::ByteLimit)
+        );
+        let mut short = limit;
+        short.bytes = JOIN_AVG_SCRATCH + 112 * std::mem::size_of::<u32>() - 1;
+        assert_eq!(
+            avg_join_decimal_value(
+                WideInteger::from_i128(1),
+                NumericInteger::from(3),
+                -1000,
+                &mut Budget { remaining: short }
+            ),
+            Err(EvaluationError::ByteLimit)
+        );
+    }
+}
+
 /// Evaluate a complete snapshot with cumulative work, row, and byte budgets.
 pub fn evaluate(
     plan: &Plan,
@@ -1501,7 +1755,7 @@ pub fn evaluate(
 }
 
 // The final field of each group key is NULL until the SUM is materialized.
-type WideJoinSum = (BTreeMap<Row, (WideInteger, bool)>, i16);
+type WideJoinSum = (BTreeMap<Row, (WideInteger, NumericInteger)>, i16);
 
 fn materialize_wide_sum(
     sum: WideInteger,
@@ -1600,15 +1854,15 @@ fn evaluate_join_sum(
     };
     let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
     let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
-    let mut grouped: BTreeMap<Row, (WideInteger, bool)> = BTreeMap::new();
+    let mut grouped: BTreeMap<Row, (WideInteger, NumericInteger)> = BTreeMap::new();
     if groups.is_empty() {
         let mut values = budget.values(1)?;
         values.push(Value::Null);
         let key = Row::new(&plan.schema, values).expect("validated sum schema");
         let bytes = budget.row_bytes(&key)?;
         budget.entry(grouped.len(), bytes, &key)?;
-        budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
-        grouped.insert(key, (WideInteger::ZERO, false));
+        budget.bytes(16 * std::mem::size_of::<(WideInteger, NumericInteger)>())?;
+        grouped.insert(key, (WideInteger::ZERO, NumericInteger::ZERO));
     }
     budget.work(
         input
@@ -1688,15 +1942,17 @@ fn evaluate_join_sum(
             let key = Row::new(&plan.schema, values).expect("validated sum group");
             let bytes = budget.row_bytes(&key)?;
             budget.entry(grouped.len(), bytes, &key)?;
-            budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
-            let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
+            budget.bytes(16 * std::mem::size_of::<(WideInteger, NumericInteger)>())?;
+            let state = grouped
+                .entry(key)
+                .or_insert((WideInteger::ZERO, NumericInteger::ZERO));
             let coefficient = match joined_value(field_index) {
                 Value::Null => continue,
                 Value::BigInt(v) => i128::from(*v),
                 Value::Decimal(v) => v.coefficient(),
                 _ => unreachable!("validated sum argument"),
             };
-            // At most 12 by 4 fixed-width limb products on 32-bit targets.
+            // Fixed-width multiplication, signed sum and non-NULL count additions.
             budget.work(2048)?;
             let weight = i128::from(left_weight.to_i64().expect("direct source weight"))
                 .checked_mul(i128::from(
@@ -1707,7 +1963,10 @@ fn evaluate_join_sum(
                 .checked_mul_i128(weight)
                 .ok_or(EvaluationError::Overflow)?;
             state.0 = state.0.checked_add(term).ok_or(EvaluationError::Overflow)?;
-            state.1 = true;
+            state.1 = state
+                .1
+                .checked_add(NumericInteger::from(weight))
+                .ok_or(EvaluationError::Overflow)?;
         }
     }
     Ok((grouped, scale))
@@ -2157,7 +2416,7 @@ fn evaluate_node_boundary(
             };
             if matches!(
                 plan.node(),
-                Node::SumBigInt { .. } | Node::SumDecimal { .. }
+                Node::SumBigInt { .. } | Node::SumDecimal { .. } | Node::AvgDecimal { .. }
             ) && matches!(input.node(), Node::InnerJoin { .. })
             {
                 let (groups_out, scale) = evaluate_join_sum(
@@ -2175,8 +2434,12 @@ fn evaluate_node_boundary(
                     for value in &key.values()[..groups.len()] {
                         values.push(budget.clone_value(value)?);
                     }
-                    values.push(if seen {
-                        Value::Numeric(materialize_wide_sum(sum, scale, budget)?)
+                    values.push(if seen != NumericInteger::ZERO {
+                        Value::Numeric(if matches!(plan.node(), Node::AvgDecimal { .. }) {
+                            avg_join_decimal_value(sum, seen, scale, budget)?
+                        } else {
+                            materialize_wide_sum(sum, scale, budget)?
+                        })
                     } else {
                         Value::Null
                     });

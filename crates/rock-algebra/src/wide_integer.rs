@@ -89,6 +89,9 @@ impl WideInteger {
     pub fn is_negative(self) -> bool {
         self.negative
     }
+    pub(crate) fn magnitude_bytes(self) -> [u8; 48] {
+        self.magnitude.to_le_bytes().into()
+    }
 }
 impl From<i256> for WideInteger {
     fn from(n: i256) -> Self {
