@@ -1,0 +1,172 @@
+use rock_algebra::{ReferenceLimits, Sources, evaluate};
+use rock_core::{
+    Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
+    scaled_numeric::ScaledNumeric,
+};
+use rock_engine::{CountEngine, Error, Limits};
+use rock_sql::bind;
+use std::collections::BTreeMap;
+#[test]
+fn direct_filtered_integer_slots_complete_epochs() {
+    let f = |id, name: &str, t| Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: t,
+        nullable: true,
+    };
+    let s = Schema::new(vec![
+        f(1, "x", LogicalType::BigInt),
+        f(2, "s", LogicalType::SmallInt),
+        f(3, "i", LogicalType::Integer),
+        f(4, "b", LogicalType::BigInt),
+        f(5, "enabled", LogicalType::Boolean),
+    ])
+    .unwrap();
+    let row = |x, small, i, b, enabled| Row::new(&s, vec![x, small, i, b, enabled]).unwrap();
+    let a = row(
+        Value::BigInt(1),
+        Value::SmallInt(i16::MAX),
+        Value::Integer(i32::MAX),
+        Value::BigInt(i64::MAX),
+        Value::Boolean(true),
+    );
+    let b = row(
+        Value::Null,
+        Value::SmallInt(i16::MIN),
+        Value::Integer(i32::MIN),
+        Value::BigInt(i64::MIN),
+        Value::Boolean(true),
+    );
+    let hidden = row(
+        Value::BigInt(i64::MAX),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Boolean(false),
+    );
+    let overflow = row(
+        Value::BigInt(i64::MAX),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Boolean(true),
+    );
+    let absent = row(
+        Value::BigInt(2),
+        Value::Null,
+        Value::Null,
+        Value::Null,
+        Value::Boolean(false),
+    );
+    let p = bind(
+        "SELECT COUNT(x+1), SUM(s), SUM(i), SUM(b) FROM t WHERE enabled",
+        "t",
+        RelationId(1),
+        s,
+    )
+    .expect("integer SUM slots must bind");
+    let lim = Limits {
+        input_rows: 32,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let refs = ReferenceLimits {
+        rows: 128,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    assert_eq!(
+        p.schema()
+            .fields()
+            .iter()
+            .map(|f| f.data_type)
+            .collect::<Vec<_>>(),
+        vec![
+            LogicalType::BigInt,
+            LogicalType::BigInt,
+            LogicalType::BigInt,
+            LogicalType::Numeric
+        ]
+    );
+    let out = |count, s: Option<i64>, i: Option<i64>, b: Option<i128>| {
+        Row::new(
+            p.schema(),
+            vec![
+                Value::BigInt(count),
+                s.map_or(Value::Null, Value::BigInt),
+                i.map_or(Value::Null, Value::BigInt),
+                b.map_or(Value::Null, |n| {
+                    Value::Numeric(ScaledNumeric::new(n.into(), 0).unwrap())
+                }),
+            ],
+        )
+        .unwrap()
+    };
+    let zero = out(0, None, None, None);
+    let first = out(1, Some(-1), Some(-1), Some(-1));
+    let second = out(
+        1,
+        Some(i16::MAX as i64),
+        Some(i32::MAX as i64),
+        Some(i64::MAX as i128),
+    );
+    let mut e = CountEngine::new(&p, lim).unwrap();
+    assert_eq!(e.output(), &[(zero.clone(), 1)]);
+    let initial = vec![(a.clone(), 1), (b.clone(), 1), (hidden.clone(), 1)];
+    assert_eq!(
+        e.apply(Epoch(0), RelationId(1), &initial).unwrap(),
+        &[(zero.clone(), -1), (first.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(&p, &Sources::from([(RelationId(1), initial)]), refs).unwrap(),
+        BTreeMap::from([(first.clone(), 1)])
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(overflow.clone(), 1), (absent, -1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(overflow, 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(a.clone(), i64::MAX - 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.output(), before);
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            RelationId(1),
+            &vec![(b, -1), (hidden.clone(), -1)]
+        )
+        .unwrap(),
+        &[(first, -1), (second.clone(), 1)]
+    );
+    let [_, _, _, Value::Numeric(n)] = e.output()[1].0.values() else {
+        panic!()
+    };
+    assert_eq!(n.scale(), 0);
+    assert_eq!(n.to_string(), i64::MAX.to_string());
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![(a.clone(), 1)])]),
+            refs
+        )
+        .unwrap(),
+        BTreeMap::from([(second.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(2), RelationId(1), &vec![(a, -1)]).unwrap(),
+        &[(second, -1), (zero, 1)]
+    );
+}
