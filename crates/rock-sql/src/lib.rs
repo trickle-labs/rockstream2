@@ -644,8 +644,7 @@ fn bind_aggregate(
                     count_arg = Some(aggregate_argument(function, plan.schema(), resolve, true)?);
                     Expr::Column(count_id)
                 } else if is_sum_name(function)? && sum_field.is_none() {
-                    let Some(expr) =
-                        aggregate_argument(function, plan.schema(), resolve, direct_source)?
+                    let Some(expr) = aggregate_argument(function, plan.schema(), resolve, true)?
                     else {
                         return Err(BindError::Unsupported);
                     };
@@ -732,7 +731,7 @@ fn bind_aggregate(
         {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
         }
-        (None, Some(expr @ Expr::Column(_)), None, Some(LogicalType::BigInt))
+        (None, Some(expr), None, Some(LogicalType::BigInt))
             if matches!(plan.node(), Node::InnerJoin { left, .. } if !matches!(left.node(), Node::UnionAll { .. })) =>
         {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
