@@ -288,6 +288,17 @@ fn both_physical_sources_validate_before_a_lossy_role_overflow() {
         };
         assert_eq!(e.apply(Epoch(0), &a, &b), Err(Error::InvalidMultiplicity));
         assert_eq!(e.epoch(), Epoch(0));
+        let wrong = bad.clone();
+        let (a, b) = if lossy_left {
+            (vec![(bad.clone(), 1)], vec![(wrong, 0)])
+        } else {
+            (vec![(wrong, 0)], vec![(bad.clone(), 1)])
+        };
+        assert!(matches!(
+            e.apply(Epoch(0), &a, &b),
+            Err(Error::InvalidRow(_))
+        ));
+        assert_eq!(e.epoch(), Epoch(0));
         let (a, b) = if lossy_left {
             (vec![(bad.clone(), 1)], vec![])
         } else {

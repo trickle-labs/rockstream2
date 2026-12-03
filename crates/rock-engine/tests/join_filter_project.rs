@@ -190,7 +190,7 @@ fn predicate_and_downstream_errors_are_atomic() {
     );
 }
 #[test]
-fn unsupported_projection_shape_is_rejected() {
+fn lossy_projection_join_runs_but_count_remains_rejected() {
     let original = Plan::source(RelationId(1), schema(1));
     let bad_project = Plan::project(
         filter(original, 2, 0),
@@ -207,10 +207,23 @@ fn unsupported_projection_shape_is_rejected() {
         vec![(FieldId(11), FieldId(3))],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&join, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut e = JoinEngine::new(&join, limits()).unwrap();
+    let l = row(&schema(1), 1, Some(1));
+    let r = row(&schema(3), 1, Some(1));
+    let expected = Row::new(
+        join.schema(),
+        vec![Value::BigInt(1), Value::BigInt(1), Value::BigInt(1)],
+    )
+    .unwrap();
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
     let count = Plan::count(join, vec![], None, FieldId(19), "n".into()).unwrap();
     assert!(matches!(
         rock_engine::JoinCountEngine::new(&count, limits()),
