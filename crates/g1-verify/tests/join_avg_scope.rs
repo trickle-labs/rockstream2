@@ -1,7 +1,7 @@
-//! Joined DECIMAL AVG remains reference-only.
+//! Joined DECIMAL AVG has a dedicated typed runtime; other paths remain fenced.
 use rock_algebra::Plan;
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
-use rock_engine::{AvgEngine, Engine, Error, JoinCountEngine, Limits};
+use rock_engine::{AvgEngine, Engine, Error, JoinAvgEngine, JoinCountEngine, Limits};
 use rock_sql::{Relation, bind_join};
 
 #[test]
@@ -33,6 +33,7 @@ fn joined_decimal_avg_is_not_admitted_by_runtime_or_sql() {
         bytes: 10_000_000,
         work: 100_000_000,
     };
+    assert!(JoinAvgEngine::new(&plan, limits).is_ok());
     assert!(matches!(
         AvgEngine::new(&plan, limits),
         Err(Error::UnsupportedPlan)

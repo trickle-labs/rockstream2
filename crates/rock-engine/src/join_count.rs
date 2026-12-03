@@ -39,6 +39,12 @@ pub struct JoinCountEngine<'a> {
 
 impl<'a> JoinCountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Self::new_inner(plan, limits, false)
+    }
+    pub(super) fn new_for_avg(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Self::new_inner(plan, limits, true)
+    }
+    fn new_inner(plan: &'a Plan, limits: Limits, allow_avg: bool) -> Result<Self, Error> {
         let count_plan = match plan.node() {
             Node::Project { input, .. } => input.as_ref(),
             _ => plan,
@@ -48,11 +54,15 @@ impl<'a> JoinCountEngine<'a> {
             | Node::CountSumDecimal { input, .. }
             | Node::SumDecimal { input, .. }
             | Node::SumBigInt { input, .. } => input,
+            Node::AvgDecimal { input, .. } if allow_avg => input,
             _ => return Err(Error::UnsupportedPlan),
         };
         if matches!(
             count_plan.node(),
-            Node::CountSumDecimal { .. } | Node::SumDecimal { .. } | Node::SumBigInt { .. }
+            Node::CountSumDecimal { .. }
+                | Node::SumDecimal { .. }
+                | Node::SumBigInt { .. }
+                | Node::AvgDecimal { .. }
         ) && !matches!(input.node(), Node::InnerJoin { .. })
         {
             return Err(Error::UnsupportedPlan);
@@ -65,7 +75,10 @@ impl<'a> JoinCountEngine<'a> {
         if join.count_computed_unsupported
             || (matches!(
                 count_plan.node(),
-                Node::CountSumDecimal { .. } | Node::SumDecimal { .. } | Node::SumBigInt { .. }
+                Node::CountSumDecimal { .. }
+                    | Node::SumDecimal { .. }
+                    | Node::SumBigInt { .. }
+                    | Node::AvgDecimal { .. }
             ) && (join.lossy || join.has_computed_key || join.sources().0 == join.sources().1))
         {
             return Err(Error::UnsupportedPlan);
@@ -185,6 +198,10 @@ impl<'a> JoinCountEngine<'a> {
             #[cfg(test)]
             last_work: 0,
         })
+    }
+    #[cfg(test)]
+    pub(super) fn test_last_work(&self) -> usize {
+        self.last_work
     }
     pub fn epoch(&self) -> Epoch {
         self.count.epoch()

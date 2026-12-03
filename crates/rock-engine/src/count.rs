@@ -154,7 +154,7 @@ impl<'a> CountEngine<'a> {
                 input,
                 groups,
                 field,
-            } if !allow_join => (input, groups, None, Some(*field)),
+            } => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
         let sum_mode = sum_field.is_some()
@@ -619,7 +619,7 @@ impl<'a> CountEngine<'a> {
         )?;
         let wide_mode = matches!(
             self.plan.node(),
-            Node::SumDecimal { .. } | Node::SumBigInt { .. }
+            Node::SumDecimal { .. } | Node::SumBigInt { .. } | Node::AvgDecimal { .. }
         );
         let mut wide_changes: Vec<WideChange> = Vec::new();
         if wide_mode {
@@ -854,7 +854,19 @@ impl<'a> CountEngine<'a> {
                     .data_type
                     == rock_core::LogicalType::BigInt;
                 let finalize = |support, sum, budget: &mut Budget| {
-                    if narrow {
+                    if self.avg_mode {
+                        if support == i256::ZERO {
+                            Ok(Value::Null)
+                        } else {
+                            crate::avg_decimal::joined_avg_finalizer::finalize_joined(
+                                sum,
+                                support,
+                                self.sum_scale,
+                                budget,
+                            )
+                            .map(Value::Numeric)
+                        }
+                    } else if narrow {
                         narrow_wide_value(support, sum, budget)
                     } else {
                         wide_value(self.sum_scale, support, sum, budget)

@@ -1,9 +1,12 @@
 //! Direct-source BIGINT AVG over complete epochs.
-use crate::{CountEngine, Error, Limits};
+use crate::{CountEngine, Error, JoinCountEngine, Limits};
 use arrow_buffer::i256;
 use rock_algebra::{Node, Plan};
 use rock_core::{Epoch, RelationId, Row, Value, scaled_numeric::ScaledNumeric};
 use std::cmp::Ordering;
+#[cfg(test)]
+#[path = "joined_avg_work.rs"]
+mod joined_avg_work;
 
 // For admitted BIGINT state, numerator has at most 15 base-10000 digits and
 // denominator at most 10. The threshold scans use at most 23 multiplies;
@@ -126,6 +129,36 @@ impl<'a> AvgEngine<'a> {
         changes: &Vec<(Row, i64)>,
     ) -> Result<AvgChanges<'_>, Error> {
         self.0.apply(epoch, source, changes).map(AvgChanges)
+    }
+}
+
+/// DECIMAL AVG over a distinct direct-source join, with representation-aware deltas.
+pub struct JoinAvgEngine<'a>(JoinCountEngine<'a>);
+impl<'a> JoinAvgEngine<'a> {
+    pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        let input = match plan.node() {
+            Node::Project { input, .. } => input.as_ref(),
+            _ => plan,
+        };
+        if !matches!(input.node(), Node::AvgDecimal { .. }) {
+            return Err(Error::UnsupportedPlan);
+        }
+        Ok(Self(JoinCountEngine::new_for_avg(plan, limits)?))
+    }
+    pub fn epoch(&self) -> Epoch {
+        self.0.epoch()
+    }
+    pub fn output(&self) -> AvgChanges<'_> {
+        AvgChanges(self.0.output())
+    }
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+    ) -> Result<AvgChanges<'_>, Error> {
+        self.0.apply(epoch, left, right).map(AvgChanges)
     }
 }
 
