@@ -195,6 +195,60 @@ fn projection_consolidates_collisions_and_preserves_errors() {
 }
 
 #[test]
+fn invisible_projection_collision_followed_by_false_filter() {
+    // Each source row is independently representable; only the invisible
+    // projected row has weight M+1.
+    let projected = Plan::project(source(), vec![project(11, col(1))]).unwrap();
+    let plan = Plan::filter(
+        projected.clone(),
+        Expr::Literal {
+            value: Value::Boolean(false),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let input = source_schema();
+    let sources = BTreeMap::from([(
+        RelationId(7),
+        vec![
+            (
+                row(&input, vec![Value::Text("A".into()), Value::BigInt(1)]),
+                i64::MAX,
+            ),
+            (
+                row(&input, vec![Value::Text("A".into()), Value::BigInt(2)]),
+                1,
+            ),
+        ],
+    )]);
+    assert_eq!(evaluate(&plan, &sources), Ok(BTreeMap::new()));
+    assert_eq!(
+        evaluate(&projected, &sources),
+        Err(EvaluationError::Overflow)
+    );
+    let bad = BTreeMap::from([(
+        RelationId(7),
+        vec![(
+            row(
+                &input,
+                vec![Value::Text("A".into()), Value::BigInt(i64::MAX)],
+            ),
+            1,
+        )],
+    )]);
+    let false_expr = || Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let overflowing =
+        |input| Plan::project(input, vec![project(12, plus(col(2), int(1)))]).unwrap();
+    let before = Plan::filter(overflowing(source()), false_expr()).unwrap();
+    let after = overflowing(Plan::filter(source(), false_expr()).unwrap());
+    assert_eq!(evaluate(&before, &bad), Err(EvaluationError::Overflow));
+    assert_eq!(evaluate(&after, &bad), Ok(BTreeMap::new()));
+}
+
+#[test]
 fn source_admission_rejects_wrong_schema_negative_and_overflow() {
     let source = source();
     assert_eq!(
