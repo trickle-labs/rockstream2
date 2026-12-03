@@ -672,7 +672,19 @@ pub(super) fn inspect_composed_plan(plan: &Plan, budget: &mut Budget) -> Result<
 fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<(RelationId, &'a Schema), Error> {
     inspect_composed_plan(plan, budget)?;
     match plan.node() {
-        Node::Source(id) => Ok((*id, plan.schema())),
+        Node::Source(id) => {
+            // Indexed source rows have no scale-sensitive NUMERIC witness.
+            budget.work(plan.schema().fields().len())?;
+            if plan
+                .schema()
+                .fields()
+                .iter()
+                .any(|field| field.data_type == rock_core::LogicalType::Numeric)
+            {
+                return Err(Error::UnsupportedPlan);
+            }
+            Ok((*id, plan.schema()))
+        }
         Node::Filter { input, predicate } => {
             if !matches!(input.node(), Node::Source(_) | Node::Project { .. }) {
                 return Err(Error::UnsupportedPlan);
@@ -1290,5 +1302,44 @@ mod self_join_locality_tests {
             used[0], used[1],
             "unrelated rows must not increase logical work charge"
         );
+    }
+}
+
+#[cfg(test)]
+mod numeric_source_admission_tests {
+    use super::*;
+    use rock_core::{Field, LogicalType};
+
+    #[test]
+    fn source_schema_scan_is_precharged_before_numeric_rejection() {
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "k".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::Numeric,
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let p = Plan::source(RelationId(1), schema);
+        let mut too_little = Budget {
+            remaining_work: 3,
+            remaining_bytes: 1_000_000,
+        };
+        assert!(matches!(source(&p, &mut too_little), Err(Error::WorkLimit)));
+        let mut enough = Budget {
+            remaining_work: 5,
+            remaining_bytes: 1_000_000,
+        };
+        assert!(matches!(
+            source(&p, &mut enough),
+            Err(Error::UnsupportedPlan)
+        ));
     }
 }

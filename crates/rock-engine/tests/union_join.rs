@@ -511,7 +511,7 @@ fn distinct_sources_filtered_role_widens_nullable_and_retries() {
     );
 }
 #[test]
-fn numeric_physical_sources_fail_closed_without_affecting_existing_engines() {
+fn numeric_physical_sources_fail_closed_for_both_join_engines() {
     let n = Schema::new(vec![
         field(1, "k", LogicalType::BigInt, false),
         field(2, "v", LogicalType::Numeric, true),
@@ -542,6 +542,9 @@ fn numeric_physical_sources_fail_closed_without_affecting_existing_engines() {
             vec![(FieldId(1), FieldId(3))],
         )
         .unwrap();
-        assert!(JoinEngine::new(&plain, limits()).is_ok());
+        assert!(matches!(
+            JoinEngine::new(&plain, limits()),
+            Err(Error::UnsupportedPlan)
+        ));
     }
 }
