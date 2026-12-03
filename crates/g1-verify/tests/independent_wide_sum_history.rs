@@ -150,16 +150,14 @@ fn independent_seeded_grouped_and_collapsed_histories() {
         let dl: Vec<_> = left_rows
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| {
-                (nl[i] != previous_l[i]).then(|| (r.clone(), nl[i] - previous_l[i]))
-            })
+            .filter(|(i, _)| nl[*i] != previous_l[*i])
+            .map(|(i, r)| (r.clone(), nl[i] - previous_l[i]))
             .collect();
         let dr: Vec<_> = right_rows
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| {
-                (nr[i] != previous_r[i]).then(|| (r.clone(), nr[i] - previous_r[i]))
-            })
+            .filter(|(i, _)| nr[*i] != previous_r[*i])
+            .map(|(i, r)| (r.clone(), nr[i] - previous_r[i]))
             .collect();
         let mut groups: BTreeMap<Option<i64>, (i128, i128)> = BTreeMap::new();
         for (i, (lk, g)) in left_raw.iter().enumerate() {
@@ -219,7 +217,8 @@ fn independent_seeded_grouped_and_collapsed_histories() {
                     left_rows
                         .iter()
                         .enumerate()
-                        .filter_map(|(j, r)| (nl[j] > 0).then(|| (r.clone(), nl[j])))
+                        .filter(|(j, _)| nl[*j] > 0)
+                        .map(|(j, r)| (r.clone(), nl[j]))
                         .collect(),
                 ),
                 (
@@ -227,7 +226,8 @@ fn independent_seeded_grouped_and_collapsed_histories() {
                     right_rows
                         .iter()
                         .enumerate()
-                        .filter_map(|(j, r)| (nr[j] > 0).then(|| (r.clone(), nr[j])))
+                        .filter(|(j, _)| nr[*j] > 0)
+                        .map(|(j, r)| (r.clone(), nr[j]))
                         .collect(),
                 ),
             ]);
