@@ -1,5 +1,6 @@
 use rock_algebra::{
-    AggregateSlot, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate_avg_representations,
+    AggregateSlot, EvaluationError, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate,
+    evaluate_avg_representations,
 };
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
@@ -62,6 +63,21 @@ fn projection_preserves_scale_distinct_collisions_and_retry() {
         expr: Expr::Column(FieldId(field)),
     };
     let p = Plan::project(aggregate.clone(), vec![col(5, 4), col(6, 4)]).unwrap();
+    let computed = Plan::project(
+        aggregate.clone(),
+        vec![Projection {
+            id: FieldId(8),
+            name: "computed".into(),
+            expr: Expr::Add(
+                Box::new(Expr::Column(FieldId(3))),
+                Box::new(Expr::Literal {
+                    value: Value::BigInt(1),
+                    data_type: LogicalType::BigInt,
+                }),
+            ),
+        }],
+    )
+    .unwrap();
     let hidden = Plan::project(aggregate, vec![col(7, 3)]).unwrap();
     let limits = Limits {
         input_rows: 16,
@@ -74,6 +90,24 @@ fn projection_preserves_scale_distinct_collisions_and_retry() {
         CountEngine::new(&p, limits),
         Err(Error::UnsupportedPlan)
     ));
+    assert!(matches!(
+        OrderedAvgEngine::new(&computed, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+    let empty_sources = Sources::from([(RelationId(1), vec![])]);
+    let reference_limits = ReferenceLimits {
+        rows: 1000,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    assert_eq!(
+        evaluate_avg_representations(&computed, &empty_sources, reference_limits),
+        Err(EvaluationError::UnsupportedRepresentationPlan)
+    );
+    assert_eq!(
+        evaluate(&p, &empty_sources, reference_limits),
+        Err(EvaluationError::UnsupportedPlan)
+    );
     let mut engine = OrderedAvgEngine::new(&p, limits).unwrap();
     let mut bag = BTreeMap::new();
     add(&mut bag, engine.output());
@@ -227,6 +261,11 @@ fn projection_preserves_scale_distinct_collisions_and_retry() {
         )
         .unwrap();
     }
+    let previous_output = limited
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
     assert!(matches!(
         limited.apply(
             Epoch(2),
@@ -236,6 +275,26 @@ fn projection_preserves_scale_distinct_collisions_and_retry() {
         Err(Error::OutputLimit)
     ));
     assert_eq!(limited.epoch(), Epoch(2));
+    assert_eq!(
+        limited
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        previous_output
+    );
+    assert!(matches!(
+        limited.apply(Epoch(2), RelationId(1), &vec![(a.clone(), -10000)]),
+        Err(Error::InvalidMultiplicity)
+    ));
+    assert_eq!(
+        limited
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        previous_output
+    );
     let retry = limited
         .apply(
             Epoch(2),
@@ -315,4 +374,129 @@ fn ungrouped_projected_avg_emits_empty_and_first_cut() {
         format!("{:?}", actual.values()),
         format!("{:?}", expected.values())
     );
+}
+
+#[test]
+fn projected_avg_work_byte_rejections_keep_state_and_retry() {
+    let d = DecimalType::new(8, 0).unwrap();
+    let f = |id, ty| Field {
+        id: FieldId(id),
+        name: format!("f{id}"),
+        data_type: ty,
+        nullable: true,
+    };
+    let schema = Schema::new(vec![
+        f(1, LogicalType::BigInt),
+        f(2, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let row = |id| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(id),
+                Value::Decimal(Decimal::new(d, i128::from(id)).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let aggregate = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![FieldId(1)],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(2),
+                id: FieldId(3),
+                name: "count".into(),
+            },
+            AggregateSlot::AvgDecimal {
+                field: FieldId(2),
+                id: FieldId(4),
+                name: "avg".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let p = Plan::project(
+        aggregate,
+        vec![Projection {
+            id: FieldId(5),
+            name: "avg".into(),
+            expr: Expr::Column(FieldId(4)),
+        }],
+    )
+    .unwrap();
+    let bounds = Limits {
+        input_rows: 32,
+        state_rows: 64,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let seed = row(1);
+    let owned = |changes: AvgChanges<'_>| {
+        changes
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>()
+    };
+    for byte_mode in [false, true] {
+        let fits = |n| {
+            let mut l = bounds;
+            if byte_mode {
+                l.bytes = n
+            } else {
+                l.work = n
+            };
+            OrderedAvgEngine::new(&p, l).is_ok_and(|mut e| {
+                e.apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+                    .is_ok()
+                    && e.apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                        .is_ok()
+            })
+        };
+        let (mut lo, mut hi) = (0, if byte_mode { bounds.bytes } else { bounds.work });
+        assert!(fits(hi));
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if fits(mid) { hi = mid } else { lo = mid + 1 }
+        }
+        let mut l = bounds;
+        if byte_mode {
+            l.bytes = lo
+        } else {
+            l.work = lo
+        };
+        let mut e = OrderedAvgEngine::new(&p, l).unwrap();
+        let before = owned(
+            e.apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+                .unwrap(),
+        );
+        let batch = (2..12).map(|i| (row(i), 1)).collect::<Vec<_>>();
+        assert!(
+            matches!(e.apply(Epoch(1),RelationId(1),&batch),Err(error) if error==if byte_mode{Error::ByteLimit}else{Error::WorkLimit})
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(owned(e.output()), before);
+        assert!(matches!(
+            e.apply(Epoch(1), RelationId(1), &vec![(row(2), -1)]),
+            Err(Error::InvalidMultiplicity)
+        ));
+        let mut clean = OrderedAvgEngine::new(&p, l).unwrap();
+        clean
+            .apply(Epoch(0), RelationId(1), &vec![(seed.clone(), 1)])
+            .unwrap();
+        let expected = owned(
+            clean
+                .apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                .unwrap(),
+        );
+        assert_eq!(
+            owned(
+                e.apply(Epoch(1), RelationId(1), &vec![(seed.clone(), -1)])
+                    .unwrap()
+            ),
+            expected
+        );
+    }
 }
