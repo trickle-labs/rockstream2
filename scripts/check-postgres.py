@@ -890,6 +890,50 @@ if (len(avg_decimal_pg) != 6 or avg_decimal_reference != avg_decimal_pg[:2] + av
     raise AssertionError(f'DECIMAL AVG SQL or wrong-column control failed: reference={avg_decimal_reference!r}, postgres={avg_decimal_pg!r}')
 print('PostgreSQL original-SQL DECIMAL AVG reference and incremental cuts, ties and wrong-column control passed')
 
+# The typed joined AVG reference is compared with original SQL, not a SQL
+# binder or runtime transcript. Weighted overflow cases remain separate.
+join_avg_grouped = 'SELECT l.g, AVG(r.v) AS a FROM avg_left l JOIN avg_right r ON l.k = r.k GROUP BY l.g'
+join_avg_global = 'SELECT AVG(r.v) AS a FROM avg_left l JOIN avg_right r ON l.k = r.k'
+join_avg_wrong = 'SELECT l.g, AVG(r.other) AS a FROM avg_left l JOIN avg_right r ON l.k = r.k GROUP BY l.g'
+def join_avg_group(cut, label, query):
+    return f"SELECT '{cut}|{label}|' || COALESCE(string_agg(g::text || ':' || COALESCE(a::text || '@' || scale(a)::text, 'NULL'), ',' ORDER BY g), '') FROM ({query}) q;"
+def join_avg_all(cut):
+    return f"SELECT '{cut}|global|' || COALESCE(a::text || '@' || scale(a)::text, 'NULL') FROM ({join_avg_global}) q;"
+join_avg_commands = [
+    'CREATE TEMP TABLE avg_left (k bigint, g bigint);',
+    'CREATE TEMP TABLE avg_right (k bigint, id bigint, v numeric(22,20), other numeric(22,20));',
+    join_avg_group(0, 'grouped', join_avg_grouped), join_avg_all(0),
+    'BEGIN;', 'INSERT INTO avg_left VALUES (1,1),(2,2),(3,3);',
+    'INSERT INTO avg_right VALUES (1,1,1.00000000000000000001,4),(1,2,0,4),(1,3,NULL,4),(2,4,-1.00000000000000000001,4),(2,5,0,4),(3,6,NULL,4);',
+    'COMMIT;', join_avg_group(1, 'grouped', join_avg_grouped), join_avg_all(1), join_avg_group(1, 'wrong', join_avg_wrong),
+    'BEGIN;', 'DELETE FROM avg_right WHERE id IN (1,2);',
+    'UPDATE avg_right SET v=1.00000000000000000001 WHERE id=4;', 'COMMIT;',
+    join_avg_group(2, 'grouped', join_avg_grouped), join_avg_all(2),
+    'BEGIN;', 'DELETE FROM avg_left; DELETE FROM avg_right;', 'COMMIT;',
+    join_avg_group(3, 'grouped', join_avg_grouped), join_avg_all(3),
+]
+join_avg_expected = [
+    '0|grouped|', '0|global|NULL',
+    '1|grouped|1:0.50000000000000000001@20,2:-0.50000000000000000001@20,3:NULL',
+    '1|global|0.00000000000000000000@20',
+    '1|wrong|1:4.00000000000000000000@20,2:4.00000000000000000000@20,3:4.00000000000000000000@20',
+    '2|grouped|1:NULL,2:0.50000000000000000001@20,3:NULL',
+    '2|global|0.50000000000000000001@20', '3|grouped|', '3|global|NULL',
+]
+join_avg_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(join_avg_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+join_avg_reference = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_avg_reference_postgres'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if (join_avg_pg != join_avg_expected or join_avg_reference != join_avg_expected
+        or join_avg_pg[2].split('|', 2)[2] == join_avg_pg[4].split('|', 2)[2]
+        or [line.replace('@20', '@16') for line in join_avg_reference] == join_avg_pg):
+    raise AssertionError(f'joined AVG raw, PostgreSQL or negative control mismatch: reference={join_avg_reference!r}, postgres={join_avg_pg!r}')
+print('PostgreSQL original-SQL joined DECIMAL AVG reference cuts and controls passed')
+
 # BIGINT AVG finalization: small real AVG and weighted scale-boundary division.
 # The latter avoids expanding nearly a trillion identical input rows.
 avg_runtime_sql = """
