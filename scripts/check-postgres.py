@@ -1549,3 +1549,6 @@ print('PostgreSQL original-SQL key-dropping COUNT cuts and wrong-group control p
 # Independently authored raw oracle and original derived-join SQL controls.
 subprocess.run(['python3', str(root / 'scripts' / 'check-derived-join-sql.py')],
                cwd=root, check=True, env=os.environ)
+# Compare original narrow-width SQL to both independent raw bags and actual engine cuts.
+subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-join-postgres.py')], cwd=root, check=True, env=os.environ)
+subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-union-join-postgres.py')], cwd=root, check=True, env=os.environ)
