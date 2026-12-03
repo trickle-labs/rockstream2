@@ -150,6 +150,23 @@ fn matched_predicate_and_both_source_rollback() {
         .unwrap(),
         BTreeMap::from([(one.clone(), 1)])
     );
+    // Invalid physical retractions win over a simultaneously matched overflow.
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(fresh.clone(), -1)],
+            &vec![(pending.clone(), 1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(fresh.clone(), 1)],
+            &vec![(pending.clone(), 1), (right(100), -1)]
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
     assert_eq!(
         e.apply(
             Epoch(1),
@@ -351,4 +368,103 @@ fn staged_slots_limits_preserve_both_sources_and_retry() {
         );
         assert_eq!(retry.len(), 2);
     }
+}
+
+#[test]
+fn mixed_side_filter_preserves_nullable_aggregate_support() {
+    use rock_algebra::Node;
+    let pred = Expr::Greater(
+        Box::new(Expr::Add(
+            Box::new(Expr::Column(FieldId(2))),
+            Box::new(lit(1)),
+        )),
+        Box::new(Expr::Column(FieldId(3))),
+    );
+    let (original, l, r, d) = plan(pred);
+    let Node::OrderedAggregates { input, .. } = original.node() else {
+        panic!("slots")
+    };
+    let p = Plan::ordered_aggregates(
+        (**input).clone(),
+        vec![],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(5),
+                name: "all".into(),
+            },
+            AggregateSlot::Count {
+                field: FieldId(4),
+                id: FieldId(6),
+                name: "nonnull".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(4),
+                id: FieldId(7),
+                name: "sum".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let left = |flag| Row::new(&l, vec![Value::BigInt(1), flag]).unwrap();
+    let yes = left(Value::BigInt(1));
+    let no = left(Value::BigInt(0));
+    let null = left(Value::Null);
+    let present = Row::new(
+        &r,
+        vec![
+            Value::BigInt(1),
+            Value::Decimal(Decimal::new(d, 300).unwrap()),
+        ],
+    )
+    .unwrap();
+    let missing = Row::new(&r, vec![Value::BigInt(1), Value::Null]).unwrap();
+    let out = |all, n, amount: Option<i64>| {
+        Row::new(
+            p.schema(),
+            vec![
+                Value::BigInt(all),
+                Value::BigInt(n),
+                amount
+                    .map(|v| Value::Numeric(ScaledNumeric::new(v.into(), 2).unwrap()))
+                    .unwrap_or(Value::Null),
+            ],
+        )
+        .unwrap()
+    };
+    let zero = out(0, 0, None);
+    let two = out(2, 1, Some(300));
+    let one = out(1, 0, None);
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    let ls = vec![(yes.clone(), 1), (no.clone(), 1), (null.clone(), 1)];
+    let rs = vec![(present.clone(), 1), (missing.clone(), 1)];
+    assert_eq!(e.output(), &[(zero.clone(), 1)]);
+    assert_eq!(
+        e.apply(Epoch(0), &ls, &rs).unwrap(),
+        &[(zero, -1), (two.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), ls), (RelationId(2), rs)]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(two.clone(), 1)])
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(present, -1)]).unwrap(),
+        &[(two, -1), (one.clone(), 1)]
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([
+                (RelationId(1), vec![(yes, 1), (no, 1), (null, 1)]),
+                (RelationId(2), vec![(missing, 1)])
+            ]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(one, 1)])
+    );
 }
