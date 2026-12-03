@@ -664,10 +664,12 @@ mod tests {
                             Error::ByteLimit
                         }
                         2 => {
-                            retry.limits.state_rows =
-                                retry.sources.iter().map(|s| s.store.rows).sum::<usize>()
+                            retry.limits.state_rows = retry.sources.iter().map(|s| s.store.rows).sum::<usize>()
                                     + retry.roles.iter().map(|r| r.store.rows).sum::<usize>()
-                                    + retry.result.len();
+                                    + retry.result.len()
+                                    // The changed R row adds one physical and one eligible
+                                    // role entry; reject only when its new result is prepared.
+                                    + 2;
                             Error::StateLimit
                         }
                         _ => {
