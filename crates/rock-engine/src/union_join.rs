@@ -280,7 +280,7 @@ impl<'a> UnionJoinEngine<'a> {
                 &right_role.store.entries,
                 &mut budget,
                 |p, other, counts, left_change, budget| {
-                    join::emit_role_pair(
+                    join::emit_role_pair::<true>(
                         self.plan,
                         left_role.plan,
                         right_role.plan,
@@ -660,5 +660,82 @@ mod tests {
         eprintln!("complete epoch work with 1/10/100 excluded same-key rows: {measured:?}");
         assert_eq!(measured[0], measured[1]);
         assert_eq!(measured[1], measured[2]);
+    }
+}
+
+#[cfg(test)]
+mod eligible_invariant_tests {
+    use super::*;
+    use rock_core::{Field, Value};
+    #[test]
+    #[should_panic(expected = "prepared eligible left role")]
+    fn corrupted_eligible_role_does_not_silently_disappear() {
+        let schema = |id| {
+            Schema::new(vec![Field {
+                id: FieldId(id),
+                name: "k".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            }])
+            .unwrap()
+        };
+        let (l, r) = (schema(1), schema(2));
+        let left = Plan::filter(
+            Plan::source(RelationId(1), l.clone()),
+            rock_algebra::Expr::Literal {
+                value: Value::Boolean(false),
+                data_type: LogicalType::Boolean,
+            },
+        )
+        .unwrap();
+        let right = Plan::source(RelationId(2), r.clone());
+        let plan =
+            Plan::inner_join(left.clone(), right.clone(), vec![(FieldId(1), FieldId(2))]).unwrap();
+        let row = |s: &Schema| Row::new(s, vec![Value::BigInt(1)]).unwrap();
+        let prepared = join::Prepared {
+            key: vec![Value::BigInt(1)],
+            row: row(&l),
+            old: 0,
+            new: 1,
+            charge: 0,
+        };
+        let mut exhausted = Budget {
+            remaining_bytes: 1_000_000,
+            remaining_work: 0,
+        };
+        assert_eq!(
+            join::emit_role_pair::<true>(
+                &plan,
+                &left,
+                &right,
+                &prepared,
+                &row(&r),
+                (1, 1),
+                true,
+                &mut Vec::new(),
+                &mut exhausted,
+                true,
+                (true, true)
+            ),
+            Err(Error::WorkLimit)
+        );
+        let mut budget = Budget {
+            remaining_bytes: 1_000_000,
+            remaining_work: 100_000_000,
+        };
+        join::emit_role_pair::<true>(
+            &plan,
+            &left,
+            &right,
+            &prepared,
+            &row(&r),
+            (1, 1),
+            true,
+            &mut Vec::new(),
+            &mut budget,
+            true,
+            (true, true),
+        )
+        .unwrap();
     }
 }

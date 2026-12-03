@@ -1478,7 +1478,7 @@ fn emit(
     let Node::InnerJoin { left, right, .. } = join.node() else {
         unreachable!()
     };
-    emit_role_pair(
+    emit_role_pair::<false>(
         join,
         left,
         right,
@@ -1494,7 +1494,7 @@ fn emit(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_role_pair(
+pub(super) fn emit_role_pair<const ELIGIBLE: bool>(
     join: &Plan,
     left_plan: &Plan,
     right_plan: &Plan,
@@ -1515,6 +1515,7 @@ pub(super) fn emit_role_pair(
     };
     let left_projected = if chains.0 || input_has_appended(left_plan) {
         let Some(row) = transform(left_plan, left, budget)? else {
+            assert!(!ELIGIBLE, "prepared eligible left role");
             return Ok(());
         };
         Some(row)
@@ -1526,6 +1527,7 @@ pub(super) fn emit_role_pair(
     };
     let right_projected = if chains.1 || input_has_appended(right_plan) {
         let Some(row) = transform(right_plan, right, budget)? else {
+            assert!(!ELIGIBLE, "prepared eligible right role");
             return Ok(());
         };
         Some(row)
