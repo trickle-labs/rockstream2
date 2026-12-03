@@ -1,4 +1,6 @@
-use rock_algebra::{AggregateSlot, Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{
+    AggregateSlot, Expr, Node, Plan, Projection, ReferenceLimits, Sources, evaluate,
+};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
 };
@@ -118,7 +120,7 @@ fn rrow(s: &Schema) -> Row {
 fn count_and_integer_sum_types_complete_epochs_and_retry() {
     let (p, s, r) = plan(
         vec![star(20), count(21), sum(22, 13), sum(23, 14), sum(24, 15)],
-        false,
+        true,
     );
     let a = row(&s, Value::Null, 1, -2, 3, 1);
     let b = row(&s, Value::BigInt(5), 2, 4, -1, 2);
@@ -145,7 +147,7 @@ fn count_and_integer_sum_types_complete_epochs_and_retry() {
     assert_eq!(
         e.apply_sources(Epoch(0), &[(RelationId(1), &seed), (RelationId(2), &rr)])
             .unwrap(),
-        &[(out(3, 2, 5, 6, 1), 1)]
+        &[(out(6, 4, 10, 12, 2), 1)]
     );
     clean
         .apply_sources(Epoch(0), &[(RelationId(1), &seed), (RelationId(2), &rr)])
@@ -157,7 +159,7 @@ fn count_and_integer_sum_types_complete_epochs_and_retry() {
             refs()
         )
         .unwrap(),
-        BTreeMap::from([(out(3, 2, 5, 6, 1), 1)])
+        BTreeMap::from([(out(6, 4, 10, 12, 2), 1)])
     );
     let before = e.output().to_vec();
     let too_large = row(&s, Value::BigInt(2), 0, i32::MAX, 0, 99);
@@ -201,7 +203,8 @@ fn count_and_integer_sum_types_complete_epochs_and_retry() {
         .unwrap()
         .to_vec();
     assert!(
-        actual.contains(&(out(3, 2, 5, 6, 1), -1)) && actual.contains(&(out(3, 3, 7, 13, 5), 1))
+        actual.contains(&(out(6, 4, 10, 12, 2), -1))
+            && actual.contains(&(out(6, 6, 14, 26, 10), 1))
     );
     assert_eq!(
         actual,
@@ -219,15 +222,15 @@ fn count_and_integer_sum_types_complete_epochs_and_retry() {
             refs()
         )
         .unwrap(),
-        BTreeMap::from([(out(3, 3, 7, 13, 5), 1)])
+        BTreeMap::from([(out(6, 6, 14, 26, 10), 1)])
     );
 }
 #[test]
 fn count_star_final_overflow_and_same_result_swap() {
     let (p, s, r) = plan(vec![star(20)], false);
-    let a = row(&s, Value::Null, 0, 0, 0, 1);
-    let b = row(&s, Value::Null, 0, 0, 0, 2);
-    let c = row(&s, Value::Null, 0, 0, 0, 3);
+    let a = row(&s, Value::BigInt(2), 0, 0, 0, 1);
+    let b = row(&s, Value::BigInt(1), 0, 0, 0, 2);
+    let c = row(&s, Value::BigInt(0), 0, 0, 0, 3);
     let right = rrow(&r);
     let left = vec![(a.clone(), i64::MAX)];
     let rr = vec![(right.clone(), 1)];
@@ -360,5 +363,71 @@ fn null_count_and_zero_integer_sum_ignore_wide_presence() {
         )
         .unwrap(),
         &[(expected, -1)]
+    );
+}
+
+#[test]
+fn scalar_count_and_integer_sums_establish_empty_once_and_preserve_nulls() {
+    let (grouped, s, r) = plan(vec![count(20), sum(21, 14), sum(22, 15)], true);
+    let Node::OrderedAggregates { input, .. } = grouped.node() else {
+        panic!()
+    };
+    let p = Plan::ordered_aggregates(
+        input.as_ref().clone(),
+        vec![],
+        vec![count(20), sum(21, 14), sum(22, 15)],
+    )
+    .unwrap();
+    let row = Row::new(
+        &s,
+        vec![
+            Value::BigInt(1),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::BigInt(5),
+        ],
+    )
+    .unwrap();
+    let right = rrow(&r);
+    let out = Row::new(p.schema(), vec![Value::BigInt(0), Value::Null, Value::Null]).unwrap();
+    let mut e = JoinCountEngine::new(&p, bounds()).unwrap();
+    assert_eq!(e.output(), &[(out.clone(), 1)]);
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(out.clone(), 1)])
+    );
+    let left = vec![(row.clone(), 2)];
+    let rr = vec![(right.clone(), 1)];
+    assert!(
+        e.apply_sources(Epoch(0), &[(RelationId(1), &left), (RelationId(2), &rr)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), left), (RelationId(2), rr)]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(out.clone(), 1)])
+    );
+    assert!(
+        e.apply_sources(
+            Epoch(1),
+            &[
+                (RelationId(1), &vec![(row, -2)]),
+                (RelationId(2), &vec![(right, -1)])
+            ]
+        )
+        .unwrap()
+        .is_empty()
     );
 }
