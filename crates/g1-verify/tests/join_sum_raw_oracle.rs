@@ -393,6 +393,11 @@ fn candidate_extra_group_state_limit_rolls_back_and_retries() {
         Err(Error::InvalidMultiplicity)
     );
     assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(r2, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
     e.apply(Epoch(1), &vec![], &vec![(r(&right, 0, Some(2)), -1)])
         .unwrap();
     assert_eq!(rendered(&bag_of(e.output())), vec![("9:2".into(), -1)]);
@@ -424,4 +429,68 @@ fn candidate_projected_groups_consolidate_equal_results() {
     assert_eq!(rendered(&bag_of(delta)), vec![("2".into(), 2)]);
     let delta = e.apply(Epoch(1), &vec![(l2, -1)], &vec![]).unwrap();
     assert_eq!(rendered(&bag_of(delta)), vec![("2".into(), -1)]);
+}
+
+#[test]
+fn candidate_output_limit_preserves_wide_state_and_epoch() {
+    use rock_engine::{Error, JoinCountEngine};
+    let (p, left, right) = setup();
+    let mut limit = engine_limits();
+    limit.output_rows = 1;
+    let mut e = JoinCountEngine::new(&p, limit).unwrap();
+    let positive = r(&right, 0, Some(D));
+    e.apply(Epoch(0), &vec![(l(&left), M)], &vec![(positive.clone(), M)])
+        .unwrap();
+    let before = e.output().to_vec();
+    let negative = r(&right, 1, Some(-D));
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![],
+            &vec![(positive.clone(), -M), (negative.clone(), M)]
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(negative, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    e.apply(Epoch(1), &vec![], &vec![(positive, -M)]).unwrap();
+    assert_eq!(e.epoch(), Epoch(2));
+    assert!(e.output().iter().all(|(_, w)| *w == -1));
+}
+
+#[test]
+fn candidate_minimum_weight_is_valid_only_after_full_batch_consolidation() {
+    use rock_engine::{Error, JoinCountEngine};
+    let (p, left, right) = setup();
+    let mut e = JoinCountEngine::new(&p, engine_limits()).unwrap();
+    let l = l(&left);
+    let r = r(&right, 0, Some(1));
+    e.apply(Epoch(0), &vec![(l.clone(), M)], &vec![(r.clone(), M)])
+        .unwrap();
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(l.clone(), i64::MIN)], &vec![]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(r.clone(), i64::MIN)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(e.output(), before);
+    e.apply(
+        Epoch(1),
+        &vec![(l.clone(), i64::MIN), (l.clone(), 1)],
+        &vec![],
+    )
+    .unwrap();
+    e.apply(Epoch(2), &vec![(l, M)], &vec![]).unwrap();
+    e.apply(Epoch(3), &vec![], &vec![(r.clone(), i64::MIN), (r, 1)])
+        .unwrap();
+    assert_eq!(e.epoch(), Epoch(4));
 }
