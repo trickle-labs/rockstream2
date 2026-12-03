@@ -399,6 +399,16 @@ impl Plan {
         {
             return Err(PlanError::ResourceLimit);
         }
+        let output_count = groups
+            .len()
+            .checked_add(slots.len())
+            .ok_or(PlanError::ResourceLimit)?;
+        if output_count > MAX_ITEMS {
+            return Err(PlanError::ResourceLimit);
+        }
+        // With g+s <= 4096, duplicate-ID comparisons are below (g+s)^2/2;
+        // source-field lookups are at most 4096*(g+s). These bounded loops
+        // avoid allocating an extra caller-sized indexing structure.
         fn predicate_backing(expr: &Expr, depth: usize, nodes: &mut usize) -> Option<usize> {
             *nodes = nodes.checked_add(1)?;
             if depth >= 256 || *nodes > 4096 {
@@ -538,13 +548,6 @@ impl Plan {
                     return Err(PlanError::WrongExpressionType);
                 }
             }
-        }
-        let output_count = groups
-            .len()
-            .checked_add(slots.len())
-            .ok_or(PlanError::ResourceLimit)?;
-        if output_count > MAX_ITEMS {
-            return Err(PlanError::ResourceLimit);
         }
         let preflight = retained
             .checked_add(output_names)
