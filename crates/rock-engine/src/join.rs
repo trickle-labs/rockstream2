@@ -792,6 +792,8 @@ impl<'a> JoinEngine<'a> {
         let outer_composed = !std::ptr::eq(self.plan, self.join);
         let composed = outer_composed || self.lossy;
         if wide_composed {
+            #[cfg(test)]
+            composed_wide_controls::REACHED.with(|reached| reached.set(true));
             budget.work(1)?;
             delta = crate::ordered_stages::apply(self.plan, delta, budget)?;
             consolidate_wide(&mut delta, budget)?;
@@ -1805,3 +1807,7 @@ mod numeric_source_admission_tests {
 #[cfg(test)]
 #[path = "noninjective_work.rs"]
 pub(crate) mod noninjective_work;
+
+#[cfg(test)]
+#[path = "composed_wide_controls.rs"]
+mod composed_wide_controls;

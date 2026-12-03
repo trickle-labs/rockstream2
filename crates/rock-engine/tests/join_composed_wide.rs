@@ -248,3 +248,125 @@ fn projected_rows_over_i64_are_masked_by_later_false_filter() {
         .is_empty()
     );
 }
+
+#[test]
+fn different_key_self_join_wide_filtered_pair_drains_and_retries() {
+    use rock_algebra::Projection;
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "a".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "b".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let source = Plan::source(RelationId(1), schema.clone());
+    let alias = Plan::project(
+        source.clone(),
+        vec![
+            Projection {
+                id: FieldId(3),
+                name: "a".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(4),
+                name: "b".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let join = Plan::inner_join(source, alias, vec![(FieldId(1), FieldId(4))]).unwrap();
+    let plan = Plan::filter(
+        join,
+        Expr::Literal {
+            value: Value::Boolean(false),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let row = |a, b| Row::new(&schema, vec![Value::BigInt(a), Value::BigInt(b)]).unwrap();
+    let (a, b, missing) = (row(7, 8), row(8, 7), row(9, 10));
+    let m = i64::MAX;
+    let mut e = JoinEngine::new(&plan, limits()).unwrap();
+    assert!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), m), (b.clone(), m)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(missing, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -m), (b.clone(), -m)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply_self(Epoch(2), &vec![(a, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+}
+
+#[test]
+fn same_key_filtered_alias_wide_pair_drains_and_retries() {
+    use rock_algebra::Projection;
+    let schema = input(1);
+    let source = Plan::source(RelationId(1), schema.clone());
+    let yes = Expr::Literal {
+        value: Value::Boolean(true),
+        data_type: LogicalType::Boolean,
+    };
+    let left = Plan::filter(source.clone(), yes).unwrap();
+    let alias = Plan::project(
+        source,
+        vec![Projection {
+            id: FieldId(2),
+            name: "k".into(),
+            expr: Expr::Column(FieldId(1)),
+        }],
+    )
+    .unwrap();
+    let join = Plan::inner_join(left, alias, vec![(FieldId(1), FieldId(2))]).unwrap();
+    let plan = Plan::filter(
+        join,
+        Expr::Literal {
+            value: Value::Boolean(false),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let a = Row::new(&schema, vec![Value::BigInt(7)]).unwrap();
+    let absent = Row::new(&schema, vec![Value::BigInt(8)]).unwrap();
+    let m = i64::MAX;
+    let mut e = JoinEngine::new(&plan, limits()).unwrap();
+    assert!(
+        e.apply_self(Epoch(0), &vec![(a.clone(), m)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply_self(Epoch(1), &vec![(absent, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(
+        e.apply_self(Epoch(1), &vec![(a.clone(), -m)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply_self(Epoch(2), &vec![(a, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+}
