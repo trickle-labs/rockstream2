@@ -392,7 +392,9 @@ impl Plan {
         const MAX_ITEMS: usize = 4096;
         const MAX_BYTES: usize = 16 * 1024 * 1024;
         let source_input = matches!(input.node(), Node::Source(_))
-            || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)));
+            || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
+            || matches!(input.node(), Node::InnerJoin { left, right, .. }
+                if matches!((left.node(), right.node()), (Node::Source(a), Node::Source(b)) if a != b));
         if !source_input || slots.is_empty() || slots.len() > 3 {
             return Err(PlanError::WrongExpressionType);
         }
@@ -438,6 +440,19 @@ impl Plan {
                 .checked_add(std::mem::size_of::<Plan>())
                 .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
                 .and_then(|n| n.checked_add(predicate_backing(predicate, 0, &mut 0)?))
+                .ok_or(PlanError::ResourceLimit)?;
+        }
+        if let Node::InnerJoin { left, right, keys } = input.node() {
+            retained = retained
+                .checked_add(2 * std::mem::size_of::<Plan>())
+                .and_then(|n| n.checked_add(left.schema.allocated_bytes()?))
+                .and_then(|n| n.checked_add(right.schema.allocated_bytes()?))
+                .and_then(|n| {
+                    n.checked_add(
+                        keys.capacity()
+                            .checked_mul(std::mem::size_of::<(FieldId, FieldId)>())?,
+                    )
+                })
                 .ok_or(PlanError::ResourceLimit)?;
         }
         retained = retained
@@ -2517,6 +2532,10 @@ fn evaluate_node_boundary(
             groups,
             slots,
         } => {
+            // Joined wide reference needs independent Cartesian accumulation.
+            if matches!(input.node(), Node::InnerJoin { .. }) {
+                return Err(EvaluationError::UnsupportedPlan);
+            }
             // Snapshot reference enumerates physical rows independently of the
             // incremental prepared-group kernel.
             let rows = evaluate_node(input, sources, budget, depth + 1)?;

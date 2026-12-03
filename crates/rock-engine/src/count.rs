@@ -40,9 +40,9 @@ struct WideChange {
 
 #[derive(Clone, Copy)]
 struct SlotGroup {
-    total: i128,
-    counts: [i128; 3],
-    sums: [i256; 3],
+    total: i256,
+    counts: [i256; 3],
+    sums: [Wide; 3],
     charge: usize,
 }
 struct SlotChange {
@@ -143,9 +143,7 @@ impl<'a> CountEngine<'a> {
                 groups,
                 expr,
             } => (input, groups, expr.as_ref(), None),
-            Node::OrderedAggregates { input, groups, .. } if !allow_join => {
-                (input, groups, None, None)
-            }
+            Node::OrderedAggregates { input, groups, .. } => (input, groups, None, None),
             Node::CountSumDecimal {
                 input,
                 groups,
@@ -667,20 +665,11 @@ impl<'a> CountEngine<'a> {
     fn prepare_slot_groups(
         &self,
         prepared: Vec<Prepared>,
-        (mut state_rows, mut peak_rows, mut state_bytes): (usize, usize, usize),
+        state: (usize, usize, usize),
         next: Epoch,
         budget: &mut Budget,
     ) -> Result<CountEpoch, Error> {
-        let Node::OrderedAggregates { slots, .. } = self.plan.node() else {
-            unreachable!()
-        };
-        let empty = SlotGroup {
-            total: 0,
-            counts: [0; 3],
-            sums: [i256::ZERO; 3],
-            charge: 0,
-        };
-        let mut groups: Vec<SlotChange> = Vec::new();
+        let mut groups = Vec::new();
         budget.reserve(&mut groups, prepared.len())?;
         budget.work(prepared.len())?;
         for item in &prepared {
@@ -689,73 +678,109 @@ impl<'a> CountEngine<'a> {
             {
                 continue;
             }
-            let mut index = None;
-            for (i, group) in groups.iter().enumerate() {
-                charge_slot_group(budget, &item.key)?;
-                if group.key == item.key {
-                    index = Some(i);
-                    break;
-                }
-            }
-            let i = if let Some(i) = index {
-                i
-            } else {
-                charge_slot_group(budget, &item.key)?;
-                let old = self.slot_groups.get(&item.key).copied().unwrap_or(empty);
-                let mut key = Vec::new();
-                budget.reserve(&mut key, item.key.len())?;
-                for value in &item.key {
-                    key.push(clone_value(value, budget)?);
-                }
-                groups.push(SlotChange { key, old, new: old });
-                groups.len() - 1
-            };
             let delta = i128::from(item.new) - i128::from(item.old);
-            let group = &mut groups[i].new;
-            group.total = group.total.checked_add(delta).ok_or(Error::Overflow)?;
-            budget.work(slots.len())?;
-            for (j, slot) in slots.iter().enumerate() {
-                if matches!(slot, AggregateSlot::CountStar { .. }) {
-                    budget.work(1)?;
-                    continue;
-                }
-                let field = match slot {
-                    AggregateSlot::Count { field, .. }
-                    | AggregateSlot::SumDecimal { field, .. } => *field,
-                    AggregateSlot::CountStar { .. } => unreachable!(),
-                };
-                budget.work(
-                    self.schema
-                        .fields()
-                        .len()
-                        .checked_add(1)
-                        .ok_or(Error::WorkLimit)?,
-                )?;
-                let value = &item.row.values()[field_index(self.schema, field)];
-                if *value == Value::Null {
-                    continue;
-                }
-                if let AggregateSlot::SumDecimal { .. } = slot {
-                    let Value::Decimal(value) = value else {
-                        unreachable!("validated decimal slot")
-                    };
-                    budget.work(256)?;
-                    let old_count =
-                        u128::try_from(group.counts[j]).map_err(|_| Error::InvalidMultiplicity)?;
-                    group.sums[j] = checked_weighted_sum(
-                        group.sums[j],
-                        old_count,
-                        &[(
-                            value.coefficient(),
-                            i64::try_from(delta).map_err(|_| Error::Overflow)?,
-                        )],
-                        1,
-                    )
-                    .map_err(|_| Error::Overflow)?;
-                }
-                group.counts[j] = group.counts[j].checked_add(delta).ok_or(Error::Overflow)?;
+            self.update_slot_group(&mut groups, &item.key, &item.row, delta, budget)?;
+        }
+        self.finish_slot_groups(Some(prepared), groups, state, next, budget)
+    }
+
+    fn update_slot_group(
+        &self,
+        groups: &mut Vec<SlotChange>,
+        key: &Key,
+        row: &Row,
+        delta: i128,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        let Node::OrderedAggregates { slots, .. } = self.plan.node() else {
+            unreachable!()
+        };
+        let empty = SlotGroup {
+            total: i256::ZERO,
+            counts: [i256::ZERO; 3],
+            sums: [Wide::ZERO; 3],
+            charge: 0,
+        };
+        let mut index = None;
+        for (i, group) in groups.iter().enumerate() {
+            charge_slot_group(budget, key)?;
+            if group.key == *key {
+                index = Some(i);
+                break;
             }
         }
+        let i = if let Some(i) = index {
+            i
+        } else {
+            charge_slot_group(budget, key)?;
+            let old = self.slot_groups.get(key).copied().unwrap_or(empty);
+            let mut owned = Vec::new();
+            budget.reserve(&mut owned, key.len())?;
+            for value in key {
+                owned.push(clone_value(value, budget)?);
+            }
+            groups.push(SlotChange {
+                key: owned,
+                old,
+                new: old,
+            });
+            groups.len() - 1
+        };
+        let group = &mut groups[i].new;
+        group.total = group
+            .total
+            .checked_add(i256::from(delta))
+            .ok_or(Error::Overflow)?;
+        budget.work(slots.len())?;
+        for (j, slot) in slots.iter().enumerate() {
+            if matches!(slot, AggregateSlot::CountStar { .. }) {
+                budget.work(1)?;
+                continue;
+            }
+            let field = match slot {
+                AggregateSlot::Count { field, .. } | AggregateSlot::SumDecimal { field, .. } => {
+                    *field
+                }
+                AggregateSlot::CountStar { .. } => unreachable!(),
+            };
+            budget.work(
+                self.schema
+                    .fields()
+                    .len()
+                    .checked_add(1)
+                    .ok_or(Error::WorkLimit)?,
+            )?;
+            let value = &row.values()[field_index(self.schema, field)];
+            if *value == Value::Null {
+                continue;
+            }
+            if let AggregateSlot::SumDecimal { .. } = slot {
+                let Value::Decimal(value) = value else {
+                    unreachable!("validated decimal slot")
+                };
+                budget.work(256)?;
+                group.sums[j] = group.sums[j]
+                    .add(Wide::product(value.coefficient(), delta))
+                    .ok_or(Error::Overflow)?;
+            }
+            group.counts[j] = group.counts[j]
+                .checked_add(i256::from(delta))
+                .ok_or(Error::Overflow)?;
+        }
+        Ok(())
+    }
+
+    fn finish_slot_groups(
+        &self,
+        input: Option<Vec<Prepared>>,
+        mut groups: Vec<SlotChange>,
+        (mut state_rows, mut peak_rows, mut state_bytes): (usize, usize, usize),
+        next: Epoch,
+        budget: &mut Budget,
+    ) -> Result<CountEpoch, Error> {
+        let Node::OrderedAggregates { slots, .. } = self.plan.node() else {
+            unreachable!()
+        };
         let mut output = Vec::new();
         budget.reserve(
             &mut output,
@@ -765,17 +790,17 @@ impl<'a> CountEngine<'a> {
         budget.work(groups.len())?;
         for group in &mut groups {
             budget.work(4)?;
-            if group.new.total < 0
+            if group.new.total < i256::ZERO
                 || group
                     .new
                     .counts
                     .iter()
-                    .any(|n| *n < 0 || *n > group.new.total)
+                    .any(|n| *n < i256::ZERO || *n > group.new.total)
             {
                 return Err(Error::InvalidMultiplicity);
             }
             charge_slot_group(budget, &group.key)?;
-            if group.old.total == 0 && group.new.total != 0 {
+            if group.old.total == i256::ZERO && group.new.total != i256::ZERO {
                 budget.work(group.key.len().checked_add(1).ok_or(Error::WorkLimit)?)?;
                 let charge = (2 * (NODE_FIXED + 11 * size_of::<(Key, SlotGroup)>()))
                     .checked_add(key_bytes(&group.key)?)
@@ -785,15 +810,15 @@ impl<'a> CountEngine<'a> {
                 state_bytes = state_bytes.checked_add(charge).ok_or(Error::ByteLimit)?;
                 state_rows = state_rows.checked_add(1).ok_or(Error::StateLimit)?;
                 peak_rows = peak_rows.checked_add(1).ok_or(Error::StateLimit)?;
-            } else if group.old.total != 0 && group.new.total == 0 {
+            } else if group.old.total != i256::ZERO && group.new.total == i256::ZERO {
                 state_bytes = state_bytes
                     .checked_sub(group.old.charge)
                     .ok_or(Error::ByteLimit)?;
                 state_rows = state_rows.checked_sub(1).ok_or(Error::StateLimit)?;
                 budget.work(group.old.charge)?;
             }
-            let old_visible = self.indices.is_empty() || group.old.total != 0;
-            let new_visible = self.indices.is_empty() || group.new.total != 0;
+            let old_visible = self.indices.is_empty() || group.old.total != i256::ZERO;
+            let new_visible = self.indices.is_empty() || group.new.total != i256::ZERO;
             let old = if old_visible {
                 Some(self.slot_row(&group.key, group.old, slots, budget)?)
             } else {
@@ -835,7 +860,7 @@ impl<'a> CountEngine<'a> {
             return Err(Error::StateLimit);
         }
         Ok(CountEpoch {
-            input: Some(prepared),
+            input,
             groups: Vec::new(),
             slot_groups: groups,
             wide_groups: Vec::new(),
@@ -872,10 +897,17 @@ impl<'a> CountEngine<'a> {
         for (i, slot) in slots.iter().enumerate() {
             match slot {
                 AggregateSlot::CountStar { .. } => values.push(Value::BigInt(
-                    i64::try_from(state.total).map_err(|_| Error::Overflow)?,
+                    state
+                        .total
+                        .to_i128()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or(Error::Overflow)?,
                 )),
                 AggregateSlot::Count { .. } => values.push(Value::BigInt(
-                    i64::try_from(state.counts[i]).map_err(|_| Error::Overflow)?,
+                    state.counts[i]
+                        .to_i128()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or(Error::Overflow)?,
                 )),
                 AggregateSlot::SumDecimal { field, .. } => {
                     budget.work(self.schema.fields().len())?;
@@ -884,12 +916,11 @@ impl<'a> CountEngine<'a> {
                     else {
                         unreachable!()
                     };
-                    values.push(aggregate_value(
-                        true,
-                        false,
+                    values.push(wide_value(
                         ty.scale(),
                         state.counts[i],
                         state.sums[i],
+                        budget,
                     )?);
                 }
             }
@@ -922,6 +953,27 @@ impl<'a> CountEngine<'a> {
                 .checked_add(self.output_bytes)
                 .ok_or(Error::WorkLimit)?,
         )?;
+        if matches!(self.plan.node(), Node::OrderedAggregates { .. }) {
+            let mut groups = Vec::new();
+            budget.reserve(&mut groups, changes.len())?;
+            budget.work(changes.len())?;
+            for change in changes {
+                let mut key = Vec::new();
+                budget.reserve(&mut key, self.indices.len())?;
+                budget.work(self.indices.len())?;
+                for &index in &self.indices {
+                    key.push(clone_value(&change.row.values()[index], budget)?);
+                }
+                self.update_slot_group(&mut groups, &key, &change.row, change.weight, budget)?;
+            }
+            return self.finish_slot_groups(
+                None,
+                groups,
+                (self.state_rows, self.state_rows, self.state_bytes),
+                next,
+                budget,
+            );
+        }
         let wide_mode = matches!(
             self.plan.node(),
             Node::SumDecimal { .. } | Node::SumBigInt { .. } | Node::AvgDecimal { .. }
@@ -1419,7 +1471,7 @@ impl<'a> CountEngine<'a> {
             commit(&mut self.input, prepared);
         }
         for group in slot_groups {
-            if group.new.total == 0 {
+            if group.new.total == i256::ZERO {
                 self.slot_groups.remove(&group.key);
             } else {
                 self.slot_groups.insert(group.key, group.new);
