@@ -661,7 +661,6 @@ fn sum_rejects_unsupported_forms_and_non_bigint() {
         "SELECT SUM(*) FROM orders",
         "SELECT SUM(DISTINCT amount) FROM orders",
         "SELECT SUM(ALL amount) FROM orders",
-        "SELECT SUM(amount + 1) FROM orders",
         "SELECT SUM(amount) FILTER (WHERE amount > 0) FROM orders",
         "SELECT SUM(amount) OVER () FROM orders",
         "SELECT SUM(amount), COUNT(*) FROM orders",
@@ -828,7 +827,6 @@ fn count_expressions_bind_but_unsupported_forms_remain_closed() {
         Err(BindError::UnknownRelation)
     );
     for sql in [
-        "SELECT SUM(amount + 1) FROM orders",
         "SELECT COUNT(DISTINCT amount + 1) FROM orders",
         "SELECT COUNT(amount + 1) FILTER (WHERE amount > 0) FROM orders",
     ] {

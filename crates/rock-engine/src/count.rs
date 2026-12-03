@@ -119,8 +119,8 @@ impl<'a> CountEngine<'a> {
             Node::SumBigInt {
                 input,
                 groups,
-                field,
-            } if !allow_join => (input, groups, None, Some(*field)),
+                expr,
+            } if !allow_join => (input, groups, Some(expr), None),
             Node::SumDecimal {
                 input,
                 groups,
@@ -138,7 +138,7 @@ impl<'a> CountEngine<'a> {
             } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
-        let sum_mode = sum_field.is_some();
+        let sum_mode = sum_field.is_some() || matches!(count_plan.node(), Node::SumBigInt { .. });
         let avg_mode = matches!(
             count_plan.node(),
             Node::AvgBigInt { .. } | Node::AvgDecimal { .. }
@@ -247,7 +247,7 @@ impl<'a> CountEngine<'a> {
                 (None, Some(expr))
             }
         };
-        let sum_scale = if sum_mode {
+        let sum_scale = if sum_mode && counted.is_some() {
             match input.schema().fields()[counted.expect("sum field")].data_type {
                 rock_core::LogicalType::BigInt => 0,
                 rock_core::LogicalType::Decimal(ty) => ty.scale(),
@@ -504,15 +504,16 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(delta))
                 .ok_or(Error::Overflow)?;
-            let non_null = if let Some(expr) = self.count_expr {
-                expression(expr, self.schema, &item.row, budget, 0)? != Value::Null
-            } else {
-                self.counted
-                    .is_none_or(|column| item.row.values()[column] != Value::Null)
-            };
-            if non_null {
+            let evaluated = self
+                .count_expr
+                .map(|expr| expression(expr, self.schema, &item.row, budget, 0))
+                .transpose()?;
+            let value = evaluated
+                .as_ref()
+                .or_else(|| self.counted.map(|column| &item.row.values()[column]));
+            if value != Some(&Value::Null) {
                 if self.sum_mode {
-                    let coefficient = match item.row.values()[self.counted.expect("SUM column")] {
+                    let coefficient = match *value.expect("SUM argument") {
                         Value::BigInt(value) => i128::from(value),
                         Value::Decimal(value) => value.coefficient(),
                         _ => unreachable!("validated SUM argument"),
