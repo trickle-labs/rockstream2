@@ -462,14 +462,18 @@ fn bind_aggregate(
         && (matches!(plan.node(), Node::Source(_))
             || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
         || (!direct_source
-            && (2..=3).contains(&functions)
+            && functions >= 2
             && !legacy_pair
             && matches!(plan.node(), Node::InnerJoin { .. }))
     {
-        if functions > 3 {
-            return Err(BindError::Unsupported);
+        let upper = group_ids
+            .len()
+            .checked_add(functions)
+            .ok_or(BindError::ResourceLimit)?;
+        if upper > 4096 {
+            return Err(BindError::ResourceLimit);
         }
-        let mut ids = (0..=group_ids.len() + functions)
+        let mut ids = (0..=upper)
             .map(|n| FieldId(n as u64))
             .filter(|id| !group_ids.contains(id));
         let mut slots = Vec::new();
