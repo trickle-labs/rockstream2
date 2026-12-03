@@ -1,4 +1,4 @@
-//! Independent original SQL over UNION role DECIMAL SUM; currently fenced.
+//! Independent original SQL over UNION role DECIMAL SUM.
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,

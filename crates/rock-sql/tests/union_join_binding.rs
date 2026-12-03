@@ -210,3 +210,57 @@ fn numeric_physical_source_is_not_hidden_by_projection() {
         "SELECT COUNT(*) FROM (SELECT k FROM r UNION ALL SELECT k FROM r) u JOIN r t ON u.k = t.k";
     assert_eq!(bind_join(sql, &rel).unwrap_err(), BindError::Unsupported);
 }
+
+#[test]
+fn union_decimal_sum_preserves_unsupported_shapes() {
+    use rock_core::decimal::DecimalType;
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(10),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(11),
+            name: "v".into(),
+            data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let rel = [
+        Relation {
+            name: "r",
+            id: RelationId(1),
+            schema: &s,
+        },
+        Relation {
+            name: "s",
+            id: RelationId(2),
+            schema: &s,
+        },
+        Relation {
+            name: "z",
+            id: RelationId(3),
+            schema: &s,
+        },
+    ];
+    let supported = "SELECT SUM(t.v) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k";
+    assert!(bind_join(supported, &rel[..2]).is_ok());
+    assert!(bind_join("SELECT SUM(t.v) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN z t ON u.k=t.k", &rel).is_err());
+    for sql in [
+        "SELECT SUM(t.v) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k+1=t.k",
+        "SELECT SUM(t.v) FROM (SELECT k,v FROM r WHERE k>0 UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT SUM(t.v) FROM (SELECT v,k FROM r UNION ALL SELECT v,k FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT SUM(t.v) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k WHERE u.k>0",
+        "SELECT SUM(t.v), COUNT(*) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT AVG(t.v) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT SUM(t.v) FROM r a JOIN r t ON a.k=t.k",
+    ] {
+        assert!(
+            bind_join(sql, &rel[..2]).is_err(),
+            "unexpected admission: {sql}"
+        );
+    }
+}

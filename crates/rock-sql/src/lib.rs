@@ -1247,7 +1247,7 @@ fn bind_union_join(
         &|expr, schema| join_expression(expr, &columns, schema),
         false,
     )?;
-    if !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }))
+    if !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. } | Node::SumDecimal { .. }))
     {
         return Err(BindError::Unsupported);
     }

@@ -1619,3 +1619,4 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-narrow-aggregate.py')
 subprocess.run(['python3', '-B', str(root / 'scripts/check-join-narrow-sum.py')], cwd=root, check=True, env=os.environ)
 
 subprocess.run(['python3', '-B', str(root / 'scripts/check-postjoin-sum-independent.py')], cwd=root, check=True, env=os.environ)
+subprocess.run(['python3', '-B', str(root / 'scripts/check-union-sum-independent.py')], cwd=root, check=True, env=os.environ)
