@@ -378,10 +378,15 @@ impl<'a> CountEngine<'a> {
                 let name = match slot {
                     AggregateSlot::CountStar { name, .. }
                     | AggregateSlot::Count { name, .. }
+                    | AggregateSlot::CountExpr { name, .. }
                     | AggregateSlot::SumDecimal { name, .. }
                     | AggregateSlot::AvgDecimal { name, .. } => name,
                 };
                 budget.bytes(name.capacity())?;
+                if let AggregateSlot::CountExpr { expr, .. } = slot {
+                    budget.bytes(size_of::<Expr>())?;
+                    inspect_expr(expr, &mut budget, 0)?;
+                }
                 budget.work(
                     input
                         .schema()
@@ -418,9 +423,9 @@ impl<'a> CountEngine<'a> {
                 budget.reserve(&mut values, slots.len())?;
                 for slot in slots {
                     values.push(match slot {
-                        AggregateSlot::CountStar { .. } | AggregateSlot::Count { .. } => {
-                            Value::BigInt(0)
-                        }
+                        AggregateSlot::CountStar { .. }
+                        | AggregateSlot::Count { .. }
+                        | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                         AggregateSlot::SumDecimal { .. } | AggregateSlot::AvgDecimal { .. } => {
                             Value::Null
                         }
@@ -843,20 +848,26 @@ impl<'a> CountEngine<'a> {
                 budget.work(1)?;
                 continue;
             }
-            let field = match slot {
-                AggregateSlot::Count { field, .. }
-                | AggregateSlot::SumDecimal { field, .. }
-                | AggregateSlot::AvgDecimal { field, .. } => *field,
-                AggregateSlot::CountStar { .. } => unreachable!(),
+            let evaluated;
+            let value = if let AggregateSlot::CountExpr { expr, .. } = slot {
+                evaluated = expression(expr, self.schema, row, budget, 0)?;
+                &evaluated
+            } else {
+                let field = match slot {
+                    AggregateSlot::Count { field, .. }
+                    | AggregateSlot::SumDecimal { field, .. }
+                    | AggregateSlot::AvgDecimal { field, .. } => *field,
+                    _ => unreachable!(),
+                };
+                budget.work(
+                    self.schema
+                        .fields()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(Error::WorkLimit)?,
+                )?;
+                &row.values()[field_index(self.schema, field)]
             };
-            budget.work(
-                self.schema
-                    .fields()
-                    .len()
-                    .checked_add(1)
-                    .ok_or(Error::WorkLimit)?,
-            )?;
-            let value = &row.values()[field_index(self.schema, field)];
             if *value == Value::Null {
                 continue;
             }
@@ -1121,16 +1132,18 @@ impl<'a> CountEngine<'a> {
                         .and_then(|n| i64::try_from(n).ok())
                         .ok_or(Error::Overflow)?,
                 )),
-                AggregateSlot::Count { .. } => values.push(Value::BigInt(
-                    (if i < 3 {
-                        state.counts[i]
-                    } else {
-                        state.extra[i - 3].0
-                    })
-                    .to_i128()
-                    .and_then(|n| i64::try_from(n).ok())
-                    .ok_or(Error::Overflow)?,
-                )),
+                AggregateSlot::Count { .. } | AggregateSlot::CountExpr { .. } => {
+                    values.push(Value::BigInt(
+                        (if i < 3 {
+                            state.counts[i]
+                        } else {
+                            state.extra[i - 3].0
+                        })
+                        .to_i128()
+                        .and_then(|n| i64::try_from(n).ok())
+                        .ok_or(Error::Overflow)?,
+                    ))
+                }
                 AggregateSlot::SumDecimal { field, .. }
                 | AggregateSlot::AvgDecimal { field, .. } => {
                     budget.work(self.schema.fields().len())?;
