@@ -406,3 +406,94 @@ fn integer_sum_slot_rejects_wrong_types_and_join_roles() {
         Err(PlanError::WrongExpressionType)
     ));
 }
+
+#[test]
+fn count_star_compact_integer_slots_validate_before_narrowing() {
+    let s = Schema::new(vec![
+        f(1, LogicalType::BigInt),
+        f(2, LogicalType::SmallInt),
+        f(3, LogicalType::Integer),
+        f(4, LogicalType::BigInt),
+    ])
+    .unwrap();
+    let row = |id| {
+        Row::new(
+            &s,
+            vec![
+                Value::BigInt(id),
+                Value::SmallInt(1),
+                Value::Integer(1),
+                Value::BigInt(1),
+            ],
+        )
+        .unwrap()
+    };
+    let p = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), s.clone()),
+        vec![],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(5),
+                name: "n".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(2),
+                id: FieldId(6),
+                name: "s".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(3),
+                id: FieldId(7),
+                name: "i".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(4),
+                id: FieldId(8),
+                name: "b".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let a = row(1);
+    let b = row(2);
+    let mut e = CountEngine::new(&p, limits()).unwrap();
+    let out = e
+        .apply(Epoch(0), RelationId(1), &vec![(a.clone(), i64::MAX)])
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    let (r, w) = out.iter().find(|(_, w)| *w == 1).unwrap();
+    assert_eq!(*w, 1);
+    assert!(
+        matches!(r.values(),[Value::BigInt(n),Value::BigInt(s),Value::BigInt(i),Value::Numeric(b)] if *n==i64::MAX && *s==i64::MAX && *i==i64::MAX && b.scale()==0 && b.to_string()==i64::MAX.to_string())
+    );
+    let expected = r.clone();
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![(a.clone(), i64::MAX)])]),
+            refs()
+        )
+        .unwrap(),
+        BTreeMap::from([(expected, 1)])
+    );
+    let before = e.output().to_vec();
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(b.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(e.output(), before);
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(b, -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    let out = e
+        .apply(Epoch(1), RelationId(1), &vec![(a, -i64::MAX)])
+        .unwrap();
+    assert_eq!(out.len(), 2);
+    assert!(out.iter().any(|(r, w)| *w == 1
+        && matches!(
+            r.values(),
+            [Value::BigInt(0), Value::Null, Value::Null, Value::Null]
+        )));
+}
