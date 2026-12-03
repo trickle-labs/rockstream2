@@ -307,3 +307,241 @@ fn count_column_skips_null_even_with_a_matching_computed_key() {
         &[(result(0), -1), (result(4), 1)]
     );
 }
+
+#[test]
+fn unmatched_non_key_errors_precede_outer_filter_and_retry() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let input_type = DecimalType::new(3, 1).unwrap();
+    let target_type = DecimalType::new(2, 0).unwrap();
+    let left_schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(5),
+            name: "d".into(),
+            data_type: LogicalType::Decimal(input_type),
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    for cast in [false, true] {
+        let projections = vec![
+            Projection {
+                id: FieldId(11),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(12),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+            Projection {
+                id: FieldId(15),
+                name: "d".into(),
+                expr: Expr::Column(FieldId(5)),
+            },
+            Projection {
+                id: FieldId(13),
+                name: "flag".into(),
+                expr: Expr::Greater(Box::new(Expr::Column(FieldId(2))), Box::new(lit(0))),
+            },
+            Projection {
+                id: FieldId(14),
+                name: "danger".into(),
+                expr: if cast {
+                    Expr::CastDecimal {
+                        field: FieldId(5),
+                        target: target_type,
+                    }
+                } else {
+                    Expr::Add(Box::new(Expr::Column(FieldId(2))), Box::new(lit(1)))
+                },
+            },
+        ];
+        let left = Plan::project(
+            Plan::source(RelationId(1), left_schema.clone()),
+            projections,
+        )
+        .unwrap();
+        let right = input(2, 3, 21, 1);
+        let joined = Plan::inner_join(left, right, vec![(FieldId(13), FieldId(23))]).unwrap();
+        let filtered = Plan::filter(
+            joined,
+            Expr::Literal {
+                value: Value::Boolean(false),
+                data_type: LogicalType::Boolean,
+            },
+        )
+        .unwrap();
+        let count = Plan::count(filtered, vec![], None, FieldId(30), "n".into()).unwrap();
+        let make_left = |v, d| {
+            Row::new(
+                &left_schema,
+                vec![
+                    Value::BigInt(1),
+                    Value::BigInt(v),
+                    Value::Decimal(Decimal::new(input_type, d).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+        let bad = make_left(if cast { 2 } else { i64::MAX }, if cast { 999 } else { 10 });
+        let good = make_left(2, 10);
+        let absent = row(&schema(3), 9, Some(2));
+        let mut e = JoinCountEngine::new(&count, limits()).unwrap();
+        let before = e.output().to_vec();
+        assert_eq!(
+            e.apply(Epoch(0), &vec![(bad.clone(), 1)], &vec![(absent, -1)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(e.output(), before);
+        assert!(matches!(
+            e.apply(Epoch(0), &vec![(bad.clone(), 1)], &vec![(good.clone(), 0)]),
+            Err(Error::InvalidRow(_))
+        ));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply(Epoch(0), &vec![(bad, 1)], &vec![]),
+            Err(Error::Overflow)
+        );
+        assert_eq!(e.epoch(), Epoch(0));
+        assert_eq!(e.output(), before);
+        assert!(
+            e.apply(Epoch(0), &vec![(good, 1)], &vec![])
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+    }
+}
+
+#[test]
+fn wide_total_key_null_count_is_exact_without_materializing_join() {
+    let count = Plan::count(
+        plan(),
+        vec![],
+        Some(Expr::Literal {
+            value: Value::Null,
+            data_type: LogicalType::BigInt,
+        }),
+        FieldId(30),
+        "n".into(),
+    )
+    .unwrap();
+    let mut e = JoinCountEngine::new(&count, limits()).unwrap();
+    let out = Row::new(count.schema(), vec![Value::BigInt(0)]).unwrap();
+    assert_eq!(e.output(), &[(out.clone(), 1)]);
+    let mut bag = BTreeMap::new();
+    add(&mut bag, e.output());
+    let l = row(&schema(1), 1, Some(2));
+    let r = row(&schema(3), 2, Some(2));
+    add(
+        &mut bag,
+        e.apply(
+            Epoch(0),
+            &vec![(l.clone(), i64::MAX)],
+            &vec![(r.clone(), 2)],
+        )
+        .unwrap(),
+    );
+    assert_eq!(bag, BTreeMap::from([(out.clone(), 1)]));
+    let sources = Sources::from([
+        (RelationId(1), vec![(l.clone(), i64::MAX)]),
+        (RelationId(2), vec![(r.clone(), 2)]),
+    ]);
+    assert_eq!(
+        evaluate(
+            &count,
+            &sources,
+            ReferenceLimits {
+                rows: 10_000,
+                bytes: 10_000_000,
+                work: 100_000_000
+            }
+        ),
+        Ok(BTreeMap::from([(out.clone(), 1)]))
+    );
+    add(
+        &mut bag,
+        e.apply(Epoch(1), &vec![(l, -i64::MAX)], &vec![(r, -2)])
+            .unwrap(),
+    );
+    assert_eq!(bag, BTreeMap::from([(out, 1)]));
+}
+
+#[test]
+fn paired_count_sum_keeps_computed_key_fence() {
+    use rock_core::decimal::DecimalType;
+    let right_schema = Schema::new(vec![
+        Field {
+            id: FieldId(3),
+            name: "k".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(4),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(5),
+            name: "amount".into(),
+            data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let right = Plan::project(
+        Plan::source(RelationId(2), right_schema),
+        vec![
+            Projection {
+                id: FieldId(21),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+            Projection {
+                id: FieldId(22),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(4)),
+            },
+            Projection {
+                id: FieldId(25),
+                name: "amount".into(),
+                expr: Expr::Column(FieldId(5)),
+            },
+            Projection {
+                id: FieldId(23),
+                name: "flag".into(),
+                expr: Expr::Greater(Box::new(Expr::Column(FieldId(4))), Box::new(lit(1))),
+            },
+        ],
+    )
+    .unwrap();
+    let joined =
+        Plan::inner_join(input(1, 1, 11, 0), right, vec![(FieldId(13), FieldId(23))]).unwrap();
+    assert!(matches!(
+        Plan::count_sum_decimal(
+            joined,
+            vec![],
+            FieldId(25),
+            FieldId(30),
+            "n".into(),
+            FieldId(31),
+            "s".into()
+        ),
+        Err(rock_algebra::PlanError::WrongExpressionType)
+    ));
+}
