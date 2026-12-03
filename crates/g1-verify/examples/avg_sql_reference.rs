@@ -5,9 +5,10 @@ use rock_engine::{AvgEngine, AvgRow, Error, Limits};
 use rock_sql::bind;
 use std::collections::BTreeMap;
 
-const SQL: [&str; 2] = [
+const SQL: [&str; 3] = [
     "SELECT AVG(v) FROM items",
     "SELECT g, AVG(v) FROM items GROUP BY g",
+    "SELECT AVG(v + 1) FROM items",
 ];
 fn schema() -> Schema {
     Schema::new(vec![
@@ -173,6 +174,10 @@ fn main() {
             println!("{}", SQL[1]);
             return;
         }
+        if arg == "--sql-2" {
+            println!("{}", SQL[2]);
+            return;
+        }
         panic!("unexpected argument");
     }
     for cut in cuts() {
@@ -190,10 +195,13 @@ mod tests {
             [
                 "0:0:N",
                 "0:1:",
+                "0:2:N",
                 "1:0:I1.6666666666666667",
                 "1:1:G1|I1.6666666666666667,G2|N",
+                "1:2:I2.6666666666666667",
                 "2:0:I2.0000000000000000",
-                "2:1:G1|I2.0000000000000000,G2|N"
+                "2:1:G1|I2.0000000000000000,G2|N",
+                "2:2:I3.0000000000000000"
             ]
         );
     }
@@ -306,7 +314,6 @@ mod tests {
             "SELECT AVG(v) FROM items WHERE g > 0",
             "SELECT AVG(*) FROM items",
             "SELECT AVG(DISTINCT v) FROM items",
-            "SELECT AVG(v + 1) FROM items",
             "SELECT AVG(v), SUM(v) FROM items",
             "SELECT AVG(v) FILTER (WHERE g > 0) FROM items",
         ] {

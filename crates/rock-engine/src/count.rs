@@ -129,8 +129,8 @@ impl<'a> CountEngine<'a> {
             Node::AvgBigInt {
                 input,
                 groups,
-                field,
-            } if !allow_join => (input, groups, None, Some(*field)),
+                expr,
+            } if !allow_join => (input, groups, Some(expr), None),
             Node::AvgDecimal {
                 input,
                 groups,
@@ -138,7 +138,11 @@ impl<'a> CountEngine<'a> {
             } if !allow_join => (input, groups, None, Some(*field)),
             _ => return Err(Error::UnsupportedPlan),
         };
-        let sum_mode = sum_field.is_some() || matches!(count_plan.node(), Node::SumBigInt { .. });
+        let sum_mode = sum_field.is_some()
+            || matches!(
+                count_plan.node(),
+                Node::SumBigInt { .. } | Node::AvgBigInt { .. }
+            );
         let avg_mode = matches!(
             count_plan.node(),
             Node::AvgBigInt { .. } | Node::AvgDecimal { .. }

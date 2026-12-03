@@ -207,11 +207,11 @@ pub enum Node {
         groups: Vec<FieldId>,
         expr: Expr,
     },
-    /// Direct-source AVG of a BIGINT column.
+    /// Direct-source AVG of a BIGINT expression.
     AvgBigInt {
         input: Box<Plan>,
         groups: Vec<FieldId>,
-        field: FieldId,
+        expr: Expr,
     },
     /// Direct-source AVG of a homogeneous declared DECIMAL column.
     AvgDecimal {
@@ -511,6 +511,17 @@ impl Plan {
         id: FieldId,
         name: String,
     ) -> Result<Self, PlanError> {
+        Self::avg_bigint_expr(input, groups, Expr::Column(field), id, name)
+    }
+
+    /// BIGINT expression AVG over a source or filtered source.
+    pub fn avg_bigint_expr(
+        input: Self,
+        groups: Vec<FieldId>,
+        expr: Expr,
+        id: FieldId,
+        name: String,
+    ) -> Result<Self, PlanError> {
         if input.schema.fields().len() > 4096 {
             return Err(PlanError::ResourceLimit);
         }
@@ -522,11 +533,11 @@ impl Plan {
         if !supported {
             return Err(PlanError::WrongExpressionType);
         }
-        let sum = Self::sum_bigint(input, groups, field, id, name)?;
+        let sum = Self::sum_bigint_expr(input, groups, expr, id, name)?;
         let Node::SumBigInt {
             input,
             groups,
-            expr: Expr::Column(field),
+            expr,
         } = sum.node
         else {
             unreachable!()
@@ -537,7 +548,7 @@ impl Plan {
             node: Node::AvgBigInt {
                 input,
                 groups,
-                field,
+                expr,
             },
         })
     }
@@ -2090,13 +2101,13 @@ fn evaluate_node_boundary(
                     input,
                     groups,
                     expr,
-                } => (input, groups, None, Some(expr)),
-                Node::SumDecimal {
-                    input,
-                    groups,
-                    field,
                 }
                 | Node::AvgBigInt {
+                    input,
+                    groups,
+                    expr,
+                } => (input, groups, None, Some(expr)),
+                Node::SumDecimal {
                     input,
                     groups,
                     field,
