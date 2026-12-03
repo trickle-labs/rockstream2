@@ -514,7 +514,7 @@ fn join_count_accepts_decimal_payload_and_counts_only_nonnull_values() {
 }
 
 #[test]
-fn narrow_integer_join_references_are_rejected() {
+fn narrow_integer_join_references_bind_without_coercion() {
     for ty in [LogicalType::SmallInt, LogicalType::Integer] {
         let s = Schema::new(vec![
             Field {
@@ -542,11 +542,7 @@ fn narrow_integer_join_references_are_rejected() {
             "SELECT COUNT(a.n) FROM items a JOIN items b ON a.id = b.id",
             "SELECT a.n, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.n",
         ] {
-            assert_eq!(
-                bind_join(sql, &relations),
-                Err(BindError::Unsupported),
-                "{sql}"
-            );
+            assert!(bind_join(sql, &relations).is_ok(), "{sql}");
         }
         assert!(
             bind_join(

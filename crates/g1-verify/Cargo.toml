@@ -162,3 +162,7 @@ test = true
 [[example]]
 name = "join_sum_sql_postgres"
 test = true
+
+[[example]]
+name = "narrow_join_postgres"
+test = true
