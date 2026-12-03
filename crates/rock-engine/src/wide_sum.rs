@@ -145,6 +145,18 @@ impl Wide {
 mod tests {
     use super::Wide;
     #[test]
+    fn checked_compact_roundtrip_and_overflow() {
+        use arrow_buffer::i256;
+        for value in [i256::ZERO, i256::ONE, -i256::ONE, i256::MAX, -i256::MAX] {
+            assert_eq!(Wide::from_i256(value).unwrap().to_i256(), Some(value));
+        }
+        assert_eq!(Wide::from_i256(i256::MIN), None);
+        let term = Wide::product(i128::MAX, i128::MAX);
+        let overflow = term.add(term).unwrap().add(term).unwrap();
+        assert_eq!(overflow.to_i256(), None);
+    }
+
+    #[test]
     fn checked_i64_boundaries() {
         assert_eq!(Wide::ZERO.to_i64(), Some(0));
         assert_eq!(Wide::product(i64::MAX as i128, 1).to_i64(), Some(i64::MAX));

@@ -60,7 +60,7 @@ struct CompactSlotGroup {
 }
 struct CompactSlotChange {
     key: Key,
-    old: CompactSlotGroup,
+    old_present: bool,
     new: CompactSlotGroup,
 }
 
@@ -946,6 +946,10 @@ impl<'a> CountEngine<'a> {
             (state_rows, peak_rows, state_bytes),
             budget,
         )?;
+        // COUNT(*) bounds every committed group by M. Its non-NULL supports
+        // are subsets, and |SUM| <= M*(10^38-1) < 2^190. Prior committed
+        // compact sums therefore cannot be i256::MIN. Pair terms remain wide
+        // until the completed group and visible COUNT(*) have been validated.
         let (slot_groups, compact_slot_groups) = if self.compact_slots {
             let mut compact = Vec::new();
             budget.reserve(&mut compact, groups.len())?;
@@ -966,7 +970,7 @@ impl<'a> CountEngine<'a> {
                 };
                 compact.push(CompactSlotChange {
                     key: group.key,
-                    old: convert(group.old)?,
+                    old_present: group.old.total != i256::ZERO,
                     new: convert(group.new)?,
                 });
             }
@@ -1636,7 +1640,16 @@ impl<'a> CountEngine<'a> {
         }
         for group in compact_slot_groups {
             if group.new.total == 0 {
-                self.compact_slot_groups.remove(&group.key);
+                if group.old_present {
+                    self.compact_slot_groups
+                        .remove(&group.key)
+                        .expect("prepared compact group");
+                }
+            } else if group.old_present {
+                *self
+                    .compact_slot_groups
+                    .get_mut(&group.key)
+                    .expect("prepared compact group") = group.new;
             } else {
                 self.compact_slot_groups.insert(group.key, group.new);
             }
