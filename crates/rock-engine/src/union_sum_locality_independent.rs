@@ -436,6 +436,7 @@ fn ordered_run(
 ) -> [(usize, usize, usize, usize, u64); 3] {
     let (p, l, r) = ordered_fixture(compact, filtered);
     let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty(), "grouped Q(empty) must be empty");
     let right = |key| Row::new(&r, vec![Value::BigInt(key)]).unwrap();
     let left = |key, id, cents| {
         if filtered {
