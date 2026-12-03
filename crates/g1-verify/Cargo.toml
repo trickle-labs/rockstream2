@@ -134,3 +134,7 @@ test = true
 [[example]]
 name = "avg_where_postgres"
 test = true
+
+[[example]]
+name = "computed_key_postgres"
+test = true
