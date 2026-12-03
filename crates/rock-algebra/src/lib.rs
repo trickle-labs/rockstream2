@@ -410,7 +410,40 @@ impl Plan {
             }
             _ => &input,
         };
-        let source_input = matches!(input.node(), Node::Source(_))
+        let union_join = matches!(aggregate_input.node(), Node::InnerJoin { left, right, .. }
+            if matches!(left.node(), Node::UnionAll { .. }) && positional_source(right));
+        if union_join {
+            let Node::InnerJoin { left, right, .. } = aggregate_input.node() else {
+                unreachable!()
+            };
+            let Node::UnionAll {
+                left: first,
+                right: second,
+            } = left.node()
+            else {
+                unreachable!()
+            };
+            fn role_source(mut role: &Plan) -> Option<RelationId> {
+                for _ in 0..128 {
+                    match role.node() {
+                        Node::Source(id) => return Some(*id),
+                        Node::Filter { input, .. } | Node::Project { input, .. } => role = input,
+                        _ => return None,
+                    }
+                }
+                None
+            }
+            let [Some(a), Some(b), Some(c)] =
+                [role_source(first), role_source(second), role_source(right)]
+            else {
+                return Err(PlanError::WrongExpressionType);
+            };
+            if a != b && a != c && b != c {
+                return Err(PlanError::WrongExpressionType);
+            }
+        }
+        let source_input = union_join
+            || matches!(input.node(), Node::Source(_))
             || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
             || matches!(aggregate_input.node(), Node::InnerJoin { left, right, .. }
                 if matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b));
@@ -419,6 +452,20 @@ impl Plan {
         }
         if slots.len() > MAX_ITEMS {
             return Err(PlanError::ResourceLimit);
+        }
+        if union_join
+            && slots.iter().any(|slot| {
+                !matches!(
+                    slot,
+                    AggregateSlot::CountStar { .. }
+                        | AggregateSlot::Count { .. }
+                        | AggregateSlot::CountExpr { .. }
+                        | AggregateSlot::SumInteger { .. }
+                        | AggregateSlot::SumDecimal { .. }
+                )
+            })
+        {
+            return Err(PlanError::WrongExpressionType);
         }
         if input.depth >= 128 || groups.len() > MAX_ITEMS || input.schema.fields().len() > MAX_ITEMS
         {
@@ -451,67 +498,70 @@ impl Plan {
                 }
             }
         }
-        let (mut retained, mut output_names) = (0usize, 0usize);
-        let mut forest_nodes = 0usize;
-        retained = retained
-            .checked_add(
-                input
-                    .schema
-                    .allocated_bytes()
-                    .ok_or(PlanError::ResourceLimit)?,
-            )
-            .ok_or(PlanError::ResourceLimit)?;
-        retained = retained
-            .checked_add(std::mem::size_of::<Plan>())
-            .ok_or(PlanError::ResourceLimit)?;
-        if let Node::Filter {
-            input: source,
-            predicate,
-        } = input.node()
-        {
-            retained = retained
-                .checked_add(std::mem::size_of::<Plan>())
-                .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
-                .and_then(|n| n.checked_add(predicate_backing(predicate, 0, &mut forest_nodes)?))
-                .ok_or(PlanError::ResourceLimit)?;
-        }
-        if let Node::InnerJoin { left, right, keys } = aggregate_input.node() {
-            retained = retained
-                .checked_add(2 * std::mem::size_of::<Plan>())
-                .and_then(|n| n.checked_add(left.schema.allocated_bytes()?))
-                .and_then(|n| n.checked_add(right.schema.allocated_bytes()?))
-                .and_then(|n| {
-                    n.checked_add(
+        fn retained_input(
+            plan: &Plan,
+            depth: usize,
+            forest: &mut usize,
+            sources: &mut [Option<RelationId>; 2],
+        ) -> Option<usize> {
+            if depth >= 128 {
+                return None;
+            }
+            let mut bytes =
+                std::mem::size_of::<Plan>().checked_add(plan.schema.allocated_bytes()?)?;
+            match plan.node() {
+                Node::Source(id) => {
+                    if !sources.contains(&Some(*id)) {
+                        let empty = sources.iter_mut().find(|item| item.is_none())?;
+                        *empty = Some(*id);
+                    }
+                }
+                Node::Filter { input, predicate } => {
+                    bytes = bytes.checked_add(predicate_backing(predicate, 0, forest)?)?;
+                    bytes =
+                        bytes.checked_add(retained_input(input, depth + 1, forest, sources)?)?;
+                }
+                Node::Project { input, expressions } => {
+                    bytes = bytes.checked_add(
+                        expressions
+                            .capacity()
+                            .checked_mul(std::mem::size_of::<Projection>())?,
+                    )?;
+                    for expression in expressions {
+                        bytes = bytes.checked_add(expression.name.capacity())?;
+                        if !matches!(expression.expr, Expr::Column(_)) {
+                            bytes = bytes.checked_add(predicate_backing(
+                                &expression.expr,
+                                0,
+                                forest,
+                            )?)?;
+                        }
+                    }
+                    bytes =
+                        bytes.checked_add(retained_input(input, depth + 1, forest, sources)?)?;
+                }
+                Node::InnerJoin { left, right, keys } => {
+                    bytes = bytes.checked_add(
                         keys.capacity()
                             .checked_mul(std::mem::size_of::<(FieldId, FieldId)>())?,
-                    )
-                })
-                .ok_or(PlanError::ResourceLimit)?;
-            for role in [left.as_ref(), right.as_ref()] {
-                if let Node::Project {
-                    input: source,
-                    expressions,
-                } = role.node()
-                {
-                    retained = retained
-                        .checked_add(std::mem::size_of::<Plan>())
-                        .and_then(|n| n.checked_add(source.schema.allocated_bytes()?))
-                        .and_then(|n| {
-                            n.checked_add(
-                                expressions
-                                    .capacity()
-                                    .checked_mul(std::mem::size_of::<Projection>())?,
-                            )
-                        })
-                        .and_then(|n| {
-                            expressions
-                                .iter()
-                                .try_fold(n, |n, p| n.checked_add(p.name.capacity()))
-                        })
-                        .ok_or(PlanError::ResourceLimit)?;
+                    )?;
+                    bytes = bytes.checked_add(retained_input(left, depth + 1, forest, sources)?)?;
+                    bytes =
+                        bytes.checked_add(retained_input(right, depth + 1, forest, sources)?)?;
                 }
+                Node::UnionAll { left, right } => {
+                    bytes = bytes.checked_add(retained_input(left, depth + 1, forest, sources)?)?;
+                    bytes =
+                        bytes.checked_add(retained_input(right, depth + 1, forest, sources)?)?;
+                }
+                _ => return None,
             }
+            Some(bytes)
         }
+        let mut forest_nodes = 0usize;
+        let mut retained = retained_input(&input, 0, &mut forest_nodes, &mut [None; 2])
+            .ok_or(PlanError::ResourceLimit)?;
+        let mut output_names = 0usize;
         retained = retained
             .checked_add(
                 groups
@@ -2308,17 +2358,17 @@ fn evaluate_joined_ordered(
             )?;
         }
     }
-    if !matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b)
+    if let Node::UnionAll {
+        left: first,
+        right: second,
+    } = left.node()
     {
-        return Err(EvaluationError::UnsupportedPlan);
-    }
-    // Validate both physical inputs before evaluating either positional role.
-    if matches!(left.node(), Node::Project { .. }) || matches!(right.node(), Node::Project { .. }) {
-        for role in [left.as_ref(), right.as_ref()] {
-            let source = match role.node() {
-                Node::Source(_) => role,
-                Node::Project { input, .. } => input.as_ref(),
-                _ => unreachable!("validated positional role"),
+        let mut seen = [None; 2];
+        let mut len = 0;
+        for role in [first.as_ref(), second.as_ref(), right.as_ref()] {
+            let source = linear_source(role, budget)?.ok_or(EvaluationError::UnsupportedPlan)?;
+            let Node::Source(id) = source.node() else {
+                unreachable!()
             };
             budget.work(
                 source
@@ -2332,11 +2382,52 @@ fn evaluate_joined_ordered(
                 .schema()
                 .fields()
                 .iter()
-                .any(|field| field.data_type == LogicalType::Numeric)
+                .any(|f| f.data_type == LogicalType::Numeric)
             {
                 return Err(EvaluationError::UnsupportedPlan);
             }
-            drop(evaluate_node(source, sources, budget, depth + 1)?);
+            if !seen[..len].contains(&Some(*id)) {
+                if len == seen.len() {
+                    return Err(EvaluationError::UnsupportedPlan);
+                }
+                drop(evaluate_node(source, sources, budget, depth + 1)?);
+                seen[len] = Some(*id);
+                len += 1;
+            }
+        }
+    } else {
+        if !matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b)
+        {
+            return Err(EvaluationError::UnsupportedPlan);
+        }
+        // Validate both physical inputs before evaluating either positional role.
+        if matches!(left.node(), Node::Project { .. })
+            || matches!(right.node(), Node::Project { .. })
+        {
+            for role in [left.as_ref(), right.as_ref()] {
+                let source = match role.node() {
+                    Node::Source(_) => role,
+                    Node::Project { input, .. } => input.as_ref(),
+                    _ => unreachable!("validated positional role"),
+                };
+                budget.work(
+                    source
+                        .schema()
+                        .fields()
+                        .len()
+                        .checked_add(1)
+                        .ok_or(EvaluationError::WorkLimit)?,
+                )?;
+                if source
+                    .schema()
+                    .fields()
+                    .iter()
+                    .any(|field| field.data_type == LogicalType::Numeric)
+                {
+                    return Err(EvaluationError::UnsupportedPlan);
+                }
+                drop(evaluate_node(source, sources, budget, depth + 1)?);
+            }
         }
     }
     let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
@@ -2431,8 +2522,14 @@ fn evaluate_joined_ordered(
                     continue;
                 }
             }
-            let weight = i128::from(lw.to_i64().expect("validated source weight"))
-                * i128::from(rw.to_i64().expect("validated source weight"));
+            let small_weight = lw
+                .to_i64()
+                .zip(rw.to_i64())
+                .map(|(l, r)| i128::from(l) * i128::from(r));
+            let weight = match small_weight {
+                Some(weight) => NumericInteger::from(weight),
+                None => lw.mul(rw, budget)?.to_i256(budget)?,
+            };
             let value_at = |index: usize| {
                 if index < l.values().len() {
                     &l.values()[index]
@@ -2541,9 +2638,7 @@ fn evaluate_joined_ordered(
                 } else {
                     &mut state.2[i - 3].0
                 };
-                *count = count
-                    .checked_add(NumericInteger::from(weight))
-                    .ok_or(EvaluationError::Overflow)?;
+                *count = count.checked_add(weight).ok_or(EvaluationError::Overflow)?;
                 if matches!(
                     slot,
                     AggregateSlot::SumDecimal { .. }
@@ -2557,9 +2652,13 @@ fn evaluate_joined_ordered(
                         Some(Value::BigInt(v)) => i128::from(*v),
                         _ => unreachable!("validated sum argument"),
                     };
-                    let term = WideInteger::from_i128(coefficient)
-                        .checked_mul_i128(weight)
-                        .ok_or(EvaluationError::Overflow)?;
+                    let term = match small_weight {
+                        Some(weight) => {
+                            WideInteger::from_i128(coefficient).checked_mul_i128(weight)
+                        }
+                        None => WideInteger::from(weight).checked_mul_i128(coefficient),
+                    }
+                    .ok_or(EvaluationError::Overflow)?;
                     let sum = if i < 3 {
                         &mut state.1[i]
                     } else {
