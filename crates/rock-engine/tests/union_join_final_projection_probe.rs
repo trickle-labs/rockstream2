@@ -207,3 +207,147 @@ fn final_filter_computed_and_nested_projection_stay_fenced() {
         Err(Error::UnsupportedPlan)
     ));
 }
+
+#[test]
+fn projected_fixed_limits_preserve_both_sources_and_retry() {
+    use rock_engine::Error;
+    let s = Schema::new(vec![f(1), f(2)]).unwrap();
+    let r = Plan::source(RelationId(1), s.clone());
+    let other = Plan::source(RelationId(2), s.clone());
+    let u = Plan::union_all(projection(r.clone(), 10, 1), projection(other, 10, 1)).unwrap();
+    let j = Plan::inner_join(u, projection(r, 20, 1), vec![(FieldId(10), FieldId(20))]).unwrap();
+    let p = projection(j, 30, 10);
+    let row = |key, id| Row::new(&s, vec![Value::BigInt(key), Value::BigInt(id)]).unwrap();
+    let seed = row(1, 1);
+    let nr = row(2, 2);
+    let ns = row(2, 3);
+    let seed_r = vec![(seed.clone(), 1)];
+    let empty = vec![];
+    let change_r = vec![(seed.clone(), -1), (nr.clone(), 1)];
+    let change_s = vec![(ns.clone(), 1)];
+    let big_r: Vec<_> = (10..16).map(|x| (row(x, x), 1)).collect();
+    let big_s: Vec<_> = (10..16).map(|x| (row(x, x + 20), 1)).collect();
+    for kind in 0..3 {
+        let mut l = lim();
+        if kind == 0 {
+            l.output_rows = 1;
+        } else {
+            let trial = |n| {
+                let mut l = lim();
+                if kind == 1 {
+                    l.work = n
+                } else {
+                    l.bytes = n
+                };
+                let Ok(mut e) = UnionJoinEngine::new(&p, l) else {
+                    return false;
+                };
+                if e.apply_sources(
+                    Epoch(0),
+                    &[(RelationId(1), &seed_r), (RelationId(2), &empty)],
+                )
+                .is_err()
+                {
+                    return false;
+                };
+                e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &big_r), (RelationId(2), &big_s)],
+                )
+                .is_ok()
+            };
+            let mut high = if kind == 1 {
+                1_000_000_000
+            } else {
+                100_000_000
+            };
+            assert!(trial(high));
+            let mut low = 0;
+            while low + 1 < high {
+                let mid = low + (high - low) / 2;
+                if trial(mid) { high = mid } else { low = mid }
+            }
+            if kind == 1 {
+                l.work = low
+            } else {
+                l.bytes = low
+            };
+        }
+        let mut e = UnionJoinEngine::new(&p, l).unwrap();
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &seed_r), (RelationId(2), &empty)],
+        )
+        .unwrap();
+        let before = e.output().to_vec();
+        let (br, bs) = if kind == 0 {
+            (&change_r, &change_s)
+        } else {
+            (&big_r, &big_s)
+        };
+        assert_eq!(
+            e.apply_sources(Epoch(1), &[(RelationId(1), br), (RelationId(2), bs)]),
+            Err(match kind {
+                0 => Error::OutputLimit,
+                1 => Error::WorkLimit,
+                _ => Error::ByteLimit,
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(e.output(), before);
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[
+                    (RelationId(1), &vec![(br.last().unwrap().0.clone(), -1)]),
+                    (RelationId(2), &empty)
+                ]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[
+                    (RelationId(1), &empty),
+                    (RelationId(2), &vec![(bs[0].0.clone(), -1)])
+                ]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+        let remove = vec![(seed.clone(), -1)];
+        let delta = e
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)],
+            )
+            .unwrap()
+            .to_vec();
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].0, before[0].0);
+        assert_eq!(delta[0].1, -1);
+        let mut clean = UnionJoinEngine::new(&p, l).unwrap();
+        clean
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &seed_r), (RelationId(2), &empty)],
+            )
+            .unwrap();
+        assert_eq!(
+            clean
+                .apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &remove), (RelationId(2), &empty)]
+                )
+                .unwrap(),
+            delta
+        );
+        assert_eq!(
+            e.apply_sources(
+                Epoch(2),
+                &[(RelationId(1), &remove), (RelationId(2), &empty)]
+            ),
+            Err(Error::InvalidMultiplicity)
+        );
+    }
+}
