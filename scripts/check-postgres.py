@@ -1623,3 +1623,4 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-union-sum-independent
 subprocess.run(['python3', '-B', str(root / 'scripts/check-union-projection-independent.py')], cwd=root, check=True, env=os.environ)
 subprocess.run(['python3', '-B', str(root / 'scripts/check-standalone-union-project-sql.py')], cwd=root, check=True, env=os.environ)
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-union-sql-independent.py')], cwd=root, check=True, env=os.environ)
+subprocess.run(['python3', '-B', str(root / 'scripts/check-staged-union-count-sql-independent.py')], cwd=root, check=True, env=os.environ)

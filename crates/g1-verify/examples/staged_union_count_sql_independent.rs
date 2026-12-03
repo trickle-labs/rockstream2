@@ -1,4 +1,4 @@
-//! Expected-red original SQL filter over UNION feeding COUNT.
+//! Original SQL filter over UNION feeding COUNT.
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, Limits, UnionCountEngine};

@@ -135,6 +135,20 @@ fn bind_select(
                 return Err(BindError::Unsupported);
             }
             let qualifier = ident(&alias.name)?;
+            let filtered_count = selection.is_some()
+                && has_function(&projection)
+                && projection.iter().all(|item| {
+                    let expr = match item {
+                        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                            expr
+                        }
+                        _ => return false,
+                    };
+                    match unnest(expr) {
+                        SqlExpr::Function(function) => is_count_name(function).unwrap_or(false),
+                        _ => true,
+                    }
+                });
             let body = query_body(*subquery)?;
             let plan = match body {
                 SetExpr::Select(select) => {
@@ -148,7 +162,7 @@ fn bind_select(
                     bind_join_parts(inner, relations, true)?
                 }
                 union
-                    if (selection.is_none() || !has_function(&projection))
+                    if (selection.is_none() || !has_function(&projection) || filtered_count)
                         && (has_function(&projection) || groups.is_empty()) =>
                 {
                     bind_union(union, relations)?
