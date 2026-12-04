@@ -1,4 +1,6 @@
 //! Original joined ordered AVG SQL complete cuts and negative controls.
+#[path = "support/single_joined_integer_avg.rs"]
+mod single_joined_integer_avg;
 use rock_algebra::{ReferenceLimits, Sources, evaluate_avg_representations};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
@@ -151,7 +153,18 @@ fn cuts() -> Vec<String> {
     output
 }
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--sql") {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--single-scalar-sql") {
+        println!("{}", single_joined_integer_avg::SCALAR);
+    } else if args.iter().any(|arg| arg == "--single-sql") {
+        for sql in single_joined_integer_avg::SQL {
+            println!("{sql}");
+        }
+    } else if args.iter().any(|arg| arg == "--single") {
+        for row in single_joined_integer_avg::cuts() {
+            println!("{row}");
+        }
+    } else if args.iter().any(|arg| arg == "--sql") {
         for q in SQL {
             println!("{q}")
         }
