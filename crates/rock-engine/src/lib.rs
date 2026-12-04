@@ -1590,6 +1590,52 @@ mod tests {
     }
 
     #[test]
+    fn numeric_result_bytes_count_scale_distinct_rows_separately() {
+        use rock_core::{Field, LogicalType, NumericInteger, scaled_numeric::ScaledNumeric};
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        }])
+        .unwrap();
+        let row = |coefficient, scale| {
+            Row::new(
+                &schema,
+                vec![Value::Numeric(
+                    ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap(),
+                )],
+            )
+            .unwrap()
+        };
+        let first = row(10, 1);
+        let second = row(100, 2);
+        assert_eq!(first, second);
+        let entries = vec![Entry {
+            row: first.clone(),
+            count: 1,
+        }];
+        let changes = [Change {
+            row: second.clone(),
+            weight: 1,
+        }];
+        let current_bytes = first.allocated_bytes().unwrap();
+        let mut budget = Budget {
+            remaining_bytes: usize::MAX,
+            remaining_work: usize::MAX,
+        };
+
+        assert_eq!(
+            resulting_bytes(&entries, current_bytes, &changes, true, &mut budget).unwrap(),
+            current_bytes + second.allocated_bytes().unwrap()
+        );
+        assert_eq!(
+            resulting_bytes(&entries, current_bytes, &changes, false, &mut budget).unwrap(),
+            current_bytes
+        );
+    }
+
+    #[test]
     fn wide_value_and_row_copy_admit_backing_before_clone() {
         use rock_core::{Field, LogicalType, scaled_numeric::ScaledNumeric};
         let mut limbs = vec![0; 112];
