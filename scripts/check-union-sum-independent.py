@@ -38,13 +38,15 @@ Q2_SQL = [
     'SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.other GROUP BY u.k',
     'SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>1) u JOIN r t ON u.k=t.k GROUP BY u.k',
     'SELECT u.k, COUNT(u.amount) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k GROUP BY u.k',
+    'SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k WHERE u.x>0 GROUP BY u.k',
+    'SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k WHERE u.x>1 GROUP BY u.k',
 ]
 Q2_EXPECTED = [
-    '0||||',
-    '1|1:2:4.00||1:1:2.00|1:2:4.00',
-    '2|1:0:6.00||1:0:6.00|1:2:6.00',
-    '3|1:3:12.00||1:3:12.00|1:3:12.00',
-    '4||||',
+    '0||||||',
+    '1|1:2:4.00||1:1:2.00|1:2:4.00|1:2:4.00|',
+    '2|1:0:6.00||1:0:6.00|1:2:6.00||',
+    '3|1:3:12.00||1:3:12.00|1:3:12.00||',
+    '4||||||',
 ]
 def q2_bag(query):
     return "COALESCE((SELECT string_agg(k::text||':'||n::text||':'||total::text,',' ORDER BY k) FROM (" + query + ") q),'')"
@@ -62,6 +64,7 @@ q2_cargo=['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--exa
 assert subprocess.run(q2_cargo+['--','--sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()==Q2_SQL
 q2_engine=subprocess.run(q2_cargo,cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert q2_engine==Q2_EXPECTED,(q2_engine,Q2_EXPECTED)
+assert Q2_EXPECTED[1].split('|')[5:] == ['1:2:4.00', '']
 q2_pg=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(q2_commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert q2_pg==Q2_EXPECTED,q2_pg
 print('Q2 ordered UNION join original SQL, PostgreSQL cuts and wrong key/branch/argument controls passed')

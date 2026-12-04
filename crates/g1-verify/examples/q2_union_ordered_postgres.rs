@@ -7,11 +7,13 @@ use rock_core::{
 use rock_engine::{Error, JoinCountEngine, Limits};
 use rock_sql::{Relation, bind_join};
 use std::collections::BTreeMap;
-const SQL: [&str; 4] = [
+const SQL: [&str; 6] = [
     "SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k GROUP BY u.k",
     "SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.other GROUP BY u.k",
     "SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>1) u JOIN r t ON u.k=t.k GROUP BY u.k",
     "SELECT u.k, COUNT(u.amount) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k GROUP BY u.k",
+    "SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k WHERE u.x>0 GROUP BY u.k",
+    "SELECT u.k, COUNT(u.x+1) AS n, SUM(u.amount) AS total FROM (SELECT k,x,amount FROM s WHERE enabled UNION ALL SELECT k,x,amount FROM s WHERE x>0) u JOIN r t ON u.k=t.k WHERE u.x>1 GROUP BY u.k",
 ];
 fn sources(p: &Plan, out: &mut Vec<RelationId>) {
     match p.node() {
@@ -231,11 +233,11 @@ mod tests {
         assert_eq!(
             super::cuts(),
             [
-                "0||||",
-                "1|1:2:4.00||1:1:2.00|1:2:4.00",
-                "2|1:0:6.00||1:0:6.00|1:2:6.00",
-                "3|1:3:12.00||1:3:12.00|1:3:12.00",
-                "4||||"
+                "0||||||",
+                "1|1:2:4.00||1:1:2.00|1:2:4.00|1:2:4.00|",
+                "2|1:0:6.00||1:0:6.00|1:2:6.00||",
+                "3|1:3:12.00||1:3:12.00|1:3:12.00||",
+                "4||||||"
             ]
         );
     }
