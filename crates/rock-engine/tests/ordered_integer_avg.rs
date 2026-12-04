@@ -354,3 +354,240 @@ fn late_output_rejection_and_retry_preserve_both_inputs() {
     );
     assert_eq!(actual[0].1, 1);
 }
+
+#[test]
+fn malformed_source_precedes_matched_predicate_and_unmatched_errors_are_masked() {
+    use rock_algebra::Expr;
+    let l = Schema::new(vec![f(1, LogicalType::BigInt), f(2, LogicalType::BigInt)]).unwrap();
+    let r = Schema::new(vec![f(3, LogicalType::BigInt), f(4, LogicalType::Integer)]).unwrap();
+    let j = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let lit = |v| Expr::Literal {
+        value: Value::BigInt(v),
+        data_type: LogicalType::BigInt,
+    };
+    let filter = Plan::filter(
+        j,
+        Expr::Greater(
+            Box::new(Expr::Add(
+                Box::new(Expr::Column(FieldId(2))),
+                Box::new(lit(1)),
+            )),
+            Box::new(lit(0)),
+        ),
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        filter,
+        vec![],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(4),
+                id: FieldId(5),
+                name: "n".into(),
+            },
+            AggregateSlot::AvgInteger {
+                field: FieldId(4),
+                id: FieldId(6),
+                name: "avg".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let left = |k, v| Row::new(&l, vec![Value::BigInt(k), Value::BigInt(v)]).unwrap();
+    let right = |k| Row::new(&r, vec![Value::BigInt(k), Value::Integer(9)]).unwrap();
+    let wrong = Schema::new(vec![f(3, LogicalType::BigInt), f(4, LogicalType::Boolean)]).unwrap();
+    let malformed = Row::new(&wrong, vec![Value::BigInt(3), Value::Boolean(true)]).unwrap();
+    let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    let seed = vec![(right(1), 1)];
+    assert!(e.apply(Epoch(0), &vec![], &seed).unwrap().is_empty());
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    let matched = left(1, i64::MAX);
+    assert!(matches!(
+        e.apply(Epoch(1), &vec![(matched.clone(), 1)], &vec![(malformed, 1)])
+            .err(),
+        Some(Error::InvalidRow(_))
+    ));
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(matched.clone(), 1)], &vec![])
+            .err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(matched, -1)], &vec![]).err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    let masked = left(2, i64::MAX);
+    assert!(
+        e.apply(Epoch(1), &vec![(masked.clone(), 1)], &vec![])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![], &vec![(right(2), 1)]).err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(
+        e.apply(Epoch(2), &vec![], &vec![(right(2), -1)]).err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    let good = left(2, 4);
+    let out = e
+        .apply(
+            Epoch(2),
+            &vec![(masked, -1), (good.clone(), 1)],
+            &vec![(right(2), 1)],
+        )
+        .unwrap();
+    assert!(out.iter().any(|(r,w)|w==1 && matches!(r.values(),[Value::BigInt(1),Value::Numeric(v)] if v.to_string()=="9.0000000000000000" && v.scale()==16)));
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([
+            (RelationId(1), vec![(good, 1)]),
+            (RelationId(2), vec![(right(1), 1), (right(2), 1)]),
+        ]),
+        refs(),
+    )
+    .unwrap();
+    assert!(
+        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(1),Value::Numeric(v)] if v.to_string()=="9.0000000000000000" && v.scale()==16)
+    );
+}
+
+#[test]
+fn calibrated_work_and_byte_exhaustion_preserve_both_inputs() {
+    let l = Schema::new(vec![f(1, LogicalType::BigInt)]).unwrap();
+    let r = Schema::new(vec![f(2, LogicalType::BigInt), f(3, LogicalType::Integer)]).unwrap();
+    let j = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(2))],
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        j,
+        vec![FieldId(1)],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(3),
+                id: FieldId(4),
+                name: "n".into(),
+            },
+            AggregateSlot::AvgInteger {
+                field: FieldId(3),
+                id: FieldId(5),
+                name: "avg".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let left = |k| Row::new(&l, vec![Value::BigInt(k)]).unwrap();
+    let right = |k| Row::new(&r, vec![Value::BigInt(k), Value::Integer(1)]).unwrap();
+    let seed_l = vec![(left(1), 1)];
+    let seed_r = vec![(right(1), 1)];
+    let many_l = (2..12).map(|k| (left(k), 1)).collect::<Vec<_>>();
+    let many_r = (2..12).map(|k| (right(k), 1)).collect::<Vec<_>>();
+    for work in [true, false] {
+        let trial = |n| {
+            let mut lim = limits();
+            if work {
+                lim.work = n
+            } else {
+                lim.bytes = n
+            }
+            let Ok(mut e) = JoinAvgEngine::new(&p, lim) else {
+                return false;
+            };
+            e.apply(Epoch(0), &seed_l, &seed_r).is_ok()
+                && e.apply(Epoch(1), &many_l, &many_r).is_ok()
+        };
+        let (mut low, mut high) = (0, if work { 2_000_000_000 } else { 200_000_000 });
+        assert!(trial(high));
+        while low + 1 < high {
+            let m = low + (high - low) / 2;
+            if trial(m) { high = m } else { low = m }
+        }
+        let mut lim = limits();
+        if work {
+            lim.work = low
+        } else {
+            lim.bytes = low
+        };
+        let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+        let mut clean = JoinAvgEngine::new(&p, lim).unwrap();
+        for x in [&mut e, &mut clean] {
+            x.apply(Epoch(0), &seed_l, &seed_r).unwrap();
+        }
+        let before = e
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            e.apply(Epoch(1), &many_l, &many_r).err(),
+            Some(if work {
+                Error::WorkLimit
+            } else {
+                Error::ByteLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(
+            e.output()
+                .iter()
+                .map(|(r, w)| (r.to_owned(), w))
+                .collect::<Vec<_>>(),
+            before
+        );
+        for k in [2, 11] {
+            assert_eq!(
+                e.apply(Epoch(1), &vec![(left(k), -1)], &vec![]).err(),
+                Some(Error::InvalidMultiplicity)
+            );
+            assert_eq!(
+                e.apply(Epoch(1), &vec![], &vec![(right(k), -1)]).err(),
+                Some(Error::InvalidMultiplicity)
+            );
+        }
+        let dl = vec![(left(1), -1)];
+        let dr = vec![(right(1), -1)];
+        let actual = e
+            .apply(Epoch(1), &dl, &dr)
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        let expected = clean
+            .apply(Epoch(1), &dl, &dr)
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].1, -1);
+        assert!(
+            matches!(actual[0].0.values(),[Value::BigInt(1),Value::BigInt(1),Value::Numeric(v)] if v.to_string()=="1.00000000000000000000" && v.scale()==20)
+        );
+        eprintln!(
+            "{} fail={low}, success={high}; stage not determined",
+            if work { "work" } else { "bytes" }
+        );
+    }
+}
