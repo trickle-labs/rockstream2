@@ -59,6 +59,8 @@ fn main() {
         "SELECT COUNT(amount) AS n FROM orders GROUP BY region",
         "SELECT region AS r, COUNT(*) AS n FROM orders WHERE amount > 0 GROUP BY region",
         "SELECT COUNT(other) AS n FROM orders",
+        "SELECT COUNT(region) AS n FROM orders",
+        "SELECT region AS r, COUNT(region) AS n FROM orders GROUP BY region",
     ];
     for (cut, rows) in cuts.into_iter().enumerate() {
         for (index, sql) in queries.iter().enumerate() {
