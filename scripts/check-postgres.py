@@ -1683,3 +1683,6 @@ staged_avg_engine = subprocess.run(staged_avg_cargo,cwd=root,env=os.environ,text
 staged_avg_expected = [('error|Overflow' if line == 'error|22003' else line) for line in staged_avg['EXPECTED'][:-1]]
 assert staged_avg_engine == staged_avg_expected, (staged_avg_engine, staged_avg_expected)
 print('Typed staged AVG cuts and overflow match independent PostgreSQL SQL')
+staged_avg_bound = subprocess.run(staged_avg_cargo+['--','--bound'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert staged_avg_bound == staged_avg_expected, (staged_avg_bound, staged_avg_expected)
+print('SQL-bound staged AVG cuts and overflow match independent PostgreSQL SQL')

@@ -4,6 +4,7 @@ use rock_algebra::{
 };
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{AvgChanges, AvgRow, Error, JoinAvgEngine, Limits};
+use rock_sql::{Relation, bind_join};
 use std::collections::BTreeMap;
 const SQL: [&str; 3] = [
     "SELECT p.region,COUNT(p.n) AS n,AVG(p.v) AS value FROM (SELECT l.region,r.v,r.n FROM l JOIN r ON l.k=r.k WHERE r.enabled) p WHERE p.v+1>0 GROUP BY p.region",
@@ -143,13 +144,29 @@ fn render(v: &[Value], weight: i64) -> String {
     };
     format!("{region}:{n}:{avg}")
 }
-fn cuts() -> Vec<String> {
+fn cuts(bound: bool) -> Vec<String> {
     let (l, r) = schemas();
-    let plans = [
-        plan(&l, &r, false, false),
-        plan(&l, &r, true, false),
-        plan(&l, &r, false, true),
-    ];
+    let plans = if bound {
+        let relations = [
+            Relation {
+                name: "l",
+                id: RelationId(1),
+                schema: &l,
+            },
+            Relation {
+                name: "r",
+                id: RelationId(2),
+                schema: &r,
+            },
+        ];
+        SQL.map(|sql| bind_join(sql, &relations).unwrap())
+    } else {
+        [
+            plan(&l, &r, false, false),
+            plan(&l, &r, true, false),
+            plan(&l, &r, false, true),
+        ]
+    };
     let left = |region| {
         Row::new(
             &l,
@@ -305,7 +322,8 @@ fn main() {
             println!("{sql}")
         }
     } else {
-        for line in cuts() {
+        let bound = std::env::args().any(|arg| arg == "--bound");
+        for line in cuts(bound) {
             println!("{line}")
         }
     }
@@ -315,7 +333,7 @@ mod tests {
     #[test]
     fn independent_raw_cuts() {
         assert_eq!(
-            super::cuts(),
+            super::cuts(false),
             [
                 "0|||",
                 "1|10:1:1.00000000000000000000:20||10:1:9.0000000000000000:16",
@@ -326,5 +344,9 @@ mod tests {
                 "5|||"
             ]
         );
+    }
+    #[test]
+    fn sql_bound_cuts_match_typed_and_raw() {
+        assert_eq!(super::cuts(true), super::cuts(false));
     }
 }
