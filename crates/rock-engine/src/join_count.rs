@@ -65,6 +65,9 @@ impl<'a> JoinCountEngine<'a> {
             Node::AvgDecimal { input, .. } if allow_avg => input,
             _ => return Err(Error::UnsupportedPlan),
         };
+        let composed_ordered = matches!(count_plan.node(), Node::OrderedAggregates { .. })
+            && (matches!(input.node(), Node::Project { .. })
+                || matches!(input.node(), Node::Filter { input, .. } if !matches!(input.node(), Node::InnerJoin { .. })));
         if matches!(
             count_plan.node(),
             Node::CountSumDecimal { .. }
@@ -72,7 +75,8 @@ impl<'a> JoinCountEngine<'a> {
                 | Node::SumDecimal { .. }
                 | Node::SumBigInt { .. }
                 | Node::AvgDecimal { .. }
-        ) && !matches!(input.node(), Node::InnerJoin { .. })
+        ) && !composed_ordered
+            && !matches!(input.node(), Node::InnerJoin { .. })
             && !(matches!(
                 count_plan.node(),
                 Node::SumDecimal { .. } | Node::OrderedAggregates { .. }
@@ -83,7 +87,8 @@ impl<'a> JoinCountEngine<'a> {
         if matches!(
             count_plan.node(),
             Node::OrderedAggregates { has_avg: true, .. }
-        ) && !matches!(input.node(), Node::InnerJoin { .. })
+        ) && !composed_ordered
+            && !matches!(input.node(), Node::InnerJoin { .. })
             && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))
         {
             return Err(Error::UnsupportedPlan);

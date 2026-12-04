@@ -120,6 +120,19 @@ fn joined_decimal_sum_exceeds_i256_and_cancels_exactly() {
         )],
     )
     .unwrap();
+    let alternating = (0..20)
+        .map(|i| make_r(i, if i % 2 == 0 { -max } else { max }))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        canonical(&alternating),
+        (0..20)
+            .map(|i| (i, if i % 2 == 0 { -max } else { max }))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        eval(&alternating, limits),
+        Ok(std::collections::BTreeMap::from([(expected.clone(), 1)]))
+    );
     assert_eq!(
         eval(&negative_first, limits),
         Ok(std::collections::BTreeMap::from([(expected.clone(), 1)]))
