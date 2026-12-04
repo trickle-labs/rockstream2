@@ -558,7 +558,7 @@ fn calibrated_stage_work_and_bytes_reject_and_retry() {
 #[test]
 fn staged_mixed_integer_and_decimal_slots_share_one_group() {
     use rock_core::decimal::{Decimal, DecimalType};
-    let d = DecimalType::new(8, 0).unwrap();
+    let d = DecimalType::new(8, 2).unwrap();
     let l = Schema::new(vec![f(1, LogicalType::BigInt), f(2, LogicalType::Boolean)]).unwrap();
     let r = Schema::new(vec![
         f(3, LogicalType::BigInt),
@@ -641,13 +641,45 @@ fn staged_mixed_integer_and_decimal_slots_share_one_group() {
         Row::new(&r, vec![Value::BigInt(1), Value::BigInt(value), decimal]).unwrap()
     };
     let rv = vec![
-        (row(3, Value::Decimal(Decimal::new(d, 4).unwrap())), 1),
+        (row(3, Value::Decimal(Decimal::new(d, 400).unwrap())), 1),
         (row(3, Value::Null), 1),
     ];
+    use rock_engine::{AvgChanges, AvgRow};
+    use std::collections::BTreeMap;
+    let add = |bag: &mut BTreeMap<AvgRow, i64>, changes: AvgChanges<'_>| {
+        for (row, weight) in changes.iter() {
+            *bag.entry(row.to_owned()).or_default() += weight;
+        }
+        bag.retain(|_, w| *w != 0);
+    };
     let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    add(&mut observed, e.output());
+    assert_eq!(observed.len(), 1);
+    assert!(
+        matches!(observed.first_key_value().unwrap(),(r,1) if matches!(r.values(),[Value::BigInt(0),Value::BigInt(0),Value::Null,Value::Null,Value::Null,Value::Null]))
+    );
+    let initial_reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+        ReferenceLimits {
+            rows: 1000,
+            bytes: 200_000_000,
+            work: 2_000_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(initial_reference.len(), 1);
+    assert!(
+        matches!(initial_reference.first_key_value().unwrap(),(r,1) if matches!(r.values(),[Value::BigInt(0),Value::BigInt(0),Value::Null,Value::Null,Value::Null,Value::Null]))
+    );
     let out = e.apply(Epoch(0), &lv, &rv).unwrap();
-    let check = |row: &[Value]| matches!(row,[Value::BigInt(4),Value::BigInt(4),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="12" && sd.to_string()=="8" && ai.to_string()=="3.0000000000000000" && ai.scale()==16 && ad.to_string()=="4.0000000000000000" && ad.scale()==16);
-    assert!(out.iter().any(|(r, w)| w == 1 && check(r.values())));
+    assert_eq!(out.len(), 2);
+    add(&mut observed, out);
+    assert_eq!(observed.len(), 1);
+    let check = |row: &[Value]| matches!(row,[Value::BigInt(4),Value::BigInt(4),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="12" && sd.to_string()=="8.00" && sd.scale()==2 && ai.to_string()=="3.0000000000000000" && ai.scale()==16 && ad.to_string()=="4.0000000000000000" && ad.scale()==16);
+    assert_eq!(*observed.first_key_value().unwrap().1, 1);
+    assert!(check(observed.first_key_value().unwrap().0.values()));
     let reference = evaluate_avg_representations(
         &p,
         &Sources::from([(RelationId(1), lv.clone()), (RelationId(2), rv.clone())]),
@@ -658,6 +690,7 @@ fn staged_mixed_integer_and_decimal_slots_share_one_group() {
         },
     )
     .unwrap();
+    assert_eq!(reference.len(), 1);
     assert!(check(reference.first_key_value().unwrap().0.values()));
     let before = e
         .output()
@@ -686,7 +719,12 @@ fn staged_mixed_integer_and_decimal_slots_share_one_group() {
     let out = e
         .apply(Epoch(1), &vec![], &vec![(replacement.clone(), 1)])
         .unwrap();
-    assert!(out.iter().any(|(r,w)| w==1 && matches!(r.values(),[Value::BigInt(6),Value::BigInt(6),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="16" && sd.to_string()=="8" && ai.to_string()=="2.6666666666666667" && ai.scale()==16 && ad.to_string()=="4.0000000000000000" && ad.scale()==16)));
+    assert_eq!(out.len(), 2);
+    add(&mut observed, out);
+    assert_eq!(observed.len(), 1);
+    let check_retry = |row: &[Value]| matches!(row,[Value::BigInt(6),Value::BigInt(6),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="16" && sd.to_string()=="8.00" && sd.scale()==2 && ai.to_string()=="2.6666666666666667" && ai.scale()==16 && ad.to_string()=="4.0000000000000000" && ad.scale()==16);
+    assert_eq!(*observed.first_key_value().unwrap().1, 1);
+    assert!(check_retry(observed.first_key_value().unwrap().0.values()));
     let mut current = rv;
     current.push((replacement, 1));
     let reference = evaluate_avg_representations(
@@ -699,7 +737,171 @@ fn staged_mixed_integer_and_decimal_slots_share_one_group() {
         },
     )
     .unwrap();
+    assert_eq!(reference.len(), 1);
+    assert!(check_retry(reference.first_key_value().unwrap().0.values()));
+}
+
+#[test]
+fn false_filter_masks_overflowing_projection_until_exposed_and_retried() {
+    let (base, l, r) = plan();
+    let rock_algebra::Node::OrderedAggregates {
+        input,
+        groups,
+        slots,
+        ..
+    } = base.node()
+    else {
+        panic!()
+    };
+    let rock_algebra::Node::Filter {
+        input: project,
+        predicate,
+    } = input.node()
+    else {
+        panic!()
+    };
+    let rock_algebra::Node::Project {
+        input: first,
+        expressions,
+    } = project.node()
+    else {
+        panic!()
+    };
+    let mut exprs = expressions.clone();
+    exprs[1].expr = Expr::Add(Box::new(Expr::Column(FieldId(6))), Box::new(lit(1)));
+    let computed = Plan::project(first.as_ref().clone(), exprs).unwrap();
+    let filtered = Plan::filter(computed, predicate.clone()).unwrap();
+    let p = Plan::ordered_aggregates(filtered, groups.clone(), slots.clone()).unwrap();
+    let left = |enabled| {
+        Row::new(
+            &l,
+            vec![
+                Value::BigInt(1),
+                Value::BigInt(10),
+                Value::Boolean(enabled),
+                Value::BigInt(1),
+            ],
+        )
+        .unwrap()
+    };
+    let right = |value| {
+        Row::new(
+            &r,
+            vec![Value::BigInt(1), Value::BigInt(value), Value::Null],
+        )
+        .unwrap()
+    };
+    let (disabled, enabled, bad) = (left(false), left(true), right(i64::MAX));
+    let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty());
     assert!(
-        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(6),Value::BigInt(6),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="16" && sd.to_string()=="8" && ai.to_string()=="2.6666666666666667" && ad.to_string()=="4.0000000000000000")
+        e.apply(
+            Epoch(0),
+            &vec![(disabled.clone(), 1)],
+            &vec![(bad.clone(), 1)]
+        )
+        .unwrap()
+        .is_empty()
     );
+    assert_eq!(
+        e.apply(
+            Epoch(1),
+            &vec![(disabled.clone(), -1), (enabled.clone(), 1)],
+            &vec![]
+        )
+        .err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert!(e.output().is_empty());
+    assert_eq!(
+        e.apply(Epoch(1), &vec![(enabled.clone(), -1)], &vec![])
+            .err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    let good = right(1);
+    let out = e
+        .apply(
+            Epoch(1),
+            &vec![(disabled, -1), (enabled.clone(), 1)],
+            &vec![(bad, -1), (good.clone(), 1)],
+        )
+        .unwrap();
+    assert!(out.iter().any(|(r,w)|w==1 && matches!(r.values(),[Value::BigInt(10),Value::BigInt(0),Value::Numeric(v)] if v.to_string()=="2.0000000000000000" && v.scale()==16)));
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([
+            (RelationId(1), vec![(enabled, 1)]),
+            (RelationId(2), vec![(good, 1)]),
+        ]),
+        ReferenceLimits {
+            rows: 1000,
+            bytes: 200_000_000,
+            work: 2_000_000_000,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(10),Value::BigInt(0),Value::Numeric(v)] if v.to_string()=="2.0000000000000000"&&v.scale()==16)
+    );
+}
+#[test]
+fn staged_count_star_overflow_is_atomic_and_retryable() {
+    let (base, l, r) = plan();
+    let rock_algebra::Node::OrderedAggregates { input, groups, .. } = base.node() else {
+        panic!()
+    };
+    let p = Plan::ordered_aggregates(
+        input.as_ref().clone(),
+        groups.clone(),
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(13),
+                name: "count".into(),
+            },
+            AggregateSlot::AvgInteger {
+                field: FieldId(11),
+                id: FieldId(14),
+                name: "avg".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let left = Row::new(
+        &l,
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(10),
+            Value::Boolean(true),
+            Value::BigInt(1),
+        ],
+    )
+    .unwrap();
+    let right = Row::new(&r, vec![Value::BigInt(1), Value::BigInt(1), Value::Null]).unwrap();
+    let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty());
+    assert_eq!(
+        e.apply(
+            Epoch(0),
+            &vec![(left.clone(), i64::MAX)],
+            &vec![(right.clone(), i64::MAX)]
+        )
+        .err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(0));
+    assert!(e.output().is_empty());
+    assert_eq!(
+        e.apply(Epoch(0), &vec![(left.clone(), -1)], &vec![]).err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        e.apply(Epoch(0), &vec![], &vec![(right.clone(), -1)]).err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    let out = e
+        .apply(Epoch(0), &vec![(left, 1)], &vec![(right, 1)])
+        .unwrap();
+    assert_eq!(out.len(), 1);
+    assert!(out.iter().any(|(r,w)|w==1&&matches!(r.values(),[Value::BigInt(10),Value::BigInt(1),Value::Numeric(v)] if v.to_string()=="1.00000000000000000000"&&v.scale()==20)));
 }
