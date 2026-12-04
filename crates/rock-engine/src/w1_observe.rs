@@ -15,9 +15,9 @@ pub enum Control {
     Indexed,
     Scan,
     Copy,
-    #[cfg(test)]
+    #[cfg(any(test, rockstream_w1_ladder))]
     AggregateScan,
-    #[cfg(test)]
+    #[cfg(any(test, rockstream_w1_ladder))]
     AggregateCopy,
 }
 
@@ -25,7 +25,7 @@ thread_local! {
     static COUNTS: Cell<Counts> = Cell::default();
     static CONTROL: Cell<Control> = const { Cell::new(Control::Indexed) };
 }
-#[cfg(test)]
+#[cfg(any(test, rockstream_w1_ladder))]
 pub(crate) fn control() -> Control {
     CONTROL.with(Cell::get)
 }
@@ -43,7 +43,7 @@ pub(crate) fn scan_if_enabled(join: &crate::JoinEngine<'_>) {
         Control::Indexed => (),
         Control::Scan => join.scan_rows(false),
         Control::Copy => join.scan_rows(true),
-        #[cfg(test)]
+        #[cfg(any(test, rockstream_w1_ladder))]
         Control::AggregateScan | Control::AggregateCopy => (),
     }
 }
