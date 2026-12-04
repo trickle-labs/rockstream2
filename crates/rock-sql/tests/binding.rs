@@ -893,6 +893,39 @@ fn decimal_ordering_with_sql_literals_stays_unsupported() {
 }
 
 #[test]
+fn negative_scale_decimal_casts_stay_unsupported_in_sql() {
+    use rock_core::decimal::DecimalType;
+    let input = Schema::new(vec![Field {
+        id: FieldId(1),
+        name: "amount".into(),
+        data_type: LogicalType::Decimal(DecimalType::new(8, 2).unwrap()),
+        nullable: true,
+    }])
+    .unwrap();
+    let positive = bind(
+        "SELECT CAST(amount AS NUMERIC(4, 1)) FROM items",
+        "items",
+        RelationId(1),
+        input.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        positive.schema().fields()[0].data_type,
+        LogicalType::Decimal(DecimalType::new(4, 1).unwrap())
+    );
+    for sql in [
+        "SELECT CAST(amount AS NUMERIC(4, -1)) FROM items",
+        "SELECT amount::NUMERIC(4, -1) FROM items",
+    ] {
+        assert_eq!(
+            bind(sql, "items", RelationId(1), input.clone()),
+            Err(BindError::Unsupported),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
 fn union_all_and_derived_count_bind_with_positional_aliases() {
     use rock_algebra::Node;
     let p = bind(

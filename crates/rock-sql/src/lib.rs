@@ -946,6 +946,9 @@ fn expression(
             let ExactNumberInfo::PrecisionAndScale(precision, scale) = info else {
                 return Err(BindError::Unsupported);
             };
+            if *scale < 0 {
+                return Err(BindError::Unsupported);
+            }
             let target = rock_core::decimal::DecimalType::new(
                 u8::try_from(*precision).map_err(|_| BindError::Unsupported)?,
                 i16::try_from(*scale).map_err(|_| BindError::Unsupported)?,
