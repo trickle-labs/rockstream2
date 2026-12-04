@@ -584,6 +584,7 @@ fn joined_precision_38_extreme_scale_with_wide_support() {
         );
 
         collect(&mut actual, e.apply(Epoch(0), &left, &right).unwrap());
+        assert_eq!(actual.len(), 1);
         let (row, weight) = actual.first_key_value().unwrap();
         assert_eq!(*weight, 1);
         let [Value::BigInt(group), Value::Numeric(value)] = row.values() else {
