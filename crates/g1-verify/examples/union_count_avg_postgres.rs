@@ -8,13 +8,24 @@ use rock_engine::{AvgRow, Error, JoinAvgEngine, Limits};
 use rock_sql::{Relation, bind_join};
 use std::collections::BTreeMap;
 const BASE: &str = "SELECT k, region, amount, other FROM s WHERE enabled UNION ALL SELECT k, region, amount, other FROM s WHERE k>1";
-fn queries() -> Vec<String> {
-    vec![
+fn queries(singleton: bool) -> Vec<String> {
+    let queries = vec![
  format!("SELECT u.region, COUNT(u.amount) AS n, AVG(u.amount) AS value FROM ({BASE}) u JOIN t ON u.k=t.k GROUP BY u.region"),
  format!("SELECT u.region, COUNT(u.other) AS n, AVG(u.other) AS value FROM ({BASE}) u JOIN t ON u.k=t.k GROUP BY u.region"),
  "SELECT u.region, COUNT(u.amount) AS n, AVG(u.amount) AS value FROM (SELECT k, region, amount, other FROM s WHERE enabled UNION ALL SELECT k, region, amount, other FROM s WHERE k>2) u JOIN t ON u.k=t.k GROUP BY u.region".into(),
  format!("SELECT u.region, COUNT(u.amount) AS n, AVG(u.amount) AS value FROM ({BASE}) u JOIN t ON u.k=t.alt GROUP BY u.region"),
-]
+];
+    if singleton {
+        queries
+            .into_iter()
+            .map(|q: String| {
+                q.replace("COUNT(u.amount) AS n, ", "")
+                    .replace("COUNT(u.other) AS n, ", "")
+            })
+            .collect()
+    } else {
+        queries
+    }
 }
 fn sources(p: &Plan, out: &mut Vec<RelationId>) {
     match p.node() {
@@ -37,8 +48,10 @@ fn add(b: &mut BTreeMap<Row, i64>, d: &[(Row, i64)]) {
 }
 fn render(values: &[Value], w: i64) -> String {
     assert_eq!(w, 1);
-    let [region, Value::BigInt(n), avg] = values else {
-        panic!()
+    let (region, n, avg) = match values {
+        [region, Value::BigInt(n), avg] => (region, Some(n), avg),
+        [region, avg] => (region, None, avg),
+        _ => panic!(),
     };
     let region = match region {
         Value::Null => "NULL".into(),
@@ -50,9 +63,12 @@ fn render(values: &[Value], w: i64) -> String {
         Value::Numeric(v) => format!("{v}:{}", v.scale()),
         _ => panic!(),
     };
-    format!("{region}:{n}:{avg}")
+    match n {
+        Some(n) => format!("{region}:{n}:{avg}"),
+        None => format!("{region}:{avg}"),
+    }
 }
-fn cuts() -> Vec<String> {
+fn cuts(singleton: bool) -> Vec<String> {
     let d = DecimalType::new(8, 2).unwrap();
     let f = |id, name: &str, t| Field {
         id: FieldId(id),
@@ -85,7 +101,7 @@ fn cuts() -> Vec<String> {
             schema: &t,
         },
     ];
-    let qs = queries();
+    let qs = queries(singleton);
     let plans: Vec<_> = qs.iter().map(|q| bind_join(q, &rel).unwrap()).collect();
     for p in &plans {
         let mut ids = Vec::new();
@@ -104,6 +120,15 @@ fn cuts() -> Vec<String> {
         bytes: 200_000_000,
         work: 1_000_000_000,
     };
+    if singleton {
+        let scalar_sql = format!("SELECT AVG(u.amount) FROM ({BASE}) u JOIN t ON u.k=t.k");
+        let scalar_plan = bind_join(&scalar_sql, &rel).unwrap();
+        let scalar = JoinAvgEngine::new(&scalar_plan, limits).unwrap();
+        let initial = scalar.output().iter().collect::<Vec<_>>();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].1, 1);
+        assert!(matches!(initial[0].0.values(), [Value::Null]));
+    }
     let mut engines: Vec<_> = plans
         .iter()
         .map(|p| JoinAvgEngine::new(p, limits).unwrap())
@@ -247,12 +272,14 @@ fn cuts() -> Vec<String> {
     lines
 }
 fn main() {
-    if std::env::args().nth(1).as_deref() == Some("--sql") {
-        for q in queries() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let singleton = args.iter().any(|arg| arg == "--singleton");
+    if args.iter().any(|arg| arg == "--sql") {
+        for q in queries(singleton) {
             println!("{q}")
         }
     } else {
-        for line in cuts() {
+        for line in cuts(singleton) {
             println!("{line}")
         }
     }
@@ -262,13 +289,26 @@ mod tests {
     #[test]
     fn raw_cuts() {
         assert_eq!(
-            super::cuts(),
+            super::cuts(false),
             [
                 "0||||",
                 "1|10:2:1.00000000000000000000:20,20:1:3.0000000000000000:16|10:2:9.0000000000000000:16,20:3:7.6666666666666667:16|10:2:1.00000000000000000000:20,20:0:NULL:NA|10:2:1.00000000000000000000:20",
                 "2|10:2:1.00000000000000000000:20,20:1:3.0000000000000000:16|10:2:9.0000000000000000:16,20:3:7.6666666666666667:16|10:2:1.00000000000000000000:20,20:0:NULL:NA|10:2:1.00000000000000000000:20",
                 "3|NULL:2:-1.00000000000000000000:20,10:2:2.0000000000000000:16|NULL:2:2.0000000000000000:16,10:2:9.0000000000000000:16|NULL:2:-1.00000000000000000000:20,10:2:2.0000000000000000:16|NULL:2:-1.00000000000000000000:20",
                 "4||||"
+            ]
+        );
+    }
+    #[test]
+    fn raw_singleton_cuts() {
+        assert_eq!(
+            super::cuts(true),
+            [
+                "0||||",
+                "1|10:1.00000000000000000000:20,20:3.0000000000000000:16|10:9.0000000000000000:16,20:7.6666666666666667:16|10:1.00000000000000000000:20,20:NULL:NA|10:1.00000000000000000000:20",
+                "2|10:1.00000000000000000000:20,20:3.0000000000000000:16|10:9.0000000000000000:16,20:7.6666666666666667:16|10:1.00000000000000000000:20,20:NULL:NA|10:1.00000000000000000000:20",
+                "3|NULL:-1.00000000000000000000:20,10:2.0000000000000000:16|NULL:2.0000000000000000:16,10:9.0000000000000000:16|NULL:-1.00000000000000000000:20,10:2.0000000000000000:16|NULL:-1.00000000000000000000:20",
+                "4||||",
             ]
         );
     }

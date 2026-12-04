@@ -195,6 +195,7 @@ fn bind_select(
             &groups,
             &|expr, schema| expression(expr, schema, &qualifier),
             true,
+            false,
         )?;
         if derived
             && !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }))
@@ -413,6 +414,7 @@ fn bind_aggregate(
     groups: &[SqlExpr],
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
     direct_source: bool,
+    union_roles: bool,
 ) -> Result<Plan, BindError> {
     let mut group_ids = Vec::new();
     for group in groups {
@@ -714,6 +716,12 @@ fn bind_aggregate(
                 } => Plan::avg_bigint_expr(plan, group_ids, expr, count_id, "avg".into()),
                 _ => return Err(BindError::Unsupported),
             }
+        }
+        (None, None, Some(Expr::Column(id)), _)
+            if union_roles
+                && plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_))) =>
+        {
+            Plan::ordered_aggregates(plan, group_ids, vec![AggregateSlot::AvgDecimal { field: id, id: count_id, name: "avg".into() }])
         }
         (None, None, Some(Expr::Column(id)), _)
             if !direct_source && matches!(plan.node(), Node::InnerJoin { .. })
@@ -1277,6 +1285,7 @@ fn bind_join_parts(
             &groups,
             &|expr, schema| join_expression(expr, &columns, schema),
             false,
+            false,
         )?;
         if (source_ids[0] == source_ids[1] || computed)
             && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
@@ -1488,6 +1497,7 @@ fn bind_union_join(
         &groups,
         &|expr, schema| join_expression(expr, &columns, schema),
         false,
+        true,
     )?;
     if !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. } | Node::SumDecimal { .. } | Node::OrderedAggregates { .. }))
     {

@@ -269,7 +269,7 @@ fn union_decimal_sum_preserves_unsupported_shapes() {
         "SELECT SUM(t.v) FROM (SELECT v,k FROM r UNION ALL SELECT v,k FROM s) u JOIN r t ON u.k=t.k",
         "SELECT SUM(t.v) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k WHERE u.k>0",
         "SELECT SUM(t.v), COUNT(*) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
-        "SELECT AVG(t.v) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
+        "SELECT AVG(t.v + 1) FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM s) u JOIN r t ON u.k=t.k",
         "SELECT SUM(t.v) FROM r a JOIN r t ON a.k=t.k",
     ] {
         assert!(
