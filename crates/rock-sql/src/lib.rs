@@ -198,7 +198,7 @@ fn bind_select(
             AggregateContext {
                 direct_source: true,
                 union_roles: false,
-                simple_join_sum: false,
+                simple_distinct_join: false,
                 staged_join,
             },
         )?;
@@ -416,7 +416,7 @@ fn has_function(projection: &[SelectItem]) -> bool {
 struct AggregateContext {
     direct_source: bool,
     union_roles: bool,
-    simple_join_sum: bool,
+    simple_distinct_join: bool,
     staged_join: bool,
 }
 
@@ -430,7 +430,7 @@ fn bind_aggregate(
     let AggregateContext {
         direct_source,
         union_roles,
-        simple_join_sum,
+        simple_distinct_join,
         staged_join,
     } = context;
     let mut group_ids = Vec::new();
@@ -688,7 +688,7 @@ fn bind_aggregate(
                     };
                     if !direct_source
                         && !matches!(expr, Expr::Column(_))
-                        && (!simple_join_sum
+                        && (!simple_distinct_join
                             || !matches!(plan.node(), Node::InnerJoin { .. })
                             || !matches!(
                                 expr.descriptor(plan.schema()),
@@ -773,6 +773,13 @@ fn bind_aggregate(
                 AggregateSlot::AvgInteger { field: id, id: count_id, name: "avg".into() }
             };
             Plan::ordered_aggregates(plan, group_ids, vec![slot])
+        }
+        (None, None, Some(Expr::Column(id)), _)
+            if !direct_source && simple_distinct_join
+                && (matches!(plan.node(), Node::InnerJoin { .. }) || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))
+                && plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt)) =>
+        {
+            Plan::ordered_aggregates(plan, group_ids, vec![AggregateSlot::AvgInteger { field: id, id: count_id, name: "avg".into() }])
         }
         (None, None, Some(Expr::Column(id)), _)
             if !direct_source && matches!(plan.node(), Node::InnerJoin { .. })
@@ -1330,7 +1337,7 @@ fn bind_join_parts(
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
-        let simple_join_sum = source_ids[0] != source_ids[1] && !computed;
+        let simple_distinct_join = source_ids[0] != source_ids[1] && !computed;
         let aggregate = bind_aggregate(
             plan,
             &projection,
@@ -1339,11 +1346,11 @@ fn bind_join_parts(
             AggregateContext {
                 direct_source: false,
                 union_roles: false,
-                simple_join_sum,
+                simple_distinct_join,
                 staged_join: false,
             },
         )?;
-        if !simple_join_sum
+        if !simple_distinct_join
             && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
         {
             return Err(BindError::Unsupported);
@@ -1555,7 +1562,7 @@ fn bind_union_join(
         AggregateContext {
             direct_source: false,
             union_roles: true,
-            simple_join_sum: false,
+            simple_distinct_join: false,
             staged_join: false,
         },
     )?;

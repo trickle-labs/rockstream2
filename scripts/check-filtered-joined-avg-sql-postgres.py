@@ -31,3 +31,31 @@ assert subprocess.run(cargo+['--','--sql'],cwd=ROOT,env=os.environ,text=True,cap
 engine=subprocess.run(cargo,cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines(); assert engine==EXPECTED,(engine,EXPECTED)
 pg=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines(); assert pg==EXPECTED,pg
 print('joined ordered AVG original SQL and controls passed')
+
+# Independently specified original SQL for singleton BIGINT AVG.
+import runpy
+single = runpy.run_path(str(ROOT / 'fixtures/g1-single-filtered-join-avg/oracle.py'))
+single_sql = subprocess.run(cargo+['--','--single-sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert single_sql == single['QUERIES']
+single_engine = subprocess.run(cargo+['--','--single'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+single_expected = [('error|Overflow' if line == 'error|22003' else line) for line in single['EXPECTED'][:-1]]
+assert single_engine == single_expected,(single_engine,single_expected)
+print('Singleton joined integer AVG actual cuts and overflow match original PostgreSQL SQL')
+# Re-submit the original transactions with the scalar singleton SQL at each cut.
+scalar_sql = 'SELECT AVG(r.v) AS value FROM l JOIN r ON l.k=r.k WHERE l.flag+1>0'
+assert subprocess.run(cargo+['--','--single-scalar-sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.strip() == scalar_sql
+scalar_expected = [
+    'scalar|0|NULL:NA', 'scalar|1|NULL:NA',
+    'scalar|2|3.0000000000000000:16', 'scalar|3|4.0000000000000000:16',
+    'scalar|4|4.0000000000000000:16', 'scalar|5|5.0000000000000000:16',
+    'scalar|6|NULL:NA',
+]
+scalar_commands = []
+for command in single['commands']:
+    scalar_commands.append(command)
+    for cut_index in range(7):
+        if command == single['cut'](cut_index):
+            scalar_commands.append("SELECT 'scalar|"+str(cut_index)+"|' || COALESCE(value::text,'NULL') || ':' || COALESCE(scale(value)::text,'NA') FROM ("+scalar_sql+") q;")
+scalar_pg = subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(scalar_commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert [line for line in scalar_pg if line.startswith('scalar|')] == scalar_expected
+print('Scalar singleton AVG original SQL matches independently specified cuts')
