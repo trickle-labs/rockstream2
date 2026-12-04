@@ -635,13 +635,13 @@ fn distinct_source_join_sum_preserves_extreme_scale_at_complete_cuts() {
         )
         .unwrap();
         let left_row = Row::new(&left, vec![Value::BigInt(1), Value::BigInt(9)]).unwrap();
-        let right_row = |id, amount| {
+        let right_row = |other, amount| {
             Row::new(
                 &right,
                 vec![
                     Value::BigInt(1),
                     Value::Decimal(Decimal::new(ty, amount).unwrap()),
-                    Value::Decimal(Decimal::new(ty, id).unwrap()),
+                    Value::Decimal(Decimal::new(ty, other).unwrap()),
                 ],
             )
             .unwrap()

@@ -13,10 +13,6 @@ const GLOBAL: &str =
 const PROJECTED: &str =
     "SELECT SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g";
 const WRONG: &str = "SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g";
-const EXTREME_GROUPED: &str = "SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g";
-const EXTREME_GLOBAL: &str =
-    "SELECT SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k";
-
 fn cuts() -> Vec<String> {
     let field = |id, name: &str, ty, nullable| Field {
         id: FieldId(id),
@@ -242,7 +238,7 @@ fn extreme_scale_cuts(scale: i16) -> Vec<String> {
             schema: &right,
         },
     ];
-    let plans = [EXTREME_GROUPED, EXTREME_GLOBAL].map(|sql| bind_join(sql, &relations).unwrap());
+    let plans = [GROUPED, GLOBAL].map(|sql| bind_join(sql, &relations).unwrap());
     let limits = Limits {
         input_rows: 16,
         state_rows: 64,
@@ -288,6 +284,7 @@ fn extreme_scale_cuts(scale: i16) -> Vec<String> {
         let Some((row, weight)) = bag.iter().next() else {
             return String::new();
         };
+        assert_eq!(bag.len(), 1);
         assert_eq!(*weight, 1);
         let value = if grouped {
             &row.values()[1]

@@ -156,7 +156,8 @@ def main():
         boundary_sql.extend([
             f'CREATE TEMP TABLE narrow_values (id bigint, v {ty});',
             f'INSERT INTO narrow_values VALUES (1,{max_value}),(2,{max_value});',
-            f"SELECT '{ty}|boundary|' || SUM(v)::text || '|' || pg_typeof(SUM(v))::text FROM narrow_values;",
+            BOUNDARY + ';',
+            f"SELECT '{ty}|boundary-type|' || pg_typeof(SUM(v))::text FROM narrow_values;",
             f"SELECT '{ty}|wrong-argument|' || SUM(id)::text FROM narrow_values;",
             'DROP TABLE narrow_values;',
         ])
@@ -166,11 +167,14 @@ def main():
         ['psql','-X','-v','ON_ERROR_STOP=1','-q','-A','-t','-d','postgres'],
         input='\n'.join(boundary_sql),text=True,capture_output=True,check=True,env=os.environ,
     ).stdout.splitlines()
-    assert boundary_observed == [line for pair in zip(boundary_expected,boundary_wrong) for line in pair], boundary_observed
+    boundary_pg_expected=[]
+    for expected, wrong in zip(boundary_expected,boundary_wrong):
+        boundary_pg_expected.extend([expected.split('|')[2], f"{expected.split('|')[0]}|boundary-type|bigint", wrong])
+    assert boundary_observed == boundary_pg_expected, (boundary_observed,boundary_pg_expected)
     assert all(wrong.split('|')[-1] != expected.split('|')[-2]
                for expected, wrong in zip(boundary_expected, boundary_wrong))
     assert all(line in engine for line in boundary_expected)
-    print('PostgreSQL materialized SMALLINT and INTEGER SUM boundaries match the SQL-bound engine value and BIGINT type; wrong argument differs')
+    print('PostgreSQL original SUM(v) over materialized SMALLINT and INTEGER boundaries matches the SQL-bound engine value and BIGINT type; wrong argument differs')
 
     for ty in ['smallint','integer']:
         sql=[f'CREATE TEMP TABLE items (id bigint, g bigint, v {ty}, gate bigint);',checkpoint(0)]
