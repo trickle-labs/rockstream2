@@ -92,7 +92,7 @@ fn add(into: &mut ResultBag, from: &ResultBag, sign: i64) {
 }
 fn accumulate(into: &mut ResultBag, emitted: &[(Row, i64)]) {
     for (row, weight) in emitted {
-        *into.entry(raw(&row)).or_default() += weight;
+        *into.entry(raw(row)).or_default() += weight;
     }
     into.retain(|_, weight| *weight != 0);
 }
