@@ -179,6 +179,7 @@ fn simultaneous_new_key_contributes_cross_term_and_reference() {
     let right = |k, v| Row::new(&r, vec![Value::BigInt(k), Value::BigInt(v), Value::Null]).unwrap();
     let (a, b, x, y) = (left(1, 10, 1), left(2, 20, 2), right(1, 1), right(2, 5));
     let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    assert!(e.output().is_empty());
     let mut bag = BTreeMap::<AvgRow, i64>::new();
     for (row, w) in e
         .apply(
@@ -553,4 +554,152 @@ fn calibrated_stage_work_and_bytes_reject_and_retry() {
             if work { "work" } else { "bytes" }
         );
     }
+}
+#[test]
+fn staged_mixed_integer_and_decimal_slots_share_one_group() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let d = DecimalType::new(8, 0).unwrap();
+    let l = Schema::new(vec![f(1, LogicalType::BigInt), f(2, LogicalType::Boolean)]).unwrap();
+    let r = Schema::new(vec![
+        f(3, LogicalType::BigInt),
+        f(4, LogicalType::BigInt),
+        f(5, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let j = Plan::inner_join(
+        Plan::source(RelationId(1), l.clone()),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let filtered = Plan::filter(j, Expr::Column(FieldId(2))).unwrap();
+    let project = Plan::project(
+        filtered,
+        vec![
+            Projection {
+                id: FieldId(11),
+                name: "d".into(),
+                expr: Expr::Column(FieldId(5)),
+            },
+            Projection {
+                id: FieldId(10),
+                name: "i".into(),
+                expr: Expr::Column(FieldId(4)),
+            },
+        ],
+    )
+    .unwrap();
+    let filtered = Plan::filter(
+        project,
+        Expr::Greater(Box::new(Expr::Column(FieldId(10))), Box::new(lit(0))),
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        filtered,
+        vec![],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(19),
+                name: "star".into(),
+            },
+            AggregateSlot::CountExpr {
+                expr: Box::new(Expr::Add(
+                    Box::new(Expr::Column(FieldId(10))),
+                    Box::new(lit(1)),
+                )),
+                id: FieldId(20),
+                name: "c".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(10),
+                id: FieldId(21),
+                name: "si".into(),
+            },
+            AggregateSlot::SumDecimal {
+                field: FieldId(11),
+                id: FieldId(22),
+                name: "sd".into(),
+            },
+            AggregateSlot::AvgInteger {
+                field: FieldId(10),
+                id: FieldId(23),
+                name: "ai".into(),
+            },
+            AggregateSlot::AvgDecimal {
+                field: FieldId(11),
+                id: FieldId(24),
+                name: "ad".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let lv = vec![(
+        Row::new(&l, vec![Value::BigInt(1), Value::Boolean(true)]).unwrap(),
+        2,
+    )];
+    let row = |value, decimal| {
+        Row::new(&r, vec![Value::BigInt(1), Value::BigInt(value), decimal]).unwrap()
+    };
+    let rv = vec![
+        (row(3, Value::Decimal(Decimal::new(d, 4).unwrap())), 1),
+        (row(3, Value::Null), 1),
+    ];
+    let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    let out = e.apply(Epoch(0), &lv, &rv).unwrap();
+    let check = |row: &[Value]| matches!(row,[Value::BigInt(4),Value::BigInt(4),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="12" && sd.to_string()=="8" && ai.to_string()=="3.0000000000000000" && ai.scale()==16 && ad.to_string()=="4.0000000000000000" && ad.scale()==16);
+    assert!(out.iter().any(|(r, w)| w == 1 && check(r.values())));
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), lv.clone()), (RelationId(2), rv.clone())]),
+        ReferenceLimits {
+            rows: 1000,
+            bytes: 200_000_000,
+            work: 2_000_000_000,
+        },
+    )
+    .unwrap();
+    assert!(check(reference.first_key_value().unwrap().0.values()));
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    let overflow = row(i64::MAX, Value::Null);
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(overflow.clone(), 1)])
+            .err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        e.apply(Epoch(1), &vec![], &vec![(overflow, -1)]).err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    let replacement = row(2, Value::Null);
+    let out = e
+        .apply(Epoch(1), &vec![], &vec![(replacement.clone(), 1)])
+        .unwrap();
+    assert!(out.iter().any(|(r,w)| w==1 && matches!(r.values(),[Value::BigInt(6),Value::BigInt(6),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="16" && sd.to_string()=="8" && ai.to_string()=="2.6666666666666667" && ai.scale()==16 && ad.to_string()=="4.0000000000000000" && ad.scale()==16)));
+    let mut current = rv;
+    current.push((replacement, 1));
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), lv), (RelationId(2), current)]),
+        ReferenceLimits {
+            rows: 1000,
+            bytes: 200_000_000,
+            work: 2_000_000_000,
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(6),Value::BigInt(6),Value::Numeric(si),Value::Numeric(sd),Value::Numeric(ai),Value::Numeric(ad)] if si.to_string()=="16" && sd.to_string()=="8" && ai.to_string()=="2.6666666666666667" && ad.to_string()=="4.0000000000000000")
+    );
 }

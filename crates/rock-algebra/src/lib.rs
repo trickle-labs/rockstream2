@@ -449,7 +449,7 @@ impl Plan {
             }
         }
         // The additional staged path has a distinct-source positional join
-        // beneath at least two ordered scalar stages. Existing immediate paths
+        // beneath ordered scalar stages. Existing immediate paths
         // retain their original admission and error ordering.
         let staged_join = if matches!(input.node(), Node::Project { .. })
             || matches!(input.node(), Node::Filter { input, .. } if !matches!(input.node(), Node::InnerJoin { .. } | Node::Source(_)))
@@ -2739,6 +2739,7 @@ fn evaluate_joined_ordered(
         Node::Filter { .. } | Node::Project { .. } => {
             let mut node = input;
             for _ in 0..128 {
+                budget.work(1)?;
                 match node.node() {
                     Node::Filter { input, .. } | Node::Project { input, .. } => node = input,
                     _ => break,
