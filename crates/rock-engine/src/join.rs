@@ -244,6 +244,17 @@ impl<'a> JoinEngine<'a> {
         limits: Limits,
         allow_roles: bool,
     ) -> Result<Self, Error> {
+        Self::new_inner(plan, limits, allow_roles, false)
+    }
+    pub(super) fn new_for_aggregate_count(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
+        Self::new_inner(plan, limits, true, true)
+    }
+    fn new_inner(
+        plan: &'a Plan,
+        limits: Limits,
+        allow_roles: bool,
+        allow_aggregate_inputs: bool,
+    ) -> Result<Self, Error> {
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
@@ -290,8 +301,12 @@ impl<'a> JoinEngine<'a> {
         if allow_roles && matches!(left.node(), Node::UnionAll { .. }) {
             return Self::new_roles_prepared(plan, join, limits, budget);
         }
-        let left_source = source(left, &mut budget)?;
-        let right_source = source(right, &mut budget)?;
+        let left_aggregate = allow_aggregate_inputs
+            && matches!(left.node(), Node::Count { groups, .. } if !groups.is_empty());
+        let right_aggregate = allow_aggregate_inputs
+            && matches!(right.node(), Node::Count { groups, .. } if !groups.is_empty());
+        let left_source = source_for_join(left, &mut budget, left_aggregate)?;
+        let right_source = source_for_join(right, &mut budget, right_aggregate)?;
         let (left_id, left_schema) = (left_source.id, left_source.schema);
         let (right_id, right_schema) = (right_source.id, right_source.schema);
         let lossy = left_source.lossy || right_source.lossy;
@@ -324,13 +339,16 @@ impl<'a> JoinEngine<'a> {
             }
             // A chained derived key needs the complete ordered transform. Its
             // transitive totality is not yet established for JoinCount.
-            let left_total =
-                if left_source.lossy || (left_chain && left_key >= left_schema.fields().len()) {
-                    false
-                } else {
-                    key_is_total(left, left_key, left_schema, &mut budget)?
-                };
-            let right_total = if right_source.lossy
+            let left_total = if left_aggregate {
+                true
+            } else if left_source.lossy || (left_chain && left_key >= left_schema.fields().len()) {
+                false
+            } else {
+                key_is_total(left, left_key, left_schema, &mut budget)?
+            };
+            let right_total = if right_aggregate {
+                true
+            } else if right_source.lossy
                 || (right_chain && right_key >= right_schema.fields().len())
             {
                 false
@@ -503,6 +521,49 @@ impl<'a> JoinEngine<'a> {
         let prepared = self.prepare_self_epoch(epoch, changes, &mut budget)?;
         self.commit_epoch(prepared);
         Ok(&self.output)
+    }
+
+    // Check an ordinary source batch before an upstream aggregate can fail.
+    #[allow(clippy::ptr_arg)]
+    pub(super) fn validate_source_batch(
+        &self,
+        epoch: Epoch,
+        is_left: bool,
+        batch: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let Node::InnerJoin { left, right, .. } = self.join.node() else {
+            unreachable!()
+        };
+        let (plan, schema, keys, state) = if is_left {
+            (left, self.left_schema, &self.left_keys, &self.left)
+        } else {
+            (right, self.right_schema, &self.right_keys, &self.right)
+        };
+        if !matches!(plan.node(), Node::Source(_)) {
+            return Err(Error::UnsupportedPlan);
+        }
+        if self.left_id == self.right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        if batch.len() > self.limits.input_rows {
+            return Err(Error::InputLimit);
+        }
+        budget.bytes(
+            batch
+                .capacity()
+                .checked_mul(size_of::<(Row, i64)>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        for (row, _) in batch {
+            budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+        }
+        let _ = prepare_impl(batch, schema, keys, None, state, budget, None)?;
+        Ok(())
     }
 
     pub(super) fn prepare_self_epoch(
@@ -1056,6 +1117,27 @@ struct RoleSource<'a> {
 
 fn source<'a>(plan: &'a Plan, budget: &mut Budget) -> Result<RoleSource<'a>, Error> {
     source_at(plan, budget, 0)
+}
+
+fn source_for_join<'a>(
+    plan: &'a Plan,
+    budget: &mut Budget,
+    aggregate: bool,
+) -> Result<RoleSource<'a>, Error> {
+    if let Node::Count { input, .. } = plan.node() {
+        if !aggregate {
+            return Err(Error::UnsupportedPlan);
+        }
+        let source = source(input, budget)?;
+        return Ok(RoleSource {
+            id: source.id,
+            schema: plan.schema(),
+            filters: 0,
+            projects: 0,
+            lossy: false,
+        });
+    }
+    source(plan, budget)
 }
 
 fn source_at<'a>(

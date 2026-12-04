@@ -29,12 +29,55 @@ use rock_core::{Epoch, RelationId, Row};
 /// Both source batches and the count output are committed as one epoch.
 pub struct JoinCountEngine<'a> {
     join: JoinEngine<'a>,
+    upstream: Option<(CountEngine<'a>, bool)>,
     count: CountEngine<'a>,
     input: &'a Plan,
     staged: bool,
     limits: Limits,
     #[cfg(test)]
     last_work: usize,
+}
+
+// shortcut: grouped COUNT feeds one join input only over Source or Filter(Source).
+fn aggregate_count_child(input: &Plan) -> Result<Option<(&Plan, bool)>, Error> {
+    let Node::InnerJoin { left, right, .. } = input.node() else {
+        return Ok(None);
+    };
+    let supported_count = |plan: &Plan| {
+        let Node::Count { input, groups, .. } = plan.node() else {
+            return false;
+        };
+        !groups.is_empty()
+            && match input.node() {
+                Node::Source(_) => true,
+                Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+                _ => false,
+            }
+    };
+    let left_count = supported_count(left);
+    let right_count = supported_count(right);
+    match (left_count, right_count) {
+        (true, false) if matches!(right.node(), Node::Source(_)) => Ok(Some((left, true))),
+        (false, true) if matches!(left.node(), Node::Source(_)) => Ok(Some((right, false))),
+        (false, false) => {
+            if matches!(left.node(), Node::Count { .. })
+                || matches!(right.node(), Node::Count { .. })
+            {
+                Err(Error::UnsupportedPlan)
+            } else {
+                Ok(None)
+            }
+        }
+        (true, false) | (false, true) => Err(Error::UnsupportedPlan),
+        (true, true) => Err(Error::UnsupportedPlan),
+    }
+}
+
+fn validate_epoch(epoch: Epoch, current: Epoch) -> Result<Epoch, Error> {
+    if epoch != current {
+        return Err(Error::WrongEpoch);
+    }
+    epoch.checked_next().ok_or(Error::EpochOverflow)
 }
 
 impl<'a> JoinCountEngine<'a> {
@@ -93,7 +136,12 @@ impl<'a> JoinCountEngine<'a> {
         {
             return Err(Error::UnsupportedPlan);
         }
-        let join = JoinEngine::new_for_count(input, limits, true)?;
+        let upstream_child = aggregate_count_child(input)?;
+        let join = if upstream_child.is_some() {
+            JoinEngine::new_for_aggregate_count(input, limits)?
+        } else {
+            JoinEngine::new_for_count(input, limits, true)?
+        };
         let role_join = !join.role_state.is_empty();
         if role_join
             && !matches!(
@@ -216,7 +264,7 @@ impl<'a> JoinCountEngine<'a> {
                 check_role(role, &mut remaining_work)?;
             }
         }
-        let count_limits = Limits {
+        let mut count_limits = Limits {
             bytes: limits
                 .bytes
                 .checked_sub(join.plan_bytes)
@@ -224,9 +272,24 @@ impl<'a> JoinCountEngine<'a> {
             work: remaining_work,
             ..limits
         };
+        let upstream = if let Some((child, is_left)) = upstream_child {
+            let engine = CountEngine::new_inner(child, count_limits, false)?;
+            count_limits.bytes = count_limits
+                .bytes
+                .checked_sub(engine.plan_bytes)
+                .ok_or(Error::ByteLimit)?;
+            count_limits.work = count_limits
+                .work
+                .checked_sub(engine.plan_work)
+                .ok_or(Error::WorkLimit)?;
+            Some((engine, is_left))
+        } else {
+            None
+        };
         let count = CountEngine::new_inner(plan, count_limits, true)?;
         Ok(Self {
             join,
+            upstream,
             count,
             input,
             staged,
@@ -255,38 +318,7 @@ impl<'a> JoinCountEngine<'a> {
         epoch: Epoch,
         changes: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
-        let mut budget = Budget {
-            remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
-        };
-        let joined = self
-            .join
-            .prepare_self_for_reducer(epoch, changes, &mut budget)?;
-        self.finish_epoch(epoch, joined, &mut budget)
-    }
-    #[allow(clippy::ptr_arg)]
-    pub fn apply(
-        &mut self,
-        epoch: Epoch,
-        left: &Vec<(Row, i64)>,
-        right: &Vec<(Row, i64)>,
-    ) -> Result<&[(Row, i64)], Error> {
-        let mut budget = Budget {
-            remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
-        };
-        let joined = self
-            .join
-            .prepare_for_reducer(epoch, left, right, &mut budget)?;
-        self.finish_epoch(epoch, joined, &mut budget)
-    }
-    /// Apply one complete epoch, keyed by distinct physical source identity.
-    pub fn apply_sources(
-        &mut self,
-        epoch: Epoch,
-        batches: &[(RelationId, &Vec<(Row, i64)>)],
-    ) -> Result<&[(Row, i64)], Error> {
-        if self.join.role_state.is_empty() {
+        if self.upstream.is_some() {
             return Err(Error::UnsupportedPlan);
         }
         let mut budget = Budget {
@@ -295,14 +327,101 @@ impl<'a> JoinCountEngine<'a> {
         };
         let joined = self
             .join
+            .prepare_self_for_reducer(epoch, changes, &mut budget)?;
+        self.finish_epoch(epoch, joined, &mut budget, None)
+    }
+    #[allow(clippy::ptr_arg)]
+    pub fn apply(
+        &mut self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+    ) -> Result<&[(Row, i64)], Error> {
+        if self.upstream.is_some() {
+            return Err(Error::UnsupportedPlan);
+        }
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let joined = self
+            .join
+            .prepare_for_reducer(epoch, left, right, &mut budget)?;
+        self.finish_epoch(epoch, joined, &mut budget, None)
+    }
+    /// Apply one complete epoch, keyed by distinct physical source identity.
+    pub fn apply_sources(
+        &mut self,
+        epoch: Epoch,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+    ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        if let Some((upstream, is_left)) = &mut self.upstream {
+            let (left_id, right_id) = self.join.sources();
+            if left_id == right_id {
+                return Err(Error::UnsupportedPlan);
+            }
+            let mut left_batch = None;
+            let mut right_batch = None;
+            for (source, batch) in batches {
+                let slot = if *source == left_id {
+                    &mut left_batch
+                } else if *source == right_id {
+                    &mut right_batch
+                } else {
+                    return Err(Error::WrongSource);
+                };
+                if slot.replace(*batch).is_some() {
+                    return Err(Error::WrongSource);
+                }
+            }
+            let (Some(left_batch), Some(right_batch)) = (left_batch, right_batch) else {
+                return Err(Error::WrongSource);
+            };
+            let (upstream_source, upstream_batch, other_batch) = if *is_left {
+                (left_id, left_batch, right_batch)
+            } else {
+                (right_id, right_batch, left_batch)
+            };
+            let _ = validate_epoch(epoch, self.count.epoch())?;
+            if left_batch
+                .len()
+                .checked_add(right_batch.len())
+                .is_none_or(|n| n > self.limits.input_rows)
+            {
+                return Err(Error::InputLimit);
+            }
+            self.join
+                .validate_source_batch(epoch, !*is_left, other_batch, &mut budget)?;
+            let prepared =
+                upstream.prepare_epoch(epoch, upstream_source, upstream_batch, &mut budget)?;
+            let (left_delta, right_delta) = if *is_left {
+                (&prepared.output, other_batch)
+            } else {
+                (other_batch, &prepared.output)
+            };
+            let joined =
+                self.join
+                    .prepare_for_reducer(epoch, left_delta, right_delta, &mut budget)?;
+            return self.finish_epoch(epoch, joined, &mut budget, Some(prepared));
+        }
+        if self.join.role_state.is_empty() {
+            return Err(Error::UnsupportedPlan);
+        }
+        let joined = self
+            .join
             .prepare_role_sources(epoch, batches, &mut budget, true)?;
-        self.finish_epoch(epoch, joined, &mut budget)
+        self.finish_epoch(epoch, joined, &mut budget, None)
     }
     fn finish_epoch(
         &mut self,
         epoch: Epoch,
         mut joined: crate::join::JoinEpoch,
         budget: &mut Budget,
+        upstream: Option<crate::count::CountEpoch>,
     ) -> Result<&[(Row, i64)], Error> {
         if self.staged {
             joined.reducer_delta = crate::ordered_stages::apply(
@@ -325,6 +444,9 @@ impl<'a> JoinCountEngine<'a> {
         if joined
             .peak_rows
             .checked_add(counted.peak_rows)
+            .and_then(|rows| {
+                rows.checked_add(upstream.as_ref().map_or(0, |prepared| prepared.peak_rows))
+            })
             .is_none_or(|n| n > self.limits.state_rows)
         {
             return Err(Error::StateLimit);
@@ -332,6 +454,9 @@ impl<'a> JoinCountEngine<'a> {
         #[cfg(test)]
         {
             self.last_work = self.limits.work - budget.remaining_work;
+        }
+        if let (Some((engine, _)), Some(prepared)) = (&mut self.upstream, upstream) {
+            engine.commit_epoch(prepared);
         }
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
@@ -347,6 +472,13 @@ impl<'a> JoinCountEngine<'a> {
 mod tests {
     use super::*;
     use rock_core::{Field, FieldId, LogicalType, Schema};
+    #[test]
+    fn aggregate_child_epoch_overflow_precedes_source_preflight() {
+        assert_eq!(
+            validate_epoch(Epoch(u64::MAX), Epoch(u64::MAX)),
+            Err(Error::EpochOverflow)
+        );
+    }
     #[test]
     fn zero_work_does_not_follow_outer_filter_before_admission() {
         use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, Value};
@@ -416,6 +548,89 @@ mod tests {
         assert!(JoinEngine::new(input, limits).is_ok());
         assert!(matches!(
             JoinCountEngine::new(&p, limits),
+            Err(Error::WorkLimit)
+        ));
+    }
+    #[test]
+    fn aggregate_join_construction_charges_both_count_plans() {
+        let schema = |id| {
+            Schema::new(vec![Field {
+                id: FieldId(id),
+                name: "k".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            }])
+            .unwrap()
+        };
+        let child = Plan::count(
+            Plan::source(RelationId(1), schema(1)),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let join = Plan::inner_join(
+            child,
+            Plan::source(RelationId(2), schema(3)),
+            vec![(FieldId(2), FieldId(3))],
+        )
+        .unwrap();
+        let plan = Plan::count(join, vec![], None, FieldId(4), "total".into()).unwrap();
+        let high = Limits {
+            input_rows: 8,
+            state_rows: 32,
+            output_rows: 8,
+            bytes: 4_000_000,
+            work: 1_000_000,
+        };
+        let Node::Count { input, .. } = plan.node() else {
+            unreachable!()
+        };
+        let Node::InnerJoin { left, .. } = input.node() else {
+            unreachable!()
+        };
+        let join_engine = JoinEngine::new_for_aggregate_count(input, high).unwrap();
+        let after_join = high.work - join_engine.plan_work - 1;
+        let upstream = CountEngine::new_inner(
+            left,
+            Limits {
+                work: after_join,
+                ..high
+            },
+            false,
+        )
+        .unwrap();
+        let after_upstream = after_join - upstream.plan_work;
+        let downstream = CountEngine::new_inner(
+            &plan,
+            Limits {
+                work: after_upstream,
+                ..high
+            },
+            true,
+        )
+        .unwrap();
+        let required = join_engine.plan_work + 1 + upstream.plan_work + downstream.plan_work;
+
+        assert!(
+            JoinCountEngine::new(
+                &plan,
+                Limits {
+                    work: required,
+                    ..high
+                }
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            JoinCountEngine::new(
+                &plan,
+                Limits {
+                    work: required - 1,
+                    ..high
+                }
+            ),
             Err(Error::WorkLimit)
         ));
     }
