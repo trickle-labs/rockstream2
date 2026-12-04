@@ -1667,4 +1667,8 @@ integer_avg_queries = subprocess.run(integer_avg_cargo+['--','--sql'],cwd=root,e
 assert integer_avg_queries == integer_avg['QUERIES']
 integer_avg_engine = subprocess.run(integer_avg_cargo,cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert integer_avg_engine == integer_avg['EXPECTED'], (integer_avg_engine, integer_avg['EXPECTED'])
+integer_avg_direct_queries = subprocess.run(integer_avg_cargo+['--','--direct-sql'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert integer_avg_direct_queries == integer_avg['DIRECT_QUERIES']
+integer_avg_direct = subprocess.run(integer_avg_cargo+['--','--direct'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert integer_avg_direct == integer_avg['DIRECT_EXPECTED'], (integer_avg_direct, integer_avg['DIRECT_EXPECTED'])
 print('Ordered integer AVG accumulated bags match independent original SQL')

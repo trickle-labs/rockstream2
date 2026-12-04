@@ -591,3 +591,114 @@ fn calibrated_work_and_byte_exhaustion_preserve_both_inputs() {
         );
     }
 }
+
+#[test]
+fn direct_mixed_integer_min_max_cancellation_and_retry() {
+    use rock_engine::OrderedAvgEngine;
+    let schema = Schema::new(vec![f(1, LogicalType::BigInt)]).unwrap();
+    let plan = Plan::ordered_aggregates(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![],
+        vec![
+            AggregateSlot::CountStar {
+                id: FieldId(2),
+                name: "n".into(),
+            },
+            AggregateSlot::AvgInteger {
+                field: FieldId(1),
+                id: FieldId(3),
+                name: "avg".into(),
+            },
+            AggregateSlot::SumInteger {
+                field: FieldId(1),
+                id: FieldId(4),
+                name: "sum".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let row = |value| Row::new(&schema, vec![value]).unwrap();
+    let min = row(Value::BigInt(i64::MIN));
+    let max = row(Value::BigInt(i64::MAX));
+    let null = row(Value::Null);
+    let expected = |r: &[Value], count| {
+        matches!(r,
+        [Value::BigInt(n),Value::Numeric(avg),Value::Numeric(sum)]
+        if *n == count && avg.to_string() == "-0.50000000000000000000"
+            && avg.scale() == 20 && sum.to_string() == "-1" && sum.scale() == 0)
+    };
+    let mut e = OrderedAvgEngine::new(&plan, limits()).unwrap();
+    assert!(matches!(e.output().iter().collect::<Vec<_>>().as_slice(),
+        [(r, 1)] if matches!(r.values(), [Value::BigInt(0),Value::Null,Value::Null])));
+    let first = e
+        .apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(min.clone(), 1), (max.clone(), 1)],
+        )
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    assert!(first.iter().any(
+        |(r, w)| w == -1 && matches!(r.values(), [Value::BigInt(0), Value::Null, Value::Null])
+    ));
+    assert!(first.iter().any(|(r, w)| w == 1 && expected(r.values(), 2)));
+    let before = e
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(min.clone(), i64::MAX - 1)])
+            .err(),
+        Some(Error::Overflow)
+    );
+    assert_eq!(e.epoch(), Epoch(1));
+    assert_eq!(
+        e.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
+    assert_eq!(
+        e.apply(Epoch(1), RelationId(1), &vec![(min.clone(), -2)])
+            .err(),
+        Some(Error::InvalidMultiplicity)
+    );
+    let next = e
+        .apply(Epoch(1), RelationId(1), &vec![(null.clone(), 1)])
+        .unwrap();
+    assert_eq!(next.len(), 2);
+    assert!(next.iter().any(|(r, w)| w == -1 && expected(r.values(), 2)));
+    assert!(next.iter().any(|(r, w)| w == 1 && expected(r.values(), 3)));
+    let reference = evaluate_avg_representations(
+        &plan,
+        &Sources::from([(
+            RelationId(1),
+            vec![(min.clone(), 1), (max.clone(), 1), (null.clone(), 1)],
+        )]),
+        refs(),
+    )
+    .unwrap();
+    assert_eq!(reference.len(), 1);
+    assert!(matches!(reference.first_key_value(), Some((r,1)) if expected(r.values(),3)));
+    let drained = e
+        .apply(
+            Epoch(2),
+            RelationId(1),
+            &vec![(min, -1), (max, -1), (null, -1)],
+        )
+        .unwrap();
+    assert_eq!(drained.len(), 2);
+    assert!(
+        drained
+            .iter()
+            .any(|(r, w)| w == -1 && expected(r.values(), 3))
+    );
+    assert!(
+        drained
+            .iter()
+            .any(|(r, w)| w == 1
+                && matches!(r.values(), [Value::BigInt(0), Value::Null, Value::Null]))
+    );
+}

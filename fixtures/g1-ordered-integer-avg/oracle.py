@@ -110,8 +110,48 @@ type_expected = [
     'bigint_cancel|' + '|'.join([avg_integer(-1,2)]*2),
     'numeric,numeric,numeric,numeric',
 ]
+# Direct AVG/SUM sharing the ordered aggregate state. Each pair is
+# (exact integer sum, non-NULL count); the SUM argument is NULL when
+# its own support is zero, independently of the AVG(other) support.
+DIRECT_QUERIES = [
+    'SELECT AVG(v) AS value, SUM(v) AS total FROM d',
+    'SELECT AVG(other) AS value, SUM(v) AS total FROM d',
+]
+DIRECT_RAW = [
+    ((0,0),(0,0),None),
+    ((2,3),(30,4),2),
+    ((2,3),(30,4),2),
+    ((0,3),(24,4),0),
+    ((0,0),(7,1),None),
+    ((0,0),(0,0),None),
+]
+def direct_part(avg_state, total):
+    return avg_integer(*avg_state) + ':' + ('NULL' if total is None else str(total))
+DIRECT_EXPECTED = [f'{cut}|{direct_part(a,total)}|{direct_part(b,total)}' for cut,(a,b,total) in enumerate(DIRECT_RAW)]
+assert DIRECT_EXPECTED == [
+    '0|NULL:NA:NULL|NULL:NA:NULL',
+    '1|0.66666666666666666667:20:2|7.5000000000000000:16:2',
+    '2|0.66666666666666666667:20:2|7.5000000000000000:16:2',
+    '3|0.00000000000000000000:20:0|6.0000000000000000:16:0',
+    '4|NULL:NA:NULL|7.0000000000000000:16:NULL',
+    '5|NULL:NA:NULL|NULL:NA:NULL',
+]
+assert DIRECT_EXPECTED[1].split('|')[1] != DIRECT_EXPECTED[1].split('|')[2]
+def direct_part_sql(query):
+    return "(SELECT COALESCE(value::text,'NULL') || ':' || COALESCE(scale(value)::text,'NA') || ':' || COALESCE(total::text,'NULL') FROM (" + query + ") q)"
+def direct_cut(n):
+    return "SELECT '" + str(n) + "|' || " + " || '|' || ".join(map(direct_part_sql,DIRECT_QUERIES)) + ';'
+commands.extend([
+    'CREATE TEMP TABLE d(v integer,other integer);', direct_cut(0),
+    'BEGIN; INSERT INTO d VALUES (1,9),(1,9),(0,5),(NULL,7); COMMIT;', direct_cut(1),
+    'BEGIN; COMMIT;', direct_cut(2),
+    'BEGIN; DELETE FROM d WHERE ctid=(SELECT ctid FROM d WHERE v=1 LIMIT 1); INSERT INTO d VALUES (-1,3); COMMIT;', direct_cut(3),
+    'BEGIN; DELETE FROM d WHERE v IS NOT NULL; COMMIT;', direct_cut(4),
+    'BEGIN; DELETE FROM d; COMMIT;', direct_cut(5),
+    "SELECT pg_typeof(AVG(v))::text || ',' || pg_typeof(SUM(v))::text FROM d;",
+])
 result=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(commands),env=os.environ,text=True,capture_output=True,check=True)
 actual=result.stdout.splitlines()
-assert actual == EXPECTED + type_expected, (actual,EXPECTED+type_expected)
-print('filtered joined integer COUNT/AVG original SQL, controls, types and rational cuts passed')
+assert actual == EXPECTED + type_expected + DIRECT_EXPECTED + ['numeric,bigint'], (actual,EXPECTED+type_expected+DIRECT_EXPECTED+['numeric,bigint'])
+print('joined and direct integer AVG original SQL, controls, types and rational cuts passed')
 for line in actual: print(line)
