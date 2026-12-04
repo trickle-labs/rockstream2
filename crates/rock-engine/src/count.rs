@@ -127,6 +127,7 @@ pub struct CountEngine<'a> {
     count_expr: Option<&'a Expr>,
     sum_mode: bool,
     avg_mode: bool,
+    joined: bool,
     sum_scale: i16,
     limits: Limits,
     epoch: Epoch,
@@ -496,6 +497,7 @@ impl<'a> CountEngine<'a> {
             count_expr,
             sum_mode,
             avg_mode,
+            joined: allow_join,
             sum_scale,
             limits,
             epoch: Epoch(0),
@@ -1180,11 +1182,20 @@ impl<'a> CountEngine<'a> {
                     } else {
                         state.extra[i - 3]
                     };
-                    values.push(if count == i256::ZERO { Value::Null } else if matches!(self.plan.node(), Node::OrderedAggregates { input, .. } if matches!(input.node(), Node::InnerJoin { .. }) || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))) {
-                        crate::avg_decimal::joined_avg_finalizer::finalize_joined(sum, count, 0, budget).map(Value::Numeric)?
+                    values.push(if count == i256::ZERO {
+                        Value::Null
+                    } else if self.joined {
+                        crate::avg_decimal::joined_avg_finalizer::finalize_joined(
+                            sum, count, 0, budget,
+                        )
+                        .map(Value::Numeric)?
                     } else {
                         budget.work(crate::avg::FINALIZE_WORK)?;
-                        crate::avg::finalize(sum.to_i256().ok_or(Error::Overflow)?, count.to_i128().ok_or(Error::Overflow)?).map(Value::Numeric)?
+                        crate::avg::finalize(
+                            sum.to_i256().ok_or(Error::Overflow)?,
+                            count.to_i128().ok_or(Error::Overflow)?,
+                        )
+                        .map(Value::Numeric)?
                     });
                 }
                 AggregateSlot::SumInteger { field, .. } => {
@@ -1234,10 +1245,25 @@ impl<'a> CountEngine<'a> {
                         // finalize only after complete-group validation.
                         // Charge fixed-width conversions before finalization.
                         budget.work(256)?;
-                        if matches!(self.plan.node(), Node::OrderedAggregates { input, .. } if matches!(input.node(), Node::InnerJoin { .. }) || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))) {
-                            if count == i256::ZERO { Value::Null } else { crate::avg_decimal::joined_avg_finalizer::finalize_joined(sum, count, ty.scale(), budget).map(Value::Numeric)? }
+                        if self.joined {
+                            if count == i256::ZERO {
+                                Value::Null
+                            } else {
+                                crate::avg_decimal::joined_avg_finalizer::finalize_joined(
+                                    sum,
+                                    count,
+                                    ty.scale(),
+                                    budget,
+                                )
+                                .map(Value::Numeric)?
+                            }
                         } else {
-                            decimal_value(ty.scale(), count.to_i128().ok_or(Error::Overflow)?, sum.to_i256().ok_or(Error::Overflow)?, budget)?
+                            decimal_value(
+                                ty.scale(),
+                                count.to_i128().ok_or(Error::Overflow)?,
+                                sum.to_i256().ok_or(Error::Overflow)?,
+                                budget,
+                            )?
                         }
                     } else {
                         wide_value(ty.scale(), count, sum, budget)?

@@ -448,7 +448,37 @@ impl Plan {
                 return Err(PlanError::WrongExpressionType);
             }
         }
+        // The additional staged path has a distinct-source positional join
+        // beneath at least two ordered scalar stages. Existing immediate paths
+        // retain their original admission and error ordering.
+        let staged_join = if matches!(input.node(), Node::Project { .. })
+            || matches!(input.node(), Node::Filter { input, .. } if !matches!(input.node(), Node::InnerJoin { .. } | Node::Source(_)))
+        {
+            let mut node = &input;
+            let mut plain = input.depth < 128;
+            for _ in 0..128 {
+                if node.schema.fields().len() > MAX_ITEMS {
+                    plain = false;
+                    break;
+                }
+                plain &= node
+                    .schema
+                    .fields()
+                    .iter()
+                    .all(|f| f.data_type != LogicalType::Numeric);
+                match node.node() {
+                    Node::Filter { input, .. } | Node::Project { input, .. } => node = input,
+                    _ => break,
+                }
+            }
+            plain
+                && matches!(node.node(), Node::InnerJoin { left, right, .. }
+                if matches!((positional_source_id(left), positional_source_id(right)), (Some(a), Some(b)) if a != b))
+        } else {
+            false
+        };
         let source_input = union_join
+            || staged_join
             || matches!(input.node(), Node::Source(_))
             || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
             || matches!(aggregate_input.node(), Node::InnerJoin { left, right, .. }
@@ -590,7 +620,8 @@ impl Plan {
         let mut has_avg = false;
         for (i, slot) in slots.iter().enumerate() {
             if let AggregateSlot::CountExpr { expr, .. } = slot {
-                if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
+                if !staged_join
+                    && !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
                     && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. }))
                 {
                     return Err(PlanError::WrongExpressionType);
@@ -609,7 +640,8 @@ impl Plan {
                 slot,
                 AggregateSlot::AvgDecimal { .. } | AggregateSlot::AvgInteger { .. }
             ) {
-                if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
+                if !staged_join
+                    && !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
                     && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. }))
                 {
                     return Err(PlanError::WrongExpressionType);
@@ -2526,6 +2558,166 @@ fn reference_extra<T: Copy>(
 }
 
 // Independent snapshot Cartesian evaluation; never materialize a narrowed join bag.
+type JoinedOrderedState = (
+    [NumericInteger; 3],
+    [WideInteger; 3],
+    Vec<(NumericInteger, WideInteger)>,
+);
+
+// Shared snapshot reduction for raw Cartesian pairs and staged rows.
+fn update_joined_ordered(
+    shape: (&Plan, &Schema),
+    groups: &[FieldId],
+    slots: &[AggregateSlot],
+    rows: (&Row, Option<&Row>),
+    weights: (NumericInteger, Option<i128>),
+    grouped: &mut BTreeMap<Row, JoinedOrderedState>,
+    budget: &mut Budget,
+) -> Result<(), EvaluationError> {
+    let (plan, schema) = shape;
+    let (first, second) = rows;
+    let (weight, small_weight) = weights;
+    let extra_len = slots.len().saturating_sub(3);
+    let value_at = |index: usize| {
+        if index < first.values().len() {
+            &first.values()[index]
+        } else {
+            &second.expect("pair row").values()[index - first.values().len()]
+        }
+    };
+    let width = groups
+        .len()
+        .checked_add(slots.len())
+        .ok_or(EvaluationError::WorkLimit)?;
+    budget.work(
+        width
+            .checked_mul(3)
+            .and_then(|n| n.checked_add(1))
+            .ok_or(EvaluationError::WorkLimit)?,
+    )?;
+    let mut values = budget.values(width)?;
+    for id in groups {
+        budget.work(schema.fields().len())?;
+        let index = schema
+            .fields()
+            .iter()
+            .position(|f| f.id == *id)
+            .expect("validated group");
+        values.push(budget.clone_value(value_at(index))?);
+    }
+    for slot in slots {
+        values.push(match slot {
+            AggregateSlot::CountStar { .. }
+            | AggregateSlot::Count { .. }
+            | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
+            AggregateSlot::SumDecimal { .. }
+            | AggregateSlot::AvgDecimal { .. }
+            | AggregateSlot::AvgInteger { .. }
+            | AggregateSlot::SumInteger { .. } => Value::Null,
+        });
+    }
+    let key = Row::new(plan.schema(), values).expect("validated output");
+    let bytes = budget.row_bytes(&key)?;
+    budget.entry(grouped.len(), bytes, &key)?;
+    budget.bytes(16 * std::mem::size_of::<JoinedOrderedState>())?;
+    let state = match grouped.entry(key) {
+        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            let extra =
+                reference_extra(budget, extra_len, (NumericInteger::ZERO, WideInteger::ZERO))?;
+            entry.insert(([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3], extra))
+        }
+    };
+    for (i, slot) in slots.iter().enumerate() {
+        // Pinned crypto-bigint 0.7.11 uses schoolbook multiplication
+        // below 16 limbs. The 384x128-bit case has at most 12x4
+        // multiply-adds and 12 carry/overflow iterations on 32-bit;
+        // 64-bit has half as many limbs. Allow 16 primitive operations
+        // per multiply-add (768), 32 per carry/overflow (384), four
+        // 12-limb compare/add/sub/copy passes at 16 each (768), eight
+        // count limbs at 16 (128), and 512 scalar/selection operations:
+        // 2560 total, below 4096. Final conversion is charged separately.
+        budget.work(
+            schema
+                .fields()
+                .len()
+                .checked_add(4096)
+                .ok_or(EvaluationError::WorkLimit)?,
+        )?;
+        let evaluated;
+        let value = match slot {
+            AggregateSlot::CountStar { .. } => None,
+            AggregateSlot::CountExpr { expr, .. } => {
+                let count = first
+                    .values()
+                    .len()
+                    .checked_add(second.map_or(0, |r| r.values().len()))
+                    .ok_or(EvaluationError::ByteLimit)?;
+                let mut values = budget.values(count)?;
+                for value in first
+                    .values()
+                    .iter()
+                    .chain(second.into_iter().flat_map(|r| r.values().iter()))
+                {
+                    values.push(budget.clone_value(value)?);
+                }
+                budget.work(count)?;
+                let row = Row::new(schema, values).expect("validated aggregate input schema");
+                evaluated = expression(expr, schema, &row, budget, 0)?;
+                Some(&evaluated)
+            }
+            AggregateSlot::Count { field, .. }
+            | AggregateSlot::SumInteger { field, .. }
+            | AggregateSlot::SumDecimal { field, .. }
+            | AggregateSlot::AvgDecimal { field, .. }
+            | AggregateSlot::AvgInteger { field, .. } => {
+                let index = schema
+                    .fields()
+                    .iter()
+                    .position(|f| f.id == *field)
+                    .expect("validated slot");
+                Some(value_at(index))
+            }
+        };
+        if value == Some(&Value::Null) {
+            continue;
+        }
+        let count = if i < 3 {
+            &mut state.0[i]
+        } else {
+            &mut state.2[i - 3].0
+        };
+        *count = count.checked_add(weight).ok_or(EvaluationError::Overflow)?;
+        if matches!(
+            slot,
+            AggregateSlot::SumDecimal { .. }
+                | AggregateSlot::AvgDecimal { .. }
+                | AggregateSlot::AvgInteger { .. }
+                | AggregateSlot::SumInteger { .. }
+        ) {
+            let coefficient = match value {
+                Some(Value::Decimal(v)) => v.coefficient(),
+                Some(Value::SmallInt(v)) => i128::from(*v),
+                Some(Value::Integer(v)) => i128::from(*v),
+                Some(Value::BigInt(v)) => i128::from(*v),
+                _ => unreachable!("validated sum argument"),
+            };
+            let term = match small_weight {
+                Some(weight) => WideInteger::from_i128(coefficient).checked_mul_i128(weight),
+                None => WideInteger::from(weight).checked_mul_i128(coefficient),
+            }
+            .ok_or(EvaluationError::Overflow)?;
+            let sum = if i < 3 {
+                &mut state.1[i]
+            } else {
+                &mut state.2[i - 3].1
+            };
+            *sum = sum.checked_add(term).ok_or(EvaluationError::Overflow)?;
+        }
+    }
+    Ok(())
+}
+
 fn evaluate_joined_ordered(
     plan: &Plan,
     join: &Plan,
@@ -2538,9 +2730,25 @@ fn evaluate_joined_ordered(
     if depth >= 128 {
         return Err(EvaluationError::WorkLimit);
     }
-    let (join, predicate) = match join.node() {
-        Node::Filter { input, predicate } => (input.as_ref(), Some(predicate)),
-        Node::InnerJoin { .. } => (join, None),
+    let input = join;
+    let (join, predicate, staged) = match input.node() {
+        Node::Filter { input, predicate } if matches!(input.node(), Node::InnerJoin { .. }) => {
+            (input.as_ref(), Some(predicate), false)
+        }
+        Node::InnerJoin { .. } => (input, None, false),
+        Node::Filter { .. } | Node::Project { .. } => {
+            let mut node = input;
+            for _ in 0..128 {
+                match node.node() {
+                    Node::Filter { input, .. } | Node::Project { input, .. } => node = input,
+                    _ => break,
+                }
+            }
+            if !matches!(node.node(), Node::InnerJoin { .. }) {
+                return Err(EvaluationError::UnsupportedPlan);
+            }
+            (node, None, true)
+        }
         _ => return Err(EvaluationError::UnsupportedPlan),
     };
     let Node::InnerJoin { left, right, keys } = join.node() else {
@@ -2628,21 +2836,30 @@ fn evaluate_joined_ordered(
             }
         }
     }
-    let left_rows = evaluate_node(left, sources, budget, depth + 1)?;
-    let right_rows = evaluate_node(right, sources, budget, depth + 1)?;
-    type State = (
-        [NumericInteger; 3],
-        [WideInteger; 3],
-        Vec<(NumericInteger, WideInteger)>,
-    );
+    let (left_rows, right_rows, staged_rows) = if staged {
+        (
+            BTreeMap::new(),
+            BTreeMap::new(),
+            Some(evaluate_node(input, sources, budget, depth + 1)?),
+        )
+    } else {
+        (
+            evaluate_node(left, sources, budget, depth + 1)?,
+            evaluate_node(right, sources, budget, depth + 1)?,
+            None,
+        )
+    };
+
     // Logical payload allowance: four whole State values cover `empty`, the
     // entry argument, an entry/output copy and return-value overlap; eight
     // WideInteger values cover operands, product, accumulator and checked
     // arithmetic temporaries. Tree nodes and row buffers are charged separately.
     // This is not a bound on compiler-generated stack or allocator overhead.
-    budget.bytes(4 * std::mem::size_of::<State>() + 8 * std::mem::size_of::<WideInteger>())?;
+    budget.bytes(
+        4 * std::mem::size_of::<JoinedOrderedState>() + 8 * std::mem::size_of::<WideInteger>(),
+    )?;
     let extra_len = slots.len().saturating_sub(3);
-    let mut grouped = BTreeMap::<Row, State>::new();
+    let mut grouped = BTreeMap::<Row, JoinedOrderedState>::new();
     if groups.is_empty() {
         budget.work(
             slots
@@ -2665,12 +2882,31 @@ fn evaluate_joined_ordered(
         let row = Row::new(plan.schema(), values).expect("validated output");
         let bytes = budget.row_bytes(&row)?;
         budget.entry(0, bytes, &row)?;
-        budget.bytes(16 * std::mem::size_of::<State>())?;
+        budget.bytes(16 * std::mem::size_of::<JoinedOrderedState>())?;
         let extra = reference_extra(budget, extra_len, (NumericInteger::ZERO, WideInteger::ZERO))?;
         grouped.insert(
             row,
             ([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3], extra),
         );
+    }
+    if let Some(rows) = staged_rows {
+        budget.work(rows.len())?;
+        for (row, count) in rows {
+            let small_weight = count.to_i64().map(i128::from);
+            let weight = match small_weight {
+                Some(weight) => NumericInteger::from(weight),
+                None => count.to_i256(budget)?,
+            };
+            update_joined_ordered(
+                (plan, input.schema()),
+                groups,
+                slots,
+                (&row, None),
+                (weight, small_weight),
+                &mut grouped,
+                budget,
+            )?;
+        }
     }
     budget.work(left_rows.len())?;
     for (l, lw) in &left_rows {
@@ -2729,146 +2965,15 @@ fn evaluate_joined_ordered(
                 Some(weight) => NumericInteger::from(weight),
                 None => lw.mul(rw, budget)?.to_i256(budget)?,
             };
-            let value_at = |index: usize| {
-                if index < l.values().len() {
-                    &l.values()[index]
-                } else {
-                    &r.values()[index - l.values().len()]
-                }
-            };
-            let width = groups
-                .len()
-                .checked_add(slots.len())
-                .ok_or(EvaluationError::WorkLimit)?;
-            budget.work(
-                width
-                    .checked_mul(3)
-                    .and_then(|n| n.checked_add(1))
-                    .ok_or(EvaluationError::WorkLimit)?,
+            update_joined_ordered(
+                (plan, join.schema()),
+                groups,
+                slots,
+                (l, Some(r)),
+                (weight, small_weight),
+                &mut grouped,
+                budget,
             )?;
-            let mut values = budget.values(width)?;
-            for id in groups {
-                budget.work(join.schema().fields().len())?;
-                let index = join
-                    .schema()
-                    .fields()
-                    .iter()
-                    .position(|f| f.id == *id)
-                    .expect("validated group");
-                values.push(budget.clone_value(value_at(index))?);
-            }
-            for slot in slots {
-                values.push(match slot {
-                    AggregateSlot::CountStar { .. }
-                    | AggregateSlot::Count { .. }
-                    | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
-                    AggregateSlot::SumDecimal { .. }
-                    | AggregateSlot::AvgDecimal { .. }
-                    | AggregateSlot::AvgInteger { .. }
-                    | AggregateSlot::SumInteger { .. } => Value::Null,
-                });
-            }
-            let key = Row::new(plan.schema(), values).expect("validated output");
-            let bytes = budget.row_bytes(&key)?;
-            budget.entry(grouped.len(), bytes, &key)?;
-            budget.bytes(16 * std::mem::size_of::<State>())?;
-            let state = match grouped.entry(key) {
-                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::btree_map::Entry::Vacant(entry) => {
-                    let extra = reference_extra(
-                        budget,
-                        extra_len,
-                        (NumericInteger::ZERO, WideInteger::ZERO),
-                    )?;
-                    entry.insert(([NumericInteger::ZERO; 3], [WideInteger::ZERO; 3], extra))
-                }
-            };
-            for (i, slot) in slots.iter().enumerate() {
-                // Pinned crypto-bigint 0.7.11 uses schoolbook multiplication
-                // below 16 limbs. The 384x128-bit case has at most 12x4
-                // multiply-adds and 12 carry/overflow iterations on 32-bit;
-                // 64-bit has half as many limbs. Allow 16 primitive operations
-                // per multiply-add (768), 32 per carry/overflow (384), four
-                // 12-limb compare/add/sub/copy passes at 16 each (768), eight
-                // count limbs at 16 (128), and 512 scalar/selection operations:
-                // 2560 total, below 4096. Final conversion is charged separately.
-                budget.work(
-                    join.schema()
-                        .fields()
-                        .len()
-                        .checked_add(4096)
-                        .ok_or(EvaluationError::WorkLimit)?,
-                )?;
-                let evaluated;
-                let value = match slot {
-                    AggregateSlot::CountStar { .. } => None,
-                    AggregateSlot::CountExpr { expr, .. } => {
-                        let count = l
-                            .values()
-                            .len()
-                            .checked_add(r.values().len())
-                            .ok_or(EvaluationError::ByteLimit)?;
-                        let mut values = budget.values(count)?;
-                        for value in l.values().iter().chain(r.values()) {
-                            values.push(budget.clone_value(value)?);
-                        }
-                        budget.work(count)?;
-                        let row = Row::new(join.schema(), values).expect("validated joined schema");
-                        evaluated = expression(expr, join.schema(), &row, budget, 0)?;
-                        Some(&evaluated)
-                    }
-                    AggregateSlot::Count { field, .. }
-                    | AggregateSlot::SumInteger { field, .. }
-                    | AggregateSlot::SumDecimal { field, .. }
-                    | AggregateSlot::AvgDecimal { field, .. }
-                    | AggregateSlot::AvgInteger { field, .. } => {
-                        let index = join
-                            .schema()
-                            .fields()
-                            .iter()
-                            .position(|f| f.id == *field)
-                            .expect("validated slot");
-                        Some(value_at(index))
-                    }
-                };
-                if value == Some(&Value::Null) {
-                    continue;
-                }
-                let count = if i < 3 {
-                    &mut state.0[i]
-                } else {
-                    &mut state.2[i - 3].0
-                };
-                *count = count.checked_add(weight).ok_or(EvaluationError::Overflow)?;
-                if matches!(
-                    slot,
-                    AggregateSlot::SumDecimal { .. }
-                        | AggregateSlot::AvgDecimal { .. }
-                        | AggregateSlot::AvgInteger { .. }
-                        | AggregateSlot::SumInteger { .. }
-                ) {
-                    let coefficient = match value {
-                        Some(Value::Decimal(v)) => v.coefficient(),
-                        Some(Value::SmallInt(v)) => i128::from(*v),
-                        Some(Value::Integer(v)) => i128::from(*v),
-                        Some(Value::BigInt(v)) => i128::from(*v),
-                        _ => unreachable!("validated sum argument"),
-                    };
-                    let term = match small_weight {
-                        Some(weight) => {
-                            WideInteger::from_i128(coefficient).checked_mul_i128(weight)
-                        }
-                        None => WideInteger::from(weight).checked_mul_i128(coefficient),
-                    }
-                    .ok_or(EvaluationError::Overflow)?;
-                    let sum = if i < 3 {
-                        &mut state.1[i]
-                    } else {
-                        &mut state.2[i - 3].1
-                    };
-                    *sum = sum.checked_add(term).ok_or(EvaluationError::Overflow)?;
-                }
-            }
         }
     }
     let mut output = BTreeMap::new();
@@ -2913,13 +3018,14 @@ fn evaluate_joined_ordered(
                         Value::Null
                     } else {
                         budget.work(
-                            join.schema()
+                            input
+                                .schema()
                                 .fields()
                                 .len()
                                 .checked_add(96)
                                 .ok_or(EvaluationError::WorkLimit)?,
                         )?;
-                        let ty = join
+                        let ty = input
                             .schema()
                             .fields()
                             .iter()
@@ -2944,14 +3050,14 @@ fn evaluate_joined_ordered(
                     if (if i < 3 { counts[i] } else { extra[i - 3].0 }) == NumericInteger::ZERO {
                         Value::Null
                     } else {
-                        budget.work(join.schema().fields().len())?;
-                        let index = join
+                        budget.work(input.schema().fields().len())?;
+                        let index = input
                             .schema()
                             .fields()
                             .iter()
                             .position(|f| f.id == *field)
                             .expect("validated slot");
-                        let LogicalType::Decimal(ty) = join.schema().fields()[index].data_type
+                        let LogicalType::Decimal(ty) = input.schema().fields()[index].data_type
                         else {
                             unreachable!("validated decimal")
                         };
@@ -3422,9 +3528,25 @@ fn evaluate_node_boundary(
             slots,
             ..
         } => {
-            if matches!(input.node(), Node::InnerJoin { .. })
-                || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))
+            let immediate_join = matches!(input.node(), Node::InnerJoin { .. })
+                || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }));
+            let staged_join = if immediate_join
+                || matches!(input.node(), Node::Source(_))
+                || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))
             {
+                false
+            } else {
+                let mut joined = input.as_ref();
+                for _ in 0..128 {
+                    budget.work(1)?;
+                    match joined.node() {
+                        Node::Filter { input, .. } | Node::Project { input, .. } => joined = input,
+                        _ => break,
+                    }
+                }
+                matches!(joined.node(), Node::InnerJoin { .. })
+            };
+            if immediate_join || staged_join {
                 return evaluate_joined_ordered(
                     plan,
                     input,
