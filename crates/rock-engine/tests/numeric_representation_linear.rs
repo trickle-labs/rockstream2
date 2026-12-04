@@ -1,5 +1,5 @@
-//! Linear epochs fail closed when value equality would erase NUMERIC display scale.
-use rock_algebra::{Expr, Plan, Projection};
+//! Linear epochs preserve NUMERIC display scale where the source rows identify it.
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate_representations};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     scaled_numeric::ScaledNumeric,
@@ -19,10 +19,46 @@ fn numeric(coefficient: i64, scale: i16) -> Value {
     Value::Numeric(ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap())
 }
 fn display(row: &Row) -> String {
-    let [Value::Numeric(value)] = row.values() else {
+    display_values(row.values())
+}
+fn display_values(values: &[Value]) -> String {
+    let [Value::Numeric(value)] = values else {
         panic!("expected numeric")
     };
     value.to_string()
+}
+fn display_bag(rows: &[(Row, i64)]) -> std::collections::BTreeMap<String, i64> {
+    rows.iter()
+        .map(|(row, weight)| (display(row), *weight))
+        .collect()
+}
+fn accumulate_bag(observed: &mut std::collections::BTreeMap<String, i64>, delta: &[(Row, i64)]) {
+    for (label, weight) in display_bag(delta) {
+        let next = observed.get(&label).copied().unwrap_or(0) + weight;
+        if next == 0 {
+            observed.remove(&label);
+        } else {
+            observed.insert(label, next);
+        }
+    }
+}
+fn reference_bag(
+    plan: &Plan,
+    source_rows: &[(Row, i64)],
+) -> std::collections::BTreeMap<String, i64> {
+    evaluate_representations(
+        plan,
+        &Sources::from([(RelationId(1), source_rows.to_vec())]),
+        ReferenceLimits {
+            work: 100_000_000,
+            rows: 100,
+            bytes: 1_000_000,
+        },
+    )
+    .unwrap()
+    .iter()
+    .map(|(row, weight)| (display_values(row.values()), *weight))
+    .collect()
 }
 
 #[test]
@@ -71,7 +107,7 @@ fn source_representations_reject_batch_and_retained_collisions_atomically() {
 }
 
 #[test]
-fn projected_representations_reject_batch_and_retained_collisions_atomically() {
+fn projected_distinct_representations_keep_scale_through_retry_and_retractions() {
     let schema = Schema::new(vec![
         Field {
             id: FieldId(1),
@@ -90,7 +126,7 @@ fn projected_representations_reject_batch_and_retained_collisions_atomically() {
     let row = |value, tag| Row::new(&schema, vec![value, Value::BigInt(tag)]).unwrap();
     let a = row(numeric(10, 1), 1);
     let b = row(numeric(100, 2), 2);
-    let safe = row(numeric(20, 1), 2);
+    let empty = Vec::new();
     let plan = Plan::project(
         Plan::source(RelationId(1), schema.clone()),
         vec![Projection {
@@ -100,39 +136,109 @@ fn projected_representations_reject_batch_and_retained_collisions_atomically() {
         }],
     )
     .unwrap();
-    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let mut bounded = limits();
+    bounded.output_rows = 1;
+    let mut engine = Engine::new(&plan, bounded).unwrap();
+    assert!(engine.output().is_empty());
+    assert!(reference_bag(&plan, &empty).is_empty());
     assert_eq!(
         engine.apply(
             Epoch(0),
             RelationId(1),
             &vec![(a.clone(), 1), (b.clone(), 1)]
         ),
-        Err(Error::RepresentationCollision)
+        Err(Error::OutputLimit)
     );
     assert_eq!(engine.epoch(), Epoch(0));
+    assert!(engine.output().is_empty());
+
+    let mut observed = std::collections::BTreeMap::new();
     let first = engine
         .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1)])
         .unwrap();
-    assert_eq!((display(&first[0].0), first[0].1), ("1.0".into(), 1));
     assert_eq!(
-        engine.apply(Epoch(1), RelationId(1), &vec![(b, 1)]),
-        Err(Error::RepresentationCollision)
+        display_bag(first),
+        std::collections::BTreeMap::from([("1.0".into(), 1)])
     );
-    assert_eq!(engine.epoch(), Epoch(1));
-    let retry = engine
-        .apply(Epoch(1), RelationId(1), &vec![(safe.clone(), 1)])
-        .unwrap();
-    assert_eq!((display(&retry[0].0), retry[0].1), ("2.0".into(), 1));
-    let final_delta = engine
-        .apply(Epoch(2), RelationId(1), &vec![(a, -1), (safe, -1)])
+    accumulate_bag(&mut observed, first);
+    assert_eq!(observed, reference_bag(&plan, &[(a.clone(), 1)]));
+
+    let second = engine
+        .apply(Epoch(1), RelationId(1), &vec![(b.clone(), 1)])
         .unwrap();
     assert_eq!(
-        final_delta
-            .iter()
-            .map(|(row, n)| (display(row), *n))
-            .collect::<Vec<_>>(),
-        vec![("1.0".into(), -1), ("2.0".into(), -1)]
+        display_bag(second),
+        std::collections::BTreeMap::from([("1.00".into(), 1)])
     );
+    accumulate_bag(&mut observed, second);
+    assert_eq!(
+        observed,
+        reference_bag(&plan, &[(a.clone(), 1), (b.clone(), 1)])
+    );
+
+    let removed_a = engine
+        .apply(Epoch(2), RelationId(1), &vec![(a.clone(), -1)])
+        .unwrap();
+    assert_eq!(
+        display_bag(removed_a),
+        std::collections::BTreeMap::from([("1.0".into(), -1)])
+    );
+    accumulate_bag(&mut observed, removed_a);
+    assert_eq!(observed, reference_bag(&plan, &[(b.clone(), 1)]));
+
+    let removed_b = engine
+        .apply(Epoch(3), RelationId(1), &vec![(b.clone(), -1)])
+        .unwrap();
+    assert_eq!(
+        display_bag(removed_b),
+        std::collections::BTreeMap::from([("1.00".into(), -1)])
+    );
+    accumulate_bag(&mut observed, removed_b);
+    assert!(observed.is_empty());
+    assert_eq!(engine.epoch(), Epoch(4));
+    assert_eq!(observed, reference_bag(&plan, &empty));
+}
+
+#[test]
+fn numeric_result_overflow_precedes_output_limit() {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: LogicalType::Numeric,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "tag".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let row = |tag| Row::new(&schema, vec![numeric(10, 1), Value::BigInt(tag)]).unwrap();
+    let plan = Plan::project(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![Projection {
+            id: FieldId(3),
+            name: "n".into(),
+            expr: Expr::Column(FieldId(1)),
+        }],
+    )
+    .unwrap();
+    let mut bounded = limits();
+    bounded.output_rows = 0;
+    let mut engine = Engine::new(&plan, bounded).unwrap();
+    assert_eq!(
+        engine.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(row(1), i64::MAX), (row(2), i64::MAX)]
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(engine.output().is_empty());
 }
 
 #[test]
