@@ -578,13 +578,29 @@ fn bind_aggregate(
                                             || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))))
                                     && plan.schema().fields().iter().any(|f| {
                                         f.id == field
-                                            && matches!(f.data_type, LogicalType::Decimal(_))
+                                            && matches!(
+                                                f.data_type,
+                                                LogicalType::Decimal(_)
+                                                    | LogicalType::SmallInt
+                                                    | LogicalType::Integer
+                                                    | LogicalType::BigInt
+                                            )
                                     }) =>
                             {
-                                AggregateSlot::AvgDecimal {
-                                    field,
-                                    id,
-                                    name: name.clone(),
+                                if plan.schema().fields().iter().any(|f| {
+                                    f.id == field && matches!(f.data_type, LogicalType::Decimal(_))
+                                }) {
+                                    AggregateSlot::AvgDecimal {
+                                        field,
+                                        id,
+                                        name: name.clone(),
+                                    }
+                                } else {
+                                    AggregateSlot::AvgInteger {
+                                        field,
+                                        id,
+                                        name: name.clone(),
+                                    }
                                 }
                             }
                             _ => return Err(BindError::Unsupported),

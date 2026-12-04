@@ -205,6 +205,11 @@ pub enum AggregateSlot {
         id: FieldId,
         name: String,
     },
+    AvgInteger {
+        field: FieldId,
+        id: FieldId,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -600,7 +605,13 @@ impl Plan {
                     return Err(PlanError::WrongExpressionType);
                 }
             }
-            if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
+            if matches!(
+                slot,
+                AggregateSlot::AvgDecimal { .. } | AggregateSlot::AvgInteger { .. }
+            ) {
+                if matches!(slot, AggregateSlot::AvgInteger { .. }) && union_join {
+                    return Err(PlanError::WrongExpressionType);
+                }
                 if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
                     && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. }))
                 {
@@ -614,7 +625,8 @@ impl Plan {
                 AggregateSlot::CountExpr { id, name, .. } => (None, *id, name, false),
                 AggregateSlot::SumDecimal { field, id, name }
                 | AggregateSlot::AvgDecimal { field, id, name } => (Some(*field), *id, name, true),
-                AggregateSlot::SumInteger { field, id, name } => (Some(*field), *id, name, false),
+                AggregateSlot::SumInteger { field, id, name }
+                | AggregateSlot::AvgInteger { field, id, name } => (Some(*field), *id, name, false),
             };
             retained = retained
                 .checked_add(name.capacity())
@@ -629,7 +641,8 @@ impl Plan {
                     | AggregateSlot::CountExpr { id: prior, .. }
                     | AggregateSlot::SumInteger { id: prior, .. }
                     | AggregateSlot::SumDecimal { id: prior, .. }
-                    | AggregateSlot::AvgDecimal { id: prior, .. } => *prior == id,
+                    | AggregateSlot::AvgDecimal { id: prior, .. }
+                    | AggregateSlot::AvgInteger { id: prior, .. } => *prior == id,
                 });
             if duplicate {
                 return Err(PlanError::DuplicateOutput(id));
@@ -637,11 +650,13 @@ impl Plan {
             if let Some(field) = field {
                 let descriptor = Expr::Column(field).descriptor(input.schema())?.0;
                 if descriptor == LogicalType::Numeric
-                    || (matches!(slot, AggregateSlot::SumInteger { .. })
-                        && !matches!(
-                            descriptor,
-                            LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt
-                        ))
+                    || (matches!(
+                        slot,
+                        AggregateSlot::SumInteger { .. } | AggregateSlot::AvgInteger { .. }
+                    ) && !matches!(
+                        descriptor,
+                        LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt
+                    ))
                     || (sum && !matches!(descriptor, LogicalType::Decimal(_)))
                 {
                     return Err(PlanError::WrongExpressionType);
@@ -703,7 +718,8 @@ impl Plan {
                 | AggregateSlot::Count { id, name, .. }
                 | AggregateSlot::CountExpr { id, name, .. } => (*id, name, false),
                 AggregateSlot::SumDecimal { id, name, .. }
-                | AggregateSlot::AvgDecimal { id, name, .. } => (*id, name, true),
+                | AggregateSlot::AvgDecimal { id, name, .. }
+                | AggregateSlot::AvgInteger { id, name, .. } => (*id, name, true),
                 AggregateSlot::SumInteger { field, id, name } => (
                     *id,
                     name,
@@ -2645,6 +2661,7 @@ fn evaluate_joined_ordered(
                 | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                 AggregateSlot::SumDecimal { .. }
                 | AggregateSlot::AvgDecimal { .. }
+                | AggregateSlot::AvgInteger { .. }
                 | AggregateSlot::SumInteger { .. } => Value::Null,
             });
         }
@@ -2750,6 +2767,7 @@ fn evaluate_joined_ordered(
                     | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                     AggregateSlot::SumDecimal { .. }
                     | AggregateSlot::AvgDecimal { .. }
+                    | AggregateSlot::AvgInteger { .. }
                     | AggregateSlot::SumInteger { .. } => Value::Null,
                 });
             }
@@ -2805,7 +2823,8 @@ fn evaluate_joined_ordered(
                     AggregateSlot::Count { field, .. }
                     | AggregateSlot::SumInteger { field, .. }
                     | AggregateSlot::SumDecimal { field, .. }
-                    | AggregateSlot::AvgDecimal { field, .. } => {
+                    | AggregateSlot::AvgDecimal { field, .. }
+                    | AggregateSlot::AvgInteger { field, .. } => {
                         let index = join
                             .schema()
                             .fields()
@@ -2828,6 +2847,7 @@ fn evaluate_joined_ordered(
                     slot,
                     AggregateSlot::SumDecimal { .. }
                         | AggregateSlot::AvgDecimal { .. }
+                        | AggregateSlot::AvgInteger { .. }
                         | AggregateSlot::SumInteger { .. }
                 ) {
                     let coefficient = match value {
@@ -2881,6 +2901,15 @@ fn evaluate_joined_ordered(
                         .and_then(|n| i64::try_from(n).ok())
                         .ok_or(EvaluationError::Overflow)?,
                 ),
+                AggregateSlot::AvgInteger { .. } => {
+                    let count = if i < 3 { counts[i] } else { extra[i - 3].0 };
+                    if count == NumericInteger::ZERO {
+                        Value::Null
+                    } else {
+                        let sum = if i < 3 { sums[i] } else { extra[i - 3].1 };
+                        Value::Numeric(avg_join_decimal_value(sum, count, 0, budget)?)
+                    }
+                }
                 AggregateSlot::SumInteger { field, .. } => {
                     let count = if i < 3 { counts[i] } else { extra[i - 3].0 };
                     if count == NumericInteger::ZERO {
@@ -3431,6 +3460,7 @@ fn evaluate_node_boundary(
                         | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                         AggregateSlot::SumDecimal { .. }
                         | AggregateSlot::AvgDecimal { .. }
+                        | AggregateSlot::AvgInteger { .. }
                         | AggregateSlot::SumInteger { .. } => Value::Null,
                     });
                 }
@@ -3477,6 +3507,7 @@ fn evaluate_node_boundary(
                         | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                         AggregateSlot::SumDecimal { .. }
                         | AggregateSlot::AvgDecimal { .. }
+                        | AggregateSlot::AvgInteger { .. }
                         | AggregateSlot::SumInteger { .. } => Value::Null,
                     });
                 }
@@ -3515,7 +3546,8 @@ fn evaluate_node_boundary(
                             AggregateSlot::Count { field, .. }
                             | AggregateSlot::SumInteger { field, .. }
                             | AggregateSlot::SumDecimal { field, .. }
-                            | AggregateSlot::AvgDecimal { field, .. } => field,
+                            | AggregateSlot::AvgDecimal { field, .. }
+                            | AggregateSlot::AvgInteger { field, .. } => field,
                             _ => unreachable!(),
                         };
                         budget.work(
@@ -3550,6 +3582,7 @@ fn evaluate_node_boundary(
                         slot,
                         AggregateSlot::SumDecimal { .. }
                             | AggregateSlot::AvgDecimal { .. }
+                            | AggregateSlot::AvgInteger { .. }
                             | AggregateSlot::SumInteger { .. }
                     ) {
                         let coefficient = match value {
@@ -3601,6 +3634,18 @@ fn evaluate_node_boundary(
                             i64::try_from(if i < 3 { counts[i] } else { extra[i - 3].0 })
                                 .map_err(|_| EvaluationError::Overflow)?,
                         ),
+                        AggregateSlot::AvgInteger { .. } => {
+                            let count = if i < 3 { counts[i] } else { extra[i - 3].0 };
+                            if count == 0 {
+                                Value::Null
+                            } else {
+                                budget.work(8192)?;
+                                Value::Numeric(avg_bigint_value(
+                                    if i < 3 { sums[i] } else { extra[i - 3].1 },
+                                    count,
+                                )?)
+                            }
+                        }
                         AggregateSlot::SumInteger { field, .. } => {
                             if (if i < 3 { counts[i] } else { extra[i - 3].0 }) == 0 {
                                 Value::Null

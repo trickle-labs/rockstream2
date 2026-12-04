@@ -210,3 +210,7 @@ test = true
 [[example]]
 name = "joined_sum_expression_postgres"
 test = true
+
+[[example]]
+name = "ordered_integer_avg_postgres"
+path = "examples/ordered_integer_avg_postgres.rs"
