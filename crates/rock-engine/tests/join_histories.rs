@@ -90,6 +90,60 @@ fn add(into: &mut ResultBag, from: &ResultBag, sign: i64) {
     }
     into.retain(|_, n| *n != 0);
 }
+fn accumulate(into: &mut ResultBag, emitted: &[(Row, i64)]) {
+    for (row, weight) in emitted {
+        *into.entry(raw(&row)).or_default() += weight;
+    }
+    into.retain(|_, weight| *weight != 0);
+}
+fn reference(
+    plan: &Plan,
+    lschema: &Schema,
+    rschema: &Schema,
+    left: &Bag,
+    right: &Bag,
+) -> ResultBag {
+    let sources = Sources::from([
+        (
+            RelationId(1),
+            left.iter()
+                .map(|(&key, &weight)| (row(lschema, key), weight))
+                .collect(),
+        ),
+        (
+            RelationId(2),
+            right
+                .iter()
+                .map(|(&key, &weight)| (row(rschema, key), weight))
+                .collect(),
+        ),
+    ]);
+    evaluate(
+        plan,
+        &sources,
+        ReferenceLimits {
+            work: 1_000_000,
+            rows: 10_000,
+            bytes: 1_000_000,
+        },
+    )
+    .unwrap()
+    .into_iter()
+    .map(|(row, weight)| (raw(&row), weight))
+    .collect()
+}
+fn assert_cut(
+    plan: &Plan,
+    lschema: &Schema,
+    rschema: &Schema,
+    observed: &ResultBag,
+    left: &Bag,
+    right: &Bag,
+) {
+    let raw_expected = expected(left, right);
+    assert_eq!(observed, &raw_expected);
+    assert_eq!(reference(plan, lschema, rschema, left, right), raw_expected);
+}
 fn strategy() -> impl Strategy<Value = History> {
     let item = (proptest::option::of(0u8..3), 0u8..3, 1u8..4);
     proptest::collection::vec(
@@ -165,30 +219,10 @@ fn run(history: &History, omit_cross: bool) -> Result<(), TestCaseError> {
         left = nl;
         right = nr;
         let raw_expected = expected(&left, &right);
-        let sources = Sources::from([
-            (
-                RelationId(1),
-                left.iter().map(|(&k, &n)| (row(&lschema, k), n)).collect(),
-            ),
-            (
-                RelationId(2),
-                right.iter().map(|(&k, &n)| (row(&rschema, k), n)).collect(),
-            ),
-        ]);
-        let reference: ResultBag = evaluate(
-            &plan,
-            &sources,
-            ReferenceLimits {
-                work: 1_000_000,
-                rows: 10_000,
-                bytes: 1_000_000,
-            },
-        )
-        .unwrap()
-        .into_iter()
-        .map(|(r, n)| (raw(&r), n))
-        .collect();
-        prop_assert_eq!(&reference, &raw_expected);
+        prop_assert_eq!(
+            &reference(&plan, &lschema, &rschema, &left, &right),
+            &raw_expected
+        );
         prop_assert_eq!(&observed, &raw_expected);
         prop_assert_eq!(engine.epoch(), Epoch(cut as u64 + 1));
     }
@@ -243,4 +277,115 @@ fn omitted_cross_term_fixed_replay() {
 fn production_cross_term_mutant_counterexample_replays() {
     let history = vec![(vec![(Some(2), 0, 1)], vec![(Some(2), 0, 1)], false)];
     assert!(run(&history, false).is_ok());
+}
+
+#[test]
+fn split_reversed_transaction_fragments_match_consolidated_epoch() {
+    let lschema = schema(1);
+    let rschema = schema(3);
+    let plan = Plan::inner_join(
+        Plan::source(RelationId(1), lschema.clone()),
+        Plan::source(RelationId(2), rschema.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let make_engine = || {
+        JoinEngine::new(
+            &plan,
+            Limits {
+                input_rows: 16,
+                state_rows: 128,
+                output_rows: 128,
+                bytes: 4_000_000,
+                work: 100_000_000,
+            },
+        )
+        .unwrap()
+    };
+    let mut engines = [make_engine(), make_engine(), make_engine()];
+    let mut observed = [ResultBag::new(), ResultBag::new(), ResultBag::new()];
+    let empty = Bag::new();
+    for result in &observed {
+        assert_cut(&plan, &lschema, &rschema, result, &empty, &empty);
+    }
+
+    let parent_left = Bag::from([((Some(1), 0), 2)]);
+    let parent_right = Bag::from([((Some(1), 10), 2)]);
+    let parent_left_changes = vec![(row(&lschema, (Some(1), 0)), 2)];
+    let parent_right_changes = vec![(row(&rschema, (Some(1), 10)), 2)];
+    for (engine, result) in engines.iter_mut().zip(&mut observed) {
+        accumulate(
+            result,
+            engine
+                .apply(Epoch(0), &parent_left_changes, &parent_right_changes)
+                .unwrap(),
+        );
+        assert_cut(
+            &plan,
+            &lschema,
+            &rschema,
+            result,
+            &parent_left,
+            &parent_right,
+        );
+    }
+
+    let final_left = Bag::from([((Some(1), 1), 2)]);
+    let final_right = Bag::from([((Some(1), 11), 2)]);
+    let consolidated_left = changes(&lschema, &parent_left, &final_left);
+    let consolidated_right = changes(&rschema, &parent_right, &final_right);
+    let removed_left = row(&lschema, (Some(1), 0));
+    let added_left = row(&lschema, (Some(1), 1));
+    let removed_right = row(&rschema, (Some(1), 10));
+    let added_right = row(&rschema, (Some(1), 11));
+    assert_eq!(
+        consolidated_left,
+        vec![(removed_left.clone(), -2), (added_left.clone(), 2)]
+    );
+    assert_eq!(
+        consolidated_right,
+        vec![(removed_right.clone(), -2), (added_right.clone(), 2)]
+    );
+    let split_left = vec![
+        (added_left.clone(), 1),
+        (added_left.clone(), 1),
+        (removed_left.clone(), -1),
+        (removed_left, -1),
+    ];
+    let split_right = vec![
+        (added_right.clone(), 1),
+        (added_right.clone(), 1),
+        (removed_right.clone(), -1),
+        (removed_right, -1),
+    ];
+    let mut dropped_left = split_left.clone();
+    dropped_left.remove(0);
+    let dropped_left_result = Bag::from([((Some(1), 1), 1)]);
+    let encodings = [
+        (&consolidated_left, &consolidated_right),
+        (&split_left, &split_right),
+        (&dropped_left, &split_right),
+    ];
+    let results = [
+        (&final_left, &final_right),
+        (&final_left, &final_right),
+        (&dropped_left_result, &final_right),
+    ];
+    for index in 0..engines.len() {
+        let (left, right) = encodings[index];
+        accumulate(
+            &mut observed[index],
+            engines[index].apply(Epoch(1), left, right).unwrap(),
+        );
+        assert_cut(
+            &plan,
+            &lschema,
+            &rschema,
+            &observed[index],
+            results[index].0,
+            results[index].1,
+        );
+    }
+    assert_eq!(observed[0], observed[1]);
+    assert_ne!(observed[2], expected(&final_left, &final_right));
 }
