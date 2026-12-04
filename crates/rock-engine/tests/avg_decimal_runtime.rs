@@ -4,7 +4,7 @@ use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
 };
-use rock_engine::{AvgEngine, AvgRow, Error, Limits};
+use rock_engine::{AvgChanges, AvgEngine, AvgRow, Error, Limits};
 use std::collections::BTreeMap;
 fn schema(ty: DecimalType) -> Schema {
     Schema::new(vec![
@@ -205,6 +205,108 @@ fn postgresql_raw_scale_rounding_and_full_range() {
         "0.99999999999999999978"
     );
 }
+
+#[test]
+fn precision_38_extreme_scale_avg_with_wide_support() {
+    fn accumulate(bag: &mut BTreeMap<AvgRow, i64>, changes: AvgChanges<'_>) {
+        for (row, weight) in changes.iter() {
+            *bag.entry(row.to_owned()).or_default() += weight;
+        }
+        bag.retain(|_, weight| *weight != 0);
+    }
+
+    fn assert_bag(bag: &BTreeMap<AvgRow, i64>, expected: Option<(&str, i16)>) {
+        assert_eq!(bag.len(), 1);
+        let (row, weight) = bag.first_key_value().unwrap();
+        assert_eq!(*weight, 1);
+        match (row.values(), expected) {
+            ([Value::Null], None) => (),
+            ([Value::Numeric(actual)], Some((text, scale))) => {
+                assert_eq!(actual.scale(), scale);
+                assert_eq!(actual.to_string(), text);
+            }
+            _ => panic!("unexpected DECIMAL AVG output"),
+        }
+    }
+
+    fn assert_reference(bag: &BTreeMap<Row, i64>, expected: Option<(&str, i16)>) {
+        assert_eq!(bag.len(), 1);
+        let (row, weight) = bag.first_key_value().unwrap();
+        assert_eq!(*weight, 1);
+        match (row.values(), expected) {
+            ([Value::Null], None) => (),
+            ([Value::Numeric(actual)], Some((text, scale))) => {
+                assert_eq!(actual.scale(), scale);
+                assert_eq!(actual.to_string(), text);
+            }
+            _ => panic!("unexpected DECIMAL AVG reference output"),
+        }
+    }
+
+    let max = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+    let reference_limits = ReferenceLimits {
+        rows: 10_000,
+        bytes: 100_000_000,
+        work: 100_000_000,
+    };
+    for (scale, expected, output_scale) in [
+        (-1000, format!("4{}5{}", "9".repeat(37), "0".repeat(999)), 0),
+        (
+            1000,
+            format!("0.{}5{}", "0".repeat(962), "0".repeat(37)),
+            1000,
+        ),
+    ] {
+        let ty = DecimalType::new(38, scale).unwrap();
+        let p = plan(ty, false);
+        let input = vec![
+            (row(ty, 1, Some(max)), i64::MAX),
+            (row(ty, 2, Some(0)), i64::MAX),
+        ];
+        let mut engine = AvgEngine::new(&p, limits()).unwrap();
+        let mut observed = BTreeMap::new();
+        accumulate(&mut observed, engine.output());
+        assert_bag(&observed, None);
+        let empty = evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![])]),
+            reference_limits,
+        )
+        .unwrap();
+        assert_reference(&empty, None);
+
+        accumulate(
+            &mut observed,
+            engine.apply(Epoch(0), RelationId(1), &input).unwrap(),
+        );
+        assert_bag(&observed, Some((&expected, output_scale)));
+        let reference = evaluate(
+            &p,
+            &Sources::from([(RelationId(1), input.clone())]),
+            reference_limits,
+        )
+        .unwrap();
+        assert_reference(&reference, Some((&expected, output_scale)));
+
+        let retractions: Vec<_> = input
+            .iter()
+            .map(|(row, weight)| (row.clone(), -*weight))
+            .collect();
+        accumulate(
+            &mut observed,
+            engine.apply(Epoch(1), RelationId(1), &retractions).unwrap(),
+        );
+        assert_bag(&observed, None);
+        let empty_after = evaluate(
+            &p,
+            &Sources::from([(RelationId(1), vec![])]),
+            reference_limits,
+        )
+        .unwrap();
+        assert_reference(&empty_after, None);
+    }
+}
+
 #[test]
 fn grouped_null_and_retractions() {
     let ty = DecimalType::new(3, 2).unwrap();
