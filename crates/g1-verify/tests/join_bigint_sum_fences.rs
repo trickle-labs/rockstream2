@@ -2,7 +2,7 @@ use rock_core::{Field, FieldId, LogicalType, RelationId, Schema};
 use rock_engine::{Error, JoinCountEngine, Limits};
 use rock_sql::{Relation, bind_join};
 #[test]
-fn sql_joined_bigint_sum_remains_column_only_and_distinct_source() {
+fn sql_joined_bigint_sum_retains_source_and_filter_fences() {
     let s = Schema::new(vec![
         Field {
             id: FieldId(1),
@@ -41,7 +41,6 @@ fn sql_joined_bigint_sum_remains_column_only_and_distinct_source() {
     assert!(JoinCountEngine::new(&plan, limits).is_ok());
     for sql in [
         "SELECT SUM(b.v) FROM l a JOIN l b ON a.k = b.k",
-        "SELECT SUM(b.v + 1) FROM l a JOIN r b ON a.k = b.k",
         "SELECT SUM(b.v) FROM l a JOIN r b ON a.k = b.k WHERE a.k > 0",
         "SELECT SUM(b.v) FROM l a JOIN r b ON (a.k > 0) = (b.k > 0)",
     ] {

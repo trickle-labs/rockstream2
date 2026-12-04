@@ -39,3 +39,29 @@ assert engine==EXPECTED,(engine,EXPECTED)
 pg=subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert pg==EXPECTED+['numeric'],(pg,EXPECTED)
 print('original SQL grouped/scalar cuts, controls and PostgreSQL type match')
+
+# Joined BIGINT expression SUM uses original SQL and independent snapshots.
+EXPR_SQL = [
+    'SELECT l.k, SUM(r.v+1) AS total FROM l JOIN r ON l.k=r.k GROUP BY l.k',
+    'SELECT l.k, SUM(r.other+1) AS total FROM l JOIN r ON l.k=r.k GROUP BY l.k',
+    'SELECT l.k, SUM(r.v+1) AS total FROM l JOIN r ON l.k=r.alt GROUP BY l.k',
+]
+EXPR_EXPECTED = ['0|||', '1|1:12|1:58|1:10', '2|1:3,2:4|1:19,2:5|1:5', '3|||']
+def expr_bag(query):
+    return "COALESCE((SELECT string_agg(k::text || ':' || COALESCE(total::text,'NULL'), ',' ORDER BY k) FROM (" + query + ") q),'')"
+def expr_cut(i):
+    return "SELECT '" + str(i) + "|' || " + " || '|' || ".join(map(expr_bag, EXPR_SQL)) + ';'
+expr_commands = [
+    'CREATE TEMP TABLE l(k bigint); CREATE TEMP TABLE r(k bigint, alt bigint, v bigint, other bigint);', expr_cut(0),
+    'BEGIN; INSERT INTO l VALUES (1),(1); INSERT INTO r VALUES (1,8,2,9),(1,8,2,9),(1,8,NULL,8),(9,1,4,7); COMMIT;', expr_cut(1),
+    'BEGIN; DELETE FROM l WHERE ctid=(SELECT ctid FROM l WHERE k=1 LIMIT 1); INSERT INTO l VALUES (2); DELETE FROM r WHERE ctid=(SELECT ctid FROM r WHERE k=1 AND v=2 LIMIT 1); INSERT INTO r VALUES (2,9,3,4); COMMIT;', expr_cut(2),
+    'BEGIN; DELETE FROM l; DELETE FROM r; COMMIT;', expr_cut(3),
+    "SELECT pg_typeof(SUM(v+1))::text FROM r;",
+]
+expr_cargo = ['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','joined_sum_expression_postgres']
+assert subprocess.run(expr_cargo+['--','--sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()==EXPR_SQL
+expr_engine = subprocess.run(expr_cargo,cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert expr_engine == EXPR_EXPECTED, (expr_engine,EXPR_EXPECTED)
+expr_pg = subprocess.run(['psql','-X','-v','ON_ERROR_STOP=1','-qAt','-d','postgres'],input='\n'.join(expr_commands),env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert expr_pg == EXPR_EXPECTED+['numeric'], (expr_pg,EXPR_EXPECTED)
+print('joined SUM(expression) original SQL, wrong argument/key and PostgreSQL type match')

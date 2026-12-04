@@ -196,6 +196,7 @@ fn bind_select(
             &|expr, schema| expression(expr, schema, &qualifier),
             true,
             false,
+            false,
         )?;
         if derived
             && !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }))
@@ -415,6 +416,7 @@ fn bind_aggregate(
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
     direct_source: bool,
     union_roles: bool,
+    simple_join_sum: bool,
 ) -> Result<Plan, BindError> {
     let mut group_ids = Vec::new();
     for group in groups {
@@ -646,11 +648,21 @@ fn bind_aggregate(
                     count_arg = Some(aggregate_argument(function, plan.schema(), resolve, true)?);
                     Expr::Column(count_id)
                 } else if is_sum_name(function)? && sum_field.is_none() {
-                    let Some(expr) =
-                        aggregate_argument(function, plan.schema(), resolve, direct_source)?
+                    let Some(expr) = aggregate_argument(function, plan.schema(), resolve, true)?
                     else {
                         return Err(BindError::Unsupported);
                     };
+                    if !direct_source
+                        && !matches!(expr, Expr::Column(_))
+                        && (!simple_join_sum
+                            || !matches!(plan.node(), Node::InnerJoin { .. })
+                            || !matches!(
+                                expr.descriptor(plan.schema()),
+                                Ok((LogicalType::BigInt, _))
+                            ))
+                    {
+                        return Err(BindError::Unsupported);
+                    }
                     sum_field = Some(expr);
                     Expr::Column(sum_id)
                 } else if is_avg_name(function)? && avg_field.is_none() {
@@ -740,7 +752,7 @@ fn bind_aggregate(
         {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
         }
-        (None, Some(expr @ Expr::Column(_)), None, Some(LogicalType::BigInt))
+        (None, Some(expr), None, Some(LogicalType::BigInt))
             if matches!(plan.node(), Node::InnerJoin { left, .. } if !matches!(left.node(), Node::UnionAll { .. })) =>
         {
             Plan::sum_bigint_expr(plan, group_ids, expr, sum_id, "sum".into())
@@ -1279,6 +1291,7 @@ fn bind_join_parts(
         plan = Plan::filter(plan, expr).map_err(BindError::InvalidPlan)?;
     }
     if has_function(&projection) || !groups.is_empty() {
+        let simple_join_sum = source_ids[0] != source_ids[1] && !computed;
         let aggregate = bind_aggregate(
             plan,
             &projection,
@@ -1286,8 +1299,9 @@ fn bind_join_parts(
             &|expr, schema| join_expression(expr, &columns, schema),
             false,
             false,
+            simple_join_sum,
         )?;
-        if (source_ids[0] == source_ids[1] || computed)
+        if !simple_join_sum
             && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
         {
             return Err(BindError::Unsupported);
@@ -1498,6 +1512,7 @@ fn bind_union_join(
         &|expr, schema| join_expression(expr, &columns, schema),
         false,
         true,
+        false,
     )?;
     if !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. } | Node::SumDecimal { .. } | Node::OrderedAggregates { .. }))
     {
