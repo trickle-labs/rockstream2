@@ -1,0 +1,18 @@
+# First generated case from proptest 1.11.0, ChaCha seed 0x14500401.
+# epoch,relation,weight,region,enabled,score
+0,customer,1,North,,
+0,order,2,,true,NULL
+0,order,1,,false,9223372036854775807
+1,customer,-1,North,,
+1,customer,1,South,,
+1,order,-2,,true,NULL
+1,order,1,,true,7
+2,customer,-1,South,,
+2,customer,2,East,,
+2,order,-1,,true,7
+2,order,3,,true,6
+2,order,-1,,false,9223372036854775807
+3,customer,-2,East,,
+3,customer,3,West,,
+3,order,-3,,true,6
+3,order,2,,true,NULL

@@ -230,6 +230,7 @@ name = "g1-verify"
 version = "0.1.0"
 dependencies = [
  "allocation-counter",
+ "proptest",
  "rock-algebra",
  "rock-core",
  "rock-engine",

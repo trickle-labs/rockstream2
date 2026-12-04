@@ -1448,10 +1448,12 @@ filtered_count_pg = subprocess.run(
     ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
     input='\n'.join(filtered_count_commands), text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-filtered_count_engine = subprocess.run(
+filtered_count_engine_output = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'filtered_join_count_expr'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
+filtered_count_engine = [line for line in filtered_count_engine_output if not line.startswith('g')]
+filtered_count_generated_engine = [line for line in filtered_count_engine_output if line.startswith('g')]
 def filtered_count_cuts_match(pg, engine):
     return (
         len(pg) == 7
@@ -1466,6 +1468,81 @@ filtered_count_bad_initial[0] = '0|unexpected:0'
 if filtered_count_cuts_match(filtered_count_pg, filtered_count_bad_initial):
     raise AssertionError('filtered COUNT checker failed to detect incorrect initial output')
 print('PostgreSQL original filtered join COUNT(expression) cuts and wrong-argument control passed')
+
+# Replay one retained generated history through the same original SQL.
+filtered_count_fixture_path = root / 'fixtures' / 'g1' / 'filtered-join-count-expression' / 'transactions.csv'
+with filtered_count_fixture_path.open(newline='') as fixture_file:
+    filtered_count_transactions = list(csv.reader(line for line in fixture_file if not line.startswith('#')))
+for row in filtered_count_transactions:
+    if len(row) != 6 or int(row[0]) not in range(4) or int(row[2]) == 0:
+        raise ValueError('invalid generated filtered COUNT fixture epoch or weight')
+    if row[1] == 'customer':
+        if row[3] not in ('North', 'South', 'East', 'West') or row[4:] != ['', '']:
+            raise ValueError('invalid generated filtered COUNT customer row')
+    elif row[1] == 'order':
+        if row[3] != '' or row[4] not in ('true', 'false') or row[5] == '':
+            raise ValueError('invalid generated filtered COUNT order row')
+        if row[5] != 'NULL':
+            int(row[5])
+    else:
+        raise ValueError('invalid generated filtered COUNT relation')
+
+filtered_count_generated_commands = [
+    'CREATE TEMP TABLE customers (customer_id bigint, region text);',
+    'CREATE TEMP TABLE orders (customer_id bigint, enabled boolean, score bigint);',
+    filtered_count_cut('g0', filtered_count_query),
+]
+for epoch in range(4):
+    filtered_count_generated_commands.append('BEGIN;')
+    for row_epoch, relation, weight, region, enabled, score in filtered_count_transactions:
+        if int(row_epoch) != epoch:
+            continue
+        weight = int(weight)
+        if relation == 'customer':
+            target = 'customers'
+            predicate = f"customer_id=7 AND region='{region}'"
+            values = f"7, '{region}'"
+        else:
+            target = 'orders'
+            score_predicate = 'score IS NULL' if score == 'NULL' else f'score={int(score)}'
+            predicate = f'customer_id=7 AND enabled={enabled} AND {score_predicate}'
+            score_value = 'NULL' if score == 'NULL' else str(int(score))
+            values = f'7, {enabled}, {score_value}'
+        if weight > 0:
+            filtered_count_generated_commands.extend(
+                f'INSERT INTO {target} VALUES ({values});' for _ in range(weight)
+            )
+        else:
+            deleted = -weight
+            filtered_count_generated_commands.append(
+                f"DO $$ DECLARE deleted_rows bigint; BEGIN DELETE FROM {target} "
+                f"WHERE ctid IN (SELECT ctid FROM {target} WHERE {predicate} LIMIT {deleted}); "
+                f"GET DIAGNOSTICS deleted_rows = ROW_COUNT; IF deleted_rows <> {deleted} "
+                "THEN RAISE EXCEPTION 'generated filtered COUNT retraction mismatch'; END IF; END $$;"
+            )
+    filtered_count_generated_commands.append('COMMIT;')
+    filtered_count_generated_commands.append(filtered_count_cut(f'g{epoch + 1}', filtered_count_query))
+    if epoch == 0:
+        filtered_count_generated_commands.append(filtered_count_cut('gwrong', filtered_count_wrong))
+filtered_count_generated_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(filtered_count_generated_commands), text=True, capture_output=True,
+    check=True, env=os.environ,
+).stdout.splitlines()
+filtered_count_generated_pg_cuts = [
+    line for line in filtered_count_generated_pg if not line.startswith('gwrong|')
+]
+filtered_count_generated_wrong = next(
+    line for line in filtered_count_generated_pg if line.startswith('gwrong|')
+)
+if (filtered_count_generated_engine != filtered_count_generated_pg_cuts
+        or filtered_count_generated_pg_cuts[1].partition('|')[2]
+        == filtered_count_generated_wrong.partition('|')[2]):
+    raise AssertionError(
+        'generated original filtered join COUNT SQL or wrong-argument control failed: '
+        f'engine={filtered_count_generated_engine!r}, postgres={filtered_count_generated_pg!r}'
+    )
+print('PostgreSQL original SQL matches the retained generated filtered join COUNT history and wrong-argument control')
 
 # Filtered self-join with distinct alias keys and a wrong-key control.
 self_expr_query = 'SELECT a.left_key, COUNT(b.score + 1) AS n FROM items a JOIN items b ON a.left_key = b.right_key WHERE b.enabled GROUP BY a.left_key'
