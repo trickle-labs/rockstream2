@@ -1,5 +1,5 @@
-//! W1-G join-only replay against independently reconstructed and recorded v1 bags.
-use rock_algebra::Plan;
+//! W1-G join-only replay recovered from historical PR #196.
+use rock_algebra::{Plan, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{JoinEngine, Limits};
 use std::collections::BTreeMap;
@@ -93,8 +93,31 @@ fn w1g_join_emitted_deltas_match_donor_and_raw_bags_at_every_cut() {
     let mut orders = BTreeMap::new();
     let mut observed = Bag::new();
     let donor = donor_cuts();
+    let lines: Vec<_> = include_str!("../../../fixtures/w1g/donor-join-actual.txt")
+        .lines()
+        .filter(|line| line.starts_with("cut "))
+        .collect();
+    assert_eq!(lines.len(), donor.len());
+    for (cut, bag) in donor.iter().enumerate() {
+        assert_eq!(lines[cut], format!("cut {cut}: {bag:?}"));
+    }
+    // JoinEngine has no constructor-output accessor; observe an empty epoch.
+    assert!(engine.apply(Epoch(0), &vec![], &vec![]).unwrap().is_empty());
     assert_eq!(observed, donor[0]);
     assert_eq!(observed, raw_batch(&customers, &orders));
+    assert!(
+        evaluate(
+            &plan,
+            &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+            ReferenceLimits {
+                rows: 1000,
+                bytes: 1_000_000,
+                work: 100_000_000,
+            },
+        )
+        .unwrap()
+        .is_empty()
+    );
     let fixture = include_str!("../../../fixtures/w1g/transactions.csv");
     for epoch in 0..4 {
         let mut left = Vec::new();
@@ -140,7 +163,9 @@ fn w1g_join_emitted_deltas_match_donor_and_raw_bags_at_every_cut() {
                 _ => panic!("unknown relation"),
             }
         }
-        let delta = engine.apply(Epoch(epoch as u64), &left, &right).unwrap();
+        let delta = engine
+            .apply(Epoch(epoch as u64 + 1), &left, &right)
+            .unwrap();
         apply_delta(&mut observed, delta);
         assert_eq!(
             observed,
@@ -154,8 +179,40 @@ fn w1g_join_emitted_deltas_match_donor_and_raw_bags_at_every_cut() {
             "recorded donor bag at cut {}",
             epoch + 1
         );
+        let sources = Sources::from([
+            (
+                RelationId(1),
+                customers
+                    .iter()
+                    .map(|(&key, &value)| (row(&left_schema, key, value), 1))
+                    .collect(),
+            ),
+            (
+                RelationId(2),
+                orders
+                    .values()
+                    .map(|&(key, value)| (row(&right_schema, key, value), 1))
+                    .collect(),
+            ),
+        ]);
+        let reference = evaluate(
+            &plan,
+            &sources,
+            ReferenceLimits {
+                rows: 1000,
+                bytes: 1_000_000,
+                work: 100_000_000,
+            },
+        )
+        .unwrap();
+        let mut reference_bag = Bag::new();
+        apply_delta(
+            &mut reference_bag,
+            &reference.into_iter().collect::<Vec<_>>(),
+        );
+        assert_eq!(observed, reference_bag, "batch bag at cut {}", epoch + 1);
     }
-    assert_eq!(engine.epoch(), Epoch(4));
+    assert_eq!(engine.epoch(), Epoch(5));
     assert_eq!(customers.len(), 2);
     assert!(orders.is_empty());
 }

@@ -7,7 +7,7 @@ use rock_core::{Field, FieldId, LogicalType, RelationId, Row, RowError, Schema, 
 use std::collections::BTreeMap;
 
 #[test]
-fn decimal_literals_require_matching_descriptor_and_decimal_equality_is_unsupported() {
+fn decimal_literals_require_matching_descriptor() {
     use rock_core::decimal::{Decimal, DecimalType};
     let ty = DecimalType::new(3, 2).unwrap();
     let other = DecimalType::new(3, 1).unwrap();
@@ -28,12 +28,12 @@ fn decimal_literals_require_matching_descriptor_and_decimal_equality_is_unsuppor
         Plan::project(input.clone(), projection(literal(other))),
         Err(PlanError::InvalidLiteral)
     );
-    assert_eq!(
+    assert!(
         Plan::filter(
             input,
             Expr::Equal(Box::new(literal(ty)), Box::new(literal(ty)))
-        ),
-        Err(PlanError::UnsupportedDecimalOperation)
+        )
+        .is_ok()
     );
 }
 
@@ -195,6 +195,60 @@ fn projection_consolidates_collisions_and_preserves_errors() {
 }
 
 #[test]
+fn invisible_projection_collision_followed_by_false_filter() {
+    // Each source row is independently representable; only the invisible
+    // projected row has weight M+1.
+    let projected = Plan::project(source(), vec![project(11, col(1))]).unwrap();
+    let plan = Plan::filter(
+        projected.clone(),
+        Expr::Literal {
+            value: Value::Boolean(false),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let input = source_schema();
+    let sources = BTreeMap::from([(
+        RelationId(7),
+        vec![
+            (
+                row(&input, vec![Value::Text("A".into()), Value::BigInt(1)]),
+                i64::MAX,
+            ),
+            (
+                row(&input, vec![Value::Text("A".into()), Value::BigInt(2)]),
+                1,
+            ),
+        ],
+    )]);
+    assert_eq!(evaluate(&plan, &sources), Ok(BTreeMap::new()));
+    assert_eq!(
+        evaluate(&projected, &sources),
+        Err(EvaluationError::Overflow)
+    );
+    let bad = BTreeMap::from([(
+        RelationId(7),
+        vec![(
+            row(
+                &input,
+                vec![Value::Text("A".into()), Value::BigInt(i64::MAX)],
+            ),
+            1,
+        )],
+    )]);
+    let false_expr = || Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let overflowing =
+        |input| Plan::project(input, vec![project(12, plus(col(2), int(1)))]).unwrap();
+    let before = Plan::filter(overflowing(source()), false_expr()).unwrap();
+    let after = overflowing(Plan::filter(source(), false_expr()).unwrap());
+    assert_eq!(evaluate(&before, &bad), Err(EvaluationError::Overflow));
+    assert_eq!(evaluate(&after, &bad), Ok(BTreeMap::new()));
+}
+
+#[test]
 fn source_admission_rejects_wrong_schema_negative_and_overflow() {
     let source = source();
     assert_eq!(
@@ -308,4 +362,97 @@ fn evaluate(
             bytes: 100_000_000,
         },
     )
+}
+
+#[test]
+fn narrow_integer_arithmetic_is_rejected_by_plan_validation() {
+    for data_type in [LogicalType::SmallInt, LogicalType::Integer] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type,
+            nullable: false,
+        }])
+        .unwrap();
+        let source = Plan::source(RelationId(1), schema);
+        assert_eq!(
+            Plan::project(source, vec![project(2, plus(col(1), col(1)))]),
+            Err(PlanError::WrongExpressionType)
+        );
+    }
+}
+
+#[test]
+fn narrow_integer_equality_keeps_null_unknown() {
+    for (ty, value) in [
+        (LogicalType::SmallInt, Value::SmallInt(i16::MIN)),
+        (LogicalType::Integer, Value::Integer(i32::MAX)),
+    ] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "n".into(),
+            data_type: ty,
+            nullable: true,
+        }])
+        .unwrap();
+        let plan = Plan::filter(
+            Plan::source(RelationId(1), schema.clone()),
+            Expr::Equal(Box::new(col(1)), Box::new(col(1))),
+        )
+        .unwrap();
+        let present = Row::new(&schema, vec![value]).unwrap();
+        let null = Row::new(&schema, vec![Value::Null]).unwrap();
+        let sources = Sources::from([(RelationId(1), vec![(present.clone(), 2), (null, 1)])]);
+        assert_eq!(
+            rock_algebra::evaluate(
+                &plan,
+                &sources,
+                rock_algebra::ReferenceLimits {
+                    work: 100_000,
+                    rows: 100,
+                    bytes: 100_000
+                }
+            ),
+            Ok(BTreeMap::from([(present, 2)]))
+        );
+    }
+}
+
+#[test]
+fn decimal_equality_accepts_same_descriptor_expression_operands() {
+    use rock_core::decimal::{Decimal, DecimalType};
+    let source_type = DecimalType::new(4, 2).unwrap();
+    let target_type = DecimalType::new(3, 1).unwrap();
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "x".into(),
+            data_type: LogicalType::Decimal(source_type),
+            nullable: true,
+        },
+        Field {
+            id: FieldId(2),
+            name: "y".into(),
+            data_type: LogicalType::Decimal(target_type),
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let input = Plan::source(RelationId(1), schema);
+    let cast = Expr::CastDecimal {
+        field: FieldId(1),
+        target: target_type,
+    };
+    let literal = Expr::Literal {
+        value: Value::Decimal(Decimal::new(target_type, 13).unwrap()),
+        data_type: LogicalType::Decimal(target_type),
+    };
+    for (left, right) in [
+        (cast.clone(), Expr::Column(FieldId(2))),
+        (Expr::Column(FieldId(2)), cast.clone()),
+        (cast.clone(), cast.clone()),
+        (cast.clone(), literal),
+    ] {
+        assert!(Plan::filter(input.clone(), Expr::Equal(Box::new(left), Box::new(right))).is_ok());
+    }
 }

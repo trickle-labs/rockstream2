@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use rock_algebra::{Expr, Plan, Projection, Sources};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Value};
-use rock_engine::{Engine, Error, Limits};
+use rock_engine::{Engine, Error, Limits, SumEngine};
 
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
     Field {
@@ -77,6 +77,57 @@ fn apply_delta(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
             bag.insert(row.clone(), next);
         }
     }
+}
+
+#[test]
+fn invisible_projection_collision_and_scalar_order() {
+    let input = || Plan::source(RelationId(1), schema());
+    let project = |plan: Plan, expr| {
+        Plan::project(
+            plan,
+            vec![Projection {
+                id: FieldId(3),
+                name: "value".into(),
+                expr,
+            }],
+        )
+        .unwrap()
+    };
+    let false_expr = || Expr::Literal {
+        value: Value::Boolean(false),
+        data_type: LogicalType::Boolean,
+    };
+    let projected = project(input(), Expr::Column(FieldId(2)));
+    let masked = Plan::filter(projected.clone(), false_expr()).unwrap();
+    let changes = vec![(row(1, Some(1)), i64::MAX), (row(2, Some(1)), 1)];
+    assert_eq!(
+        Engine::new(&masked, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &changes),
+        Ok(&[][..])
+    );
+    assert_eq!(
+        Engine::new(&projected, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &changes),
+        Err(Error::Overflow)
+    );
+    let scalar = || Expr::Add(Box::new(Expr::Column(FieldId(2))), Box::new(literal(1)));
+    let eager = Plan::filter(project(input(), scalar()), false_expr()).unwrap();
+    let masked = project(Plan::filter(input(), false_expr()).unwrap(), scalar());
+    let bad = vec![(row(1, Some(i64::MAX)), 1)];
+    assert_eq!(
+        Engine::new(&eager, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &bad),
+        Err(Error::Overflow)
+    );
+    assert_eq!(
+        Engine::new(&masked, limits())
+            .unwrap()
+            .apply(Epoch(0), RelationId(1), &bad),
+        Ok(&[][..])
+    );
 }
 
 #[test]
@@ -394,6 +445,28 @@ fn evaluate(
 }
 
 #[test]
+fn union_all_accepts_sources_and_sum_still_rejects_it() {
+    let plan = Plan::union_all(
+        Plan::source(RelationId(1), schema()),
+        Plan::source(RelationId(2), schema()),
+    )
+    .unwrap();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let left = vec![(row(1, Some(2)), 1)];
+    let right = vec![(row(2, Some(3)), 1)];
+    assert_eq!(
+        engine
+            .apply_sources(Epoch(0), &[(RelationId(1), &left), (RelationId(2), &right)])
+            .unwrap(),
+        &[(row(1, Some(2)), 1), (row(2, Some(3)), 1)]
+    );
+    assert!(matches!(
+        SumEngine::new(&plan, limits()),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
 fn linear_engine_rejects_count_plans() {
     let plan = Plan::count(
         Plan::source(RelationId(1), schema()),
@@ -407,4 +480,81 @@ fn linear_engine_rejects_count_plans() {
         Engine::new(&plan, limits()),
         Err(Error::UnsupportedPlan)
     ));
+}
+
+#[test]
+fn zero_weight_rows_are_validated_before_atomic_commit() {
+    let plan = plan();
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    let valid = row(1, Some(2));
+    let invalid_schema = rock_core::Schema::new(vec![
+        field(1, "id", LogicalType::BigInt, false),
+        field(2, "x", LogicalType::Boolean, false),
+    ])
+    .unwrap();
+    let invalid = Row::new(
+        &invalid_schema,
+        vec![Value::BigInt(2), Value::Boolean(true)],
+    )
+    .unwrap();
+    assert!(matches!(
+        engine.apply(
+            Epoch(0),
+            RelationId(1),
+            &vec![(valid.clone(), 1), (invalid, 0)]
+        ),
+        Err(Error::InvalidRow(_))
+    ));
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(valid.clone(), 1)])
+            .unwrap(),
+        &vec![(result(3), 1)]
+    );
+    assert!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(row(3, Some(4)), 0)])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        engine.apply(Epoch(2), RelationId(1), &vec![(row(3, Some(4)), -1)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(valid, -1)])
+            .unwrap(),
+        &vec![(result(3), -1)]
+    );
+}
+
+#[test]
+fn invalid_source_retraction_precedes_other_row_expression_overflow() {
+    let plan = Plan::project(
+        Plan::source(RelationId(1), schema()),
+        vec![Projection {
+            id: FieldId(3),
+            name: "incremented".into(),
+            expr: Expr::Add(Box::new(Expr::Column(FieldId(2))), Box::new(literal(1))),
+        }],
+    )
+    .unwrap();
+    let changes = vec![(row(1, Some(i64::MAX)), 1), (row(2, Some(0)), -1)];
+    let sources = Sources::from([(RelationId(1), changes.clone())]);
+    assert_eq!(
+        evaluate(&plan, &sources),
+        Err(rock_algebra::EvaluationError::InvalidMultiplicity)
+    );
+    let mut engine = Engine::new(&plan, limits()).unwrap();
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &changes),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(
+        engine.apply(Epoch(0), RelationId(1), &vec![(row(3, Some(0)), 1)]),
+        Ok(&[(Row::new(plan.schema(), vec![Value::BigInt(1)]).unwrap(), 1)][..])
+    );
 }

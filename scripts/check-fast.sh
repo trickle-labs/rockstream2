@@ -33,7 +33,6 @@ probe_python() {
 workspace_contracts() {
     run python3 scripts/check-dependencies.py
     run python3 scripts/check-cross-term.py
-    run python3 scripts/check-w1g-donor.py
 }
 
 postgres() {
@@ -56,7 +55,6 @@ case "${1-all}" in
     semantic)
         run cargo test --workspace --locked --offline
         run python3 scripts/check-cross-term.py
-        run python3 scripts/check-w1g-donor.py
         ;;
     workspace)
         workspace_rust

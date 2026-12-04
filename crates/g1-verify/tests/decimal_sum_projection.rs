@@ -167,7 +167,7 @@ fn bound_grouped_decimal_sum_wide_null_and_retry() {
     assert_eq!(bag, expected);
 }
 #[test]
-fn bound_decimal_sum_empty_and_key_drop_scope() {
+fn bound_decimal_sum_empty() {
     let p = bind("SELECT SUM(v) FROM items", "items", RelationId(1), schema()).unwrap();
     let mut e = SumEngine::new(&p, limits()).unwrap();
     let null = Row::new(p.schema(), vec![Value::Null]).unwrap();
@@ -179,17 +179,6 @@ fn bound_decimal_sum_empty_and_key_drop_scope() {
     };
     assert_eq!(n.scale(), 2);
     assert_eq!(n.to_string(), "2.46");
-    let dropped = bind(
-        "SELECT SUM(v) FROM items GROUP BY g",
-        "items",
-        RelationId(1),
-        schema(),
-    )
-    .unwrap();
-    assert!(matches!(
-        SumEngine::new(&dropped, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
 }
 
 #[test]
@@ -241,7 +230,8 @@ fn bound_decimal_projection_work_rejection_is_atomic() {
 }
 
 #[test]
-fn decimal_sum_join_remains_unsupported() {
+fn decimal_sum_join_binds_distinct_sources_and_rejects_self_join() {
+    use rock_engine::JoinCountEngine;
     use rock_sql::{BindError, Relation, bind_join};
     let s = schema();
     let relations = [
@@ -256,9 +246,34 @@ fn decimal_sum_join_remains_unsupported() {
             schema: &s,
         },
     ];
+    let p = bind_join(
+        "SELECT SUM(l.v) FROM lefts l JOIN rights r ON l.g = r.g",
+        &relations,
+    )
+    .unwrap();
+    let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+    assert_eq!(
+        e.output(),
+        &[(Row::new(p.schema(), vec![Value::Null]).unwrap(), 1)]
+    );
+    let delta = e
+        .apply(
+            Epoch(0),
+            &vec![(row(Some(1), Some(1234), 1), 1)],
+            &vec![(row(Some(1), None, 2), 1)],
+        )
+        .unwrap();
+    let sum = Value::Numeric(ScaledNumeric::new(NumericInteger::from(1234), 2).unwrap());
+    assert_eq!(
+        delta,
+        &[
+            (Row::new(p.schema(), vec![Value::Null]).unwrap(), -1),
+            (Row::new(p.schema(), vec![sum]).unwrap(), 1)
+        ]
+    );
     assert_eq!(
         bind_join(
-            "SELECT SUM(l.v) FROM lefts l JOIN rights r ON l.g = r.g",
+            "SELECT SUM(l.v) FROM lefts l JOIN lefts r ON l.g = r.g",
             &relations
         ),
         Err(BindError::Unsupported)
@@ -309,8 +324,8 @@ fn projected_decimal_sum_preserves_extreme_scales_and_retractions() {
         let [Value::Numeric(a), Value::Numeric(b)] = result[1].0.values() else {
             panic!("projected numeric")
         };
-        assert_eq!(a.coefficient(), NumericInteger::from(2));
-        assert_eq!(b.coefficient(), NumericInteger::from(2));
+        assert_eq!(a.try_coefficient(), Some(NumericInteger::from(2)));
+        assert_eq!(b.try_coefficient(), Some(NumericInteger::from(2)));
         assert_eq!(a.scale(), scale);
         assert_eq!(b.scale(), scale);
         let expected = if scale < 0 {
@@ -328,4 +343,231 @@ fn projected_decimal_sum_preserves_extreme_scales_and_retractions() {
             Some(&(null, 1))
         );
     }
+}
+
+#[test]
+fn sql_decimal_sum_accepts_unreferenced_narrow_payload_and_retries() {
+    for (ty, narrow) in [
+        (LogicalType::SmallInt, Value::SmallInt(i16::MIN)),
+        (LogicalType::Integer, Value::Integer(i32::MAX)),
+    ] {
+        let decimal_type = DecimalType::new(8, 2).unwrap();
+        let schema = Schema::new(vec![
+            Field {
+                id: FieldId(1),
+                name: "n".into(),
+                data_type: ty,
+                nullable: false,
+            },
+            Field {
+                id: FieldId(2),
+                name: "v".into(),
+                data_type: LogicalType::Decimal(decimal_type),
+                nullable: true,
+            },
+        ])
+        .unwrap();
+        let narrow_plan = bind(
+            "SELECT SUM(n) FROM items",
+            "items",
+            RelationId(1),
+            schema.clone(),
+        )
+        .unwrap();
+        let narrow_row = Row::new(&schema, vec![narrow.clone(), Value::Null]).unwrap();
+        let expected = match narrow {
+            Value::SmallInt(n) => i64::from(n),
+            Value::Integer(n) => i64::from(n),
+            _ => unreachable!(),
+        } * 2;
+        let mut narrow_engine = SumEngine::new(&narrow_plan, limits()).unwrap();
+        let delta = narrow_engine
+            .apply(Epoch(0), RelationId(1), &vec![(narrow_row, 2)])
+            .unwrap();
+        assert_eq!(delta.len(), 2);
+        assert!(
+            delta
+                .iter()
+                .any(|(row, weight)| row.values() == [Value::Null] && *weight == -1)
+        );
+        assert!(
+            delta
+                .iter()
+                .any(|(row, weight)| row.values() == [Value::BigInt(expected)] && *weight == 1)
+        );
+        let plan = bind(
+            "SELECT SUM(v) FROM items",
+            "items",
+            RelationId(1),
+            schema.clone(),
+        )
+        .unwrap();
+        let input = Row::new(
+            &schema,
+            vec![
+                narrow,
+                Value::Decimal(Decimal::new(decimal_type, 123).unwrap()),
+            ],
+        )
+        .unwrap();
+        let mut engine = SumEngine::new(&plan, limits()).unwrap();
+        let mut bag = BTreeMap::new();
+        accum(&mut bag, engine.output());
+        accum(
+            &mut bag,
+            engine
+                .apply(Epoch(0), RelationId(1), &vec![(input.clone(), 2)])
+                .unwrap(),
+        );
+        let expected = Row::new(
+            plan.schema(),
+            vec![Value::Numeric(
+                ScaledNumeric::new(NumericInteger::from(246), 2).unwrap(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(bag, BTreeMap::from([(expected, 1)]));
+        assert_eq!(
+            engine.apply(Epoch(1), RelationId(1), &vec![(input.clone(), -3)]),
+            Err(Error::InvalidMultiplicity)
+        );
+        assert_eq!(engine.epoch(), Epoch(1));
+        accum(
+            &mut bag,
+            engine
+                .apply(Epoch(1), RelationId(1), &vec![(input, -1)])
+                .unwrap(),
+        );
+        let expected = Row::new(
+            plan.schema(),
+            vec![Value::Numeric(
+                ScaledNumeric::new(NumericInteger::from(123), 2).unwrap(),
+            )],
+        )
+        .unwrap();
+        assert_eq!(bag, BTreeMap::from([(expected, 1)]));
+    }
+}
+
+#[test]
+fn dropped_decimal_group_keys_consolidate_nulls_and_preserve_scale() {
+    let p = bind(
+        "SELECT SUM(v) FROM items GROUP BY g",
+        "items",
+        RelationId(1),
+        schema(),
+    )
+    .unwrap();
+    let a = row(Some(1), Some(123), 1);
+    let b = row(Some(2), Some(123), 2);
+    let n = row(None, None, 3);
+    let c = row(Some(3), Some(200), 4);
+    let a2 = row(Some(1), Some(200), 1);
+    let mut engine = SumEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    accum(
+        &mut bag,
+        engine
+            .apply(
+                Epoch(0),
+                RelationId(1),
+                &vec![
+                    (a.clone(), 1),
+                    (b.clone(), 1),
+                    (n.clone(), 1),
+                    (c.clone(), 1),
+                ],
+            )
+            .unwrap(),
+    );
+    let numeric = Value::Numeric(ScaledNumeric::new(NumericInteger::from(123), 2).unwrap());
+    let sum_row = Row::new(p.schema(), vec![numeric]).unwrap();
+    let null_row = Row::new(p.schema(), vec![Value::Null]).unwrap();
+    let two = Row::new(
+        p.schema(),
+        vec![Value::Numeric(
+            ScaledNumeric::new(NumericInteger::from(200), 2).unwrap(),
+        )],
+    )
+    .unwrap();
+    let expected = BTreeMap::from([
+        (sum_row.clone(), 2),
+        (two.clone(), 1),
+        (null_row.clone(), 1),
+    ]);
+    assert_eq!(bag, expected);
+    assert_eq!(
+        evaluate(
+            &p,
+            &Sources::from([(
+                RelationId(1),
+                vec![
+                    (a.clone(), 1),
+                    (b.clone(), 1),
+                    (n.clone(), 1),
+                    (c.clone(), 1)
+                ]
+            )]),
+            ReferenceLimits {
+                work: 10_000_000,
+                rows: 1000,
+                bytes: 10_000_000
+            }
+        )
+        .unwrap(),
+        expected
+    );
+    let check_scales = |bag: &BTreeMap<Row, i64>| {
+        let numeric = bag
+            .keys()
+            .filter_map(|row| match row.values() {
+                [Value::Numeric(value)] => Some(value),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(numeric.len(), 2);
+        assert!(numeric.iter().all(|value| value.scale() == 2));
+        assert_eq!(
+            numeric.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            ["1.23", "2.00"]
+        );
+    };
+    check_scales(&bag);
+    assert_eq!(
+        engine.apply(Epoch(1), RelationId(1), &vec![(a.clone(), -2)]),
+        Err(Error::InvalidMultiplicity)
+    );
+    accum(
+        &mut bag,
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(a, -1), (a2.clone(), 1)])
+            .unwrap(),
+    );
+    assert_eq!(
+        bag,
+        BTreeMap::from([
+            (sum_row.clone(), 1),
+            (two.clone(), 2),
+            (null_row.clone(), 1)
+        ])
+    );
+    check_scales(&bag);
+    accum(
+        &mut bag,
+        engine
+            .apply(Epoch(2), RelationId(1), &vec![(a2, -1)])
+            .unwrap(),
+    );
+    assert_eq!(
+        bag,
+        BTreeMap::from([(sum_row, 1), (two, 1), (null_row.clone(), 1)])
+    );
+    check_scales(&bag);
+    accum(
+        &mut bag,
+        engine
+            .apply(Epoch(3), RelationId(1), &vec![(b, -1), (c, -1), (n, -1)])
+            .unwrap(),
+    );
+    assert!(bag.is_empty());
 }
