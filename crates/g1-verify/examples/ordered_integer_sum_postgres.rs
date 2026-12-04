@@ -4,9 +4,11 @@ use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Val
 use rock_engine::{CountEngine, JoinCountEngine, Limits};
 use rock_sql::{Relation, bind, bind_join};
 use std::collections::BTreeMap;
-const SQL: [&str; 4] = [
+const SQL: [&str; 6] = [
     "SELECT COUNT(*) AS n, SUM(s) AS a, SUM(i) AS b, SUM(v) AS c FROM t WHERE enabled",
     "SELECT COUNT(*) AS n, SUM(i) AS a, SUM(i) AS b, SUM(v) AS c FROM t WHERE enabled",
+    "SELECT COUNT(v + 1) AS n, SUM(s) AS a, SUM(i) AS b, SUM(v) AS c FROM t WHERE enabled",
+    "SELECT COUNT(k + 1) AS n, SUM(s) AS a, SUM(i) AS b, SUM(v) AS c FROM t WHERE enabled",
     "SELECT COUNT(*) AS n, SUM(a.s) AS a, SUM(a.i) AS b, SUM(a.v) AS c FROM t a JOIN r b ON a.k=b.k",
     "SELECT COUNT(*) AS n, SUM(a.i) AS a, SUM(a.i) AS b, SUM(a.v) AS c FROM t a JOIN r b ON a.k=b.k",
 ];
@@ -28,7 +30,7 @@ fn cuts() -> Vec<String> {
     ])
     .unwrap();
     let r = Schema::new(vec![field(1, "k", LogicalType::BigInt)]).unwrap();
-    let direct: Vec<_> = SQL[..2]
+    let direct: Vec<_> = SQL[..4]
         .iter()
         .map(|q| bind(q, "t", RelationId(1), t.clone()).unwrap())
         .collect();
@@ -44,7 +46,7 @@ fn cuts() -> Vec<String> {
             schema: &r,
         },
     ];
-    let joined: Vec<_> = SQL[2..]
+    let joined: Vec<_> = SQL[4..]
         .iter()
         .map(|q| bind_join(q, &relations).unwrap())
         .collect();
@@ -68,7 +70,7 @@ fn cuts() -> Vec<String> {
         .iter()
         .map(|p| JoinCountEngine::new(p, lim).unwrap())
         .collect();
-    let mut bags = vec![BTreeMap::<Row, i64>::new(); 4];
+    let mut bags = vec![BTreeMap::<Row, i64>::new(); 6];
     fn add(b: &mut BTreeMap<Row, i64>, d: &[(Row, i64)]) {
         for (r, w) in d {
             *b.entry(r.clone()).or_default() += w;
@@ -99,7 +101,7 @@ fn cuts() -> Vec<String> {
         add(&mut bags[i], e.output());
     }
     for (i, e) in js.iter().enumerate() {
-        add(&mut bags[i + 2], e.output());
+        add(&mut bags[i + 4], e.output());
     }
     let row = |s, i, v, enabled| Row::new(&t, vec![Value::BigInt(1), s, i, v, enabled]).unwrap();
     let a = row(
@@ -162,7 +164,7 @@ fn cuts() -> Vec<String> {
             }
             for (i, e) in js.iter_mut().enumerate() {
                 add(
-                    &mut bags[i + 2],
+                    &mut bags[i + 4],
                     e.apply(Epoch((cut - 1) as u64), lc, rc).unwrap(),
                 );
             }
@@ -355,10 +357,10 @@ mod tests {
         assert_eq!(
             super::cuts(),
             [
-                "0|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1",
-                "1|3,4,7,-10:1|3,7,7,-10:1|5,17,16,-5:1|5,16,16,-5:1",
-                "2|2,2,0,-5:1|2,0,0,-5:1|3,11,1,-3:1|3,1,1,-3:1",
-                "3|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1"
+                "0|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1",
+                "1|3,4,7,-10:1|3,7,7,-10:1|2,4,7,-10:1|3,4,7,-10:1|5,17,16,-5:1|5,16,16,-5:1",
+                "2|2,2,0,-5:1|2,0,0,-5:1|1,2,0,-5:1|2,2,0,-5:1|3,11,1,-3:1|3,1,1,-3:1",
+                "3|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1|0,NULL,NULL,NULL:1"
             ]
         );
     }
