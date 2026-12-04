@@ -7,6 +7,7 @@ use rock_core::{
 use rock_engine::{
     AvgEngine, CountEngine, Engine, Error, JoinCountEngine, JoinEngine, Limits, SumEngine,
 };
+use std::collections::BTreeMap;
 
 fn ungrouped(scale: i16) -> (Plan, Schema, Schema) {
     let schema = |id, ty| {
@@ -255,6 +256,96 @@ fn extreme_decimal_scales_preserve_the_coefficient_and_display() {
             panic!("returned to empty aggregate")
         };
         assert_eq!(empty.values(), &[Value::BigInt(0), Value::Null]);
+    }
+}
+
+#[test]
+fn joined_sum_combines_precision_38_extreme_scale_and_maximum_count() {
+    let max = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+    let exact: rock_core::NumericInteger =
+        "922337203685477580699999999999999999990776627963145224193"
+            .parse()
+            .unwrap();
+
+    for scale in [-1000, 1000] {
+        let (p, left, right) = ungrouped(scale);
+        let mut e = JoinCountEngine::new(&p, limits()).unwrap();
+        let l = Row::new(&left, vec![Value::BigInt(1)]).unwrap();
+        let r = amount(&right, Some(max));
+        let empty = result(&p, 0, None);
+        let empty_sources = rock_algebra::Sources::from([
+            (RelationId(1), Vec::<(Row, i64)>::new()),
+            (RelationId(2), Vec::<(Row, i64)>::new()),
+        ]);
+        let reference_limits = rock_algebra::ReferenceLimits {
+            rows: 64,
+            bytes: 1_000_000,
+            work: 100_000_000,
+        };
+        let empty_reference = rock_algebra::evaluate(&p, &empty_sources, reference_limits).unwrap();
+        assert_eq!(
+            empty_reference,
+            rock_algebra::Bag::from([(empty.clone(), 1)])
+        );
+        let expected = Row::new(
+            p.schema(),
+            vec![
+                Value::BigInt(i64::MAX),
+                Value::Numeric(ScaledNumeric::new(exact, scale).unwrap()),
+            ],
+        )
+        .unwrap();
+
+        assert_eq!(e.output(), &[(empty.clone(), 1)]);
+        let mut observed = BTreeMap::from([(empty.clone(), 1)]);
+        let delta = e
+            .apply(
+                Epoch(0),
+                &vec![(l.clone(), 1)],
+                &vec![(r.clone(), i64::MAX)],
+            )
+            .unwrap();
+        assert_eq!(delta, &[(empty.clone(), -1), (expected.clone(), 1)]);
+        for (row, weight) in delta {
+            *observed.entry(row.clone()).or_default() += weight;
+        }
+        observed.retain(|_, weight| *weight != 0);
+        assert_eq!(observed, rock_algebra::Bag::from([(expected.clone(), 1)]));
+        let [Value::BigInt(count), Value::Numeric(sum)] = expected.values() else {
+            panic!("paired count and NUMERIC sum")
+        };
+        assert_eq!(*count, i64::MAX);
+        assert_eq!(sum.try_coefficient().unwrap(), exact);
+        assert_eq!(sum.scale(), scale);
+        let populated = rock_algebra::Sources::from([
+            (RelationId(1), vec![(l.clone(), 1)]),
+            (RelationId(2), vec![(r.clone(), i64::MAX)]),
+        ]);
+        let reference = rock_algebra::evaluate(&p, &populated, reference_limits).unwrap();
+        assert_eq!(reference, observed);
+        let (reference_row, reference_weight) = reference.first_key_value().unwrap();
+        assert_eq!(*reference_weight, 1);
+        let [
+            Value::BigInt(reference_count),
+            Value::Numeric(reference_sum),
+        ] = reference_row.values()
+        else {
+            panic!("paired reference count and NUMERIC sum")
+        };
+        assert_eq!(*reference_count, i64::MAX);
+        assert_eq!(reference_sum.try_coefficient().unwrap(), exact);
+        assert_eq!(reference_sum.scale(), scale);
+
+        let delta = e
+            .apply(Epoch(1), &vec![(l, -1)], &vec![(r, -i64::MAX)])
+            .unwrap();
+        assert_eq!(delta, &[(expected, -1), (empty.clone(), 1)]);
+        for (row, weight) in delta {
+            *observed.entry(row.clone()).or_default() += weight;
+        }
+        observed.retain(|_, weight| *weight != 0);
+        assert_eq!(observed, empty_reference);
+        assert_eq!(e.epoch(), Epoch(2));
     }
 }
 

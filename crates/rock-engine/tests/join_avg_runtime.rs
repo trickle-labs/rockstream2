@@ -8,6 +8,10 @@ use rock_engine::{AvgRow, Error, JoinAvgEngine, JoinCountEngine, Limits};
 use std::collections::BTreeMap;
 
 fn setup() -> (Plan, Schema, Schema) {
+    setup_with_scale(0)
+}
+
+fn setup_with_scale(scale: i16) -> (Plan, Schema, Schema) {
     let f = |id, name: &str, ty, nullable| Field {
         id: FieldId(id),
         name: name.into(),
@@ -19,7 +23,7 @@ fn setup() -> (Plan, Schema, Schema) {
         f(2, "g", LogicalType::BigInt, false),
     ])
     .unwrap();
-    let t = DecimalType::new(38, 0).unwrap();
+    let t = DecimalType::new(38, scale).unwrap();
     let r = Schema::new(vec![
         f(3, "k", LogicalType::BigInt, false),
         f(4, "id", LogicalType::BigInt, false),
@@ -524,5 +528,108 @@ fn joined_extreme_scale_rounding_with_wide_support() {
             assert_eq!(value.scale(), 1000);
             assert_eq!(value.try_coefficient().unwrap(), 1.into());
         }
+    }
+}
+
+#[test]
+fn joined_precision_38_extreme_scale_with_wide_support() {
+    let max = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+    let m = i64::MAX;
+
+    for (scale, expected, output_scale) in [
+        (-1000, format!("4{}5{}", "9".repeat(37), "0".repeat(999)), 0),
+        (
+            1000,
+            format!("0.{}5{}", "0".repeat(962), "0".repeat(37)),
+            1000,
+        ),
+    ] {
+        let ty = DecimalType::new(38, scale).unwrap();
+        let (p, l, r) = setup_with_scale(scale);
+        let left = vec![(left(&l, 1, 9), m)];
+        // Fifty of the 100 M²-weighted matches push the predivision sum past i256.
+        let right: Vec<_> = (0..100)
+            .map(|id| {
+                let row = Row::new(
+                    &r,
+                    vec![
+                        Value::BigInt(1),
+                        Value::BigInt(id),
+                        Value::Decimal(Decimal::new(ty, if id < 50 { max } else { 0 }).unwrap()),
+                    ],
+                )
+                .unwrap();
+                (row, m)
+            })
+            .collect();
+        let mut limits = limits();
+        limits.input_rows = 128;
+        let mut e = JoinAvgEngine::new(&p, limits).unwrap();
+        let mut actual = BTreeMap::new();
+        collect(&mut actual, e.output());
+        assert!(actual.is_empty());
+        let empty_sources = Sources::from([
+            (RelationId(1), Vec::<(Row, i64)>::new()),
+            (RelationId(2), Vec::<(Row, i64)>::new()),
+        ]);
+        let reference_limits = ReferenceLimits {
+            rows: 1000,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        };
+        assert!(
+            rock_algebra::evaluate_avg_representations(&p, &empty_sources, reference_limits)
+                .unwrap()
+                .is_empty()
+        );
+
+        collect(&mut actual, e.apply(Epoch(0), &left, &right).unwrap());
+        let (row, weight) = actual.first_key_value().unwrap();
+        assert_eq!(*weight, 1);
+        let [Value::BigInt(group), Value::Numeric(value)] = row.values() else {
+            panic!("grouped NUMERIC AVG")
+        };
+        assert_eq!(*group, 9);
+        assert_eq!(value.to_string(), expected);
+        assert_eq!(value.scale(), output_scale);
+        let populated = Sources::from([
+            (RelationId(1), left.clone()),
+            (RelationId(2), right.clone()),
+        ]);
+        let reference =
+            rock_algebra::evaluate_avg_representations(&p, &populated, reference_limits).unwrap();
+        assert_eq!(reference.len(), 1);
+        let (reference_row, reference_weight) = reference.first_key_value().unwrap();
+        assert_eq!(*reference_weight, 1);
+        let [
+            Value::BigInt(reference_group),
+            Value::Numeric(reference_value),
+        ] = reference_row.values()
+        else {
+            panic!("grouped NUMERIC AVG reference")
+        };
+        assert_eq!(*reference_group, 9);
+        assert_eq!(reference_value.to_string(), expected);
+        assert_eq!(reference_value.scale(), output_scale);
+
+        let left_retractions: Vec<_> = left
+            .iter()
+            .map(|(row, weight)| (row.clone(), -*weight))
+            .collect();
+        let right_retractions: Vec<_> = right
+            .iter()
+            .map(|(row, weight)| (row.clone(), -*weight))
+            .collect();
+        collect(
+            &mut actual,
+            e.apply(Epoch(1), &left_retractions, &right_retractions)
+                .unwrap(),
+        );
+        assert!(actual.is_empty());
+        assert!(
+            rock_algebra::evaluate_avg_representations(&p, &empty_sources, reference_limits)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
