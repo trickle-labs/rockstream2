@@ -41,7 +41,7 @@ def cut(n):
     return "SELECT '" + str(n) + "|' || " + " || '|' || ".join(map(bag, QUERIES)) + ";"
 
 commands = [
-    'CREATE TEMP TABLE s(k bigint,region bigint,enabled boolean,amount numeric(8,2),other numeric(8,2));',
+    'CREATE TEMP TABLE s(k bigint,region bigint,enabled boolean,amount ' + ('integer' if globals().get('INTEGER_INPUT', False) else 'numeric(8,2)') + ',other ' + ('integer' if globals().get('INTEGER_INPUT', False) else 'numeric(8,2)') + ');',
     'CREATE TEMP TABLE t(k bigint,alt bigint);', cut(0),
     'BEGIN;',
     'INSERT INTO s VALUES (1,10,true,1.00,9.00),(1,10,true,1.00,9.00),(2,20,true,NULL,8.00),(2,20,false,3.00,7.00);',

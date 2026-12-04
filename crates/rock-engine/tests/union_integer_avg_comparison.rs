@@ -109,12 +109,24 @@ fn union_wide_support_count_independence_and_retry() {
         matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(0),Value::Numeric(v)] if v.to_string()==i64::MIN.to_string() && v.scale()==0)
     );
     let mut fail = JoinAvgEngine::new(&bad, limits()).unwrap();
+    let before = fail
+        .output()
+        .iter()
+        .map(|(r, w)| (r.to_owned(), w))
+        .collect::<Vec<_>>();
     assert_eq!(
         fail.apply_sources(Epoch(0), &[(RelationId(1), &lv), (RelationId(2), &rv)])
             .err(),
         Some(Error::Overflow)
     );
     assert_eq!(fail.epoch(), Epoch(0));
+    assert_eq!(
+        fail.output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>(),
+        before
+    );
     let empty = vec![];
     for id in [1, 2] {
         assert_eq!(
@@ -260,5 +272,71 @@ fn union_integer_avg_scale_only_projected_replacement() {
     let reference = evaluate_avg_representations(&p, &src, refs()).unwrap();
     assert!(
         matches!(reference.first_key_value().unwrap().0.values(),[Value::Numeric(v)] if v.to_string()=="1.0001000000000000" && v.scale()==16)
+    );
+}
+#[test]
+fn lossy_union_roles_preserve_wide_contributions() {
+    let l = Schema::new(vec![f(1, LogicalType::BigInt), f(2, LogicalType::BigInt)]).unwrap();
+    let r = Schema::new(vec![
+        f(3, LogicalType::BigInt),
+        f(4, LogicalType::BigInt),
+        f(5, LogicalType::BigInt),
+    ])
+    .unwrap();
+    let role = || {
+        Plan::project(
+            Plan::source(RelationId(1), l.clone()),
+            vec![Projection {
+                id: FieldId(11),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            }],
+        )
+        .unwrap()
+    };
+    let join = Plan::inner_join(
+        Plan::union_all(role(), role()).unwrap(),
+        Plan::source(RelationId(2), r.clone()),
+        vec![(FieldId(11), FieldId(3))],
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        join,
+        vec![],
+        vec![
+            AggregateSlot::Count {
+                field: FieldId(5),
+                id: FieldId(12),
+                name: "n".into(),
+            },
+            AggregateSlot::AvgInteger {
+                field: FieldId(4),
+                id: FieldId(13),
+                name: "a".into(),
+            },
+        ],
+    )
+    .unwrap();
+    let left = |id| Row::new(&l, vec![Value::BigInt(1), Value::BigInt(id)]).unwrap();
+    let right = Row::new(
+        &r,
+        vec![Value::BigInt(1), Value::BigInt(i64::MIN), Value::Null],
+    )
+    .unwrap();
+    let lv = vec![(left(1), i64::MAX), (left(2), i64::MAX)];
+    let rv = vec![(right, i64::MAX)];
+    let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    let out = e
+        .apply_sources(Epoch(0), &[(RelationId(1), &lv), (RelationId(2), &rv)])
+        .unwrap();
+    assert!(out.iter().any(|(r,w)|w==1 && matches!(r.values(),[Value::BigInt(0),Value::Numeric(v)] if v.to_string()==i64::MIN.to_string() && v.scale()==0)));
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), lv), (RelationId(2), rv)]),
+        refs(),
+    )
+    .unwrap();
+    assert!(
+        matches!(reference.first_key_value().unwrap().0.values(),[Value::BigInt(0),Value::Numeric(v)] if v.to_string()==i64::MIN.to_string() && v.scale()==0)
     );
 }

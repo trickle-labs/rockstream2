@@ -99,9 +99,17 @@ assert single_engine == single_avg['EXPECTED'],(single_engine,single_avg['EXPECT
 print('UNION-role singleton AVG accumulated bags match independent PostgreSQL fixture')
 
 # Reuse the independent UNION history with integer input columns.
-union_integer_avg = runpy.run_path(str(ROOT / 'fixtures/g1-union-integer-avg/count-avg-oracle.py'))
+union_integer_avg = runpy.run_path(str(ROOT / 'fixtures/g1-union-avg/count-avg-oracle.py'), init_globals={'INTEGER_INPUT': True})
 integer_queries = subprocess.run(avg_cargo+['--','--integer','--sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert integer_queries == union_integer_avg['QUERIES']
 integer_engine = subprocess.run(avg_cargo+['--','--integer'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert integer_engine == union_integer_avg['EXPECTED'], (integer_engine, union_integer_avg['EXPECTED'])
 print('UNION-role integer AVG accumulated cuts match independent PostgreSQL fixture')
+
+# The singleton SQL uses the same independently specified integer cuts.
+single_integer_avg = runpy.run_path(str(ROOT / 'fixtures/g1-union-avg/single-avg-oracle.py'), init_globals={'INTEGER_INPUT': True})
+single_integer_queries = subprocess.run(avg_cargo+['--','--singleton','--integer','--sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert single_integer_queries == single_integer_avg['QUERIES']
+single_integer_engine = subprocess.run(avg_cargo+['--','--singleton','--integer'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert single_integer_engine == single_integer_avg['EXPECTED'], (single_integer_engine, single_integer_avg['EXPECTED'])
+print('UNION-role singleton integer AVG accumulated cuts match independent PostgreSQL fixture')

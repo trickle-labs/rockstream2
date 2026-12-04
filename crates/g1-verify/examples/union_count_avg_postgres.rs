@@ -332,4 +332,8 @@ mod tests {
     fn integer_representation_cuts_match_raw_decimal_fixture() {
         assert_eq!(super::cuts(false, true), super::cuts(false, false));
     }
+    #[test]
+    fn singleton_integer_matches_independent_common_cuts() {
+        assert_eq!(super::cuts(true, true), super::cuts(true, false));
+    }
 }

@@ -747,9 +747,14 @@ fn bind_aggregate(
         }
         (None, None, Some(Expr::Column(id)), _)
             if union_roles
-                && plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_))) =>
+                && plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_) | LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt)) =>
         {
-            Plan::ordered_aggregates(plan, group_ids, vec![AggregateSlot::AvgDecimal { field: id, id: count_id, name: "avg".into() }])
+            let slot = if plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_))) {
+                AggregateSlot::AvgDecimal { field: id, id: count_id, name: "avg".into() }
+            } else {
+                AggregateSlot::AvgInteger { field: id, id: count_id, name: "avg".into() }
+            };
+            Plan::ordered_aggregates(plan, group_ids, vec![slot])
         }
         (None, None, Some(Expr::Column(id)), _)
             if !direct_source && matches!(plan.node(), Node::InnerJoin { .. })
