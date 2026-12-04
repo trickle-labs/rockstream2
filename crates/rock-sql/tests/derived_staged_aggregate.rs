@@ -220,3 +220,43 @@ fn derived_join_uses_shared_ordered_slots_and_select_order() {
         ]
     ));
 }
+#[test]
+fn nested_union_alias_ambiguity_and_error_order_are_fenced() {
+    let (l, r) = schemas();
+    let rel = [
+        Relation {
+            name: "l",
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: "r",
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let nested_union = "SELECT COUNT(p.v),AVG(p.v) FROM (SELECT u.v FROM (SELECT k,v FROM r UNION ALL SELECT k,v FROM r) u JOIN l ON u.k=l.k) p WHERE p.v>0";
+    assert_eq!(
+        bind_join(nested_union, &rel).unwrap_err(),
+        BindError::Unsupported
+    );
+    let ambiguous = "SELECT COUNT(p.v),AVG(p.v) FROM (SELECT r.v,r.v FROM l JOIN r ON l.k=r.k) p";
+    assert_eq!(
+        bind_join(ambiguous, &rel).unwrap_err(),
+        BindError::AmbiguousField("v".into())
+    );
+    let inner =
+        " FROM (SELECT l.region,r.v,r.n FROM l JOIN r ON l.k=r.k WHERE r.enabled) p WHERE p.v+1>0";
+    assert_eq!(
+        bind_join(
+            &format!("SELECT COUNT(DISTINCT p.n),AVG(p.missing){inner}"),
+            &rel
+        )
+        .unwrap_err(),
+        BindError::Unsupported
+    );
+    assert_eq!(
+        bind_join(&format!("SELECT COUNT(p.missing),AVG(p.v+1){inner}"), &rel).unwrap_err(),
+        BindError::UnknownField("missing".into())
+    );
+}
