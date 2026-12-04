@@ -384,10 +384,18 @@ fn ungrouped_bigint_column_excludes_false_and_unknown_predicates() {
 #[test]
 fn avg_where_does_not_admit_modifiers_or_join_derived_inputs() {
     use rock_sql::BindError;
+    assert!(
+        bind(
+            "SELECT AVG(v), COUNT(*) FROM items WHERE flag",
+            "items",
+            RelationId(1),
+            schema()
+        )
+        .is_ok()
+    );
     for sql in [
         "SELECT AVG(DISTINCT v) FROM items WHERE flag",
         "SELECT AVG(v) FILTER (WHERE flag) FROM items",
-        "SELECT AVG(v), COUNT(*) FROM items WHERE flag",
         "SELECT AVG(v) FROM (SELECT v FROM items UNION ALL SELECT v FROM items) AS x WHERE v > 0",
     ] {
         assert!(

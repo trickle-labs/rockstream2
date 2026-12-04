@@ -379,7 +379,8 @@ impl<'a> CountEngine<'a> {
                     | AggregateSlot::CountExpr { name, .. }
                     | AggregateSlot::SumInteger { name, .. }
                     | AggregateSlot::SumDecimal { name, .. }
-                    | AggregateSlot::AvgDecimal { name, .. } => name,
+                    | AggregateSlot::AvgDecimal { name, .. }
+                    | AggregateSlot::AvgInteger { name, .. } => name,
                 };
                 budget.bytes(name.capacity())?;
                 if let AggregateSlot::CountExpr { expr, .. } = slot {
@@ -427,6 +428,7 @@ impl<'a> CountEngine<'a> {
                         | AggregateSlot::CountExpr { .. } => Value::BigInt(0),
                         AggregateSlot::SumDecimal { .. }
                         | AggregateSlot::AvgDecimal { .. }
+                        | AggregateSlot::AvgInteger { .. }
                         | AggregateSlot::SumInteger { .. } => Value::Null,
                     });
                 }
@@ -868,7 +870,8 @@ impl<'a> CountEngine<'a> {
                     AggregateSlot::Count { field, .. }
                     | AggregateSlot::SumInteger { field, .. }
                     | AggregateSlot::SumDecimal { field, .. }
-                    | AggregateSlot::AvgDecimal { field, .. } => *field,
+                    | AggregateSlot::AvgDecimal { field, .. }
+                    | AggregateSlot::AvgInteger { field, .. } => *field,
                     _ => unreachable!(),
                 };
                 budget.work(
@@ -887,6 +890,7 @@ impl<'a> CountEngine<'a> {
                 slot,
                 AggregateSlot::SumDecimal { .. }
                     | AggregateSlot::AvgDecimal { .. }
+                    | AggregateSlot::AvgInteger { .. }
                     | AggregateSlot::SumInteger { .. }
             ) {
                 // For a direct integer input on <=64-bit targets, each old/new
@@ -1169,6 +1173,19 @@ impl<'a> CountEngine<'a> {
                         .and_then(|n| i64::try_from(n).ok())
                         .ok_or(Error::Overflow)?,
                     ))
+                }
+                AggregateSlot::AvgInteger { .. } => {
+                    let (count, sum) = if i < 3 {
+                        (state.counts[i], state.sums[i])
+                    } else {
+                        state.extra[i - 3]
+                    };
+                    values.push(if count == i256::ZERO { Value::Null } else if matches!(self.plan.node(), Node::OrderedAggregates { input, .. } if matches!(input.node(), Node::InnerJoin { .. }) || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))) {
+                        crate::avg_decimal::joined_avg_finalizer::finalize_joined(sum, count, 0, budget).map(Value::Numeric)?
+                    } else {
+                        budget.work(crate::avg::FINALIZE_WORK)?;
+                        crate::avg::finalize(sum.to_i256().ok_or(Error::Overflow)?, count.to_i128().ok_or(Error::Overflow)?).map(Value::Numeric)?
+                    });
                 }
                 AggregateSlot::SumInteger { field, .. } => {
                     budget.work(
