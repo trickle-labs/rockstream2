@@ -92,7 +92,7 @@ pub(super) struct CountEpoch {
     state_rows: usize,
     pub(super) peak_rows: usize,
     state_bytes: usize,
-    output: Vec<(Row, i64)>,
+    pub(super) output: Vec<(Row, i64)>,
     output_bytes: usize,
     next: Epoch,
 }
@@ -141,7 +141,7 @@ pub struct CountEngine<'a> {
     avg_results: BTreeMap<AvgRow, Stored>,
     state_rows: usize,
     state_bytes: usize,
-    plan_bytes: usize,
+    pub(super) plan_bytes: usize,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
