@@ -1,8 +1,8 @@
-//! Direct-source inner joins over complete two-source epochs.
+//! Keyed inner joins over complete physical-source epochs.
 
 use crate::{
-    Budget, Change, Error, Limits, MAX_DEPTH, clone_value, consolidate, expression, inspect_expr,
-    sort_changes, transform,
+    Budget, Change, CountEngine, Error, Limits, MAX_DEPTH, clone_value, consolidate, expression,
+    inspect_expr, sort_changes, transform,
 };
 use arrow_buffer::i256;
 use rock_algebra::{Expr, Node, Plan};
@@ -187,6 +187,7 @@ pub(super) enum EpochInputs {
 }
 pub(super) struct JoinEpoch {
     pub(super) inputs: EpochInputs,
+    pub(super) upstream: Option<crate::count::CountEpoch>,
     pub(super) result: Vec<PreparedResult>,
     pub(super) state_rows: usize,
     pub(super) peak_rows: usize,
@@ -197,8 +198,17 @@ pub(super) struct JoinEpoch {
     pub(super) next: Epoch,
 }
 
-/// A direct-source join with optional projection/filter above it. Both inputs and the returned delta belong to one cut.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMode {
+    Direct,
+    SelfJoin,
+    Derived,
+}
+
+/// A keyed join with optional outer transforms and a grouped COUNT child.
+/// Both physical inputs and the returned delta belong to one cut.
 pub struct JoinEngine<'a> {
+    pub(super) upstream: Option<(CountEngine<'a>, bool)>,
     pub(super) role_state: Vec<crate::union_join::RoleState<'a>>,
     pub(super) result_bytes: usize,
     pub(super) plan: &'a Plan,
@@ -235,26 +245,51 @@ pub struct JoinEngine<'a> {
     pub(super) last_bytes: usize,
 }
 
+fn grouped_count_child(input: &Plan) -> Result<Option<(&Plan, bool)>, Error> {
+    let Node::InnerJoin { left, right, .. } = input.node() else {
+        return Ok(None);
+    };
+    let supported_count = |plan: &Plan| {
+        let Node::Count { input, groups, .. } = plan.node() else {
+            return false;
+        };
+        !groups.is_empty()
+            && match input.node() {
+                Node::Source(_) => true,
+                Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+                _ => false,
+            }
+    };
+    let left_count = supported_count(left);
+    let right_count = supported_count(right);
+    match (left_count, right_count) {
+        (true, false) if matches!(right.node(), Node::Source(_)) => Ok(Some((left, true))),
+        (false, true) if matches!(left.node(), Node::Source(_)) => Ok(Some((right, false))),
+        (false, false) => {
+            if matches!(left.node(), Node::Count { .. })
+                || matches!(right.node(), Node::Count { .. })
+            {
+                Err(Error::UnsupportedPlan)
+            } else {
+                Ok(None)
+            }
+        }
+        (true, false) | (false, true) | (true, true) => Err(Error::UnsupportedPlan),
+    }
+}
+
 impl<'a> JoinEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        Self::new_for_count(plan, limits, false)
+        Self::new_inner(plan, limits, false)
     }
     pub(super) fn new_for_count(
         plan: &'a Plan,
         limits: Limits,
         allow_roles: bool,
     ) -> Result<Self, Error> {
-        Self::new_inner(plan, limits, allow_roles, false)
+        Self::new_inner(plan, limits, allow_roles)
     }
-    pub(super) fn new_for_aggregate_count(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
-        Self::new_inner(plan, limits, true, true)
-    }
-    fn new_inner(
-        plan: &'a Plan,
-        limits: Limits,
-        allow_roles: bool,
-        allow_aggregate_inputs: bool,
-    ) -> Result<Self, Error> {
+    fn new_inner(plan: &'a Plan, limits: Limits, allow_roles: bool) -> Result<Self, Error> {
         let mut budget = Budget {
             remaining_bytes: limits.bytes,
             remaining_work: limits.work,
@@ -301,10 +336,9 @@ impl<'a> JoinEngine<'a> {
         if allow_roles && matches!(left.node(), Node::UnionAll { .. }) {
             return Self::new_roles_prepared(plan, join, limits, budget);
         }
-        let left_aggregate = allow_aggregate_inputs
-            && matches!(left.node(), Node::Count { groups, .. } if !groups.is_empty());
-        let right_aggregate = allow_aggregate_inputs
-            && matches!(right.node(), Node::Count { groups, .. } if !groups.is_empty());
+        let grouped_child = grouped_count_child(join)?;
+        let left_aggregate = grouped_child.is_some_and(|(_, is_left)| is_left);
+        let right_aggregate = grouped_child.is_some_and(|(_, is_left)| !is_left);
         let left_source = source_for_join(left, &mut budget, left_aggregate)?;
         let right_source = source_for_join(right, &mut budget, right_aggregate)?;
         let (left_id, left_schema) = (left_source.id, left_source.schema);
@@ -415,7 +449,23 @@ impl<'a> JoinEngine<'a> {
                 .checked_mul(size_of::<(FieldId, FieldId)>())
                 .ok_or(Error::ByteLimit)?,
         )?;
+        let plan_bytes = limits.bytes - budget.remaining_bytes;
+        let plan_work = limits.work - budget.remaining_work;
+        let upstream = if let Some((child, is_left)) = grouped_child {
+            let mut child_limits = limits;
+            child_limits.bytes = budget.remaining_bytes;
+            child_limits.work = budget.remaining_work;
+            // A changed group contributes at most its old and new COUNT rows.
+            child_limits.output_rows = limits.input_rows.saturating_mul(2);
+            let engine = CountEngine::new_inner(child, child_limits, false)?;
+            budget.bytes(engine.plan_bytes)?;
+            budget.work(engine.plan_work)?;
+            Some((engine, is_left))
+        } else {
+            None
+        };
         Ok(Self {
+            upstream,
             role_state: Vec::new(),
             result_bytes: 0,
             plan,
@@ -440,8 +490,8 @@ impl<'a> JoinEngine<'a> {
             right: Arrangement::new(),
             state_rows: 0,
             state_bytes: 0,
-            plan_bytes: limits.bytes - budget.remaining_bytes,
-            plan_work: limits.work - budget.remaining_work,
+            plan_bytes,
+            plan_work,
             has_computed_key: computed_key,
             count_computed_unsupported: if lossy {
                 !lossy_keys_are_columns
@@ -483,6 +533,10 @@ impl<'a> JoinEngine<'a> {
     pub fn epoch(&self) -> Epoch {
         self.epoch
     }
+    /// The initial empty result, then the most recently committed epoch delta.
+    pub fn output(&self) -> &[(Row, i64)] {
+        &self.output
+    }
 
     /// Both batches form a complete epoch. Failure leaves the prior cut intact.
     #[allow(clippy::ptr_arg)]
@@ -492,6 +546,9 @@ impl<'a> JoinEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
+        if self.upstream.is_some() {
+            return Err(Error::UnsupportedPlan);
+        }
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
@@ -514,11 +571,34 @@ impl<'a> JoinEngine<'a> {
         epoch: Epoch,
         changes: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
+        if self.upstream.is_some() {
+            return Err(Error::UnsupportedPlan);
+        }
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
         let prepared = self.prepare_self_epoch(epoch, changes, &mut budget)?;
+        self.commit_epoch(prepared);
+        Ok(&self.output)
+    }
+
+    /// Apply one complete epoch by physical source identity when a grouped COUNT feeds a join input.
+    pub fn apply_sources(
+        &mut self,
+        epoch: Epoch,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+    ) -> Result<&[(Row, i64)], Error> {
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        let prepared = self.prepare_count_sources(epoch, batches, &mut budget, false)?;
+        #[cfg(test)]
+        {
+            self.last_work = self.limits.work - budget.remaining_work;
+            self.last_bytes = self.limits.bytes - budget.remaining_bytes;
+        }
         self.commit_epoch(prepared);
         Ok(&self.output)
     }
@@ -596,9 +676,23 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::UnsupportedPlan);
         }
         if self.left_keys == self.right_keys {
-            self.prepare_epoch_inner(epoch, changes, &Vec::new(), budget, true, for_reducer)
+            self.prepare_epoch_inner(
+                epoch,
+                changes,
+                &Vec::new(),
+                budget,
+                InputMode::SelfJoin,
+                for_reducer,
+            )
         } else {
-            self.prepare_epoch_inner(epoch, changes, changes, budget, false, for_reducer)
+            self.prepare_epoch_inner(
+                epoch,
+                changes,
+                changes,
+                budget,
+                InputMode::Direct,
+                for_reducer,
+            )
         }
     }
     pub(super) fn prepare_epoch(
@@ -611,7 +705,7 @@ impl<'a> JoinEngine<'a> {
         if self.left_id == self.right_id {
             return Err(Error::UnsupportedPlan);
         }
-        self.prepare_epoch_inner(epoch, left, right, budget, false, false)
+        self.prepare_epoch_inner(epoch, left, right, budget, InputMode::Direct, false)
     }
     pub(super) fn prepare_for_reducer(
         &self,
@@ -623,7 +717,104 @@ impl<'a> JoinEngine<'a> {
         if !self.role_state.is_empty() || self.left_id == self.right_id {
             return Err(Error::UnsupportedPlan);
         }
-        self.prepare_epoch_inner(epoch, left, right, budget, false, true)
+        self.prepare_epoch_inner(epoch, left, right, budget, InputMode::Direct, true)
+    }
+
+    pub(super) fn has_upstream(&self) -> bool {
+        self.upstream.is_some()
+    }
+
+    pub(super) fn total_plan_bytes(&self) -> Result<usize, Error> {
+        self.plan_bytes
+            .checked_add(
+                self.upstream
+                    .as_ref()
+                    .map_or(0, |(count, _)| count.plan_bytes),
+            )
+            .ok_or(Error::ByteLimit)
+    }
+
+    pub(super) fn total_plan_work(&self) -> Result<usize, Error> {
+        self.plan_work
+            .checked_add(
+                self.upstream
+                    .as_ref()
+                    .map_or(0, |(count, _)| count.plan_work),
+            )
+            .ok_or(Error::WorkLimit)
+    }
+
+    pub(super) fn prepare_count_sources(
+        &self,
+        epoch: Epoch,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+        budget: &mut Budget,
+        for_reducer: bool,
+    ) -> Result<JoinEpoch, Error> {
+        let Some((upstream, is_left)) = &self.upstream else {
+            return Err(Error::UnsupportedPlan);
+        };
+        let (left_id, right_id) = self.sources();
+        if left_id == right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        let mut left_batch = None;
+        let mut right_batch = None;
+        for (source, batch) in batches {
+            let slot = if *source == left_id {
+                &mut left_batch
+            } else if *source == right_id {
+                &mut right_batch
+            } else {
+                return Err(Error::WrongSource);
+            };
+            if slot.replace(*batch).is_some() {
+                return Err(Error::WrongSource);
+            }
+        }
+        let (Some(left_batch), Some(right_batch)) = (left_batch, right_batch) else {
+            return Err(Error::WrongSource);
+        };
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        epoch.checked_next().ok_or(Error::EpochOverflow)?;
+        if left_batch
+            .len()
+            .checked_add(right_batch.len())
+            .is_none_or(|n| n > self.limits.input_rows)
+        {
+            return Err(Error::InputLimit);
+        }
+        let (upstream_source, upstream_batch, peer_batch) = if *is_left {
+            (left_id, left_batch, right_batch)
+        } else {
+            (right_id, right_batch, left_batch)
+        };
+        self.validate_source_batch(epoch, !*is_left, peer_batch, budget)?;
+        let prepared = upstream.prepare_epoch(epoch, upstream_source, upstream_batch, budget)?;
+        let (left_delta, right_delta) = if *is_left {
+            (&prepared.output, peer_batch)
+        } else {
+            (peer_batch, &prepared.output)
+        };
+        let mut joined = self.prepare_epoch_inner(
+            epoch,
+            left_delta,
+            right_delta,
+            budget,
+            InputMode::Derived,
+            for_reducer,
+        )?;
+        joined.peak_rows = joined
+            .peak_rows
+            .checked_add(prepared.peak_rows)
+            .ok_or(Error::StateLimit)?;
+        if joined.peak_rows > self.limits.state_rows {
+            return Err(Error::StateLimit);
+        }
+        joined.upstream = Some(prepared);
+        Ok(joined)
     }
 
     fn prepare_epoch_inner(
@@ -632,7 +823,7 @@ impl<'a> JoinEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
         budget: &mut Budget,
-        self_join: bool,
+        mode: InputMode,
         for_reducer: bool,
     ) -> Result<JoinEpoch, Error> {
         if epoch != self.epoch {
@@ -640,13 +831,15 @@ impl<'a> JoinEngine<'a> {
         }
         let next_epoch = epoch.checked_next().ok_or(Error::EpochOverflow)?;
         let same_source = self.left_id == self.right_id;
-        if left
-            .len()
-            .checked_add(if same_source { 0 } else { right.len() })
-            .is_none_or(|n| n > self.limits.input_rows)
+        if mode != InputMode::Derived
+            && left
+                .len()
+                .checked_add(if same_source { 0 } else { right.len() })
+                .is_none_or(|n| n > self.limits.input_rows)
         {
             return Err(Error::InputLimit);
         }
+        let self_join = mode == InputMode::SelfJoin;
         budget.bytes(self.plan_bytes)?;
         budget.bytes(self.state_bytes)?;
         budget.bytes(self.output_bytes)?;
@@ -840,6 +1033,7 @@ impl<'a> JoinEngine<'a> {
                     physical_left,
                     physical_right,
                 },
+                upstream: None,
                 result: Vec::new(),
                 state_rows,
                 peak_rows,
@@ -950,6 +1144,7 @@ impl<'a> JoinEngine<'a> {
                 physical_left,
                 physical_right,
             },
+            upstream: None,
             result: prepared_result,
             state_rows,
             peak_rows,
@@ -963,6 +1158,7 @@ impl<'a> JoinEngine<'a> {
     pub(super) fn commit_epoch(&mut self, prepared: JoinEpoch) {
         let JoinEpoch {
             inputs,
+            upstream,
             result: prepared_result,
             state_rows,
             state_bytes,
@@ -971,6 +1167,11 @@ impl<'a> JoinEngine<'a> {
             next: next_epoch,
             ..
         } = prepared;
+        match (self.upstream.as_mut(), upstream) {
+            (Some((engine, _)), Some(prepared)) => engine.commit_epoch(prepared),
+            (None, None) => (),
+            _ => unreachable!("prepared grouped count child matches its join plan"),
+        }
         match inputs {
             EpochInputs::Direct {
                 left,
