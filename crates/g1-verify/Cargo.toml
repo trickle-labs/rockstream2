@@ -148,11 +148,19 @@ name = "sum_filter_incremental"
 test = true
 
 [[example]]
+name = "sum_incremental"
+test = true
+
+[[example]]
 name = "union_join_count_postgres"
 test = true
 
 [[example]]
 name = "count_filter_incremental"
+test = true
+
+[[example]]
+name = "count_incremental"
 test = true
 
 [[example]]
