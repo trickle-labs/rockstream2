@@ -132,7 +132,7 @@ impl<'a> AvgEngine<'a> {
     }
 }
 
-/// DECIMAL AVG over a distinct direct-source join, with representation-aware deltas.
+/// DECIMAL AVG over an admitted join, with representation-aware deltas.
 pub struct JoinAvgEngine<'a>(JoinCountEngine<'a>);
 impl<'a> JoinAvgEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
@@ -162,6 +162,14 @@ impl<'a> JoinAvgEngine<'a> {
         right: &Vec<(Row, i64)>,
     ) -> Result<AvgChanges<'_>, Error> {
         self.0.apply(epoch, left, right).map(AvgChanges)
+    }
+    /// Apply one complete epoch per distinct physical source.
+    pub fn apply_sources(
+        &mut self,
+        epoch: Epoch,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+    ) -> Result<AvgChanges<'_>, Error> {
+        self.0.apply_sources(epoch, batches).map(AvgChanges)
     }
 }
 

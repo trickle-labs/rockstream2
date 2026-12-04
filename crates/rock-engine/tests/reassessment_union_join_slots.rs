@@ -444,7 +444,7 @@ fn lossy_repeated_roles_keep_wide_null_count_and_zero_sum() {
         Plan::ordered_aggregates(join.clone(), vec![], over),
         Err(PlanError::ResourceLimit)
     ));
-    assert!(matches!(
+    assert!(
         Plan::ordered_aggregates(
             join.clone(),
             vec![],
@@ -453,9 +453,9 @@ fn lossy_repeated_roles_keep_wide_null_count_and_zero_sum() {
                 id: FieldId(20),
                 name: "avg".into()
             }]
-        ),
-        Err(PlanError::WrongExpressionType)
-    ));
+        )
+        .is_ok()
+    );
     let plan = Plan::ordered_aggregates(
         join,
         vec![FieldId(11)],
