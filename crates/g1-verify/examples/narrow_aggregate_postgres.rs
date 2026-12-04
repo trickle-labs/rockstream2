@@ -178,6 +178,133 @@ fn record(
         val(&ar.values()[0])
     ));
 }
+fn sum_value(bag: &BTreeMap<Row, i64>) -> i64 {
+    let mut rows = bag.iter();
+    let (row, weight) = rows.next().expect("one ungrouped SUM row expected");
+    assert_eq!(*weight, 1);
+    assert!(rows.next().is_none());
+    let [Value::BigInt(value)] = row.values() else {
+        panic!("BIGINT SUM expected")
+    };
+    *value
+}
+fn narrow_value(row: &Row) -> i64 {
+    match row.values() {
+        [Value::BigInt(_), Value::SmallInt(value)] => i64::from(*value),
+        [Value::BigInt(_), Value::Integer(value)] => i64::from(*value),
+        _ => panic!("tagged narrow SUM input expected"),
+    }
+}
+fn canonical_sum_terms(changes: &[(Row, i64)]) -> Vec<(i64, i64)> {
+    let mut ordered = changes.iter().collect::<Vec<_>>();
+    // CountEngine sorts and consolidates source rows before aggregate reduction.
+    ordered.sort_by(|(left, _), (right, _)| left.cmp(right));
+    ordered
+        .into_iter()
+        .map(|(row, weight)| (narrow_value(row), *weight))
+        .collect()
+}
+fn ordered_sum_controls(ty: LogicalType, name: &str) -> [String; 2] {
+    let s = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "tag".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: ty,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let plan = bind("SELECT SUM(v) FROM t", "t", RelationId(1), s.clone()).unwrap();
+    let limits = Limits {
+        input_rows: 16,
+        state_rows: 128,
+        output_rows: 16,
+        bytes: 10_000_000,
+        work: 1_000_000_000,
+    };
+    let row = |tag: i64, value: i64| {
+        let value = match ty {
+            LogicalType::SmallInt => Value::SmallInt(i16::try_from(value).unwrap()),
+            LogicalType::Integer => Value::Integer(i32::try_from(value).unwrap()),
+            _ => unreachable!(),
+        };
+        Row::new(&s, vec![Value::BigInt(tag), value]).unwrap()
+    };
+    let m = i64::MAX;
+    let positive = row(1, 1);
+    let positive_one = row(2, 1);
+    let negative = row(3, -1);
+    let mut forward = SumEngine::new(&plan, limits).unwrap();
+    let mut forward_bag = BTreeMap::new();
+    add_sum(&mut forward_bag, forward.output());
+    let changes = vec![
+        (negative.clone(), m),
+        (positive_one, 1),
+        (positive.clone(), m),
+    ];
+    assert_eq!(canonical_sum_terms(&changes), [(1, m), (1, 1), (-1, m)]);
+    let delta = forward
+        .apply(Epoch(0), RelationId(1), &changes)
+        .unwrap()
+        .to_vec();
+    add_sum(&mut forward_bag, &delta);
+    let forward_result = sum_value(&forward_bag);
+    assert_eq!(forward_result, 1);
+
+    let mut reverse = SumEngine::new(&plan, limits).unwrap();
+    let mut reverse_bag = BTreeMap::new();
+    add_sum(&mut reverse_bag, reverse.output());
+    let reverse_negative = row(1, -1);
+    let reverse_positive = row(2, 1);
+    let reverse_positive_one = row(3, 1);
+    let reverse_changes = vec![
+        (reverse_positive_one, 1),
+        (reverse_positive, m),
+        (reverse_negative, m),
+    ];
+    assert_eq!(
+        canonical_sum_terms(&reverse_changes),
+        [(-1, m), (1, m), (1, 1)]
+    );
+    let delta = reverse
+        .apply(Epoch(0), RelationId(1), &reverse_changes)
+        .unwrap()
+        .to_vec();
+    add_sum(&mut reverse_bag, &delta);
+    let reverse_result = sum_value(&reverse_bag);
+    assert_eq!(reverse_result, 1);
+
+    let before = forward.output().to_vec();
+    let overflow = row(4, 1);
+    assert_eq!(
+        forward.apply(Epoch(1), RelationId(1), &vec![(overflow.clone(), m)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(forward.epoch(), Epoch(1));
+    assert_eq!(forward.output(), before);
+    assert_eq!(sum_value(&forward_bag), 1);
+    let corrected = row(4, -1);
+    let delta = forward
+        .apply(Epoch(1), RelationId(1), &vec![(corrected, m)])
+        .unwrap()
+        .to_vec();
+    add_sum(&mut forward_bag, &delta);
+    assert_eq!(sum_value(&forward_bag), 1 - m);
+
+    [
+        format!("{name}|sum-order|{forward_result}|{reverse_result}"),
+        format!(
+            "{name}|sum-overflow-retry|Overflow|1|{}",
+            sum_value(&forward_bag)
+        ),
+    ]
+}
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--sql") {
         for q in SQL {
@@ -191,6 +318,14 @@ fn main() {
     ] {
         for cut in cuts(ty) {
             println!("{name}|{cut}");
+        }
+    }
+    for (ty, name) in [
+        (LogicalType::SmallInt, "smallint"),
+        (LogicalType::Integer, "integer"),
+    ] {
+        for control in ordered_sum_controls(ty, name) {
+            println!("{control}");
         }
     }
 }
