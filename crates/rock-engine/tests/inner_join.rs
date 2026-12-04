@@ -112,6 +112,74 @@ fn apply_output(bag: &mut BTreeMap<Row, i64>, changes: &[(Row, i64)]) {
     }
     bag.retain(|_, v| *v != 0);
 }
+
+#[test]
+fn zero_weight_wrong_type_is_rejected_on_either_input_before_commit() {
+    let plan = plan();
+    let left_schema = schema(1, 2);
+    let right_schema = schema(3, 4);
+    let left = row(&left_schema, Some(7), 10);
+    let right = row(&right_schema, Some(7), 20);
+    let result = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(10),
+            Value::BigInt(7),
+            Value::BigInt(20),
+        ],
+    )
+    .unwrap();
+    for invalid_left in [true, false] {
+        let source_schema = if invalid_left {
+            &left_schema
+        } else {
+            &right_schema
+        };
+        let mut fields = source_schema.fields().to_vec();
+        fields[1].data_type = LogicalType::Boolean;
+        let invalid_schema = Schema::new(fields).unwrap();
+        let invalid = Row::new(
+            &invalid_schema,
+            vec![Value::BigInt(7), Value::Boolean(true)],
+        )
+        .unwrap();
+        let mut left_changes = vec![(left.clone(), 1)];
+        let mut right_changes = vec![(right.clone(), 1)];
+        if invalid_left {
+            left_changes.push((invalid, 0));
+        } else {
+            right_changes.push((invalid, 0));
+        }
+        let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+        let bad_field = if invalid_left { FieldId(2) } else { FieldId(4) };
+        assert_eq!(
+            engine.apply(Epoch(0), &left_changes, &right_changes),
+            Err(Error::InvalidRow(rock_core::RowError::WrongType(bad_field)))
+        );
+        assert_eq!(engine.epoch(), Epoch(0));
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(left.clone(), 1)],
+                    &vec![(right.clone(), 1)]
+                )
+                .unwrap(),
+            &[(result.clone(), 1)]
+        );
+        assert!(
+            engine
+                .apply(
+                    Epoch(1),
+                    &vec![(left.clone(), 0)],
+                    &vec![(right.clone(), 0)]
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+}
 #[test]
 fn complete_epochs_match_independent_bags_and_retry() {
     let plan = plan();
@@ -393,7 +461,7 @@ fn exhausted_input_work_and_bytes_are_retryable() {
 }
 
 #[test]
-fn complex_projected_inputs_are_unsupported() {
+fn complex_projected_inputs_retain_raw_preimages() {
     let project = |input: Plan, key: u64, payload: u64, old_key: u64, old_payload: u64| {
         Plan::project(
             input,
@@ -427,10 +495,24 @@ fn complex_projected_inputs_are_unsupported() {
     )
     .unwrap();
     let join = Plan::inner_join(left, right, vec![(FieldId(1), FieldId(5))]).unwrap();
-    assert!(matches!(
-        JoinEngine::new(&join, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinEngine::new(&join, limits()).unwrap();
+    let l = row(&schema(1, 2), Some(1), 2);
+    let r = row(&schema(3, 4), Some(1), 9);
+    let expected = Row::new(
+        join.schema(),
+        vec![Value::BigInt(1), Value::BigInt(2), Value::BigInt(1)],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(l, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
     let reordered = Plan::project(
         Plan::source(RelationId(2), schema(3, 4)),
         vec![
@@ -453,10 +535,29 @@ fn complex_projected_inputs_are_unsupported() {
         vec![(FieldId(2), FieldId(5))],
     )
     .unwrap();
-    assert!(matches!(
-        JoinEngine::new(&join, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut engine = JoinEngine::new(&join, limits()).unwrap();
+    let l = row(&schema(1, 2), Some(1), 2);
+    let r = row(&schema(3, 4), Some(1), 2);
+    let expected = Row::new(
+        join.schema(),
+        vec![
+            Value::BigInt(1),
+            Value::BigInt(2),
+            Value::BigInt(2),
+            Value::BigInt(1),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), &vec![(l.clone(), 1)], &vec![(r, 1)])
+            .unwrap(),
+        &[(expected.clone(), 1)]
+    );
+    assert_eq!(
+        engine.apply(Epoch(1), &vec![(l, -1)], &vec![]).unwrap(),
+        &[(expected, -1)]
+    );
 }
 
 #[test]
@@ -605,6 +706,65 @@ fn renamed_join_inputs_preserve_source_identity_and_atomic_epochs() {
 }
 
 #[test]
+fn narrow_integer_join_keys_match_signed_endpoints_and_exclude_nulls() {
+    for (ty, min, max) in [
+        (
+            LogicalType::SmallInt,
+            Value::SmallInt(i16::MIN),
+            Value::SmallInt(i16::MAX),
+        ),
+        (
+            LogicalType::Integer,
+            Value::Integer(i32::MIN),
+            Value::Integer(i32::MAX),
+        ),
+    ] {
+        let make_schema = |id| {
+            Schema::new(vec![Field {
+                id: FieldId(id),
+                name: "key".into(),
+                data_type: ty,
+                nullable: true,
+            }])
+            .unwrap()
+        };
+        let left = make_schema(1);
+        let right = make_schema(2);
+        let plan = Plan::inner_join(
+            Plan::source(RelationId(1), left.clone()),
+            Plan::source(RelationId(2), right.clone()),
+            vec![(FieldId(1), FieldId(2))],
+        )
+        .unwrap();
+        let lmin = Row::new(&left, vec![min.clone()]).unwrap();
+        let lmax = Row::new(&left, vec![max.clone()]).unwrap();
+        let lnull = Row::new(&left, vec![Value::Null]).unwrap();
+        let rmin = Row::new(&right, vec![min.clone()]).unwrap();
+        let rmax = Row::new(&right, vec![max.clone()]).unwrap();
+        let rnull = Row::new(&right, vec![Value::Null]).unwrap();
+        let out_min = Row::new(plan.schema(), vec![min.clone(), min]).unwrap();
+        let out_max = Row::new(plan.schema(), vec![max.clone(), max]).unwrap();
+        let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(lmin.clone(), 2), (lmax.clone(), 1), (lnull, 1)],
+                    &vec![(rmin.clone(), 3), (rnull, 1)]
+                )
+                .unwrap(),
+            &[(out_min.clone(), 6)]
+        );
+        assert_eq!(
+            engine
+                .apply(Epoch(1), &vec![(lmin, -1)], &vec![(rmin, -1), (rmax, 1)])
+                .unwrap(),
+            &[(out_min, -4), (out_max, 1)]
+        );
+    }
+}
+
+#[test]
 fn row_limit_covers_left_insert_before_right_removal() {
     let plan = plan();
     let left = row(&schema(1, 2), Some(7), 10);
@@ -629,4 +789,142 @@ fn row_limit_covers_left_insert_before_right_removal() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn unfiltered_join_preserves_existing_work_boundary() {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        let p = plan();
+        let mut bounds = limits();
+        bounds.work = 3_936_531;
+        let mut engine = JoinEngine::new(&p, bounds).unwrap();
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(row(&schema(1, 2), Some(7), 1), 1)],
+                    &vec![(row(&schema(3, 4), Some(7), 2), 1)]
+                )
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
+
+// Recovered from independently reviewed PR #285.
+#[test]
+fn large_cancelling_source_changes_are_order_independent_and_atomic() {
+    let plan = plan();
+    let left = row(&schema(1, 2), Some(7), 10);
+    let right_old = row(&schema(3, 4), Some(7), 20);
+    let right_new = row(&schema(3, 4), Some(7), 21);
+    let joined = |right| {
+        Row::new(
+            plan.schema(),
+            vec![
+                Value::BigInt(7),
+                Value::BigInt(10),
+                Value::BigInt(7),
+                Value::BigInt(right),
+            ],
+        )
+        .unwrap()
+    };
+    let max = i64::MAX;
+    for weights in [
+        [max, max, -max, -max, 1],
+        [-max, -max, max, max, 1],
+        [1, max, -max, max, -max],
+    ] {
+        let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+        assert_eq!(
+            engine
+                .apply(
+                    Epoch(0),
+                    &vec![(left.clone(), max - 2)],
+                    &vec![(right_old.clone(), 1)]
+                )
+                .unwrap(),
+            &[(joined(20), max - 2)]
+        );
+        let changes: Vec<_> = weights.into_iter().map(|n| (left.clone(), n)).collect();
+        let delta = engine
+            .apply(
+                Epoch(1),
+                &changes,
+                &vec![(right_new.clone(), 1), (right_old.clone(), -1)],
+            )
+            .unwrap();
+        let mut observed = BTreeMap::from([(joined(20), max - 2)]);
+        apply_output(&mut observed, delta);
+        assert_eq!(observed, BTreeMap::from([(joined(21), max - 1)]));
+        assert_eq!(
+            engine.apply(
+                Epoch(2),
+                &vec![(left.clone(), 2)],
+                &vec![(right_new.clone(), -1)]
+            ),
+            Err(Error::Overflow)
+        );
+        assert_eq!(engine.epoch(), Epoch(2));
+        assert_eq!(
+            engine
+                .apply(Epoch(2), &vec![(left.clone(), 1)], &vec![])
+                .unwrap(),
+            &[(joined(21), 1)]
+        );
+    }
+}
+
+#[test]
+fn simultaneous_max_weight_swap_cancels_wide_join_terms() {
+    let plan = plan();
+    let left = row(&schema(1, 2), Some(7), 10);
+    let right = row(&schema(3, 4), Some(7), 20);
+    let joined = Row::new(
+        plan.schema(),
+        vec![
+            Value::BigInt(7),
+            Value::BigInt(10),
+            Value::BigInt(7),
+            Value::BigInt(20),
+        ],
+    )
+    .unwrap();
+    let max = i64::MAX;
+    let mut engine = JoinEngine::new(&plan, limits()).unwrap();
+    let mut observed = BTreeMap::new();
+    let initial = engine
+        .apply(
+            Epoch(0),
+            &vec![(left.clone(), 1)],
+            &vec![(right.clone(), max)],
+        )
+        .unwrap();
+    apply_output(&mut observed, initial);
+    assert_eq!(observed, BTreeMap::from([(joined.clone(), max)]));
+
+    let replacement = engine
+        .apply(
+            Epoch(1),
+            &vec![(left.clone(), max - 1)],
+            &vec![(right.clone(), -(max - 1))],
+        )
+        .unwrap();
+    assert!(replacement.is_empty());
+    apply_output(&mut observed, replacement);
+    assert_eq!(observed, BTreeMap::from([(joined.clone(), max)]));
+
+    assert_eq!(
+        engine.apply(Epoch(2), &vec![], &vec![(right.clone(), 1)]),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(2));
+    let retry = engine
+        .apply(Epoch(2), &vec![(left, -(max - 1))], &vec![(right, max - 1)])
+        .unwrap();
+    assert!(retry.is_empty());
+    apply_output(&mut observed, retry);
+    assert_eq!(observed, BTreeMap::from([(joined, max)]));
 }

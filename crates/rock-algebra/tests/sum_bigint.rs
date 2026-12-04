@@ -59,6 +59,42 @@ fn n(v: i64) -> Value {
 }
 
 #[test]
+fn sum_narrow_integer_inputs_return_bigint() {
+    for data_type in [LogicalType::SmallInt, LogicalType::Integer] {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type,
+            nullable: true,
+        }])
+        .unwrap();
+        let p = Plan::sum_bigint(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![],
+            FieldId(1),
+            FieldId(2),
+            "sum".into(),
+        )
+        .unwrap();
+        assert_eq!(p.schema().fields()[0].data_type, LogicalType::BigInt);
+        let v = if data_type == LogicalType::SmallInt {
+            Value::SmallInt(-3)
+        } else {
+            Value::Integer(-3)
+        };
+        let row = Row::new(&schema, vec![v]).unwrap();
+        assert_eq!(
+            evaluate(
+                &p,
+                &Sources::from([(RelationId(1), vec![(row, 2)])]),
+                limits()
+            ),
+            Ok(BTreeMap::from([(result(&p, vec![Value::BigInt(-6)]), 1)]))
+        );
+    }
+}
+
+#[test]
 fn empty_null_and_weighted_cuts() {
     let empty = Sources::from([(RelationId(1), vec![])]);
     let plain = plan(false);

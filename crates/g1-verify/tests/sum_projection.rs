@@ -118,7 +118,7 @@ fn bound_ungrouped_sum_starts_and_returns_to_null() {
 }
 
 #[test]
-fn bound_key_dropping_sum_remains_unsupported() {
+fn bound_key_dropping_sum_consolidates_equal_groups() {
     let plan = bind(
         "SELECT SUM(v) FROM items GROUP BY g",
         "items",
@@ -126,8 +126,22 @@ fn bound_key_dropping_sum_remains_unsupported() {
         schema(),
     )
     .unwrap();
-    assert!(matches!(
-        SumEngine::new(&plan, limits()),
-        Err(Error::UnsupportedPlan)
-    ));
+    let mut bound = limits();
+    bound.work = 2_000_000_000;
+    let mut engine = SumEngine::new(&plan, bound).unwrap();
+    let a = row(Some("a"), Some(4));
+    let b = row(Some("b"), Some(4));
+    let expected = Row::new(plan.schema(), vec![numeric(4)]).unwrap();
+    assert_eq!(
+        engine
+            .apply(Epoch(0), RelationId(1), &vec![(a.clone(), 1), (b, 1)])
+            .unwrap(),
+        &[(expected.clone(), 2)]
+    );
+    assert_eq!(
+        engine
+            .apply(Epoch(1), RelationId(1), &vec![(a, -1)])
+            .unwrap(),
+        &[(expected, -1)]
+    );
 }

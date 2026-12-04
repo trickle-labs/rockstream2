@@ -203,3 +203,119 @@ fn exclusive_upper_does_not_wrap() {
     assert_eq!(Epoch(0).checked_next(), Some(Epoch(1)));
     assert_eq!(Epoch(u64::MAX).checked_next(), None);
 }
+
+#[test]
+fn signed_integer_widths_are_distinct_and_ordered_within_schema() {
+    let types = [
+        LogicalType::SmallInt,
+        LogicalType::Integer,
+        LogicalType::BigInt,
+    ];
+    let values = [Value::SmallInt(1), Value::Integer(1), Value::BigInt(1)];
+    for (i, data_type) in types.into_iter().enumerate() {
+        let schema = Schema::new(vec![field(9, "n", data_type, true)]).unwrap();
+        assert_eq!(
+            Row::new(&schema, vec![Value::Null]).unwrap().values(),
+            &[Value::Null]
+        );
+        for (j, value) in values.iter().enumerate() {
+            let actual = Row::new(&schema, vec![value.clone()]);
+            if i == j {
+                assert_eq!(actual.unwrap().values(), std::slice::from_ref(value));
+            } else {
+                assert_eq!(actual, Err(RowError::WrongType(FieldId(9))));
+            }
+        }
+        for other in types {
+            if data_type != other {
+                assert_ne!(
+                    schema,
+                    Schema::new(vec![field(9, "n", other, true)]).unwrap()
+                );
+            }
+        }
+    }
+    for value in [
+        Value::SmallInt(i16::MIN),
+        Value::SmallInt(i16::MAX),
+        Value::Integer(i32::MIN),
+        Value::Integer(i32::MAX),
+    ] {
+        assert_eq!(value.try_clone().unwrap(), value);
+    }
+    let small = Schema::new(vec![field(1, "n", LogicalType::SmallInt, false)]).unwrap();
+    let integer = Schema::new(vec![field(1, "n", LogicalType::Integer, false)]).unwrap();
+    let small_row = Row::new(&small, vec![Value::SmallInt(1)]).unwrap();
+    assert_eq!(
+        small_row.validate(&integer),
+        Err(RowError::WrongType(FieldId(1)))
+    );
+    let mut small_rows =
+        [i16::MAX, 0, i16::MIN, -1, 1].map(|n| Row::new(&small, vec![Value::SmallInt(n)]).unwrap());
+    small_rows.sort();
+    assert_eq!(
+        small_rows.map(|r| r.values()[0].clone()),
+        [i16::MIN, -1, 0, 1, i16::MAX].map(Value::SmallInt)
+    );
+    let mut int_rows = [i32::MAX, 0, i32::MIN, -1, 1]
+        .map(|n| Row::new(&integer, vec![Value::Integer(n)]).unwrap());
+    int_rows.sort();
+    assert_eq!(
+        int_rows.map(|r| r.values()[0].clone()),
+        [i32::MIN, -1, 0, 1, i32::MAX].map(Value::Integer)
+    );
+    assert_eq!(
+        Row::new(&small, vec![Value::Null]),
+        Err(RowError::UnexpectedNull(FieldId(1)))
+    );
+}
+
+#[test]
+fn combined_value_metadata_counts_each_numeric_and_actual_backing() {
+    use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+    let mut text = String::with_capacity(257);
+    text.push('x');
+    let text_capacity = text.capacity();
+    let small = ScaledNumeric::new(NumericInteger::from(12), 2).unwrap();
+    let mut limbs = vec![0; 112];
+    limbs[0] = 1;
+    limbs[111] = 1;
+    let wide = ScaledNumeric::try_from_limbs(&limbs, false, 9).unwrap();
+    let wide_bytes = wide.allocated_bytes().unwrap();
+    let mut values = Vec::with_capacity(8);
+    values.push(Value::Text(text));
+    values.push(Value::Numeric(small));
+    values.push(Value::Numeric(wide));
+    values.push(Value::Null);
+    let value_capacity = values.capacity() * std::mem::size_of::<Value>();
+    let schema = Schema::new(vec![
+        field(1, "text", LogicalType::BinaryUtf8V1, false),
+        field(2, "small", LogicalType::Numeric, false),
+        field(3, "wide", LogicalType::Numeric, false),
+        field(4, "null", LogicalType::BigInt, true),
+    ])
+    .unwrap();
+    let row = Row::new(&schema, values).unwrap();
+    let backing = text_capacity + wide_bytes;
+    assert_eq!(
+        rock_core::values_allocated_bytes_and_numeric_count(row.values()),
+        Some((backing, 2))
+    );
+    assert_eq!(
+        row.allocated_bytes_and_numeric_count(),
+        Some((value_capacity + backing, 2))
+    );
+    assert_eq!(row.allocated_bytes(), Some(value_capacity + backing));
+    assert_eq!(
+        rock_core::numeric_comparison_work(row.values()),
+        Some(2 * rock_core::scaled_numeric::COMPARISON_WORK)
+    );
+    assert_eq!(
+        rock_core::numeric_comparison_work_for_count(2),
+        rock_core::numeric_comparison_work(row.values())
+    );
+    assert_eq!(
+        rock_core::numeric_comparison_work_for_count(usize::MAX),
+        None
+    );
+}

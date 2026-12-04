@@ -1,4 +1,5 @@
 //! Generated direct DECIMAL SUM histories, compared with independent bags.
+//! Recovered from PR #256, head 5e54a6fd1a7000979fa7cc12b2bb2b87e9acae9a.
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
@@ -144,6 +145,7 @@ fn run(history: &[(Snapshot, bool)], drop_first: bool) -> Result<(), TestCaseErr
         let delta = changes(&source, &next);
         let epoch = Epoch(cut as u64);
         if *reject {
+            let previous_output = engine.output().to_vec();
             let mut invalid = delta.clone();
             invalid.push((row((Some(100), Some(0))), -1));
             prop_assert_eq!(
@@ -151,6 +153,7 @@ fn run(history: &[(Snapshot, bool)], drop_first: bool) -> Result<(), TestCaseErr
                 Err(Error::InvalidMultiplicity)
             );
             prop_assert_eq!(engine.epoch(), epoch);
+            prop_assert_eq!(engine.output(), previous_output.as_slice());
         }
         for (index, (row, weight)) in engine
             .apply(epoch, RelationId(1), &delta)
