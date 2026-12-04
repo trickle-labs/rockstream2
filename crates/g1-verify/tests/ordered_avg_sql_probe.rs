@@ -224,8 +224,16 @@ fn ordered_avg_sql_weighted_group_projection_and_retry() {
         id: RelationId(1),
         schema: &schema,
     }];
+    assert!(
+        bind(
+            "SELECT COUNT(x), AVG(x) FROM t",
+            "t",
+            RelationId(1),
+            schema.clone()
+        )
+        .is_ok()
+    );
     for q in [
-        "SELECT COUNT(x), AVG(x) FROM t",
         "SELECT COUNT(x), AVG(y+1) FROM t",
         "SELECT COUNT(x), AVG(DISTINCT y) FROM t",
         "SELECT COUNT(x), AVG(y) FILTER (WHERE g>0) FROM t",

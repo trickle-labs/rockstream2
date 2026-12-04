@@ -1658,3 +1658,17 @@ subprocess.run(['python3', '-B', str(root / 'scripts/check-filtered-joined-avg-s
 subprocess.run(['python3', '-B', str(root / 'scripts/check-joined-count-expr-postgres.py')], cwd=root, check=True, env=os.environ)
 
 subprocess.run(['python3', '-B', str(root / 'scripts/check-ordered-integer-sum-postgres.py')], cwd=root, check=True, env=os.environ)
+
+# Independent original SQL and integer rational expectations for ordered AVG.
+import runpy
+integer_avg = runpy.run_path(str(root / 'fixtures/g1-ordered-integer-avg/oracle.py'))
+integer_avg_cargo = ['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','ordered_integer_avg_postgres']
+integer_avg_queries = subprocess.run(integer_avg_cargo+['--','--sql'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert integer_avg_queries == integer_avg['QUERIES']
+integer_avg_engine = subprocess.run(integer_avg_cargo,cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert integer_avg_engine == integer_avg['EXPECTED'], (integer_avg_engine, integer_avg['EXPECTED'])
+integer_avg_direct_queries = subprocess.run(integer_avg_cargo+['--','--direct-sql'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert integer_avg_direct_queries == integer_avg['DIRECT_QUERIES']
+integer_avg_direct = subprocess.run(integer_avg_cargo+['--','--direct'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert integer_avg_direct == integer_avg['DIRECT_EXPECTED'], (integer_avg_direct, integer_avg['DIRECT_EXPECTED'])
+print('Ordered integer AVG accumulated bags match independent original SQL')

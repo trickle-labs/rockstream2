@@ -310,10 +310,18 @@ mod tests {
     }
     #[test]
     fn unsupported_avg_shapes_remain_closed() {
+        assert!(
+            bind(
+                "SELECT AVG(v), SUM(v) FROM items",
+                "items",
+                RelationId(1),
+                schema()
+            )
+            .is_ok()
+        );
         for sql in [
             "SELECT AVG(*) FROM items",
             "SELECT AVG(DISTINCT v) FROM items",
-            "SELECT AVG(v), SUM(v) FROM items",
             "SELECT AVG(v) FILTER (WHERE g > 0) FROM items",
         ] {
             assert!(

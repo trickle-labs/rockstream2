@@ -578,13 +578,29 @@ fn bind_aggregate(
                                             || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. })))))
                                     && plan.schema().fields().iter().any(|f| {
                                         f.id == field
-                                            && matches!(f.data_type, LogicalType::Decimal(_))
+                                            && matches!(
+                                                f.data_type,
+                                                LogicalType::Decimal(_)
+                                                    | LogicalType::SmallInt
+                                                    | LogicalType::Integer
+                                                    | LogicalType::BigInt
+                                            )
                                     }) =>
                             {
-                                AggregateSlot::AvgDecimal {
-                                    field,
-                                    id,
-                                    name: name.clone(),
+                                if plan.schema().fields().iter().any(|f| {
+                                    f.id == field && matches!(f.data_type, LogicalType::Decimal(_))
+                                }) {
+                                    AggregateSlot::AvgDecimal {
+                                        field,
+                                        id,
+                                        name: name.clone(),
+                                    }
+                                } else {
+                                    AggregateSlot::AvgInteger {
+                                        field,
+                                        id,
+                                        name: name.clone(),
+                                    }
                                 }
                             }
                             _ => return Err(BindError::Unsupported),
@@ -731,9 +747,14 @@ fn bind_aggregate(
         }
         (None, None, Some(Expr::Column(id)), _)
             if union_roles
-                && plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_))) =>
+                && plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_) | LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt)) =>
         {
-            Plan::ordered_aggregates(plan, group_ids, vec![AggregateSlot::AvgDecimal { field: id, id: count_id, name: "avg".into() }])
+            let slot = if plan.schema().fields().iter().any(|f| f.id == id && matches!(f.data_type, LogicalType::Decimal(_))) {
+                AggregateSlot::AvgDecimal { field: id, id: count_id, name: "avg".into() }
+            } else {
+                AggregateSlot::AvgInteger { field: id, id: count_id, name: "avg".into() }
+            };
+            Plan::ordered_aggregates(plan, group_ids, vec![slot])
         }
         (None, None, Some(Expr::Column(id)), _)
             if !direct_source && matches!(plan.node(), Node::InnerJoin { .. })
