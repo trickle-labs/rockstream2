@@ -73,6 +73,13 @@ fn aggregate_count_child(input: &Plan) -> Result<Option<(&Plan, bool)>, Error> {
     }
 }
 
+fn validate_epoch(epoch: Epoch, current: Epoch) -> Result<Epoch, Error> {
+    if epoch != current {
+        return Err(Error::WrongEpoch);
+    }
+    epoch.checked_next().ok_or(Error::EpochOverflow)
+}
+
 impl<'a> JoinCountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         Self::new_inner(plan, limits, false)
@@ -379,6 +386,7 @@ impl<'a> JoinCountEngine<'a> {
             } else {
                 (right_id, right_batch, left_batch)
             };
+            let _ = validate_epoch(epoch, self.count.epoch())?;
             if left_batch
                 .len()
                 .checked_add(right_batch.len())
@@ -464,6 +472,13 @@ impl<'a> JoinCountEngine<'a> {
 mod tests {
     use super::*;
     use rock_core::{Field, FieldId, LogicalType, Schema};
+    #[test]
+    fn aggregate_child_epoch_overflow_precedes_source_preflight() {
+        assert_eq!(
+            validate_epoch(Epoch(u64::MAX), Epoch(u64::MAX)),
+            Err(Error::EpochOverflow)
+        );
+    }
     #[test]
     fn zero_work_does_not_follow_outer_filter_before_admission() {
         use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, Value};
