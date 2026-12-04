@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Raw complete-cut oracle and optional PostgreSQL replay of typed narrow aggregates."""
+"""Raw complete-cut oracle and optional PostgreSQL replay of typed aggregates."""
 from collections import Counter
 import os
 import subprocess
@@ -112,5 +112,37 @@ def main():
         expected=[f'{i}|{s}|{a}|{scalar}|bigint|numeric|{w}|{f}' for i,((s,a),scalar,w,f) in enumerate(zip(cuts,scalars,['']+wrong,['']+filters))]
         assert observed==expected,(ty,observed,expected)
         print(f'PostgreSQL {ty}: all raw cuts, types, scales and controls match')
+
+    aggregates = ['COUNT(*)', 'COUNT(s)', 'COUNT(i)', 'COUNT(b)', 'COUNT(d)',
+                  'SUM(s)', 'AVG(s)', 'SUM(i)', 'AVG(i)', 'SUM(b)', 'AVG(b)', 'SUM(d)', 'AVG(d)']
+    expected_types = ['bigint'] * 5 + ['bigint', 'numeric', 'bigint', 'numeric',
+                                       'numeric', 'numeric', 'numeric', 'numeric']
+    def matrix_row(label, where):
+        values = [f"COALESCE(({expr})::text, 'NULL')" for expr in aggregates]
+        types = [f"pg_typeof(({expr}))::text" for expr in aggregates]
+        return (f"SELECT '{label}|' || " + " || '|' || ".join(values + types)
+                + ' FROM aggregate_type_matrix ' + where + ';')
+    matrix_sql = [
+        'CREATE TEMP TABLE aggregate_type_matrix (s smallint, i integer, b bigint, d decimal(12,2));',
+        matrix_row('empty', 'WHERE FALSE'),
+        'INSERT INTO aggregate_type_matrix VALUES (NULL,NULL,NULL,NULL);',
+        matrix_row('all-null', ''),
+    ]
+    matrix_observed = subprocess.run(
+        ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+        input='\n'.join(matrix_sql), text=True, capture_output=True, check=True, env=os.environ,
+    ).stdout.splitlines()
+    expected_values = ['0'] * 5 + ['NULL'] * 8
+    expected_null_values = ['1'] + ['0'] * 4 + ['NULL'] * 8
+    expected_matrix = [
+        '|'.join(['empty'] + expected_values + expected_types),
+        '|'.join(['all-null'] + expected_null_values + expected_types),
+    ]
+    assert matrix_observed == expected_matrix, (matrix_observed, expected_matrix)
+    observed_types = matrix_observed[0].split('|')[1 + len(aggregates):]
+    wrong_smallint_sum_descriptor = expected_types.copy()
+    wrong_smallint_sum_descriptor[5] = 'numeric'
+    assert observed_types != wrong_smallint_sum_descriptor
+    print('PostgreSQL COUNT/SUM/AVG return types and empty/all-NULL results match raw expectations')
 
 if __name__=='__main__': main()
