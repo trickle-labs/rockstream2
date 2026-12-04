@@ -168,11 +168,11 @@ def main():
         input='\n'.join(boundary_sql),text=True,capture_output=True,check=True,env=os.environ,
     ).stdout.splitlines()
     boundary_pg_expected=[]
-    for expected, wrong in zip(boundary_expected,boundary_wrong):
-        boundary_pg_expected.extend([expected.split('|')[2], f"{expected.split('|')[0]}|boundary-type|bigint", wrong])
+    for expected, wrong_control in zip(boundary_expected,boundary_wrong):
+        boundary_pg_expected.extend([expected.split('|')[2], f"{expected.split('|')[0]}|boundary-type|bigint", wrong_control])
     assert boundary_observed == boundary_pg_expected, (boundary_observed,boundary_pg_expected)
-    assert all(wrong.split('|')[-1] != expected.split('|')[-2]
-               for expected, wrong in zip(boundary_expected, boundary_wrong))
+    assert all(wrong_control.split('|')[-1] != expected.split('|')[-2]
+               for expected, wrong_control in zip(boundary_expected, boundary_wrong))
     assert all(line in engine for line in boundary_expected)
     print('PostgreSQL original SUM(v) over materialized SMALLINT and INTEGER boundaries matches the SQL-bound engine value and BIGINT type; wrong argument differs')
 
