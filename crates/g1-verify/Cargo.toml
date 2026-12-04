@@ -202,3 +202,7 @@ test = true
 [[example]]
 name = "q2_union_ordered_postgres"
 test = true
+
+[[example]]
+name = "union_count_avg_postgres"
+test = true

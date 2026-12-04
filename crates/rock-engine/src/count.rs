@@ -1208,16 +1208,15 @@ impl<'a> CountEngine<'a> {
                         state.extra[i - 3]
                     };
                     values.push(if matches!(slot, AggregateSlot::AvgDecimal { .. }) {
-                        // Direct snapshots have support < 2^127 and |sum| < 2^254.
-                        // For distinct identity-preserving join sources, each snapshot
-                        // has support < (U*M)^2 < 2^254 and |sum| < 2^381, where
-                        // U=usize::MAX and M=i64::MAX on <=64-bit targets. The one
-                        // checked contribution vector has at most U terms of |delta|
-                        // <= M^2, so old state plus any signed prefix fits i256 for
-                        // support and the 384-bit Wide accumulator for sums. Finalize
-                        // only after complete-group validation. A single post-join filter
-                        // keeps at most one copy of each bounded contribution; lossy
-                        // roles, UNION and arbitrary staged inputs do not inherit this bound.
+                        // Direct distinct-source join snapshots have support < 2^254
+                        // and absolute DECIMAL sum < 2^381. For the admitted binary
+                        // UNION roles and identity-preserving right alias, snapshot
+                        // support is < 2*U^2*M^2, and any checked contribution
+                        // prefix adds at most U*M^2, with U=usize::MAX and
+                        // M=i64::MAX on <=64-bit targets. Thus old state plus a
+                        // prefix has support < 2^255 and absolute sum < 2^382.
+                        // Checked i256 support and the 384-bit accumulator suffice;
+                        // finalize only after complete-group validation.
                         // Charge fixed-width conversions before finalization.
                         budget.work(256)?;
                         if matches!(self.plan.node(), Node::OrderedAggregates { input, .. } if matches!(input.node(), Node::InnerJoin { .. }) || matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))) {

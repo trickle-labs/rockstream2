@@ -453,20 +453,6 @@ impl Plan {
         if slots.len() > MAX_ITEMS {
             return Err(PlanError::ResourceLimit);
         }
-        if union_join
-            && slots.iter().any(|slot| {
-                !matches!(
-                    slot,
-                    AggregateSlot::CountStar { .. }
-                        | AggregateSlot::Count { .. }
-                        | AggregateSlot::CountExpr { .. }
-                        | AggregateSlot::SumInteger { .. }
-                        | AggregateSlot::SumDecimal { .. }
-                )
-            })
-        {
-            return Err(PlanError::WrongExpressionType);
-        }
         if input.depth >= 128 || groups.len() > MAX_ITEMS || input.schema.fields().len() > MAX_ITEMS
         {
             return Err(PlanError::ResourceLimit);

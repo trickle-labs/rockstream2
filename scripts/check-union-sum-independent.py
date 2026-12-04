@@ -79,3 +79,13 @@ wrong_sum = sum(weight * cents for (_, _, cents), weight in wrong.items())
 assert (wrong_count, wrong_sum) == (2, 700)
 assert (wrong_count, wrong_sum) != (0, 600)
 print('Q2 omitted join cross-term control detected')
+
+# Independent original-SQL fixture retains its independently specified bags.
+import runpy
+union_avg = runpy.run_path(str(ROOT / 'fixtures/g1-union-avg/count-avg-oracle.py'))
+avg_cargo = ['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','union_count_avg_postgres']
+avg_queries = subprocess.run(avg_cargo+['--','--sql'],cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert avg_queries == union_avg['QUERIES']
+avg_engine = subprocess.run(avg_cargo,cwd=ROOT,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert avg_engine == union_avg['EXPECTED'],(avg_engine,union_avg['EXPECTED'])
+print('UNION-role COUNT/AVG accumulated incremental bags match independent PostgreSQL fixture')
