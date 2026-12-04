@@ -431,8 +431,8 @@ print('PostgreSQL original-SQL same-descriptor DECIMAL ordering cuts and wrong-c
 # evaluated directly by PostgreSQL against the independent input history.
 count_queries = [
     'SELECT COUNT(*) AS n FROM orders',
-    'SELECT COUNT(amount) AS n FROM orders',
-    'SELECT o.region AS r, COUNT(o.amount) AS n FROM orders AS o GROUP BY o.region',
+    'SELECT COUNT(amount) FROM orders',
+    'SELECT region, COUNT(amount) FROM orders GROUP BY region',
     'SELECT COUNT(amount) AS n FROM orders GROUP BY region',
     'SELECT region AS r, COUNT(*) AS n FROM orders WHERE amount > 0 GROUP BY region',
     'SELECT COUNT(other) AS n FROM orders',
@@ -455,9 +455,10 @@ for cut in range(4):
         record = "'I' || n::text"
         if index in (2, 4, 7):
             record = "(CASE WHEN r IS NULL THEN 'N' ELSE 'T' || r END) || '|' || 'I' || n::text"
+        columns = '(r,n)' if index in (2, 4, 7) else '(n)'
         count_sql.append(
             f"SELECT '{cut}:{index}:' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
-            f"FROM (SELECT {record} AS record FROM ({query}) AS result_rows) AS encoded;"
+            f"FROM (SELECT {record} AS record FROM ({query}) AS result_rows{columns}) AS encoded;"
         )
 count_sql.append("SELECT pg_typeof(COUNT(region))::text FROM orders;")
 count_postgres = subprocess.run(
@@ -481,6 +482,24 @@ if count_bag(1, 0) == count_bag(1, 6):
 if 'N|I0' not in count_bag(1, 7):
     raise AssertionError('COUNT(text) omitted the present all-NULL group')
 print('PostgreSQL original-SQL COUNT cuts, text result type, NULL group, and controls passed')
+
+# Compare the unfiltered global and grouped COUNT transcripts through the original SQL.
+direct_count_incremental = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'count_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+direct_count_pg = [
+    f'{example_index}:{cut}:{count_bag(cut, query_index)}'
+    for example_index, query_index in enumerate((1, 2))
+    for cut in range(4)
+]
+if direct_count_incremental != direct_count_pg:
+    raise AssertionError(
+        f'COUNT incremental SQL mismatch: engine={direct_count_incremental!r}, postgres={direct_count_pg!r}'
+    )
+if direct_count_incremental[1] == f'0:1:{count_bag(1, 5)}':
+    raise AssertionError('COUNT incremental wrong-column control was not distinguishable')
+print('PostgreSQL original-SQL incremental COUNT cuts and wrong-column control passed')
 
 # Compare the original SQL directly, without deriving it from the bound plan.
 join_observed = subprocess.run(
@@ -668,9 +687,15 @@ sum_reference = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'sum'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if sum_reference != sum_pg:
-    raise AssertionError(f'SUM SQL/reference mismatch: reference={sum_reference!r}, postgres={sum_pg!r}')
-print('PostgreSQL original-SQL SUM cuts and wrong-column control passed')
+direct_sum_incremental = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'sum_incremental'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if sum_reference != sum_pg or direct_sum_incremental != sum_pg:
+    raise AssertionError(
+        f'SUM SQL mismatch: reference={sum_reference!r}, incremental={direct_sum_incremental!r}, postgres={sum_pg!r}'
+    )
+print('PostgreSQL original-SQL SUM reference/incremental cuts and wrong-column control passed')
 
 # Same source is replayed once; the original SQL reads both aliases.
 self_join_query = 'SELECT a.id, COUNT(*) FROM items a JOIN items b ON a.id = b.id GROUP BY a.id'
