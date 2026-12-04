@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 const GENERATED_TRANSACTIONS: &str =
     include_str!("../../../fixtures/g1/filtered-join-count-expression/transactions.csv");
+const GENERATED_SQL: &str = "SELECT t.region, COUNT(t.adjusted) AS n FROM (SELECT c.region, o.score + 1 AS adjusted, o.customer_id AS customer_id FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled) t GROUP BY t.region";
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
     Field {
         id: FieldId(id),
@@ -154,8 +155,9 @@ fn main() {
         generated_epochs[epoch.parse::<usize>().unwrap()][side]
             .push((row, weight.parse().unwrap()));
     }
+    let generated_plan = bind_join(GENERATED_SQL, &relations).unwrap();
     let mut generated_engine = JoinCountEngine::new(
-        &plan,
+        &generated_plan,
         Limits {
             input_rows: 32,
             state_rows: 128,

@@ -1,4 +1,4 @@
-//! Original SQL binding through join, ordered filter and grouped COUNT(expr).
+//! Original SQL binding through joins, ordered filters/projects and grouped COUNT expressions.
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestRunner};
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
@@ -8,6 +8,7 @@ use rock_sql::{Relation, bind_join};
 use std::{cell::RefCell, collections::BTreeMap};
 
 const SQL: &str = "SELECT c.region, COUNT(o.score + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region";
+const DERIVED_SQL: &str = "SELECT t.region, COUNT(t.adjusted) AS n FROM (SELECT c.region, o.score + 1 AS adjusted, o.customer_id AS customer_id FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled) t GROUP BY t.region";
 fn schemas() -> (Schema, Schema) {
     let field = |id, name: &str, data_type, nullable| Field {
         id: FieldId(id),
@@ -322,7 +323,7 @@ fn verify_history(
 }
 
 #[test]
-fn generated_sql_bound_filtered_count_expression_histories_match_each_cut() {
+fn generated_sql_bound_projected_join_count_histories_match_each_cut() {
     let (customer_schema, order_schema) = schemas();
     let relations = [
         Relation {
@@ -336,7 +337,7 @@ fn generated_sql_bound_filtered_count_expression_histories_match_each_cut() {
             schema: &order_schema,
         },
     ];
-    let plan = bind_join(SQL, &relations).unwrap();
+    let plan = bind_join(DERIVED_SQL, &relations).unwrap();
     let first = RefCell::new(None);
     TestRunner::new(history_config())
         .run(&history_strategy(), |history| {

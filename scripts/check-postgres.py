@@ -1410,6 +1410,8 @@ print('PostgreSQL original-SQL COUNT(expression) cuts and wrong-column control p
 # Original filtered join COUNT(expression), including a distinguishable wrong argument.
 filtered_count_query = 'SELECT c.region, COUNT(o.score + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
 filtered_count_wrong = 'SELECT c.region, COUNT(o.customer_id + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region'
+filtered_count_generated_query = 'SELECT t.region, COUNT(t.adjusted) AS n FROM (SELECT c.region, o.score + 1 AS adjusted, o.customer_id AS customer_id FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled) t GROUP BY t.region'
+filtered_count_generated_wrong = 'SELECT t.region, COUNT(t.customer_id + 1) AS n FROM (SELECT c.region, o.score + 1 AS adjusted, o.customer_id AS customer_id FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled) t GROUP BY t.region'
 def filtered_count_cut(label, query):
     return f"SELECT '{label}|' || COALESCE(string_agg(region || ':' || n::text, ',' ORDER BY region), '') FROM ({query}) AS q;"
 filtered_count_commands = [
@@ -1490,7 +1492,7 @@ for row in filtered_count_transactions:
 filtered_count_generated_commands = [
     'CREATE TEMP TABLE customers (customer_id bigint, region text);',
     'CREATE TEMP TABLE orders (customer_id bigint, enabled boolean, score bigint);',
-    filtered_count_cut('g0', filtered_count_query),
+    filtered_count_cut('g0', filtered_count_generated_query),
 ]
 for epoch in range(4):
     filtered_count_generated_commands.append('BEGIN;')
@@ -1521,9 +1523,9 @@ for epoch in range(4):
                 "THEN RAISE EXCEPTION 'generated filtered COUNT retraction mismatch'; END IF; END $$;"
             )
     filtered_count_generated_commands.append('COMMIT;')
-    filtered_count_generated_commands.append(filtered_count_cut(f'g{epoch + 1}', filtered_count_query))
+    filtered_count_generated_commands.append(filtered_count_cut(f'g{epoch + 1}', filtered_count_generated_query))
     if epoch == 0:
-        filtered_count_generated_commands.append(filtered_count_cut('gwrong', filtered_count_wrong))
+        filtered_count_generated_commands.append(filtered_count_cut('gwrong', filtered_count_generated_wrong))
 filtered_count_generated_pg = subprocess.run(
     ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
     input='\n'.join(filtered_count_generated_commands), text=True, capture_output=True,
