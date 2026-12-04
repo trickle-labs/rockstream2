@@ -1,6 +1,6 @@
 //! Original SQL through the incremental join, compared at complete cuts.
-use std::collections::BTreeMap;
 
+use rock_algebra::{Bag, Plan, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinEngine, Limits};
 use rock_sql::{Relation, bind_join};
@@ -31,6 +31,96 @@ fn row(schema: &Schema, id: Option<i64>, value: i64) -> Row {
         vec![id.map_or(Value::Null, Value::BigInt), Value::BigInt(value)],
     )
     .unwrap()
+}
+
+fn raw_join(plan: &Plan, left: &Bag, right: &Bag) -> Bag {
+    let mut result = Bag::new();
+    for (left_row, left_weight) in left {
+        let Value::BigInt(left_key) = &left_row.values()[0] else {
+            continue;
+        };
+        let Value::BigInt(left_value) = &left_row.values()[1] else {
+            panic!("unexpected left value type");
+        };
+        for (right_row, right_weight) in right {
+            let Value::BigInt(right_key) = &right_row.values()[0] else {
+                continue;
+            };
+            if left_key != right_key {
+                continue;
+            }
+            let Value::BigInt(right_value) = &right_row.values()[1] else {
+                panic!("unexpected right value type");
+            };
+            let output = Row::new(
+                plan.schema(),
+                vec![Value::BigInt(*left_value), Value::BigInt(*right_value)],
+            )
+            .unwrap();
+            let weight = i128::from(*left_weight) * i128::from(*right_weight);
+            let total = i128::from(result.get(&output).copied().unwrap_or(0)) + weight;
+            result.insert(output, i64::try_from(total).unwrap());
+        }
+    }
+    result
+}
+
+fn apply_changes(snapshot: &mut Bag, changes: &[(Row, i64)]) {
+    for (row, weight) in changes {
+        let next = snapshot
+            .get(row)
+            .copied()
+            .unwrap_or(0)
+            .checked_add(*weight)
+            .unwrap();
+        assert!(next >= 0, "source snapshot must have nonnegative weights");
+        if next == 0 {
+            snapshot.remove(row);
+        } else {
+            snapshot.insert(row.clone(), next);
+        }
+    }
+}
+
+fn record_cut(cut: usize, plan: &Plan, observed: &Bag, left: &Bag, right: &Bag) -> String {
+    assert_eq!(observed, &raw_join(plan, left, right));
+    let sources = Sources::from([
+        (
+            RelationId(1),
+            left.iter()
+                .map(|(row, weight)| (row.clone(), *weight))
+                .collect(),
+        ),
+        (
+            RelationId(2),
+            right
+                .iter()
+                .map(|(row, weight)| (row.clone(), *weight))
+                .collect(),
+        ),
+    ]);
+    assert_eq!(
+        observed,
+        &evaluate(
+            plan,
+            &sources,
+            ReferenceLimits {
+                rows: 10_000,
+                bytes: 2_000_000,
+                work: 50_000_000,
+            },
+        )
+        .unwrap()
+    );
+    let values = observed
+        .iter()
+        .map(|(row, count)| match row.values() {
+            [Value::BigInt(a), Value::BigInt(b)] => format!("{a}:{b}:{count}"),
+            _ => panic!("unexpected output"),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{cut}|{values}")
 }
 
 fn transcript() -> Vec<String> {
@@ -75,8 +165,16 @@ fn transcript() -> Vec<String> {
         (vec![(l, -1)], vec![(r2, -1)]),
         (vec![], vec![]),
     ];
-    let mut observed = BTreeMap::<Row, i64>::new();
-    let mut cuts = vec!["0|".to_owned()];
+    let mut observed = Bag::new();
+    let mut left_snapshot = Bag::new();
+    let mut right_snapshot = Bag::new();
+    let mut cuts = vec![record_cut(
+        0,
+        &plan,
+        &observed,
+        &left_snapshot,
+        &right_snapshot,
+    )];
     for (epoch, (left, right)) in epochs.into_iter().enumerate() {
         if epoch == 1 {
             assert_eq!(
@@ -98,15 +196,15 @@ fn transcript() -> Vec<String> {
                 observed.insert(row.clone(), count);
             }
         }
-        let values = observed
-            .iter()
-            .map(|(row, count)| match row.values() {
-                [Value::BigInt(a), Value::BigInt(b)] => format!("{a}:{b}:{count}"),
-                _ => panic!("unexpected output"),
-            })
-            .collect::<Vec<_>>()
-            .join(",");
-        cuts.push(format!("{}|{values}", epoch + 1));
+        apply_changes(&mut left_snapshot, &left);
+        apply_changes(&mut right_snapshot, &right);
+        cuts.push(record_cut(
+            epoch + 1,
+            &plan,
+            &observed,
+            &left_snapshot,
+            &right_snapshot,
+        ));
     }
     cuts
 }
