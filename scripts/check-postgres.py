@@ -1429,6 +1429,12 @@ filtered_count_commands = [
     filtered_count_cut('2', filtered_count_query),
     'BEGIN;',
     "UPDATE customers SET region='East' WHERE customer_id=7;",
+    'UPDATE orders SET enabled=true WHERE NOT enabled;',
+    f"DO $$ BEGIN PERFORM * FROM ({filtered_count_query}) AS q; RAISE EXCEPTION 'filtered COUNT expression must overflow'; EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END $$;",
+    'ROLLBACK;',
+    filtered_count_cut('rollback', filtered_count_query),
+    'BEGIN;',
+    "UPDATE customers SET region='East' WHERE customer_id=7;",
     'UPDATE orders SET enabled=true, score=6 WHERE NOT enabled;',
     'COMMIT;',
     filtered_count_cut('3', filtered_count_query),
@@ -1447,7 +1453,12 @@ filtered_count_engine = subprocess.run(
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
 def filtered_count_cuts_match(pg, engine):
-    return len(pg) == 6 and pg == engine and pg[1][2:] != pg[2][6:]
+    return (
+        len(pg) == 7
+        and pg[:4] + pg[5:] == engine
+        and pg[4] == 'rollback|South:2'
+        and pg[1][2:] != pg[2][6:]
+    )
 if not filtered_count_cuts_match(filtered_count_pg, filtered_count_engine):
     raise AssertionError(f'original filtered join COUNT(expression) or wrong-argument control failed: engine={filtered_count_engine!r}, postgres={filtered_count_pg!r}')
 filtered_count_bad_initial = filtered_count_engine.copy()
