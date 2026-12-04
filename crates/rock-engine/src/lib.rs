@@ -466,12 +466,14 @@ impl<'a> Engine<'a> {
         budget: &mut Budget,
     ) -> Result<SourceCommit, Error> {
         let second = self.union.as_ref().and_then(|union| union.second.as_ref());
-        let input_size = resulting_size(&self.input, &prepared.first);
+        let input_size = resulting_size(&self.input, &prepared.first, false);
         let second_size = match (second, &prepared.second) {
-            (Some(source), Some(changes)) => resulting_size(&source.input, changes),
+            (Some(source), Some(changes)) => resulting_size(&source.input, changes, false),
             _ => 0,
         };
-        let result_size = result_changes.map_or(0, |changes| resulting_size(&self.result, changes));
+        let result_size = result_changes.map_or(0, |changes| {
+            resulting_size(&self.result, changes, self.result_has_numeric)
+        });
         if input_size > self.limits.state_rows
             || second_size > self.limits.state_rows
             || result_size > self.limits.state_rows
@@ -480,16 +482,18 @@ impl<'a> Engine<'a> {
         }
         let mut source_peak = 0;
         if self.union.is_some() {
-            let mut peak = peak_size(&self.input, &prepared.first, budget)?;
+            let mut peak = peak_size(&self.input, &prepared.first, false, budget)?;
             if let (Some(source), Some(changes)) = (second, &prepared.second) {
                 peak = peak
-                    .checked_add(peak_size(&source.input, changes, budget)?)
+                    .checked_add(peak_size(&source.input, changes, false, budget)?)
                     .ok_or(Error::StateLimit)?;
             }
             source_peak = peak;
             peak = peak
                 .checked_add(match result_changes {
-                    Some(changes) => peak_size(&self.result, changes, budget)?,
+                    Some(changes) => {
+                        peak_size(&self.result, changes, self.result_has_numeric, budget)?
+                    }
                     None => 0,
                 })
                 .ok_or(Error::StateLimit)?;
@@ -497,18 +501,31 @@ impl<'a> Engine<'a> {
                 return Err(Error::StateLimit);
             }
         }
-        let input_bytes = resulting_bytes(&self.input, self.input_bytes, &prepared.first, budget)?;
+        let input_bytes = resulting_bytes(
+            &self.input,
+            self.input_bytes,
+            &prepared.first,
+            false,
+            budget,
+        )?;
         let second_bytes = match (second, &prepared.second) {
             (Some(source), Some(changes)) => Some(resulting_bytes(
                 &source.input,
                 source.input_bytes,
                 changes,
+                false,
                 budget,
             )?),
             _ => None,
         };
         let result_bytes = match result_changes {
-            Some(changes) => resulting_bytes(&self.result, self.result_bytes, changes, budget)?,
+            Some(changes) => resulting_bytes(
+                &self.result,
+                self.result_bytes,
+                changes,
+                self.result_has_numeric,
+                budget,
+            )?,
             None => 0,
         };
         Ok(SourceCommit {
@@ -527,13 +544,13 @@ impl<'a> Engine<'a> {
         second_bytes: Option<usize>,
         next: Epoch,
     ) {
-        commit(&mut self.input, first);
+        commit(&mut self.input, first, false);
         if let (Some(source), Some(changes), Some(bytes)) = (
             self.union.as_mut().and_then(|union| union.second.as_mut()),
             second,
             second_bytes,
         ) {
-            commit(&mut source.input, changes);
+            commit(&mut source.input, changes, false);
             source.input_bytes = bytes;
         }
         self.input_bytes = first_bytes;
@@ -608,7 +625,7 @@ impl<'a> Engine<'a> {
             second_bytes,
             next,
         );
-        commit(&mut self.result, result_changes);
+        commit(&mut self.result, result_changes, self.result_has_numeric);
         self.result_bytes = result_bytes;
         self.output_bytes = output_bytes;
         self.output = output;
@@ -729,12 +746,11 @@ fn prepare_visible_results(
     output_limit: usize,
     budget: &mut Budget,
 ) -> Result<VisiblePreparation, Error> {
-    if numeric {
-        changes = prepare_numeric_changes(changes, result, None, budget)?;
-    } else {
-        consolidate(&mut changes, budget)?;
-    }
+    consolidate_with_representation(&mut changes, budget, numeric)?;
     budget.access(result, &changes)?;
+    if numeric {
+        validate_visible_result_counts(&changes, result, budget)?;
+    }
     if changes.len() > output_limit {
         return Err(Error::OutputLimit);
     }
@@ -753,6 +769,23 @@ fn prepare_visible_results(
         output.push((budget.copy_row(&change.row)?, weight));
     }
     Ok((changes, output))
+}
+
+fn validate_visible_result_counts(
+    changes: &[Change],
+    result: &[Entry],
+    budget: &mut Budget,
+) -> Result<(), Error> {
+    for change in changes {
+        budget.work(1)?;
+        let count =
+            i128::from(lookup_with_representation(result, &change.row, true)) + change.weight;
+        if count < 0 {
+            return Err(Error::InvalidMultiplicity);
+        }
+        i64::try_from(count).map_err(|_| Error::Overflow)?;
+    }
+    Ok(())
 }
 
 fn collect_source_changes(
@@ -782,7 +815,7 @@ fn validate_source_changes(
     budget: &mut Budget,
 ) -> Result<(), Error> {
     if numeric {
-        return validate_numeric_changes(changes, entries, true, budget);
+        return validate_numeric_changes(changes, entries, budget);
     }
     consolidate(changes, budget)?;
     budget.access(entries, changes)?;
@@ -807,7 +840,7 @@ fn finish_source_changes(
     if !numeric {
         return Ok(changes);
     }
-    let changes = finish_numeric_changes(changes, entries, Some(observers), budget)?;
+    let changes = finish_numeric_changes(changes, entries, observers, budget)?;
     budget.access(entries, &changes)?;
     Ok(changes)
 }
@@ -833,14 +866,34 @@ fn inspect_expr(expr: &Expr, budget: &mut Budget, depth: usize) -> Result<(), Er
 }
 
 fn lookup_entry<'a>(entries: &'a [Entry], row: &Row) -> Option<&'a Entry> {
+    lookup_entry_with_representation(entries, row, false)
+}
+
+fn lookup_entry_with_representation<'a>(
+    entries: &'a [Entry],
+    row: &Row,
+    representation: bool,
+) -> Option<&'a Entry> {
     entries
-        .binary_search_by(|entry| entry.row.cmp(row))
+        .binary_search_by(|entry| compare_rows(&entry.row, row, representation))
         .ok()
         .map(|index| &entries[index])
 }
 
 fn lookup(entries: &[Entry], row: &Row) -> i64 {
     lookup_entry(entries, row).map_or(0, |entry| entry.count)
+}
+
+fn lookup_with_representation(entries: &[Entry], row: &Row, representation: bool) -> i64 {
+    lookup_entry_with_representation(entries, row, representation).map_or(0, |entry| entry.count)
+}
+
+fn compare_rows(left: &Row, right: &Row, representation: bool) -> std::cmp::Ordering {
+    if representation {
+        avg::representation_cmp(left, right)
+    } else {
+        left.cmp(right)
+    }
 }
 
 struct NumericClass<'a> {
@@ -883,25 +936,11 @@ fn numeric_class<'a>(
     })
 }
 
-fn prepare_numeric_changes(
-    mut changes: Vec<Change>,
-    entries: &[Entry],
-    source_plan: Option<&Plan>,
-    budget: &mut Budget,
-) -> Result<Vec<Change>, Error> {
-    validate_numeric_changes(&mut changes, entries, source_plan.is_some(), budget)?;
-    match source_plan {
-        Some(plan) => finish_numeric_changes(changes, entries, Some(&[plan]), budget),
-        None => finish_numeric_changes(changes, entries, None, budget),
-    }
-}
-
 // Split validation from observation so a multi-source epoch can validate every
 // physical source before evaluating any role expression.
 fn validate_numeric_changes(
     changes: &mut [Change],
     entries: &[Entry],
-    is_source: bool,
     budget: &mut Budget,
 ) -> Result<(), Error> {
     sort_changes(changes, budget, false)?;
@@ -921,18 +960,13 @@ fn validate_numeric_changes(
     budget.access(entries, changes)?;
     budget.access(entries, changes)?;
     let mut first = 0;
-    let mut collision = false;
     while first < changes.len() {
         let class = numeric_class(changes, entries, first)?;
         if class.total < 0 {
             return Err(Error::InvalidMultiplicity);
         }
         i64::try_from(class.total).map_err(|_| Error::Overflow)?;
-        collision |= class.total > 0 && class.mixed && !is_source;
         first = class.end;
-    }
-    if collision {
-        return Err(Error::RepresentationCollision);
     }
     Ok(())
 }
@@ -940,7 +974,7 @@ fn validate_numeric_changes(
 fn finish_numeric_changes(
     changes: Vec<Change>,
     entries: &[Entry],
-    observers: Option<&[&Plan]>,
+    observers: &[&Plan],
     budget: &mut Budget,
 ) -> Result<Vec<Change>, Error> {
     let mut prepared = Vec::new();
@@ -948,14 +982,11 @@ fn finish_numeric_changes(
     let mut first = 0;
     while first < changes.len() {
         let class = numeric_class(&changes, entries, first)?;
-        if class.total > 0
-            && class.mixed
-            && let Some(plans) = observers
-        {
+        if class.total > 0 && class.mixed {
             let representative = class
                 .representative
                 .expect("mixed class has a representative");
-            for plan in plans {
+            for plan in observers {
                 let expected = transform(plan, representative, budget)?;
                 budget.work(class.end.checked_sub(first).ok_or(Error::WorkLimit)?)?;
                 for change in &changes[first..class.end] {
@@ -1020,10 +1051,10 @@ fn same_observation(
     Ok(avg::representation_cmp(left, right).is_eq())
 }
 
-fn resulting_size(entries: &[Entry], changes: &[Change]) -> usize {
+fn resulting_size(entries: &[Entry], changes: &[Change], representation: bool) -> usize {
     let mut size = entries.len();
     for change in changes {
-        let old = lookup(entries, &change.row);
+        let old = lookup_with_representation(entries, &change.row, representation);
         let new = i128::from(old) + change.weight;
         if old == 0 && new != 0 {
             size += 1;
@@ -1034,12 +1065,19 @@ fn resulting_size(entries: &[Entry], changes: &[Change]) -> usize {
     size
 }
 
-fn peak_size(entries: &[Entry], changes: &[Change], budget: &mut Budget) -> Result<usize, Error> {
+fn peak_size(
+    entries: &[Entry],
+    changes: &[Change],
+    representation: bool,
+    budget: &mut Budget,
+) -> Result<usize, Error> {
     budget.access(entries, changes)?;
     let mut peak = entries.len();
     for change in changes {
         budget.work(1)?;
-        if lookup(entries, &change.row) == 0 && change.weight > 0 {
+        if lookup_with_representation(entries, &change.row, representation) == 0
+            && change.weight > 0
+        {
             peak = peak.checked_add(1).ok_or(Error::StateLimit)?;
         }
     }
@@ -1050,11 +1088,14 @@ fn resulting_bytes(
     entries: &[Entry],
     bytes: usize,
     changes: &[Change],
+    representation: bool,
     budget: &mut Budget,
 ) -> Result<usize, Error> {
     let mut total = bytes;
     for change in changes {
-        match entries.binary_search_by(|entry| entry.row.cmp(&change.row)) {
+        match entries
+            .binary_search_by(|entry| compare_rows(&entry.row, &change.row, representation))
+        {
             Ok(index) if i128::from(entries[index].count) + change.weight == 0 => {
                 let row = &entries[index].row;
                 budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
@@ -1077,10 +1118,12 @@ fn resulting_bytes(
     Ok(total)
 }
 
-fn commit(entries: &mut Vec<Entry>, changes: Vec<Change>) {
+fn commit(entries: &mut Vec<Entry>, changes: Vec<Change>, representation: bool) {
     // All arithmetic, capacity and row validation has completed.
     for change in changes {
-        match entries.binary_search_by(|entry| entry.row.cmp(&change.row)) {
+        match entries
+            .binary_search_by(|entry| compare_rows(&entry.row, &change.row, representation))
+        {
             Ok(index) => {
                 let count = i128::from(entries[index].count) + change.weight;
                 if count == 0 {
