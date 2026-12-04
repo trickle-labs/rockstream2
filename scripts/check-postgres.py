@@ -1455,7 +1455,7 @@ filtered_count_engine = subprocess.run(
 def filtered_count_cuts_match(pg, engine):
     return (
         len(pg) == 7
-        and pg[:2] + pg[3:4] + pg[5:] == engine
+        and pg[:4] + pg[5:] == engine
         and pg[4] == 'rollback|South:2'
         and pg[1][2:] != pg[2][6:]
     )
