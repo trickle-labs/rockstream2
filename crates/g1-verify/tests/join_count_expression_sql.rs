@@ -1,9 +1,11 @@
 //! Original SQL binding through join, ordered filter and grouped COUNT(expr).
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestRunner};
 use rock_algebra::{ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinCountEngine, Limits};
 use rock_sql::{Relation, bind_join};
-use std::collections::BTreeMap;
+use std::{cell::RefCell, collections::BTreeMap};
 
 const SQL: &str = "SELECT c.region, COUNT(o.score + 1) AS n FROM customers c JOIN orders o ON c.customer_id = o.customer_id WHERE o.enabled GROUP BY c.region";
 fn schemas() -> (Schema, Schema) {
@@ -55,6 +57,296 @@ fn apply_delta(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
         *bag.entry(row.clone()).or_default() += weight;
     }
     bag.retain(|_, weight| *weight != 0);
+}
+
+type RawCustomer = (u8, u8);
+type RawOrder = (bool, Option<i64>, u8);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Snapshot {
+    customers: Vec<RawCustomer>,
+    orders: Vec<RawOrder>,
+}
+
+type History = Vec<Snapshot>;
+
+fn region(id: u8) -> &'static str {
+    ["North", "South", "East", "West"][usize::from(id)]
+}
+
+fn source_rows(
+    snapshot: &Snapshot,
+    customer_schema: &Schema,
+    order_schema: &Schema,
+) -> (BTreeMap<Row, i64>, BTreeMap<Row, i64>) {
+    let customers = snapshot
+        .customers
+        .iter()
+        .map(|&(region_id, weight)| {
+            (
+                customer(customer_schema, region(region_id)),
+                i64::from(weight),
+            )
+        })
+        .collect();
+    let orders = snapshot
+        .orders
+        .iter()
+        .map(|&(enabled, score, weight)| (order(order_schema, enabled, score), i64::from(weight)))
+        .collect();
+    (customers, orders)
+}
+
+fn row_changes(old: &BTreeMap<Row, i64>, new: &BTreeMap<Row, i64>) -> Vec<(Row, i64)> {
+    let mut changes = new.clone();
+    for (row, weight) in old {
+        *changes.entry(row.clone()).or_default() -= weight;
+    }
+    changes
+        .into_iter()
+        .filter(|(_, weight)| *weight != 0)
+        .collect()
+}
+
+fn raw_expected(plan: &rock_algebra::Plan, snapshot: &Snapshot) -> BTreeMap<Row, i64> {
+    let mut groups = BTreeMap::<u8, i64>::new();
+    for &(region, customer_weight) in &snapshot.customers {
+        for &(enabled, score, order_weight) in &snapshot.orders {
+            if enabled {
+                let count = groups.entry(region).or_default();
+                if score.is_some() {
+                    *count += i64::from(customer_weight) * i64::from(order_weight);
+                }
+            }
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(region_id, count)| {
+            (
+                Row::new(
+                    plan.schema(),
+                    vec![Value::Text(region(region_id).into()), Value::BigInt(count)],
+                )
+                .unwrap(),
+                1,
+            )
+        })
+        .collect()
+}
+
+fn history_strategy() -> impl Strategy<Value = History> {
+    (
+        1u8..4,
+        1u8..4,
+        1u8..4,
+        1u8..4,
+        1u8..4,
+        1u8..4,
+        1u8..4,
+        1u8..4,
+        -8i64..8,
+        prop_oneof![Just(-1i64), Just(1i64)],
+    )
+        .prop_map(
+            |(c0, c1, c2, c3, null0, count1, count2, null3, score, step)| {
+                let mut history = vec![
+                    Snapshot {
+                        customers: vec![(0, c0)],
+                        orders: vec![(true, None, null0), (false, Some(i64::MAX), 1)],
+                    },
+                    Snapshot {
+                        customers: vec![(1, c1)],
+                        orders: vec![(true, Some(score), count1), (false, Some(i64::MAX), 1)],
+                    },
+                    Snapshot {
+                        customers: vec![(2, c2)],
+                        orders: vec![(true, Some(score + step), count2)],
+                    },
+                    Snapshot {
+                        customers: vec![(3, c3)],
+                        orders: vec![(true, None, null3)],
+                    },
+                ];
+                for snapshot in &mut history {
+                    snapshot.customers.sort();
+                    snapshot.orders.sort();
+                }
+                history
+            },
+        )
+}
+
+fn retained_generated_history() -> History {
+    let mut customers = BTreeMap::<u8, i64>::new();
+    let mut orders = BTreeMap::<(bool, Option<i64>), i64>::new();
+    let mut history = Vec::new();
+    for epoch in 0..4 {
+        for line in
+            include_str!("../../../fixtures/g1/filtered-join-count-expression/transactions.csv")
+                .lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        {
+            let parts = line.split(',').collect::<Vec<_>>();
+            let [row_epoch, relation, weight, region, enabled, score] = parts.as_slice() else {
+                panic!("invalid filtered COUNT expression fixture row")
+            };
+            if row_epoch.parse::<usize>().unwrap() != epoch {
+                continue;
+            }
+            let weight = weight.parse::<i64>().unwrap();
+            match *relation {
+                "customer" => {
+                    let key = match *region {
+                        "North" => 0,
+                        "South" => 1,
+                        "East" => 2,
+                        "West" => 3,
+                        _ => panic!("invalid generated fixture region"),
+                    };
+                    update_snapshot(&mut customers, key, weight);
+                }
+                "order" => {
+                    let score = if *score == "NULL" {
+                        None
+                    } else {
+                        Some(score.parse::<i64>().unwrap())
+                    };
+                    update_snapshot(
+                        &mut orders,
+                        (enabled.parse::<bool>().unwrap(), score),
+                        weight,
+                    );
+                }
+                _ => panic!("invalid filtered COUNT expression fixture relation"),
+            }
+        }
+        history.push(Snapshot {
+            customers: customers
+                .iter()
+                .map(|(&region, &weight)| (region, u8::try_from(weight).unwrap()))
+                .collect(),
+            orders: orders
+                .iter()
+                .map(|(&(enabled, score), &weight)| (enabled, score, u8::try_from(weight).unwrap()))
+                .collect(),
+        });
+    }
+    history
+}
+
+fn update_snapshot<K: Ord>(state: &mut BTreeMap<K, i64>, key: K, weight: i64) {
+    let next = state
+        .get(&key)
+        .copied()
+        .unwrap_or_default()
+        .checked_add(weight)
+        .unwrap();
+    assert!(next >= 0);
+    if next == 0 {
+        state.remove(&key);
+    } else {
+        state.insert(key, next);
+    }
+}
+
+fn history_config() -> Config {
+    Config {
+        cases: 64,
+        rng_seed: RngSeed::Fixed(0x1450_0401),
+        rng_algorithm: RngAlgorithm::ChaCha,
+        failure_persistence: None,
+        max_shrink_iters: 256,
+        ..Config::default()
+    }
+}
+
+fn verify_history(
+    plan: &rock_algebra::Plan,
+    customer_schema: &Schema,
+    order_schema: &Schema,
+    history: &History,
+) -> Result<(), TestCaseError> {
+    let empty = Snapshot {
+        customers: vec![],
+        orders: vec![],
+    };
+    let mut engine = JoinCountEngine::new(plan, limits())
+        .map_err(|error| TestCaseError::fail(format!("engine construction: {error:?}")))?;
+    let mut observed = BTreeMap::new();
+    apply_delta(&mut observed, engine.output());
+    prop_assert_eq!(&observed, &raw_expected(plan, &empty));
+    let reference_empty = evaluate(
+        plan,
+        &Sources::from([(RelationId(1), vec![]), (RelationId(2), vec![])]),
+        ReferenceLimits {
+            work: 10_000_000,
+            rows: 1_000,
+            bytes: 10_000_000,
+        },
+    )
+    .map_err(|error| TestCaseError::fail(format!("empty reference: {error:?}")))?;
+    prop_assert_eq!(&observed, &reference_empty);
+    let mut old_customers = BTreeMap::new();
+    let mut old_orders = BTreeMap::new();
+    for (epoch, snapshot) in history.iter().enumerate() {
+        let (customers, orders) = source_rows(snapshot, customer_schema, order_schema);
+        let left = row_changes(&old_customers, &customers);
+        let right = row_changes(&old_orders, &orders);
+        prop_assert!(!left.is_empty() && !right.is_empty());
+        let delta = engine
+            .apply(Epoch(epoch as u64), &left, &right)
+            .map_err(|error| TestCaseError::fail(format!("epoch {epoch}: {error:?}")))?;
+        apply_delta(&mut observed, delta);
+
+        let expected = raw_expected(plan, snapshot);
+        prop_assert_eq!(&observed, &expected);
+        let actual = evaluate(
+            plan,
+            &Sources::from([
+                (RelationId(1), customers.clone().into_iter().collect()),
+                (RelationId(2), orders.clone().into_iter().collect()),
+            ]),
+            ReferenceLimits {
+                work: 10_000_000,
+                rows: 1_000,
+                bytes: 10_000_000,
+            },
+        )
+        .map_err(|error| TestCaseError::fail(format!("epoch {epoch} reference: {error:?}")))?;
+        prop_assert_eq!(&observed, &actual);
+        old_customers = customers;
+        old_orders = orders;
+    }
+    Ok(())
+}
+
+#[test]
+fn generated_sql_bound_filtered_count_expression_histories_match_each_cut() {
+    let (customer_schema, order_schema) = schemas();
+    let relations = [
+        Relation {
+            name: "customers",
+            id: RelationId(1),
+            schema: &customer_schema,
+        },
+        Relation {
+            name: "orders",
+            id: RelationId(2),
+            schema: &order_schema,
+        },
+    ];
+    let plan = bind_join(SQL, &relations).unwrap();
+    let first = RefCell::new(None);
+    TestRunner::new(history_config())
+        .run(&history_strategy(), |history| {
+            if first.borrow().is_none() {
+                *first.borrow_mut() = Some(history.clone());
+            }
+            verify_history(&plan, &customer_schema, &order_schema, &history)
+        })
+        .unwrap();
+    assert_eq!(first.into_inner().unwrap(), retained_generated_history());
 }
 #[test]
 fn original_sql_filtered_count_expression_runs_complete_epochs_and_retries() {

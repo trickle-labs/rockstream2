@@ -3,6 +3,9 @@ use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Val
 use rock_engine::{JoinCountEngine, Limits};
 use rock_sql::{Relation, bind_join};
 use std::collections::BTreeMap;
+
+const GENERATED_TRANSACTIONS: &str =
+    include_str!("../../../fixtures/g1/filtered-join-count-expression/transactions.csv");
 fn field(id: u64, name: &str, data_type: LogicalType, nullable: bool) -> Field {
     Field {
         id: FieldId(id),
@@ -121,5 +124,61 @@ fn main() {
         if cut == 1 {
             println!("wrong|{}", format_bag(&bad));
         }
+    }
+
+    let mut generated_epochs: Vec<[Vec<(Row, i64)>; 2]> =
+        (0..4).map(|_| [Vec::new(), Vec::new()]).collect();
+    for line in GENERATED_TRANSACTIONS
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let parts = line.split(',').collect::<Vec<_>>();
+        let [epoch, relation, weight, region, enabled, score] = parts.as_slice() else {
+            panic!("invalid generated filtered COUNT fixture row")
+        };
+        let (side, row) = match *relation {
+            "customer" => (0, customer(region)),
+            "order" => (
+                1,
+                order(
+                    enabled.parse().unwrap(),
+                    if *score == "NULL" {
+                        None
+                    } else {
+                        Some(score.parse().unwrap())
+                    },
+                ),
+            ),
+            _ => panic!("invalid generated filtered COUNT fixture relation"),
+        };
+        generated_epochs[epoch.parse::<usize>().unwrap()][side]
+            .push((row, weight.parse().unwrap()));
+    }
+    let mut generated_engine = JoinCountEngine::new(
+        &plan,
+        Limits {
+            input_rows: 32,
+            state_rows: 128,
+            output_rows: 32,
+            bytes: 5_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let mut generated_bag = BTreeMap::new();
+    for (row, weight) in generated_engine.output() {
+        *generated_bag.entry(row.clone()).or_default() += weight;
+    }
+    generated_bag.retain(|_, weight| *weight != 0);
+    println!("g0|{}", format_bag(&generated_bag));
+    for (epoch, [left, right]) in generated_epochs.iter().enumerate() {
+        for (row, weight) in generated_engine
+            .apply(Epoch(epoch as u64), left, right)
+            .unwrap()
+        {
+            *generated_bag.entry(row.clone()).or_default() += weight;
+        }
+        generated_bag.retain(|_, weight| *weight != 0);
+        println!("g{}|{}", epoch + 1, format_bag(&generated_bag));
     }
 }
