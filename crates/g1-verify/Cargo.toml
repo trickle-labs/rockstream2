@@ -218,3 +218,4 @@ path = "examples/ordered_integer_avg_postgres.rs"
 [[example]]
 name = "postjoin_staged_avg_postgres"
 path = "examples/postjoin_staged_avg_postgres.rs"
+test = true
