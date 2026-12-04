@@ -1672,3 +1672,17 @@ assert integer_avg_direct_queries == integer_avg['DIRECT_QUERIES']
 integer_avg_direct = subprocess.run(integer_avg_cargo+['--','--direct'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
 assert integer_avg_direct == integer_avg['DIRECT_EXPECTED'], (integer_avg_direct, integer_avg['DIRECT_EXPECTED'])
 print('Ordered integer AVG accumulated bags match independent original SQL')
+
+# Typed post-join stages against independently specified original SQL; this
+# checks engine output and error class, not SQL binding of the typed plan.
+staged_avg = runpy.run_path(str(root / 'fixtures/g1-postjoin-stages-avg/oracle.py'))
+staged_avg_cargo = ['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','postjoin_staged_avg_postgres']
+staged_avg_sql = subprocess.run(staged_avg_cargo+['--','--sql'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert staged_avg_sql == [staged_avg['QUERY'], staged_avg['WRONG_KEY'], staged_avg['WRONG_ARG']]
+staged_avg_engine = subprocess.run(staged_avg_cargo,cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+staged_avg_expected = [('error|Overflow' if line == 'error|22003' else line) for line in staged_avg['EXPECTED'][:-1]]
+assert staged_avg_engine == staged_avg_expected, (staged_avg_engine, staged_avg_expected)
+print('Typed staged AVG cuts and overflow match independent PostgreSQL SQL')
+staged_avg_bound = subprocess.run(staged_avg_cargo+['--','--bound'],cwd=root,env=os.environ,text=True,capture_output=True,check=True).stdout.splitlines()
+assert staged_avg_bound == staged_avg_expected, (staged_avg_bound, staged_avg_expected)
+print('SQL-bound staged AVG cuts and overflow match independent PostgreSQL SQL')

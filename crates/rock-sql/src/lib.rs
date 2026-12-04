@@ -124,7 +124,7 @@ fn bind_select(
     if !table.joins.is_empty() {
         return Err(BindError::Unsupported);
     }
-    let (mut plan, qualifier, derived) = match table.relation {
+    let (mut plan, qualifier, derived, staged_join) = match table.relation {
         TableFactor::Derived {
             lateral: false,
             subquery,
@@ -150,7 +150,7 @@ fn bind_select(
                     }
                 });
             let body = query_body(*subquery)?;
-            let plan = match body {
+            let (plan, staged_join) = match body {
                 SetExpr::Select(select) => {
                     if !has_function(&projection) {
                         return Err(BindError::Unsupported);
@@ -159,17 +159,17 @@ fn bind_select(
                     if has_function(&inner.1) || !inner.3.is_empty() {
                         return Err(BindError::Unsupported);
                     }
-                    bind_join_parts(inner, relations, true)?
+                    (bind_join_parts(inner, relations, true)?, true)
                 }
                 union
                     if (selection.is_none() || !has_function(&projection) || filtered_count)
                         && (has_function(&projection) || groups.is_empty()) =>
                 {
-                    bind_union(union, relations)?
+                    (bind_union(union, relations)?, false)
                 }
                 _ => return Err(BindError::Unsupported),
             };
-            (plan, qualifier, true)
+            (plan, qualifier, true, staged_join)
         }
         relation => {
             let (name, qualifier) = table_reference(&relation)?;
@@ -180,6 +180,7 @@ fn bind_select(
             (
                 Plan::source(source.id, source.schema.clone()),
                 qualifier,
+                false,
                 false,
             )
         }
@@ -194,12 +195,15 @@ fn bind_select(
             &projection,
             &groups,
             &|expr, schema| expression(expr, schema, &qualifier),
-            true,
-            false,
-            false,
+            AggregateContext {
+                direct_source: true,
+                union_roles: false,
+                simple_join_sum: false,
+                staged_join,
+            },
         )?;
         if derived
-            && !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }))
+            && !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. }) || (staged_join && matches!(input.node(), Node::OrderedAggregates { .. })))
         {
             return Err(BindError::Unsupported);
         }
@@ -409,15 +413,26 @@ fn has_function(projection: &[SelectItem]) -> bool {
     })
 }
 
+struct AggregateContext {
+    direct_source: bool,
+    union_roles: bool,
+    simple_join_sum: bool,
+    staged_join: bool,
+}
+
 fn bind_aggregate(
     mut plan: Plan,
     projection: &[SelectItem],
     groups: &[SqlExpr],
     resolve: &impl Fn(&SqlExpr, &Schema) -> Result<(Expr, Option<LogicalType>), BindError>,
-    direct_source: bool,
-    union_roles: bool,
-    simple_join_sum: bool,
+    context: AggregateContext,
 ) -> Result<Plan, BindError> {
+    let AggregateContext {
+        direct_source,
+        union_roles,
+        simple_join_sum,
+        staged_join,
+    } = context;
     let mut group_ids = Vec::new();
     for group in groups {
         let (expr, _) = resolve(group, plan.schema())?;
@@ -473,7 +488,8 @@ fn bind_aggregate(
     };
     if (direct_source
         && functions >= 2
-        && (matches!(plan.node(), Node::Source(_))
+        && (staged_join
+            || matches!(plan.node(), Node::Source(_))
             || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
         || (!direct_source
             && functions >= 2
@@ -521,7 +537,8 @@ fn bind_aggregate(
                             },
                             Some(expr)
                                 if (direct_source
-                                    && (matches!(plan.node(), Node::Source(_))
+                                    && (staged_join
+                                        || matches!(plan.node(), Node::Source(_))
                                         || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
                                     || (!direct_source
                                         && (matches!(plan.node(), Node::InnerJoin { .. })
@@ -571,7 +588,8 @@ fn bind_aggregate(
                         match arg {
                             Some(Expr::Column(field))
                                 if ((direct_source
-                                    && (matches!(plan.node(), Node::Source(_))
+                                    && (staged_join
+                                        || matches!(plan.node(), Node::Source(_))
                                         || matches!(plan.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_)))))
                                     || (!direct_source
                                         && (matches!(plan.node(), Node::InnerJoin { .. })
@@ -626,7 +644,7 @@ fn bind_aggregate(
             });
         }
         let aggregate = Plan::ordered_aggregates(plan, group_ids, slots).map_err(|error| {
-            if !direct_source && error == PlanError::WrongExpressionType {
+            if (!direct_source || staged_join) && error == PlanError::WrongExpressionType {
                 BindError::Unsupported
             } else {
                 BindError::InvalidPlan(error)
@@ -1318,9 +1336,12 @@ fn bind_join_parts(
             &projection,
             &groups,
             &|expr, schema| join_expression(expr, &columns, schema),
-            false,
-            false,
-            simple_join_sum,
+            AggregateContext {
+                direct_source: false,
+                union_roles: false,
+                simple_join_sum,
+                staged_join: false,
+            },
         )?;
         if !simple_join_sum
             && matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::SumDecimal { .. } | Node::SumBigInt { .. }))
@@ -1531,9 +1552,12 @@ fn bind_union_join(
         &projection,
         &groups,
         &|expr, schema| join_expression(expr, &columns, schema),
-        false,
-        true,
-        false,
+        AggregateContext {
+            direct_source: false,
+            union_roles: true,
+            simple_join_sum: false,
+            staged_join: false,
+        },
     )?;
     if !matches!(aggregate.node(), Node::Project { input, .. } if matches!(input.node(), Node::Count { .. } | Node::SumDecimal { .. } | Node::OrderedAggregates { .. }))
     {
