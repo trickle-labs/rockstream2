@@ -252,9 +252,57 @@ sql_sum_engine = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_sum_sql_postgres'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if len(sql_sum_pg) != 16 or sql_sum_engine != sql_sum_pg or sql_sum_pg[3].split('|', 2)[2] == sql_sum_pg[6].split('|', 2)[2]:
+if len(sql_sum_pg) != 16 or sql_sum_engine[:16] != sql_sum_pg or sql_sum_pg[3].split('|', 2)[2] == sql_sum_pg[6].split('|', 2)[2]:
     raise AssertionError(f'SQL-bound joined SUM cuts or wrong-column control failed: engine={sql_sum_engine!r}, postgres={sql_sum_pg!r}')
 print('PostgreSQL original SQL-bound joined SUM cuts and wrong-column control passed')
+
+# Extreme declared scales remain exact through original SQL and the SQL-bound engine.
+extreme_grouped = 'SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
+extreme_global = 'SELECT SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k'
+extreme_wrong = 'SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
+def exact_numeric(value):
+    coefficient = (f'CASE WHEN scale({value}) >= 0 '
+                   f'THEN trunc(({value}) * power(10::numeric, scale({value}))) '
+                   f'ELSE trunc(({value}) / power(10::numeric, -scale({value}))) END')
+    return (f"CASE WHEN {value} IS NULL THEN 'NULL' ELSE "
+            f"({coefficient})::text || ':' || scale({value})::text || ':' || ({value})::text END")
+def extreme_cut(scale, cut, wrong=False):
+    grouped_query = extreme_wrong if wrong else extreme_grouped
+    return (f"SELECT 'extreme|{scale}|{cut}|grouped=' || COALESCE((SELECT string_agg(g::text || ':' || {exact_numeric('total')}, ',' ORDER BY g) FROM ({grouped_query}) q), '') "
+            f"|| '|global=' || COALESCE((SELECT {exact_numeric('total')} FROM ({extreme_global}) q), 'NULL');")
+extreme_commands = []
+for scale in (-1000, 1000):
+    pos = f'2e{-scale}'
+    neg = f'-3e{-scale}'
+    decoy = f'7e{-scale}'
+    extreme_commands.extend([
+        f'CREATE TEMP TABLE left_items (k bigint, g bigint);',
+        f'CREATE TEMP TABLE right_items (k bigint, amount numeric(38,{scale}), other numeric(38,{scale}));',
+        extreme_cut(scale, 0),
+        'BEGIN;', 'INSERT INTO left_items VALUES (1,9);',
+        f'INSERT INTO right_items VALUES (1,{pos},{decoy});', 'COMMIT;', extreme_cut(scale, 1),
+        extreme_cut(scale, 1, wrong=True),
+        'BEGIN;', f'DELETE FROM right_items WHERE k=1 AND amount={pos};',
+        f'INSERT INTO right_items VALUES (1,{neg},{decoy});', 'COMMIT;', extreme_cut(scale, 2),
+        'BEGIN;', 'DELETE FROM left_items; DELETE FROM right_items;', 'COMMIT;', extreme_cut(scale, 3),
+        'DROP TABLE left_items; DROP TABLE right_items;',
+    ])
+extreme_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(extreme_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+extreme_engine = sql_sum_engine[16:]
+if len(extreme_pg) != 10 or len(extreme_engine) != 8:
+    raise AssertionError(f'extreme-scale joined SUM transcript length: engine={len(extreme_engine)}, postgres={len(extreme_pg)}')
+for index, (engine_line, pg_line) in enumerate(zip(extreme_engine, [line for i, line in enumerate(extreme_pg) if i not in (2, 7)])):
+    if engine_line != pg_line:
+        raise AssertionError(f'extreme-scale cut {index}: engine={engine_line!r}, postgres={pg_line!r}')
+for scale_index in (0, 5):
+    correct = extreme_pg[scale_index + 1]
+    wrong = extreme_pg[scale_index + 2]
+    if correct == wrong:
+        raise AssertionError(f'extreme-scale wrong-argument control did not differ: {correct!r}')
+print('PostgreSQL original joined DECIMAL SUM scales -1000 and +1000 match SQL-bound engine at Q(empty), populated, replacement and drained cuts; wrong-argument controls differ')
 
 # Run the bound SQL through the engine and compare its emitted changes at each
 # complete cut with the original SQL independently replayed in PostgreSQL.

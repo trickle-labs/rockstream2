@@ -9,6 +9,7 @@ const SQL: [&str; 4] = [
     "SELECT SUM(v) FROM items",
     "SELECT AVG(v) FROM items",
 ];
+const BOUNDARY_SQL: &str = "SELECT SUM(v) FROM narrow_values";
 fn cuts(ty: LogicalType) -> Vec<String> {
     let field = |id, name: &str, data_type, nullable| Field {
         id: FieldId(id),
@@ -305,11 +306,71 @@ fn ordered_sum_controls(ty: LogicalType, name: &str) -> [String; 2] {
         ),
     ]
 }
+fn narrow_type_boundary(ty: LogicalType, name: &str) -> String {
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "id".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "v".into(),
+            data_type: ty,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let plan = bind(BOUNDARY_SQL, "narrow_values", RelationId(2), schema.clone()).unwrap();
+    let value = match ty {
+        LogicalType::SmallInt => 32_767,
+        LogicalType::Integer => i32::MAX as i64,
+        _ => unreachable!(),
+    };
+    let row = |id| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(id),
+                match ty {
+                    LogicalType::SmallInt => Value::SmallInt(value as i16),
+                    LogicalType::Integer => Value::Integer(value as i32),
+                    _ => unreachable!(),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let rows = vec![(row(1), 1), (row(2), 1)];
+    let mut engine = SumEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 128,
+            output_rows: 16,
+            bytes: 10_000_000,
+            work: 1_000_000_000,
+        },
+    )
+    .unwrap();
+    let mut bag = BTreeMap::new();
+    add_sum(&mut bag, engine.output());
+    add_sum(
+        &mut bag,
+        engine.apply(Epoch(0), RelationId(2), &rows).unwrap(),
+    );
+    let result = sum_value(&bag);
+    let expected = value * 2;
+    assert_eq!(result, expected);
+    format!("{name}|boundary|{result}|bigint")
+}
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--sql") {
         for q in SQL {
             println!("{q}");
         }
+        println!("{BOUNDARY_SQL}");
         return;
     }
     for (ty, name) in [
@@ -324,6 +385,7 @@ fn main() {
         (LogicalType::SmallInt, "smallint"),
         (LogicalType::Integer, "integer"),
     ] {
+        println!("{}", narrow_type_boundary(ty, name));
         for control in ordered_sum_controls(ty, name) {
             println!("{control}");
         }
