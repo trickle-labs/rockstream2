@@ -56,3 +56,27 @@ Offline reproduction requires cached dependencies. The donor uses i64 count and
 sum and does not establish the wider paired-reference numeric envelope. The
 comparison covers the typed batch reference. The SQL-bound comparison uses the
 same frozen cuts and PostgreSQL; full G1 qualification remains open.
+
+The [join-only donor capture](donor-join-actual.txt) and
+[normalized cuts](donor-join-cuts.csv) were recovered from PR #196, head
+`4500dd0976c819ddcd6ff982786d17e92eee92b7`. Its
+[adapter](donor-join-replay.rs) ran the same pinned donor revision and fixture
+with Rust 1.95.0 on aarch64 macOS. The donor lockfile SHA-256 was
+`89e9377b6e3cc6a5ad3f36e8fdb8ecf9e1cbe996a610578ccbce74be7dea53d4`,
+the adapter SHA-256 was
+`437cd9226f031db2eab151842f1011329fe2b56c9d4eba8883301b787bb9916d`,
+and the original recorded stdout SHA-256 was
+`cd2ea9dd3e9eb86d86f1c23f8b5c874931de97d7c15f8af9307a8610964b51b6`.
+The retained capture removes one trailing blank line; its SHA-256 is
+`9f05593522e8d12bcca6e3fce347b381cd1b89be01a175fc12983e3b35bbc405`.
+The adapter maps regions to integers and amounts to cents, and drops order IDs;
+this is a non-NULL Int64 join subset, not string, decimal or SQL conformance.
+The current test verifies the captured lines against the normalized cuts, raw
+source snapshots, the batch interpreter and accumulated incremental deltas.
+The join API exposes no constructor output; it checks an empty epoch first and
+then replays the four recorded epochs with a one-epoch offset. The captured donor
+output is historical; this recovery does not claim a fresh donor execution.
+To reproduce it, use the disposable pinned checkout prepared above, copy
+`donor-join-replay.rs` to `crates/rockstream-ops/tests/w1g_join_replay.rs`,
+and run `cargo test -p rockstream-ops --locked --offline --test w1g_join_replay -- --nocapture`.
+Compare its `cut` lines with the recorded capture.

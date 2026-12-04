@@ -1,0 +1,10 @@
+
+running 1 test
+cut 0: {}
+cut 1: {(1, 1, 1, 1000): 1, (1, 1, 1, 2000): 1, (2, 2, 2, 700): 1}
+cut 2: {(1, 2, 1, 1000): 1, (1, 2, 1, 2500): 1, (2, 2, 2, 400): 1}
+cut 3: {(1, 2, 1, 2500): 1, (2, 1, 2, 600): 1}
+cut 4: {}
+test donor_join_matches_independently_specified_w1g_cuts ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
