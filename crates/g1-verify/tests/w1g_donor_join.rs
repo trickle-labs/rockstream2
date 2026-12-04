@@ -68,6 +68,57 @@ fn apply_delta(bag: &mut Bag, delta: &[(Row, i64)]) {
     }
     bag.retain(|_, count| *count != 0);
 }
+
+fn raw_join(left: &BTreeMap<Row, i64>, right: &BTreeMap<Row, i64>) -> Bag {
+    let mut bag = Bag::new();
+    for (left_row, left_weight) in left {
+        let [Value::BigInt(left_key), Value::BigInt(left_value)] = left_row.values() else {
+            panic!("invalid left source row")
+        };
+        for (right_row, right_weight) in right {
+            let [Value::BigInt(right_key), Value::BigInt(right_value)] = right_row.values() else {
+                panic!("invalid right source row")
+            };
+            if left_key == right_key {
+                *bag.entry((*left_key, *left_value, *right_key, *right_value))
+                    .or_default() += *left_weight * *right_weight;
+            }
+        }
+    }
+    bag.retain(|_, weight| *weight != 0);
+    bag
+}
+
+fn reference_join(plan: &Plan, left: &BTreeMap<Row, i64>, right: &BTreeMap<Row, i64>) -> Bag {
+    let sources = Sources::from([
+        (
+            RelationId(1),
+            left.iter()
+                .map(|(row, weight)| (row.clone(), *weight))
+                .collect(),
+        ),
+        (
+            RelationId(2),
+            right
+                .iter()
+                .map(|(row, weight)| (row.clone(), *weight))
+                .collect(),
+        ),
+    ]);
+    let result = evaluate(
+        plan,
+        &sources,
+        ReferenceLimits {
+            rows: 1000,
+            bytes: 1_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let mut bag = Bag::new();
+    apply_delta(&mut bag, &result.into_iter().collect::<Vec<_>>());
+    bag
+}
 #[test]
 fn w1g_join_emitted_deltas_match_donor_and_raw_bags_at_every_cut() {
     let left_schema = schema(1, 2);
@@ -215,4 +266,80 @@ fn w1g_join_emitted_deltas_match_donor_and_raw_bags_at_every_cut() {
     assert_eq!(engine.epoch(), Epoch(5));
     assert_eq!(customers.len(), 2);
     assert!(orders.is_empty());
+}
+
+#[test]
+fn pinned_v1_donor_join_01_matches_engine_and_independent_bags() {
+    // Captured from rockstream v1 commit d3f973a84f4263bedd6505039d7f469d4708c478,
+    // delta_native_join_tests::test_delta_native_join_inner_i64.
+    let pinned_v1_deltas = [
+        Bag::from([((1, 10, 1, 0), 2), ((1, 10, 1, 30), 2)]),
+        Bag::from([((1, 10, 1, 0), -2), ((1, 10, 1, 30), -2)]),
+    ];
+
+    let left_schema = schema(1, 2);
+    let right_schema = schema(3, 4);
+    let plan = Plan::inner_join(
+        Plan::source(RelationId(1), left_schema.clone()),
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![(FieldId(1), FieldId(3))],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 32,
+            output_rows: 16,
+            bytes: 1_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let left_one = row(&left_schema, 1, 10);
+    let left_two = row(&left_schema, 2, 20);
+    let right_zero = row(&right_schema, 1, 0);
+    let right_thirty = row(&right_schema, 1, 30);
+    let initial_left = vec![(left_one.clone(), 2), (left_two, 1)];
+    let initial_right = vec![(right_zero, 1), (right_thirty, 1)];
+    let retract_left = vec![(left_one, -2)];
+    let mut left_state = BTreeMap::new();
+    let mut right_state = BTreeMap::new();
+    let mut observed = Bag::new();
+    let empty = Vec::<(Row, i64)>::new();
+
+    // JoinEngine has no constructor-output accessor; its empty epoch observes Q(empty).
+    assert!(engine.apply(Epoch(0), &empty, &empty).unwrap().is_empty());
+    assert!(observed.is_empty());
+    assert_eq!(raw_join(&left_state, &right_state), observed);
+    assert_eq!(reference_join(&plan, &left_state, &right_state), observed);
+
+    // The two source snapshots in the original v1 test map to current complete cuts 1 and 2.
+    let first_delta = engine
+        .apply(Epoch(1), &initial_left, &initial_right)
+        .unwrap();
+    let mut first_bag = Bag::new();
+    apply_delta(&mut first_bag, &first_delta);
+    assert_eq!(first_bag, pinned_v1_deltas[0]);
+    apply_delta(&mut observed, &first_delta);
+    left_state.insert(initial_left[0].0.clone(), 2);
+    left_state.insert(initial_left[1].0.clone(), 1);
+    right_state.insert(initial_right[0].0.clone(), 1);
+    right_state.insert(initial_right[1].0.clone(), 1);
+    let first_raw = raw_join(&left_state, &right_state);
+    assert_eq!(first_raw, pinned_v1_deltas[0]);
+    assert_eq!(observed, first_raw);
+    assert_eq!(observed, reference_join(&plan, &left_state, &right_state));
+
+    let retraction_delta = engine.apply(Epoch(2), &retract_left, &empty).unwrap();
+    let mut retraction_bag = Bag::new();
+    apply_delta(&mut retraction_bag, &retraction_delta);
+    assert_eq!(retraction_bag, pinned_v1_deltas[1]);
+    apply_delta(&mut observed, &retraction_delta);
+    assert_eq!(left_state.remove(&retract_left[0].0), Some(2));
+    let final_raw = raw_join(&left_state, &right_state);
+    assert!(final_raw.is_empty());
+    assert_eq!(observed, final_raw);
+    assert_eq!(observed, reference_join(&plan, &left_state, &right_state));
+    assert_eq!(engine.epoch(), Epoch(3));
 }
