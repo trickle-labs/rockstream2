@@ -1,5 +1,6 @@
-use rock_core::{Field, FieldId, LogicalType, RelationId, Schema};
+use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
 use rock_sql::bind;
+
 #[test]
 fn narrow_sum_and_avg_bind_with_distinct_result_types() {
     for ty in [LogicalType::SmallInt, LogicalType::Integer] {
@@ -14,6 +15,57 @@ fn narrow_sum_and_avg_bind_with_distinct_result_types() {
         assert_eq!(sum.schema().fields()[0].data_type, LogicalType::BigInt);
         let avg = bind("SELECT AVG(v) FROM t", "t", RelationId(1), s.clone()).unwrap();
         assert_eq!(avg.schema().fields()[0].data_type, LogicalType::Numeric);
+    }
+}
+
+#[test]
+fn aggregate_return_type_and_nullability_matrix() {
+    let inputs = [
+        (
+            LogicalType::SmallInt,
+            LogicalType::BigInt,
+            LogicalType::Numeric,
+        ),
+        (
+            LogicalType::Integer,
+            LogicalType::BigInt,
+            LogicalType::Numeric,
+        ),
+        (
+            LogicalType::BigInt,
+            LogicalType::Numeric,
+            LogicalType::Numeric,
+        ),
+        (
+            LogicalType::Decimal(DecimalType::new(12, 2).unwrap()),
+            LogicalType::Numeric,
+            LogicalType::Numeric,
+        ),
+    ];
+
+    for (input, sum, avg) in inputs {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: input,
+            nullable: true,
+        }])
+        .unwrap();
+        for (sql, data_type, nullable) in [
+            ("SELECT COUNT(*) FROM t", LogicalType::BigInt, false),
+            ("SELECT COUNT(v) FROM t", LogicalType::BigInt, false),
+            ("SELECT SUM(v) FROM t", sum, true),
+            ("SELECT AVG(v) FROM t", avg, true),
+        ] {
+            let plan = bind(sql, "t", RelationId(1), schema.clone())
+                .unwrap_or_else(|error| panic!("{sql} for {input:?}: {error:?}"));
+            let field = &plan.schema().fields()[0];
+            assert_eq!(
+                (field.data_type, field.nullable),
+                (data_type, nullable),
+                "{sql} for {input:?}"
+            );
+        }
     }
 }
 
