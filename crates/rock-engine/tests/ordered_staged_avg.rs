@@ -691,6 +691,7 @@ fn staged_mixed_integer_and_decimal_slots_share_one_group() {
     )
     .unwrap();
     assert_eq!(reference.len(), 1);
+    assert_eq!(*reference.first_key_value().unwrap().1, 1);
     assert!(check(reference.first_key_value().unwrap().0.values()));
     let before = e
         .output()
@@ -738,6 +739,7 @@ fn staged_mixed_integer_and_decimal_slots_share_one_group() {
     )
     .unwrap();
     assert_eq!(reference.len(), 1);
+    assert_eq!(*reference.first_key_value().unwrap().1, 1);
     assert!(check_retry(reference.first_key_value().unwrap().0.values()));
 }
 
