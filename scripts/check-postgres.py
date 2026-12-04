@@ -260,16 +260,13 @@ print('PostgreSQL original SQL-bound joined SUM cuts and wrong-column control pa
 extreme_grouped = 'SELECT l.g, SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
 extreme_global = 'SELECT SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k'
 extreme_wrong = 'SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g'
-def exact_numeric(value):
-    coefficient = (f'CASE WHEN scale({value}) >= 0 '
-                   f'THEN trunc(({value}) * power(10::numeric, scale({value}))) '
-                   f'ELSE trunc(({value}) / power(10::numeric, -scale({value}))) END')
+def visible_numeric(value):
     return (f"CASE WHEN {value} IS NULL THEN 'NULL' ELSE "
-            f"({coefficient})::text || ':' || scale({value})::text || ':' || ({value})::text END")
+            f"scale({value})::text || ':' || ({value})::text END")
 def extreme_cut(scale, cut, wrong=False):
     grouped_query = extreme_wrong if wrong else extreme_grouped
-    return (f"SELECT 'extreme|{scale}|{cut}|grouped=' || COALESCE((SELECT string_agg(g::text || ':' || {exact_numeric('total')}, ',' ORDER BY g) FROM ({grouped_query}) q), '') "
-            f"|| '|global=' || COALESCE((SELECT {exact_numeric('total')} FROM ({extreme_global}) q), 'NULL');")
+    return (f"SELECT 'extreme|{scale}|{cut}|grouped=' || COALESCE((SELECT string_agg(g::text || ':' || {visible_numeric('total')}, ',' ORDER BY g) FROM ({grouped_query}) q), '') "
+            f"|| '|global=' || COALESCE((SELECT {visible_numeric('total')} FROM ({extreme_global}) q), 'NULL');")
 extreme_commands = []
 for scale in (-1000, 1000):
     pos = f'2e{-scale}'
@@ -302,7 +299,7 @@ for scale_index in (0, 5):
     wrong = extreme_pg[scale_index + 2]
     if correct == wrong:
         raise AssertionError(f'extreme-scale wrong-argument control did not differ: {correct!r}')
-print('PostgreSQL original joined DECIMAL SUM scales -1000 and +1000 match SQL-bound engine at Q(empty), populated, replacement and drained cuts; wrong-argument controls differ')
+print('PostgreSQL original joined DECIMAL SUM display scales and exact values at -1000 and +1000 match SQL-bound engine at Q(empty), populated, replacement and drained cuts; wrong-argument controls differ')
 
 # Run the bound SQL through the engine and compare its emitted changes at each
 # complete cut with the original SQL independently replayed in PostgreSQL.

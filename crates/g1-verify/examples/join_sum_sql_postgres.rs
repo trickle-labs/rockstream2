@@ -303,13 +303,7 @@ fn extreme_scale_cuts(scale: i16) -> Vec<String> {
                 } else {
                     String::new()
                 };
-                format!(
-                    "{}{}:{}:{}",
-                    group,
-                    n.try_coefficient().unwrap(),
-                    n.scale(),
-                    n
-                )
+                format!("{}{}:{}", group, n.display_scale(), n)
             }
             _ => panic!("expected joined SUM"),
         }
@@ -371,12 +365,16 @@ mod tests {
 
     #[test]
     fn extreme_scale_complete_cuts() {
+        use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+
         for scale in [-1000, 1000] {
             let lines = super::extreme_scale_cuts(scale);
             assert_eq!(lines.len(), 4);
             assert!(lines[0].ends_with("|grouped=|global=NULL"));
-            assert!(lines[1].contains("grouped=9:2:"));
-            assert!(lines[2].contains("grouped=9:-3:"));
+            for (line, coefficient) in [(&lines[1], 2), (&lines[2], -3)] {
+                let value = ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap();
+                assert!(line.contains(&format!("grouped=9:{}:{}", value.display_scale(), value)));
+            }
             assert!(lines[3].ends_with("|grouped=|global=NULL"));
         }
     }
