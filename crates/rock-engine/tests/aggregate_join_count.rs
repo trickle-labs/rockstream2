@@ -306,7 +306,7 @@ fn invalid_join_source_is_checked_before_upstream_count_overflow() {
     .unwrap();
     let plan = Plan::count(join, vec![], None, FieldId(30), "total".into()).unwrap();
     let limits = Limits {
-        input_rows: 8,
+        input_rows: 3,
         state_rows: 32,
         output_rows: 4,
         bytes: 4_000_000,
@@ -318,6 +318,16 @@ fn invalid_join_source_is_checked_before_upstream_count_overflow() {
     let second = row(&left_schema, &[1, 2]);
     let too_many = vec![(first.clone(), i64::MAX), (second.clone(), 1)];
     let invalid_retraction = vec![(row(&right_schema, &[1]), -1)];
+    let oversized_peer = vec![invalid_retraction[0].clone(), invalid_retraction[0].clone()];
+
+    assert_eq!(
+        engine.apply_sources(
+            Epoch(1),
+            &[(RelationId(1), &too_many), (RelationId(2), &oversized_peer),],
+        ),
+        Err(Error::WrongEpoch)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
 
     assert_eq!(
         engine.apply_sources(
