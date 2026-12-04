@@ -41,7 +41,8 @@ pub enum PlanError {
 }
 
 impl Expr {
-    fn descriptor(&self, schema: &Schema) -> Result<(LogicalType, bool), PlanError> {
+    /// Return the checked result type and nullability of an expression.
+    pub fn descriptor(&self, schema: &Schema) -> Result<(LogicalType, bool), PlanError> {
         self.descriptor_at(schema, 0, &mut 0)
     }
 
@@ -862,9 +863,7 @@ impl Plan {
             return Err(PlanError::ResourceLimit);
         }
         let positional_join = matches!(input.node(), Node::InnerJoin { left, right, .. } if positional_source(left) && positional_source(right));
-        if (!sum_input(&input) && !positional_join)
-            || (matches!(input.node(), Node::InnerJoin { .. }) && !matches!(expr, Expr::Column(_)))
-        {
+        if !sum_input(&input) && !positional_join {
             return Err(PlanError::WrongExpressionType);
         }
         let argument_type = expr.descriptor(&input.schema)?.0;
@@ -2973,11 +2972,18 @@ fn evaluate_join_sum(
     plan: &Plan,
     input: &Plan,
     groups: &[FieldId],
-    field: FieldId,
+    argument: Option<&Expr>,
     sources: &Sources,
     budget: &mut Budget,
     depth: usize,
 ) -> Result<WideJoinSum, EvaluationError> {
+    let field = match plan.node() {
+        Node::SumDecimal { field, .. } | Node::AvgDecimal { field, .. } => Some(*field),
+        _ => match argument {
+            Some(Expr::Column(field)) => Some(*field),
+            _ => None,
+        },
+    };
     const _: () = assert!(usize::BITS <= 64);
     if depth >= 128 {
         return Err(EvaluationError::WorkLimit);
@@ -3051,15 +3057,17 @@ fn evaluate_join_sum(
             .checked_add(1)
             .ok_or(EvaluationError::WorkLimit)?,
     )?;
-    let field_index = input
-        .schema
-        .fields()
-        .iter()
-        .position(|f| f.id == field)
-        .expect("validated sum field");
-    let scale = match input.schema.fields()[field_index].data_type {
-        LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt => 0,
-        LogicalType::Decimal(ty) => ty.scale(),
+    let field_index = field.map(|field| {
+        input
+            .schema
+            .fields()
+            .iter()
+            .position(|f| f.id == field)
+            .expect("validated sum field")
+    });
+    let scale = match field_index.map(|i| input.schema.fields()[i].data_type) {
+        None | Some(LogicalType::SmallInt | LogicalType::Integer | LogicalType::BigInt) => 0,
+        Some(LogicalType::Decimal(ty)) => ty.scale(),
         _ => unreachable!("validated sum type"),
     };
     for left_rows in [Some(left_rows), second_rows].into_iter().flatten() {
@@ -3141,13 +3149,37 @@ fn evaluate_join_sum(
                 let bytes = budget.row_bytes(&key)?;
                 budget.entry(grouped.len(), bytes, &key)?;
                 budget.bytes(16 * std::mem::size_of::<(WideInteger, bool)>())?;
-                let support_key = if is_avg && *joined_value(field_index) != Value::Null {
+                let evaluated;
+                let value = if let Some(index) = field_index {
+                    joined_value(index)
+                } else {
+                    let count = left_row
+                        .values()
+                        .len()
+                        .checked_add(right_row.values().len())
+                        .ok_or(EvaluationError::ByteLimit)?;
+                    let mut values = budget.values(count)?;
+                    for value in left_row.values().iter().chain(right_row.values()) {
+                        values.push(budget.clone_value(value)?);
+                    }
+                    budget.work(count)?;
+                    let row = Row::new(join.schema(), values).expect("validated joined schema");
+                    evaluated = expression(
+                        argument.expect("validated sum expression"),
+                        join.schema(),
+                        &row,
+                        budget,
+                        0,
+                    )?;
+                    &evaluated
+                };
+                let support_key = if is_avg && *value != Value::Null {
                     Some(budget.clone_row(&key)?)
                 } else {
                     None
                 };
                 let state = grouped.entry(key).or_insert((WideInteger::ZERO, false));
-                let coefficient = match joined_value(field_index) {
+                let coefficient = match value {
                     Value::Null => continue,
                     Value::SmallInt(v) => i128::from(*v),
                     Value::Integer(v) => i128::from(*v),
@@ -3937,15 +3969,8 @@ fn evaluate_node_boundary(
                 || (matches!(plan.node(), Node::SumDecimal { .. })
                     && matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::InnerJoin { .. }))))
             {
-                let (groups_out, supports, scale) = evaluate_join_sum(
-                    plan,
-                    input,
-                    groups,
-                    field.expect("validated join SUM column"),
-                    sources,
-                    budget,
-                    depth + 1,
-                )?;
+                let (groups_out, supports, scale) =
+                    evaluate_join_sum(plan, input, groups, expr, sources, budget, depth + 1)?;
                 let mut output = BTreeMap::new();
                 for (key, (sum, seen)) in groups_out {
                     let mut values = budget.values(key.values().len())?;

@@ -202,3 +202,7 @@ test = true
 [[example]]
 name = "q2_union_ordered_postgres"
 test = true
+
+[[example]]
+name = "joined_sum_expression_postgres"
+test = true

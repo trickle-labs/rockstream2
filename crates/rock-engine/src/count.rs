@@ -186,9 +186,7 @@ impl<'a> CountEngine<'a> {
                 input,
                 groups,
                 expr,
-            } if !allow_join || matches!(expr, Expr::Column(_)) => {
-                (input, groups, Some(expr), None)
-            }
+            } => (input, groups, Some(expr), None),
             Node::SumDecimal {
                 input,
                 groups,
@@ -1358,18 +1356,19 @@ impl<'a> CountEngine<'a> {
                 .total
                 .checked_add(i256::from(weight))
                 .ok_or(Error::Overflow)?;
-            let non_null = if let Some(expr) = self.count_expr {
-                expression(expr, self.schema, row, budget, 0)? != Value::Null
-            } else {
-                self.counted
-                    .is_none_or(|column| row.values()[column] != Value::Null)
-            };
-            if non_null {
+            let evaluated = self
+                .count_expr
+                .map(|expr| expression(expr, self.schema, row, budget, 0))
+                .transpose()?;
+            let value = evaluated
+                .as_ref()
+                .or_else(|| self.counted.map(|column| &row.values()[column]));
+            if value != Some(&Value::Null) {
                 count_deltas[i] = count_deltas[i]
                     .checked_add(i256::from(weight))
                     .ok_or(Error::Overflow)?;
                 if self.sum_mode {
-                    let coefficient = match &row.values()[self.counted.expect("SUM field")] {
+                    let coefficient = match value.expect("SUM argument") {
                         Value::SmallInt(value) => i128::from(*value),
                         Value::Integer(value) => i128::from(*value),
                         Value::BigInt(value) => i128::from(*value),
