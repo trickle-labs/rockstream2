@@ -319,9 +319,9 @@ fn pinned_v1_donor_join_01_matches_engine_and_independent_bags() {
         .apply(Epoch(1), &initial_left, &initial_right)
         .unwrap();
     let mut first_bag = Bag::new();
-    apply_delta(&mut first_bag, &first_delta);
+    apply_delta(&mut first_bag, first_delta);
     assert_eq!(first_bag, pinned_v1_deltas[0]);
-    apply_delta(&mut observed, &first_delta);
+    apply_delta(&mut observed, first_delta);
     left_state.insert(initial_left[0].0.clone(), 2);
     left_state.insert(initial_left[1].0.clone(), 1);
     right_state.insert(initial_right[0].0.clone(), 1);
@@ -333,9 +333,9 @@ fn pinned_v1_donor_join_01_matches_engine_and_independent_bags() {
 
     let retraction_delta = engine.apply(Epoch(2), &retract_left, &empty).unwrap();
     let mut retraction_bag = Bag::new();
-    apply_delta(&mut retraction_bag, &retraction_delta);
+    apply_delta(&mut retraction_bag, retraction_delta);
     assert_eq!(retraction_bag, pinned_v1_deltas[1]);
-    apply_delta(&mut observed, &retraction_delta);
+    apply_delta(&mut observed, retraction_delta);
     assert_eq!(left_state.remove(&retract_left[0].0), Some(2));
     let final_raw = raw_join(&left_state, &right_state);
     assert!(final_raw.is_empty());
