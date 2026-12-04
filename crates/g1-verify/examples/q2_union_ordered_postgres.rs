@@ -144,6 +144,19 @@ fn cuts() -> Vec<String> {
                 let before = engines[0].output().to_vec();
                 let invalid = vec![(left(1, Value::BigInt(7), 100), -1)];
                 let empty = vec![];
+                let filtered_before = engines[4].output().to_vec();
+                let filtered_overflow = vec![(bad.clone(), 1)];
+                assert_eq!(
+                    engines[4]
+                        .apply_sources(
+                            Epoch(2),
+                            &[(RelationId(1), &filtered_overflow), (RelationId(2), &empty),]
+                        )
+                        .err(),
+                    Some(Error::Overflow)
+                );
+                assert_eq!(engines[4].epoch(), Epoch(2));
+                assert_eq!(engines[4].output(), filtered_before);
                 assert_eq!(
                     engines[0].apply_sources(
                         Epoch(2),
