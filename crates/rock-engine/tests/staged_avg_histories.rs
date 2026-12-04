@@ -239,25 +239,53 @@ fn observed(bag: &BTreeMap<AvgRow, i64>) -> BTreeMap<ResultRow, i64> {
     out.retain(|_, w| *w != 0);
     out
 }
+fn fragments(batch: &[(Row, i64)], drop_fragment: bool) -> Vec<(Row, i64)> {
+    let mut result = Vec::new();
+    let mut dropped = false;
+    for (row, weight) in batch.iter().rev() {
+        if weight.abs() > 1 {
+            let first = weight.signum();
+            if drop_fragment && !dropped {
+                dropped = true;
+            } else {
+                result.push((row.clone(), first));
+            }
+            result.push((row.clone(), weight - first));
+        } else {
+            result.push((row.clone(), *weight));
+        }
+    }
+    result
+}
 fn run(history: &History, drop_first: bool) -> Result<(), TestCaseError> {
+    run_modes(history, drop_first, false)
+}
+fn run_modes(
+    history: &History,
+    drop_first: bool,
+    drop_fragment: bool,
+) -> Result<(), TestCaseError> {
     let (p, l, r) = plan();
-    let mut engine = JoinAvgEngine::new(
-        &p,
-        Limits {
-            input_rows: 32,
-            state_rows: 128,
-            output_rows: 32,
-            bytes: 200_000_000,
-            work: 2_000_000_000,
-        },
-    )
-    .unwrap();
+    let limits = Limits {
+        input_rows: 64,
+        state_rows: 128,
+        output_rows: 32,
+        bytes: 200_000_000,
+        work: 2_000_000_000,
+    };
+    let mut engine = JoinAvgEngine::new(&p, limits).unwrap();
+    let mut fragmented = JoinAvgEngine::new(&p, limits).unwrap();
+    let mut fragment_bag = BTreeMap::<AvgRow, i64>::new();
+    for (row, w) in fragmented.output().iter() {
+        *fragment_bag.entry(row.to_owned()).or_default() += w;
+    }
     let mut bag = BTreeMap::<AvgRow, i64>::new();
     for (row, w) in engine.output().iter() {
         *bag.entry(row.to_owned()).or_default() += w;
     }
     let (mut left, mut right) = (Source::new(), Source::new());
     prop_assert_eq!(observed(&bag), raw(&left, &right));
+    prop_assert_eq!(observed(&fragment_bag), raw(&left, &right));
     for (cut, (ls, rs, reject)) in history.iter().enumerate() {
         let (nl, nr) = (snapshot(ls), snapshot(rs));
         let (dl, dr) = (
@@ -308,6 +336,12 @@ fn run(history: &History, drop_first: bool) -> Result<(), TestCaseError> {
             }
         }
         bag.retain(|_, w| *w != 0);
+        let fl = fragments(&dl, drop_fragment);
+        let fr = fragments(&dr, false);
+        for (row, w) in fragmented.apply(epoch, &fl, &fr).unwrap().iter() {
+            *fragment_bag.entry(row.to_owned()).or_default() += w;
+        }
+        fragment_bag.retain(|_, w| *w != 0);
         (left, right) = (nl, nr);
         let expected = raw(&left, &right);
         let reference = evaluate_avg_representations(
@@ -339,6 +373,12 @@ fn run(history: &History, drop_first: bool) -> Result<(), TestCaseError> {
             *ref_bag.entry(representation(row.values())).or_default() += w;
         }
         prop_assert_eq!(observed(&bag), expected.clone(), "cut={}", cut);
+        prop_assert_eq!(
+            observed(&fragment_bag),
+            expected.clone(),
+            "fragmented cut={}",
+            cut
+        );
         prop_assert_eq!(ref_bag, expected, "cut={}", cut);
     }
     Ok(())
@@ -414,4 +454,29 @@ fn projected_collisions_filters_simultaneous_retry() {
     );
     assert!(run(&history, false).is_ok());
     assert!(run(&history, true).is_err());
+}
+
+#[test]
+fn dropped_fragment_is_detected_on_fixed_history() {
+    let key = (Some(1), Some(1), Some(true), 0);
+    let (_, l, _) = plan();
+    let row = left_row(&l, key);
+    assert_eq!(
+        fragments(&[(row.clone(), 2)], false),
+        vec![(row.clone(), 1), (row.clone(), 1)]
+    );
+    assert_eq!(
+        fragments(&[(row.clone(), -2)], false),
+        vec![(row.clone(), -1), (row, -1)]
+    );
+    let history = vec![
+        (
+            vec![(key, 2)],
+            vec![((Some(1), Some(1), Some(1)), 1)],
+            false,
+        ),
+        (vec![], vec![], false),
+    ];
+    assert!(run_modes(&history, false, false).is_ok());
+    assert!(run_modes(&history, false, true).is_err());
 }
