@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rock_algebra::{Plan, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{Expr, Plan, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinCountEngine, JoinEngine, Limits};
 
@@ -73,7 +73,14 @@ fn grouped_count_child_feeds_join_and_downstream_count_atomically() {
         bytes: 4_000_000,
         work: 100_000_000,
     };
-    let left_source = Plan::source(RelationId(1), left_schema.clone());
+    let left_source = Plan::filter(
+        Plan::source(RelationId(1), left_schema.clone()),
+        Expr::Literal {
+            value: Value::Boolean(true),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
     let grouped =
         Plan::count(left_source, vec![FieldId(1)], None, FieldId(10), "n".into()).unwrap();
     let right_source = Plan::source(RelationId(2), right_schema.clone());
@@ -276,5 +283,64 @@ fn grouped_count_child_can_feed_the_right_join_input() {
         &result,
         &BTreeMap::from([(row(&left_schema, &[2]), 3)]),
         &BTreeMap::from([(row(&right_schema, &[2]), 1), (row(&right_schema, &[1]), 2)]),
+    );
+}
+
+#[test]
+fn invalid_join_source_is_checked_before_upstream_count_overflow() {
+    let left_schema = schema(&[(1, "group"), (2, "id")]);
+    let right_schema = schema(&[(20, "target")]);
+    let grouped = Plan::count(
+        Plan::source(RelationId(1), left_schema.clone()),
+        vec![FieldId(1)],
+        None,
+        FieldId(10),
+        "n".into(),
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        grouped,
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![(FieldId(10), FieldId(20))],
+    )
+    .unwrap();
+    let plan = Plan::count(join, vec![], None, FieldId(30), "total".into()).unwrap();
+    let limits = Limits {
+        input_rows: 8,
+        state_rows: 32,
+        output_rows: 4,
+        bytes: 4_000_000,
+        work: 100_000_000,
+    };
+    let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
+    let zero = row(plan.schema(), &[0]);
+    let first = row(&left_schema, &[1, 1]);
+    let second = row(&left_schema, &[1, 2]);
+    let too_many = vec![(first.clone(), i64::MAX), (second.clone(), 1)];
+    let invalid_retraction = vec![(row(&right_schema, &[1]), -1)];
+
+    assert_eq!(
+        engine.apply_sources(
+            Epoch(0),
+            &[
+                (RelationId(1), &too_many),
+                (RelationId(2), &invalid_retraction),
+            ],
+        ),
+        Err(Error::InvalidMultiplicity)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert_eq!(engine.output(), &[(zero.clone(), 1)]);
+
+    let valid_left = vec![(first, 1)];
+    let valid_right = vec![(row(&right_schema, &[1]), 2)];
+    assert_eq!(
+        engine
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &valid_left), (RelationId(2), &valid_right)],
+            )
+            .unwrap(),
+        &[(zero, -1), (row(plan.schema(), &[2]), 1)]
     );
 }

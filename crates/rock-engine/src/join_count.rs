@@ -38,16 +38,27 @@ pub struct JoinCountEngine<'a> {
     last_work: usize,
 }
 
-// shortcut: only one grouped COUNT child is admitted; upgrade when preparation handles arbitrary child effects.
+// shortcut: grouped COUNT feeds one join input only over Source or Filter(Source).
 fn aggregate_count_child(input: &Plan) -> Result<Option<(&Plan, bool)>, Error> {
     let Node::InnerJoin { left, right, .. } = input.node() else {
         return Ok(None);
     };
-    let left_count = matches!(left.node(), Node::Count { groups, .. } if !groups.is_empty());
-    let right_count = matches!(right.node(), Node::Count { groups, .. } if !groups.is_empty());
+    let supported_count = |plan: &Plan| {
+        let Node::Count { input, groups, .. } = plan.node() else {
+            return false;
+        };
+        !groups.is_empty()
+            && match input.node() {
+                Node::Source(_) => true,
+                Node::Filter { input, .. } => matches!(input.node(), Node::Source(_)),
+                _ => false,
+            }
+    };
+    let left_count = supported_count(left);
+    let right_count = supported_count(right);
     match (left_count, right_count) {
-        (true, false) => Ok(Some((left, true))),
-        (false, true) => Ok(Some((right, false))),
+        (true, false) if matches!(right.node(), Node::Source(_)) => Ok(Some((left, true))),
+        (false, true) if matches!(left.node(), Node::Source(_)) => Ok(Some((right, false))),
         (false, false) => {
             if matches!(left.node(), Node::Count { .. })
                 || matches!(right.node(), Node::Count { .. })
@@ -57,6 +68,7 @@ fn aggregate_count_child(input: &Plan) -> Result<Option<(&Plan, bool)>, Error> {
                 Ok(None)
             }
         }
+        (true, false) | (false, true) => Err(Error::UnsupportedPlan),
         (true, true) => Err(Error::UnsupportedPlan),
     }
 }
@@ -254,11 +266,15 @@ impl<'a> JoinCountEngine<'a> {
             ..limits
         };
         let upstream = if let Some((child, is_left)) = upstream_child {
-            let engine = CountEngine::new_inner(child, count_limits, true)?;
+            let engine = CountEngine::new_inner(child, count_limits, false)?;
             count_limits.bytes = count_limits
                 .bytes
                 .checked_sub(engine.plan_bytes)
                 .ok_or(Error::ByteLimit)?;
+            count_limits.work = count_limits
+                .work
+                .checked_sub(engine.plan_work)
+                .ok_or(Error::WorkLimit)?;
             Some((engine, is_left))
         } else {
             None
@@ -363,6 +379,15 @@ impl<'a> JoinCountEngine<'a> {
             } else {
                 (right_id, right_batch, left_batch)
             };
+            if left_batch
+                .len()
+                .checked_add(right_batch.len())
+                .is_none_or(|n| n > self.limits.input_rows)
+            {
+                return Err(Error::InputLimit);
+            }
+            self.join
+                .validate_source_batch(epoch, !*is_left, other_batch, &mut budget)?;
             let prepared =
                 upstream.prepare_epoch(epoch, upstream_source, upstream_batch, &mut budget)?;
             let (left_delta, right_delta) = if *is_left {
@@ -508,6 +533,89 @@ mod tests {
         assert!(JoinEngine::new(input, limits).is_ok());
         assert!(matches!(
             JoinCountEngine::new(&p, limits),
+            Err(Error::WorkLimit)
+        ));
+    }
+    #[test]
+    fn aggregate_join_construction_charges_both_count_plans() {
+        let schema = |id| {
+            Schema::new(vec![Field {
+                id: FieldId(id),
+                name: "k".into(),
+                data_type: LogicalType::BigInt,
+                nullable: false,
+            }])
+            .unwrap()
+        };
+        let child = Plan::count(
+            Plan::source(RelationId(1), schema(1)),
+            vec![FieldId(1)],
+            None,
+            FieldId(2),
+            "n".into(),
+        )
+        .unwrap();
+        let join = Plan::inner_join(
+            child,
+            Plan::source(RelationId(2), schema(3)),
+            vec![(FieldId(2), FieldId(3))],
+        )
+        .unwrap();
+        let plan = Plan::count(join, vec![], None, FieldId(4), "total".into()).unwrap();
+        let high = Limits {
+            input_rows: 8,
+            state_rows: 32,
+            output_rows: 8,
+            bytes: 4_000_000,
+            work: 1_000_000,
+        };
+        let Node::Count { input, .. } = plan.node() else {
+            unreachable!()
+        };
+        let Node::InnerJoin { left, .. } = input.node() else {
+            unreachable!()
+        };
+        let join_engine = JoinEngine::new_for_aggregate_count(input, high).unwrap();
+        let after_join = high.work - join_engine.plan_work - 1;
+        let upstream = CountEngine::new_inner(
+            left,
+            Limits {
+                work: after_join,
+                ..high
+            },
+            false,
+        )
+        .unwrap();
+        let after_upstream = after_join - upstream.plan_work;
+        let downstream = CountEngine::new_inner(
+            &plan,
+            Limits {
+                work: after_upstream,
+                ..high
+            },
+            true,
+        )
+        .unwrap();
+        let required = join_engine.plan_work + 1 + upstream.plan_work + downstream.plan_work;
+
+        assert!(
+            JoinCountEngine::new(
+                &plan,
+                Limits {
+                    work: required,
+                    ..high
+                }
+            )
+            .is_ok()
+        );
+        assert!(matches!(
+            JoinCountEngine::new(
+                &plan,
+                Limits {
+                    work: required - 1,
+                    ..high
+                }
+            ),
             Err(Error::WorkLimit)
         ));
     }

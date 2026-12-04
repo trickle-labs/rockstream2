@@ -523,6 +523,49 @@ impl<'a> JoinEngine<'a> {
         Ok(&self.output)
     }
 
+    // Check an ordinary source batch before an upstream aggregate can fail.
+    #[allow(clippy::ptr_arg)]
+    pub(super) fn validate_source_batch(
+        &self,
+        epoch: Epoch,
+        is_left: bool,
+        batch: &Vec<(Row, i64)>,
+        budget: &mut Budget,
+    ) -> Result<(), Error> {
+        if epoch != self.epoch {
+            return Err(Error::WrongEpoch);
+        }
+        let Node::InnerJoin { left, right, .. } = self.join.node() else {
+            unreachable!()
+        };
+        let (plan, schema, keys, state) = if is_left {
+            (left, self.left_schema, &self.left_keys, &self.left)
+        } else {
+            (right, self.right_schema, &self.right_keys, &self.right)
+        };
+        if !matches!(plan.node(), Node::Source(_)) {
+            return Err(Error::UnsupportedPlan);
+        }
+        if self.left_id == self.right_id {
+            return Err(Error::UnsupportedPlan);
+        }
+        if batch.len() > self.limits.input_rows {
+            return Err(Error::InputLimit);
+        }
+        budget.bytes(
+            batch
+                .capacity()
+                .checked_mul(size_of::<(Row, i64)>())
+                .ok_or(Error::ByteLimit)?,
+        )?;
+        for (row, _) in batch {
+            budget.work(row.values().len().checked_add(1).ok_or(Error::WorkLimit)?)?;
+            budget.bytes(row.allocated_bytes().ok_or(Error::ByteLimit)?)?;
+        }
+        let _ = prepare_impl(batch, schema, keys, None, state, budget, None)?;
+        Ok(())
+    }
+
     pub(super) fn prepare_self_epoch(
         &self,
         epoch: Epoch,

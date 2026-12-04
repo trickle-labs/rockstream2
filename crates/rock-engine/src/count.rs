@@ -142,6 +142,7 @@ pub struct CountEngine<'a> {
     state_rows: usize,
     state_bytes: usize,
     pub(super) plan_bytes: usize,
+    pub(super) plan_work: usize,
     output: Vec<(Row, i64)>,
     output_bytes: usize,
 }
@@ -484,6 +485,10 @@ impl<'a> CountEngine<'a> {
             state_rows = 1;
             state_bytes = charge;
         }
+        let plan_work = limits
+            .work
+            .checked_sub(budget.remaining_work)
+            .ok_or(Error::WorkLimit)?;
         Ok(Self {
             plan,
             output_plan,
@@ -512,6 +517,7 @@ impl<'a> CountEngine<'a> {
             state_rows,
             state_bytes,
             plan_bytes,
+            plan_work,
             output,
             output_bytes,
         })
