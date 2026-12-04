@@ -609,9 +609,6 @@ impl Plan {
                 slot,
                 AggregateSlot::AvgDecimal { .. } | AggregateSlot::AvgInteger { .. }
             ) {
-                if matches!(slot, AggregateSlot::AvgInteger { .. }) && union_join {
-                    return Err(PlanError::WrongExpressionType);
-                }
                 if !matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. })
                     && !matches!(input.node(), Node::Filter { input, .. } if matches!(input.node(), Node::Source(_) | Node::InnerJoin { .. }))
                 {

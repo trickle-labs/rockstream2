@@ -68,7 +68,7 @@ fn render(values: &[Value], w: i64) -> String {
         None => format!("{region}:{avg}"),
     }
 }
-fn cuts(singleton: bool) -> Vec<String> {
+fn cuts(singleton: bool, integer: bool) -> Vec<String> {
     let d = DecimalType::new(8, 2).unwrap();
     let f = |id, name: &str, t| Field {
         id: FieldId(id),
@@ -76,12 +76,17 @@ fn cuts(singleton: bool) -> Vec<String> {
         data_type: t,
         nullable: true,
     };
+    let amount_type = if integer {
+        LogicalType::Integer
+    } else {
+        LogicalType::Decimal(d)
+    };
     let s = Schema::new(vec![
         f(1, "k", LogicalType::BigInt),
         f(2, "region", LogicalType::BigInt),
         f(3, "enabled", LogicalType::Boolean),
-        f(4, "amount", LogicalType::Decimal(d)),
-        f(5, "other", LogicalType::Decimal(d)),
+        f(4, "amount", amount_type),
+        f(5, "other", amount_type),
     ])
     .unwrap();
     let t = Schema::new(vec![
@@ -146,8 +151,18 @@ fn cuts(singleton: bool) -> Vec<String> {
                 Value::BigInt(k),
                 region.map_or(Value::Null, Value::BigInt),
                 Value::Boolean(enabled),
-                amount.map_or(Value::Null, |v| Value::Decimal(Decimal::new(d, v).unwrap())),
-                Value::Decimal(Decimal::new(d, other).unwrap()),
+                amount.map_or(Value::Null, |v| {
+                    if integer {
+                        Value::Integer(i32::try_from(v / 100).unwrap())
+                    } else {
+                        Value::Decimal(Decimal::new(d, v).unwrap())
+                    }
+                }),
+                if integer {
+                    Value::Integer(i32::try_from(other / 100).unwrap())
+                } else {
+                    Value::Decimal(Decimal::new(d, other).unwrap())
+                },
             ],
         )
         .unwrap()
@@ -274,12 +289,13 @@ fn cuts(singleton: bool) -> Vec<String> {
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let singleton = args.iter().any(|arg| arg == "--singleton");
+    let integer = args.iter().any(|arg| arg == "--integer");
     if args.iter().any(|arg| arg == "--sql") {
         for q in queries(singleton) {
             println!("{q}")
         }
     } else {
-        for line in cuts(singleton) {
+        for line in cuts(singleton, integer) {
             println!("{line}")
         }
     }
@@ -289,7 +305,7 @@ mod tests {
     #[test]
     fn raw_cuts() {
         assert_eq!(
-            super::cuts(false),
+            super::cuts(false, false),
             [
                 "0||||",
                 "1|10:2:1.00000000000000000000:20,20:1:3.0000000000000000:16|10:2:9.0000000000000000:16,20:3:7.6666666666666667:16|10:2:1.00000000000000000000:20,20:0:NULL:NA|10:2:1.00000000000000000000:20",
@@ -302,7 +318,7 @@ mod tests {
     #[test]
     fn raw_singleton_cuts() {
         assert_eq!(
-            super::cuts(true),
+            super::cuts(true, false),
             [
                 "0||||",
                 "1|10:1.00000000000000000000:20,20:3.0000000000000000:16|10:9.0000000000000000:16,20:7.6666666666666667:16|10:1.00000000000000000000:20,20:NULL:NA|10:1.00000000000000000000:20",
@@ -311,5 +327,9 @@ mod tests {
                 "4||||",
             ]
         );
+    }
+    #[test]
+    fn integer_representation_cuts_match_raw_decimal_fixture() {
+        assert_eq!(super::cuts(false, true), super::cuts(false, false));
     }
 }

@@ -71,7 +71,7 @@ fn binding_widths_legacy_errors_and_union_fence() {
             BindError::Unsupported,
         ),
         (
-            "SELECT COUNT(*), AVG(u.i) FROM (SELECT k,i FROM r UNION ALL SELECT k,i FROM r) u JOIN l ON u.k=l.k",
+            "SELECT COUNT(*), AVG(u.i+1) FROM (SELECT k,i FROM r UNION ALL SELECT k,i FROM r) u JOIN l ON u.k=l.k",
             BindError::Unsupported,
         ),
     ] {
