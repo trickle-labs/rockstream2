@@ -1096,15 +1096,11 @@ join_avg_extreme_expected = [
     f'positive|populated|7:{positive_tie}@1000', f'positive-wrong|populated|7:{negative_tie}@1000',
     'negative|drained|', 'negative-wrong|drained|', 'positive|drained|', 'positive-wrong|drained|',
 ]
-join_avg_extreme_engine_expected = [
-    'negative|empty|', f'negative|populated|7:{negative_avg}@0', 'negative|drained|',
-    'positive|empty|', f'positive|populated|7:{positive_tie}@1000', 'positive|drained|',
-]
 join_avg_extreme_engine = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_avg_incremental_postgres', '--', '--extreme'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if join_avg_extreme_pg != join_avg_extreme_expected or join_avg_extreme_engine != join_avg_extreme_engine_expected:
+if join_avg_extreme_pg != join_avg_extreme_expected or join_avg_extreme_engine != join_avg_extreme_expected:
     raise AssertionError(
         f'joined extreme DECIMAL AVG mismatch: engine={join_avg_extreme_engine!r}, '
         f'postgres={join_avg_extreme_pg!r}, expected={join_avg_extreme_expected!r}'

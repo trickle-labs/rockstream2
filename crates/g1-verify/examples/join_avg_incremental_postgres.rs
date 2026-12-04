@@ -84,7 +84,8 @@ fn extreme_case(
     right_name: &'static str,
     sql: &str,
     values: &[(i128, i128)],
-) {
+    expected: &str,
+) -> [String; 3] {
     let ty = DecimalType::new(1, scale).unwrap();
     let l = Schema::new(vec![
         field(1, "k", LogicalType::BigInt),
@@ -140,7 +141,7 @@ fn extreme_case(
     add(&mut bag, engine.output());
     assert!(bag.is_empty());
     assert_eq!(render(&bag), ref_render(&plan, vec![], vec![]));
-    println!("{label}|empty|{}", render(&bag));
+    let empty = format!("{label}|empty|{}", render(&bag));
 
     let left_delta = vec![(left.clone(), 1)];
     let right_delta: Vec<_> = right.iter().cloned().map(|row| (row, 1)).collect();
@@ -148,17 +149,12 @@ fn extreme_case(
         &mut bag,
         engine.apply(Epoch(0), &left_delta, &right_delta).unwrap(),
     );
-    let expected = if scale < 0 {
-        format!("7:{}@0", "3".repeat(1000))
-    } else {
-        format!("7:0.{}1@1000", "0".repeat(999))
-    };
     assert_eq!(render(&bag), expected);
     assert_eq!(
         render(&bag),
         ref_render(&plan, left_delta.clone(), right_delta.clone())
     );
-    println!("{label}|populated|{}", render(&bag));
+    let populated = format!("{label}|populated|{}", render(&bag));
 
     let left_retraction = vec![(left, -1)];
     let right_retraction: Vec<_> = right.into_iter().map(|row| (row, -1)).collect();
@@ -170,7 +166,8 @@ fn extreme_case(
     );
     assert!(bag.is_empty());
     assert_eq!(render(&bag), ref_render(&plan, vec![], vec![]));
-    println!("{label}|drained|");
+    let drained = format!("{label}|drained|{}", render(&bag));
+    [empty, populated, drained]
 }
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--extreme-sql") {
@@ -180,22 +177,49 @@ fn main() {
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--extreme") {
-        extreme_case(
-            "negative",
-            -1000,
-            "avg_left_negative",
-            "avg_right_negative",
-            EXTREME_SQL[0],
-            &[(1, -1), (0, 0), (0, 0)],
-        );
-        extreme_case(
-            "positive",
-            1000,
-            "avg_left_positive",
-            "avg_right_positive",
-            EXTREME_SQL[2],
-            &[(1, -1), (0, 0)],
-        );
+        let cases = [
+            extreme_case(
+                "negative",
+                -1000,
+                "avg_left_negative",
+                "avg_right_negative",
+                EXTREME_SQL[0],
+                &[(1, -1), (0, 0), (0, 0)],
+                &format!("7:{}@0", "3".repeat(1000)),
+            ),
+            extreme_case(
+                "negative-wrong",
+                -1000,
+                "avg_left_negative",
+                "avg_right_negative",
+                EXTREME_SQL[1],
+                &[(1, -1), (0, 0), (0, 0)],
+                &format!("7:-{}@0", "3".repeat(1000)),
+            ),
+            extreme_case(
+                "positive",
+                1000,
+                "avg_left_positive",
+                "avg_right_positive",
+                EXTREME_SQL[2],
+                &[(1, -1), (0, 0)],
+                &format!("7:0.{}1@1000", "0".repeat(999)),
+            ),
+            extreme_case(
+                "positive-wrong",
+                1000,
+                "avg_left_positive",
+                "avg_right_positive",
+                EXTREME_SQL[3],
+                &[(1, -1), (0, 0)],
+                &format!("7:-0.{}1@1000", "0".repeat(999)),
+            ),
+        ];
+        for stage in 0..3 {
+            for case in &cases {
+                println!("{}", case[stage]);
+            }
+        }
         return;
     }
     if std::env::args().nth(1).as_deref() == Some("--sql") {
