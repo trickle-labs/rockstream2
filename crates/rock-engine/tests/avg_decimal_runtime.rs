@@ -308,6 +308,40 @@ fn precision_38_extreme_scale_avg_with_wide_support() {
 }
 
 #[test]
+fn unequal_weights_discriminate_wide_support_extreme_scale_avg() {
+    let max = 10_i128.pow(38) - 1;
+    let high_weight = i64::MAX - 1;
+    let low_weight = high_weight / 2;
+    assert!(i128::from(high_weight) + i128::from(low_weight) > i128::from(i64::MAX));
+    assert_eq!(max % 3, 0);
+    let expected_coefficient = (max / 3) * 2;
+
+    for scale in [-1000, 1000] {
+        let ty = DecimalType::new(38, scale).unwrap();
+        let expected = if scale < 0 {
+            format!("{expected_coefficient}{}", "0".repeat(1000))
+        } else {
+            format!(
+                "0.{}{}",
+                "0".repeat(1000 - expected_coefficient.to_string().len()),
+                expected_coefficient
+            )
+        };
+        let weighted = result(ty, vec![(Some(max), high_weight), (Some(0), low_weight)]);
+        assert_eq!(weighted, expected);
+
+        let unweighted = result(ty, vec![(Some(max), 1), (Some(0), 1)]);
+        let unweighted_expected = if scale < 0 {
+            format!("4{}5{}", "9".repeat(37), "0".repeat(999))
+        } else {
+            format!("0.{}5{}", "0".repeat(962), "0".repeat(37))
+        };
+        assert_eq!(unweighted, unweighted_expected);
+        assert_ne!(weighted, unweighted);
+    }
+}
+
+#[test]
 fn grouped_null_and_retractions() {
     let ty = DecimalType::new(3, 2).unwrap();
     let p = plan(ty, true);
