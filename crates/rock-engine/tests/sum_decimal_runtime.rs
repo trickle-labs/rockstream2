@@ -212,6 +212,57 @@ fn extreme_scale_and_full_width_weighted_sum() {
         )]),
     );
 }
+
+#[test]
+fn max_decimal_coefficient_and_weight_preserve_extreme_scales() {
+    let coefficient = 99_999_999_999_999_999_999_999_999_999_999_999_999i128;
+    let exact: NumericInteger = "922337203685477580699999999999999999990776627963145224193"
+        .parse()
+        .unwrap();
+
+    for scale in [-1000, 1000] {
+        let t = DecimalType::new(38, scale).unwrap();
+        let p = plan(t, false);
+        assert_eq!(p.schema().fields()[0].data_type, LogicalType::Numeric);
+
+        let empty = out(&p, vec![Value::Null]);
+        let mut engine = SumEngine::new(&p, limits()).unwrap();
+        assert_eq!(engine.output(), &[(empty.clone(), 1)]);
+        let mut bag = BTreeMap::new();
+        accum(&mut bag, engine.output());
+        check(&p, &bag, vec![], BTreeMap::from([(empty.clone(), 1)]));
+
+        let source = row(t, Some(1), Some(coefficient));
+        let input = vec![(source.clone(), i64::MAX)];
+        let expected = out(
+            &p,
+            vec![Value::Numeric(ScaledNumeric::new(exact, scale).unwrap())],
+        );
+        let changes = engine
+            .apply(Epoch(0), RelationId(1), &input)
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            changes.as_slice(),
+            &[(empty.clone(), -1), (expected.clone(), 1)]
+        );
+        let [Value::Numeric(value)] = changes[1].0.values() else {
+            panic!("expected derived NUMERIC output")
+        };
+        assert_eq!(value.scale(), scale);
+        accum(&mut bag, &changes);
+        check(&p, &bag, input, BTreeMap::from([(expected.clone(), 1)]));
+
+        let changes = engine
+            .apply(Epoch(1), RelationId(1), &vec![(source, -i64::MAX)])
+            .unwrap()
+            .to_vec();
+        assert_eq!(changes.as_slice(), &[(expected, -1), (empty.clone(), 1)]);
+        accum(&mut bag, &changes);
+        check(&p, &bag, vec![], BTreeMap::from([(empty, 1)]));
+    }
+}
+
 #[test]
 fn output_limit_rejection_does_not_commit_input() {
     let t = DecimalType::new(4, 2).unwrap();
