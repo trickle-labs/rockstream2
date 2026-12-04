@@ -1,4 +1,6 @@
 //! Literal SQL-bound joined DECIMAL AVG complete-cut transcript.
+use rock_algebra::Plan;
+use rock_algebra::{ReferenceLimits, Sources, evaluate_avg_representations};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -10,6 +12,12 @@ const SQL: [&str; 3] = [
     "SELECT l.g, AVG(r.v) AS a FROM avg_left l JOIN avg_right r ON l.k = r.k GROUP BY l.g",
     "SELECT AVG(r.v) AS a FROM avg_left l JOIN avg_right r ON l.k = r.k",
     "SELECT l.g, AVG(r.other) AS a FROM avg_left l JOIN avg_right r ON l.k = r.k GROUP BY l.g",
+];
+const EXTREME_SQL: [&str; 4] = [
+    "SELECT l.g, AVG(r.v) AS a FROM avg_left_negative l JOIN avg_right_negative r ON l.k = r.k GROUP BY l.g",
+    "SELECT l.g, AVG(r.other) AS a FROM avg_left_negative l JOIN avg_right_negative r ON l.k = r.k GROUP BY l.g",
+    "SELECT l.g, AVG(r.v) AS a FROM avg_left_positive l JOIN avg_right_positive r ON l.k = r.k GROUP BY l.g",
+    "SELECT l.g, AVG(r.other) AS a FROM avg_left_positive l JOIN avg_right_positive r ON l.k = r.k GROUP BY l.g",
 ];
 fn field(id: u64, name: &str, ty: LogicalType) -> Field {
     Field {
@@ -45,7 +53,151 @@ fn render(b: &BTreeMap<AvgRow, i64>) -> String {
         .collect::<Vec<_>>()
         .join(",")
 }
+fn ref_render(plan: &Plan, left: Vec<(Row, i64)>, right: Vec<(Row, i64)>) -> String {
+    evaluate_avg_representations(
+        plan,
+        &Sources::from([(RelationId(1), left), (RelationId(2), right)]),
+        ReferenceLimits {
+            rows: 10_000,
+            bytes: 100_000_000,
+            work: 1_000_000_000,
+        },
+    )
+    .unwrap()
+    .iter()
+    .map(|(row, weight)| {
+        assert_eq!(*weight, 1);
+        match row.values() {
+            [Value::BigInt(group), Value::Numeric(value)] => {
+                format!("{group}:{}@{}", value, value.scale())
+            }
+            _ => panic!("unexpected AVG reference row"),
+        }
+    })
+    .collect::<Vec<_>>()
+    .join(",")
+}
+fn extreme_case(
+    label: &str,
+    scale: i16,
+    left_name: &'static str,
+    right_name: &'static str,
+    sql: &str,
+    values: &[(i128, i128)],
+) {
+    let ty = DecimalType::new(1, scale).unwrap();
+    let l = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "g", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let r = Schema::new(vec![
+        field(1, "k", LogicalType::BigInt),
+        field(2, "id", LogicalType::BigInt),
+        field(3, "v", LogicalType::Decimal(ty)),
+        field(4, "other", LogicalType::Decimal(ty)),
+    ])
+    .unwrap();
+    let relations = [
+        Relation {
+            name: left_name,
+            id: RelationId(1),
+            schema: &l,
+        },
+        Relation {
+            name: right_name,
+            id: RelationId(2),
+            schema: &r,
+        },
+    ];
+    let plan = bind_join(sql, &relations).expect("extreme SQL joined AVG binder");
+    let limits = Limits {
+        input_rows: 32,
+        state_rows: 256,
+        output_rows: 32,
+        bytes: 100_000_000,
+        work: 1_000_000_000,
+    };
+    let mut engine = JoinAvgEngine::new(&plan, limits).unwrap();
+    let left = Row::new(&l, vec![Value::BigInt(1), Value::BigInt(7)]).unwrap();
+    let right: Vec<_> = values
+        .iter()
+        .enumerate()
+        .map(|(id, (v, other))| {
+            Row::new(
+                &r,
+                vec![
+                    Value::BigInt(1),
+                    Value::BigInt(id as i64),
+                    Value::Decimal(Decimal::new(ty, *v).unwrap()),
+                    Value::Decimal(Decimal::new(ty, *other).unwrap()),
+                ],
+            )
+            .unwrap()
+        })
+        .collect();
+    let mut bag = BTreeMap::new();
+    add(&mut bag, engine.output());
+    assert!(bag.is_empty());
+    assert_eq!(render(&bag), ref_render(&plan, vec![], vec![]));
+    println!("{label}|empty|{}", render(&bag));
+
+    let left_delta = vec![(left.clone(), 1)];
+    let right_delta: Vec<_> = right.iter().cloned().map(|row| (row, 1)).collect();
+    add(
+        &mut bag,
+        engine.apply(Epoch(0), &left_delta, &right_delta).unwrap(),
+    );
+    let expected = if scale < 0 {
+        format!("7:{}@0", "3".repeat(1000))
+    } else {
+        format!("7:0.{}1@1000", "0".repeat(999))
+    };
+    assert_eq!(render(&bag), expected);
+    assert_eq!(
+        render(&bag),
+        ref_render(&plan, left_delta.clone(), right_delta.clone())
+    );
+    println!("{label}|populated|{}", render(&bag));
+
+    let left_retraction = vec![(left, -1)];
+    let right_retraction: Vec<_> = right.into_iter().map(|row| (row, -1)).collect();
+    add(
+        &mut bag,
+        engine
+            .apply(Epoch(1), &left_retraction, &right_retraction)
+            .unwrap(),
+    );
+    assert!(bag.is_empty());
+    assert_eq!(render(&bag), ref_render(&plan, vec![], vec![]));
+    println!("{label}|drained|");
+}
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--extreme-sql") {
+        for sql in EXTREME_SQL {
+            println!("{sql}");
+        }
+        return;
+    }
+    if std::env::args().nth(1).as_deref() == Some("--extreme") {
+        extreme_case(
+            "negative",
+            -1000,
+            "avg_left_negative",
+            "avg_right_negative",
+            EXTREME_SQL[0],
+            &[(1, -1), (0, 0), (0, 0)],
+        );
+        extreme_case(
+            "positive",
+            1000,
+            "avg_left_positive",
+            "avg_right_positive",
+            EXTREME_SQL[2],
+            &[(1, -1), (0, 0)],
+        );
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("--sql") {
         for sql in SQL {
             println!("{sql}");

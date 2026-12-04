@@ -1039,6 +1039,78 @@ if (join_avg_pg != join_avg_expected or join_avg_reference != join_avg_expected 
     raise AssertionError(f'joined AVG raw, PostgreSQL or negative control mismatch: reference={join_avg_reference!r}, incremental={join_avg_incremental!r}, postgres={join_avg_pg!r}')
 print('PostgreSQL original-SQL joined DECIMAL AVG reference cuts and controls passed')
 
+# Tie the joined DECIMAL AVG runtime's extreme-scale cases to its SQL binder
+# and PostgreSQL transcript at the same complete cuts.
+join_avg_extreme_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_avg_incremental_postgres', '--', '--extreme-sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if join_avg_extreme_sql != [
+    'SELECT l.g, AVG(r.v) AS a FROM avg_left_negative l JOIN avg_right_negative r ON l.k = r.k GROUP BY l.g',
+    'SELECT l.g, AVG(r.other) AS a FROM avg_left_negative l JOIN avg_right_negative r ON l.k = r.k GROUP BY l.g',
+    'SELECT l.g, AVG(r.v) AS a FROM avg_left_positive l JOIN avg_right_positive r ON l.k = r.k GROUP BY l.g',
+    'SELECT l.g, AVG(r.other) AS a FROM avg_left_positive l JOIN avg_right_positive r ON l.k = r.k GROUP BY l.g',
+]:
+    raise AssertionError(f'joined extreme DECIMAL AVG SQL changed: {join_avg_extreme_sql!r}')
+def join_avg_extreme_cut(label, stage, query):
+    return (f"SELECT '{label}|{stage}|' || COALESCE(string_agg(g::text || ':' || "
+            f"COALESCE(a::text || '@' || scale(a)::text, 'NULL'), ',' ORDER BY g), '') FROM ({query}) q;")
+join_avg_extreme_commands = [
+    'CREATE TEMP TABLE avg_left_negative (k bigint, g bigint);',
+    'CREATE TEMP TABLE avg_right_negative (k bigint, id bigint, v numeric(1,-1000), other numeric(1,-1000));',
+    'CREATE TEMP TABLE avg_left_positive (k bigint, g bigint);',
+    'CREATE TEMP TABLE avg_right_positive (k bigint, id bigint, v numeric(1,1000), other numeric(1,1000));',
+    join_avg_extreme_cut('negative', 'empty', join_avg_extreme_sql[0]),
+    join_avg_extreme_cut('negative-wrong', 'empty', join_avg_extreme_sql[1]),
+    join_avg_extreme_cut('positive', 'empty', join_avg_extreme_sql[2]),
+    join_avg_extreme_cut('positive-wrong', 'empty', join_avg_extreme_sql[3]),
+    'BEGIN;',
+    "INSERT INTO avg_left_negative VALUES (1,7);",
+    "INSERT INTO avg_right_negative VALUES (1,1,'1e1000','-1e1000'),(1,2,0,0),(1,3,0,0);",
+    "INSERT INTO avg_left_positive VALUES (1,7);",
+    "INSERT INTO avg_right_positive VALUES (1,1,'1e-1000','-1e-1000'),(1,2,0,0);",
+    'COMMIT;',
+    join_avg_extreme_cut('negative', 'populated', join_avg_extreme_sql[0]),
+    join_avg_extreme_cut('negative-wrong', 'populated', join_avg_extreme_sql[1]),
+    join_avg_extreme_cut('positive', 'populated', join_avg_extreme_sql[2]),
+    join_avg_extreme_cut('positive-wrong', 'populated', join_avg_extreme_sql[3]),
+    'BEGIN;',
+    'DELETE FROM avg_left_negative; DELETE FROM avg_right_negative;',
+    'DELETE FROM avg_left_positive; DELETE FROM avg_right_positive;',
+    'COMMIT;',
+    join_avg_extreme_cut('negative', 'drained', join_avg_extreme_sql[0]),
+    join_avg_extreme_cut('negative-wrong', 'drained', join_avg_extreme_sql[1]),
+    join_avg_extreme_cut('positive', 'drained', join_avg_extreme_sql[2]),
+    join_avg_extreme_cut('positive-wrong', 'drained', join_avg_extreme_sql[3]),
+]
+join_avg_extreme_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+    input='\n'.join(join_avg_extreme_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+negative_avg = '3' * 1000
+positive_tie = '0.' + '0' * 999 + '1'
+negative_tie = '-0.' + '0' * 999 + '1'
+join_avg_extreme_expected = [
+    'negative|empty|', 'negative-wrong|empty|', 'positive|empty|', 'positive-wrong|empty|',
+    f'negative|populated|7:{negative_avg}@0', f'negative-wrong|populated|7:-{negative_avg}@0',
+    f'positive|populated|7:{positive_tie}@1000', f'positive-wrong|populated|7:{negative_tie}@1000',
+    'negative|drained|', 'negative-wrong|drained|', 'positive|drained|', 'positive-wrong|drained|',
+]
+join_avg_extreme_engine_expected = [
+    'negative|empty|', f'negative|populated|7:{negative_avg}@0', 'negative|drained|',
+    'positive|empty|', f'positive|populated|7:{positive_tie}@1000', 'positive|drained|',
+]
+join_avg_extreme_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'join_avg_incremental_postgres', '--', '--extreme'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if join_avg_extreme_pg != join_avg_extreme_expected or join_avg_extreme_engine != join_avg_extreme_engine_expected:
+    raise AssertionError(
+        f'joined extreme DECIMAL AVG mismatch: engine={join_avg_extreme_engine!r}, '
+        f'postgres={join_avg_extreme_pg!r}, expected={join_avg_extreme_expected!r}'
+    )
+print('PostgreSQL original-SQL joined DECIMAL AVG scales -1000/+1000, ties-away, wrong-argument controls and retractions passed')
+
 # BIGINT AVG finalization: small real AVG and weighted scale-boundary division.
 # The latter avoids expanding nearly a trillion identical input rows.
 avg_runtime_sql = """
