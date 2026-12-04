@@ -29,6 +29,160 @@ fn row(g: Option<i64>, v: Option<i64>) -> Row {
     )
     .unwrap()
 }
+
+#[test]
+fn bound_count_text_preserves_empty_null_and_group_support() {
+    use rock_algebra::{ReferenceLimits, Sources, evaluate};
+    use std::collections::BTreeMap;
+
+    let schema = Schema::new(vec![
+        Field {
+            id: FieldId(10),
+            name: "g".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: true,
+        },
+        Field {
+            id: FieldId(11),
+            name: "region".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: true,
+        },
+    ])
+    .unwrap();
+    let row = |g: Option<&str>, region: Option<&str>| {
+        Row::new(
+            &schema,
+            vec![
+                g.map_or(Value::Null, |v| Value::Text(v.into())),
+                region.map_or(Value::Null, |v| Value::Text(v.into())),
+            ],
+        )
+        .unwrap()
+    };
+    let count = bind(
+        "SELECT COUNT(region) AS n FROM t",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    let grouped = bind(
+        "SELECT g, COUNT(region) AS n FROM t GROUP BY g",
+        "t",
+        RelationId(1),
+        schema.clone(),
+    )
+    .unwrap();
+    assert_eq!(count.schema().fields()[0].data_type, LogicalType::BigInt);
+    assert_eq!(grouped.schema().fields()[1].data_type, LogicalType::BigInt);
+
+    let mut plan_limits = limits();
+    plan_limits.work = 20_000_000;
+    let mut count_engine = CountEngine::new(&count, plan_limits).unwrap();
+    let mut grouped_engine = CountEngine::new(&grouped, plan_limits).unwrap();
+    let mut observed_count = count_engine
+        .output()
+        .iter()
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    let mut observed_grouped = grouped_engine
+        .output()
+        .iter()
+        .cloned()
+        .collect::<BTreeMap<_, _>>();
+    let a = row(Some("A"), Some("x"));
+    let a_null = row(Some("A"), None);
+    let null_group = row(None, None);
+    let b = row(Some("B"), None);
+    let insertions = vec![(a, 2), (a_null, 1), (null_group, 3), (b, 1)];
+    let retractions = insertions
+        .iter()
+        .map(|(row, weight)| (row.clone(), -*weight))
+        .collect::<Vec<_>>();
+    let grouped_row = |group: Option<&str>, count| {
+        Row::new(
+            grouped.schema(),
+            vec![
+                group.map_or(Value::Null, |v| Value::Text(v.into())),
+                Value::BigInt(count),
+            ],
+        )
+        .unwrap()
+    };
+
+    let zero = Row::new(count.schema(), vec![Value::BigInt(0)]).unwrap();
+    assert_eq!(observed_count, BTreeMap::from([(zero, 1)]));
+    assert!(observed_grouped.is_empty());
+    let ref_limits = ReferenceLimits {
+        work: 1_000_000,
+        rows: 10_000,
+        bytes: 1_000_000,
+    };
+    let empty = Sources::from([(RelationId(1), vec![])]);
+    assert_eq!(
+        observed_count,
+        evaluate(&count, &empty, ref_limits).unwrap()
+    );
+    assert_eq!(
+        observed_grouped,
+        evaluate(&grouped, &empty, ref_limits).unwrap()
+    );
+
+    for (epoch, changes) in [&insertions, &retractions].into_iter().enumerate() {
+        accumulate(
+            &mut observed_count,
+            count_engine
+                .apply(Epoch(epoch as u64), RelationId(1), changes)
+                .unwrap(),
+        );
+        accumulate(
+            &mut observed_grouped,
+            grouped_engine
+                .apply(Epoch(epoch as u64), RelationId(1), changes)
+                .unwrap(),
+        );
+        let snapshot = if epoch == 0 {
+            insertions.clone()
+        } else {
+            vec![]
+        };
+        let inputs = Sources::from([(RelationId(1), snapshot)]);
+        assert_eq!(
+            observed_count,
+            evaluate(&count, &inputs, ref_limits).unwrap()
+        );
+        assert_eq!(
+            observed_grouped,
+            evaluate(&grouped, &inputs, ref_limits).unwrap()
+        );
+        let global_count = if epoch == 0 { 2 } else { 0 };
+        assert_eq!(
+            observed_count,
+            BTreeMap::from([(
+                Row::new(count.schema(), vec![Value::BigInt(global_count)]).unwrap(),
+                1,
+            )])
+        );
+        let expected_grouped = match epoch {
+            0 => BTreeMap::from([
+                (grouped_row(Some("A"), 2), 1),
+                (grouped_row(None, 0), 1),
+                (grouped_row(Some("B"), 0), 1),
+            ]),
+            _ => BTreeMap::new(),
+        };
+        assert_eq!(observed_grouped, expected_grouped);
+    }
+}
+
+fn accumulate(bag: &mut std::collections::BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
+    for (row, weight) in delta {
+        *bag.entry(row.clone()).or_default() += weight;
+    }
+    bag.retain(|_, weight| *weight != 0);
+}
+
 fn limits() -> Limits {
     Limits {
         input_rows: 16,

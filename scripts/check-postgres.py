@@ -436,6 +436,8 @@ count_queries = [
     'SELECT COUNT(amount) AS n FROM orders GROUP BY region',
     'SELECT region AS r, COUNT(*) AS n FROM orders WHERE amount > 0 GROUP BY region',
     'SELECT COUNT(other) AS n FROM orders',
+    'SELECT COUNT(region) AS n FROM orders',
+    'SELECT region AS r, COUNT(region) AS n FROM orders GROUP BY region',
 ]
 count_sql = ['CREATE TEMP TABLE orders (region text COLLATE "C", amount bigint, other bigint);']
 for cut in range(4):
@@ -451,12 +453,13 @@ for cut in range(4):
         count_sql.append('DELETE FROM orders;')
     for index, query in enumerate(count_queries):
         record = "'I' || n::text"
-        if index in (2, 4):
+        if index in (2, 4, 7):
             record = "(CASE WHEN r IS NULL THEN 'N' ELSE 'T' || r END) || '|' || 'I' || n::text"
         count_sql.append(
             f"SELECT '{cut}:{index}:' || COALESCE(string_agg(record, ',' ORDER BY record COLLATE \"C\"), '') "
             f"FROM (SELECT {record} AS record FROM ({query}) AS result_rows) AS encoded;"
         )
+count_sql.append("SELECT pg_typeof(COUNT(region))::text FROM orders;")
 count_postgres = subprocess.run(
     ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
     input='\n'.join(count_sql), text=True, capture_output=True, check=True, env=os.environ,
@@ -465,11 +468,19 @@ count_reference = subprocess.run(
     ['cargo', 'run', '--quiet', '--locked', '-p', 'rock-sql', '--example', 'count'],
     cwd=root, text=True, capture_output=True, check=True, env=os.environ,
 ).stdout.splitlines()
-if len(count_postgres) != 24 or count_reference != count_postgres:
+if len(count_postgres) != len(count_queries) * 4 + 1 or count_reference != count_postgres[:-1]:
     raise AssertionError(f'COUNT SQL/reference mismatch: reference={count_reference!r}, postgres={count_postgres!r}')
-if count_postgres[7].split(':', 2)[2] == count_postgres[11].split(':', 2)[2]:
+if count_postgres[-1] != 'bigint':
+    raise AssertionError(f'COUNT(text) result type was {count_postgres[-1]!r}, expected bigint')
+def count_bag(cut, query_index):
+    return count_postgres[cut * len(count_queries) + query_index].split(':', 2)[2]
+if count_bag(1, 1) == count_bag(1, 5):
     raise AssertionError('COUNT wrong-column negative control was not distinguishable')
-print('PostgreSQL original-SQL COUNT cuts and wrong-column control passed')
+if count_bag(1, 0) == count_bag(1, 6):
+    raise AssertionError('COUNT(text) and COUNT(*) negative control were not distinguishable')
+if 'N|I0' not in count_bag(1, 7):
+    raise AssertionError('COUNT(text) omitted the present all-NULL group')
+print('PostgreSQL original-SQL COUNT cuts, text result type, NULL group, and controls passed')
 
 # Compare the original SQL directly, without deriving it from the bound plan.
 join_observed = subprocess.run(
