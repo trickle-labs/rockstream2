@@ -282,15 +282,23 @@ fn source_admission_rejects_wrong_schema_negative_and_overflow() {
     }])
     .unwrap();
     let wrong = row(&other, vec![Value::BigInt(1)]);
+    let invalid_arity = EvaluationError::InvalidRow(RowError::Arity {
+        expected: 2,
+        actual: 1,
+    });
     assert_eq!(
         evaluate(
             &source,
-            &BTreeMap::from([(RelationId(7), vec![(wrong, 1)])])
+            &BTreeMap::from([(RelationId(7), vec![(wrong.clone(), 1)])])
         ),
-        Err(EvaluationError::InvalidRow(RowError::Arity {
-            expected: 2,
-            actual: 1
-        }))
+        Err(invalid_arity.clone())
+    );
+    assert_eq!(
+        evaluate(
+            &source,
+            &BTreeMap::from([(RelationId(7), vec![(wrong, 0)])])
+        ),
+        Err(invalid_arity)
     );
 }
 
