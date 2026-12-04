@@ -13,7 +13,6 @@ const GLOBAL: &str =
 const PROJECTED: &str =
     "SELECT SUM(r.amount) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g";
 const WRONG: &str = "SELECT l.g, SUM(r.other) AS total FROM left_items l JOIN right_items r ON l.k = r.k GROUP BY l.g";
-
 fn cuts() -> Vec<String> {
     let field = |id, name: &str, ty, nullable| Field {
         id: FieldId(id),
@@ -208,9 +207,133 @@ fn cuts() -> Vec<String> {
     }
     out
 }
+fn extreme_scale_cuts(scale: i16) -> Vec<String> {
+    let field = |id, name: &str, ty, nullable| Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type: ty,
+        nullable,
+    };
+    let ty = DecimalType::new(38, scale).unwrap();
+    let left = Schema::new(vec![
+        field(41, "k", LogicalType::BigInt, false),
+        field(42, "g", LogicalType::BigInt, false),
+    ])
+    .unwrap();
+    let right = Schema::new(vec![
+        field(43, "k", LogicalType::BigInt, false),
+        field(44, "amount", LogicalType::Decimal(ty), true),
+        field(45, "other", LogicalType::Decimal(ty), false),
+    ])
+    .unwrap();
+    let relations = [
+        Relation {
+            name: "left_items",
+            id: RelationId(41),
+            schema: &left,
+        },
+        Relation {
+            name: "right_items",
+            id: RelationId(42),
+            schema: &right,
+        },
+    ];
+    let plans = [GROUPED, GLOBAL].map(|sql| bind_join(sql, &relations).unwrap());
+    let limits = Limits {
+        input_rows: 16,
+        state_rows: 64,
+        output_rows: 16,
+        bytes: 10_000_000,
+        work: 1_000_000_000,
+    };
+    let mut engines: Vec<_> = plans
+        .iter()
+        .map(|plan| JoinCountEngine::new(plan, limits).unwrap())
+        .collect();
+    let mut bags = vec![BTreeMap::<Row, i64>::new(); 2];
+    let left_row = Row::new(&left, vec![Value::BigInt(1), Value::BigInt(9)]).unwrap();
+    let right_row = |amount| {
+        Row::new(
+            &right,
+            vec![
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(ty, amount).unwrap()),
+                Value::Decimal(Decimal::new(ty, 7).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let original = right_row(2);
+    let replacement = right_row(-3);
+    let updates = [
+        (vec![], vec![]),
+        (vec![(left_row.clone(), 1)], vec![(original.clone(), 1)]),
+        (
+            vec![],
+            vec![(original.clone(), -1), (replacement.clone(), 1)],
+        ),
+        (vec![(left_row, -1)], vec![(replacement, -1)]),
+    ];
+    fn add(bag: &mut BTreeMap<Row, i64>, delta: &[(Row, i64)]) {
+        for (row, weight) in delta {
+            *bag.entry(row.clone()).or_default() += weight;
+        }
+        bag.retain(|_, weight| *weight != 0);
+    }
+    fn render(bag: &BTreeMap<Row, i64>, grouped: bool, scale: i16) -> String {
+        let Some((row, weight)) = bag.iter().next() else {
+            return String::new();
+        };
+        assert_eq!(bag.len(), 1);
+        assert_eq!(*weight, 1);
+        let value = if grouped {
+            &row.values()[1]
+        } else {
+            &row.values()[0]
+        };
+        match value {
+            Value::Null => "NULL".into(),
+            Value::Numeric(n) => {
+                assert_eq!(n.scale(), scale);
+                let group = if grouped {
+                    let [Value::BigInt(g), _] = row.values() else {
+                        panic!("expected grouped SUM")
+                    };
+                    format!("{g}:")
+                } else {
+                    String::new()
+                };
+                format!("{}{}:{}", group, n.display_scale(), n)
+            }
+            _ => panic!("expected joined SUM"),
+        }
+    }
+    let mut out = Vec::new();
+    for (engine, bag) in engines.iter().zip(&mut bags) {
+        add(bag, engine.output());
+    }
+    for (cut, (ld, rd)) in updates.iter().enumerate() {
+        if cut > 0 {
+            for (engine, bag) in engines.iter_mut().zip(&mut bags) {
+                add(bag, engine.apply(Epoch((cut - 1) as u64), ld, rd).unwrap());
+            }
+        }
+        out.push(format!(
+            "extreme|{scale}|{cut}|grouped={}|global={}",
+            render(&bags[0], true, scale),
+            render(&bags[1], false, scale)
+        ));
+    }
+    out
+}
 fn main() {
     for line in cuts() {
         println!("{line}");
+    }
+    for scale in [-1000, 1000] {
+        for line in extreme_scale_cuts(scale) {
+            println!("{line}");
+        }
     }
 }
 #[cfg(test)]
@@ -238,5 +361,21 @@ mod tests {
                 "absent|grouped|"
             ]
         );
+    }
+
+    #[test]
+    fn extreme_scale_complete_cuts() {
+        use rock_core::{NumericInteger, scaled_numeric::ScaledNumeric};
+
+        for scale in [-1000, 1000] {
+            let lines = super::extreme_scale_cuts(scale);
+            assert_eq!(lines.len(), 4);
+            assert!(lines[0].ends_with("|grouped=|global=NULL"));
+            for (line, coefficient) in [(&lines[1], 2), (&lines[2], -3)] {
+                let value = ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap();
+                assert!(line.contains(&format!("grouped=9:{}:{}", value.display_scale(), value)));
+            }
+            assert!(lines[3].ends_with("|grouped=|global=NULL"));
+        }
     }
 }

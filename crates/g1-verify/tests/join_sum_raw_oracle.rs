@@ -1,8 +1,9 @@
 //! Independent literal expectations for wide direct join SUM and an existing SUM composition.
 use rock_algebra::{EvaluationError, Plan, ReferenceLimits, Sources, evaluate};
 use rock_core::{
-    Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
+    Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
+    scaled_numeric::ScaledNumeric,
 };
 use rock_engine::{Limits, SumEngine};
 use rock_sql::bind;
@@ -590,5 +591,124 @@ fn candidate_calibrated_work_and_byte_rejections_preserve_seed_and_retry() {
             .unwrap();
         assert_eq!(e.epoch(), clean.epoch());
         assert_eq!(e.output(), clean.output());
+    }
+}
+
+#[test]
+fn distinct_source_join_sum_preserves_extreme_scale_at_complete_cuts() {
+    for scale in [-1000, 1000] {
+        let ty = DecimalType::new(38, scale).unwrap();
+        let left = Schema::new(vec![
+            field(31, "k", LogicalType::BigInt, false),
+            field(32, "g", LogicalType::BigInt, false),
+        ])
+        .unwrap();
+        let right = Schema::new(vec![
+            field(33, "k", LogicalType::BigInt, false),
+            field(34, "amount", LogicalType::Decimal(ty), true),
+            field(35, "other", LogicalType::Decimal(ty), false),
+        ])
+        .unwrap();
+        let join = Plan::inner_join(
+            Plan::source(RelationId(31), left.clone()),
+            Plan::source(RelationId(32), right.clone()),
+            vec![(FieldId(31), FieldId(33))],
+        )
+        .unwrap();
+        let grouped = Plan::sum_decimal(
+            join.clone(),
+            vec![FieldId(32)],
+            FieldId(34),
+            FieldId(36),
+            "sum".into(),
+        )
+        .unwrap();
+        let global =
+            Plan::sum_decimal(join.clone(), vec![], FieldId(34), FieldId(37), "sum".into())
+                .unwrap();
+        let wrong = Plan::sum_decimal(
+            join,
+            vec![FieldId(32)],
+            FieldId(35),
+            FieldId(38),
+            "sum".into(),
+        )
+        .unwrap();
+        let left_row = Row::new(&left, vec![Value::BigInt(1), Value::BigInt(9)]).unwrap();
+        let right_row = |other, amount| {
+            Row::new(
+                &right,
+                vec![
+                    Value::BigInt(1),
+                    Value::Decimal(Decimal::new(ty, amount).unwrap()),
+                    Value::Decimal(Decimal::new(ty, other).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+        let n = |coefficient: i64| {
+            Value::Numeric(ScaledNumeric::new(NumericInteger::from(coefficient), scale).unwrap())
+        };
+        let cuts = [
+            (
+                vec![],
+                vec![],
+                BTreeMap::new(),
+                BTreeMap::from([(Row::new(global.schema(), vec![Value::Null]).unwrap(), 1)]),
+            ),
+            (
+                vec![(left_row.clone(), 1)],
+                vec![(right_row(7, 2), 1)],
+                BTreeMap::from([(
+                    Row::new(grouped.schema(), vec![Value::BigInt(9), n(2)]).unwrap(),
+                    1,
+                )]),
+                BTreeMap::from([(Row::new(global.schema(), vec![n(2)]).unwrap(), 1)]),
+            ),
+            (
+                vec![(left_row.clone(), 1)],
+                vec![(right_row(7, -3), 1)],
+                BTreeMap::from([(
+                    Row::new(grouped.schema(), vec![Value::BigInt(9), n(-3)]).unwrap(),
+                    1,
+                )]),
+                BTreeMap::from([(Row::new(global.schema(), vec![n(-3)]).unwrap(), 1)]),
+            ),
+            (
+                vec![],
+                vec![],
+                BTreeMap::new(),
+                BTreeMap::from([(Row::new(global.schema(), vec![Value::Null]).unwrap(), 1)]),
+            ),
+        ];
+        for (cut, (left_rows, right_rows, expected_grouped, expected_global)) in
+            cuts.into_iter().enumerate()
+        {
+            let sources =
+                Sources::from([(RelationId(31), left_rows), (RelationId(32), right_rows)]);
+            assert_eq!(
+                evaluate(&grouped, &sources, reference_limits()).unwrap(),
+                expected_grouped,
+                "scale={scale}, cut={cut}"
+            );
+            assert_eq!(
+                evaluate(&global, &sources, reference_limits()).unwrap(),
+                expected_global,
+                "scale={scale}, cut={cut}"
+            );
+            if cut == 1 {
+                assert_eq!(
+                    evaluate(&wrong, &sources, reference_limits()).unwrap(),
+                    BTreeMap::from([(
+                        Row::new(wrong.schema(), vec![Value::BigInt(9), n(7)]).unwrap(),
+                        1,
+                    )])
+                );
+                assert_ne!(
+                    evaluate(&wrong, &sources, reference_limits()).unwrap(),
+                    evaluate(&grouped, &sources, reference_limits()).unwrap()
+                );
+            }
+        }
     }
 }

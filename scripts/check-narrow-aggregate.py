@@ -9,6 +9,7 @@ SUM = 'SELECT g, SUM(v) AS total FROM items GROUP BY g'
 AVG = 'SELECT g, AVG(v) AS mean FROM items GROUP BY g'
 WRONG = 'SELECT g, SUM(g) AS total FROM items GROUP BY g'
 FILTER = 'SELECT g, SUM(v) AS total FROM items WHERE gate > 0 GROUP BY g'
+BOUNDARY = 'SELECT SUM(v) FROM narrow_values'
 # Row is (id, group, argument, gate); each list is one complete epoch.
 EPOCHS = [
     [((1,1,1,1),1),((2,1,2,1),1),((3,1,2,0),1),((4,1,None,1),1),
@@ -99,13 +100,15 @@ def main():
     print('weighted controls: SUM overflow beyond BIGINT; AVG=1; equal AVG 1.00010000000000000000 scale20 -> 1.0001000000000000 scale16',flush=True)
     cargo=['cargo','run','--quiet','--locked','--offline','-p','g1-verify','--example','narrow_aggregate_postgres']
     emitted_sql=subprocess.run(cargo+['--','--sql'],text=True,capture_output=True,check=True,env=os.environ).stdout.splitlines()
-    assert emitted_sql==[SUM,AVG,'SELECT SUM(v) FROM items','SELECT AVG(v) FROM items'], emitted_sql
+    assert emitted_sql==[SUM,AVG,'SELECT SUM(v) FROM items','SELECT AVG(v) FROM items',BOUNDARY], emitted_sql
     engine=subprocess.run(cargo,text=True,capture_output=True,check=True,env=os.environ).stdout.splitlines()
     expected_engine=[f'{ty}|{i}|{s}|{a}|{scalar}' for ty in ['smallint','integer'] for i,((s,a),scalar) in enumerate(zip(cuts,scalars))]
     m=2**63-1
     assert sum([m,1,-m])==sum([-m,m,1])==1
     assert 1+m>m and 1-m>=-(m+1)
     for ty in ['smallint','integer']:
+        max_value = 32767 if ty == 'smallint' else 2147483647
+        expected_engine.append(f'{ty}|boundary|{max_value * 2}|bigint')
         expected_engine.extend([
             f'{ty}|sum-order|1|1',
             f'{ty}|sum-overflow-retry|Overflow|1|{1-m}',
@@ -144,6 +147,34 @@ def main():
     ).stdout.splitlines()
     assert observed==weighted_expected,(observed,weighted_expected)
     print('PostgreSQL weighted NUMERIC controls match raw narrow-SUM results and final BIGINT overflow; they do not test native SUM over repeated rows')
+
+    boundary_sql=[]
+    boundary_expected=[]
+    boundary_wrong=[]
+    for ty in ['smallint','integer']:
+        max_value = 32767 if ty == 'smallint' else 2147483647
+        boundary_sql.extend([
+            f'CREATE TEMP TABLE narrow_values (id bigint, v {ty});',
+            f'INSERT INTO narrow_values VALUES (1,{max_value}),(2,{max_value});',
+            BOUNDARY + ';',
+            f"SELECT '{ty}|boundary-type|' || pg_typeof(SUM(v))::text FROM narrow_values;",
+            f"SELECT '{ty}|wrong-argument|' || SUM(id)::text FROM narrow_values;",
+            'DROP TABLE narrow_values;',
+        ])
+        boundary_expected.append(f'{ty}|boundary|{max_value * 2}|bigint')
+        boundary_wrong.append(f'{ty}|wrong-argument|3')
+    boundary_observed=subprocess.run(
+        ['psql','-X','-v','ON_ERROR_STOP=1','-q','-A','-t','-d','postgres'],
+        input='\n'.join(boundary_sql),text=True,capture_output=True,check=True,env=os.environ,
+    ).stdout.splitlines()
+    boundary_pg_expected=[]
+    for expected, wrong_control in zip(boundary_expected,boundary_wrong):
+        boundary_pg_expected.extend([expected.split('|')[2], f"{expected.split('|')[0]}|boundary-type|bigint", wrong_control])
+    assert boundary_observed == boundary_pg_expected, (boundary_observed,boundary_pg_expected)
+    assert all(wrong_control.split('|')[-1] != expected.split('|')[-2]
+               for expected, wrong_control in zip(boundary_expected, boundary_wrong))
+    assert all(line in engine for line in boundary_expected)
+    print('PostgreSQL original SUM(v) over materialized SMALLINT and INTEGER boundaries matches the SQL-bound engine value and BIGINT type; wrong argument differs')
 
     for ty in ['smallint','integer']:
         sql=[f'CREATE TEMP TABLE items (id bigint, g bigint, v {ty}, gate bigint);',checkpoint(0)]
