@@ -926,6 +926,65 @@ if (len(avg_decimal_pg) != 6 or avg_decimal_reference != avg_decimal_pg[:2] + av
     raise AssertionError(f'DECIMAL AVG SQL or wrong-column control failed: reference={avg_decimal_reference!r}, postgres={avg_decimal_pg!r}')
 print('PostgreSQL original-SQL DECIMAL AVG reference and incremental cuts, ties and wrong-column control passed')
 
+# Exercise PostgreSQL's DECIMAL AVG scale selection at both declared-scale limits.
+avg_decimal_extreme_sql = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_sql', '--', '--extreme-sql'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+if avg_decimal_extreme_sql != [
+    'SELECT AVG(v) AS mean FROM avg_negative_scale',
+    'SELECT AVG(v) AS mean FROM avg_positive_scale',
+]:
+    raise AssertionError(f'extreme DECIMAL AVG SQL changed: {avg_decimal_extreme_sql!r}')
+avg_decimal_extreme_engine = subprocess.run(
+    ['cargo', 'run', '--quiet', '--locked', '-p', 'g1-verify', '--example', 'avg_decimal_sql', '--', '--extreme'],
+    cwd=root, text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+avg_negative_digits = '3' * 1000
+avg_positive_tie = '0.' + '0' * 999 + '1'
+avg_negative_tie = '-0.' + '0' * 999 + '1'
+expected_avg_decimal_extreme_engine = [
+    'negative|empty|N', f'negative|populated|I{avg_negative_digits}@0',
+    'positive|empty|N', f'positive|populated|I{avg_positive_tie}@1000',
+]
+if avg_decimal_extreme_engine != expected_avg_decimal_extreme_engine:
+    raise AssertionError(
+        f'extreme DECIMAL AVG engine/raw mismatch: {avg_decimal_extreme_engine!r} != {expected_avg_decimal_extreme_engine!r}'
+    )
+def avg_decimal_extreme_cut(label, stage, query):
+    return (f"SELECT '{label}|{stage}|' || CASE WHEN mean IS NULL THEN 'N' "
+            f"ELSE 'I' || mean::text || '@' || scale(mean)::text END FROM ({query}) AS result(mean);")
+avg_decimal_extreme_wrong_sql = [
+    'SELECT AVG(other) AS mean FROM avg_negative_scale',
+    'SELECT AVG(other) AS mean FROM avg_positive_scale',
+]
+avg_decimal_extreme_commands = [
+    'CREATE TEMP TABLE avg_negative_scale (v numeric(1,-1000), other numeric(1,-1000));',
+    'CREATE TEMP TABLE avg_positive_scale (v numeric(1,1000), other numeric(1,1000));',
+    avg_decimal_extreme_cut('negative', 'empty', avg_decimal_extreme_sql[0]),
+    avg_decimal_extreme_cut('positive', 'empty', avg_decimal_extreme_sql[1]),
+    "INSERT INTO avg_negative_scale VALUES ('1e1000','-1e1000'), ('0','0'), ('0','0');",
+    "INSERT INTO avg_positive_scale VALUES ('1e-1000','-1e-1000'), ('0','0');",
+    avg_decimal_extreme_cut('negative', 'populated', avg_decimal_extreme_sql[0]),
+    avg_decimal_extreme_cut('negative', 'wrong', avg_decimal_extreme_wrong_sql[0]),
+    avg_decimal_extreme_cut('positive', 'populated', avg_decimal_extreme_sql[1]),
+    avg_decimal_extreme_cut('positive', 'wrong', avg_decimal_extreme_wrong_sql[1]),
+]
+avg_decimal_extreme_pg = subprocess.run(
+    ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
+    input='\n'.join(avg_decimal_extreme_commands), text=True, capture_output=True, check=True, env=os.environ,
+).stdout.splitlines()
+expected_avg_decimal_extreme_pg = [
+    'negative|empty|N', 'positive|empty|N',
+    f'negative|populated|I{avg_negative_digits}@0', f'negative|wrong|I-{avg_negative_digits}@0',
+    f'positive|populated|I{avg_positive_tie}@1000', f'positive|wrong|I{avg_negative_tie}@1000',
+]
+if avg_decimal_extreme_pg != expected_avg_decimal_extreme_pg:
+    raise AssertionError(
+        f'PostgreSQL extreme DECIMAL AVG scale/rounding mismatch: {avg_decimal_extreme_pg!r} != {expected_avg_decimal_extreme_pg!r}'
+    )
+print('PostgreSQL original-SQL DECIMAL AVG at scales -1000/+1000 matches raw scale/rounding expectations and wrong-argument controls')
+
 # The typed joined AVG reference is compared with original SQL, not a SQL
 # binder or runtime transcript. Weighted overflow cases remain separate.
 join_avg_grouped = 'SELECT l.g, AVG(r.v) AS a FROM avg_left l JOIN avg_right r ON l.k = r.k GROUP BY l.g'
