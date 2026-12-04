@@ -546,3 +546,258 @@ fn compact_count_sum_and_avg_slots_preserve_distinct_null_supports() {
         1
     );
 }
+
+#[test]
+fn union_role_shares_right_physical_source() {
+    let d = DecimalType::new(8, 0).unwrap();
+    let schema = Schema::new(vec![
+        field(1, LogicalType::BigInt),
+        field(2, LogicalType::Decimal(d)),
+    ])
+    .unwrap();
+    let role = || {
+        Plan::project(
+            Plan::source(RelationId(1), schema.clone()),
+            vec![
+                Projection {
+                    id: FieldId(11),
+                    name: "k".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(12),
+                    name: "v".into(),
+                    expr: Expr::Column(FieldId(2)),
+                },
+            ],
+        )
+        .unwrap()
+    };
+    let alias = Plan::project(
+        Plan::source(RelationId(1), schema.clone()),
+        vec![
+            Projection {
+                id: FieldId(21),
+                name: "k".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(22),
+                name: "v".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::union_all(role(), role()).unwrap(),
+        alias,
+        vec![(FieldId(11), FieldId(21))],
+    )
+    .unwrap();
+    let p = Plan::ordered_aggregates(
+        join,
+        vec![FieldId(11)],
+        vec![AggregateSlot::AvgDecimal {
+            field: FieldId(12),
+            id: FieldId(30),
+            name: "avg".into(),
+        }],
+    )
+    .unwrap();
+    let row = |v| {
+        Row::new(
+            &schema,
+            vec![
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(d, v).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let (a, b) = (row(1), row(3));
+    let mut e = JoinAvgEngine::new(&p, limits()).unwrap();
+    let mut bag = BTreeMap::new();
+    add(&mut bag, e.output());
+    add(
+        &mut bag,
+        e.apply_sources(
+            Epoch(0),
+            &[(RelationId(1), &vec![(a.clone(), 1), (b.clone(), 1)])],
+        )
+        .unwrap(),
+    );
+    assert_eq!(bag.len(), 1);
+    assert!(
+        matches!(bag.first_key_value().unwrap().0.values(), [Value::BigInt(1), Value::Numeric(v)] if v.to_string() == "2.0000000000000000" && v.scale() == 16)
+    );
+    let reference = evaluate_avg_representations(
+        &p,
+        &Sources::from([(RelationId(1), vec![(a.clone(), 1), (b.clone(), 1)])]),
+        refs(),
+    )
+    .unwrap();
+    let mut rendered = BTreeMap::new();
+    for (r, w) in reference {
+        rendered.insert(format!("{:?}", r.values()), w);
+    }
+    assert_eq!(
+        bag.iter()
+            .map(|(r, w)| (format!("{:?}", r.values()), *w))
+            .collect::<BTreeMap<_, _>>(),
+        rendered
+    );
+    add(
+        &mut bag,
+        e.apply_sources(Epoch(1), &[(RelationId(1), &vec![(b.clone(), -1)])])
+            .unwrap(),
+    );
+    assert_eq!(bag.len(), 1);
+    assert!(
+        matches!(bag.first_key_value().unwrap().0.values(), [Value::BigInt(1),Value::Numeric(v)] if v.to_string()=="1.00000000000000000000" && v.scale()==20)
+    );
+    let reference =
+        evaluate_avg_representations(&p, &Sources::from([(RelationId(1), vec![(a, 1)])]), refs())
+            .unwrap();
+    let mut rendered = BTreeMap::new();
+    for (r, w) in reference {
+        rendered.insert(format!("{:?}", r.values()), w);
+    }
+    assert_eq!(
+        bag.iter()
+            .map(|(r, w)| (format!("{:?}", r.values()), *w))
+            .collect::<BTreeMap<_, _>>(),
+        rendered
+    );
+}
+
+#[test]
+fn calibrated_union_avg_limits_retry_both_sources() {
+    let (p, s, r) = plan(false);
+    let d = DecimalType::new(8, 0).unwrap();
+    let left = |k| {
+        Row::new(
+            &s,
+            vec![
+                Value::BigInt(k),
+                Value::Decimal(Decimal::new(d, 1).unwrap()),
+            ],
+        )
+        .unwrap()
+    };
+    let right = |k| Row::new(&r, vec![Value::BigInt(k)]).unwrap();
+    let sl = vec![(left(1), 1)];
+    let sr = vec![(right(1), 1)];
+    let big_l: Vec<_> = (2..12).map(|k| (left(k), 1)).collect();
+    let big_r: Vec<_> = (2..12).map(|k| (right(k), 1)).collect();
+    for work in [true, false] {
+        let trial = |n| {
+            let mut lim = limits();
+            if work {
+                lim.work = n
+            } else {
+                lim.bytes = n
+            }
+            let Ok(mut e) = JoinAvgEngine::new(&p, lim) else {
+                return false;
+            };
+            e.apply_sources(Epoch(0), &[(RelationId(1), &sl), (RelationId(2), &sr)])
+                .is_ok()
+                && e.apply_sources(
+                    Epoch(1),
+                    &[(RelationId(1), &big_l), (RelationId(2), &big_r)],
+                )
+                .is_ok()
+        };
+        let (mut low, mut high) = (0, if work { 1_000_000_000 } else { 200_000_000 });
+        assert!(trial(high));
+        while low + 1 < high {
+            let m = low + (high - low) / 2;
+            if trial(m) { high = m } else { low = m }
+        }
+        let mut lim = limits();
+        if work {
+            lim.work = low
+        } else {
+            lim.bytes = low
+        }
+        let mut e = JoinAvgEngine::new(&p, lim).unwrap();
+        let mut clean = JoinAvgEngine::new(&p, lim).unwrap();
+        for engine in [&mut e, &mut clean] {
+            engine
+                .apply_sources(Epoch(0), &[(RelationId(1), &sl), (RelationId(2), &sr)])
+                .unwrap();
+        }
+        let before = e
+            .output()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            e.apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &big_l), (RelationId(2), &big_r)]
+            )
+            .err(),
+            Some(if work {
+                Error::WorkLimit
+            } else {
+                Error::ByteLimit
+            })
+        );
+        assert_eq!(e.epoch(), Epoch(1));
+        assert_eq!(
+            e.output()
+                .iter()
+                .map(|(r, w)| (r.to_owned(), w))
+                .collect::<Vec<_>>(),
+            before
+        );
+        let empty = vec![];
+        for key in [2, 11] {
+            assert_eq!(
+                e.apply_sources(
+                    Epoch(1),
+                    &[
+                        (RelationId(1), &vec![(left(key), -1)]),
+                        (RelationId(2), &empty)
+                    ]
+                )
+                .err(),
+                Some(Error::InvalidMultiplicity)
+            );
+            assert_eq!(
+                e.apply_sources(
+                    Epoch(1),
+                    &[
+                        (RelationId(1), &empty),
+                        (RelationId(2), &vec![(right(key), -1)])
+                    ]
+                )
+                .err(),
+                Some(Error::InvalidMultiplicity)
+            );
+        }
+        let rl = vec![(left(1), -1)];
+        let rr = vec![(right(1), -1)];
+        let actual = e
+            .apply_sources(Epoch(1), &[(RelationId(1), &rl), (RelationId(2), &rr)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        let expected = clean
+            .apply_sources(Epoch(1), &[(RelationId(1), &rl), (RelationId(2), &rr)])
+            .unwrap()
+            .iter()
+            .map(|(r, w)| (r.to_owned(), w))
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].1, -1);
+        eprintln!(
+            "{} failure bound={low}, success bound={high}; failure stage not determined",
+            if work { "work" } else { "byte" }
+        );
+    }
+}
