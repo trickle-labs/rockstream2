@@ -102,9 +102,49 @@ def main():
     assert emitted_sql==[SUM,AVG,'SELECT SUM(v) FROM items','SELECT AVG(v) FROM items'], emitted_sql
     engine=subprocess.run(cargo,text=True,capture_output=True,check=True,env=os.environ).stdout.splitlines()
     expected_engine=[f'{ty}|{i}|{s}|{a}|{scalar}' for ty in ['smallint','integer'] for i,((s,a),scalar) in enumerate(zip(cuts,scalars))]
+    m=2**63-1
+    assert sum([m,1,-m])==sum([-m,m,1])==1
+    assert 1+m>m and 1-m>=-(m+1)
+    for ty in ['smallint','integer']:
+        expected_engine.extend([
+            f'{ty}|sum-order|1|1',
+            f'{ty}|sum-overflow-retry|Overflow|1|{1-m}',
+        ])
     assert engine==expected_engine,(engine,expected_engine)
     print('SQL-bound narrow SUM/AVG engine matches independent raw cuts')
     if sys.argv[1:]==['--raw-only']: return
+
+    weighted_controls=[]
+    weighted_expected=[]
+    for ty in ['smallint','integer']:
+        def weighted(label, rows):
+            values=','.join(f'({v}::{ty},{w}::bigint)' for v,w in rows)
+            return f"SELECT '{ty}|{label}|' || SUM(v::numeric*w)::bigint::text FROM (VALUES {values}) AS t(v,w);"
+        weighted_controls.extend([
+            weighted('sum-order',[(1,m),(1,1),(-1,m)]),
+            weighted('sum-order-reverse',[(-1,m),(1,m),(1,1)]),
+            f'''DO $$ BEGIN
+              BEGIN
+                PERFORM SUM(v::numeric*w)::bigint FROM (VALUES (1::{ty},{m}::bigint),(1::{ty},1::bigint)) AS t(v,w);
+                RAISE EXCEPTION 'BIGINT SUM cast must overflow';
+              EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END;
+            END $$;''',
+            f"SELECT '{ty}|sum-overflow-cast|Overflow';",
+            weighted('sum-retry',[(1,1),(-1,m)]),
+        ])
+        weighted_expected.extend([
+            f'{ty}|sum-order|1',
+            f'{ty}|sum-order-reverse|1',
+            f'{ty}|sum-overflow-cast|Overflow',
+            f'{ty}|sum-retry|{1-m}',
+        ])
+    observed=subprocess.run(
+        ['psql','-X','-v','ON_ERROR_STOP=1','-q','-A','-t','-d','postgres'],
+        input='\n'.join(weighted_controls),text=True,capture_output=True,check=True,env=os.environ,
+    ).stdout.splitlines()
+    assert observed==weighted_expected,(observed,weighted_expected)
+    print('PostgreSQL weighted NUMERIC controls match raw narrow-SUM results and final BIGINT overflow; they do not test native SUM over repeated rows')
+
     for ty in ['smallint','integer']:
         sql=[f'CREATE TEMP TABLE items (id bigint, g bigint, v {ty}, gate bigint);',checkpoint(0)]
         for i,delta in enumerate(EPOCHS,1): sql.extend(['BEGIN;',*updates(delta),'COMMIT;',checkpoint(i)])
