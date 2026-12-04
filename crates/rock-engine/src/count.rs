@@ -517,7 +517,7 @@ impl<'a> CountEngine<'a> {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, rockstream_w1_ladder))]
     pub(super) fn test_scan_groups(&self) {
         use crate::w1_observe::{Control, control};
         match control() {
@@ -535,7 +535,20 @@ impl<'a> CountEngine<'a> {
                 }
             }
             Control::AggregateCopy => {
-                let groups: Vec<_> = self.groups.keys().cloned().collect();
+                // Copy every retained W1 group payload so the allocation bound detects a full-map clone.
+                let groups: Vec<_> = self
+                    .groups
+                    .iter()
+                    .map(|(key, group)| {
+                        (
+                            key.clone(),
+                            group.total,
+                            group.count,
+                            group.sum,
+                            group.charge,
+                        )
+                    })
+                    .collect();
                 let wide: Vec<_> = self.wide_groups.keys().cloned().collect();
                 let slots: Vec<_> = self
                     .slot_groups

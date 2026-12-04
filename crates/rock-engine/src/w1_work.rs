@@ -252,6 +252,20 @@ pub(super) fn check_ladder(plan: &Plan, customers: &Schema, orders: &Schema) {
             .zip(small)
             .all(|(m, r)| m.allocated > r.allocated + 8 * 1024 && !within_bounds(m, r))
     );
+    let aggregate_scan = replay(plan, customers, orders, 100, Control::AggregateScan);
+    assert!(
+        aggregate_scan
+            .into_iter()
+            .zip(small)
+            .all(|(m, r)| m.ops.visits > 40 && !within_bounds(m, r))
+    );
+    let aggregate_copy = replay(plan, customers, orders, 100, Control::AggregateCopy);
+    assert!(
+        aggregate_copy
+            .into_iter()
+            .zip(small)
+            .all(|(m, r)| m.allocated > r.allocated + 8 * 1024 && !within_bounds(m, r))
+    );
 }
 
 fn plan(customers: &Schema, orders: &Schema) -> Plan {
