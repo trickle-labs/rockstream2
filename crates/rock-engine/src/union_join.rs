@@ -319,6 +319,7 @@ impl<'a> join::JoinEngine<'a> {
         let plan_bytes = limits.bytes - budget.remaining_bytes;
         let plan_work = limits.work - budget.remaining_work;
         Ok(Self {
+            upstream: None,
             role_state: role_states,
             result_bytes: 0,
             plan,
@@ -542,6 +543,7 @@ impl<'a> join::JoinEngine<'a> {
                     roles: role_pending,
                     result_bytes: self.result_bytes,
                 },
+                upstream: None,
                 result: Vec::new(),
                 state_rows,
                 peak_rows: peak,
@@ -626,6 +628,7 @@ impl<'a> join::JoinEngine<'a> {
                 roles: role_pending,
                 result_bytes,
             },
+            upstream: None,
             result: result_changes,
             state_rows,
             peak_rows: peak,

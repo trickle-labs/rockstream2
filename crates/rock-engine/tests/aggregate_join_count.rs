@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use rock_algebra::{Expr, Plan, ReferenceLimits, Sources, evaluate};
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinCountEngine, JoinEngine, Limits};
 
@@ -32,6 +32,13 @@ fn apply(state: &mut BTreeMap<Row, i64>, changes: &[(Row, i64)]) {
 
 fn bag(changes: &[(Row, i64)]) -> BTreeMap<Row, i64> {
     changes.iter().cloned().collect()
+}
+
+fn one() -> Expr {
+    Expr::Literal {
+        value: Value::BigInt(1),
+        data_type: LogicalType::BigInt,
+    }
 }
 
 fn check_reference(
@@ -85,10 +92,7 @@ fn grouped_count_child_feeds_join_and_downstream_count_atomically() {
         Plan::count(left_source, vec![FieldId(1)], None, FieldId(10), "n".into()).unwrap();
     let right_source = Plan::source(RelationId(2), right_schema.clone());
     let join = Plan::inner_join(grouped, right_source, vec![(FieldId(10), FieldId(20))]).unwrap();
-    assert!(matches!(
-        JoinEngine::new(&join, limits),
-        Err(Error::UnsupportedPlan)
-    ));
+    assert!(JoinEngine::new(&join, limits).is_ok());
     let plan = Plan::count(join, vec![], None, FieldId(30), "total".into()).unwrap();
 
     let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
@@ -188,7 +192,7 @@ fn grouped_count_child_feeds_join_and_downstream_count_atomically() {
     apply(&mut right, &right1);
     let six = row(plan.schema(), &[6]);
     assert_eq!(observed, BTreeMap::from([(six.clone(), 1)]));
-    // Omitting ΔL⋈ΔR yields 2 for this simultaneous update; the exact bag is 6.
+    // Omitting ΔL⋈ΔR yields 4 for this simultaneous update; the exact bag is 6.
     check_reference(&plan, &observed, &left, &right);
 
     let max = i64::MAX;
@@ -283,6 +287,370 @@ fn grouped_count_child_can_feed_the_right_join_input() {
         &result,
         &BTreeMap::from([(row(&left_schema, &[2]), 3)]),
         &BTreeMap::from([(row(&right_schema, &[2]), 1), (row(&right_schema, &[1]), 2)]),
+    );
+}
+
+#[test]
+fn grouped_count_child_can_be_a_terminal_join_input() {
+    let left_schema = schema(&[(1, "group"), (2, "id")]);
+    let right_schema = schema(&[(20, "target"), (21, "marker")]);
+    let grouped = Plan::count(
+        Plan::source(RelationId(1), left_schema.clone()),
+        vec![FieldId(1)],
+        None,
+        FieldId(10),
+        "n".into(),
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        grouped,
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![(FieldId(10), FieldId(20))],
+    )
+    .unwrap();
+    let limits = Limits {
+        input_rows: 16,
+        state_rows: 64,
+        output_rows: 8,
+        bytes: 4_000_000,
+        work: 100_000_000,
+    };
+
+    let mut engine = JoinEngine::new(&join, limits).unwrap();
+    let mut observed = bag(engine.output());
+    let mut left = BTreeMap::new();
+    let mut right = BTreeMap::new();
+    assert!(observed.is_empty());
+    check_reference(&join, &observed, &left, &right);
+
+    let left0 = vec![(row(&left_schema, &[7, 11]), 2)];
+    let right0 = vec![(row(&right_schema, &[2, 9]), 1)];
+    let delta = engine
+        .apply_sources(
+            Epoch(0),
+            &[(RelationId(2), &right0), (RelationId(1), &left0)],
+        )
+        .unwrap()
+        .to_vec();
+    apply(&mut observed, &delta);
+    apply(&mut left, &left0);
+    apply(&mut right, &right0);
+    assert_eq!(
+        observed,
+        BTreeMap::from([(row(join.schema(), &[7, 2, 2, 9]), 1)])
+    );
+    check_reference(&join, &observed, &left, &right);
+
+    let left1 = vec![(row(&left_schema, &[7, 11]), -1)];
+    let right1 = vec![
+        (row(&right_schema, &[2, 9]), -1),
+        (row(&right_schema, &[1, 8]), 1),
+    ];
+    let delta = engine
+        .apply_sources(
+            Epoch(1),
+            &[(RelationId(2), &right1), (RelationId(1), &left1)],
+        )
+        .unwrap()
+        .to_vec();
+    apply(&mut observed, &delta);
+    apply(&mut left, &left1);
+    apply(&mut right, &right1);
+    assert_eq!(
+        observed,
+        BTreeMap::from([(row(join.schema(), &[7, 1, 1, 8]), 1)])
+    );
+    check_reference(&join, &observed, &left, &right);
+
+    let left2 = vec![(row(&left_schema, &[7, 11]), -1)];
+    let right2 = vec![(row(&right_schema, &[1, 8]), -1)];
+    let delta = engine
+        .apply_sources(
+            Epoch(2),
+            &[(RelationId(2), &right2), (RelationId(1), &left2)],
+        )
+        .unwrap()
+        .to_vec();
+    apply(&mut observed, &delta);
+    apply(&mut left, &left2);
+    apply(&mut right, &right2);
+    assert!(observed.is_empty());
+    check_reference(&join, &observed, &left, &right);
+}
+
+#[test]
+fn terminal_project_after_grouped_count_join_overflow_retries_atomically() {
+    let left_schema = schema(&[(1, "target"), (2, "value")]);
+    let right_schema = schema(&[(20, "group"), (21, "id")]);
+    let grouped = Plan::count(
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![FieldId(20)],
+        None,
+        FieldId(30),
+        "n".into(),
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), left_schema.clone()),
+        grouped,
+        vec![(FieldId(1), FieldId(30))],
+    )
+    .unwrap();
+    let plan = Plan::project(
+        join,
+        vec![
+            Projection {
+                id: FieldId(40),
+                name: "group".into(),
+                expr: Expr::Column(FieldId(20)),
+            },
+            Projection {
+                id: FieldId(41),
+                name: "value_plus_one".into(),
+                expr: Expr::Add(Box::new(Expr::Column(FieldId(2))), Box::new(one())),
+            },
+        ],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(
+        &plan,
+        Limits {
+            input_rows: 16,
+            state_rows: 64,
+            output_rows: 8,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let mut observed = bag(engine.output());
+    let mut left = BTreeMap::new();
+    let mut right = BTreeMap::new();
+    assert!(observed.is_empty());
+    check_reference(&plan, &observed, &left, &right);
+
+    let left0 = vec![(row(&left_schema, &[2, 10]), 1)];
+    let right0 = vec![(row(&right_schema, &[7, 11]), 2)];
+    let delta = engine
+        .apply_sources(
+            Epoch(0),
+            &[(RelationId(2), &right0), (RelationId(1), &left0)],
+        )
+        .unwrap()
+        .to_vec();
+    apply(&mut observed, &delta);
+    apply(&mut left, &left0);
+    apply(&mut right, &right0);
+    assert_eq!(
+        observed,
+        BTreeMap::from([(row(plan.schema(), &[7, 11]), 1)])
+    );
+    check_reference(&plan, &observed, &left, &right);
+
+    let left_bad = vec![
+        (row(&left_schema, &[2, 10]), -1),
+        (row(&left_schema, &[1, i64::MAX]), 1),
+    ];
+    let right1 = vec![(row(&right_schema, &[7, 11]), -1)];
+    assert_eq!(
+        engine.apply_sources(
+            Epoch(1),
+            &[(RelationId(2), &right1), (RelationId(1), &left_bad)],
+        ),
+        Err(Error::Overflow)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), &[(row(plan.schema(), &[7, 11]), 1)]);
+    assert_eq!(
+        observed,
+        BTreeMap::from([(row(plan.schema(), &[7, 11]), 1)])
+    );
+    check_reference(&plan, &observed, &left, &right);
+
+    let left_retry = vec![
+        (row(&left_schema, &[2, 10]), -1),
+        (row(&left_schema, &[1, 20]), 1),
+    ];
+    let delta = engine
+        .apply_sources(
+            Epoch(1),
+            &[(RelationId(2), &right1), (RelationId(1), &left_retry)],
+        )
+        .unwrap()
+        .to_vec();
+    apply(&mut observed, &delta);
+    apply(&mut left, &left_retry);
+    apply(&mut right, &right1);
+    assert_eq!(
+        observed,
+        BTreeMap::from([(row(plan.schema(), &[7, 21]), 1)])
+    );
+    check_reference(&plan, &observed, &left, &right);
+
+    let left2 = vec![(row(&left_schema, &[1, 20]), -1)];
+    let right2 = Vec::new();
+    let delta = engine
+        .apply_sources(
+            Epoch(2),
+            &[(RelationId(2), &right2), (RelationId(1), &left2)],
+        )
+        .unwrap()
+        .to_vec();
+    apply(&mut observed, &delta);
+    apply(&mut left, &left2);
+    apply(&mut right, &right2);
+    assert!(observed.is_empty());
+    check_reference(&plan, &observed, &left, &right);
+}
+
+#[test]
+fn terminal_join_bounds_physical_input_and_final_output_not_child_changes() {
+    let left_schema = schema(&[(1, "target"), (2, "marker")]);
+    let right_schema = schema(&[(20, "group"), (21, "id")]);
+    let grouped = Plan::count(
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![FieldId(20)],
+        None,
+        FieldId(30),
+        "n".into(),
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), left_schema.clone()),
+        grouped,
+        vec![(FieldId(1), FieldId(30))],
+    )
+    .unwrap();
+    let left_empty = Vec::new();
+    let right0 = vec![(row(&right_schema, &[7, 11]), 1)];
+    let right1 = vec![(row(&right_schema, &[7, 11]), 1)];
+
+    for limits in [
+        Limits {
+            input_rows: 1,
+            state_rows: 64,
+            output_rows: 2,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        },
+        Limits {
+            input_rows: 2,
+            state_rows: 64,
+            output_rows: 1,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        },
+    ] {
+        let mut engine = JoinEngine::new(&join, limits).unwrap();
+        let mut observed = bag(engine.output());
+        let left = BTreeMap::new();
+        let mut right = BTreeMap::new();
+        assert!(observed.is_empty());
+        check_reference(&join, &observed, &left, &right);
+
+        if limits.input_rows == 1 {
+            let too_many = vec![
+                (row(&right_schema, &[7, 11]), 1),
+                (row(&right_schema, &[7, 12]), 1),
+            ];
+            assert_eq!(
+                engine.apply_sources(
+                    Epoch(0),
+                    &[(RelationId(1), &left_empty), (RelationId(2), &too_many)],
+                ),
+                Err(Error::InputLimit)
+            );
+            assert_eq!(engine.epoch(), Epoch(0));
+            assert!(engine.output().is_empty());
+        }
+
+        let delta = engine
+            .apply_sources(
+                Epoch(0),
+                &[(RelationId(1), &left_empty), (RelationId(2), &right0)],
+            )
+            .unwrap()
+            .to_vec();
+        apply(&mut observed, &delta);
+        apply(&mut right, &right0);
+        assert!(observed.is_empty());
+        check_reference(&join, &observed, &left, &right);
+
+        let delta = engine
+            .apply_sources(
+                Epoch(1),
+                &[(RelationId(1), &left_empty), (RelationId(2), &right1)],
+            )
+            .unwrap()
+            .to_vec();
+        apply(&mut observed, &delta);
+        apply(&mut right, &right1);
+        assert!(observed.is_empty());
+        check_reference(&join, &observed, &left, &right);
+        assert_eq!(engine.epoch(), Epoch(2));
+    }
+}
+
+#[test]
+fn terminal_join_output_limit_failure_keeps_child_epoch_retryable() {
+    let left_schema = schema(&[(1, "target"), (2, "marker")]);
+    let right_schema = schema(&[(20, "group"), (21, "id")]);
+    let grouped = Plan::count(
+        Plan::source(RelationId(2), right_schema.clone()),
+        vec![FieldId(20)],
+        None,
+        FieldId(30),
+        "n".into(),
+    )
+    .unwrap();
+    let join = Plan::inner_join(
+        Plan::source(RelationId(1), left_schema.clone()),
+        grouped,
+        vec![(FieldId(1), FieldId(30))],
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(
+        &join,
+        Limits {
+            input_rows: 8,
+            state_rows: 32,
+            output_rows: 1,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let left_too_many = vec![
+        (row(&left_schema, &[2, 9]), 1),
+        (row(&left_schema, &[2, 10]), 1),
+    ];
+    let left_retry = vec![(row(&left_schema, &[2, 9]), 1)];
+    let right = vec![(row(&right_schema, &[7, 11]), 2)];
+
+    assert_eq!(
+        engine.apply_sources(
+            Epoch(0),
+            &[(RelationId(2), &right), (RelationId(1), &left_too_many)],
+        ),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(0));
+    assert!(engine.output().is_empty());
+
+    let delta = engine
+        .apply_sources(
+            Epoch(0),
+            &[(RelationId(2), &right), (RelationId(1), &left_retry)],
+        )
+        .unwrap()
+        .to_vec();
+    let expected = BTreeMap::from([(row(join.schema(), &[2, 9, 7, 2]), 1)]);
+    assert_eq!(bag(&delta), expected);
+    check_reference(
+        &join,
+        &expected,
+        &BTreeMap::from([(row(&left_schema, &[2, 9]), 1)]),
+        &BTreeMap::from([(row(&right_schema, &[7, 11]), 2)]),
     );
 }
 
