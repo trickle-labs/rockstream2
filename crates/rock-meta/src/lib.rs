@@ -345,11 +345,11 @@ impl Admission {
         changes.iter().try_fold(
             (self.primary_keys.len(), self.primary_key_bytes),
             |(mut count, mut bytes), change| {
-                if let Some(before) = self.primary_keys.get(&change.key) {
+                if let Some((stored_key, before)) = self.primary_keys.get_key_value(&change.key) {
                     count = count.checked_sub(1).ok_or(Error::ResourceLimit)?;
                     bytes = bytes
                         .checked_sub(
-                            primary_key_entry_bytes(&change.key, before)
+                            primary_key_entry_bytes(stored_key, before)
                                 .ok_or(Error::ResourceLimit)?,
                         )
                         .ok_or(Error::ResourceLimit)?;
@@ -433,6 +433,30 @@ mod tests {
         PrimaryKey::new(RELATION, row(1, value))
     }
 
+    fn pk_with_row_capacity(value: i64, capacity: usize) -> PrimaryKey {
+        let schema = Schema::new(vec![Field {
+            id: FieldId(1),
+            name: "v".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        }])
+        .unwrap();
+        let mut values = Vec::with_capacity(capacity);
+        values.push(Value::BigInt(value));
+        PrimaryKey::new(RELATION, Row::new(&schema, values).unwrap())
+    }
+
+    fn independently_counted_primary_key_bytes(keys: &BTreeMap<PrimaryKey, Row>) -> usize {
+        keys.iter()
+            .map(|(key, image)| {
+                size_of::<PrimaryKey>()
+                    + key.key.allocated_bytes().unwrap()
+                    + size_of::<Row>()
+                    + image.allocated_bytes().unwrap()
+            })
+            .sum()
+    }
+
     fn image(value: i64) -> Row {
         row(2, value)
     }
@@ -447,6 +471,21 @@ mod tests {
             digest: PayloadDigest([digest; 32]),
             changes,
         }
+    }
+
+    fn submit_change(
+        state: &mut Admission,
+        sequence: u64,
+        digest: u8,
+        key: PrimaryKey,
+        before: Option<Row>,
+        after: Option<Row>,
+    ) -> Result<Outcome, Error> {
+        state.submit(tx(
+            sequence,
+            digest,
+            vec![PkChange::new(key, before, after)],
+        ))
     }
 
     fn admission() -> Admission {
@@ -670,6 +709,224 @@ mod tests {
         );
         assert_eq!(state.primary_keys.len(), 1);
         assert_eq!(state.image(&first), Some(&image(1)));
+    }
+
+    #[test]
+    fn primary_key_replacements_and_deletion_account_retained_key_backing() {
+        let mut state = admission();
+        let small_key_bytes = pk_with_row_capacity(1, 1).key.allocated_bytes();
+        let large_key_bytes = pk_with_row_capacity(1, 8).key.allocated_bytes();
+        assert_ne!(small_key_bytes, large_key_bytes);
+
+        submit_change(
+            &mut state,
+            0,
+            1,
+            pk_with_row_capacity(1, 1),
+            None,
+            Some(image(10)),
+        )
+        .unwrap();
+        assert_eq!(
+            state.primary_key_bytes,
+            independently_counted_primary_key_bytes(&state.primary_keys)
+        );
+
+        for (sequence, capacity, before, after) in [(1, 8, 10, 20), (2, 1, 20, 30), (3, 8, 30, 40)]
+        {
+            submit_change(
+                &mut state,
+                sequence,
+                sequence as u8 + 1,
+                pk_with_row_capacity(1, capacity),
+                Some(image(before)),
+                Some(image(after)),
+            )
+            .unwrap();
+            assert_eq!(
+                state
+                    .primary_keys
+                    .keys()
+                    .next()
+                    .unwrap()
+                    .key
+                    .allocated_bytes(),
+                if capacity == 1 {
+                    small_key_bytes
+                } else {
+                    large_key_bytes
+                }
+            );
+            assert_eq!(
+                state.primary_key_bytes,
+                independently_counted_primary_key_bytes(&state.primary_keys)
+            );
+        }
+
+        submit_change(
+            &mut state,
+            4,
+            5,
+            pk_with_row_capacity(1, 1),
+            Some(image(40)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(state.primary_key_bytes, 0);
+        assert_eq!(
+            state.primary_key_bytes,
+            independently_counted_primary_key_bytes(&state.primary_keys)
+        );
+    }
+
+    #[test]
+    fn primary_key_byte_boundary_uses_retained_key_capacity_atomically() {
+        let small_key_bytes = pk_with_row_capacity(7, 1).key.allocated_bytes();
+        let large_key_bytes = pk_with_row_capacity(7, 8).key.allocated_bytes();
+        assert_ne!(small_key_bytes, large_key_bytes);
+
+        let before = image(10);
+        let after = image(20);
+        let unrelated_image = image(99);
+        let expected = BTreeMap::from([
+            (pk_with_row_capacity(7, 8), after.clone()),
+            (pk_with_row_capacity(99, 32), unrelated_image.clone()),
+        ]);
+        let exact_bytes = independently_counted_primary_key_bytes(&expected);
+        let mut old = BTreeMap::from([
+            (pk_with_row_capacity(7, 1), before.clone()),
+            (pk_with_row_capacity(99, 32), unrelated_image.clone()),
+        ]);
+        let old_bytes = independently_counted_primary_key_bytes(&old);
+        let incoming_entry_with_old_image = size_of::<PrimaryKey>()
+            + large_key_bytes.unwrap()
+            + size_of::<Row>()
+            + before.allocated_bytes().unwrap();
+        assert!(
+            old_bytes >= incoming_entry_with_old_image,
+            "old bytes {old_bytes}, incoming entry {incoming_entry_with_old_image}"
+        );
+        let incorrect_incoming_key_subtraction = old_bytes - incoming_entry_with_old_image
+            + (size_of::<PrimaryKey>()
+                + large_key_bytes.unwrap()
+                + size_of::<Row>()
+                + after.allocated_bytes().unwrap());
+        assert_ne!(incorrect_incoming_key_subtraction, exact_bytes);
+
+        let mut exact_limits = limits();
+        exact_limits.max_primary_key_bytes = exact_bytes;
+        let mut exact = Admission::new(exact_limits);
+        exact.register_generation(CLIENT, GENERATION).unwrap();
+        exact
+            .submit(tx(
+                0,
+                1,
+                vec![
+                    PkChange::new(pk_with_row_capacity(7, 1), None, Some(before.clone())),
+                    PkChange::new(
+                        pk_with_row_capacity(99, 32),
+                        None,
+                        Some(unrelated_image.clone()),
+                    ),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(
+            submit_change(
+                &mut exact,
+                1,
+                2,
+                pk_with_row_capacity(7, 8),
+                Some(before.clone()),
+                Some(after.clone()),
+            ),
+            Ok(Outcome::Accepted { position: Epoch(1) })
+        );
+        assert_eq!(exact.primary_key_bytes, exact_bytes);
+        assert_eq!(
+            exact.primary_key_bytes,
+            independently_counted_primary_key_bytes(&expected)
+        );
+        assert_eq!(
+            exact.primary_key_bytes,
+            independently_counted_primary_key_bytes(&exact.primary_keys)
+        );
+
+        let mut insufficient_limits = limits();
+        insufficient_limits.max_primary_key_bytes = exact_bytes - 1;
+        let mut insufficient = Admission::new(insufficient_limits);
+        insufficient
+            .register_generation(CLIENT, GENERATION)
+            .unwrap();
+        insufficient
+            .submit(tx(
+                0,
+                1,
+                vec![
+                    PkChange::new(pk_with_row_capacity(7, 1), None, Some(before.clone())),
+                    PkChange::new(
+                        pk_with_row_capacity(99, 32),
+                        None,
+                        Some(unrelated_image.clone()),
+                    ),
+                ],
+            ))
+            .unwrap();
+        old.clear();
+        old.insert(pk_with_row_capacity(7, 1), before.clone());
+        old.insert(pk_with_row_capacity(99, 32), unrelated_image.clone());
+        let old_head = insufficient.input_head();
+        let old_outcomes = insufficient.clients[&CLIENT]
+            .outcomes
+            .iter()
+            .map(|(sequence, recorded)| (*sequence, recorded.digest, recorded.outcome))
+            .collect::<Vec<_>>();
+        let old_outcome_count = insufficient.outcome_count;
+        let old_accounted_bytes = insufficient.primary_key_bytes;
+        assert_eq!(
+            submit_change(
+                &mut insufficient,
+                1,
+                2,
+                pk_with_row_capacity(7, 8),
+                Some(before.clone()),
+                Some(after),
+            ),
+            Err(Error::ResourceLimit)
+        );
+        assert_eq!(insufficient.input_head(), old_head);
+        assert_eq!(insufficient.primary_keys, old);
+        assert_eq!(
+            insufficient.clients[&CLIENT]
+                .outcomes
+                .iter()
+                .map(|(sequence, recorded)| (*sequence, recorded.digest, recorded.outcome))
+                .collect::<Vec<_>>(),
+            old_outcomes
+        );
+        assert_eq!(insufficient.outcome_count, old_outcome_count);
+        assert_eq!(insufficient.primary_key_bytes, old_accounted_bytes);
+        assert_eq!(
+            insufficient.primary_key_bytes,
+            independently_counted_primary_key_bytes(&insufficient.primary_keys)
+        );
+
+        assert_eq!(
+            submit_change(
+                &mut insufficient,
+                1,
+                3,
+                pk_with_row_capacity(7, 1),
+                Some(before),
+                Some(image(20)),
+            ),
+            Ok(Outcome::Accepted { position: Epoch(1) })
+        );
+        assert_eq!(insufficient.input_head(), Epoch(2));
+        assert_eq!(
+            insufficient.primary_key_bytes,
+            independently_counted_primary_key_bytes(&insufficient.primary_keys)
+        );
     }
 
     #[test]
