@@ -1,6 +1,6 @@
 # Rockstream 2: design for a cloud-native incremental database
 
-**Status:** Proposed architecture, updated 2026-11-27. **Implementation:** [G0 complete; G1 ongoing](docs/planning/implementation-plan.md#1-delivery-strategy). No production engine or qualified deployment profile. Scoped G0 observations do not establish later-gate guarantees.
+**Status:** Proposed architecture, updated 2026-11-27. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
 
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
@@ -38,7 +38,7 @@ G0 validates the existential physics in two parallel tracks and establishes the 
 | **G0.3** Core Protocol Model (Quint) | One concise Quint specification of publication atomicity with expected-parent CAS, ownership-generation fencing with idempotent operation outcomes, and GC pin/retire no-resurrection, each with a negative control | Falsify protocol races before coding metadata/GC |
 | **G0.4** Native Kernel Spike | Bounded acyclic scalar-epoch Arrow kernel over `W1-G` (plus donor disposition register from Rockstream v1) | Decide scoped native semantic/progress/logical-bound feasibility; physical runtime resource qualification remains mandatory before G2 preview qualification |
 
-Reader-lease, grace-window GC under live readers, separate-process reader, cross-AZ WAL and OpenRaft probes belong to the `G4.0` entry probe. [ADR 0011](docs/adr/0011-risk-reduction-before-implementation.md) records the bounded pre-implementation choices and fallback triggers; [ADR 0012](docs/adr/0012-staged-mechanism-adoption.md) records the staging. ADR 0013 refines the G2 storage rubric and G0.4 scope; ADR 0015 restages the G0.2 test. Preserve current inconclusive observations: only a new independently reviewed scoped verdict can unlock G1, and physical allocation gaps block G2 preview qualification, not the start of the work needed to close them. No performance number or risk is marked closed until real measurements exist.
+Reader-lease, grace-window GC under live readers, separate-process reader, cross-AZ WAL and OpenRaft probes belong to the `G4.0` entry probe. [ADR 0011](docs/adr/0011-risk-reduction-before-implementation.md) records the bounded pre-implementation choices and fallback triggers; [ADR 0012](docs/adr/0012-staged-mechanism-adoption.md) records the staging. ADR 0013 refines the G2 storage rubric and G0.4 scope; ADR 0015 restages the G0.2 test. The independently reviewed G0.4 verdict and integrated #148 baseline satisfied G1 entry prerequisites; the maintainer accepted G1 at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). Physical allocation gaps still block G2 preview qualification, not work to close them. No performance number or risk is marked closed until real measurements exist.
 
 ### Engineering principles
 
