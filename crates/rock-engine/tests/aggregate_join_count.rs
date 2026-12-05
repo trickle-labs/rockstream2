@@ -69,6 +69,380 @@ fn check_reference(
     assert_eq!(observed, &expected);
 }
 
+fn check_single_source_reference(
+    plan: &Plan,
+    observed: &BTreeMap<Row, i64>,
+    source: &BTreeMap<Row, i64>,
+) {
+    let expected = evaluate(
+        plan,
+        &Sources::from([(
+            RelationId(1),
+            source.iter().map(|(r, w)| (r.clone(), *w)).collect(),
+        )]),
+        ReferenceLimits {
+            work: 1_000_000,
+            rows: 10_000,
+            bytes: 1_000_000,
+        },
+    )
+    .unwrap();
+    assert_eq!(observed, &expected);
+}
+
+fn grouped_count_self_join(schema: &Schema, count_left: bool) -> Plan {
+    let source = Plan::source(RelationId(1), schema.clone());
+    let count = Plan::count(
+        source.clone(),
+        vec![FieldId(1)],
+        None,
+        FieldId(10),
+        "count".into(),
+    )
+    .unwrap();
+    let alias = Plan::project(
+        source,
+        vec![
+            Projection {
+                id: FieldId(20),
+                name: "alias_group".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(21),
+                name: "alias_value".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    if count_left {
+        Plan::inner_join(count, alias, vec![(FieldId(1), FieldId(20))]).unwrap()
+    } else {
+        Plan::inner_join(alias, count, vec![(FieldId(20), FieldId(1))]).unwrap()
+    }
+}
+
+#[test]
+fn grouped_count_self_join_terminal_outputs_and_retries_atomically() {
+    let source_schema = schema(&[(1, "group"), (2, "value")]);
+    let source_row = row(&source_schema, &[7, 9]);
+    let limits = Limits {
+        input_rows: 1,
+        state_rows: 64,
+        output_rows: 2,
+        bytes: 4_000_000,
+        work: 100_000_000,
+    };
+
+    for count_left in [true, false] {
+        let joined = grouped_count_self_join(&source_schema, count_left);
+        let plan = Plan::project(
+            joined,
+            vec![
+                Projection {
+                    id: FieldId(30),
+                    name: "group".into(),
+                    expr: Expr::Column(FieldId(1)),
+                },
+                Projection {
+                    id: FieldId(31),
+                    name: "count_plus_one".into(),
+                    expr: Expr::Add(Box::new(Expr::Column(FieldId(10))), Box::new(one())),
+                },
+            ],
+        )
+        .unwrap();
+        let mut engine = JoinEngine::new(&plan, limits).unwrap();
+        let mut observed = bag(engine.output());
+        let mut source = BTreeMap::new();
+        check_single_source_reference(&plan, &observed, &source);
+
+        let first = vec![(source_row.clone(), 1)];
+        let delta = if count_left {
+            engine
+                .apply_sources(Epoch(0), &[(RelationId(1), &first)])
+                .unwrap()
+        } else {
+            engine.apply_self(Epoch(0), &first).unwrap()
+        }
+        .to_vec();
+        apply(&mut observed, &delta);
+        apply(&mut source, &first);
+        assert_eq!(observed, BTreeMap::from([(row(plan.schema(), &[7, 2]), 1)]));
+        check_single_source_reference(&plan, &observed, &source);
+
+        let second = vec![(source_row.clone(), 1)];
+        let delta = if count_left {
+            engine
+                .apply_sources(Epoch(1), &[(RelationId(1), &second)])
+                .unwrap()
+        } else {
+            engine.apply_self(Epoch(1), &second).unwrap()
+        }
+        .to_vec();
+        assert_eq!(
+            bag(&delta),
+            BTreeMap::from([
+                (row(plan.schema(), &[7, 2]), -1),
+                (row(plan.schema(), &[7, 3]), 2),
+            ])
+        );
+        apply(&mut observed, &delta);
+        apply(&mut source, &second);
+        assert_eq!(observed, BTreeMap::from([(row(plan.schema(), &[7, 3]), 2)]));
+        check_single_source_reference(&plan, &observed, &source);
+
+        let invalid_retraction = vec![(source_row.clone(), -3)];
+        let previous_delta = engine.output().to_vec();
+        let invalid = if count_left {
+            engine.apply_sources(Epoch(2), &[(RelationId(1), &invalid_retraction)])
+        } else {
+            engine.apply_self(Epoch(2), &invalid_retraction)
+        };
+        assert_eq!(invalid, Err(Error::InvalidMultiplicity));
+        assert_eq!(engine.epoch(), Epoch(2));
+        assert_eq!(engine.output(), previous_delta.as_slice());
+        assert_eq!(observed, BTreeMap::from([(row(plan.schema(), &[7, 3]), 2)]));
+        check_single_source_reference(&plan, &observed, &source);
+
+        let bad = vec![(source_row.clone(), i64::MAX - 2)];
+        let previous_delta = engine.output().to_vec();
+        let overflow = if count_left {
+            engine.apply_sources(Epoch(2), &[(RelationId(1), &bad)])
+        } else {
+            engine.apply_self(Epoch(2), &bad)
+        };
+        assert_eq!(overflow, Err(Error::Overflow));
+        assert_eq!(engine.epoch(), Epoch(2));
+        assert_eq!(engine.output(), previous_delta.as_slice());
+        assert_eq!(observed, BTreeMap::from([(row(plan.schema(), &[7, 3]), 2)]));
+        check_single_source_reference(&plan, &observed, &source);
+
+        let retry = vec![(source_row.clone(), -1)];
+        let delta = if count_left {
+            engine
+                .apply_sources(Epoch(2), &[(RelationId(1), &retry)])
+                .unwrap()
+        } else {
+            engine.apply_self(Epoch(2), &retry).unwrap()
+        }
+        .to_vec();
+        assert_eq!(
+            bag(&delta),
+            BTreeMap::from([
+                (row(plan.schema(), &[7, 2]), 1),
+                (row(plan.schema(), &[7, 3]), -2),
+            ])
+        );
+        apply(&mut observed, &delta);
+        apply(&mut source, &retry);
+        assert_eq!(observed, BTreeMap::from([(row(plan.schema(), &[7, 2]), 1)]));
+        check_single_source_reference(&plan, &observed, &source);
+
+        let drain = vec![(source_row.clone(), -1)];
+        let delta = if count_left {
+            engine
+                .apply_sources(Epoch(3), &[(RelationId(1), &drain)])
+                .unwrap()
+        } else {
+            engine.apply_self(Epoch(3), &drain).unwrap()
+        }
+        .to_vec();
+        apply(&mut observed, &delta);
+        apply(&mut source, &drain);
+        assert!(observed.is_empty());
+        check_single_source_reference(&plan, &observed, &source);
+    }
+}
+
+#[test]
+fn grouped_count_self_join_can_feed_downstream_count() {
+    let source_schema = schema(&[(1, "group"), (2, "value")]);
+    let source_row = row(&source_schema, &[7, 9]);
+    let joined = grouped_count_self_join(&source_schema, true);
+    let plan = Plan::count(joined, vec![], None, FieldId(30), "rows".into()).unwrap();
+    let limits = Limits {
+        input_rows: 1,
+        state_rows: 64,
+        output_rows: 2,
+        bytes: 4_000_000,
+        work: 100_000_000,
+    };
+    let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
+    let mut observed = bag(engine.output());
+    let mut source = BTreeMap::new();
+    assert_eq!(observed, BTreeMap::from([(row(plan.schema(), &[0]), 1)]));
+    check_single_source_reference(&plan, &observed, &source);
+
+    for (epoch, weight, expected) in [(Epoch(0), 1, 1), (Epoch(1), 1, 2), (Epoch(2), -2, 0)] {
+        let changes = vec![(source_row.clone(), weight)];
+        let delta = if epoch == Epoch(1) {
+            engine
+                .apply_sources(epoch, &[(RelationId(1), &changes)])
+                .unwrap()
+        } else {
+            engine.apply_self(epoch, &changes).unwrap()
+        }
+        .to_vec();
+        apply(&mut observed, &delta);
+        apply(&mut source, &changes);
+        assert_eq!(
+            observed,
+            BTreeMap::from([(row(plan.schema(), &[expected]), 1)])
+        );
+        check_single_source_reference(&plan, &observed, &source);
+    }
+}
+
+#[test]
+fn grouped_count_self_join_private_changes_do_not_use_public_output_rows() {
+    let source_schema = schema(&[(1, "group"), (2, "value")]);
+    let source_row = row(&source_schema, &[7, 9]);
+    let plan = Plan::filter(
+        grouped_count_self_join(&source_schema, true),
+        Expr::Literal {
+            value: Value::Boolean(false),
+            data_type: LogicalType::Boolean,
+        },
+    )
+    .unwrap();
+    let mut engine = JoinEngine::new(
+        &plan,
+        Limits {
+            input_rows: 1,
+            state_rows: 64,
+            output_rows: 0,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let mut observed = bag(engine.output());
+    let mut source = BTreeMap::new();
+    check_single_source_reference(&plan, &observed, &source);
+
+    for (epoch, weight) in [(Epoch(0), 1), (Epoch(1), 1), (Epoch(2), -2)] {
+        let changes = vec![(source_row.clone(), weight)];
+        let delta = engine.apply_self(epoch, &changes).unwrap().to_vec();
+        assert!(delta.is_empty());
+        apply(&mut observed, &delta);
+        apply(&mut source, &changes);
+        assert!(observed.is_empty());
+        check_single_source_reference(&plan, &observed, &source);
+    }
+}
+
+#[test]
+fn grouped_count_self_join_public_output_limit_retries_atomically() {
+    let source_schema = schema(&[(1, "group"), (2, "value")]);
+    let source_row = row(&source_schema, &[7, 9]);
+    let plan = grouped_count_self_join(&source_schema, true);
+    let mut engine = JoinEngine::new(
+        &plan,
+        Limits {
+            input_rows: 1,
+            state_rows: 64,
+            output_rows: 1,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let mut observed = bag(engine.output());
+    let mut source = BTreeMap::new();
+    check_single_source_reference(&plan, &observed, &source);
+
+    let initial = vec![(source_row.clone(), 2)];
+    let delta = engine.apply_self(Epoch(0), &initial).unwrap().to_vec();
+    apply(&mut observed, &delta);
+    apply(&mut source, &initial);
+    assert_eq!(
+        observed,
+        BTreeMap::from([(row(plan.schema(), &[7, 2, 7, 9]), 2)])
+    );
+    check_single_source_reference(&plan, &observed, &source);
+
+    let too_many_results = vec![(source_row.clone(), 1)];
+    let previous_delta = engine.output().to_vec();
+    assert_eq!(
+        engine.apply_self(Epoch(1), &too_many_results),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), previous_delta.as_slice());
+    assert_eq!(
+        observed,
+        BTreeMap::from([(row(plan.schema(), &[7, 2, 7, 9]), 2)])
+    );
+    check_single_source_reference(&plan, &observed, &source);
+
+    let retry = vec![(source_row.clone(), -2)];
+    let delta = engine.apply_self(Epoch(1), &retry).unwrap().to_vec();
+    assert_eq!(
+        bag(&delta),
+        BTreeMap::from([(row(plan.schema(), &[7, 2, 7, 9]), -2)])
+    );
+    apply(&mut observed, &delta);
+    apply(&mut source, &retry);
+    assert!(observed.is_empty());
+    check_single_source_reference(&plan, &observed, &source);
+}
+
+#[test]
+fn grouped_count_self_join_downstream_limit_retries_the_whole_epoch() {
+    let source_schema = schema(&[(1, "group"), (2, "value")]);
+    let source_row = row(&source_schema, &[7, 9]);
+    let joined = grouped_count_self_join(&source_schema, true);
+    let plan = Plan::count(joined, vec![FieldId(1)], None, FieldId(30), "rows".into()).unwrap();
+    let mut engine = JoinCountEngine::new(
+        &plan,
+        Limits {
+            input_rows: 1,
+            state_rows: 64,
+            output_rows: 1,
+            bytes: 4_000_000,
+            work: 100_000_000,
+        },
+    )
+    .unwrap();
+    let mut observed = bag(engine.output());
+    let mut source = BTreeMap::new();
+    check_single_source_reference(&plan, &observed, &source);
+
+    let initial = vec![(source_row.clone(), 1)];
+    let delta = engine.apply_self(Epoch(0), &initial).unwrap().to_vec();
+    assert_eq!(
+        bag(&delta),
+        BTreeMap::from([(row(plan.schema(), &[7, 1]), 1)])
+    );
+    apply(&mut observed, &delta);
+    apply(&mut source, &initial);
+    check_single_source_reference(&plan, &observed, &source);
+
+    let over_limit = vec![(source_row.clone(), 1)];
+    let previous_delta = engine.output().to_vec();
+    assert_eq!(
+        engine.apply_self(Epoch(1), &over_limit),
+        Err(Error::OutputLimit)
+    );
+    assert_eq!(engine.epoch(), Epoch(1));
+    assert_eq!(engine.output(), previous_delta.as_slice());
+    assert_eq!(observed, BTreeMap::from([(row(plan.schema(), &[7, 1]), 1)]));
+    check_single_source_reference(&plan, &observed, &source);
+
+    let retry = vec![(source_row.clone(), -1)];
+    let delta = engine.apply_self(Epoch(1), &retry).unwrap().to_vec();
+    assert_eq!(
+        bag(&delta),
+        BTreeMap::from([(row(plan.schema(), &[7, 1]), -1)])
+    );
+    apply(&mut observed, &delta);
+    apply(&mut source, &retry);
+    assert!(observed.is_empty());
+    check_single_source_reference(&plan, &observed, &source);
+}
+
 #[test]
 fn grouped_count_child_feeds_join_and_downstream_count_atomically() {
     let left_schema = schema(&[(1, "group")]);

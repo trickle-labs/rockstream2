@@ -255,16 +255,21 @@ impl<'a> JoinCountEngine<'a> {
         epoch: Epoch,
         changes: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
-        if self.join.has_upstream() {
+        if self.join.has_upstream() && self.join.sources().0 != self.join.sources().1 {
             return Err(Error::UnsupportedPlan);
         }
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
-        let joined = self
-            .join
-            .prepare_self_for_reducer(epoch, changes, &mut budget)?;
+        let joined = if self.join.has_upstream() {
+            let source = self.join.sources().0;
+            self.join
+                .prepare_count_sources(epoch, &[(source, changes)], &mut budget, true)?
+        } else {
+            self.join
+                .prepare_self_for_reducer(epoch, changes, &mut budget)?
+        };
         self.finish_epoch(epoch, joined, &mut budget)
     }
     #[allow(clippy::ptr_arg)]
@@ -286,7 +291,7 @@ impl<'a> JoinCountEngine<'a> {
             .prepare_for_reducer(epoch, left, right, &mut budget)?;
         self.finish_epoch(epoch, joined, &mut budget)
     }
-    /// Apply one complete epoch, keyed by distinct physical source identity.
+    /// Apply one complete epoch with one batch per physical source.
     pub fn apply_sources(
         &mut self,
         epoch: Epoch,
