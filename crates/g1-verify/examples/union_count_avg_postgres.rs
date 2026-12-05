@@ -8,7 +8,7 @@ use rock_engine::{AvgRow, Error, JoinAvgEngine, Limits};
 use rock_sql::{Relation, bind_join};
 use std::collections::BTreeMap;
 const BASE: &str = "SELECT k, region, amount, other FROM s WHERE enabled UNION ALL SELECT k, region, amount, other FROM s WHERE k>1";
-fn queries(singleton: bool) -> Vec<String> {
+fn queries(singleton: bool, integer: bool) -> Vec<String> {
     let queries = vec![
  format!("SELECT u.region, COUNT(u.amount) AS n, AVG(u.amount) AS value FROM ({BASE}) u JOIN t ON u.k=t.k GROUP BY u.region"),
  format!("SELECT u.region, COUNT(u.other) AS n, AVG(u.other) AS value FROM ({BASE}) u JOIN t ON u.k=t.k GROUP BY u.region"),
@@ -16,16 +16,26 @@ fn queries(singleton: bool) -> Vec<String> {
  format!("SELECT u.region, COUNT(u.amount) AS n, AVG(u.amount) AS value FROM ({BASE}) u JOIN t ON u.k=t.alt GROUP BY u.region"),
 ];
     if singleton {
-        queries
+        return queries
             .into_iter()
             .map(|q: String| {
                 q.replace("COUNT(u.amount) AS n, ", "")
                     .replace("COUNT(u.other) AS n, ", "")
             })
-            .collect()
-    } else {
-        queries
+            .collect();
     }
+    let mut queries = queries;
+    if !integer {
+        let combined = format!(
+            "SELECT AVG(u.amount) AS value, COUNT(u.region + 1) AS n, SUM(u.amount) AS total FROM ({BASE}) u JOIN t ON u.k=t.k WHERE u.k > 1 GROUP BY u.region"
+        );
+        queries.extend([
+            combined.clone(),
+            combined.replace("WHERE u.k > 1", "WHERE u.k > 2"),
+            combined.replace("COUNT(u.region + 1) AS n", "COUNT(*) AS n"),
+        ]);
+    }
+    queries
 }
 fn sources(p: &Plan, out: &mut Vec<RelationId>) {
     match p.node() {
@@ -68,6 +78,18 @@ fn render(values: &[Value], w: i64) -> String {
         None => format!("{region}:{avg}"),
     }
 }
+fn render_combined(values: &[Value], w: i64) -> String {
+    assert_eq!(w, 1);
+    let [avg, Value::BigInt(count), Value::Numeric(total)] = values else {
+        panic!("unexpected combined aggregate output")
+    };
+    let (avg, avg_scale) = match avg {
+        Value::Null => ("NULL".to_owned(), "NA".to_owned()),
+        Value::Numeric(value) => (value.to_string(), value.scale().to_string()),
+        _ => panic!("unexpected AVG output"),
+    };
+    format!("{avg}:{avg_scale}:{count}:{total}:{}", total.scale())
+}
 fn cuts(singleton: bool, integer: bool) -> Vec<String> {
     let d = DecimalType::new(8, 2).unwrap();
     let f = |id, name: &str, t| Field {
@@ -106,7 +128,7 @@ fn cuts(singleton: bool, integer: bool) -> Vec<String> {
             schema: &t,
         },
     ];
-    let qs = queries(singleton);
+    let qs = queries(singleton, integer);
     let plans: Vec<_> = qs.iter().map(|q| bind_join(q, &rel).unwrap()).collect();
     for p in &plans {
         let mut ids = Vec::new();
@@ -241,6 +263,42 @@ fn cuts(singleton: bool, integer: bool) -> Vec<String> {
                         .collect::<Vec<_>>(),
                     before
                 );
+                if engines.len() > 4 {
+                    let before = engines[4]
+                        .output()
+                        .iter()
+                        .map(|(r, w)| (r.to_owned(), w))
+                        .collect::<Vec<_>>();
+                    let absent = vec![(left(99, Some(99), true, Some(100), 900), -1)];
+                    assert_eq!(
+                        engines[4]
+                            .apply_sources(
+                                Epoch(2),
+                                &[(RelationId(1), &absent), (RelationId(2), &empty)]
+                            )
+                            .err(),
+                        Some(Error::InvalidMultiplicity)
+                    );
+                    let overflowing = vec![(left(2, Some(i64::MAX), true, Some(100), 900), 1)];
+                    assert_eq!(
+                        engines[4]
+                            .apply_sources(
+                                Epoch(2),
+                                &[(RelationId(1), &overflowing), (RelationId(2), &empty)]
+                            )
+                            .err(),
+                        Some(Error::Overflow)
+                    );
+                    assert_eq!(engines[4].epoch(), Epoch(2));
+                    assert_eq!(
+                        engines[4]
+                            .output()
+                            .iter()
+                            .map(|(r, w)| (r.to_owned(), w))
+                            .collect::<Vec<_>>(),
+                        before
+                    );
+                }
             }
             add(&mut sb, ls);
             add(&mut tb, rs);
@@ -272,12 +330,24 @@ fn cuts(singleton: bool, integer: bool) -> Vec<String> {
         for (i, p) in plans.iter().enumerate() {
             let a = bags[i]
                 .iter()
-                .map(|(r, w)| render(r.values(), *w))
+                .map(|(r, w)| {
+                    if i >= 4 {
+                        render_combined(r.values(), *w)
+                    } else {
+                        render(r.values(), *w)
+                    }
+                })
                 .collect::<Vec<_>>();
             let b = evaluate_avg_representations(p, &src, refs)
                 .unwrap()
                 .iter()
-                .map(|(r, w)| render(r.values(), *w))
+                .map(|(r, w)| {
+                    if i >= 4 {
+                        render_combined(r.values(), *w)
+                    } else {
+                        render(r.values(), *w)
+                    }
+                })
                 .collect::<Vec<_>>();
             assert_eq!(a, b, "query={i} cut={cut}");
             parts.push(a.join(","));
@@ -291,7 +361,7 @@ fn main() {
     let singleton = args.iter().any(|arg| arg == "--singleton");
     let integer = args.iter().any(|arg| arg == "--integer");
     if args.iter().any(|arg| arg == "--sql") {
-        for q in queries(singleton) {
+        for q in queries(singleton, integer) {
             println!("{q}")
         }
     } else {
@@ -307,11 +377,11 @@ mod tests {
         assert_eq!(
             super::cuts(false, false),
             [
-                "0||||",
-                "1|10:2:1.00000000000000000000:20,20:1:3.0000000000000000:16|10:2:9.0000000000000000:16,20:3:7.6666666666666667:16|10:2:1.00000000000000000000:20,20:0:NULL:NA|10:2:1.00000000000000000000:20",
-                "2|10:2:1.00000000000000000000:20,20:1:3.0000000000000000:16|10:2:9.0000000000000000:16,20:3:7.6666666666666667:16|10:2:1.00000000000000000000:20,20:0:NULL:NA|10:2:1.00000000000000000000:20",
-                "3|NULL:2:-1.00000000000000000000:20,10:2:2.0000000000000000:16|NULL:2:2.0000000000000000:16,10:2:9.0000000000000000:16|NULL:2:-1.00000000000000000000:20,10:2:2.0000000000000000:16|NULL:2:-1.00000000000000000000:20",
-                "4||||"
+                "0|||||||",
+                "1|10:2:1.00000000000000000000:20,20:1:3.0000000000000000:16|10:2:9.0000000000000000:16,20:3:7.6666666666666667:16|10:2:1.00000000000000000000:20,20:0:NULL:NA|10:2:1.00000000000000000000:20|3.0000000000000000:16:3:3.00:2||3.0000000000000000:16:3:3.00:2",
+                "2|10:2:1.00000000000000000000:20,20:1:3.0000000000000000:16|10:2:9.0000000000000000:16,20:3:7.6666666666666667:16|10:2:1.00000000000000000000:20,20:0:NULL:NA|10:2:1.00000000000000000000:20|3.0000000000000000:16:3:3.00:2||3.0000000000000000:16:3:3.00:2",
+                "3|NULL:2:-1.00000000000000000000:20,10:2:2.0000000000000000:16|NULL:2:2.0000000000000000:16,10:2:9.0000000000000000:16|NULL:2:-1.00000000000000000000:20,10:2:2.0000000000000000:16|NULL:2:-1.00000000000000000000:20|-1.00000000000000000000:20:0:-2.00:2|-1.00000000000000000000:20:0:-2.00:2|-1.00000000000000000000:20:2:-2.00:2",
+                "4|||||||"
             ]
         );
     }
@@ -330,7 +400,11 @@ mod tests {
     }
     #[test]
     fn integer_representation_cuts_match_raw_decimal_fixture() {
-        assert_eq!(super::cuts(false, true), super::cuts(false, false));
+        let decimal = super::cuts(false, false)
+            .into_iter()
+            .map(|line| line.split('|').take(5).collect::<Vec<_>>().join("|"))
+            .collect::<Vec<_>>();
+        assert_eq!(super::cuts(false, true), decimal);
     }
     #[test]
     fn singleton_integer_matches_independent_common_cuts() {
