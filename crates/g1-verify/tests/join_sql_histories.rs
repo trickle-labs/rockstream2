@@ -1,23 +1,24 @@
-//! P1.5: generated complete two-source cuts, with independent raw bags.
+//! P1.5: generated SQL-bound plain-join cuts, with independent raw bags.
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestError, TestRunner};
 use rock_algebra::{Plan, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinEngine, Limits};
+use rock_sql::{Relation, bind_join};
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
 type Key = (Option<u8>, u8);
 type Snapshot = Vec<(Option<u8>, u8, u8)>;
 type Bag = BTreeMap<Key, i64>;
-type ResultBag = BTreeMap<(Key, Key), i64>;
+type ResultBag = BTreeMap<(u8, u8), i64>;
 type History = Vec<(Snapshot, Snapshot, bool)>;
 
 fn schema(id: u64) -> Schema {
     Schema::new(vec![
         Field {
             id: FieldId(id),
-            name: "key".into(),
+            name: "id".into(),
             data_type: LogicalType::BigInt,
             nullable: true,
         },
@@ -40,19 +41,11 @@ fn row(s: &Schema, (key, value): Key) -> Row {
     )
     .unwrap()
 }
-fn raw(row: &Row) -> (Key, Key) {
-    let [a, Value::BigInt(b), c, Value::BigInt(d)] = row.values() else {
+fn raw(row: &Row) -> (u8, u8) {
+    let [Value::BigInt(a), Value::BigInt(b)] = row.values() else {
         panic!("unexpected joined row")
     };
-    let key = |v: &Value| match v {
-        Value::Null => None,
-        Value::BigInt(n) => Some(u8::try_from(*n).unwrap()),
-        _ => panic!("unexpected key"),
-    };
-    (
-        (key(a), u8::try_from(*b).unwrap()),
-        (key(c), u8::try_from(*d).unwrap()),
-    )
+    (u8::try_from(*a).unwrap(), u8::try_from(*b).unwrap())
 }
 fn snapshot(rows: &Snapshot) -> Bag {
     let mut result = Bag::new();
@@ -78,11 +71,32 @@ fn expected(left: &Bag, right: &Bag) -> ResultBag {
     for (&l, &a) in left {
         for (&r, &b) in right {
             if l.0.is_some() && l.0 == r.0 {
-                output.insert((l, r), a * b);
+                *output.entry((l.1, r.1)).or_default() += a * b;
             }
         }
     }
+    output.retain(|_, count| *count != 0);
     output
+}
+
+fn bound_plan(lschema: &Schema, rschema: &Schema) -> Plan {
+    let relations = [
+        Relation {
+            name: "lefts",
+            id: RelationId(1),
+            schema: lschema,
+        },
+        Relation {
+            name: "rights",
+            id: RelationId(2),
+            schema: rschema,
+        },
+    ];
+    bind_join(
+        "SELECT l.value, r.value FROM lefts l JOIN rights r ON l.id = r.id",
+        &relations,
+    )
+    .unwrap()
 }
 fn add(into: &mut ResultBag, from: &ResultBag, sign: i64) {
     for (key, count) in from {
@@ -168,12 +182,7 @@ fn config(seed: u64) -> Config {
 fn run(history: &History, omit_cross: bool) -> Result<(), TestCaseError> {
     let lschema = schema(1);
     let rschema = schema(3);
-    let plan = Plan::inner_join(
-        Plan::source(RelationId(1), lschema.clone()),
-        Plan::source(RelationId(2), rschema.clone()),
-        vec![(FieldId(1), FieldId(3))],
-    )
-    .unwrap();
+    let plan = bound_plan(&lschema, &rschema);
     let mut engine = JoinEngine::new(
         &plan,
         Limits {
@@ -283,12 +292,7 @@ fn production_cross_term_mutant_counterexample_replays() {
 fn split_reversed_transaction_fragments_match_consolidated_epoch() {
     let lschema = schema(1);
     let rschema = schema(3);
-    let plan = Plan::inner_join(
-        Plan::source(RelationId(1), lschema.clone()),
-        Plan::source(RelationId(2), rschema.clone()),
-        vec![(FieldId(1), FieldId(3))],
-    )
-    .unwrap();
+    let plan = bound_plan(&lschema, &rschema);
     let make_engine = || {
         JoinEngine::new(
             &plan,
