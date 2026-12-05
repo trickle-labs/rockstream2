@@ -45,10 +45,21 @@ pub(crate) async fn run(
     fault: &MetadataFault,
     metrics: &HttpMetrics,
 ) -> Result<(), Box<dyn StdError>> {
+    let result = run_inner(store, fault, metrics).await;
+    metrics.report(result.is_ok());
+    result
+}
+
+async fn run_inner(
+    store: Arc<dyn ObjectStore>,
+    fault: &MetadataFault,
+    metrics: &HttpMetrics,
+) -> Result<(), Box<dyn StdError>> {
     duplicate_create(store.as_ref()).await?;
     serialized::run(store.clone(), metrics).await?;
+    // Run the isolated response-loss controls before freshness can stop the suite.
+    metadata_response_loss::run(store.clone(), fault, metrics).await?;
     freshness::run(store.as_ref()).await?;
-    metadata_response_loss::run(store, fault, metrics).await?;
 
     let [get, head, list, put, delete, copy, block, blocklist, other] = metrics.class_snapshot();
     if [head, list, delete, copy, block, blocklist, other]

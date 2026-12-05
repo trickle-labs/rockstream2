@@ -94,11 +94,8 @@ impl MetadataFault {
         }
         let name = format!("rockstream-g02-{id}");
         Ok(Self {
-            host: format!(
-                "rockstreamg02{}.blob.core.windows.net",
-                &id.simple().to_string()[..11]
-            ),
-            prefix: format!("/{name}/{name}"),
+            host: format!("{}.blob.core.windows.net", crate::azure_target::ACCOUNT),
+            prefix: format!("/{}/{name}", crate::azure_target::CONTAINER),
             state: Mutex::new(State::Idle),
         })
     }
@@ -329,7 +326,7 @@ mod tests {
     use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
 
     const RUN: &str = "05ee9f39-ef2b-4a88-b75c-942a5c8a84f6";
-    const ACCOUNT: &str = "rockstreamg0205ee9f39ef2";
+    const ACCOUNT: &str = crate::azure_target::ACCOUNT;
     const TOKEN_SIG: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
     #[derive(Default)]
@@ -363,12 +360,9 @@ mod tests {
     impl HttpService for FakeConnector {
         async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
             let name = format!("rockstream-g02-{RUN}");
-            let prefix = format!("/{name}/{name}/");
+            let prefix = format!("/{}/{name}/", crate::azure_target::CONTAINER);
             let uri = request.uri();
-            assert_eq!(
-                uri.host(),
-                Some("rockstreamg0205ee9f39ef2.blob.core.windows.net")
-            );
+            assert_eq!(uri.host(), Some("grovetest3.blob.core.windows.net"));
             assert_eq!(uri.scheme_str(), Some("https"));
             let key = uri.path().strip_prefix(&prefix).unwrap();
             let key = key
@@ -608,7 +602,7 @@ mod tests {
                 .env("ROCKSTREAM_G02_AZURE_AUTH", "delegation-sas")
                 .env("ROCKSTREAM_G02_RUN_ID", RUN)
                 .env("AZURE_STORAGE_ACCOUNT", ACCOUNT)
-                .env("AZURE_STORAGE_CONTAINER", format!("rockstream-g02-{RUN}"))
+                .env("AZURE_STORAGE_CONTAINER", crate::azure_target::CONTAINER)
                 .env("ROCKSTREAM_G02_AZURE_SAS_FILE", secret)
                 .env("ROCKSTREAM_G02_JOURNAL_DIR", &journal)
                 .env("ROCKSTREAM_G02_WORKER_MAX_ATTEMPTS", if kind == "suite" { "75" } else { "14" })
@@ -646,6 +640,9 @@ mod tests {
                 assert_eq!(stdout.matches("AZURE-METADATA-LOSS case=").count(), 2);
                 assert_eq!(evidence.matches("\"status\":null").count(), 2);
                 assert_eq!(evidence.matches("\"event\":\"dispatch\"").count(), 8);
+            } else if kind == "ignored-create" {
+                assert!(stdout.contains("HTTP_SYNTHETIC_AGGREGATE outcome=fail attempts=2"));
+                assert_eq!(stdout.matches("HTTP_CLASS class=").count(), 9);
             } else if kind == "suite" {
                 assert_eq!(stdout.matches("FRESHNESS_SAMPLE round=").count(), 8);
                 assert_eq!(stdout.matches("AZURE-METADATA-LOSS case=").count(), 2);

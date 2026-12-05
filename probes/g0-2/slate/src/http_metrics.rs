@@ -34,20 +34,21 @@ pub const LAYOUT_SCOPES: [&str; 4] = ["pure-history", "hybrid", "copy-control", 
 #[derive(Debug)]
 struct LayoutCounters {
     container: String,
+    run_prefix: String,
     classes: [[ClassCounters; CLASS_NAMES.len()]; LAYOUT_SCOPES.len()],
     copied_bytes: [AtomicU64; LAYOUT_SCOPES.len()],
 }
 
 impl LayoutCounters {
-    fn strip_container<'a>(&self, value: &'a str) -> &'a str {
+    fn strip_run_prefix<'a>(&self, value: &'a str) -> &'a str {
         value
-            .strip_prefix(&self.container)
+            .strip_prefix(&self.run_prefix)
             .and_then(|suffix| suffix.strip_prefix('/'))
             .unwrap_or_default()
     }
 
     fn key_scope(&self, key: &str) -> usize {
-        let key = self.strip_container(key);
+        let key = self.strip_run_prefix(key);
         if key.starts_with("layout-comparison/pure-history/") {
             0
         } else if key.starts_with("layout-comparison/hybrid/") {
@@ -61,8 +62,14 @@ impl LayoutCounters {
 
     fn scope(&self, request: &HttpRequest, class: usize) -> usize {
         let path = request.uri().path().strip_prefix('/').unwrap_or_default();
+        if let Some(key) = path
+            .strip_prefix(&self.container)
+            .and_then(|suffix| suffix.strip_prefix('/'))
+        {
+            return self.key_scope(key);
+        }
         if path != self.container {
-            return self.key_scope(self.strip_container(path));
+            return 3;
         }
         if CLASS_NAMES[class] == "list" {
             if let Ok(url) = Url::parse(&request.uri().to_string()) {
@@ -249,10 +256,11 @@ fn add(counter: &AtomicU64, value: u64) {
 }
 
 impl HttpMetrics {
-    pub(crate) fn for_azure_layout(container: String) -> Self {
+    pub(crate) fn for_azure_layout(container: String, run_prefix: String) -> Self {
         Self {
             layout: Some(LayoutCounters {
                 container,
+                run_prefix,
                 classes: Default::default(),
                 copied_bytes: Default::default(),
             }),
@@ -453,19 +461,19 @@ mod tests {
 
     #[test]
     fn layout_attribution_follows_exact_blob_paths_and_unambiguous_listing_prefixes() {
-        let metrics = HttpMetrics::for_azure_layout("run".into());
+        let metrics = HttpMetrics::for_azure_layout("container".into(), "run".into());
         let layout = metrics.layout.unwrap();
         for (path, expected) in [
-            ("run/run/layout-comparison/pure-history/root", "pure-history"),
-            ("run/run/layout-comparison/hybrid/index/manifest", "hybrid"),
-            ("run/run/copy-control/source/wal", "copy-control"),
-            ("run/run/layout-comparison/hybrid-lookalike/root", "unattributed"),
-            ("run/run-lookalike/layout-comparison/hybrid/root", "unattributed"),
+            ("container/run/layout-comparison/pure-history/root", "pure-history"),
+            ("container/run/layout-comparison/hybrid/index/manifest", "hybrid"),
+            ("container/run/copy-control/source/wal", "copy-control"),
+            ("container/run/layout-comparison/hybrid-lookalike/root", "unattributed"),
+            ("container/run-sibling/layout-comparison/hybrid/root", "unattributed"),
             ("other/run/layout-comparison/hybrid/root", "unattributed"),
-            ("run?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid%2Findex%2F", "hybrid"),
-            ("run?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid", "unattributed"),
-            ("run?restype=container&comp=list&prefix=run%2Fcopy-control%2F&prefix=run", "unattributed"),
-            ("run?restype=container&comp=list", "unattributed"),
+            ("container?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid%2Findex%2F", "hybrid"),
+            ("container?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid", "unattributed"),
+            ("container?restype=container&comp=list&prefix=run%2Fcopy-control%2F&prefix=run", "unattributed"),
+            ("container?restype=container&comp=list", "unattributed"),
         ] {
             let req = request("GET", &format!("https://example.invalid/{path}"));
             assert_eq!(LAYOUT_SCOPES[layout.scope(&req, class(&req))], expected);

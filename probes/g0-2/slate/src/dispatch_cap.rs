@@ -23,8 +23,10 @@ pub struct DispatchBudget {
     max_body_bytes: u64,
     max_response_bytes_per_attempt: usize,
     deadline: Option<(std::time::Instant, time::OffsetDateTime)>,
+    control_path: Option<String>,
+    control_attempt_reserve: u64,
     response_limit_exceeded: AtomicBool,
-    used: Mutex<(u64, u64)>,
+    used: Mutex<(u64, u64, u64)>,
 }
 
 impl DispatchBudget {
@@ -38,8 +40,10 @@ impl DispatchBudget {
             max_body_bytes,
             max_response_bytes_per_attempt,
             deadline: None,
+            control_path: None,
+            control_attempt_reserve: 0,
             response_limit_exceeded: AtomicBool::new(false),
-            used: Mutex::new((0, 0)),
+            used: Mutex::new((0, 0, 0)),
         }
     }
 
@@ -51,7 +55,13 @@ impl DispatchBudget {
         self
     }
 
-    fn reserve(&self, bytes: u64) -> std::result::Result<(), HttpError> {
+    pub(crate) fn with_control_attempt_reserve(mut self, path: String, attempts: u64) -> Self {
+        self.control_path = Some(path);
+        self.control_attempt_reserve = attempts;
+        self
+    }
+
+    fn reserve(&self, bytes: u64, control: bool) -> std::result::Result<(), HttpError> {
         let denied = || {
             HttpError::new(
                 HttpErrorKind::Unknown,
@@ -71,12 +81,33 @@ impl DispatchBudget {
             .checked_add(1)
             .filter(|n| *n <= self.max_attempts)
             .ok_or_else(denied)?;
+        let control_attempts = if control {
+            used.2
+                .checked_add(1)
+                .filter(|n| *n <= self.control_attempt_reserve)
+                .ok_or_else(denied)?
+        } else {
+            used.2
+        };
+        if !control
+            && used
+                .0
+                .checked_sub(used.2)
+                .and_then(|n| n.checked_add(1))
+                .is_none_or(|n| {
+                    n > self
+                        .max_attempts
+                        .saturating_sub(self.control_attempt_reserve)
+                })
+        {
+            return Err(denied());
+        }
         let bytes = used
             .1
             .checked_add(bytes)
             .filter(|n| *n <= self.max_body_bytes)
             .ok_or_else(denied)?;
-        *used = (attempts, bytes);
+        *used = (attempts, bytes, control_attempts);
         Ok(())
     }
 }
@@ -111,7 +142,9 @@ impl HttpService for CappedService {
                 io::Error::other("request body length exceeds allotment"),
             )
         })?;
-        self.budget.reserve(bytes)?;
+        let control = request.method() == "GET"
+            && self.budget.control_path.as_deref() == Some(request.uri().path());
+        self.budget.reserve(bytes, control)?;
         // Admitted requests remain charged even if transport fails or is cancelled.
         let response = self.inner.execute(request).await?;
         let budget = self.budget.clone();
@@ -147,14 +180,14 @@ mod tests {
                 std::time::Instant::now(),
                 now + time::Duration::hours(1)
             )))
-            .reserve(1)
+            .reserve(1, false)
             .is_err());
         assert!(budget()
             .with_deadline(Some((
                 std::time::Instant::now() + std::time::Duration::from_secs(1),
                 now
             )))
-            .reserve(1)
+            .reserve(1, false)
             .is_err());
     }
 
@@ -202,7 +235,7 @@ mod tests {
         assert!(b.execute(request(1)).await.is_err());
         assert!(a.execute(request(0)).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(*budget.used.lock().unwrap(), (2, 3));
+        assert_eq!(*budget.used.lock().unwrap(), (2, 3, 0));
     }
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_attempts_share_one_exact_allotment() {
@@ -221,7 +254,59 @@ mod tests {
         let results = futures_util::future::join_all(tasks).await;
         assert!(results.into_iter().all(|result| result.unwrap().is_err()));
         assert_eq!(calls.load(Ordering::SeqCst), 7);
-        assert_eq!(*budget.used.lock().unwrap(), (7, 7));
+        assert_eq!(*budget.used.lock().unwrap(), (7, 7, 0));
+    }
+
+    #[tokio::test]
+    async fn data_requests_cannot_spend_the_reserved_control_attempts() {
+        let calls = Arc::new(AtomicU64::new(0));
+        let budget = Arc::new(
+            DispatchBudget::new(6, 0, 1024)
+                .with_control_attempt_reserve("/container/run/control".to_owned(), 1),
+        );
+        let client = client(budget.clone(), calls.clone());
+        for _ in 0..3 {
+            let mut req = request(0);
+            *req.method_mut() = "PUT".parse().unwrap();
+            *req.uri_mut() = "https://example.invalid/container/run/data"
+                .parse()
+                .unwrap();
+            assert!(client.execute(req).await.is_err());
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        let mut control = request(0);
+        *control.method_mut() = "GET".parse().unwrap();
+        *control.uri_mut() = "https://example.invalid/container/run/control"
+            .parse()
+            .unwrap();
+        assert!(client.execute(control).await.is_err());
+        let mut remaining_data = request(0);
+        *remaining_data.method_mut() = "PUT".parse().unwrap();
+        *remaining_data.uri_mut() = "https://example.invalid/container/run/data"
+            .parse()
+            .unwrap();
+        assert!(client.execute(remaining_data).await.is_err());
+        let mut last_data = request(0);
+        *last_data.method_mut() = "PUT".parse().unwrap();
+        *last_data.uri_mut() = "https://example.invalid/container/run/data"
+            .parse()
+            .unwrap();
+        assert!(client.execute(last_data).await.is_err());
+        let mut denied_data = request(0);
+        *denied_data.method_mut() = "PUT".parse().unwrap();
+        *denied_data.uri_mut() = "https://example.invalid/container/run/data"
+            .parse()
+            .unwrap();
+        assert!(client.execute(denied_data).await.is_err());
+        let mut spent_control = request(0);
+        *spent_control.method_mut() = "GET".parse().unwrap();
+        *spent_control.uri_mut() = "https://example.invalid/container/run/control"
+            .parse()
+            .unwrap();
+        assert!(client.execute(spent_control).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
+        assert_eq!(*budget.used.lock().unwrap(), (6, 0, 1));
     }
     #[derive(Debug)]
     struct StreamingResponse;
@@ -263,17 +348,17 @@ mod tests {
         assert_eq!(stream.next().await.unwrap().unwrap().as_ref(), b"ab");
         assert!(stream.next().await.unwrap().is_err());
         assert!(client.call(request(0)).await.is_err());
-        assert_eq!(*client.budget.used.lock().unwrap(), (1, 0));
+        assert_eq!(*client.budget.used.lock().unwrap(), (1, 0, 0));
     }
 
     #[test]
     fn overflow_and_poison_fail_closed() {
         let budget = DispatchBudget::new(u64::MAX, u64::MAX, 1024);
-        *budget.used.lock().unwrap() = (u64::MAX, 0);
-        assert!(budget.reserve(0).is_err());
-        *budget.used.lock().unwrap() = (0, u64::MAX);
-        assert!(budget.reserve(1).is_err());
-        assert_eq!(*budget.used.lock().unwrap(), (0, u64::MAX));
+        *budget.used.lock().unwrap() = (u64::MAX, 0, 0);
+        assert!(budget.reserve(0, false).is_err());
+        *budget.used.lock().unwrap() = (0, u64::MAX, 0);
+        assert!(budget.reserve(1, false).is_err());
+        assert_eq!(*budget.used.lock().unwrap(), (0, u64::MAX, 0));
         let poisoned = Arc::new(DispatchBudget::new(1, 1, 1024));
         let other = poisoned.clone();
         assert!(std::thread::spawn(move || {
@@ -282,7 +367,7 @@ mod tests {
         })
         .join()
         .is_err());
-        assert!(poisoned.reserve(0).is_err());
+        assert!(poisoned.reserve(0, false).is_err());
     }
 
     #[tokio::test]
@@ -301,7 +386,7 @@ mod tests {
         let client = capped.connect(&ClientOptions::new()).unwrap();
         assert!(client.execute(request(5)).await.is_err());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
-        assert_eq!(*budget.used.lock().unwrap(), (0, 0));
+        assert_eq!(*budget.used.lock().unwrap(), (0, 0, 0));
         assert_eq!(
             metrics
                 .class_snapshot()
@@ -338,7 +423,7 @@ mod tests {
         *req.method_mut() = "PUT".parse().unwrap();
         *req.uri_mut() = "https://example.invalid/object?sig=secret".parse().unwrap();
         assert!(client.execute(req).await.is_err());
-        assert_eq!(*budget.used.lock().unwrap(), (0, 0));
+        assert_eq!(*budget.used.lock().unwrap(), (0, 0, 0));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         std::fs::remove_dir_all(moved).unwrap();
     }

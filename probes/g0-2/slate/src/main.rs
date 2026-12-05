@@ -32,6 +32,23 @@ fn cold_byte_difference(
     )
 }
 
+fn write_crash_publish_snapshot(metrics: &http_metrics::HttpMetrics) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    writeln!(
+        output,
+        "CRASH-PUBLISH-SNAPSHOT classes={}",
+        http_metrics::CLASS_NAMES.len()
+    )?;
+    for (name, snapshot) in http_metrics::CLASS_NAMES
+        .into_iter()
+        .zip(metrics.class_snapshot())
+    {
+        writeln!(output, "{}", http_metrics::format_class(name, snapshot))?;
+    }
+    writeln!(output, "CRASH-PUBLISH-SNAPSHOT-END")?;
+    output.flush()
+}
+
 struct Overlay {
     deltas: Vec<Vec<u8>>,
     byte_cap: usize,
@@ -50,11 +67,9 @@ fn valid_sas_target(run_id: &str, account: &str, container: &str) -> bool {
     let Ok(id) = uuid::Uuid::parse_str(run_id) else {
         return false;
     };
-    let compact = id.simple().to_string();
     id.get_version_num() == 4
         && run_id == id.to_string()
-        && container == format!("rockstream-g02-{id}")
-        && account == format!("rockstreamg02{}", &compact[..11])
+        && azure_target::is_authorized(account, container)
 }
 
 fn isolate_store(store: Arc<dyn ObjectStore>, prefix: Path) -> Arc<dyn ObjectStore> {
@@ -76,6 +91,9 @@ fn store_from_env(
     let deadline = worker
         .as_ref()
         .map(|worker| (worker.deadline, worker.expires));
+    let control_path = worker
+        .as_ref()
+        .and_then(|worker| worker.reserved_control_path.clone());
     let backend = if delegated_worker {
         "azure".to_owned()
     } else {
@@ -139,7 +157,7 @@ fn store_from_env(
                 "shared-key" => transport,
                 "delegation-sas" => {
                     if !valid_sas_target(&run_id, &account, &container) {
-                        return Err("invalid SAS account or run-owned container".into());
+                        return Err("invalid SAS account, container, or run ID".into());
                     }
                     let token = match token {
                         Some(token) => token,
@@ -194,16 +212,15 @@ fn store_from_env(
                 if attempts == 0 {
                     return Err("SAS writer requires a positive attempt allotment".into());
                 }
+                let mut budget =
+                    DispatchBudget::new(attempts, bytes, usize::try_from(response_per_attempt)?)
+                        .with_deadline(deadline);
+                if let Some(path) = control_path {
+                    budget = budget.with_control_attempt_reserve(path, 96);
+                }
                 Arc::new(CappedConnector {
                     inner: counted,
-                    budget: Arc::new(
-                        DispatchBudget::new(
-                            attempts,
-                            bytes,
-                            usize::try_from(response_per_attempt)?,
-                        )
-                        .with_deadline(deadline),
-                    ),
+                    budget: Arc::new(budget),
                 })
             } else {
                 counted
@@ -539,7 +556,10 @@ async fn run_crash_worker(
     match (case, workload) {
         (CrashCase::Pure, Workload::CrashPublish) => {
             let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
-            layout_compare::crash_pure_w1g(store, true).await
+            layout_compare::crash_pure_w1g_with_ready_hook(store, true, || {
+                write_crash_publish_snapshot(metrics)
+            })
+            .await
         }
         (CrashCase::Pure, Workload::CrashRecover) => {
             let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
@@ -550,7 +570,10 @@ async fn run_crash_worker(
                 HybridPoint::AfterCas => "root",
                 HybridPoint::MidApply => "mid",
             };
-            w1g::run(store, "hybrid-w1g-crash", stage).await
+            w1g::run_with_ready_hook(store, "hybrid-w1g-crash", stage, || {
+                write_crash_publish_snapshot(metrics)
+            })
+            .await
         }
         (CrashCase::Hybrid(point), Workload::CrashRecover) => {
             let crash = match point {
@@ -566,7 +589,14 @@ async fn run_crash_worker(
         }
         (CrashCase::SyntheticReplay, Workload::CrashPublish) => {
             let store = isolate_store(store, Path::from("synthetic-replay-crash"));
-            abort_on_sync_copy_fault(synthetic::guarded_replay_crash(store), copy_fatal, true).await
+            abort_on_sync_copy_fault(
+                synthetic::guarded_replay_crash_with_ready_hook(store, || {
+                    write_crash_publish_snapshot(metrics)
+                }),
+                copy_fatal,
+                true,
+            )
+            .await
         }
         (CrashCase::SyntheticReplay, Workload::CrashRecover) => {
             let store = isolate_store(store, Path::from("synthetic-replay-crash"));
@@ -641,11 +671,14 @@ async fn run_synthetic_worker(
 async fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<_> = std::env::args().collect();
     let mode = args.get(1).ok_or("missing mode")?;
+    let capacity_diagnostic = mode == "azure-metadata-capacity-diagnostic-worker";
     let http_metrics = Arc::new(http_metrics::HttpMetrics::default());
     let copy_fatal = Arc::new(std::sync::atomic::AtomicBool::new(false));
     use azure_metadata_worker::{Worker, Workload};
     let workload = match mode.as_str() {
         "azure-serialized-worker" => Some(Workload::Metadata),
+        "azure-metadata-capacity-worker" => Some(Workload::MetadataCapacity),
+        "azure-metadata-capacity-diagnostic-worker" => Some(Workload::MetadataCapacity),
         "azure-layout-worker" => Some(Workload::Layout),
         "azure-cold-prepare-worker" => Some(Workload::ColdPrepare),
         "azure-cold-pure-reader" => Some(Workload::ColdPure),
@@ -674,6 +707,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let http_metrics = if matches!(workload, Workload::Layout | Workload::ColdPrepare) {
             Arc::new(http_metrics::HttpMetrics::for_azure_layout(
                 worker.container.clone(),
+                azure_run_prefix(&worker.run_id)?.to_string(),
             ))
         } else {
             http_metrics
@@ -691,6 +725,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Workload::Metadata => {
                     let fault = fault.ok_or("metadata fault configuration is missing")?;
                     azure_metadata_suite::run(store, &fault, &http_metrics).await
+                }
+                Workload::MetadataCapacity => {
+                    if capacity_diagnostic {
+                        serialized::run_capacity_diagnostic(store, &http_metrics).await
+                    } else {
+                        serialized::run_capacity(store, &http_metrics).await
+                    }
                 }
                 Workload::Layout | Workload::ColdPrepare => {
                     let layout = async {
@@ -1140,6 +1181,7 @@ mod azure_metadata_suite;
 mod azure_metadata_worker;
 mod azure_no_copy;
 mod azure_sync_copy;
+mod azure_target;
 mod copy_claims;
 mod count;
 mod durable_input;
@@ -1254,19 +1296,33 @@ mod tests {
     use slatedb::object_store::memory::InMemory;
 
     #[test]
-    fn sas_target_requires_canonical_run_owned_account_and_container() {
+    fn sas_target_requires_canonical_run_id_and_authorized_account_and_container() {
         let id = "05ee9f39-ef2b-4a88-b75c-942a5c8a84f6";
-        let account = "rockstreamg0205ee9f39ef2";
-        let container = format!("rockstream-g02-{id}");
-        assert!(valid_sas_target(id, account, &container));
-        assert!(!valid_sas_target(id, "grovetest3", &container));
-        assert!(!valid_sas_target(id, account, "rockstream-two"));
+        assert!(valid_sas_target(
+            id,
+            azure_target::ACCOUNT,
+            azure_target::CONTAINER
+        ));
+        assert!(!valid_sas_target(
+            id,
+            "otheraccount",
+            azure_target::CONTAINER
+        ));
+        assert!(!valid_sas_target(
+            id,
+            azure_target::ACCOUNT,
+            "other-container"
+        ));
         assert!(!valid_sas_target(
             &id.to_ascii_uppercase(),
-            account,
-            &container
+            azure_target::ACCOUNT,
+            azure_target::CONTAINER
         ));
-        assert!(!valid_sas_target(id, account, &(container + "-sibling")));
+        assert!(!valid_sas_target(
+            "00000000-0000-0000-0000-000000000000",
+            azure_target::ACCOUNT,
+            azure_target::CONTAINER
+        ));
     }
 
     #[tokio::test]

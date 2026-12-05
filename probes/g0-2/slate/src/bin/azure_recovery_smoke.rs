@@ -1,7 +1,24 @@
 //! A deliberately small, opt-in Azure restart probe.
+#[path = "../azure_target.rs"]
+mod azure_target;
+#[allow(dead_code)] // The single-phase smoke does not use worker deadlines or control reserves.
+#[path = "../dispatch_cap.rs"]
+mod dispatch_cap;
+#[allow(dead_code)] // This smoke uses only the shared HTTP request counters.
+#[path = "../http_metrics.rs"]
+mod http_metrics;
+#[cfg(test)]
+#[path = "../mutation_journal.rs"]
+mod mutation_journal;
+#[cfg(test)]
+pub use mutation_journal::{JournalConnector, MutationJournal};
+
 use futures_util::TryStreamExt;
 use slatedb::object_store::{
-    azure::MicrosoftAzureBuilder, path::Path, ObjectStore, ObjectStoreExt,
+    azure::MicrosoftAzureBuilder,
+    client::{HttpConnector, ReqwestConnector},
+    path::Path,
+    ObjectStore, ObjectStoreExt,
 };
 use slatedb::Db;
 use std::{error::Error, sync::Arc};
@@ -9,6 +26,9 @@ use std::{error::Error, sync::Arc};
 const KEY: &[u8] = b"recovery-key";
 const VALUE: &[u8] = b"rockstream-g02-durable-value";
 const MAX_OBJECTS: usize = 1000;
+const MAX_ATTEMPTS: u64 = 256;
+const MAX_REQUEST_BODY_BYTES: u64 = 262_144;
+const MAX_RESPONSE_BYTES_PER_ATTEMPT: usize = 65_536;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -27,6 +47,7 @@ async fn verify_empty(store: &dyn ObjectStore, root: &str) -> Result<()> {
 async fn phase(store: Arc<dyn ObjectStore>, root: &str, operation: &str) -> Result<()> {
     match operation {
         "write" => {
+            verify_empty(store.as_ref(), root).await?;
             let db = Db::open(root, store).await?;
             db.put(KEY, VALUE).await?;
             db.flush().await?;
@@ -83,18 +104,33 @@ async fn run() -> Result<()> {
     }
     let account = std::env::var("AZURE_STORAGE_ACCOUNT")?;
     let container = std::env::var("AZURE_STORAGE_CONTAINER")?;
+    if !azure_target::is_authorized(&account, &container) {
+        return Err("Azure recovery smoke is restricted to the authorized test target".into());
+    }
+    let metrics = Arc::new(http_metrics::HttpMetrics::default());
+    let transport: Arc<dyn HttpConnector> = Arc::new(ReqwestConnector::default());
+    let counted: Arc<dyn HttpConnector> = Arc::new(http_metrics::CountingConnector {
+        inner: transport,
+        metrics: metrics.clone(),
+    });
+    let connector = dispatch_cap::CappedConnector {
+        inner: counted,
+        budget: Arc::new(dispatch_cap::DispatchBudget::new(
+            MAX_ATTEMPTS,
+            MAX_REQUEST_BODY_BYTES,
+            MAX_RESPONSE_BYTES_PER_ATTEMPT,
+        )),
+    };
     let builder = MicrosoftAzureBuilder::new()
         .with_account(account)
-        .with_container_name(container);
-    let builder = match std::env::var("AZURE_STORAGE_ACCESS_KEY_FILE") {
-        Ok(path) => builder.with_access_key(std::fs::read_to_string(path)?.trim().to_owned()),
-        Err(_) => {
-            builder.with_bearer_token_authorization(std::env::var("AZURE_STORAGE_BEARER_TOKEN")?)
-        }
-    };
+        .with_container_name(container)
+        .with_http_connector(connector)
+        .with_bearer_token_authorization(std::env::var("AZURE_STORAGE_BEARER_TOKEN")?);
     let store = builder.build()?;
     let root = format!("rockstream-g02-smoke-{id}");
-    phase(Arc::new(store), &root, &operation).await?;
+    let result = phase(Arc::new(store), &root, &operation).await;
+    metrics.report(result.is_ok());
+    result?;
     println!("{operation}: passed");
     Ok(())
 }
@@ -134,5 +170,26 @@ mod tests {
             .get(&Path::from("rockstream-g02-smoke-a-other/keep"))
             .await
             .is_ok());
+    }
+
+    #[tokio::test]
+    async fn write_refuses_a_nonempty_run_prefix_without_changing_it() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let root = "rockstream-g02-smoke-existing";
+        let existing = Path::from(format!("{root}/keep"));
+        store.put(&existing, "keep".into()).await.unwrap();
+
+        assert!(phase(store.clone(), root, "write").await.is_err());
+        assert_eq!(
+            store
+                .get(&existing)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"keep"
+        );
     }
 }

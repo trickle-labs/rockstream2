@@ -46,6 +46,7 @@ struct Grant {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Workload {
     Metadata,
+    MetadataCapacity,
     Layout,
     SyntheticWrite,
     SyntheticDelta,
@@ -139,6 +140,57 @@ pub(crate) enum CrashCase {
 struct PhaseQuota {
     attempts: u64,
     body_bytes: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CrashQuotaFloor {
+    attempts: u64,
+    body_bytes: u64,
+}
+
+// Values are derived from the preserved SlateDB 0.18.1 receipts in
+// evidence/g0-2/azure-crash-receipts-2026-12-05.json. The pure publisher
+// snapshot includes two attempts without classified outcomes; they are counted
+// as dispatched attempts without inferring their result.
+const PURE_PUBLISH_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 60,
+    body_bytes: 1_330,
+};
+const PURE_RECOVER_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 156,
+    body_bytes: 3_668,
+};
+const AFTER_CAS_PUBLISH_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 216,
+    body_bytes: 3_349,
+};
+const AFTER_CAS_RECOVER_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 320,
+    body_bytes: 14_840,
+};
+const MID_APPLY_PUBLISH_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 220,
+    body_bytes: 3_818,
+};
+const MID_APPLY_RECOVER_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 332,
+    body_bytes: 16_318,
+};
+
+fn crash_quota_floors(
+    version: u8,
+    point: Option<CrashPoint>,
+) -> Option<(CrashQuotaFloor, CrashQuotaFloor)> {
+    match (version, point) {
+        (4, None) => Some((PURE_PUBLISH_FLOOR, PURE_RECOVER_FLOOR)),
+        (5, Some(CrashPoint::AfterCas)) => Some((AFTER_CAS_PUBLISH_FLOOR, AFTER_CAS_RECOVER_FLOOR)),
+        (5, Some(CrashPoint::MidApply)) => Some((MID_APPLY_PUBLISH_FLOOR, MID_APPLY_RECOVER_FLOOR)),
+        _ => None,
+    }
+}
+
+fn below_crash_quota_floor(quota: &PhaseQuota, floor: CrashQuotaFloor) -> bool {
+    quota.attempts < floor.attempts || quota.body_bytes < floor.body_bytes
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -239,6 +291,7 @@ pub(crate) struct Worker {
     pub(crate) journal_directory: PathBuf,
     pub(crate) expires: OffsetDateTime,
     pub(crate) deadline: std::time::Instant,
+    pub(crate) reserved_control_path: Option<String>,
     pub(crate) copy: Option<CopyGrant>,
     pub(crate) crash_case: Option<CrashCase>,
 }
@@ -295,6 +348,7 @@ impl Workload {
         matches!(
             (self, version),
             (Self::Metadata, 2)
+                | (Self::MetadataCapacity, 2)
                 | (Self::Layout, 3)
                 | (Self::SyntheticWrite, 6 | 7)
                 | (Self::SyntheticDelta | Self::SyntheticHistory, 7)
@@ -308,6 +362,7 @@ impl Workload {
             Self::CrashPublish => Some(CrashRole::Publish),
             Self::CrashRecover => Some(CrashRole::Recover),
             Self::Metadata
+            | Self::MetadataCapacity
             | Self::Layout
             | Self::SyntheticWrite
             | Self::SyntheticDelta
@@ -349,6 +404,7 @@ impl Workload {
 
     fn claim_name(self) -> &'static str {
         match self {
+            Self::MetadataCapacity => "claim-metadata-capacity",
             Self::CrashRecover => "claim-crash-recovery",
             Self::SyntheticDelta => "claim-synthetic-delta",
             Self::SyntheticHistory => "claim-synthetic-history",
@@ -428,12 +484,17 @@ fn phase_limits(
     let _recovery = crash.recover_journal.open()?;
     let publish_identity = crash.publish_journal.identity();
     let recover_identity = crash.recover_journal.identity();
+    let case_floors = crash_quota_floors(grant.version, crash.point);
     if publish_identity == recover_identity
         || [publish_identity, recover_identity]
             .contains(&(grant.directory_device, grant.directory_inode))
         || [&crash.publish, &crash.recover]
             .iter()
             .any(|quota| quota.attempts == 0 || quota.body_bytes == 0)
+        || case_floors.is_some_and(|(publish, recover)| {
+            below_crash_quota_floor(&crash.publish, publish)
+                || below_crash_quota_floor(&crash.recover, recover)
+        })
         || (grant.version == 9
             && (crash.publish.attempts < 104
                 || crash.publish.body_bytes < 1099
@@ -747,7 +808,7 @@ impl Worker {
         validate_synthetic_fields(&bytes, grant.version, false)?;
         let synthetic_role = workload.synthetic_role(grant.version);
         let cold_role = workload.cold_role();
-        let run = run_uuid(&grant.run_id)?;
+        run_uuid(&grant.run_id)?;
         let id = run_uuid(&grant.worker_id)?;
         let expires =
             OffsetDateTime::from_unix_timestamp(grant.expires_unix).map_err(|_| refused())?;
@@ -850,6 +911,8 @@ impl Worker {
         let plan = read_private(&directory, "worker-plan.json", 32 * 1024)?;
         let frozen: Plan = decode(&plan)?;
         let (min_attempts, min_body_bytes, min_response_bytes) = match workload {
+            // Three layouts require 523 ordinary attempts including the seed PUT, plus 96 reserved control GETs.
+            Workload::MetadataCapacity => (619, 10_166, 15),
             // W1-G needs 61 direct calls and 1,067 PUT bytes. The two controls
             // add 25 calls and 407 bytes, and the required copy adds a HEAD and
             // bodyless PUT. The cut-4 hybrid root is a 298-byte GET response.
@@ -954,15 +1017,23 @@ impl Worker {
         }
         claim.sync_all()?;
         directory.sync_all()?;
+        let reserved_control_path = (workload == Workload::MetadataCapacity).then(|| {
+            format!(
+                "/{}/rockstream-g02-{}/serialized/capacity/control/probe",
+                crate::azure_target::CONTAINER,
+                grant.run_id,
+            )
+        });
         Ok(Self {
             run_id: grant.run_id,
-            account: format!("rockstreamg02{}", &run.simple().to_string()[..11]),
-            container: format!("rockstream-g02-{run}"),
+            account: crate::azure_target::ACCOUNT.to_owned(),
+            container: crate::azure_target::CONTAINER.to_owned(),
             token,
             limits,
             journal_directory: grant.journal_directory,
             expires,
             deadline,
+            reserved_control_path,
             copy: if workload == Workload::CrashRecover {
                 grant.crash.and_then(|plan| plan.recover_copy)
             } else if workload == Workload::CrashPublish && grant.version == 9 {
@@ -1094,6 +1165,18 @@ pub(crate) mod tests {
             })
         }
 
+        fn install_metadata_capacity(&self, attempts: u64, body: u64, response: u64) -> Value {
+            let mut grant = self.install_with_limits(60, attempts, body, response);
+            let name = format!("launch-{WORKER}.preflight.json");
+            let mut preflight: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&name)).unwrap())
+                    .unwrap();
+            preflight["version"] = json!(2);
+            let bytes = self.json(&name, &preflight);
+            grant["preflight_sha256"] = json!(format!("{:x}", Sha256::digest(bytes)));
+            grant
+        }
+
         fn consume(&self, packet: &Value) -> io::Result<Worker> {
             self.consume_as(packet, false)
         }
@@ -1112,11 +1195,11 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn install_layout(&self) -> Value {
-            self.layout_fixture(1024, 10 * 1024 * 1024, 2 * 1024 * 1024, 45)
+            self.layout_fixture(1024, 128 * 1024, 64 * 1024, 45)
         }
 
         pub(crate) fn install_layout_with_attempts(&self, attempts: u64) -> Value {
-            self.layout_fixture(attempts, 10 * 1024 * 1024, 2 * 1024 * 1024, 75)
+            self.layout_fixture(attempts, 128 * 1024, 64 * 1024, 75)
         }
 
         fn layout_fixture(
@@ -1176,7 +1259,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn install_synthetic_pair(&self) -> Value {
-            let mut grant = self.install_with_limits(90, 6144, 60 * 1024 * 1024, 2 * 1024 * 1024);
+            let mut grant = self.install_with_limits(90, 3072, 384 * 1024, 64 * 1024);
             let create_journal = |name| {
                 let path = self.directory.join(name);
                 std::fs::DirBuilder::new()
@@ -1186,9 +1269,11 @@ pub(crate) mod tests {
                 let info = path.metadata().unwrap();
                 json!({"directory": path, "device": info.dev(), "inode": info.ino()})
             };
-            let quota = json!({"attempts": 2048, "body_bytes": 20 * 1024 * 1024});
+            let write = json!({"attempts": 1024, "body_bytes": 128 * 1024});
+            let delta = json!({"attempts": 1024, "body_bytes": 128 * 1024});
+            let history = json!({"attempts": 1024, "body_bytes": 128 * 1024});
             let synthetic = json!({
-                "write": quota, "delta": quota, "history": quota,
+                "write": write, "delta": delta, "history": history,
                 "write_journal": {"directory": grant["journal_directory"], "device": grant["journal_device"],
                                   "inode": grant["journal_inode"]},
                 "delta_journal": create_journal("delta-journal"),
@@ -1210,6 +1295,7 @@ pub(crate) mod tests {
 
         pub(crate) fn install_cold(&self) -> Value {
             let mut grant = self.install_synthetic_pair();
+            grant["expires_unix"] = json!(self.started.unix_timestamp() + 90);
             let claims = self.directory.join(RUN);
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -1297,7 +1383,8 @@ pub(crate) mod tests {
         }
 
         fn install_crash(&self, recover_attempts: u64) -> Value {
-            self.crash_fixture(35, recover_attempts, 512, self.install(60))
+            let grant = self.install_with_limits(60, 1024, 1024 * 1024, 64 * 1024);
+            self.crash_fixture(512, recover_attempts, 512 * 1024, grant)
         }
 
         pub(crate) fn install_crash_workload(&self) -> Value {
@@ -1328,7 +1415,8 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn install_hybrid_crash_workload(&self, point: &str) -> Value {
-            let mut grant = self.install_crash_workload();
+            let grant = self.install_with_limits(60, 1024, 1024 * 1024, 64 * 1024);
+            let mut grant = self.crash_fixture(512, 512, 512 * 1024, grant);
             let claims = self.directory.join(RUN);
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -1338,7 +1426,7 @@ pub(crate) mod tests {
             grant["version"] = json!(5);
             grant["crash"]["point"] = json!(point);
             grant["crash"]["recover_copy"] = json!({
-                "directory": claims, "device": info.dev(), "inode": info.ino(), "max_bytes": 256 * 1024 * 1024,
+                "directory": claims, "device": info.dev(), "inode": info.ino(), "max_bytes": 4 * 1024 * 1024,
             });
             let name = format!("launch-{WORKER}.preflight.json");
             let mut record: Value =
@@ -1386,6 +1474,16 @@ pub(crate) mod tests {
             grant["role"] = json!("publish");
             grant["preflight_sha256"] = json!(digest(&self.json(&name, &record)));
             grant
+        }
+
+        fn refresh_crash_preflight(&self, grant: &mut Value) {
+            let name = format!("launch-{WORKER}.preflight.json");
+            let mut record: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&name)).unwrap())
+                    .unwrap();
+            record["version"] = grant["version"].clone();
+            record["crash"] = grant["crash"].clone();
+            grant["preflight_sha256"] = json!(digest(&self.json(&name, &record)));
         }
 
         fn seal_fake_crash(&self, grant: &Value, code: i32) -> Value {
@@ -1460,8 +1558,8 @@ pub(crate) mod tests {
         let grant = fixture.install_synthetic_pair();
         assert!(consume_pair(&fixture, &grant, Workload::SyntheticDelta).is_err());
         let writer = consume_pair(&fixture, &grant, Workload::SyntheticWrite).unwrap();
-        assert_eq!(writer.limits.attempts, 2048);
-        assert_eq!(writer.limits.body_bytes, 20 * 1024 * 1024);
+        assert_eq!(writer.limits.attempts, 1024);
+        assert_eq!(writer.limits.body_bytes, 128 * 1024);
         assert!(writer.copy.is_none());
         assert!(consume_pair(&fixture, &grant, Workload::SyntheticWrite).is_err());
         assert_eq!(
@@ -1491,7 +1589,7 @@ pub(crate) mod tests {
         ] {
             assert!(consume_pair(&fixture, packet, other).is_err());
             let reader = consume_pair(&fixture, packet, role).unwrap();
-            assert_eq!(reader.limits.attempts, 2048);
+            assert_eq!(reader.limits.attempts, 1024);
             assert_eq!(
                 reader.limits.response_bytes_per_attempt,
                 writer.limits.response_bytes_per_attempt
@@ -1698,14 +1796,14 @@ pub(crate) mod tests {
         let packet = fixture.place_synthetic_pair(&grant, Workload::ColdPrepare);
         assert!(Worker::consume(
             packet.as_slice(),
-            || fixture.started + Duration::seconds(56),
+            || fixture.started + Duration::seconds(86),
             Workload::ColdPrepare
         )
         .is_err());
         fixture.unclaimed();
         assert!(Worker::consume(
             packet.as_slice(),
-            || fixture.started + Duration::seconds(55),
+            || fixture.started + Duration::seconds(85),
             Workload::ColdPrepare
         )
         .is_ok());
@@ -1714,12 +1812,12 @@ pub(crate) mod tests {
     #[test]
     fn crash_grant_includes_only_the_frozen_quota_for_each_one_use_phase() {
         let fixture = Fixture::new();
-        let grant = fixture.install_crash(45);
+        let grant = fixture.install_crash(512);
         let worker = fixture
             .consume_crash(&grant, Workload::CrashPublish)
             .unwrap();
-        assert_eq!(worker.limits.attempts, 35);
-        assert_eq!(worker.limits.body_bytes, 512);
+        assert_eq!(worker.limits.attempts, 512);
+        assert_eq!(worker.limits.body_bytes, 512 * 1024);
         assert!(fixture
             .consume_crash(&grant, Workload::CrashPublish)
             .is_err());
@@ -1727,24 +1825,120 @@ pub(crate) mod tests {
         let worker = fixture
             .consume_crash(&recover, Workload::CrashRecover)
             .unwrap();
-        assert_eq!(worker.limits.attempts, 45);
-        assert_eq!(worker.limits.body_bytes, 512);
+        assert_eq!(worker.limits.attempts, 512);
+        assert_eq!(worker.limits.body_bytes, 512 * 1024);
         assert!(fixture
             .consume_crash(&recover, Workload::CrashRecover)
             .is_err());
     }
 
     #[test]
+    fn pure_crash_grants_reject_each_phase_quota_below_its_case_floor() {
+        for (phase, field, floor) in [
+            ("publish", "attempts", PURE_PUBLISH_FLOOR.attempts),
+            ("publish", "body_bytes", PURE_PUBLISH_FLOOR.body_bytes),
+            ("recover", "attempts", PURE_RECOVER_FLOOR.attempts),
+            ("recover", "body_bytes", PURE_RECOVER_FLOOR.body_bytes),
+        ] {
+            let fixture = Fixture::new();
+            let mut grant = fixture.install_crash(512);
+            grant["crash"][phase][field] = json!(floor - 1);
+            fixture.refresh_crash_preflight(&mut grant);
+            assert!(
+                fixture
+                    .consume_crash(&grant, Workload::CrashPublish)
+                    .is_err(),
+                "accepted pure {phase} {field} below {floor}"
+            );
+            fixture.unclaimed();
+        }
+    }
+
+    #[test]
+    fn hybrid_crash_grants_reject_each_phase_quota_below_case_floors() {
+        for (point, publish_floor, recover_floor) in [
+            (
+                "after-cas",
+                AFTER_CAS_PUBLISH_FLOOR,
+                AFTER_CAS_RECOVER_FLOOR,
+            ),
+            (
+                "mid-apply",
+                MID_APPLY_PUBLISH_FLOOR,
+                MID_APPLY_RECOVER_FLOOR,
+            ),
+        ] {
+            for (phase, floor) in [("publish", publish_floor), ("recover", recover_floor)] {
+                for (field, minimum) in [
+                    ("attempts", floor.attempts),
+                    ("body_bytes", floor.body_bytes),
+                ] {
+                    let fixture = Fixture::new();
+                    let mut grant = fixture.install_hybrid_crash_workload(point);
+                    grant["crash"][phase][field] = json!(minimum - 1);
+                    fixture.refresh_crash_preflight(&mut grant);
+                    assert!(
+                        fixture
+                            .consume_crash(&grant, Workload::CrashPublish)
+                            .is_err(),
+                        "accepted hybrid {point} {phase} {field} below {minimum}"
+                    );
+                    fixture.unclaimed();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn crash_grants_accept_phase_quotas_at_each_case_floor() {
+        let pure = Fixture::new();
+        let mut grant = pure.install_crash(512);
+        grant["crash"]["publish"]["attempts"] = json!(PURE_PUBLISH_FLOOR.attempts);
+        grant["crash"]["publish"]["body_bytes"] = json!(PURE_PUBLISH_FLOOR.body_bytes);
+        grant["crash"]["recover"]["attempts"] = json!(PURE_RECOVER_FLOOR.attempts);
+        grant["crash"]["recover"]["body_bytes"] = json!(PURE_RECOVER_FLOOR.body_bytes);
+        pure.refresh_crash_preflight(&mut grant);
+        assert!(pure.consume_crash(&grant, Workload::CrashPublish).is_ok());
+
+        for (point, publish_floor, recover_floor) in [
+            (
+                "after-cas",
+                AFTER_CAS_PUBLISH_FLOOR,
+                AFTER_CAS_RECOVER_FLOOR,
+            ),
+            (
+                "mid-apply",
+                MID_APPLY_PUBLISH_FLOOR,
+                MID_APPLY_RECOVER_FLOOR,
+            ),
+        ] {
+            let fixture = Fixture::new();
+            let mut grant = fixture.install_hybrid_crash_workload(point);
+            grant["crash"]["publish"]["attempts"] = json!(publish_floor.attempts);
+            grant["crash"]["publish"]["body_bytes"] = json!(publish_floor.body_bytes);
+            grant["crash"]["recover"]["attempts"] = json!(recover_floor.attempts);
+            grant["crash"]["recover"]["body_bytes"] = json!(recover_floor.body_bytes);
+            fixture.refresh_crash_preflight(&mut grant);
+            assert!(
+                fixture
+                    .consume_crash(&grant, Workload::CrashPublish)
+                    .is_ok(),
+                "rejected hybrid {point} quotas exactly at the case floors"
+            );
+        }
+    }
+
+    #[test]
     fn crash_grant_rejects_overallocation_or_recovery_without_exact_predecessor() {
         let fixture = Fixture::new();
-        let oversized = fixture.install_crash(46);
+        let oversized = fixture.install_crash(513);
         assert!(fixture
             .consume_crash(&oversized, Workload::CrashPublish)
             .is_err());
         fixture.unclaimed();
 
         let fixture = Fixture::new();
-        let grant = fixture.install_crash(45);
+        let grant = fixture.install_crash(512);
         assert!(fixture
             .consume_crash(&grant, Workload::CrashRecover)
             .is_err());
@@ -1766,6 +1960,23 @@ pub(crate) mod tests {
             .consume_crash(&recover, Workload::CrashRecover)
             .is_err());
         assert!(!fixture.directory.join("claim-crash-recovery").exists());
+    }
+
+    #[test]
+    fn crash_phase_accounting_rejects_overflowing_totals() {
+        for field in ["attempts", "body_bytes"] {
+            let fixture = Fixture::new();
+            let mut grant = fixture.install_crash(512);
+            grant["crash"]["publish"][field] = json!(u64::MAX);
+            fixture.refresh_crash_preflight(&mut grant);
+            assert!(
+                fixture
+                    .consume_crash(&grant, Workload::CrashPublish)
+                    .is_err(),
+                "accepted overflowing crash phase {field} total"
+            );
+            fixture.unclaimed();
+        }
     }
 
     #[test]
@@ -1906,7 +2117,7 @@ pub(crate) mod tests {
             .consume_crash(&recovery, Workload::CrashRecover)
             .unwrap();
         assert!(worker.crash_case == writer.crash_case);
-        assert_eq!(worker.copy.unwrap().max_bytes, 256 * 1024 * 1024);
+        assert_eq!(worker.copy.unwrap().max_bytes, 4 * 1024 * 1024);
     }
 
     #[test]
@@ -1914,8 +2125,8 @@ pub(crate) mod tests {
         let fixture = Fixture::new();
         let grant = fixture.install(60);
         let worker = fixture.consume(&grant).unwrap();
-        assert_eq!(worker.account, "rockstreamg023ff7f2ae866");
-        assert_eq!(worker.container, format!("rockstream-g02-{RUN}"));
+        assert_eq!(worker.account, crate::azure_target::ACCOUNT);
+        assert_eq!(worker.container, crate::azure_target::CONTAINER);
         assert_eq!(worker.limits.attempts, 80);
         assert_eq!(worker.limits.body_bytes, 1024);
         assert_eq!(worker.limits.response_bytes_per_attempt, 4096);
@@ -2050,11 +2261,14 @@ pub(crate) mod tests {
                 assert_eq!(request.uri().scheme_str(), Some("https"));
                 assert_eq!(
                     request.uri().host(),
-                    Some("rockstreamg023ff7f2ae866.blob.core.windows.net")
+                    Some("grovetest3.blob.core.windows.net")
                 );
                 assert_eq!(
                     request.uri().path(),
-                    format!("/rockstream-g02-{RUN}/rockstream-g02-{RUN}/serialized/owner-a/root")
+                    format!(
+                        "/{}/rockstream-g02-{RUN}/serialized/owner-a/root",
+                        crate::azure_target::CONTAINER
+                    )
                 );
                 assert!(request.uri().query().unwrap().contains("sr=c"));
                 self.0.fetch_add(1, Ordering::SeqCst);
@@ -2146,5 +2360,38 @@ pub(crate) mod tests {
         fixture.json(&ticket_name, &ticket);
         assert!(fixture.consume(&grant).is_err());
         fixture.unclaimed();
+    }
+
+    #[test]
+    fn metadata_capacity_worker_requires_its_bounded_comparison_quota() {
+        for (attempts, body) in [(618, 10_166), (619, 10_165)] {
+            let fixture = Fixture::new();
+            let grant = fixture.install_metadata_capacity(attempts, body, 64 * 1024);
+            let bytes = fixture.json(&format!("grant-{WORKER}.json"), &grant);
+            assert!(Worker::consume(
+                bytes.as_slice(),
+                || fixture.started,
+                Workload::MetadataCapacity
+            )
+            .is_err());
+            assert!(!fixture.directory.join("claim-metadata-capacity").exists());
+        }
+
+        let fixture = Fixture::new();
+        let grant = fixture.install_metadata_capacity(619, 10_166, 64 * 1024);
+        let bytes = fixture.json(&format!("grant-{WORKER}.json"), &grant);
+        let worker = Worker::consume(
+            bytes.as_slice(),
+            || fixture.started,
+            Workload::MetadataCapacity,
+        )
+        .unwrap();
+        assert_eq!(worker.limits.attempts, 619);
+        assert_eq!(worker.limits.body_bytes, 10_166);
+        assert_eq!(
+            worker.reserved_control_path.as_deref(),
+            Some("/rockstream-g2-qualification/rockstream-g02-3ff7f2ae-8664-414f-b960-cb70c8e470da/serialized/capacity/control/probe")
+        );
+        assert!(fixture.directory.join("claim-metadata-capacity").is_file());
     }
 }
