@@ -372,6 +372,444 @@ fn main() {
 }
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestRunner};
+    use rock_algebra::RepresentationRow;
+    use std::cell::Cell;
+
+    type SRow = (u8, Option<u8>, bool, Option<i16>, i16);
+    type TRow = (u8, u8);
+    type SBag = BTreeMap<SRow, i64>;
+    type TBag = BTreeMap<TRow, i64>;
+    type Snapshot = Vec<(SRow, u8)>;
+    type RightSnapshot = Vec<(TRow, u8)>;
+    type History = Vec<(Snapshot, RightSnapshot, bool)>;
+    type NumericKey = Option<(String, i16)>;
+    type CountSumBag = BTreeMap<(i64, NumericKey), i64>;
+    type FullBag = BTreeMap<(NumericKey, i64, NumericKey), i64>;
+
+    fn generated_schema() -> (Schema, Schema, DecimalType) {
+        let d = DecimalType::new(8, 2).unwrap();
+        let field = |id, name: &str, data_type| Field {
+            id: FieldId(id),
+            name: name.into(),
+            data_type,
+            nullable: true,
+        };
+        let s = Schema::new(vec![
+            field(1, "k", LogicalType::BigInt),
+            field(2, "region", LogicalType::BigInt),
+            field(3, "enabled", LogicalType::Boolean),
+            field(4, "amount", LogicalType::Decimal(d)),
+            field(5, "other", LogicalType::Decimal(d)),
+        ])
+        .unwrap();
+        let t = Schema::new(vec![
+            field(1, "k", LogicalType::BigInt),
+            field(2, "alt", LogicalType::BigInt),
+        ])
+        .unwrap();
+        (s, t, d)
+    }
+
+    fn s_row(schema: &Schema, d: DecimalType, key: SRow) -> Row {
+        let (k, region, enabled, amount, other) = key;
+        Row::new(
+            schema,
+            vec![
+                Value::BigInt(i64::from(k)),
+                region.map_or(Value::Null, |v| Value::BigInt(i64::from(v))),
+                Value::Boolean(enabled),
+                amount.map_or(Value::Null, |v| {
+                    Value::Decimal(Decimal::new(d, i128::from(v)).unwrap())
+                }),
+                Value::Decimal(Decimal::new(d, i128::from(other)).unwrap()),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn t_row(schema: &Schema, key: TRow) -> Row {
+        Row::new(
+            schema,
+            vec![
+                Value::BigInt(i64::from(key.0)),
+                Value::BigInt(i64::from(key.1)),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn snapshot<K: Ord + Copy>(rows: &[(K, u8)]) -> BTreeMap<K, i64> {
+        let mut bag = BTreeMap::new();
+        for &(key, weight) in rows {
+            *bag.entry(key).or_default() += i64::from(weight);
+        }
+        bag
+    }
+
+    fn changes<K: Ord + Copy>(old: &BTreeMap<K, i64>, new: &BTreeMap<K, i64>) -> Vec<(K, i64)> {
+        let mut delta = new.clone();
+        for (&key, &weight) in old {
+            *delta.entry(key).or_default() -= weight;
+        }
+        delta
+            .into_iter()
+            .filter(|(_, weight)| *weight != 0)
+            .collect()
+    }
+
+    fn sql_strategy() -> impl Strategy<Value = History> {
+        let source = (
+            0u8..4,
+            proptest::option::of(0u8..3),
+            any::<bool>(),
+            proptest::option::of(-20i16..=20),
+            -20i16..=20,
+        );
+        let right = (0u8..4, 0u8..4);
+        let s_snapshot = proptest::collection::vec((source, 1u8..4), 0..8);
+        let t_snapshot = proptest::collection::vec((right, 1u8..4), 0..8);
+        proptest::collection::vec((s_snapshot, t_snapshot, any::<bool>()), 0..8)
+    }
+
+    fn reference(
+        plan: &Plan,
+        s_schema: &Schema,
+        t_schema: &Schema,
+        d: DecimalType,
+        s: &SBag,
+        t: &TBag,
+    ) -> BTreeMap<RepresentationRow, i64> {
+        let sources = Sources::from([
+            (
+                RelationId(1),
+                s.iter()
+                    .map(|(&key, &weight)| (s_row(s_schema, d, key), weight))
+                    .collect(),
+            ),
+            (
+                RelationId(2),
+                t.iter()
+                    .map(|(&key, &weight)| (t_row(t_schema, key), weight))
+                    .collect(),
+            ),
+        ]);
+        evaluate_avg_representations(
+            plan,
+            &sources,
+            ReferenceLimits {
+                rows: 10_000,
+                bytes: 4_000_000,
+                work: 1_000_000_000,
+            },
+        )
+        .unwrap()
+    }
+
+    fn raw_count_sum(s: &SBag, t: &TBag, d: DecimalType) -> CountSumBag {
+        #[derive(Default)]
+        struct Group {
+            count: i64,
+            sum: i128,
+            amount_support: i64,
+        }
+
+        let mut groups = BTreeMap::<Option<u8>, Group>::new();
+        for (&(key, region, enabled, amount, _), &left_weight) in s {
+            if key <= 1 {
+                continue;
+            }
+            let union_weight = left_weight * if enabled { 2 } else { 1 };
+            for (&(right_key, _), &right_weight) in t {
+                if key != right_key {
+                    continue;
+                }
+                let joined_weight = union_weight * right_weight;
+                let group = groups.entry(region).or_default();
+                if region.is_some() {
+                    group.count += joined_weight;
+                }
+                if let Some(amount) = amount {
+                    group.amount_support += joined_weight;
+                    group.sum += i128::from(amount) * i128::from(joined_weight);
+                }
+            }
+        }
+
+        let mut result = CountSumBag::new();
+        for group in groups.into_values() {
+            let sum = (group.amount_support > 0).then(|| {
+                let value = Decimal::new(d, group.sum).unwrap();
+                (decimal_text(value.coefficient(), d.scale()), d.scale())
+            });
+            *result.entry((group.count, sum)).or_default() += 1;
+        }
+        result
+    }
+
+    fn observed_count_sum(bag: &BTreeMap<AvgRow, i64>) -> CountSumBag {
+        let mut result = CountSumBag::new();
+        for (row, weight) in bag {
+            let [_, Value::BigInt(count), sum] = row.values() else {
+                panic!("expected AVG, COUNT and SUM output")
+            };
+            let sum = match sum {
+                Value::Null => None,
+                Value::Numeric(value) => Some((value.to_string(), value.scale())),
+                _ => panic!("expected nullable DECIMAL SUM output"),
+            };
+            *result.entry((*count, sum)).or_default() += weight;
+        }
+        result.retain(|_, weight| *weight != 0);
+        result
+    }
+
+    fn decimal_text(coefficient: i128, scale: i16) -> String {
+        let mut digits = coefficient.unsigned_abs().to_string();
+        let scale = usize::try_from(scale).unwrap();
+        while digits.len() <= scale {
+            digits.insert(0, '0');
+        }
+        digits.insert(digits.len() - scale, '.');
+        if coefficient < 0 {
+            format!("-{digits}")
+        } else {
+            digits
+        }
+    }
+
+    fn numeric_key(value: &Value) -> NumericKey {
+        match value {
+            Value::Null => None,
+            Value::Numeric(value) => Some((value.to_string(), value.scale())),
+            _ => panic!("expected nullable NUMERIC output"),
+        }
+    }
+
+    fn observed_full(bag: &BTreeMap<AvgRow, i64>) -> FullBag {
+        let mut result = FullBag::new();
+        for (row, weight) in bag {
+            let [avg, Value::BigInt(count), sum] = row.values() else {
+                panic!("expected AVG, COUNT and SUM output")
+            };
+            *result
+                .entry((numeric_key(avg), *count, numeric_key(sum)))
+                .or_default() += weight;
+        }
+        result.retain(|_, weight| *weight != 0);
+        result
+    }
+
+    fn reference_full(bag: &BTreeMap<RepresentationRow, i64>) -> FullBag {
+        let mut result = FullBag::new();
+        for (row, weight) in bag {
+            let [avg, Value::BigInt(count), sum] = row.values() else {
+                panic!("expected AVG, COUNT and SUM output")
+            };
+            *result
+                .entry((numeric_key(avg), *count, numeric_key(sum)))
+                .or_default() += weight;
+        }
+        result.retain(|_, weight| *weight != 0);
+        result
+    }
+
+    fn owned_output(engine: &JoinAvgEngine) -> Vec<(AvgRow, i64)> {
+        engine
+            .output()
+            .iter()
+            .map(|(row, weight)| (row.to_owned(), weight))
+            .collect()
+    }
+
+    fn accumulate(into: &mut BTreeMap<AvgRow, i64>, changes: impl Iterator<Item = (AvgRow, i64)>) {
+        for (row, weight) in changes {
+            *into.entry(row).or_default() += weight;
+        }
+        into.retain(|_, weight| *weight != 0);
+    }
+
+    fn run_history(history: &History) -> Result<(), TestCaseError> {
+        let (s_schema, t_schema, d) = generated_schema();
+        let relation = [
+            Relation {
+                name: "s",
+                id: RelationId(1),
+                schema: &s_schema,
+            },
+            Relation {
+                name: "t",
+                id: RelationId(2),
+                schema: &t_schema,
+            },
+        ];
+        let sql = super::queries(false, false)[4].clone();
+        let plan = bind_join(&sql, &relation).unwrap();
+        let mut ids = Vec::new();
+        super::sources(&plan, &mut ids);
+        prop_assert_eq!(ids, [RelationId(1), RelationId(1), RelationId(2)]);
+        let mut engine = JoinAvgEngine::new(
+            &plan,
+            Limits {
+                input_rows: 32,
+                state_rows: 128,
+                output_rows: 32,
+                bytes: 4_000_000,
+                work: 1_000_000_000,
+            },
+        )
+        .unwrap();
+
+        let mut s = SBag::new();
+        let mut t = TBag::new();
+        let mut observed = BTreeMap::new();
+        accumulate(
+            &mut observed,
+            engine
+                .output()
+                .iter()
+                .map(|(row, weight)| (row.to_owned(), weight)),
+        );
+        prop_assert!(observed.is_empty());
+        prop_assert_eq!(
+            observed_full(&observed),
+            reference_full(&reference(&plan, &s_schema, &t_schema, d, &s, &t))
+        );
+        prop_assert_eq!(observed_count_sum(&observed), raw_count_sum(&s, &t, d));
+
+        for (cut, (s_rows, t_rows, invalid)) in history.iter().enumerate() {
+            let next_s = snapshot(s_rows);
+            let next_t = snapshot(t_rows);
+            let ds = changes(&s, &next_s);
+            let dt = changes(&t, &next_t);
+            let s_delta = ds
+                .iter()
+                .map(|(key, weight)| (s_row(&s_schema, d, *key), *weight))
+                .collect::<Vec<_>>();
+            let t_delta = dt
+                .iter()
+                .map(|(key, weight)| (t_row(&t_schema, *key), *weight))
+                .collect::<Vec<_>>();
+            let epoch = Epoch(cut as u64);
+
+            if *invalid {
+                let mut rejected_s = s_delta.clone();
+                rejected_s.push((s_row(&s_schema, d, (99, None, false, None, 0)), -1));
+                let before = observed.clone();
+                let before_output = owned_output(&engine);
+                prop_assert_eq!(
+                    engine
+                        .apply_sources(
+                            epoch,
+                            &[(RelationId(1), &rejected_s), (RelationId(2), &t_delta),],
+                        )
+                        .err(),
+                    Some(Error::InvalidMultiplicity)
+                );
+                prop_assert_eq!(engine.epoch(), epoch);
+                prop_assert_eq!(owned_output(&engine), before_output);
+                prop_assert_eq!(&observed, &before);
+                prop_assert_eq!(
+                    observed_full(&observed),
+                    reference_full(&reference(&plan, &s_schema, &t_schema, d, &s, &t))
+                );
+                prop_assert_eq!(observed_count_sum(&observed), raw_count_sum(&s, &t, d));
+            }
+
+            let emitted = engine
+                .apply_sources(
+                    epoch,
+                    &[(RelationId(1), &s_delta), (RelationId(2), &t_delta)],
+                )
+                .unwrap();
+            accumulate(
+                &mut observed,
+                emitted.iter().map(|(row, weight)| (row.to_owned(), weight)),
+            );
+            s = next_s;
+            t = next_t;
+            prop_assert_eq!(
+                observed_full(&observed),
+                reference_full(&reference(&plan, &s_schema, &t_schema, d, &s, &t))
+            );
+            prop_assert_eq!(observed_count_sum(&observed), raw_count_sum(&s, &t, d));
+            prop_assert_eq!(engine.epoch(), Epoch(cut as u64 + 1));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn generated_union_role_ordered_aggregate_sql_histories_match_every_cut() {
+        let coverage = Cell::new((false, false, false, false, false, false, false, false));
+        TestRunner::new(Config {
+            cases: 96,
+            rng_seed: RngSeed::Fixed(0x1450_0044),
+            rng_algorithm: RngAlgorithm::ChaCha,
+            failure_persistence: None,
+            max_shrink_iters: 512,
+            ..Config::default()
+        })
+        .run(&sql_strategy(), |history| {
+            let (
+                mut duplicate,
+                mut null_region_match,
+                mut null_amount_match,
+                mut passed_filter,
+                mut filtered_match,
+                mut repeated_role_match,
+                mut simultaneous,
+                mut rejected,
+            ) = coverage.get();
+            let mut old_s = SBag::new();
+            let mut old_t = TBag::new();
+            for (s_rows, t_rows, invalid) in &history {
+                let next_s = snapshot(s_rows);
+                let next_t = snapshot(t_rows);
+                let ds = changes(&old_s, &next_s);
+                let dt = changes(&old_t, &next_t);
+                duplicate |= next_s.values().any(|&weight| weight > 1)
+                    || next_t.values().any(|&weight| weight > 1);
+                simultaneous |= !ds.is_empty() && !dt.is_empty();
+                rejected |= *invalid;
+                for &(key, region, enabled, amount, _) in next_s.keys() {
+                    for &(right_key, _) in next_t.keys() {
+                        if key != right_key {
+                            continue;
+                        }
+                        if key > 1 {
+                            passed_filter = true;
+                            null_region_match |= region.is_none();
+                            null_amount_match |= amount.is_none();
+                            repeated_role_match |= enabled;
+                        } else if enabled {
+                            filtered_match = true;
+                        }
+                    }
+                }
+                old_s = next_s;
+                old_t = next_t;
+            }
+            coverage.set((
+                duplicate,
+                null_region_match,
+                null_amount_match,
+                passed_filter,
+                filtered_match,
+                repeated_role_match,
+                simultaneous,
+                rejected,
+            ));
+            run_history(&history)
+        })
+        .unwrap();
+        assert_eq!(
+            coverage.get(),
+            (true, true, true, true, true, true, true, true)
+        );
+    }
+
     #[test]
     fn raw_cuts() {
         assert_eq!(
