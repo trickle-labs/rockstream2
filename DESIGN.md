@@ -1,6 +1,6 @@
 # Rockstream 2: design for a cloud-native incremental database
 
-**Status:** Proposed architecture, updated 2026-11-27. **Implementation:** [G0 complete; G1 ongoing](docs/planning/implementation-plan.md#1-delivery-strategy). No production engine or qualified deployment profile. Scoped G0 observations do not establish later-gate guarantees.
+**Status:** Proposed architecture, updated 2026-11-27. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
 
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
