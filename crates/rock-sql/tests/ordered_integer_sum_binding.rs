@@ -1,6 +1,6 @@
 use rock_algebra::Node;
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
-use rock_sql::{Relation, bind, bind_join};
+use rock_sql::{BindError, Relation, bind, bind_join};
 fn field(id: u64, name: &str, ty: LogicalType) -> Field {
     Field {
         id: FieldId(id),
@@ -45,6 +45,21 @@ fn integer_pair_uses_ordered_slots_and_decimal_pair_keeps_legacy_path() {
         panic!("projection")
     };
     assert!(matches!(input.node(), Node::CountSumDecimal { .. }));
+    let grouped = bind_join(
+        "SELECT l.k, COUNT(*), SUM(r.d) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+        &rel,
+    )
+    .unwrap();
+    assert!(
+        matches!(grouped.node(), Node::Project { input, .. } if matches!(input.node(), Node::CountSumDecimal { .. }))
+    );
+    assert!(matches!(
+        bind_join(
+            "SELECT COUNT(*), SUM(r.d) FROM l JOIN r ON l.k=r.k GROUP BY l.k",
+            &rel
+        ),
+        Err(BindError::Unsupported)
+    ));
     assert!(
         bind_join(
             "SELECT COUNT(*), SUM(r.i) FROM l JOIN r ON l.k=r.k WHERE r.k>0",
