@@ -121,10 +121,62 @@ async fn open(
     DurableAdmission::open(store, root.clone(), scope(), fence, limits()).await
 }
 
+async fn check_conflict_revalidation(
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+) -> Result<(), Box<dyn Error>> {
+    let root = Path::from(format!("{prefix}/root"));
+    let mut initialized = open(store.clone(), &root, FENCE).await?;
+    initialized
+        .register_generation(CLIENT_A, GENERATION)
+        .await?;
+    initialized
+        .register_generation(CLIENT_B, GENERATION)
+        .await?;
+    drop(initialized);
+
+    let faults = Arc::new(Faults::default());
+    let fault_store: Arc<dyn ObjectStore> = Arc::new(FaultStore {
+        inner: store.clone(),
+        root: root.to_string(),
+        faults: faults.clone(),
+    });
+    let mut losing = open(fault_store, &root, FENCE).await?;
+    let winning = open(store.clone(), &root, FENCE).await?;
+    faults.arm_conflict_after_advance(
+        winning,
+        transaction(CLIENT_B, 0, vec![change(1, None, Some(10))]),
+    );
+
+    let stale_insert = transaction(CLIENT_A, 0, vec![change(1, None, Some(20))]);
+    let expected = Outcome::Rejected {
+        at: rock_core::Epoch(1),
+        reason: rock_meta::Rejection::StalePreimage,
+    };
+    assert_eq!(losing.accept(stale_insert.clone()).await?, expected);
+    assert!(faults.advanced.load(Ordering::Acquire));
+    assert_eq!(losing.input_head().0, 1);
+    assert_eq!(
+        losing.image(&PrimaryKey::new(RELATION, row(1, 1))),
+        Some(&row(2, 10))
+    );
+
+    drop(losing);
+    let mut recovered = open(store, &root, FENCE).await?;
+    assert_eq!(recovered.input_head().0, 1);
+    assert_eq!(recovered.accept(stale_insert).await?, expected);
+    assert_eq!(
+        recovered.image(&PrimaryKey::new(RELATION, row(1, 1))),
+        Some(&row(2, 10))
+    );
+    Ok(())
+}
+
 pub async fn run_fault_checks(
     store: Arc<dyn ObjectStore>,
     prefix: &str,
 ) -> Result<(), Box<dyn Error>> {
+    check_conflict_revalidation(store.clone(), &format!("{prefix}/concurrent-writers")).await?;
     let root = Path::from(format!("{prefix}/acceptance/root"));
     let faults = Arc::new(Faults::default());
     let fault_store: Arc<dyn ObjectStore> = Arc::new(FaultStore {
@@ -276,6 +328,7 @@ enum FaultSite {
     SegmentBefore,
     ManifestBefore,
     RootConflict,
+    RootConflictAfterAdvance,
     RootAfter,
     RootAfterAdvance,
 }
@@ -299,14 +352,22 @@ impl Faults {
         self.arm(FaultSite::RootAfterAdvance);
     }
 
+    fn arm_conflict_after_advance(&self, admission: DurableAdmission, input: InputTransaction) {
+        *self.advance.try_lock().expect("single test writer") = Some((admission, input));
+        self.arm(FaultSite::RootConflictAfterAdvance);
+    }
+
     fn take(&self, path: &Path, root: &str) -> Option<FaultSite> {
         let mut site = self.site.lock().unwrap();
         let matches = match *site {
             Some(FaultSite::SegmentBefore) => path.as_ref().contains("/attempts/"),
             Some(FaultSite::ManifestBefore) => path.as_ref().contains("/manifests/"),
-            Some(FaultSite::RootConflict | FaultSite::RootAfter | FaultSite::RootAfterAdvance) => {
-                path.as_ref() == root
-            }
+            Some(
+                FaultSite::RootConflict
+                | FaultSite::RootConflictAfterAdvance
+                | FaultSite::RootAfter
+                | FaultSite::RootAfterAdvance,
+            ) => path.as_ref() == root,
             None => false,
         };
         if matches {
@@ -364,6 +425,27 @@ impl ObjectStore for FaultStore {
                     path: path.to_string(),
                     source: Box::new(io::Error::other("injected stale root token")),
                 })
+            }
+            FaultSite::RootConflictAfterAdvance => {
+                let (mut admission, input) = self
+                    .faults
+                    .advance
+                    .lock()
+                    .await
+                    .take()
+                    .ok_or_else(|| injected(path))?;
+                admission
+                    .accept(input)
+                    .await
+                    .map_err(|error| os::Error::Generic {
+                        store: "rockstream-input-fault",
+                        source: Box::new(io::Error::other(format!(
+                            "competing root advance failed: {error:?}"
+                        ))),
+                    })?;
+                self.faults.advanced.store(true, Ordering::Release);
+                self.faults.delivered.fetch_add(1, Ordering::Relaxed);
+                self.inner.put_opts(path, payload, options).await
             }
             FaultSite::RootAfter | FaultSite::RootAfterAdvance => {
                 let committed = self.inner.put_opts(path, payload, options).await?;
@@ -755,6 +837,13 @@ mod tests {
         run_fault_checks(memory(), "faults")
             .await
             .expect("fault-boundary acceptance checks");
+    }
+
+    #[tokio::test]
+    async fn cas_conflict_revalidates_against_the_competing_accepted_image() {
+        check_conflict_revalidation(memory(), "concurrent-writers")
+            .await
+            .expect("concurrent writer conflict must be refreshed and revalidated");
     }
 
     #[tokio::test]
