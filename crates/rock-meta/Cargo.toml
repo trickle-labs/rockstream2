@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 object_store = { version = "=0.14.2", default-features = false }
 rock-core = { path = "../rock-core" }
-sha2 = "=0.10.9"
+sha2 = "=0.11.3"
 
 [lints.rust]
 unsafe_code = "forbid"
