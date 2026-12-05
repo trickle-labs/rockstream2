@@ -809,6 +809,13 @@ fn bind_aggregate(
         (Some(None), Some(Expr::Column(id)), None, Some(LogicalType::Decimal(_)))
             if matches!(plan.node(), Node::InnerJoin { .. }) =>
         {
+            if group_ids.iter().any(|group| {
+                !selected
+                    .iter()
+                    .any(|item| matches!(&item.expr, Expr::Column(field) if field == group))
+            }) {
+                return Err(BindError::Unsupported);
+            }
             Plan::count_sum_decimal(
                 plan,
                 group_ids,
