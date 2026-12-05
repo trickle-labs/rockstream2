@@ -788,6 +788,17 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let Some(fault) = metadata_fault {
         return metadata_response_loss::run(store, &fault, &http_metrics).await;
     }
+    if mode == "durable-input-check" {
+        durable_input::run_fault_checks(store, prefix).await?;
+        println!("DURABLE-INPUT-FAULTS delivered=4 lost-response-root-advance=pass");
+        return Ok(());
+    }
+    if mode == "durable-input-crash" {
+        return durable_input::run_crash_writer(store, prefix).await;
+    }
+    if mode == "durable-input-recover" {
+        return durable_input::run_crash_recovery(store, prefix).await;
+    }
     if mode.starts_with("pure-crash") {
         let isolated = isolate_store(store, Path::from(prefix.as_str()));
         return match mode.as_str() {
@@ -1131,6 +1142,7 @@ mod azure_no_copy;
 mod azure_sync_copy;
 mod copy_claims;
 mod count;
+mod durable_input;
 mod exact_parent;
 mod freshness;
 mod group;
