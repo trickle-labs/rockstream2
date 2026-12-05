@@ -444,6 +444,147 @@ fn grouped_count_self_join_downstream_limit_retries_the_whole_epoch() {
 }
 
 #[test]
+fn grouped_count_self_join_resource_rejections_retry_the_same_epoch() {
+    let source_schema = Schema::new(vec![
+        Field {
+            id: FieldId(1),
+            name: "group".into(),
+            data_type: LogicalType::BigInt,
+            nullable: false,
+        },
+        Field {
+            id: FieldId(2),
+            name: "value".into(),
+            data_type: LogicalType::BinaryUtf8V1,
+            nullable: false,
+        },
+    ])
+    .unwrap();
+    let plan = grouped_count_self_join(&source_schema, true);
+    let make_row = |value: String| {
+        Row::new(&source_schema, vec![Value::BigInt(7), Value::Text(value)]).unwrap()
+    };
+
+    for (bytes, work, expected_error) in [
+        (32_768, 100_000_000, Error::ByteLimit),
+        (32_000_000, 50_000_000, Error::WorkLimit),
+    ] {
+        let limits = Limits {
+            input_rows: 1,
+            state_rows: 64,
+            output_rows: 2,
+            bytes,
+            work,
+        };
+        let mut engine = JoinEngine::new(&plan, limits).unwrap();
+        let mut clean = JoinEngine::new(&plan, limits).unwrap();
+        assert!(
+            clean
+                .apply_self(Epoch(0), &vec![(make_row("x".into()), 1)])
+                .is_ok(),
+            "clean short input must fit with work={work}"
+        );
+        let mut observed = bag(engine.output());
+        let mut source = BTreeMap::new();
+        check_single_source_reference(&plan, &observed, &source);
+
+        let large = vec![(make_row("x".repeat(2_000_000)), 1)];
+        assert_eq!(
+            engine.apply_self(Epoch(0), &large),
+            Err(expected_error.clone())
+        );
+        assert_eq!(engine.epoch(), Epoch(0));
+        assert!(engine.output().is_empty());
+        check_single_source_reference(&plan, &observed, &source);
+
+        let retry = vec![(make_row("x".into()), 1)];
+        let delta = engine
+            .apply_self(Epoch(0), &retry)
+            .unwrap_or_else(|error| {
+                panic!("{expected_error:?} retry at work={work} failed: {error:?}")
+            })
+            .to_vec();
+        apply(&mut observed, &delta);
+        apply(&mut source, &retry);
+        check_single_source_reference(&plan, &observed, &source);
+
+        let drain = vec![(make_row("x".into()), -1)];
+        let delta = engine.apply_self(Epoch(1), &drain).unwrap().to_vec();
+        apply(&mut observed, &delta);
+        apply(&mut source, &drain);
+        assert!(observed.is_empty());
+        check_single_source_reference(&plan, &observed, &source);
+    }
+}
+
+#[test]
+fn grouped_count_self_join_rejects_non_identity_source_aliases() {
+    let source_schema = schema(&[(1, "group"), (2, "value")]);
+    let limits = Limits {
+        input_rows: 1,
+        state_rows: 64,
+        output_rows: 2,
+        bytes: 4_000_000,
+        work: 100_000_000,
+    };
+
+    let count_other = Plan::count(
+        Plan::source(RelationId(1), source_schema.clone()),
+        vec![FieldId(1)],
+        None,
+        FieldId(10),
+        "count".into(),
+    )
+    .unwrap();
+    let other_relation = Plan::project(
+        Plan::source(RelationId(2), source_schema.clone()),
+        vec![
+            Projection {
+                id: FieldId(20),
+                name: "alias_group".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(21),
+                name: "alias_value".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+        ],
+    )
+    .unwrap();
+    let different_source =
+        Plan::inner_join(count_other, other_relation, vec![(FieldId(1), FieldId(20))]).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&different_source, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+
+    let count_same = Plan::count(
+        Plan::source(RelationId(1), source_schema.clone()),
+        vec![FieldId(1)],
+        None,
+        FieldId(10),
+        "count".into(),
+    )
+    .unwrap();
+    let lossy_alias = Plan::project(
+        Plan::source(RelationId(1), source_schema),
+        vec![Projection {
+            id: FieldId(20),
+            name: "alias_group".into(),
+            expr: Expr::Column(FieldId(1)),
+        }],
+    )
+    .unwrap();
+    let dropped_field =
+        Plan::inner_join(count_same, lossy_alias, vec![(FieldId(1), FieldId(20))]).unwrap();
+    assert!(matches!(
+        JoinEngine::new(&dropped_field, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+}
+
+#[test]
 fn grouped_count_child_feeds_join_and_downstream_count_atomically() {
     let left_schema = schema(&[(1, "group")]);
     let right_schema = schema(&[(20, "target"), (21, "marker")]);
