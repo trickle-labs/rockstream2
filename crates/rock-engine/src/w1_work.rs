@@ -3,7 +3,7 @@
 use crate::w1_observe::{Control, Counts, reset, set_control, snapshot};
 
 use rock_core::decimal::{Decimal, DecimalType};
-use rock_core::{Field, FieldId, LogicalType, Row, Schema, Value};
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use std::collections::BTreeMap;
 
 fn field(id: u64, name: &str, data_type: LogicalType) -> Field {
@@ -131,7 +131,7 @@ fn expected(schema: &Schema, background: &Bag) -> [Bag; 5] {
 }
 
 use crate::{JoinCountEngine, Limits};
-use rock_algebra::{Expr, Plan, Projection};
+use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use std::time::Instant;
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -300,6 +300,195 @@ fn plan(customers: &Schema, orders: &Schema) -> Plan {
             .collect(),
     )
     .unwrap()
+}
+
+fn same_source_count_join_plan(schema: &Schema) -> Plan {
+    let source = Plan::source(RelationId(1), schema.clone());
+    let count = Plan::count(
+        source.clone(),
+        vec![FieldId(1)],
+        None,
+        FieldId(10),
+        "group_count".into(),
+    )
+    .unwrap();
+    let alias = Plan::project(
+        source,
+        vec![
+            Projection {
+                id: FieldId(20),
+                name: "alias_group".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+            Projection {
+                id: FieldId(21),
+                name: "alias_key".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+            Projection {
+                id: FieldId(22),
+                name: "alias_value".into(),
+                expr: Expr::Column(FieldId(3)),
+            },
+        ],
+    )
+    .unwrap();
+    let join = Plan::inner_join(count, alias, vec![(FieldId(1), FieldId(21))]).unwrap();
+    Plan::count(
+        join,
+        vec![FieldId(1)],
+        None,
+        FieldId(30),
+        "match_count".into(),
+    )
+    .unwrap()
+}
+
+fn same_source_row(schema: &Schema, group: i64, key: i64, value: i64) -> Row {
+    Row::new(
+        schema,
+        vec![
+            Value::BigInt(group),
+            Value::BigInt(key),
+            Value::BigInt(value),
+        ],
+    )
+    .unwrap()
+}
+
+fn same_source_expected(plan: &Plan, source: &Bag) -> Bag {
+    evaluate(
+        plan,
+        &Sources::from([(
+            RelationId(1),
+            source
+                .iter()
+                .map(|(row, weight)| (row.clone(), *weight))
+                .collect(),
+        )]),
+        ReferenceLimits {
+            work: 1_000_000_000,
+            rows: 10_000,
+            bytes: 100_000_000,
+        },
+    )
+    .unwrap()
+}
+
+fn same_source_replay(unrelated: usize, control: Control) -> Measurement {
+    let source_schema = Schema::new(vec![
+        field(1, "group", LogicalType::BigInt),
+        field(2, "lookup", LogicalType::BigInt),
+        field(3, "value", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let plan = same_source_count_join_plan(&source_schema);
+    let mut engine = JoinCountEngine::new(
+        &plan,
+        Limits {
+            input_rows: 32,
+            state_rows: 512,
+            output_rows: 32,
+            bytes: 16_000_000,
+            work: 150_000_000,
+        },
+    )
+    .unwrap();
+    let mut actual = Bag::new();
+    let mut source = Bag::new();
+    assert!(engine.output().is_empty());
+    for (i, row) in std::iter::once(same_source_row(&source_schema, 0, 0, 0))
+        .chain((0..unrelated).map(|i| {
+            let key = i64::try_from(i).unwrap() + 1_000;
+            same_source_row(&source_schema, key, key, key)
+        }))
+        .enumerate()
+    {
+        let batch = vec![(row, 1)];
+        let delta = engine
+            .apply_sources(engine.epoch(), &[(RelationId(1), &batch)])
+            .unwrap()
+            .to_vec();
+        accumulate(&mut actual, &delta);
+        accumulate(&mut source, &batch);
+        assert_eq!(engine.epoch(), Epoch(u64::try_from(i + 1).unwrap()));
+    }
+    assert_eq!(actual, same_source_expected(&plan, &source));
+
+    let change = vec![(same_source_row(&source_schema, 0, 0, 1), 1)];
+    reset();
+    set_control(control);
+    let start = Instant::now();
+    let allocation = allocation_counter::measure(|| {
+        engine
+            .apply_sources(engine.epoch(), &[(RelationId(1), &change)])
+            .unwrap();
+    });
+    let elapsed = start.elapsed();
+    set_control(Control::Indexed);
+    let measurement = Measurement {
+        ops: snapshot(),
+        allocated: allocation.bytes_total,
+        peak_growth: allocation.bytes_max,
+        emissions: engine.output().len(),
+    };
+    eprintln!(
+        "same-source-count unrelated={unrelated} control={control:?} {measurement:?} elapsed={elapsed:?}"
+    );
+
+    let delta = engine.output().to_vec();
+    let mut delta_bag = Bag::new();
+    accumulate(&mut delta_bag, &delta);
+    assert_eq!(
+        delta_bag,
+        Bag::from([
+            (
+                Row::new(plan.schema(), vec![Value::BigInt(0), Value::BigInt(1)],).unwrap(),
+                -1,
+            ),
+            (
+                Row::new(plan.schema(), vec![Value::BigInt(0), Value::BigInt(2)],).unwrap(),
+                1,
+            ),
+        ])
+    );
+    accumulate(&mut actual, &delta);
+    accumulate(&mut source, &change);
+    assert_eq!(actual, same_source_expected(&plan, &source));
+    measurement
+}
+
+#[test]
+fn same_source_count_join_fixed_delta_is_key_local() {
+    let small = same_source_replay(1, Control::Indexed);
+    for unrelated in [10, 100] {
+        let measured = same_source_replay(unrelated, Control::Indexed);
+        assert!(
+            within_bounds(measured, small),
+            "same-source indexed {unrelated}× exceeded frozen limits: {measured:?}"
+        );
+    }
+    let scan = same_source_replay(100, Control::Scan);
+    assert!(
+        scan.ops.visits > 40 && !within_bounds(scan, small),
+        "same-source result-equivalent scan was not detected: {scan:?}"
+    );
+    let copy = same_source_replay(100, Control::Copy);
+    assert!(
+        copy.allocated > small.allocated + 8 * 1024 && !within_bounds(copy, small),
+        "same-source result-equivalent copy was not detected: {copy:?}"
+    );
+    let aggregate_scan = same_source_replay(100, Control::AggregateScan);
+    assert!(
+        aggregate_scan.ops.visits > 40 && !within_bounds(aggregate_scan, small),
+        "same-source aggregate scan was not detected: {aggregate_scan:?}"
+    );
+    let aggregate_copy = same_source_replay(100, Control::AggregateCopy);
+    assert!(
+        aggregate_copy.allocated > small.allocated + 8 * 1024
+            && !within_bounds(aggregate_copy, small),
+        "same-source aggregate copy was not detected: {aggregate_copy:?}"
+    );
 }
 
 #[test]
