@@ -559,6 +559,41 @@ fn grouped_count_self_join_rejects_non_identity_source_aliases() {
         Err(Error::UnsupportedPlan)
     ));
 
+    let count_reordered = Plan::count(
+        Plan::source(RelationId(1), source_schema.clone()),
+        vec![FieldId(1)],
+        None,
+        FieldId(10),
+        "count".into(),
+    )
+    .unwrap();
+    let reordered_alias = Plan::project(
+        Plan::source(RelationId(1), source_schema.clone()),
+        vec![
+            Projection {
+                id: FieldId(20),
+                name: "alias_value".into(),
+                expr: Expr::Column(FieldId(2)),
+            },
+            Projection {
+                id: FieldId(21),
+                name: "alias_group".into(),
+                expr: Expr::Column(FieldId(1)),
+            },
+        ],
+    )
+    .unwrap();
+    let reordered = Plan::inner_join(
+        count_reordered,
+        reordered_alias,
+        vec![(FieldId(1), FieldId(21))],
+    )
+    .unwrap();
+    assert!(matches!(
+        JoinEngine::new(&reordered, limits),
+        Err(Error::UnsupportedPlan)
+    ));
+
     let count_same = Plan::count(
         Plan::source(RelationId(1), source_schema.clone()),
         vec![FieldId(1)],
