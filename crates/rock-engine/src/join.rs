@@ -245,6 +245,32 @@ pub struct JoinEngine<'a> {
     pub(super) last_bytes: usize,
 }
 
+fn grouped_count_source_alias(count: &Plan, peer: &Plan) -> bool {
+    let Node::Count { input, .. } = count.node() else {
+        return false;
+    };
+    let Node::Source(source_id) = input.node() else {
+        return false;
+    };
+    let Node::Project {
+        input: peer_input,
+        expressions,
+    } = peer.node()
+    else {
+        return false;
+    };
+    let Node::Source(peer_id) = peer_input.node() else {
+        return false;
+    };
+    *source_id == *peer_id
+        && input.schema() == peer_input.schema()
+        && expressions.len() == input.schema().fields().len()
+        && expressions
+            .iter()
+            .zip(input.schema().fields())
+            .all(|(projection, field)| projection.expr == Expr::Column(field.id))
+}
+
 fn grouped_count_child(input: &Plan) -> Result<Option<(&Plan, bool)>, Error> {
     let Node::InnerJoin { left, right, .. } = input.node() else {
         return Ok(None);
@@ -263,8 +289,18 @@ fn grouped_count_child(input: &Plan) -> Result<Option<(&Plan, bool)>, Error> {
     let left_count = supported_count(left);
     let right_count = supported_count(right);
     match (left_count, right_count) {
-        (true, false) if matches!(right.node(), Node::Source(_)) => Ok(Some((left, true))),
-        (false, true) if matches!(left.node(), Node::Source(_)) => Ok(Some((right, false))),
+        (true, false)
+            if matches!(right.node(), Node::Source(_))
+                || grouped_count_source_alias(left, right) =>
+        {
+            Ok(Some((left, true)))
+        }
+        (false, true)
+            if matches!(left.node(), Node::Source(_))
+                || grouped_count_source_alias(right, left) =>
+        {
+            Ok(Some((right, false)))
+        }
         (false, false) => {
             if matches!(left.node(), Node::Count { .. })
                 || matches!(right.node(), Node::Count { .. })
@@ -431,7 +467,10 @@ impl<'a> JoinEngine<'a> {
         }
         // Both aliases must observe the same source schema. Different key
         // positions use two independently bounded arrangements.
-        if left_id == right_id && left_schema != right_schema {
+        let grouped_count_self_alias = grouped_child.is_some_and(|(child, is_left)| {
+            grouped_count_source_alias(child, if is_left { right } else { left })
+        });
+        if left_id == right_id && left_schema != right_schema && !grouped_count_self_alias {
             return Err(Error::UnsupportedPlan);
         }
         if left_id == right_id
@@ -571,19 +610,23 @@ impl<'a> JoinEngine<'a> {
         epoch: Epoch,
         changes: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
-        if self.upstream.is_some() {
+        if self.upstream.is_some() && self.left_id != self.right_id {
             return Err(Error::UnsupportedPlan);
         }
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,
         };
-        let prepared = self.prepare_self_epoch(epoch, changes, &mut budget)?;
+        let prepared = if self.upstream.is_some() {
+            self.prepare_count_sources(epoch, &[(self.left_id, changes)], &mut budget, false)?
+        } else {
+            self.prepare_self_epoch(epoch, changes, &mut budget)?
+        };
         self.commit_epoch(prepared);
         Ok(&self.output)
     }
 
-    /// Apply one complete epoch by physical source identity when a grouped COUNT feeds a join input.
+    /// Apply one complete epoch with one batch per physical source.
     pub fn apply_sources(
         &mut self,
         epoch: Epoch,
@@ -755,35 +798,48 @@ impl<'a> JoinEngine<'a> {
             return Err(Error::UnsupportedPlan);
         };
         let (left_id, right_id) = self.sources();
-        if left_id == right_id {
-            return Err(Error::UnsupportedPlan);
-        }
-        let mut left_batch = None;
-        let mut right_batch = None;
-        for (source, batch) in batches {
-            let slot = if *source == left_id {
-                &mut left_batch
-            } else if *source == right_id {
-                &mut right_batch
-            } else {
+        let same_source = left_id == right_id;
+        let (left_batch, right_batch) = if same_source {
+            let [(source, batch)] = batches else {
                 return Err(Error::WrongSource);
             };
-            if slot.replace(*batch).is_some() {
+            if *source != left_id {
                 return Err(Error::WrongSource);
             }
-        }
-        let (Some(left_batch), Some(right_batch)) = (left_batch, right_batch) else {
-            return Err(Error::WrongSource);
+            (*batch, *batch)
+        } else {
+            let mut left_batch = None;
+            let mut right_batch = None;
+            for (source, batch) in batches {
+                let slot = if *source == left_id {
+                    &mut left_batch
+                } else if *source == right_id {
+                    &mut right_batch
+                } else {
+                    return Err(Error::WrongSource);
+                };
+                if slot.replace(*batch).is_some() {
+                    return Err(Error::WrongSource);
+                }
+            }
+            let (Some(left_batch), Some(right_batch)) = (left_batch, right_batch) else {
+                return Err(Error::WrongSource);
+            };
+            (left_batch, right_batch)
         };
         if epoch != self.epoch {
             return Err(Error::WrongEpoch);
         }
         epoch.checked_next().ok_or(Error::EpochOverflow)?;
-        if left_batch
-            .len()
-            .checked_add(right_batch.len())
-            .is_none_or(|n| n > self.limits.input_rows)
-        {
+        let input_rows = if same_source {
+            left_batch.len()
+        } else {
+            left_batch
+                .len()
+                .checked_add(right_batch.len())
+                .ok_or(Error::InputLimit)?
+        };
+        if input_rows > self.limits.input_rows {
             return Err(Error::InputLimit);
         }
         let (upstream_source, upstream_batch, peer_batch) = if *is_left {
@@ -791,7 +847,9 @@ impl<'a> JoinEngine<'a> {
         } else {
             (right_id, right_batch, left_batch)
         };
-        self.validate_source_batch(epoch, !*is_left, peer_batch, budget)?;
+        if !same_source {
+            self.validate_source_batch(epoch, !*is_left, peer_batch, budget)?;
+        }
         let prepared = upstream.prepare_epoch(epoch, upstream_source, upstream_batch, budget)?;
         let (left_delta, right_delta) = if *is_left {
             (&prepared.output, peer_batch)
