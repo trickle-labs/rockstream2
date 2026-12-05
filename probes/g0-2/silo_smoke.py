@@ -468,6 +468,20 @@ def slate_recovery(binary):
     def recover(prefix, mode="recover"):
         return subprocess.run([binary, mode, prefix], capture_output=True, timeout=60, env=env)
 
+    faults = recover("durable-input-faults", "durable-input-check")
+    expect(
+        (faults.returncode, faults.stdout),
+        (0, b"DURABLE-INPUT-FAULTS delivered=4 lost-response-root-advance=pass\n"),
+        f"durable input fault checks: {faults.stderr!r}",
+    )
+    kill_at_ready("durable-input-crash", "durable-input-crash")
+    accepted = recover("durable-input-crash", "durable-input-recover")
+    expect(
+        (accepted.returncode, accepted.stdout),
+        (0, b"INPUT-RECOVERED head=2 retry=position-0\n"),
+        f"durable accepted-input recovery after root advance: {accepted.stderr!r}",
+    )
+
     kill_at_ready("publish", "crash-after-publish")
     result = recover("crash-after-publish")
     expect((result.returncode, result.stdout), (0, b"RECOVERED\n"), f"post-publish recovery: {result.stderr!r}")

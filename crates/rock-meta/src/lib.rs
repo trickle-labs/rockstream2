@@ -4,6 +4,13 @@
 //! Generation authentication, canonical hashing, durable publication, and
 //! allocator-level qualification are owned by callers and P2.5.
 
+mod durable;
+
+pub use durable::{
+    DurableAdmission, DurableError, DurableLimits, Fence, InputIdentity, InputTransaction,
+    RelationSchema, Scope,
+};
+
 use rock_core::{Epoch, RelationId, Row};
 use std::{collections::BTreeMap, mem::size_of};
 
@@ -67,6 +74,7 @@ pub enum Rejection {
     StalePreimage,
     DuplicatePrimaryKey,
     UnchangedImage,
+    SchemaMismatch,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,6 +132,20 @@ pub struct Admission {
     primary_key_bytes: usize,
     clients: BTreeMap<ClientId, ClientState>,
     outcome_count: usize,
+}
+
+/// A validated, not-yet-visible input transition. Durable callers persist its
+/// outcome before applying it to the in-memory primary-key image.
+pub(crate) struct Prepared {
+    transaction: Transaction,
+    outcome: Outcome,
+    next_head: Epoch,
+    next_primary_key_bytes: usize,
+}
+
+pub(crate) enum PrepareResult {
+    Replay(Outcome),
+    New(Prepared),
 }
 
 impl Admission {
@@ -215,7 +237,7 @@ impl Admission {
         Ok(())
     }
 
-    pub fn submit(&mut self, mut transaction: Transaction) -> Result<Outcome, Error> {
+    pub(crate) fn prepare(&self, mut transaction: Transaction) -> Result<PrepareResult, Error> {
         let request = transaction.request;
         let state = self
             .clients
@@ -235,7 +257,7 @@ impl Admission {
         }
         if let Some(recorded) = state.outcomes.get(&request.sequence) {
             return if recorded.digest == transaction.digest {
-                Ok(recorded.outcome)
+                Ok(PrepareResult::Replay(recorded.outcome))
             } else {
                 Err(Error::IdentityConflict)
             };
@@ -259,21 +281,27 @@ impl Admission {
             .windows(2)
             .any(|pair| pair[0].key == pair[1].key)
         {
-            return self.reject(transaction, Rejection::DuplicatePrimaryKey);
+            return Ok(PrepareResult::New(
+                self.rejected(transaction, Rejection::DuplicatePrimaryKey),
+            ));
         }
         if transaction
             .changes
             .iter()
             .any(|change| change.before == change.after)
         {
-            return self.reject(transaction, Rejection::UnchangedImage);
+            return Ok(PrepareResult::New(
+                self.rejected(transaction, Rejection::UnchangedImage),
+            ));
         }
         if transaction
             .changes
             .iter()
             .any(|change| self.primary_keys.get(&change.key) != change.before.as_ref())
         {
-            return self.reject(transaction, Rejection::StalePreimage);
+            return Ok(PrepareResult::New(
+                self.rejected(transaction, Rejection::StalePreimage),
+            ));
         }
 
         let position = self.input_head;
@@ -285,17 +313,82 @@ impl Admission {
             return Err(Error::ResourceLimit);
         }
 
-        let outcome = Outcome::Accepted { position };
-        self.record(request, transaction.digest, outcome)?;
-        for change in transaction.changes {
-            self.primary_keys.remove(&change.key);
-            if let Some(after) = change.after {
-                self.primary_keys.insert(change.key, after);
-            }
+        Ok(PrepareResult::New(Prepared {
+            transaction,
+            outcome: Outcome::Accepted { position },
+            next_head,
+            next_primary_key_bytes: next_bytes,
+        }))
+    }
+
+    pub(crate) fn prepare_rejection(
+        &self,
+        transaction: Transaction,
+        reason: Rejection,
+    ) -> Result<PrepareResult, Error> {
+        let request = transaction.request;
+        let state = self
+            .clients
+            .get(&request.client)
+            .ok_or(Error::UnknownClient)?;
+        if request.generation < state.generation {
+            return Err(Error::Expired);
         }
-        self.primary_key_bytes = next_bytes;
-        self.input_head = next_head;
+        if request.generation > state.generation {
+            return Err(Error::UnknownGeneration);
+        }
+        if request.sequence < state.replay_floor {
+            return Err(Error::Expired);
+        }
+        if request.sequence.0 - state.replay_floor.0 >= self.limits.max_sequence_span {
+            return Err(Error::SequenceOutsideWindow);
+        }
+        if let Some(recorded) = state.outcomes.get(&request.sequence) {
+            return if recorded.digest == transaction.digest {
+                Ok(PrepareResult::Replay(recorded.outcome))
+            } else {
+                Err(Error::IdentityConflict)
+            };
+        }
+        if state.closed {
+            return Err(Error::GenerationClosed);
+        }
+        if self.outcome_count >= self.limits.max_outcomes
+            || transaction.changes.len() > self.limits.max_changes_per_transaction
+            || transaction_bytes(&transaction.changes, transaction.changes.capacity())
+                .is_none_or(|bytes| bytes > self.limits.max_transaction_bytes)
+        {
+            return Err(Error::ResourceLimit);
+        }
+        Ok(PrepareResult::New(self.rejected(transaction, reason)))
+    }
+
+    pub(crate) fn commit(&mut self, prepared: Prepared) -> Result<Outcome, Error> {
+        let Prepared {
+            transaction,
+            outcome,
+            next_head,
+            next_primary_key_bytes,
+        } = prepared;
+        self.record(transaction.request, transaction.digest, outcome)?;
+        if matches!(outcome, Outcome::Accepted { .. }) {
+            for change in transaction.changes {
+                self.primary_keys.remove(&change.key);
+                if let Some(after) = change.after {
+                    self.primary_keys.insert(change.key, after);
+                }
+            }
+            self.primary_key_bytes = next_primary_key_bytes;
+            self.input_head = next_head;
+        }
         Ok(outcome)
+    }
+
+    pub fn submit(&mut self, transaction: Transaction) -> Result<Outcome, Error> {
+        match self.prepare(transaction)? {
+            PrepareResult::Replay(outcome) => Ok(outcome),
+            PrepareResult::New(prepared) => self.commit(prepared),
+        }
     }
 
     fn client_generation_mut(
@@ -313,13 +406,16 @@ impl Admission {
         Ok(state)
     }
 
-    fn reject(&mut self, transaction: Transaction, reason: Rejection) -> Result<Outcome, Error> {
-        let outcome = Outcome::Rejected {
-            at: self.input_head,
-            reason,
-        };
-        self.record(transaction.request, transaction.digest, outcome)?;
-        Ok(outcome)
+    fn rejected(&self, transaction: Transaction, reason: Rejection) -> Prepared {
+        Prepared {
+            transaction,
+            outcome: Outcome::Rejected {
+                at: self.input_head,
+                reason,
+            },
+            next_head: self.input_head,
+            next_primary_key_bytes: self.primary_key_bytes,
+        }
     }
 
     fn record(

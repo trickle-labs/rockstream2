@@ -6,7 +6,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
+object_store = { version = "=0.14.2", default-features = false }
 rock-core = { path = "../rock-core" }
+sha2 = "=0.10.9"
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -242,10 +242,16 @@ class BackendIsolationTests(unittest.TestCase):
     def test_recovery_processes_override_inherited_azure_backend(self):
         child = MagicMock(returncode=-9)
         child.communicate.return_value = (b"", b"")
+        completed_fault_check = SimpleNamespace(
+            returncode=0,
+            stdout=b"DURABLE-INPUT-FAULTS delivered=4 lost-response-root-advance=pass\n",
+            stderr=b"",
+        )
         with patch.dict(os.environ, {"ROCKSTREAM_G02_BACKEND": "azure",
                                     "AZURE_STORAGE_ACCESS_KEY": "sentinel-secret"}), \
              patch("silo_smoke.subprocess.Popen", return_value=child) as popen, \
-             patch("silo_smoke.subprocess.run", side_effect=RuntimeError("stop")) as run, \
+             patch("silo_smoke.subprocess.run",
+                   side_effect=[completed_fault_check, RuntimeError("stop")]) as run, \
              patch("silo_smoke.wait_for_ready", return_value=(b"READY\n", b"")):
             with self.assertRaisesRegex(RuntimeError, "stop"):
                 slate_recovery("probe")

@@ -19,6 +19,12 @@ cargo build --locked --manifest-path probes/g0-2/slate/Cargo.toml
 python3 probes/g0-2/silo_smoke.py probes/g0-2/slate/target/debug/g0-2-slate-probe
 ```
 
+The runner also checks the layout-neutral durable input root: segment and
+manifest failures, root CAS conflicts, a lost CAS response followed by another
+root advance, and `SIGKILL` recovery with an accepted identity replayed. These
+checks exercise the local acceptance boundary; they do not select or qualify a
+G2 storage layout.
+
 Run the local Python tests without Docker using:
 
 ```sh
