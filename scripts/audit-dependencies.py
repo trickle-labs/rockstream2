@@ -13,7 +13,10 @@ import tempfile
 # individual reasons and scope in docs/development/dependency-maintenance.md.
 EXPIRY = datetime.date(2026, 12, 31)
 EXCEPTIONS = {
-    'Cargo.lock': {('RUSTSEC-2026-0543', 'chrono', '0.4.45')},
+    'Cargo.lock': {
+        ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
+        ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
+    },
     'probes/g0-2/slate/Cargo.lock': {
         ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
         ('RUSTSEC-2025-0141', 'bincode', '1.3.3'),

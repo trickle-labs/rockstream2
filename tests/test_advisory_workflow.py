@@ -44,7 +44,13 @@ class AdvisoryWorkflow(unittest.TestCase):
         known = report()
         known['warnings'] = {'unmaintained': [warning()]}
         audit.validate(known, 'Cargo.lock', current)
-        for item in (warning(version='0.4.46'), warning('RUSTSEC-2025-0141', 'bincode', '1.3.3')):
+        storage_dependency = report()
+        storage_dependency['warnings'] = {
+            'unmaintained': [warning('RUSTSEC-2026-0542', 'humantime', '2.4.0')],
+        }
+        audit.validate(storage_dependency, 'Cargo.lock', current)
+        for item in (warning(version='0.4.46'), warning('RUSTSEC-2025-0141', 'bincode', '1.3.3'),
+                     warning('RUSTSEC-2026-0542', 'humantime', '2.4.1')):
             changed = report()
             changed['warnings'] = {'unmaintained': [item]}
             with self.assertRaises(ValueError):
