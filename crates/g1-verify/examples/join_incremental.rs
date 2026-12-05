@@ -164,6 +164,13 @@ fn transcript() -> Vec<String> {
         ),
         (vec![(l, -1)], vec![(r2, -1)]),
         (vec![], vec![]),
+        // Minimized from the P1.5 omitted-cross-term property (seed
+        // 0x14500102): inserting L while retracting the only R leaves empty.
+        (vec![], vec![(row(&schema, Some(2), 0), 1)]),
+        (
+            vec![(row(&schema, Some(2), 0), 1)],
+            vec![(row(&schema, Some(2), 0), -1)],
+        ),
     ];
     let mut observed = Bag::new();
     let mut left_snapshot = Bag::new();
@@ -221,7 +228,15 @@ mod tests {
     fn complete_cuts_match_raw_expected_bags() {
         assert_eq!(
             super::transcript(),
-            ["0|", "1|11:29:6", "2|11:29:2,12:30:1", "3|", "4|"]
+            [
+                "0|",
+                "1|11:29:6",
+                "2|11:29:2,12:30:1",
+                "3|",
+                "4|",
+                "5|",
+                "6|",
+            ]
         );
     }
 }

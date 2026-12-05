@@ -606,6 +606,15 @@ incremental_join_sql = [
     incremental_join_cut(3, incremental_join_query),
     'BEGIN; COMMIT;',
     incremental_join_cut(4, incremental_join_query),
+    'BEGIN;',
+    'INSERT INTO rights VALUES (2,0);',
+    'COMMIT;',
+    incremental_join_cut(5, incremental_join_query),
+    'BEGIN;',
+    'INSERT INTO lefts VALUES (2,0);',
+    'DELETE FROM rights WHERE id=2 AND value=0;',
+    'COMMIT;',
+    incremental_join_cut(6, incremental_join_query),
 ]
 incremental_join_run = subprocess.run(
     ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-A', '-t', '-d', 'postgres'],
@@ -614,11 +623,11 @@ incremental_join_run = subprocess.run(
 if incremental_join_run.returncode != 0:
     raise RuntimeError(f'PostgreSQL incremental join comparison failed: {incremental_join_run.stderr.strip()}')
 incremental_join_postgres = incremental_join_run.stdout.splitlines()
-if (len(incremental_join_postgres) != 6 or
+if (len(incremental_join_postgres) != 8 or
         incremental_join != incremental_join_postgres[:2] + incremental_join_postgres[3:] or
         incremental_join_postgres[1] == incremental_join_postgres[2]):
     raise AssertionError(f'incremental join cuts or wrong-key control failed: engine={incremental_join!r}, postgres={incremental_join_postgres!r}')
-print('PostgreSQL original-SQL incremental join cuts and wrong-key control passed')
+print('PostgreSQL original-SQL incremental join cuts, minimized generated cross-term replay, and wrong-key control passed')
 
 # Compare join/COUNT binding to the original SQL, not the bound plan.
 join_count_reference = subprocess.run(
