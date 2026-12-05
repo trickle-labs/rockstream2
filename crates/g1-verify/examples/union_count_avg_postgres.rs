@@ -759,7 +759,7 @@ mod tests {
                 mut passed_filter,
                 mut filtered_match,
                 mut repeated_role_match,
-                mut simultaneous,
+                mut matching_cross_term,
                 mut rejected,
             ) = coverage.get();
             let mut old_s = SBag::new();
@@ -771,7 +771,13 @@ mod tests {
                 let dt = changes(&old_t, &next_t);
                 duplicate |= next_s.values().any(|&weight| weight > 1)
                     || next_t.values().any(|&weight| weight > 1);
-                simultaneous |= !ds.is_empty() && !dt.is_empty();
+                matching_cross_term |= ds.iter().any(|((key, _, _, _, _), left_weight)| {
+                    *key > 1
+                        && *left_weight > 0
+                        && dt.iter().any(|((right_key, _), right_weight)| {
+                            *right_key == *key && *right_weight > 0
+                        })
+                });
                 rejected |= *invalid;
                 for &(key, region, enabled, amount, _) in next_s.keys() {
                     for &(right_key, _) in next_t.keys() {
@@ -798,7 +804,7 @@ mod tests {
                 passed_filter,
                 filtered_match,
                 repeated_role_match,
-                simultaneous,
+                matching_cross_term,
                 rejected,
             ));
             run_history(&history)
