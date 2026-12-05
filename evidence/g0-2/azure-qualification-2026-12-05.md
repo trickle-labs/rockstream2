@@ -41,6 +41,13 @@ changed/new source files, excluding generated build output and this evidence
 record). Pinned SlateDB 0.18.1 worker binary SHA-256:
 `acf2bb455c028b7ab2e4053c6462e8c163a6774dc017be3371153c3ad77278d7`.
 
+All Azure data-plane runs recorded below predate this branch's rebase onto
+current `main` at `b44e6cc51f1137e60dd0e35c69116b2dbdc6e62e` (including #449,
+#450 and #451). Each run's source manifest and worker binary fingerprints
+remain the authoritative candidate identity for that observation. No Azure
+run was executed from this rebased PR head; post-rebase local verification is
+recorded in [PR #453](https://github.com/trickle-labs/rockstream2/pull/453).
+
 ## Results
 
 ### Restart smoke — passed
@@ -479,8 +486,11 @@ At 2026-12-05 18:03 UTC, a read-only `az storage blob list --include vd --auth-m
 | **Total** | **1,064** | **228,130** |
 
 The corresponding raw version-list receipt digests, in table order, are: `37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570`, `c864946122e80870ed197f57d9fd10dc9976a173f4b29b20e187bd22612acee4`, `bdedb5beb560da63d474efbd53a0819ca037ca19e03d723f97b18938c4422ea0`, `0b720f9855a6a407df6c7a5d6be31a71b3a23ca4f31998e91cf89654ba031220`, `fd6bbab111676b02dc72beb0ffbd97c3cac160a18e44857558c8530d2b78f660`, `4af5c4dfb35b756c3f437218b52406e8594f14599a5fb2879a63954a3c22cf0c`, `8f3684df489a12e3e9d12ec888d6acb59941243ca0574c844b44bca15c82b49a`, `4fe724069b7c33ae67f27a73188a9c6e20cfa92924c818472231437bb53db71b`, `fe645405b40cb402ef9f2d12e1e1966471f49ef3480a868e9bb54d99c021a203`, `1da47c79ea63917267cdab2bc6a3284006e33eea5c152417b9e4af8dbad5cc8c`, `0a09232fabd5640c521bcc04189c674ec621b1c679316430a16f73b51f037ec0`, `d36bf027de656ec64a1bc959e3a23e40d8599066da82eaa713953cf31b14ef8f`, `c64766c30539ec5d607222dc0236ba4cff395d59e5a27dbbf7a00131e1a634e0`, `d463944d53d35efc913648099e73d293b6029814aec664234824e42aaa353fc4`, and `463b690c232e08fef61336b795eaaf34a2c021fed259ac3716db118adb9cd74b`. The first audit returned no rows outside its 14 requested prefixes. The
-restart-smoke run then performed a separate retained-version query scoped only
-to its new exact prefix; totals above combine those two scoped receipts. This
-The diagnostic receipt digest for the sixteenth row is `117bedc20aac61924d318cb771beee22c1eb571f604bad9c73ea0bfb1710b048`. The restart-smoke and diagnostic runs each made separate retained-version queries scoped to their own prefixes. The original 18:03 audit downloaded no blob bodies; the diagnostic later downloaded three exact versions under its own prefix. Totals combine only these scoped receipts and are not an account-wide or container-wide inventory.
+restart-smoke and diagnostic runs each made a separate retained-version query
+scoped only to their own exact prefix. The diagnostic receipt digest for the
+sixteenth row is `117bedc20aac61924d318cb771beee22c1eb571f604bad9c73ea0bfb1710b048`.
+The original 18:03 audit downloaded no blob bodies; the diagnostic later
+downloaded three exact versions under its own prefix. Totals combine only
+these scoped receipts and are not an account-wide or container-wide inventory.
 
 The measured follow-up subtotal is 3,574 worker attempts, 187,979 request-body bytes and 502,026 response-body bytes consumed. Applying the frozen highest transaction rate of USD $0.1165 per 10,000 operations gives a conservative estimate of about USD $0.0416 for those worker requests, excluding Azure CLI control/list/delete/version-download transactions. The frozen maximum of 9,216 attempts gives about USD $0.1074 at that same rate. Applying the frozen North Europe Hot GZRS storage and replication rates to the maximum 13,635,584-byte body-plus-copy bound gives an estimated USD $0.00086 for one month of storage plus geo-replication; the observed 228,130 retained bytes alone correspond to about USD $0.000014 per month at those rates. Prices were taken from the [Microsoft Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices) and [Blob Storage pricing](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/) on 2026-12-05. These are estimates, not a billing query; no account invoice or usage endpoint was accessed. The full campaign estimate is USD $4.50 against ADR 0015's USD $25 estimated limit and $20 reforecast marker.
