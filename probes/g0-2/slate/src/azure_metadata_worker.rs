@@ -13,6 +13,8 @@ use time::{Duration, OffsetDateTime};
 
 const MAX_CONTROL_BYTES: usize = 4096;
 const MAX_PREFLIGHT_BYTES: usize = 2_000_000 + MAX_CONTROL_BYTES;
+pub(crate) const CAPACITY_CONTROL_ATTEMPT_RESERVE: u64 = 224;
+const CAPACITY_MIN_ATTEMPTS: u64 = 523 + CAPACITY_CONTROL_ATTEMPT_RESERVE;
 
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -911,8 +913,8 @@ impl Worker {
         let plan = read_private(&directory, "worker-plan.json", 32 * 1024)?;
         let frozen: Plan = decode(&plan)?;
         let (min_attempts, min_body_bytes, min_response_bytes) = match workload {
-            // Three layouts require 523 ordinary attempts including the seed PUT, plus 96 reserved control GETs.
-            Workload::MetadataCapacity => (619, 10_166, 15),
+            // Reserve one control GET per 500 ms across the full 110-second grant.
+            Workload::MetadataCapacity => (CAPACITY_MIN_ATTEMPTS, 10_166, 15),
             // W1-G needs 61 direct calls and 1,067 PUT bytes. The two controls
             // add 25 calls and 407 bytes, and the required copy adds a HEAD and
             // bodyless PUT. The cut-4 hybrid root is a 298-byte GET response.
@@ -2364,7 +2366,9 @@ pub(crate) mod tests {
 
     #[test]
     fn metadata_capacity_worker_requires_its_bounded_comparison_quota() {
-        for (attempts, body) in [(618, 10_166), (619, 10_165)] {
+        assert_eq!(CAPACITY_CONTROL_ATTEMPT_RESERVE, 224);
+        assert_eq!(CAPACITY_MIN_ATTEMPTS, 747);
+        for (attempts, body) in [(746, 10_166), (747, 10_165)] {
             let fixture = Fixture::new();
             let grant = fixture.install_metadata_capacity(attempts, body, 64 * 1024);
             let bytes = fixture.json(&format!("grant-{WORKER}.json"), &grant);
@@ -2378,7 +2382,7 @@ pub(crate) mod tests {
         }
 
         let fixture = Fixture::new();
-        let grant = fixture.install_metadata_capacity(619, 10_166, 64 * 1024);
+        let grant = fixture.install_metadata_capacity(747, 10_166, 64 * 1024);
         let bytes = fixture.json(&format!("grant-{WORKER}.json"), &grant);
         let worker = Worker::consume(
             bytes.as_slice(),
@@ -2386,7 +2390,7 @@ pub(crate) mod tests {
             Workload::MetadataCapacity,
         )
         .unwrap();
-        assert_eq!(worker.limits.attempts, 619);
+        assert_eq!(worker.limits.attempts, 747);
         assert_eq!(worker.limits.body_bytes, 10_166);
         assert_eq!(
             worker.reserved_control_path.as_deref(),

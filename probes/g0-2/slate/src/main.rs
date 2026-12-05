@@ -216,7 +216,10 @@ fn store_from_env(
                     DispatchBudget::new(attempts, bytes, usize::try_from(response_per_attempt)?)
                         .with_deadline(deadline);
                 if let Some(path) = control_path {
-                    budget = budget.with_control_attempt_reserve(path, 96);
+                    budget = budget.with_control_attempt_reserve(
+                        path,
+                        azure_metadata_worker::CAPACITY_CONTROL_ATTEMPT_RESERVE,
+                    );
                 }
                 Arc::new(CappedConnector {
                     inner: counted,
