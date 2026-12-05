@@ -501,6 +501,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "rock-meta"
+version = "0.1.0"
+dependencies = [
+ "rock-core",
+]
+
+[[package]]
 name = "rock-sql"
 version = "0.1.0"
 dependencies = [
