@@ -57,6 +57,7 @@ struct State {
 #[derive(Debug)]
 pub struct MutationJournal {
     state: Mutex<State>,
+    started: std::time::Instant,
     directory: File,
     directory_path: PathBuf,
     file_name: String,
@@ -95,6 +96,11 @@ pub(crate) fn trusted_directory(path: &Path) -> io::Result<File> {
 impl MutationJournal {
     pub fn create(directory: &Path, run: uuid::Uuid) -> io::Result<Self> {
         use rustix::fs::{openat, Mode, OFlags};
+        let started = std::time::Instant::now();
+        let started_unix_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(io::Error::other)?
+            .as_millis();
         let directory_handle = trusted_directory(directory)?;
         let name = format!("{run}-{}.jsonl", uuid::Uuid::new_v4());
         let file = File::from(openat(
@@ -111,12 +117,13 @@ impl MutationJournal {
                 failed: false,
                 bytes_written: 0,
             }),
+            started,
             directory: directory_handle,
             directory_path: directory.to_owned(),
             file_name: name,
         };
         journal.record(&format!(
-            "{{\"version\":1,\"event\":\"run\",\"run_id\":\"{run}\"}}\n"
+            "{{\"version\":1,\"event\":\"run\",\"run_id\":\"{run}\",\"started_unix_ms\":{started_unix_ms}}}\n"
         ))?;
         Ok(journal)
     }
@@ -216,6 +223,18 @@ fn sanitize_transport_error(error: HttpError) -> HttpError {
     HttpError::new(error.kind(), io::Error::other("Azure transport error"))
 }
 
+fn error_kind_name(kind: HttpErrorKind) -> &'static str {
+    match kind {
+        HttpErrorKind::Connect => "connect",
+        HttpErrorKind::Request => "request",
+        HttpErrorKind::Timeout => "timeout",
+        HttpErrorKind::Interrupted => "interrupted",
+        HttpErrorKind::Decode => "decode",
+        HttpErrorKind::Unknown => "unknown",
+        _ => "other",
+    }
+}
+
 #[async_trait]
 impl HttpService for JournalService {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
@@ -237,9 +256,12 @@ impl HttpService for JournalService {
         // The query and all headers may contain credentials; neither is persisted.
         let path_hash = format!("{:x}", Sha256::digest(request.uri().path().as_bytes()));
         let size = request.body().content_length();
-        self.journal.record(&format!("{{\"version\":1,\"event\":\"dispatch\",\"id\":\"{id}\",\"method\":\"{method}\",\"path_sha256\":\"{path_hash}\",\"body_bytes\":{size}}}\n")).map_err(|_| journal_error())?;
+        let since_journal_start_us = self.journal.started.elapsed().as_micros();
+        self.journal.record(&format!("{{\"version\":1,\"event\":\"dispatch\",\"id\":\"{id}\",\"method\":\"{method}\",\"path_sha256\":\"{path_hash}\",\"body_bytes\":{size},\"since_journal_start_us\":{since_journal_start_us}}}\n")).map_err(|_| journal_error())?;
+        let started = std::time::Instant::now();
         let result = self.inner.execute(request).await;
-        let (state, status) = match &result {
+        let elapsed_us = started.elapsed().as_micros();
+        let (state, status, error_kind) = match &result {
             Ok(response) => {
                 let status = response.status().as_u16();
                 let copy_pending = response
@@ -257,11 +279,18 @@ impl HttpService for JournalService {
                 (
                     if terminal { "terminal" } else { "ambiguous" },
                     status.to_string(),
+                    None,
                 )
             }
-            Err(_) => ("ambiguous", "null".to_owned()),
+            Err(error) => (
+                "ambiguous",
+                "null".to_owned(),
+                Some(error_kind_name(error.kind())),
+            ),
         };
-        self.journal.record(&format!("{{\"version\":1,\"event\":\"outcome\",\"id\":\"{id}\",\"state\":\"{state}\",\"status\":{status}}}\n")).map_err(|_| journal_error())?;
+        let error_kind = error_kind.map_or_else(|| "null".to_owned(), |kind| format!("\"{kind}\""));
+        let since_journal_start_us = self.journal.started.elapsed().as_micros();
+        self.journal.record(&format!("{{\"version\":1,\"event\":\"outcome\",\"id\":\"{id}\",\"state\":\"{state}\",\"status\":{status},\"elapsed_us\":{elapsed_us},\"error_kind\":{error_kind},\"since_journal_start_us\":{since_journal_start_us}}}\n")).map_err(|_| journal_error())?;
         result.map_err(sanitize_transport_error)
     }
 }
@@ -566,6 +595,12 @@ mod tests {
             assert_eq!(log.lines().count(), 3);
             assert!(log.contains("\"event\":\"dispatch\""));
             assert!(log.contains(&format!("\"state\":\"{expected}\"")));
+            assert!(log.contains("\"elapsed_us\":"));
+            if error {
+                assert!(log.contains("\"error_kind\":\"unknown\""));
+            } else {
+                assert!(log.contains("\"error_kind\":null"));
+            }
             let ids: Vec<_> = log
                 .lines()
                 .filter_map(|line| {

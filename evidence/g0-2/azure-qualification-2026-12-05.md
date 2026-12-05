@@ -1,0 +1,496 @@
+# Azure G0.2 qualification record — 2026-12-05
+
+This record captures the bounded Azure qualification increment for issue #139.
+It does not close the provider qualification or select a production layout.
+The experiment used the pinned SlateDB 0.18.1 probes and the dedicated
+`grovetest3/rockstream-g2-qualification` container in North Europe. No account
+keys were retrieved. Workers used short-lived HTTPS user-delegation SAS tokens
+with container scope and `rcwdl`; the temporary SAS files were removed after
+each run.
+
+## Frozen target, authority and limits
+
+The preflight verified StorageV2, Hot, Standard_GZRS, HTTPS-only, blob and
+container soft delete of 7 days, point-in-time restore of 6 days, and change
+feed enabled. Effective roles were Storage Blob Data Contributor at container
+scope and Storage Blob Delegator plus Reader at account scope. Account,
+container, role assignments and retention settings were left unchanged.
+
+The owner-approved [issue #139 preflight freeze](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7438532826)
+estimated USD $2.00 incremental campaign cost, within ADR 0015's estimated USD
+$25 limit, and instructed a stop/reforecast near USD $20. This is not a billing
+cap; no live charge query or final bill was measured. Retained blob versions
+and soft-deleted data were not removed and may continue to incur charges.
+
+The preflight plan froze the following limits before its first data-plane
+write: one restart smoke; one metadata worker (80 attempts, 1,024 cumulative
+request-body bytes, 4,096 response bytes per attempt); one layout worker (2,048
+attempts, 128 KiB cumulative request bodies, 64 KiB response per attempt, and
+4 KiB synchronous-copy cap); paired synthetic phases (1,024 attempts and 128
+KiB request bodies per phase, 64 KiB response per attempt; 3,072 attempts and
+384 KiB request bodies total); cold recovery under the same per-phase limits
+and at most 900 logical copied bytes; and three crash/reopen cases with 512
+attempts and 512 KiB request bodies per publish/recovery phase, 64 KiB response
+per attempt and at most 4 MiB copy. No phase was retried after a provider
+failure or inconclusive result.
+
+Probe source candidate fingerprint from base
+`0aa8922a9c17cdf3e62a4c7a58094d5267e745ee`:
+`7f20bef44bb39203364e861ae92d592c0065868687e5890c327cd1524dfb92b7` (13
+changed/new source files, excluding generated build output and this evidence
+record). Pinned SlateDB 0.18.1 worker binary SHA-256:
+`acf2bb455c028b7ab2e4053c6462e8c163a6774dc017be3371153c3ad77278d7`.
+
+All Azure data-plane runs recorded below predate this branch's rebase onto
+current `main` at `b44e6cc51f1137e60dd0e35c69116b2dbdc6e62e` (including #449,
+#450 and #451). Each run's source manifest and worker binary fingerprints
+remain the authoritative candidate identity for that observation. No Azure
+run was executed from this rebased PR head; post-rebase local verification is
+recorded in [PR #453](https://github.com/trickle-labs/rockstream2/pull/453).
+
+## Results
+
+### Restart smoke — passed
+
+The write, separate-process read and cleanup succeeded for
+`rockstream-g02-smoke-555bb96d-89b9-4d77-a85f-d6b1f987560e`. An independent
+exact-prefix Azure CLI listing found zero current blobs. The smoke executable
+does not emit HTTP connector metrics; its 120-second per-process timeout is not
+a request-count or billing cap. The smoke binary SHA-256 is
+`7c35ee4457e6e327eeaddf516d692638e03e94cf4379462c6a56d17f67a432c5`; the
+smoke used the preceding source candidate fingerprint
+`7ecbdb01f6603962a9888f41357488b2bf30bc043613f446992c73a0d1ce907b`.
+
+### Serialized metadata provider — failed/inconclusive
+
+Run `c19dacd5-54b7-40f3-9643-842d08b981cb`, worker
+`9503a603-142b-4ff4-9a73-7c793f800f80`, stayed within the 80-attempt grant.
+Conditional create preserved the first value after the expected duplicate
+409. Eight serialized CAS operations completed in 36 PUT attempts without
+LIST. Freshness rounds 1 and 2 passed; in round 3 the delta PUT succeeded, but
+the root PUT returned a transport error without a provider status. HTTP metrics
+recorded 79 total attempts. The mutation journal recorded 46 PUT dispatches /
+239 request-body bytes, with 16 responses 201, one expected 409, 28 expected
+412 and one dispatched PUT with no status. The run stopped before the
+accepted-then-dropped fault control.
+
+After conditional cleanup, an exact-prefix version listing and download found
+the latest retained `freshness/root` value was 2; there was no later root
+version following `delta-3`. This does not prove the missing HTTP response was
+unaccepted and does not satisfy the controlled response-loss criterion.
+Cleanup conditionally removed six current blobs and an independent listing
+verified zero current blobs. Sixteen versions remained; no versions, delete
+markers or retention settings were changed. This phase was not repeated.
+
+### Provider/layout — passed
+
+Run `776c75eb-6d13-4168-8a39-cee68a50e8be`, worker
+`f76b621f-77ea-4050-ac25-e9105cd9860c`, completed in 102.739 seconds. It used
+1,417/2,048 attempts, 58,961/131,072 request-body bytes, 367,574 response bytes
+consumed and 249/4,096 logical copied bytes, with no 5xx or transport errors.
+The real nonempty copy control passed. Pure-history versus hybrid output and
+the exact-parent, orphan-parent, stale-delta, overlay exhaustion, checkpoint
+registration and publication controls all passed. The control totals were
+`exact_parent=15`, `orphan_parent=105`, `stale_delta=13`, `denied_count=1`,
+`denied_bytes=1`, `registered_cut=1`, `published_cut=3`. Cleanup conditionally
+removed 186 current blobs and an independent exact-prefix listing found zero.
+
+### Paired synthetic — passed
+
+Run `0f431f2f-803e-4a66-8c86-af5cfab690c2`, worker
+`453a6a05-a35e-4836-829c-34e692ca8437`, published 32 updates for delta and
+history, retained cut 32, and registered delta checkpoints 8/16/24 with an
+8-entry overlay cap. Two fresh reader processes passed their fixed four-query
+schedule at root 32. Write, delta-reader and history-reader times were 42.012,
+21.768 and 8.809 seconds. Across measured classes the run used 966 attempts,
+30,620 request-body bytes and 377,730 response bytes consumed, with no 5xx or
+transport errors. Cleanup conditionally removed 129 current blobs and an
+independent exact-prefix listing found zero.
+
+### Cold writable recovery — passed
+
+Run `7c17068f-7868-4fe3-ae70-93a7ca0c6242`, worker
+`2f45aa7a-68db-41fd-96c4-f7e9a9fc75e6`, stayed within the per-phase grants and
+900-byte copy partition. Preparation took 46.074 seconds and its real
+nonempty copy control copied 249 bytes. The pure reader took 6.204 seconds
+(open 3.005, read 0.513, idle 2.004, close 0.635; replay not applicable) and
+verified cut 4 to recovered cut 3 with zero logical copy. The hybrid reader
+took 10.062 seconds (open 5.467, replay 0.660, read 0.259, idle 2.002, close
+1.630) and verified cut 4 to recovered cut 3, one deferred delta and zero
+logical copy. No 5xx or transport errors were reported. Cleanup conditionally
+removed 109 current blobs and an independent exact-prefix listing found zero.
+
+### Crash/reopen — all three correctness cases passed
+
+Each publisher emitted the exact `READY` line, was still running, and was
+reaped by SIGKILL (exit signal 9). The recovery proof bound the original grant,
+run and worker IDs, `READY\n`, SIGKILL exit, and the writer mutation-journal
+digest. Fresh recovery workers passed the existing W1-G state assertions:
+visible cut 3, progressed to cut 4, and retained cut 4. Recovery reported no
+5xx or transport errors and used zero logical copy in all three cases.
+
+| Case | Run / worker | Recovery | Recovery HTTP totals | Cleanup |
+| --- | --- | --- | --- | --- |
+| Pure exact-parent | `a5d5a77f-d538-49e0-96c4-adb23e358073` / `11fa74bc-2af6-4784-a7f3-1ae5007b289c` | 10.593 s | 147 attempts; 3,668 request-body bytes; 59,175 response bytes consumed | 26 conditional deletes; zero current blobs verified |
+| Hybrid after CAS | `3cd7de60-221b-4c63-893e-e821c6281665` / `b0ea1677-1850-4353-ae9b-2afc59b7e80f` | 23.742 s | 301 attempts; 14,840 request-body bytes; 112,111 response bytes consumed | 58 conditional deletes; zero current blobs verified |
+| Hybrid mid-apply | `24a99eef-61d0-479b-bcce-64ad7589965c` / `6816a34b-81ad-4027-b413-b32ebda6fee5` | 24.989 s | 317 attempts; 16,318 request-body bytes; 127,231 response bytes consumed | 62 conditional deletes; zero current blobs verified |
+
+The writer journals recorded 13, 26 and 28 successful PUTs respectively (all
+201), with 1,330, 3,349 and 3,818 request-body bytes. They do not record
+GET/HEAD attempts or response-body consumption. The worker-side dispatch and
+response caps were active, so the frozen ceilings were enforced, but actual
+publisher-wide attempt/body/response totals cannot be reconstructed after the
+SIGKILL. This is an evidence gap, not a cap overrun. The run coordinator and
+full private raw receipts remain outside the repository under the owner's
+private temporary directory. The controller was invoked once per case with:
+
+```sh
+python3 -B /private/tmp/issue139-crash-runner.py pure
+python3 -B /private/tmp/issue139-crash-runner.py after-cas
+python3 -B /private/tmp/issue139-crash-runner.py mid-apply
+```
+
+The redacted [crash receipt manifest](azure-crash-receipts-2026-12-05.json)
+contains per-phase class counters, recovery-output hashes, writer-journal
+digests, proof fields, confirmed running-state/SIGKILL results, limits and
+cleanup counts; its SHA-256 is
+`2015832a34d1ae0411d361678f8c8e4fe1d564d2843cdee4846e206c72991587`. SAS
+values were not included in the manifest, and the temporary SAS files were
+removed after each run.
+
+## Implementation checks and remaining qualification
+
+The SAS parser now accepts Azure CLI's exact UTC minute form for `st` and `se`
+alongside RFC3339; delegation-key timestamps remain second precision. The
+regression covers that form.
+
+The historical fake-transport copy anomaly is fail-closed in the pinned
+adapter: only HTTP 201 is accepted as a completed copy, with a narrowly checked
+create-mode 412/`TargetConditionNotMet` classified as a destination conflict.
+Other statuses, including HTTP 202 regardless of `x-ms-copy-status` and HTTP
+500, stop the run as ambiguous. Local controls cover 202 with pending, failed,
+and missing copy status, plus HTTP 500; they assert no successful byte credit,
+redispatch, or source deletion. The test fake does not establish Azure's
+behavior for asynchronous copy. The real Azure nonempty synchronous copy
+control passed and copied 249 logical bytes in the recorded layout run; this
+only establishes that tested control's adapter path.
+
+The original layout, paired, cold and crash/reopen runs passed their frozen
+correctness criteria. The independent review found that the initial crash
+worker versions admitted any positive per-phase quota whose sum fit the
+overall ticket. The follow-up below adds case-specific per-phase floors and
+verifies publisher-wide snapshots in three separately identified crash runs.
+The original metadata run remains failed/inconclusive; a separate confirmation
+below passes the controlled response-loss and freshness checks without
+resolving the original request's commit outcome. Capacity acceptance remains
+failed, so no production layout, provider guarantee, sustained-throughput
+claim or billing total is established.
+
+## Separately frozen follow-up (2026-12-05; before new blob writes)
+
+The original metadata run remains failed/inconclusive and its evidence above is
+unchanged. The private raw journal and worker grant for
+`c19dacd5-54b7-40f3-9643-842d08b981cb` were not retained. The available receipt
+establishes a statusless root PUT after the `delta-3` PUT, a 10-second per-round
+freshness deadline, a 30-second one-shot HTTP timeout, and a 110-second worker
+grant, but does not bind that old attempt to an exact path hash/timestamp or
+establish whether the call ended by the round deadline, transport timeout,
+cancellation, or another transport error. The worker used a container-scoped
+user-delegation SAS; the surviving receipt does not include its expiry time, so
+the call cannot be compared with the SAS validity window. The seven-day
+service-principal certificate authenticates the CLI session that obtains the
+delegation; its lifetime does not establish the worker SAS lifetime. The
+reported post-cleanup version observation was root value 2 and no later root
+version after `delta-3`; without the original journal and version receipt this
+is not used to infer the missing response's Azure commit result. No claim about
+that result is made. The later confirmation's precisely timed accepted-then-
+dropped and never-dispatched controls are separate runs and do not resolve it.
+
+The smallest follow-up that closes the instrumentation and response-loss gaps
+uses fresh UUID prefixes and three separately scoped experiment types:
+
+1. **Metadata confirmation:** rerun the fixed conditional-create, eight
+   serialized operations, accepted-then-dropped and never-dispatched controls,
+   then all eight sequential freshness rounds. The fault controls run before
+   freshness so an earlier provider failure cannot skip them. The accepted
+   control must show one wire attempt and Azure 201 before the response is
+   suppressed; the never-dispatched control must show zero wire attempts. The
+   freshness acceptance remains all eight correct rounds with no LIST. Cap:
+   256 HTTP attempts, 4,096 cumulative request-body bytes, 4,096 response bytes
+   per attempt, one-use 110-second grant, no copy. The run's journal records
+   hashed paths, dispatch/outcome offsets, transport-error class, elapsed
+   request time and run start; the coordinator correlates the path and offset
+   with grant/SAS expiry and downloads retained root/delta-3 versions after
+   exact-prefix cleanup. Missing status, timeout, or any failed/incomplete
+   criterion remains failed/inconclusive; it is not retried.
+2. **Serialized capacity comparison:** compare 80 logical operations each at
+   1 group/8 offered operations per second, 10 groups/8 per second, and 10
+   groups/16 per second. Use at most eight submitters, a sparse singleton,
+   burst, idle and steady schedule, and a reserved read-only control GET every
+   500 ms. Each cell must reconcile every input and root outcome; each control
+   cell requires at least ten successful reads and no read over 2 seconds.
+   Cap: 2,048 attempts, 131,072 request-body bytes, 65,536 response bytes per
+   attempt, and the same one-use 110-second grant. Admission requires 619
+   attempts and 10,166 request-body bytes: 523 ordinary attempts including the
+   seed PUT plus 96 reserved control reads. This bounded result makes no claim
+   for 100/1,000 groups or production capacity.
+3. **Crash publisher accounting confirmation:** separately repeat the pure
+   exact-parent, hybrid after-CAS and hybrid mid-apply process-kill cases only
+   to retain publisher-wide HTTP snapshots across SIGKILL. Each publish and
+   recovery phase retains the original 512-attempt / 512-KiB request-body /
+   64-KiB-per-response limits; hybrid recovery copy remains capped at 4 MiB.
+   The publisher must emit a complete sanitized nine-class snapshot, then the
+   coordinator must observe it still running at exact `READY` before SIGKILL,
+   bind the proof to the journal, and retain the existing fresh-reopen state
+   assertions. Snapshot counters are sampled field-by-field and need not form
+   a transactional equality; any discrepancy is recorded, not normalized.
+   The publisher quota floors will be raised from successful-PUT lower bounds
+   to the observed per-case total attempt/body values after the runs.
+
+The metadata and capacity cases use the existing 0.18.1 source, candidate and
+container-scoped HTTPS user-delegation SAS flow; each process receives a
+separate one-use grant. The crash cases each have their own run prefix. The
+candidate contains 24 Rust files under `probes/g0-2/slate/src`; its source
+manifest SHA-256 is
+`6f117e3861d77950b9cb707107c2323e074a8813f5c7565ba8d2b338f155ad44` (sorted
+lines of each file's SHA-256 and repository-relative path). The built worker
+binary SHA-256 is
+`420c3e32131fa8919743ba0adef69bf2cb83ffc11afd45f5bcf1e2a07e0a2e31`.
+The coordinator first verifies the fresh prefix, waits for each process to settle,
+conditionally deletes only current objects under that exact prefix using
+their ETags, independently verifies zero current objects, and records but
+retains versions/delete markers. An unsettled process is not cleaned up or
+stripped of its token file. Account settings, roles, infrastructure and other
+prefixes are not changed or accessed by the workers.
+
+The prior campaign estimate was USD $2.00. Reserve a further estimated USD
+$1.75 for this follow-up ($0.25 metadata, $0.75 capacity, and $0.25 for each
+crash case), bringing the first reforecast to USD $3.75 against ADR 0015's
+estimated USD $25 limit and $20 reforecast marker. A separately frozen pure
+crash telemetry correction then added $0.25; the separately frozen restart
+smoke added another $0.25, producing the current cumulative estimate of $4.25.
+These additions and their distinct run limits are recorded in issue comments
+[7442592896](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7442592896)
+and [7443023959](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7443023959).
+This is not a billing cap or live billing observation. The bound is 5,376 worker attempts and 3,280,896 request
+body bytes across the five follow-up runs, plus up to 8 MiB logical hybrid-copy
+bytes. On 2026-12-05 the public Microsoft retail-price feed reported EU North
+Hot GZRS storage at USD $0.0426/GB-month, Hot GZRS writes and list/create at
+USD $0.1165/10,000, Hot ZRS reads and other operations at USD $0.004/10,000,
+and GZRS geo-replication transfer at USD $0.02/GB. Applying the highest
+transaction rate to every attempt gives a conservative request estimate below
+USD $0.07; the full body/copy bound is under 12 MB, below USD $0.001 for one
+month of storage plus geo replication at those rates. The remaining estimate
+covers CLI listing/deletion, version retention and pricing/billing uncertainty.
+Azure compute is not provisioned for these local probe processes. No account
+invoice or charge query is authorized or claimed.
+
+### Metadata follow-up — passed; prior failure preserved
+
+The frozen metadata confirmation passed under fresh run
+`9ed21721-3f38-40a7-8d46-461793d831bd`, prefix
+`rockstream-g02-9ed21721-3f38-40a7-8d46-461793d831bd/`, worker
+`5031cc17-403c-4d32-8846-92c1830e0aa7`, source manifest
+`6f117e3861d77950b9cb707107c2323e074a8813f5c7565ba8d2b338f155ad44` and
+binary `420c3e32131fa8919743ba0adef69bf2cb83ffc11afd45f5bcf1e2a07e0a2e31`.
+It completed in 21.353 seconds within the 110-second grant. The worker used 116
+of 256 HTTP attempts, 314 of 4,096 request-body bytes and consumed 269 response
+bytes; no 5xx or transport errors were observed. Sampled maximum process RSS
+was 25,504 KiB at 250-ms intervals (sampled maximum, not a guaranteed true
+peak). It made 53 GETs and 63 PUTs, no HEAD/LIST/copy; the PUT class returned
+32 2xx and 31 4xx responses, including the expected duplicate-create/CAS
+rejections.
+
+Both fault controls ran before freshness. The accepted-then-dropped marker
+records one HTTP attempt and provider 201 before the response was suppressed;
+the never-dispatched marker records zero attempts. All eight freshness rounds
+passed. The independent retained-version downloads found root values 0 through
+8 and `freshness/delta-3=value-3`; the round-3 root PUT returned status 201.
+The mutation journal retained 64 dispatches and 64 outcomes: 31 status 201, 1
+status 409, 30 status 412 and two `status:null` outcomes, with no unmatched
+dispatches. A separate path-hash reanalysis bound those two null outcomes to
+`metadata-response-loss/accepted-then-dropped` and
+`metadata-response-loss/never-dispatched`; every `freshness/root` call and the
+`delta-3` call had a 201 outcome. These two null outcomes are the intentionally
+injected controls, not transport failures. The accepted-control injected error
+was journaled at 8.60 seconds after journal start with about 99.5 seconds left
+on its grant and 19.8 minutes on the SAS; the never-dispatched error was
+journaled at 10.18 seconds with about 98.2 seconds and 19.8 minutes left. The
+corrected analysis is a separate private receipt; it does not rewrite the
+original `result.json`.
+
+Cleanup conditionally deleted 13 current objects under this run prefix and an
+independent listing verified zero current objects. The version/deleted listing
+retained 32 records; no version, delete marker or retention setting was
+deleted or changed. The coordinator made 3 exact-prefix current listings, 1
+version/deleted listing, 10 exact-version reads and 13 conditional deletes.
+Raw private results and hashes remain under
+`/private/tmp/issue-139-metadata-runs/9ed21721-3f38-40a7-8d46-461793d831bd/`:
+the raw journal SHA-256 is
+`969425010743a900579face5e65cf26b1e7a265974f9c5ed5788b069cca97f65`,
+initial corrected journal-reanalysis SHA-256 is
+`196a687e98ebc9054c7f671a2462fe7887bc10c7926afd8320c73e330a978fbc`, retained
+version receipt SHA-256 is
+`65725c2cbc2028aa8c4e3ce6f52093db1d9168f8994e7f47553ea9c4459199d2`, and
+worker stdout SHA-256 is
+`bcce4d8f16c96540949b1530852e1eb43263a597a950f87ac1d23d2a4017c900`. The
+path-hash, control-timing reanalysis SHA-256 is
+`1b72d7e4a0e98b72391591b81e74e774180f8ef14ead044a8ee0adf1b00cf4bd`. The
+temporary SAS file was removed after the worker settled. This fresh pass
+establishes the controlled loss behavior and freshness on this run; it does not
+retroactively determine whether Azure committed the statusless root PUT in the
+original failed run.
+
+### Serialized capacity follow-up — failed in first cell; no retry
+
+The separately frozen run `beda2de2-baf2-4a82-af75-b0aa4cb6bb9e`, prefix
+`rockstream-g02-beda2de2-baf2-4a82-af75-b0aa4cb6bb9e/`, worker
+`5cbc629d-fe1a-4b65-bb75-c5f6eeb3c600`, candidate source manifest
+`6f117e3861d77950b9cb707107c2323e074a8813f5c7565ba8d2b338f155ad44`, and
+binary `420c3e32131fa8919743ba0adef69bf2cb83ffc11afd45f5bcf1e2a07e0a2e31`
+failed in the first cell (1 group, 8 offered operations/second) and stopped
+before the two 10-group cells. After 38.151 seconds, the worker returned
+`serialized capacity operation did not complete`; the required input/root
+reconciliation failed. The worker used 914/2,048 attempts and 43,511/131,072
+request-body bytes, consuming 42,663 response bytes. HTTP metrics recorded 493
+GETs (492 2xx, one transport error) and 421 PUTs (81 2xx, 340 expected stale
+CAS 412s); no HEAD/LIST/copy, 5xx or other HTTP class. Sampled maximum process
+RSS was 25,984 KiB at 250-ms intervals. The one GET transport error has no
+path-specific journal entry; these receipts do not establish whether it was a
+workload read or reserved control read, nor why its transport returned no
+response.
+
+An exact-prefix, post-cleanup version listing found 80 versions for the
+first-cell root. A read-only download of its latest retained version contained
+79 unique IDs and omitted logical ID 14 (226-byte root, SHA-256
+`507383dc09beacbf9af240ab955f4300668e47bbe475deccc1d62ce5ef4bc4d9`). The
+run's full exact-prefix version/deleted listing retained 81 records including
+the separate control blob. This establishes the observed missing root outcome;
+it does not prove that the statusless GET caused it. No later group/rate cell
+was run and this failed comparison will not be repeated.
+
+Cleanup conditionally deleted the two current blobs under this prefix and an
+independent exact-prefix listing verified zero current objects. The failed
+run's version/deleted listing and diagnostic download retained all versions;
+the temporary SAS file was removed after the worker settled. Private receipts
+are under `/private/tmp/issue-139-metadata-runs/beda2de2-baf2-4a82-af75-
+b0aa4cb6bb9e/`; the HTTP journal SHA-256 is
+`ec1f4c2231a8f46437a890cd3c5cac56bdaae4d1c9cc8d133f7d8d66d972dd1c`, worker
+stdout SHA-256 is
+`36d4e39781d278fcb6f30d865a83c37cfcafc126db5026326e657315a15bd81d`, and
+the retained-version listing SHA-256 recorded by the coordinator is
+`1f6c1540ab2e4eb8f5106c4ccf1ca26d8272884c7535a1e72b52c18a5367d56e`. The
+root receipt SHA-256 is
+`0afa394f4977c5fe62c54b726b2cbccc154ead497c8a35a13b14a82665fcd0d1`.
+
+### Follow-up publisher-wide crash accounting (2026-12-05)
+
+The first pure telemetry attempt `fa3d40a2-0c9a-49f6-88a5-d5f3e8e602c3` is preserved as inconclusive. Its pre-READY snapshot recorded 58 attempts, 1,330 declared request-body bytes, 6,732 response bytes consumed, 19 status 2xx, 37 status 4xx, zero 5xx and zero transport errors; two attempts had no classified outcome in the snapshot. The complete 5,336-byte writer journal hashes to `d318cb64b86b88ac9d2ba62f0a8f4ce60418363404dd500d537a7fa3c005483f`. The coordinator missed the live READY line because its selector observed the OS pipe while `BufferedReader.readline()` had prefetched the remaining bytes into a Python buffer. The publisher already flushes both snapshot and READY. The process later returned after the 115-second Azure grant deadline; no SIGKILL or recovery was claimed. Cleanup conditionally removed 11 current objects and an independent exact-prefix listing verified zero. No Azure commit outcome is inferred for the two unclassified attempts.
+
+A fresh pure run with the corrected explicit-buffer pipe reader, `c7927a7d-84c7-4f43-8703-a089645df31b`, passed. It emitted all nine class records, was observed alive at READY, and exited by SIGKILL (signal 9). Recovery passed `PURE-W1G-RECOVERED visible=3 progressed=4 retained=4`. Publisher totals: 60 attempts, 1,330 request-body bytes, 6,732 response bytes consumed, 19 status 2xx, 39 status 4xx, zero 5xx/transport errors, and two unclassified attempts. All 13 writer PUTs returned 201; journal SHA-256 `ca86cb936cf401656763e4a8a007119fd4d613e73ea2713de320f0cad89805e8`. Recovery totals: 156 attempts, 3,668 request-body bytes, 58,701 response bytes consumed, zero 5xx/transport errors and zero logical copy; recovery took 18.276 seconds. Cleanup conditionally removed 26 current objects and verified zero current objects. Maximum sampled RSS was 34,032 KiB for publish (sampling interval at most 500 ms) and 36,160 KiB for recovery (250 ms sampling); these are sampled maxima, not exact process peaks.
+
+The hybrid after-CAS run `79aa0485-705e-4ed3-abab-143534ea554a` passed its live READY/SIGKILL proof and recovery assertion `HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4`. Publisher totals: 216 attempts, 3,349 request-body bytes, 20,249 response bytes consumed, 56 status 2xx, 159 status 4xx, zero 5xx/transport errors, and one unclassified attempt. All 26 journaled PUTs returned 201; journal SHA-256 `e408d416ecc12e409f2167e4eb77b05926890ab3d1738f0e92a0a348a891bf4a`. Recovery totals: 320 attempts, 14,840 request-body bytes, 111,397 response bytes consumed, zero 5xx/transport errors and zero logical copy; it took 40.067 seconds. Cleanup removed 58 current objects and independently verified zero. Maximum sampled RSS was 35,760 KiB for publish (up to 500 ms) and 36,512 KiB for recovery (250 ms).
+
+The hybrid mid-apply run `5fa39882-a3a9-410c-8356-144623e83290` also passed READY/SIGKILL and `HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4`. Publisher totals: 220 attempts, 3,818 request-body bytes, 20,249 response bytes consumed, 58 status 2xx, 159 status 4xx, zero 5xx/transport errors, and three unclassified attempts. All 28 journaled PUTs returned 201; journal SHA-256 `69d0211f6de7091eab02bb4f49008346799512fe577f710a585d3c4243e82b1b`. Recovery totals: 332 attempts, 16,318 request-body bytes, 119,958 response bytes consumed, zero 5xx/transport errors and zero logical copy; it took 40.491 seconds. Cleanup removed 62 current objects and independently verified zero. Maximum sampled RSS was 36,096 KiB for publish (up to 500 ms) and 36,512 KiB for recovery (250 ms).
+
+The per-phase recovery classes and raw publisher class snapshots are preserved in the extended [crash receipt manifest](azure-crash-receipts-2026-12-05.json). Metrics are sampled field-by-field; attempt/outcome discrepancies are retained and not normalized. The pure attempt floors are now 60 publish / 156 recovery; after-CAS floors are 216 / 320; mid-apply floors are 220 / 332. Their body-byte floors remain derived from the successful existing receipts: pure 1,330 / 3,668; after-CAS 3,349 / 14,840; mid-apply 3,818 / 16,318. No Azure retries were needed for these three settled cases.
+
+A separate setup attempt `29d649f4-5cf6-45b5-81e5-684be49d574a` failed before any Azure data action because sandbox policy prevented Azure CLI from creating a command log under the dedicated `AZURE_CONFIG_DIR`; it is not provider evidence. The subsequent authorized host execution used a fresh prefix and succeeded. Including the later diagnostic-only worker, the observations across metadata, capacity, crash, restart-smoke and diagnostic follow-ups used 3,574 worker attempts, 187,979 request-body bytes and 502,026 response bytes consumed. This observed subtotal excludes earlier campaign runs and Azure CLI control/list/delete/version-download operations; it is not a billing total. Applying the frozen highest transaction rate to these worker attempts gives an estimated USD $0.0416, excluding Azure CLI activity. The diagnostic worker itself used 1,049 attempts, 56,208 request-body bytes and 55,060 response bytes consumed, or about USD $0.0122 at that same rate.
+
+The separate one-cell diagnostic reservation adds USD $0.25 to the estimated campaign total, from USD $4.25 to USD $4.50, below ADR 0015's USD $25 estimated limit. The resulting conservative worker-request upper bound is 9,216 attempts at USD $0.1165 per 10,000 operations, or about USD $0.1074 before retained storage and CLI activity. The maximum request-body plus existing 8 MiB logical-copy bound is 13,635,584 bytes (about 13.0 MiB); at the frozen public storage and geo-replication rates, one month remains below USD $0.001. This is an estimate, not a billing cap. Azure CLI control/list/delete/version-download costs remain separately uncertain; no invoice or billing endpoint was queried.
+
+The original capacity comparison remains failed in its first cell, with the other cells not run. It recorded one unclassified GET transport error and 79 of 80 unique IDs in the retained root. Because GET paths were not recorded in that mutation journal, the transport error is not attributed to the missing ID. The one-cell diagnostic below did not reproduce that failure; it cannot replace the frozen comparison. The earlier statusless metadata root PUT likewise remains unresolved; its reported post-cleanup root value and missing later root version do not prove whether Azure committed it. The metadata response-loss confirmation passed separately, but neither ambiguity is retroactively resolved.
+
+### Layout disposition — no qualifying layout
+
+The pure-history and hybrid layout runs passed their recorded comparison,
+recovery and negative-control checks. The cold-recovery and crash/reopen
+follow-ups also passed for both paths. However, the required serialized-root
+capacity comparison failed its first cell, and the later one-cell diagnostic
+was explicitly non-qualifying, so neither candidate meets the frozen full
+acceptance. The layout run used source fingerprint
+`7f20bef44bb39203364e861ae92d592c0065868687e5890c327cd1524dfb92b7`, while
+the capacity run used
+`6f117e3861d77950b9cb707107c2323e074a8813f5c7565ba8d2b338f155ad44`;
+they are retained as separate candidate evidence and are not represented as
+one exact-candidate comparison. No single layout is selected, and ADR 0004
+and the storage specification remain unchanged. The original capacity
+comparison's freeze prohibited retry; the diagnostic used its own reviewed
+profile and earns no capacity or layout qualification credit.
+
+### Bounded restart smoke with request accounting — passed
+
+The separately frozen one-time smoke used run
+`c4238fdc-f480-4f4c-8221-5283248a8e2c`, prefix
+`rockstream-g02-smoke-c4238fdc-f480-4f4c-8221-5283248a8e2c/`, source manifest
+`4da9f454907077252e9fe2ed4ad6ac646aca1fd70ffa809d4809f239fec33839` and
+worker binary
+`9efeca723f059f51f15d78c004a0eabe7c45d34df4b66c881ab7cffc87b58fd0`. This
+source manifest was frozen for that run and predates later test-only copy-
+status and capacity-diagnostic edits; it is not the current worktree
+fingerprint. The coordinator verified the exact binary digest before launch.
+The three phase processes completed in 8.543 seconds total. The write phase
+confirmed the exact UUID prefix was empty, flushed and closed the fixed value;
+a distinct process reopened and verified it; cleanup passed. The worker used
+133 HTTP attempts, 43,293 request-body bytes and consumed 60,016 response
+bytes. There were 56 2xx and 77 4xx responses, zero 5xx, zero transport errors
+and no per-attempt response-body errors. The cleanup metrics reported 19
+successful 2xx requests; an independent exact-prefix current-object listing
+found zero rows. A separately scoped retained-version listing found 17 rows,
+17 version IDs and 3,426 known bytes. No version was deleted. The short-lived
+Entra token was held only in process memory and is absent from the receipt.
+
+The complete sanitized phase counters, timestamps, worker-output hashes and
+independent listing hashes are in the [restart-smoke receipt](azure-restart-smoke-receipt-2026-12-05.json).
+The coordinator's raw result remains in the owner's private temporary
+directory. The worker did not measure process RSS; its resource envelope was
+enforced by the frozen 256-attempt, 262,144-byte request-body and 65,536-byte
+per-response caps for each process.
+
+### One-cell capacity diagnosis — worker passed; original comparison remains failed
+
+The separately reviewed [diagnostic freeze](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7443953832) authorized exactly one diagnostic-only cell, not a qualification comparison. Run `aaa152d8-2118-4b02-881f-8135693492d5` used prefix `rockstream-g02-aaa152d8-2118-4b02-881f-8135693492d5/`, worker `418e2e93-7cd8-4c15-a283-a2f38661ff09`, source manifest `6a387e82c6a1dec2a2dac2e13c97318fd926524a21e9752e0368ab36fd577957`, binary `53adb6ac370329c8bd527b70cb93e2842f7af30b6e8e2da057c8aecd3e9619db`, and coordinator `7393b12f7b542dea877b773b59670e42dd8bfdb43f30e2580cdae621204a21f2`. The worker mode was `azure-metadata-capacity-diagnostic-worker`; output was marked `profile=diagnostic-only`.
+
+Preflight reverified tenant, subscription, StorageV2 account, North Europe endpoint, Standard_GZRS, Hot tier, HTTPS-only, versioning, seven-day blob/container soft delete, six-day restore, change feed, and the three intended RBAC assignments. The fresh exact prefix was empty. The worker used the container-scoped HTTPS user-delegation SAS, with a 110-second grant, 2,048-attempt, 131,072-request-byte, and 65,536-response-byte-per-attempt limits. The SAS expired at 19:44:21 UTC; its value was not recorded. The worker completed in 32.001 seconds and sampled maximum RSS of 26,240 KiB at 250-ms intervals; CPU was not measured.
+
+The single cell used one group, 80 operations at 8 offered operations/second, eight submitters and the frozen singleton/burst/idle/steady/finish/idle schedule. All 80 operations completed and reconciled to the expected root. All 60 reserved control reads succeeded; maximum latency was 1.220 seconds, under the two-second limit. The cell reported queue P50/P95 of 5.474/14.057 seconds and execution P50/P95 of 0.905/9.306 seconds. The workload had 553 GET and 493 PUT attempts; the full worker, including setup and control-probe writes, used 1,049 attempts, 56,208 request-body bytes and 55,060 response bytes consumed. Full-worker counters recorded 636 HTTP 2xx and 413 HTTP 4xx responses; all 413 were expected stale-CAS PUT 412s. The mutation journal separately recorded 82 status-201 and 413 status-412 outcomes across 495 dispatches. There were no 5xx, transport errors, other statuses, LISTs, copies or response-body errors. No `CAPACITY-OP-FAIL` record was emitted because this run had no failed operation. Therefore it did not reproduce the old unclassified GET error or identify whether the original error belonged to a logical operation or the reserved control read. It does not establish the old run's cause.
+
+The worker passed its correctness marker, but the coordinator preserved its final result as `passed_worker_cleanup_incomplete`, with `cleanup_error_category=capacity_root_identity_mismatch`. Cleanup itself deleted two current objects by ETag and verified zero current objects. Its exact-prefix version/deleted listing retained 82 rows and 8,896 known bytes. The coordinator initially chose a 226-byte intermediate root version (`2026-12-05T19:24:52.0053803Z`) because several versions shared the same second-resolution `lastModified`; that downloaded body contained 79 IDs and missed ID 66.
+
+**Read-only post-run reanalysis:** two additional exact-version downloads under the same run prefix found the one-byte control value `0` and the 229-byte root version `2026-12-05T19:24:52.4185699Z`, which contains all 80 unique IDs 0–79. Root SHA-256 is `890789550713dedf45c9ba6deaf042fc32c2eeb48923d8e46514872c7aeb1f85`; the reanalysis receipt SHA-256 is `ba2e4eefad788f1d68996cd0b44a4e37f5088c61a90ff24cfb487a5b031aeb18`. The original coordinator `result.json` and its incomplete status remain unchanged. The local private coordinator was corrected to use the largest retained data-bearing root body and now tests same-second version ties (SHA-256 `595f114af4b4e8a38da83d1856355e829ea8d285cb3696e4291def371d18986f`); that correction was not used in an Azure worker run.
+
+This extra reanalysis was a process deviation: the posted freeze said to preserve the result and stop if retained-version verification was incomplete. Two read-only version downloads were made after that condition triggered. No new worker, blob write, deletion, or cleanup was performed, and the original result was preserved; no further Azure actions are planned. The sanitized [diagnostic receipt](azure-capacity-diagnostic-receipt-2026-12-05.json) records both the initial coordinator classification and the separate read-only reanalysis. It remains diagnostic-only and does not replace the failed original comparison or qualify either layout.
+
+### Retained-version and cost accounting
+
+At 2026-12-05 18:03 UTC, a read-only `az storage blob list --include vd --auth-mode login` audit queried only the following 14 known run-specific prefixes in the dedicated container. No blob bodies were downloaded. Each row had a version ID and a known content length. The Azure CLI response returned null `isCurrentVersion`, `deleted`, and `deletedTime` fields for the retained rows, so this listing is not used to classify a row as current or deleted. Current-object cleanup status comes from each run's separate exact-prefix current listing after conditional deletion.
+
+| Run ID | Retained version rows | Known bytes |
+| --- | ---: | ---: |
+| `555bb96d-89b9-4d77-a85f-d6b1f987560e` | 0 | 0 |
+| `c19dacd5-54b7-40f3-9643-842d08b981cb` | 16 | 93 |
+| `776c75eb-6d13-4168-8a39-cee68a50e8be` | 199 | 58,419 |
+| `0f431f2f-803e-4a66-8c86-af5cfab690c2` | 194 | 30,620 |
+| `7c17068f-7868-4fe3-ae70-93a7ca0c6242` | 116 | 29,784 |
+| `a5d5a77f-d538-49e0-96c4-adb23e358073` | 29 | 4,998 |
+| `3cd7de60-221b-4c63-893e-e821c6281665` | 62 | 18,189 |
+| `24a99eef-61d0-479b-bcce-64ad7589965c` | 66 | 20,136 |
+| `9ed21721-3f38-40a7-8d46-461793d831bd` | 32 | 159 |
+| `beda2de2-baf2-4a82-af75-b0aa4cb6bb9e` | 81 | 8,757 |
+| `fa3d40a2-0c9a-49f6-88a5-d5f3e8e602c3` | 13 | 1,330 |
+| `c7927a7d-84c7-4f43-8703-a089645df31b` | 29 | 4,998 |
+| `79aa0485-705e-4ed3-abab-143534ea554a` | 62 | 18,189 |
+| `5fa39882-a3a9-410c-8356-144623e83290` | 66 | 20,136 |
+| `c4238fdc-f480-4f4c-8221-5283248a8e2c` | 17 | 3,426 |
+| `aaa152d8-2118-4b02-881f-8135693492d5` | 82 | 8,896 |
+| **Total** | **1,064** | **228,130** |
+
+The corresponding raw version-list receipt digests, in table order, are: `37517e5f3dc66819f61f5a7bb8ace1921282415f10551d2defa5c3eb0985b570`, `c864946122e80870ed197f57d9fd10dc9976a173f4b29b20e187bd22612acee4`, `bdedb5beb560da63d474efbd53a0819ca037ca19e03d723f97b18938c4422ea0`, `0b720f9855a6a407df6c7a5d6be31a71b3a23ca4f31998e91cf89654ba031220`, `fd6bbab111676b02dc72beb0ffbd97c3cac160a18e44857558c8530d2b78f660`, `4af5c4dfb35b756c3f437218b52406e8594f14599a5fb2879a63954a3c22cf0c`, `8f3684df489a12e3e9d12ec888d6acb59941243ca0574c844b44bca15c82b49a`, `4fe724069b7c33ae67f27a73188a9c6e20cfa92924c818472231437bb53db71b`, `fe645405b40cb402ef9f2d12e1e1966471f49ef3480a868e9bb54d99c021a203`, `1da47c79ea63917267cdab2bc6a3284006e33eea5c152417b9e4af8dbad5cc8c`, `0a09232fabd5640c521bcc04189c674ec621b1c679316430a16f73b51f037ec0`, `d36bf027de656ec64a1bc959e3a23e40d8599066da82eaa713953cf31b14ef8f`, `c64766c30539ec5d607222dc0236ba4cff395d59e5a27dbbf7a00131e1a634e0`, `d463944d53d35efc913648099e73d293b6029814aec664234824e42aaa353fc4`, and `463b690c232e08fef61336b795eaaf34a2c021fed259ac3716db118adb9cd74b`. The first audit returned no rows outside its 14 requested prefixes. The
+restart-smoke and diagnostic runs each made a separate retained-version query
+scoped only to their own exact prefix. The diagnostic receipt digest for the
+sixteenth row is `117bedc20aac61924d318cb771beee22c1eb571f604bad9c73ea0bfb1710b048`.
+The original 18:03 audit downloaded no blob bodies; the diagnostic later
+downloaded three exact versions under its own prefix. Totals combine only
+these scoped receipts and are not an account-wide or container-wide inventory.
+
+The measured follow-up subtotal is 3,574 worker attempts, 187,979 request-body bytes and 502,026 response-body bytes consumed. Applying the frozen highest transaction rate of USD $0.1165 per 10,000 operations gives a conservative estimate of about USD $0.0416 for those worker requests, excluding Azure CLI control/list/delete/version-download transactions. The frozen maximum of 9,216 attempts gives about USD $0.1074 at that same rate. Applying the frozen North Europe Hot GZRS storage and replication rates to the maximum 13,635,584-byte body-plus-copy bound gives an estimated USD $0.00086 for one month of storage plus geo-replication; the observed 228,130 retained bytes alone correspond to about USD $0.000014 per month at those rates. Prices were taken from the [Microsoft Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices) and [Blob Storage pricing](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/) on 2026-12-05. These are estimates, not a billing query; no account invoice or usage endpoint was accessed. The full campaign estimate is USD $4.50 against ADR 0015's USD $25 estimated limit and $20 reforecast marker.

@@ -537,6 +537,26 @@ async fn recover_checkpoint(
     target_name: &str,
     crash_during_replay: bool,
 ) -> Result<(), Box<dyn Error>> {
+    let mut before_ready = || Ok(());
+    recover_checkpoint_with_ready_hook(
+        store,
+        name,
+        checkpoint_id,
+        target_name,
+        crash_during_replay,
+        &mut before_ready,
+    )
+    .await
+}
+
+async fn recover_checkpoint_with_ready_hook(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+    checkpoint_id: &str,
+    target_name: &str,
+    crash_during_replay: bool,
+    before_ready: &mut dyn FnMut() -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
     let source = format!("{name}/index");
     let target = format!("{name}/{target_name}");
     let checkpoint = uuid::Uuid::parse_str(checkpoint_id)?;
@@ -558,7 +578,15 @@ async fn recover_checkpoint(
         recovered.get(b"value").await?.as_deref(),
         Some(b"24".as_slice())
     );
-    replay_trailing(&store, name, &recovered, false, crash_during_replay).await?;
+    replay_trailing(
+        &store,
+        name,
+        &recovered,
+        false,
+        crash_during_replay,
+        before_ready,
+    )
+    .await?;
     recovered.close().await?;
     let reopened = Db::open(target, store).await?;
     assert_eq!(
@@ -579,6 +607,7 @@ async fn replay_trailing(
     recovered: &Db,
     replay_from_checkpoint: bool,
     crash_during_replay: bool,
+    before_ready: &mut dyn FnMut() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let applied = recovered
         .get(b"_meta/applied_cut")
@@ -611,6 +640,7 @@ async fn replay_trailing(
         batch.put(b"_meta/applied_cut", cut.to_string().as_bytes());
         recovered.write(batch).await?.await_durable().await?;
         if crash_during_replay && cut == 27 {
+            before_ready()?;
             println!("READY");
             io::stdout().flush()?;
             std::future::pending::<()>().await;
@@ -625,11 +655,12 @@ async fn replay_trailing(
 
 const GUARDED_REPLAY_TARGET: &str = "replay-interrupted";
 
-pub(crate) async fn guarded_replay_crash(
+pub(crate) async fn guarded_replay_crash_with_ready_hook(
     store: Arc<dyn ObjectStore>,
+    before_ready: impl FnMut() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     write_and_verify(&store, "synthetic-delta", true, None).await?;
-    crash_replay(store, GUARDED_REPLAY_TARGET).await
+    crash_replay_with_ready_hook(store, GUARDED_REPLAY_TARGET, before_ready).await
 }
 
 pub(crate) async fn guarded_resume_replay(
@@ -642,6 +673,14 @@ pub(crate) async fn guarded_resume_replay(
 }
 
 pub async fn crash_replay(store: Arc<dyn ObjectStore>, target: &str) -> Result<(), Box<dyn Error>> {
+    crash_replay_with_ready_hook(store, target, || Ok(())).await
+}
+
+async fn crash_replay_with_ready_hook(
+    store: Arc<dyn ObjectStore>,
+    target: &str,
+    mut before_ready: impl FnMut() -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
     let root = store
         .get(&Path::from("synthetic-delta/root"))
         .await?
@@ -652,7 +691,15 @@ pub async fn crash_replay(store: Arc<dyn ObjectStore>, target: &str) -> Result<(
     if cut != "32" {
         return Err("unexpected synthetic root cut".into());
     }
-    recover_checkpoint(store, "synthetic-delta", checkpoint, target, true).await
+    recover_checkpoint_with_ready_hook(
+        store,
+        "synthetic-delta",
+        checkpoint,
+        target,
+        true,
+        &mut before_ready,
+    )
+    .await
 }
 
 pub async fn resume_replay(
@@ -682,7 +729,16 @@ async fn resume_replay_observed(
         Some(b"27".as_slice())
     );
     observe("restore");
-    replay_trailing(&store, "synthetic-delta", &reopened, bad, false).await?;
+    let mut before_ready = || Ok(());
+    replay_trailing(
+        &store,
+        "synthetic-delta",
+        &reopened,
+        bad,
+        false,
+        &mut before_ready,
+    )
+    .await?;
     reopened.close().await?;
     let writable = Db::open(path.clone(), store.clone()).await?;
     let value = writable

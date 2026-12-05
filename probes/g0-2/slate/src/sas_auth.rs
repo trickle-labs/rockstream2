@@ -28,6 +28,23 @@ fn invalid() -> io::Error {
     io::Error::other("invalid or unavailable delegation SAS")
 }
 
+fn parse_sas_time(value: &str) -> io::Result<OffsetDateTime> {
+    if let Ok(parsed) = OffsetDateTime::parse(value, &Rfc3339) {
+        return Ok(parsed);
+    }
+    // Azure CLI emits SAS start/expiry at minute precision; delegation-key times retain seconds.
+    if value.is_ascii()
+        && value.len() == 17
+        && value.as_bytes()[10] == b'T'
+        && value.as_bytes()[13] == b':'
+        && value.ends_with('Z')
+    {
+        return OffsetDateTime::parse(&format!("{}:00Z", &value[..16]), &Rfc3339)
+            .map_err(|_| invalid());
+    }
+    Err(invalid())
+}
+
 pub struct SasToken {
     raw: String,
     expires: OffsetDateTime,
@@ -153,7 +170,7 @@ impl SasToken {
                 return Err(invalid());
             }
         }
-        let parse = |key| OffsetDateTime::parse(get(key)?, &Rfc3339).map_err(|_| invalid());
+        let parse = |key| parse_sas_time(get(key)?);
         let (start, end, delegation_start, delegation_end) =
             (parse("st")?, parse("se")?, parse("skt")?, parse("ske")?);
         if start > now
@@ -236,7 +253,7 @@ impl HttpService for SasService {
             let source = source.and_then(|v| v.to_str().ok()).ok_or_else(denied)?;
             let parsed = Url::parse(source).map_err(|_| denied())?;
             let expected_host = format!("{}.blob.core.windows.net", self.account);
-            let expected_prefix = format!("/{}/{}/", self.container, self.container);
+            let expected_prefix = format!("/{}/", self.container);
             let safe_path = parsed.path().starts_with(&expected_prefix)
                 && parsed.path().len() > expected_prefix.len()
                 && parsed
@@ -408,6 +425,26 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let good = token(now);
         assert!(SasToken::parse(&good, now).is_ok());
+        let start = (now - Duration::minutes(2))
+            .replace_second(0)
+            .unwrap()
+            .replace_nanosecond(0)
+            .unwrap();
+        let end = (now + Duration::hours(1))
+            .replace_second(0)
+            .unwrap()
+            .replace_nanosecond(0)
+            .unwrap();
+        let rfc3339 = |value: OffsetDateTime| value.format(&Rfc3339).unwrap();
+        let minute = |value: OffsetDateTime| format!("{}Z", &rfc3339(value)[..16]);
+        let minute_precision = format!(
+            "sp=rcwdl&st={}&se={}&spr=https&sv=2023-11-03&sr=c&sig=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&skoid=4fb2d0b1-1f54-4848-8335-f3e1e0cbfa11&sktid=11812061-9aa7-4ef9-850c-1fa5c8e41983&skt={}&ske={}&sks=b&skv=2023-11-03",
+            minute(start),
+            minute(end),
+            rfc3339(start),
+            rfc3339(end)
+        );
+        assert!(SasToken::parse(&minute_precision, now).is_ok());
         for bad in [
             good.replace("sr=c", "sr=b"),
             good.replace("spr=https", "spr=https%2Chttp"),
@@ -540,8 +577,8 @@ mod tests {
                 "ROCKSTREAM_G02_WORKER_MAX_RESPONSE_BYTES_PER_ATTEMPT",
                 "1024",
             )
-            .env("AZURE_STORAGE_ACCOUNT", "rockstreamg0205ee9f39ef2")
-            .env("AZURE_STORAGE_CONTAINER", format!("rockstream-g02-{RUN}"))
+            .env("AZURE_STORAGE_ACCOUNT", crate::azure_target::ACCOUNT)
+            .env("AZURE_STORAGE_CONTAINER", crate::azure_target::CONTAINER)
             .output();
         std::fs::remove_dir_all(root).unwrap();
         let result = result.unwrap();

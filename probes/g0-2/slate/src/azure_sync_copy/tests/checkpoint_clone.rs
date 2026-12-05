@@ -63,6 +63,7 @@ struct Connector {
     provider: Arc<Mutex<Backend>>,
     account: String,
     container: String,
+    run_prefix: String,
     last_modified: String,
     crash_state: Option<PathBuf>,
     crash_namespace: Option<&'static str>,
@@ -114,7 +115,7 @@ impl HttpService for Connector {
             .strip_prefix(&format!("/{container}"))
             .unwrap()
             .trim_start_matches('/');
-        let run_prefix = format!("{container}/");
+        let run_prefix = format!("{}/", self.run_prefix);
         let scope = |key: &str| {
             let key = key
                 .strip_prefix(&run_prefix)
@@ -363,18 +364,23 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
     let fixture = Fixture::new();
     let grant = fixture.install_layout();
     let worker = fixture.consume_as(&grant, true)?;
-    let metrics = Arc::new(HttpMetrics::for_azure_layout(worker.container.clone()));
+    let namespace = format!("rockstream-g02-{}", worker.run_id);
+    let metrics = Arc::new(HttpMetrics::for_azure_layout(
+        worker.container.clone(),
+        namespace.clone(),
+    ));
     let backend = Connector {
         provider: provider.clone(),
         account: worker.account.clone(),
         container: worker.container.clone(),
+        run_prefix: namespace.clone(),
         last_modified: http_date(),
         crash_state: None,
         crash_namespace: None,
         synthetic_layout: None,
         cold_layout: None,
     };
-    let run_prefix = format!("{}/", worker.container);
+    let run_prefix = format!("{namespace}/");
     let run_id = worker.run_id.clone();
     let journal = worker.journal_directory.clone();
     let store = store_from_env(
@@ -558,17 +564,18 @@ async fn guarded_synthetic_writer_uses_only_the_fixed_namespaces_and_journal(
     let fixture = Fixture::new();
     let grant = fixture.install_synthetic();
     let worker = fixture.consume_synthetic(&grant)?;
+    let prefix = format!("rockstream-g02-{}", worker.run_id);
     let fake = Connector {
         provider: provider.clone(),
         account: worker.account.clone(),
         container: worker.container.clone(),
+        run_prefix: prefix.clone(),
         last_modified: http_date(),
         crash_state: None,
         crash_namespace: None,
         synthetic_layout: Some("write"),
         cold_layout: None,
     };
-    let prefix = worker.container.clone();
     let journal = worker.journal_directory.clone();
     let deadline = tokio::time::Instant::from_std(worker.deadline);
     let metrics = Arc::new(HttpMetrics::default());
@@ -637,16 +644,21 @@ async fn nonempty_checkpoint_clone_uses_guarded_synchronous_wal_copies() {
 async fn guarded_layout_controls_use_scoped_fake_sdk_and_journal() -> Result<(), Box<dyn Error>> {
     let provider = Arc::new(Mutex::new(Backend::default()));
     let fixture = Fixture::new();
-    let grant = fixture.install_layout_with_attempts(8192);
+    let grant = fixture.install_layout_with_attempts(2048);
     let worker = fixture.consume_as(&grant, true)?;
-    let metrics = Arc::new(HttpMetrics::for_azure_layout(worker.container.clone()));
+    let namespace = format!("rockstream-g02-{}", worker.run_id);
+    let metrics = Arc::new(HttpMetrics::for_azure_layout(
+        worker.container.clone(),
+        namespace.clone(),
+    ));
     let fatal = Arc::new(AtomicBool::new(false));
     let journal = worker.journal_directory.clone();
-    let prefix = format!("{}/", worker.container);
+    let prefix = format!("{namespace}/");
     let fake = Connector {
         provider: provider.clone(),
         account: worker.account.clone(),
         container: worker.container.clone(),
+        run_prefix: namespace,
         last_modified: http_date(),
         crash_state: None,
         crash_namespace: None,

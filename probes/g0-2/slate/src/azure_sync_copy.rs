@@ -95,8 +95,7 @@ impl AzureSyncCopyStore {
         } = config;
         let expected = format!("rockstream-g02-{run}");
         if run.get_version_num() != 4
-            || container != expected
-            || account != format!("rockstreamg02{}", &run.simple().to_string()[..11])
+            || !crate::azure_target::is_authorized(&account, &container)
             || max_bytes > MAX_SOURCE
         {
             return Err(std::io::Error::other("invalid copy capability"));
@@ -405,7 +404,7 @@ mod tests {
     use time::{format_description::well_known::Rfc3339, Duration as TimeDuration, OffsetDateTime};
     type Observed = Arc<Mutex<Vec<(String, bool, bool, bool)>>>;
     const RUN: &str = "05ee9f39-ef2b-4a88-b75c-942a5c8a84f6";
-    const ACCOUNT: &str = "rockstreamg0205ee9f39ef2";
+    const ACCOUNT: &str = crate::azure_target::ACCOUNT;
     const SIG: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     #[derive(Debug)]
     struct FakeConnector {
@@ -513,6 +512,11 @@ mod tests {
                             .append("x-ms-error-code", "SourceConditionNotMet".parse().unwrap());
                     }
                 }
+                if self.variant == Some("failed-copy-status") {
+                    response
+                        .headers_mut()
+                        .insert("x-ms-copy-status", "failed".parse().unwrap());
+                }
             }
             Ok(response)
         }
@@ -582,7 +586,7 @@ mod tests {
             inner,
             token: Arc::new(token()),
             account: ACCOUNT.into(),
-            container: name.clone(),
+            container: crate::azure_target::CONTAINER.into(),
         };
         let metrics = Arc::new(HttpMetrics::default());
         let counted = CountingConnector {
@@ -611,7 +615,7 @@ mod tests {
             client,
             CopyConfig {
                 account: ACCOUNT.into(),
-                container: name.clone(),
+                container: crate::azure_target::CONTAINER.into(),
                 run,
                 claims_dir: root.join(RUN),
                 claim_binding: None,
@@ -692,12 +696,17 @@ mod tests {
     }
     #[tokio::test]
     async fn ambiguous_source_and_budget_failures_do_not_redispatch_or_delete_source() {
-        for (status, code, size, limit) in [
-            (202, None, 3, 3),
-            (412, Some("SourceConditionNotMet"), 3, 3),
-            (201, None, 4, 3),
+        for (status, code, size, limit, variant) in [
+            (202, None, 3, 3, None),
+            (202, None, 3, 3, Some("failed-copy-status")),
+            (412, Some("SourceConditionNotMet"), 3, 3, None),
+            (201, None, 4, 3, None),
+            (500, None, 3, 3, None),
         ] {
-            let f = fixture(status, code, size, limit);
+            let f = match variant {
+                Some(variant) => fixture_variant(status, code, size, limit, Some(variant)),
+                None => fixture(status, code, size, limit),
+            };
             let src = Path::from("source");
             let dst = Path::from("dest");
             f.base
@@ -709,6 +718,7 @@ mod tests {
                 .unwrap();
             assert!(f.store.rename_if_not_exists(&src, &dst).await.is_err());
             assert!(f.fatal.load(Ordering::SeqCst));
+            assert_eq!(f.metrics.copied_logical_bytes(), 0);
             let count = f.calls.load(Ordering::SeqCst);
             assert_eq!(count, if size > limit { 1 } else { 2 });
             assert!(f.store.rename_if_not_exists(&src, &dst).await.is_err());
@@ -768,6 +778,7 @@ mod tests {
     #[tokio::test]
     async fn sas_transport_rejects_forged_or_unscoped_copy_before_wire() {
         let name = format!("rockstream-g02-{RUN}");
+        let container = crate::azure_target::CONTAINER;
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = Arc::new(Mutex::new(Vec::new()));
         let connector = SasConnector {
@@ -781,7 +792,7 @@ mod tests {
             }),
             token: Arc::new(token()),
             account: ACCOUNT.into(),
-            container: name.clone(),
+            container: container.into(),
         };
         let client = connector.connect(&ClientOptions::default()).unwrap();
         for variant in [
@@ -797,7 +808,7 @@ mod tests {
             let mut request = HttpRequest::new(Vec::<u8>::new().into());
             *request.method_mut() = "PUT".parse().unwrap();
             *request.uri_mut() =
-                format!("https://{ACCOUNT}.blob.core.windows.net/{name}/{name}/destination")
+                format!("https://{ACCOUNT}.blob.core.windows.net/{container}/{name}/destination")
                     .parse()
                     .unwrap();
             request
@@ -815,14 +826,12 @@ mod tests {
                     .insert("x-g02-internal-sync-copy", "put-from-url".parse().unwrap());
             }
             let mut source =
-                format!("https://{ACCOUNT}.blob.core.windows.net/{name}/{name}/source");
+                format!("https://{ACCOUNT}.blob.core.windows.net/{container}/{name}/source");
             match variant {
                 "foreign-host" => source = source.replace(ACCOUNT, "otheraccount"),
                 "sibling" => {
-                    source = source.replace(
-                        &format!("/{name}/{name}/"),
-                        &format!("/{name}/{name}-sibling/"),
-                    )
+                    source =
+                        source.replace(&format!("/{container}/"), &format!("/{container}-sibling/"))
                 }
                 "encoded" => source = source.replace("/source", "/%2e%2e/source"),
                 "existing-query" => source.push_str("?sig=untrusted"),

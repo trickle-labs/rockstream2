@@ -3,10 +3,10 @@ use super::{http_date, Backend, Blob, Connector, Fixture};
 use crate::{
     abort_on_sync_copy_fault,
     azure_metadata_worker::{CrashCase, HybridPoint, Worker, Workload},
-    http_metrics::HttpMetrics,
+    http_metrics::{self, HttpMetrics},
     run_azure_cold, run_azure_layout, run_crash_worker, run_synthetic_worker, store_from_env,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use slatedb::{
     object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt},
@@ -29,6 +29,8 @@ const STATE: &str = "ROCKSTREAM_G02_FAKE_CRASH_STATE";
 const CHILD: &str = "azure_sync_copy::tests::checkpoint_clone::pure_crash::fake_crash_worker_child";
 const MAX_STDOUT: u64 = 16384;
 const READY: &[u8] = b"READY\n";
+const SNAPSHOT_HEADER: &[u8] = b"CRASH-PUBLISH-SNAPSHOT classes=9\n";
+const SNAPSHOT_END: &[u8] = b"CRASH-PUBLISH-SNAPSHOT-END\n";
 const PURE_ROOT: &str = "pure-w1g-post-crash/pure-history/root";
 const HYBRID_ROOT: &str = "hybrid-w1g-crash/root";
 const PURE_RECOVERED: &[u8] = b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
@@ -59,6 +61,7 @@ fn fake_crash_worker_child() {
     };
     let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, phase).unwrap();
     let case = worker.crash_case;
+    let run_prefix = format!("rockstream-g02-{}", worker.run_id);
     let namespace = case.map(|case| match case {
         CrashCase::Pure => "pure-w1g-post-crash",
         CrashCase::Hybrid(_) => "hybrid-w1g-crash",
@@ -86,6 +89,7 @@ fn fake_crash_worker_child() {
         provider: provider.clone(),
         account: worker.account.clone(),
         container: worker.container.clone(),
+        run_prefix: run_prefix.clone(),
         last_modified: http_date(),
         crash_state: Some(state),
         crash_namespace: namespace,
@@ -105,7 +109,7 @@ fn fake_crash_worker_child() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let fatal = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(if phase == Workload::ColdPrepare {
-            HttpMetrics::for_azure_layout(worker.container.clone())
+            HttpMetrics::for_azure_layout(worker.container.clone(), run_prefix.clone())
         } else {
             HttpMetrics::default()
         });
@@ -183,10 +187,17 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
         }
     });
     let deadline = Instant::now() + ready_timeout;
+    let mut snapshot = Vec::new();
     let ready = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(line) if line == READY => break Ok(()),
             Ok(line) if line == b"\n" || line == b"running 1 test\n" => continue,
+            Ok(line)
+                if line.starts_with(b"CRASH-PUBLISH-SNAPSHOT")
+                    || line.starts_with(b"HTTP_CLASS ") =>
+            {
+                snapshot.push(line);
+            }
             Ok(line) => {
                 break Err(format!(
                     "unexpected stdout {:?}",
@@ -204,6 +215,7 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
         ready.is_ok() && status_before_kill.is_none() && kill.is_ok(),
         "publisher {context}: readiness={ready:?}, status_before_kill={status_before_kill:?}, kill={kill:?}, final_status={exited:?}, deadline={ready_timeout:?}"
     );
+    assert_crash_publish_snapshot(&snapshot, context);
     assert!(
         rx.try_recv().is_err(),
         "publisher emitted output after READY"
@@ -211,6 +223,91 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
     let signal = exited.signal().unwrap();
     assert_eq!(signal, 9, "publisher must be reaped after SIGKILL");
     -signal
+}
+
+fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
+    const COUNTERS: [&str; 11] = [
+        "attempts",
+        "request_body_declared_bytes",
+        "status_2xx",
+        "status_4xx",
+        "status_5xx",
+        "status_other",
+        "transport_errors",
+        "response_content_length_advertised_bytes",
+        "response_body_consumed_bytes",
+        "response_body_errors",
+        "response_length_unknown",
+    ];
+    assert_eq!(
+        lines.len(),
+        http_metrics::CLASS_NAMES.len() + 2,
+        "publisher {context}: incomplete connector snapshot: {:?}",
+        lines
+    );
+    assert_eq!(lines[0], SNAPSHOT_HEADER, "publisher {context}");
+    assert_eq!(lines[lines.len() - 1], SNAPSHOT_END, "publisher {context}");
+
+    let mut totals = BTreeMap::<String, u64>::new();
+    for (line, expected_class) in lines[1..lines.len() - 1]
+        .iter()
+        .zip(http_metrics::CLASS_NAMES)
+    {
+        let line = std::str::from_utf8(line).expect("snapshot line must be UTF-8");
+        let mut words = line.split_ascii_whitespace();
+        assert_eq!(words.next(), Some("HTTP_CLASS"), "publisher {context}");
+        assert_eq!(
+            words.next(),
+            Some(format!("class={expected_class}").as_str()),
+            "publisher {context}"
+        );
+        let mut fields = BTreeMap::new();
+        for word in words {
+            let (name, value) = word
+                .split_once('=')
+                .unwrap_or_else(|| panic!("publisher {context}: malformed counter {word:?}"));
+            let value = value
+                .parse::<u64>()
+                .unwrap_or_else(|_| panic!("publisher {context}: nonnumeric counter {word:?}"));
+            assert!(fields.insert(name.to_owned(), value).is_none());
+        }
+        assert_eq!(fields.len(), COUNTERS.len(), "publisher {context}");
+        for counter in COUNTERS {
+            assert!(
+                fields.contains_key(counter),
+                "publisher {context}: {counter}"
+            );
+            let total = totals.entry(counter.to_owned()).or_default();
+            *total = total
+                .checked_add(fields[counter])
+                .expect("counter sum overflow");
+        }
+    }
+    assert!(totals["attempts"] > 0, "publisher {context}: no attempts");
+    assert!(
+        totals["status_2xx"] > 0,
+        "publisher {context}: no HTTP status"
+    );
+    assert!(
+        totals["request_body_declared_bytes"] > 0,
+        "publisher {context}: no request body bytes"
+    );
+    assert!(
+        totals["response_body_consumed_bytes"] > 0,
+        "publisher {context}: no consumed response bytes"
+    );
+    assert!(
+        totals["attempts"] <= 512,
+        "publisher {context}: attempt cap"
+    );
+    assert!(
+        totals["request_body_declared_bytes"] <= 512 * 1024,
+        "publisher {context}: request body cap"
+    );
+    assert!(
+        totals["response_body_consumed_bytes"] <= 512 * 64 * 1024,
+        "publisher {context}: response body cap"
+    );
 }
 
 #[test]
@@ -259,8 +356,17 @@ fn verified_journal(
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(records[0], json!({"version":1,"event":"run","run_id":run}));
-    let root_hash = digest(format!("/rockstream-g02-{run}/rockstream-g02-{run}/{root}").as_bytes());
+    assert_eq!(records[0]["version"], 1);
+    assert_eq!(records[0]["event"], "run");
+    assert_eq!(records[0]["run_id"], run);
+    assert!(records[0]["started_unix_ms"].as_u64().is_some());
+    let root_hash = digest(
+        format!(
+            "/{}/rockstream-g02-{run}/{root}",
+            crate::azure_target::CONTAINER
+        )
+        .as_bytes(),
+    );
     assert_eq!(
         records
             .iter()
