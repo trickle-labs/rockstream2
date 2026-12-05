@@ -1,5 +1,8 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
+use proptest::prelude::*;
+use proptest::test_runner::{Config, RngAlgorithm, RngSeed, TestRunner};
 use rock_algebra::{Expr, Plan, Projection, ReferenceLimits, Sources, evaluate};
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value};
 use rock_engine::{Error, JoinCountEngine, JoinEngine, Limits};
@@ -155,6 +158,203 @@ fn grouped_count_join_on_alias_key(schema: &Schema) -> Plan {
     )
     .unwrap();
     Plan::inner_join(count, alias, vec![(FieldId(1), FieldId(21))]).unwrap()
+}
+
+type ChildSource = BTreeMap<(i8, i8, i8), i64>;
+type ChildSnapshot = Vec<(i8, i8, i8, u8)>;
+type ChildHistory = Vec<ChildSnapshot>;
+
+fn count_child_snapshot(rows: &ChildSnapshot) -> ChildSource {
+    let mut source = ChildSource::new();
+    for &(group, lookup, value, weight) in rows {
+        *source.entry((group, lookup, value)).or_default() += i64::from(weight);
+    }
+    source
+}
+
+fn count_child_reference_source(schema: &Schema, source: &ChildSource) -> BTreeMap<Row, i64> {
+    source
+        .iter()
+        .map(|(&(group, lookup, value), &weight)| {
+            (
+                row(
+                    schema,
+                    &[i64::from(group), i64::from(lookup), i64::from(value)],
+                ),
+                weight,
+            )
+        })
+        .collect()
+}
+
+fn count_child_delta(schema: &Schema, old: &ChildSource, new: &ChildSource) -> Vec<(Row, i64)> {
+    let mut delta = new.clone();
+    for (&key, &weight) in old {
+        *delta.entry(key).or_default() -= weight;
+    }
+    delta
+        .into_iter()
+        .filter(|(_, weight)| *weight != 0)
+        .map(|((group, lookup, value), weight)| {
+            (
+                row(
+                    schema,
+                    &[i64::from(group), i64::from(lookup), i64::from(value)],
+                ),
+                weight,
+            )
+        })
+        .collect()
+}
+
+fn raw_count_child_join(plan: &Plan, source: &ChildSource) -> BTreeMap<Row, i64> {
+    let mut counts = BTreeMap::<i8, i64>::new();
+    for (&(group, _, _), &weight) in source {
+        *counts.entry(group).or_default() += weight;
+    }
+    let mut output = BTreeMap::new();
+    for (&(_, lookup, value), &weight) in source {
+        if let Some(&count) = counts.get(&lookup) {
+            *output
+                .entry(row(
+                    plan.schema(),
+                    &[i64::from(lookup), count, i64::from(value)],
+                ))
+                .or_default() += weight;
+        }
+    }
+    output.retain(|_, weight| *weight != 0);
+    output
+}
+
+fn count_alias_cross_term(old: &ChildSource, new: &ChildSource) -> bool {
+    for group in 0i8..4 {
+        let old_count: i64 = old
+            .iter()
+            .filter(|((source_group, _, _), _)| *source_group == group)
+            .map(|(_, weight)| *weight)
+            .sum();
+        let new_count: i64 = new
+            .iter()
+            .filter(|((source_group, _, _), _)| *source_group == group)
+            .map(|(_, weight)| *weight)
+            .sum();
+        let mut alias_delta = BTreeMap::<(i8, i8), i64>::new();
+        for (&(_, lookup, value), &weight) in new {
+            if lookup == group {
+                *alias_delta.entry((lookup, value)).or_default() += weight;
+            }
+        }
+        for (&(_, lookup, value), &weight) in old {
+            if lookup == group {
+                *alias_delta.entry((lookup, value)).or_default() -= weight;
+            }
+        }
+        if old_count != new_count && alias_delta.values().any(|weight| *weight != 0) {
+            return true;
+        }
+    }
+    false
+}
+
+fn count_child_history_strategy() -> impl Strategy<Value = ChildHistory> {
+    let item = (0i8..4, 0i8..4, 0i8..4, 1u8..4);
+    proptest::collection::vec(proptest::collection::vec(item, 0..6), 0..5).prop_map(|tail| {
+        let repeated = (1, 1, 5, 1);
+        let base = vec![repeated, repeated, (2, 1, 6, 1)];
+        let inserted = vec![repeated, repeated, repeated, (2, 1, 6, 1), (3, 1, 8, 1)];
+        let retracted = vec![repeated, repeated, (2, 1, 6, 1), (3, 1, 8, 1)];
+        [base, inserted, retracted, Vec::new()]
+            .into_iter()
+            .chain(tail)
+            .collect()
+    })
+}
+
+fn count_child_history_config() -> Config {
+    Config {
+        cases: 96,
+        rng_seed: RngSeed::Fixed(0x1450_0036),
+        rng_algorithm: RngAlgorithm::ChaCha,
+        failure_persistence: None,
+        max_shrink_iters: 512,
+        ..Config::default()
+    }
+}
+
+#[test]
+fn generated_grouped_count_child_alias_join_histories_match_raw_and_reference() {
+    let coverage = Cell::new((false, false, false, false, false));
+    TestRunner::new(count_child_history_config())
+        .run(&count_child_history_strategy(), |history| {
+            let source_schema = schema(&[(1, "group"), (2, "lookup"), (3, "value")]);
+            let plan = grouped_count_output(grouped_count_join_on_alias_key(&source_schema));
+            let mut engine = JoinEngine::new(
+                &plan,
+                Limits {
+                    input_rows: 32,
+                    state_rows: 128,
+                    output_rows: 256,
+                    bytes: 8_000_000,
+                    work: 2_000_000_000,
+                },
+            )
+            .unwrap();
+            let mut source = ChildSource::new();
+            let mut observed = bag(engine.output());
+            prop_assert!(engine.output().is_empty());
+            prop_assert_eq!(&observed, &raw_count_child_join(&plan, &source));
+            check_single_source_reference(&plan, &observed, &BTreeMap::new());
+
+            let (mut duplicate, mut cross_term, mut retraction, mut rejected, mut drained) =
+                coverage.get();
+            for (cut, snapshot) in history.iter().enumerate() {
+                let next = count_child_snapshot(snapshot);
+                let delta = count_child_delta(&source_schema, &source, &next);
+                duplicate |= next.values().any(|weight| *weight > 1);
+                cross_term |= count_alias_cross_term(&source, &next);
+                retraction |= delta.iter().any(|(_, weight)| *weight < 0);
+
+                let epoch = Epoch(cut as u64);
+                if cut == 1 {
+                    let mut invalid = delta.clone();
+                    invalid.push((row(&source_schema, &[99, 99, 99]), -1));
+                    let previous_output = engine.output().to_vec();
+                    prop_assert_eq!(
+                        engine.apply_sources(epoch, &[(RelationId(1), &invalid)]),
+                        Err(Error::InvalidMultiplicity)
+                    );
+                    prop_assert_eq!(engine.epoch(), epoch);
+                    prop_assert_eq!(engine.output(), previous_output.as_slice());
+                    prop_assert_eq!(&observed, &raw_count_child_join(&plan, &source));
+                    check_single_source_reference(
+                        &plan,
+                        &observed,
+                        &count_child_reference_source(&source_schema, &source),
+                    );
+                    rejected = true;
+                }
+
+                let emitted = engine
+                    .apply_sources(epoch, &[(RelationId(1), &delta)])
+                    .unwrap()
+                    .to_vec();
+                apply(&mut observed, &emitted);
+                source = next;
+                let raw = raw_count_child_join(&plan, &source);
+                prop_assert_eq!(&observed, &raw);
+                check_single_source_reference(
+                    &plan,
+                    &observed,
+                    &count_child_reference_source(&source_schema, &source),
+                );
+                drained |= snapshot.is_empty() && observed.is_empty();
+            }
+            coverage.set((duplicate, cross_term, retraction, rejected, drained));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(coverage.get(), (true, true, true, true, true));
 }
 
 fn grouped_count_output(plan: Plan) -> Plan {
