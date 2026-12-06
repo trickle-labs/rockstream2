@@ -983,6 +983,53 @@ This run remains failed/inconclusive and earns no retention or layout credit.
 It does not change any frozen criterion or prior result. No additional Azure
 retry is authorized by this freeze.
 
+### Preserved pure-history-only alias failure 15586b4c (2026-12-06)
+
+The pre-write freeze is issue comment
+[#7457833432](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7457833432).
+Run `15586b4c-766d-4ee1-9191-318579ecd3d6` used source
+`9598c3d01b4b0690e4f1b12a9c14a05ffa31de86`, SlateDB 0.18.1, and the pinned
+history-only coordinator. Its sanitized, additive
+[receipt](azure-retention-history-only-15586-2026-12-06.json) records the
+saved result, worker output and complete version-inventory hashes. The writer
+passed in 77.073 seconds at 23,712 KiB sampled RSS, with 885 HTTP attempts,
+25 validated Blob Batch parts, 50,034 declared request bytes, 609,565
+consumed response bytes and 217/217 terminal mutation outcomes. The pure
+history reader failed after 0.249 seconds on one GET: 404 `BlobNotFound`, no
+request or consumed response body, and unknown response length. Its output
+had no `RETENTION-REOPEN` marker, so the history assertions and idle phase did
+not run. The hybrid reader was intentionally not started.
+
+The original path digest
+`a2412b7aae5441e9e7f814efdc8f1b1230a92b43beaf491b2ca7802b18b96068` was later mapped to the unintended
+`/history/root` alias. The paired writer stored the root beneath the physical
+`synthetic-history` namespace, while this source passed the display label as
+the namespace. The diagnosis is recorded in issue comment
+[#7458632504](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7458632504).
+The later `c2b8e16` correction separates display labels from physical
+namespaces and has an in-memory caller regression. This explains the 15586
+404 but does not change its failed status or qualify pure history.
+
+Cleanup conditionally deleted the 100 current objects under the unique prefix
+and verified zero current objects afterward. The complete version listing
+contained 192 IDs, 33,468 known bytes and six unknown sizes; deleted-state is
+unknown for every row. No versions or delete markers were deleted. The
+original coordinator incorrectly required `writable_idle` after the early
+reader failure, raised `KeyError('writable_idle')`, and nulled the aggregate
+count and cost output despite the saved inventory. The receipt reconciles the
+192 rows. Its 911 worker transactions plus 104 one-request-per-CLI-command
+proxies estimate to $0.01182475; known-byte storage and replication estimate
+to $0.0000020950968 for a 30-day month. Unknown sizes, CLI pagination and
+actual billing are not observed. The frozen campaign estimate moved from
+$9.50 to $10.25, remaining below the $20 reforecast marker and $25 estimated
+limit.
+
+The current coordinator records an idle projection as `not_observed` when a
+reader phase or its idle marker is absent. Offline post-processing against
+this run and c4 preserves their separate failed statuses and both saved
+version inventories (192 and 244 rows); it does not rerun Azure or alter either
+original result.
+
 ### Pure-history completion attempt and final G2 disposition (2026-12-06)
 
 The separately frozen fresh-prefix run fd1ed572-7dab-408a-99d9-0bbeefdc7344

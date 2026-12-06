@@ -784,7 +784,7 @@ async fn run_synthetic_worker(
             reopen_second_open_us,
             current_objects,
             current_bytes,
-        ) = synthetic::reopen_bounded_layout(store.clone(), name, hybrid).await?;
+        ) = synthetic::reopen_bounded_layout(store.clone(), name, hybrid, metrics).await?;
         let after_reopen = metrics.class_snapshot();
         writeln!(report, "RETENTION-REOPEN layout={layout} outcome=pass open_us={reopen_open_us} durable_write_us={reopen_write_us} second_open_us={reopen_second_open_us} current_objects={current_objects} current_object_bytes={current_bytes}")?;
         report_retention_http(
@@ -1610,9 +1610,14 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            super::synthetic::reopen_bounded_layout(store.clone(), namespace, hybrid)
-                .await
-                .unwrap();
+            super::synthetic::reopen_bounded_layout(
+                store.clone(),
+                namespace,
+                hybrid,
+                &super::http_metrics::HttpMetrics::default(),
+            )
+            .await
+            .unwrap();
         }
     }
 
