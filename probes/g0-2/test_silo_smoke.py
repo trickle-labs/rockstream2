@@ -381,7 +381,8 @@ class PairedWriteTests(unittest.TestCase):
             validate(good, returncode=1)
         misattributed = good.splitlines(keepends=True)
         for field in (b"blob_batch_requests", b"blob_batch_delete_parts",
-                      b"blob_batch_response_parts_validated", b"blob_batch_response_2xx_parts_validated"):
+                      b"blob_batch_response_parts_validated", b"blob_batch_response_2xx_parts_validated",
+                      b"blob_batch_response_validation_errors"):
             misattributed[4] = misattributed[4].replace(field + b"=0", field + b"=1")
         with self.assertRaises(AssertionError):
             validate(b"".join(misattributed))
