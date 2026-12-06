@@ -186,7 +186,9 @@ def validate_serialized(result):
     counters = ("attempts", "request_body_declared_bytes", *response_counts,
                 "response_content_length_advertised_bytes", "response_body_consumed_bytes",
                 "response_body_errors", "response_body_incomplete", "response_length_unknown",
-                "blob_batch_requests", "blob_batch_delete_parts")
+                "blob_batch_requests", "blob_batch_delete_parts",
+                "blob_batch_response_parts_validated", "blob_batch_response_2xx_parts_validated",
+                "blob_batch_response_validation_errors")
 
     def record(line, label, names):
         parts = line.split()
@@ -226,6 +228,11 @@ def validate_serialized(result):
                 for name, line in zip(classes, lines[9:])}
         if any(sum(row[name] for name in response_counts) != row["attempts"] for row in http.values()):
             raise ValueError("HTTP requests and outcomes differ")
+        if any(row["blob_batch_response_validation_errors"]
+               or row["blob_batch_response_2xx_parts_validated"] > row["blob_batch_response_parts_validated"]
+               or row["blob_batch_response_parts_validated"] > row["blob_batch_delete_parts"]
+               for row in http.values()):
+            raise ValueError("invalid or failed Blob Batch response evidence")
         if any(row["response_body_errors"] or row["response_body_incomplete"] for row in http.values()):
             raise ValueError("HTTP response body did not settle")
         puts, reads = http["put"], http["get"]
@@ -394,7 +401,9 @@ def validate_paired_http(lines, kind, phases, required_class):
             "status_4xx", "status_5xx", "status_other", "transport_errors",
             "response_content_length_advertised_bytes", "response_body_consumed_bytes",
             "response_body_errors", "response_body_incomplete", "response_length_unknown",
-            "blob_batch_requests", "blob_batch_delete_parts")
+            "blob_batch_requests", "blob_batch_delete_parts",
+            "blob_batch_response_parts_validated", "blob_batch_response_2xx_parts_validated",
+            "blob_batch_response_validation_errors")
     for line, (phase, cls) in zip(lines, ((p, c) for p in phases for c in classes)):
         fields = ordered_fields(line, "PAIRED-HTTP", keys)
         if (fields["layout"], fields["phase"], fields["class"]) != (kind, phase, cls):
@@ -402,6 +411,10 @@ def validate_paired_http(lines, kind, phases, required_class):
         counters = {key: unsigned_counter(fields[key]) for key in keys[3:]}
         if counters["response_body_errors"] or counters["response_body_incomplete"]:
             raise ValueError("HTTP response body did not settle")
+        if (counters["blob_batch_response_validation_errors"]
+                or counters["blob_batch_response_2xx_parts_validated"] > counters["blob_batch_response_parts_validated"]
+                or counters["blob_batch_response_parts_validated"] > counters["blob_batch_delete_parts"]):
+            raise ValueError("invalid or failed Blob Batch response evidence")
         if cls == required_class and counters["attempts"] == 0:
             raise ValueError("required HTTP activity missing from phase")
         if cls == required_class == "put":
