@@ -1,0 +1,243 @@
+{
+  "schema": "rockstream-g2-azure-retention-history-followup-v1",
+  "observed_on": "2026-12-06",
+  "target": {
+    "account": "grovetest3",
+    "container": "rockstream-g2-qualification",
+    "endpoint": "https://grovetest3.blob.core.windows.net/",
+    "region": "North Europe",
+    "account_kind": "StorageV2",
+    "tier": "Hot",
+    "redundancy": "Standard_GZRS",
+    "https_only": true,
+    "versioning": true,
+    "blob_soft_delete_days": 7,
+    "container_soft_delete_days": 7,
+    "restore_days": 6,
+    "change_feed": true,
+    "rbac_verified": [
+      "Storage Blob Data Contributor at exact container scope",
+      "Storage Blob Delegator at storage account scope",
+      "Reader at storage account scope"
+    ],
+    "authentication": "Entra CLI authentication and short-lived container-scoped user-delegation SAS; no account keys"
+  },
+  "independent_cleanup_check": {
+    "method": "Entra-authenticated az storage blob list using the exact run prefix and --auth-mode login",
+    "listed_current_objects": 0,
+    "observed_on": "2026-12-06",
+    "prefixes": [
+      "rockstream-g02-7b037758-defc-48d5-8b71-63c3790f2c84/",
+      "rockstream-g02-fd1ed572-7dab-408a-99d9-0bbeefdc7344/"
+    ]
+  },
+  "runs": [
+    {
+      "run_id": "7b037758-defc-48d5-8b71-63c3790f2c84",
+      "prefix": "rockstream-g02-7b037758-defc-48d5-8b71-63c3790f2c84/",
+      "original_result_status": "inconclusive_unresolved_mutation_outcome",
+      "supplemental_reconciliation": {
+        "hybrid_reader_observation": "passed retained point/scan, writable reopen, idle observation, missing-delta delete and restore markers",
+        "whole_worker_http_attempts": 1441,
+        "blob_batch_parts": 26,
+        "request_body_declared_bytes": 71512,
+        "response_body_consumed_bytes": 1361946,
+        "unresolved_mutation_outcomes": 0,
+        "scope_limit": "cross-run hybrid observation only; original result remains inconclusive and no paired layout credit is awarded"
+      },
+      "cleanup": {
+        "authority_reverified": true,
+        "current_objects_listed": 131,
+        "current_objects_conditionally_deleted": 131,
+        "same_process_remaining_current": 0,
+        "independent_exact_prefix_listing_current": 0,
+        "cleanup_errors": 0,
+        "version_rows": 224,
+        "version_ids_complete": true,
+        "known_size_bytes": 54231,
+        "unknown_size_rows": 9,
+        "delete_state_unknown_rows": 224,
+        "versions_or_delete_markers_deleted": false,
+        "version_inventory_sha256": "86b22f58e95818906a33a35d57bf5969fc6fedfa19638c80f51e0d82cd7d2ac0"
+      },
+      "cost_estimates_usd": {
+        "worker_transactions": 0.01709055,
+        "cleanup_and_independent_listing_cli_proxy": 0.00157275,
+        "cli_proxy_actions": 135,
+        "total_observed_request_proxy": 0.0186633,
+        "known_retained_bytes_storage_and_replication_per_month": 0.000003394,
+        "actual_billing_observed": false,
+        "unknown_size_rows_excluded": 9
+      }
+    },
+    {
+      "run_id": "fd1ed572-7dab-408a-99d9-0bbeefdc7344",
+      "prefix": "rockstream-g02-fd1ed572-7dab-408a-99d9-0bbeefdc7344/",
+      "prewrite_freeze_issue_comment": "https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7459884556",
+      "profile": "bounded-retention-v1",
+      "source_commit": "fe602ee72846120152d72af324f18faed0674e84",
+      "source_manifest_sha256": "7518b2949fd4fccae016e6e03c4cf43e499f90a505d5e098a0d06dcd27532e22",
+      "slatedb_version": "0.18.1",
+      "release_worker_sha256": "3eeee623a4a2c0833779cc70ed7da36e76366efc820a170b824746c513677b44",
+      "coordinator_sha256": "9ba046f88aa20f263cf784df696c6d62a480a6574c79245c09226c7a2c09c6f6",
+      "helper_sha256": "a62e5ce9235faad6528ee8324a5f6d8ba32a7f053e3e913368034fa22185fcf6",
+      "started_utc": "2026-12-06T15:29:40Z",
+      "finished_utc": "2026-12-06T15:32:58Z",
+      "status": "failed_or_inconclusive_worker",
+      "initial_current_objects": 0,
+      "phases": {
+        "writer": {
+          "status": "passed",
+          "elapsed_seconds": 75.409,
+          "markers_passed": true,
+          "http_attempts": 878,
+          "status_2xx": 437,
+          "status_4xx": 441,
+          "request_body_declared_bytes": 49934,
+          "response_body_consumed_bytes": 611055,
+          "mutation_dispatches": 217,
+          "mutation_outcomes": 217,
+          "batch_parts_validated_2xx": 25,
+          "max_sampled_rss_kib": 22992,
+          "rss_sampling_interval_ms": 250
+        },
+        "history_reader": {
+          "status": "failed",
+          "elapsed_seconds": 21.503,
+          "markers_passed": false,
+          "error_category": "reader_correctness_marker",
+          "http_attempts_started": 279,
+          "status_2xx": 110,
+          "status_4xx": 167,
+          "unclassified_starts": 2,
+          "unclassified_by_method": {
+            "GET": 1,
+            "LIST": 1
+          },
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0,
+          "incomplete_response_bodies": 1,
+          "request_body_declared_bytes": 8630,
+          "response_body_consumed_bytes": 572659,
+          "max_sampled_rss_kib": 23456,
+          "rss_sampling_interval_ms": 250,
+          "mutation_dispatches": 20,
+          "mutation_outcomes": 20,
+          "mutation_statuses": {
+            "201": 20
+          },
+          "unresolved_mutation_outcomes": 0
+        }
+      },
+      "history_reader_404s": {
+        "total": 16,
+        "azure_error_code": "BlobNotFound",
+        "path_hashes": [
+          {
+            "sha256": "a93df3e5bfcc38ec7404b3e90fd2627efa4ceac67a1fd70b506ce82f9371a051",
+            "count": 6,
+            "matches_inventory_name": false
+          },
+          {
+            "sha256": "b69007705f940e0cdf7ea206beea875d0c40c06b73e22121fb15e410b80058be",
+            "count": 1,
+            "inventory_name": "synthetic-history/index/manifest/00000000000000000014.manifest",
+            "matching_put_status": 201
+          },
+          {
+            "sha256": "9217649e060b6dce722e2003e2a404192e404504db208632c7fdbcdefd67c21f",
+            "count": 5,
+            "matches_inventory_name": false
+          },
+          {
+            "sha256": "db0d4ef461edf594e0028085d5d61c1f6eec84f7d6b0814ccd98a09ded96268f",
+            "count": 2,
+            "inventory_name": "synthetic-history/index/manifest/00000000000000000015.manifest",
+            "matching_put_status": 201
+          },
+          {
+            "sha256": "5a33e49e1021a74aa73e21775b32a0e059d20048c4a357a137bc783bf2c7f8e5",
+            "count": 2,
+            "inventory_name": "synthetic-history/index/compactions/00000000000000000010.compactions",
+            "matching_put_status": 201
+          }
+        ],
+        "hash_scope": "canonical container/blob path; query and version identifiers are excluded",
+        "interpretation": "three hashes overlap successful PUT paths and retained version names; inventory current-version state and requested query/version IDs are unknown, so the cause of the 404 remains unknown"
+      },
+      "worker_accounting": {
+        "http_starts": 1157,
+        "status_2xx": 547,
+        "status_4xx": 608,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0,
+        "batch_parts": 25,
+        "provider_transaction_upper_bound": 1182,
+        "request_body_declared_bytes": 58564,
+        "response_body_consumed_bytes": 1183714,
+        "unclassified_starts": 2,
+        "incomplete_response_bodies": 1,
+        "coordinator_worker_totals_complete": true,
+        "accounting_complete_flag_scope": "the recorded worker-level complete flag checks configured ceilings; it does not classify each start"
+      },
+      "cleanup": {
+        "coordinator_current_objects_listed": 120,
+        "current_objects_conditionally_deleted": 120,
+        "coordinator_remaining_current": 0,
+        "cleanup_errors": 0,
+        "independent_exact_prefix_listing_current": 0,
+        "version_rows": 212,
+        "version_ids_complete": true,
+        "known_size_bytes": 42098,
+        "unknown_size_rows": 9,
+        "history_rows": 110,
+        "history_known_size_bytes": 24175,
+        "history_unknown_size_rows": 6,
+        "hybrid_rows": 102,
+        "hybrid_known_size_bytes": 17923,
+        "hybrid_unknown_size_rows": 3,
+        "delete_state_unknown_rows": 212,
+        "versions_or_delete_markers_deleted": false,
+        "version_inventory_sha256": "50c75e38654c5d536da67b94e99bf5f6f6dc97968ba2ac97c4aaea61a24173b5"
+      },
+      "resource_and_cost_estimates_usd": {
+        "worker_transactions": 0.0137703,
+        "cli_data_commands": 124,
+        "cli_proxy": 0.0014446,
+        "independent_listing_cli_proxy": 0.00001165,
+        "total_observed_request_proxy": 0.01522655,
+        "known_retained_storage_and_replication_per_month": 0.0000026353348,
+        "unknown_retained_sizes_excluded": 9,
+        "actual_billing_observed": false,
+        "cpu_or_temporary_disk_measured": false,
+        "rss_is_sampled_not_a_hard_peak": true
+      },
+      "limits": {
+        "per_role_http_attempts_and_batch_parts": 1024,
+        "per_role_request_body_bytes": 131072,
+        "response_bytes_per_attempt": 65536,
+        "worker_deadline_seconds": 110,
+        "settle_grace_seconds": 30,
+        "reap_seconds": 5,
+        "rss_sample_interval_ms": 250,
+        "listing_rows": 1000,
+        "campaign_estimate_before_run_usd": 11.75,
+        "campaign_estimate_after_reserved_allowance_usd": 12.5,
+        "reforecast_marker_usd": 20,
+        "estimated_campaign_limit_usd": 25
+      },
+      "layout_credit": "none"
+    }
+  ],
+  "campaign_billing": {
+    "campaign_estimate_usd": 12.5,
+    "adr_0015_reforecast_marker_usd": 20,
+    "adr_0015_estimated_limit_usd": 25,
+    "actual_billing_observed": false,
+    "hard_spend_cap": false
+  },
+  "publisher_crash_snapshot_semantics": "outcome=complete means the connector snapshot was sealed and collected after in-flight requests and bodies settled; it does not assert attempt/status arithmetic reconciles or represent a transactional snapshot",
+  "credential_material_included": false
+}

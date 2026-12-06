@@ -1,6 +1,6 @@
 # ADR 0004: immutable delta traces with per-domain SlateDB working indexes and bounded overlays
 
-**Status:** Proposed storage candidate; G2 selects and qualifies one layout. **Date:** 2026-11-26. **Owners:** storage and engine roles. G0.2 is restaged by [ADR 0015](0015-azure-first-object-storage.md).
+**Status:** Proposed storage candidate; no layout qualified at G2 as of 2026-12-06. **Date:** 2026-11-26. **Owners:** storage and engine roles. G0.2 is restaged by [ADR 0015](0015-azure-first-object-storage.md).
 
 ## Decision
 
@@ -33,3 +33,7 @@ The comparison must include equivalent publication/retry/recovery work, not uneq
 ## Gate
 
 **G0.2** checks a bounded pinned-SlateDB read/write/restart path on Silo and Azure. G2 selects and qualifies the storage design. Direct-DML PK-index recovery is in P2.1; arbitrary-cut and live-reader deletion evidence belongs to G3b-I and G4.0 respectively.
+
+## G2 evidence status (2026-12-06)
+
+No single layout qualified against the frozen #139 criteria. The SlateDB 0.18.1 pure-history reader failed its retained-boundary check, the hybrid retained-reader result is an incomplete cross-run observation, and all six crash publish/recovery phases missed their frozen attempt minima. Keep the hybrid as a candidate and pure history as the simpler comparison baseline; neither is selected. Preserve the failed and inconclusive runs in the [Azure qualification record](../../evidence/g0-2/azure-qualification-2026-12-05.md#layout-decision). This status records the observed outcome without changing the acceptance criteria.
