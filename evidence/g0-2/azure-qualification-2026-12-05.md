@@ -898,9 +898,85 @@ timeout or another transport failure. The certificate's seven-day lifetime
 does not establish that SAS's lifetime. Later root-version observations do
 not establish whether Azure committed the write.
 
-The next diagnostic candidate adds only sanitized GET-error evidence: numeric
-HTTP status, a small allowlist of Azure error-code categories, and SHA-256 of
-the request path without its query. No further Azure run has used that
-instrumentation yet. Any confirmation will have a new run ID and prefix, a
-pre-write freeze, the existing workload/resource limits, and the unchanged
-budget and cleanup boundaries.
+PR #453 adds only sanitized GET-error evidence: numeric HTTP status, a small
+allowlist of Azure error-code categories, and SHA-256 of the request path
+without its query. The separately frozen run below used this instrumentation;
+its new 404 does not recover missing fields from the original c19 root PUT or
+the earlier cdb reader receipt.
+
+### Sanitized GET-error retention diagnostic (2026-12-06; failed/inconclusive)
+
+The separately frozen run `6c952200-98bc-4aed-a539-14eec22afd81` used the
+exact candidate in PR #453 at commit `cc4c1c7e1c3fa04fdae1793aa4739c313e3f4fb5`,
+source manifest `4dad13f44ab67eb33d2d3c98f12bdc1d52403708c6342f3edea0396b155303c2`,
+and release binary `66e4d294e5b53931fb8362ad888a775328776f5977987f82f96a58759dcd99df`.
+The run had its own prefix
+`rockstream-g02-6c952200-98bc-4aed-a539-14eec22afd81/`; the prefix was empty
+before the run and was never reused. The sanitized [run receipt](azure-metadata-diagnostic-2026-12-06.json)
+records the exact worker/resource limits, authority verification, response
+metrics, journals, cleanup, version inventory, artifact hashes, and labelled
+cost estimates.
+
+The preflight reverified the dedicated service principal, exact subscription,
+StorageV2 account, North Europe, Hot, Standard_GZRS, HTTPS-only, versioning,
+change feed, seven-day blob/container soft delete, six-day restore window, and
+the intended account/container role scopes. The worker used HTTPS container-
+scoped user-delegation SAS (`rcwdl`) expiring at 11:42 UTC; the private SAS file
+was removed after settlement. No account keys, settings, or role assignments
+were changed.
+
+The writer passed all markers in 102.741 seconds; sampled peak RSS was 23,616
+KiB at 250 ms intervals. It made 923 HTTP attempts and 25 Blob Batch requests
+containing 25 validated successful parts, with 49,934 declared request bytes
+and 610,689 consumed response bytes. The writer journal had 217 dispatches and
+217 outcomes. Its HTTP results were 438 2xx and 485 4xx, with no 5xx,
+transport errors, response-body errors, incomplete responses, or copy traffic.
+
+The fresh delta reader settled in 0.399 seconds and failed its correctness
+marker on one GET. Azure returned numeric status 404 with the allowlisted
+`BlobNotFound` code; the response had no consumed body, unknown content length,
+and no transport error. The new diagnostic retained only the SHA-256 of the
+request path, `d4042715ae0735dd893ec9bf5714f1473c6661fabba57e7edd55301733daae36`.
+It did not match any version-listed object path, so the missing blob's name and
+the reason it was requested remain unknown. This narrows this run to an Azure
+missing-blob response but does not establish the cause, reclassify the prior
+cdb 4xx, or retroactively resolve the original c19 root PUT. The delta reader
+journal was complete with zero mutation dispatches and outcomes. The history
+reader was not started after the delta failure; no reader-idle estimate or
+layout acceptance was recorded. The accepted-then-dropped control was not
+repeated.
+
+Across the executed workers, 924 HTTP attempts plus 25 Batch parts give a
+provider-transaction upper bound of 949. Request and response bytes remained
+below the frozen aggregate ceilings. After settlement, the coordinator
+conditionally deleted 100 current objects and independently listed the exact
+prefix as empty; a separate Entra-authenticated exact-prefix listing also
+returned zero current blobs. The version listing contained 192 rows with all
+version IDs; 186 sizes totalled 33,468 bytes and six sizes were unknown. The
+`deleted` state was unknown for all rows. Cleanup issued no version-specific
+deletes; no versions or delete markers were intentionally removed. Known
+sizes split into 90 history rows / 15,545 bytes and 102 hybrid rows / 17,923
+bytes; this is inventory only, not a layout vote.
+
+The coordinator preserved its failed status, but its final cost/idle
+post-processing expected a history-reader phase that did not exist after the
+reader failure. It therefore set the aggregate version-row count to null and
+retained an empty post-processing error string. The private version receipt
+was separately counted and its canonical SHA-256 matched the coordinator's
+recorded digest. The sanitized receipt reports these reconciled counts and
+explicitly records that no history-reader or idle cost was observed.
+
+The worker transaction proxy is USD $0.01105585 at the recorded highest rate.
+The 104 Azure CLI data-command invocations plus the independent relist add a
+one-request-per-command proxy of USD $0.00122325, for a combined request proxy
+of USD $0.01227910. These are estimates: pagination, ARM/control-plane calls,
+response egress, retained unknown-size rows, retention charges, and actual
+billing were not observed. Known retained-byte storage and geo-replication
+are estimated at approximately USD $0.00000210 per month; unknown-size rows
+are excluded. The campaign estimate remains USD $9.50 including the reserved
+USD $0.75 allowance, below the USD $20 reforecast marker and ADR 0015's USD
+$25 estimated limit.
+
+This run remains failed/inconclusive and earns no retention or layout credit.
+It does not change any frozen criterion or prior result. No additional Azure
+retry is authorized by this freeze.
