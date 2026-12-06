@@ -1,0 +1,339 @@
+{
+  "aggregate_observed": {
+    "blob_batch_parts": 25,
+    "http_attempts": 924,
+    "provider_transaction_upper_bound": 949,
+    "request_body_declared_bytes": 49934,
+    "response_body_consumed_bytes": 610689,
+    "response_body_errors": 0,
+    "response_body_incomplete": 0,
+    "status_2xx": 438,
+    "status_4xx": 486,
+    "status_5xx": 0,
+    "transport_errors": 0
+  },
+  "authority": {
+    "account": "grovetest3",
+    "account_keys_retrieved": false,
+    "account_settings_or_role_assignments_changed": false,
+    "active_principal": {
+      "identity_verified": true,
+      "type": "servicePrincipal"
+    },
+    "container": "rockstream-g2-qualification",
+    "effective_roles": [
+      {
+        "role": "Reader",
+        "scope": "storage_account"
+      },
+      {
+        "role": "Storage Blob Data Contributor",
+        "scope": "container:rockstream-g2-qualification"
+      },
+      {
+        "role": "Storage Blob Delegator",
+        "scope": "storage_account"
+      }
+    ],
+    "endpoint": "https://grovetest3.blob.core.windows.net/",
+    "https_only": true,
+    "kind": "StorageV2",
+    "region": "northeurope",
+    "retention": {
+      "blob_soft_delete_days": 7,
+      "blob_soft_delete_enabled": true,
+      "change_feed_enabled": true,
+      "container_soft_delete_days": 7,
+      "container_soft_delete_enabled": true,
+      "restore_days": 6,
+      "restore_enabled": true,
+      "versioning_enabled": true
+    },
+    "sas": {
+      "expiry_utc": "2026-12-06T11:42Z",
+      "permissions": "rcwdl",
+      "sas_file_removed": true,
+      "scope": "container",
+      "secret_recorded": false,
+      "transport": "https"
+    },
+    "sku": "Standard_GZRS",
+    "subscription_identity_verified": true,
+    "tenant_identity_verified": true,
+    "tier": "Hot"
+  },
+  "cleanup": {
+    "azure_data_command_counts": {
+      "conditional_delete": 100,
+      "current_list": 3,
+      "version_download": 0,
+      "version_list": 1
+    },
+    "cleanup_errors": [],
+    "conditional_current_deletes": 100,
+    "external_independent_exact_prefix_relist_current_objects": 0,
+    "runner_current_objects_listed": 100,
+    "runner_independent_exact_prefix_relist_zero": true,
+    "runner_remaining_current_objects": 0,
+    "versions_or_delete_markers_deleted": false
+  },
+  "cost_estimates": {
+    "actual_billing_observed": false,
+    "azure_cli_command_invocations_including_external_relist": 105,
+    "campaign_estimated_limit_usd": 25.0,
+    "campaign_estimated_total_usd_including_reserved_run_allowance": 9.5,
+    "campaign_reforecast_marker_usd": 20.0,
+    "cli_one_request_per_command_proxy_usd": 0.00122325,
+    "combined_one_request_per_command_proxy_usd": 0.0122791,
+    "known_retained_full_month_hot_gzrs_storage_estimate_usd": 1.425737e-06,
+    "known_retained_geo_replication_estimate_usd": 6.6936e-07,
+    "limitation": "CLI pagination, ARM/control-plane requests, response egress, retention billing and actual invoices were not queried; one-request-per-command is only a proxy, not a hard cap.",
+    "rate_usd_per_10000_provider_transactions": 0.1165,
+    "request_body_geo_replication_estimate_usd": 9.9868e-07,
+    "response_bytes_measured_but_egress_billing_unobserved": 610689,
+    "unknown_retained_sizes_excluded": 6,
+    "worker_request_proxy_usd": 0.01105585,
+    "worker_transactions_including_batch_parts": 949
+  },
+  "freeze": {
+    "frozen_run_id": "6c952200-98bc-4aed-a539-14eec22afd81",
+    "prewrite_issue_comment_id": "7456450649",
+    "readiness_correction_issue_comment_id": "7456499507",
+    "reserved_incremental_estimate_usd": 0.75
+  },
+  "initial_prefix_current_objects": 0,
+  "justification": "The prior separately identified cdb retention run returned one GET 4xx without numeric status, Azure error code, or path hash. This exact candidate added sanitized GET response instrumentation. This diagnostic does not retroactively reclassify that prior run or the original statusless root PUT.",
+  "layout_scoped_observations": {
+    "coverage": "Includes the writer sequence and the one delta-reader GET; the history reader did not run, so these are partial diagnostics and do not qualify either layout.",
+    "source": "Connector HTTP class snapshots attributed to the history and hybrid object prefixes.",
+    "totals": {
+      "history": {
+        "complete": true,
+        "put_request_body_declared_bytes": 15545,
+        "totals": {
+          "attempts": 448,
+          "blob_batch_delete_parts": 0,
+          "blob_batch_requests": 0,
+          "blob_batch_response_2xx_parts_validated": 0,
+          "blob_batch_response_parts_validated": 0,
+          "blob_batch_response_validation_errors": 0,
+          "request_body_declared_bytes": 15545,
+          "response_body_consumed_bytes": 358224,
+          "response_body_errors": 0,
+          "response_body_incomplete": 0,
+          "response_length_unknown": 273,
+          "status_2xx": 202,
+          "status_4xx": 246,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        }
+      },
+      "hybrid": {
+        "complete": true,
+        "put_request_body_declared_bytes": 17923,
+        "totals": {
+          "attempts": 476,
+          "blob_batch_delete_parts": 25,
+          "blob_batch_requests": 25,
+          "blob_batch_response_2xx_parts_validated": 25,
+          "blob_batch_response_parts_validated": 25,
+          "blob_batch_response_validation_errors": 0,
+          "request_body_declared_bytes": 34389,
+          "response_body_consumed_bytes": 252465,
+          "response_body_errors": 0,
+          "response_body_incomplete": 0,
+          "response_length_unknown": 295,
+          "status_2xx": 236,
+          "status_4xx": 240,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        }
+      }
+    }
+  },
+  "layout_selected": null,
+  "limits": {
+    "azure_current_or_version_listing_limit": 1000,
+    "current_object_listing_limit": 1000,
+    "idle_seconds": 30,
+    "phase_attempts": 1024,
+    "phase_batch_delete_parts": 1024,
+    "phase_body_bytes": 131072,
+    "response_bytes_per_attempt": 65536,
+    "sampled_rss_interval_ms": 250,
+    "total_attempts": 3072,
+    "total_batch_delete_parts": 3072,
+    "total_body_bytes": 393216,
+    "watchdog_reap_seconds": 5,
+    "worker_deadline_seconds": 110,
+    "worker_settle_grace_seconds": 30
+  },
+  "phases": {
+    "delta_reader": {
+      "correctness_markers_passed": false,
+      "elapsed_seconds": 0.399,
+      "error_category": "reader_correctness_marker",
+      "http_totals": {
+        "attempts": 1,
+        "blob_batch_delete_parts": 0,
+        "blob_batch_requests": 0,
+        "blob_batch_response_2xx_parts_validated": 0,
+        "blob_batch_response_parts_validated": 0,
+        "blob_batch_response_validation_errors": 0,
+        "estimated_transaction_upper_bound": 1,
+        "request_body_declared_bytes": 0,
+        "response_body_consumed_bytes": 0,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_content_length_advertised_bytes": 0,
+        "response_length_unknown": 1,
+        "status_2xx": 0,
+        "status_4xx": 1,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "max_sampled_rss_kib": 12432,
+      "mutation_journal": {
+        "complete": true,
+        "dispatches": 0,
+        "outcomes": 0,
+        "sha256": "8add756b5fdb32da8142305598ee704a91cc5712e171759a8e2867df6aece3ee",
+        "unresolved_mutation_outcomes": []
+      },
+      "returncode": 1,
+      "rss_sampling_interval_ms": 250,
+      "sanitized_provider_errors": [
+        {
+          "azure_error_code": "BlobNotFound",
+          "method": "GET",
+          "path_sha256": "d4042715ae0735dd893ec9bf5714f1473c6661fabba57e7edd55301733daae36",
+          "status": 404
+        }
+      ],
+      "settled": true,
+      "stdout_bytes": 4394,
+      "stdout_sha256": "24ab3a83f7db1d277a93675ab96dea4c826294de9bba19ec375b2c3dca1118f2"
+    },
+    "history_reader": {
+      "status": "not_run_after_delta_reader_failure"
+    },
+    "writer": {
+      "correctness_markers_passed": true,
+      "elapsed_seconds": 102.741,
+      "http_totals": {
+        "attempts": 923,
+        "blob_batch_delete_parts": 25,
+        "blob_batch_requests": 25,
+        "blob_batch_response_2xx_parts_validated": 25,
+        "blob_batch_response_parts_validated": 25,
+        "blob_batch_response_validation_errors": 0,
+        "estimated_transaction_upper_bound": 948,
+        "request_body_declared_bytes": 49934,
+        "response_body_consumed_bytes": 610689,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_length_unknown": 567,
+        "status_2xx": 438,
+        "status_4xx": 485,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "max_sampled_rss_kib": 23616,
+      "mutation_journal": {
+        "complete": true,
+        "dispatches": 217,
+        "outcomes": 217,
+        "sha256": "c4735b4469db1efa204aba7d2d307e83b17bb10438eba459646956e6f76b9a8f",
+        "unresolved_mutation_outcomes": []
+      },
+      "returncode": 0,
+      "rss_sampling_interval_ms": 250,
+      "sdk_batch_completion": {
+        "completed": true,
+        "evidence": "pinned_ObjectStore_delete_returned_Ok_before_writer_marker",
+        "parts": 25,
+        "requests": 25,
+        "successful_response_parts": 25,
+        "validated_response_parts": 25
+      },
+      "settled": true,
+      "stdout_bytes": 9597,
+      "stdout_sha256": "4827da30ca2f77e84cff6f7c715499424610189ac06b9797b0c7b169983b7c2d"
+    }
+  },
+  "post_run_disposition": {
+    "accepted_then_dropped_control": "Previously passed in 9ed21721-3f38-40a7-8d46-461793d831bd; not repeated.",
+    "delta_reader_failure": "Azure returned HTTP 404 with allowlisted error code BlobNotFound. This narrows the current run to a provider-reported missing-blob response; the path hash does not identify a blob name, and the exact requested object/cause is unknown.",
+    "layout": "No layout credit; history reader did not run and the frozen retention acceptance failed.",
+    "original_c19_root_put": "Unchanged and unresolved; this run does not determine whether the original statusless root PUT committed.",
+    "prior_cdb_reader": "Not retroactively reclassified by this separately identified result.",
+    "retry": "No retry; preserve this run as failed/inconclusive."
+  },
+  "prefix": "rockstream-g02-6c952200-98bc-4aed-a539-14eec22afd81/",
+  "private_artifacts": {
+    "coordinator_result_json_sha256": "105a43841e53250c204cc1a1203007336c12b705b19483506d9b3a1881c16f43",
+    "delta_stderr_sha256": "4a572eed61d6dbbad8412d160b97003b6dc4694affd857f2337434d001755ccf",
+    "delta_stdout_sha256": "24ab3a83f7db1d277a93675ab96dea4c826294de9bba19ec375b2c3dca1118f2",
+    "raw_worker_stdout_stderr_and_grants_not_published": true,
+    "retained_versions_canonical_sha256": "126b3a07afd8cdaa3d7fdb5ae5713858683c907d4e43daeecef8e5adec1caf3f",
+    "sas_file_removed": true,
+    "writer_stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "writer_stdout_sha256": "4827da30ca2f77e84cff6f7c715499424610189ac06b9797b0c7b169983b7c2d"
+  },
+  "purpose": "Separately frozen bounded retention-reader diagnostic; preserves the failed result and adds sanitized GET-response evidence.",
+  "qualification_credit": false,
+  "retained_versions": {
+    "by_layout": {
+      "history": {
+        "deleted_state_unknown_rows": 90,
+        "known_size_bytes": 15545,
+        "known_size_rows": 87,
+        "rows": 90,
+        "size_upper_bound_complete_from_writer_put_bodies": true,
+        "unknown_size_rows": 3,
+        "version_ids_present": 90
+      },
+      "hybrid": {
+        "deleted_state_unknown_rows": 102,
+        "known_size_bytes": 17923,
+        "known_size_rows": 99,
+        "rows": 102,
+        "size_upper_bound_complete_from_writer_put_bodies": true,
+        "unknown_size_rows": 3,
+        "version_ids_present": 102
+      }
+    },
+    "canonical_receipt_sha256": "126b3a07afd8cdaa3d7fdb5ae5713858683c907d4e43daeecef8e5adec1caf3f",
+    "coordinator_postprocess_error_category": "",
+    "coordinator_reported_row_count": null,
+    "deleted_state_unknown_rows": 192,
+    "known_size_bytes": 33468,
+    "known_size_rows": 186,
+    "listing_complete": true,
+    "manual_reconciliation": "The coordinator produced layout counts and version digest, then its idle-cost summary expected a history-reader phase that was not run and raised StopIteration. The resulting row-count field is null and the empty exception text was retained. The private version receipt was independently aggregated here and its canonical SHA-256 matches the coordinator digest.",
+    "rows": 192,
+    "unknown_size_rows": 6,
+    "version_ids_present": 192
+  },
+  "run_id": "6c952200-98bc-4aed-a539-14eec22afd81",
+  "schema_version": 1,
+  "source": {
+    "commit": "cc4c1c7e1c3fa04fdae1793aa4739c313e3f4fb5",
+    "coordinator_sha256": "93fb13c1ecebf016d3c5599641e06e78a1364bd2dc5cf14fbd228c08eb425a7c",
+    "helper_sha256": "a62e5ce9235faad6528ee8324a5f6d8ba32a7f053e3e913368034fa22185fcf6",
+    "release_binary_sha256": "66e4d294e5b53931fb8362ad888a775328776f5977987f82f96a58759dcd99df",
+    "rust_manifest_sha256": "4dad13f44ab67eb33d2d3c98f12bdc1d52403708c6342f3edea0396b155303c2"
+  },
+  "status": "failed_or_inconclusive_worker",
+  "timing": {
+    "finished_utc": "2026-12-06T11:30:16.581261+00:00",
+    "started_utc": "2026-12-06T11:27:11.246066+00:00",
+    "writer_elapsed_seconds": 102.741,
+    "writer_grant_expires_utc": "2026-12-06T11:29:09Z",
+    "writer_max_sampled_rss_kib": 23616
+  }
+}

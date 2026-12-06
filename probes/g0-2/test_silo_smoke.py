@@ -34,7 +34,9 @@ class SerializedEvidenceTests(unittest.TestCase):
                 f"SERIALIZED HTTP_CLASS class={name} attempts={attempts} request_body_declared_bytes={sent} "
                 f"status_2xx={ok} status_4xx={conflicts} status_5xx=0 status_other=0 transport_errors=0 "
                 f"response_content_length_advertised_bytes={received} response_body_consumed_bytes={received} "
-                "response_body_errors=0 response_length_unknown=0")
+                "response_body_errors=0 response_body_incomplete=0 response_length_unknown=0 "
+                "blob_batch_requests=0 blob_batch_delete_parts=0 blob_batch_response_parts_validated=0 "
+                "blob_batch_response_2xx_parts_validated=0 blob_batch_response_validation_errors=0")
         return lines
 
     def result(self, lines, *, returncode=0):
@@ -60,6 +62,9 @@ class SerializedEvidenceTests(unittest.TestCase):
             (12, "status_2xx=8", "status_2xx=9"),
             (12, "attempts=15", "attempts=x"),
             (12, "request_body_declared_bytes=71", "request_body_declared_bytes=-1"),
+            (12, "blob_batch_response_2xx_parts_validated=0", "blob_batch_response_2xx_parts_validated=1"),
+            (12, "blob_batch_response_parts_validated=0", "blob_batch_response_parts_validated=1"),
+            (12, "blob_batch_response_validation_errors=0", "blob_batch_response_validation_errors=1"),
         )
         for index, prior, changed in controls:
             altered = list(lines)
@@ -67,6 +72,12 @@ class SerializedEvidenceTests(unittest.TestCase):
             altered[index] = altered[index].replace(prior, changed)
             with self.subTest(changed=changed), self.assertRaises(AssertionError):
                 validate_serialized(self.result(altered))
+        misattributed = list(lines)
+        for field in ("blob_batch_requests", "blob_batch_delete_parts",
+                      "blob_batch_response_parts_validated", "blob_batch_response_2xx_parts_validated"):
+            misattributed[12] = misattributed[12].replace(f"{field}=0", f"{field}=1")
+        with self.assertRaises(AssertionError):
+            validate_serialized(self.result(misattributed))
         for result in (self.result(lines + [lines[-1]]), self.result(lines, returncode=1)):
             with self.subTest(result=result.returncode), self.assertRaises(AssertionError):
                 validate_serialized(result)
@@ -80,7 +91,9 @@ class SerializedEvidenceTests(unittest.TestCase):
     def test_disconnected_body_counters_cannot_pass(self):
         lines = self.fixture()
         for index, before, after in ((9, "response_body_consumed_bytes=49", "response_body_consumed_bytes=0"),
-                                     (12, "request_body_declared_bytes=71", "request_body_declared_bytes=70")):
+                                     (12, "request_body_declared_bytes=71", "request_body_declared_bytes=70"),
+                                     (9, "response_body_errors=0", "response_body_errors=1"),
+                                     (9, "response_body_incomplete=0", "response_body_incomplete=1")):
             altered = list(lines)
             altered[index] = altered[index].replace(before, after)
             with self.subTest(after=after), self.assertRaises(AssertionError):
@@ -350,7 +363,9 @@ class PairedWriteTests(unittest.TestCase):
                             f"request_body_declared_bytes={sent} status_2xx={puts} status_4xx=0 "
                             "status_5xx=0 status_other=0 transport_errors=0 "
                             "response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 "
-                            "response_body_errors=0 response_length_unknown=0\n").encode())
+                "response_body_errors=0 response_body_incomplete=0 response_length_unknown=0 "
+                "blob_batch_requests=0 blob_batch_delete_parts=0 blob_batch_response_parts_validated=0 "
+                "blob_batch_response_2xx_parts_validated=0 blob_batch_response_validation_errors=0\n").encode())
         good = header + b"".join(records)
         validate(good)
         history = (good.replace(b"layout=delta", b"layout=history")
@@ -364,6 +379,13 @@ class PairedWriteTests(unittest.TestCase):
                      "history")
         with self.assertRaises(AssertionError):
             validate(good, returncode=1)
+        misattributed = good.splitlines(keepends=True)
+        for field in (b"blob_batch_requests", b"blob_batch_delete_parts",
+                      b"blob_batch_response_parts_validated", b"blob_batch_response_2xx_parts_validated",
+                      b"blob_batch_response_validation_errors"):
+            misattributed[4] = misattributed[4].replace(field + b"=0", field + b"=1")
+        with self.assertRaises(AssertionError):
+            validate(b"".join(misattributed))
         for bad in (
             good.replace(b"published=32", b"published=31"),
             good.replace(b"retained=32", b"retained=31"),
@@ -375,6 +397,8 @@ class PairedWriteTests(unittest.TestCase):
             good.replace(b"attempts=67", b"attempts=-67"),
             good.replace(b"status_2xx=67", b"status_2xx=66"),
             good.replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=1098"),
+            good.replace(b"response_body_errors=0", b"response_body_errors=1", 1),
+            good.replace(b"response_body_incomplete=0", b"response_body_incomplete=1", 1),
             good.replace(b"attempts=67", b"attempts=32")
                 .replace(b"status_2xx=67", b"status_2xx=32")
                 .replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=32"),
@@ -394,10 +418,10 @@ class PairedReadTests(unittest.TestCase):
         records = []
         for phase in ("preflight", "read"):
             for cls in ("get", "head", "list", "put", "delete", "copy", "block", "blocklist", "other"):
-                records.append((f"PAIRED-HTTP layout=delta phase={phase} class={cls} attempts=80 request_body_declared_bytes=0 status_2xx=0 status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 response_body_errors=0 response_length_unknown=0\n").encode())
+                records.append((f"PAIRED-HTTP layout=delta phase={phase} class={cls} attempts=80 request_body_declared_bytes=0 status_2xx=0 status_4xx=0 status_5xx=0 status_other=0 transport_errors=0 response_content_length_advertised_bytes=0 response_body_consumed_bytes=0 response_body_errors=0 response_body_incomplete=0 response_length_unknown=0 blob_batch_requests=0 blob_batch_delete_parts=0 blob_batch_response_parts_validated=0 blob_batch_response_2xx_parts_validated=0 blob_batch_response_validation_errors=0\n").encode())
         good = header + b"".join(records)
         validate_paired_read(SimpleNamespace(returncode=0, stdout=good, stderr=b""), "delta")
-        for output in (good.replace(b"retained=32", b"retained=31"), good.replace(b"queries=4", b"queries=3"), good.replace(b"attempts=80", b"attempts=x", 1), good.replace(b"phase=read", b"phase=preflight", 1), good.replace(b"class=get attempts=80", b"class=get attempts=0", 1), good.rsplit(b"\n", 2)[0]):
+        for output in (good.replace(b"retained=32", b"retained=31"), good.replace(b"queries=4", b"queries=3"), good.replace(b"attempts=80", b"attempts=x", 1), good.replace(b"phase=read", b"phase=preflight", 1), good.replace(b"class=get attempts=80", b"class=get attempts=0", 1), good.replace(b"response_body_errors=0", b"response_body_errors=1", 1), good.replace(b"response_body_incomplete=0", b"response_body_incomplete=1", 1), good.rsplit(b"\n", 2)[0]):
             with self.subTest(output=output), self.assertRaises(AssertionError):
                 validate_paired_read(SimpleNamespace(returncode=0, stdout=output, stderr=b""), "delta")
 

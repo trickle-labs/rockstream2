@@ -1,0 +1,433 @@
+{
+  "accounting_note": "HTTP attempt counts are added to Blob Batch parts for provider transaction estimates. No Blob Batch parts were observed in these crash runs. CLI command counts are a proxy; pagination/internal calls are not observed. Actual billing was not queried.",
+  "aggregate_observations": {
+    "attempts": 1190,
+    "azure_cli_command_proxy_usd": 0.0018407,
+    "batch_delete_parts": 0,
+    "estimated_worker_http_upper_bound_usd": 0.0138635,
+    "request_body_declared_bytes": 43323,
+    "response_body_consumed_bytes": 339796,
+    "response_body_errors": 0,
+    "response_body_incomplete": 0,
+    "response_content_length_advertised_bytes": 34587,
+    "response_length_unknown": 862,
+    "retained_delete_state_unknown_rows": 157,
+    "retained_known_size_bytes": 43323,
+    "retained_unknown_size_rows": 0,
+    "retained_version_rows": 157,
+    "status_2xx": 422,
+    "status_4xx": 768,
+    "status_5xx": 0,
+    "status_other": 0,
+    "transport_errors": 0
+  },
+  "candidate": {
+    "commit": "323ec4ea0b1fad00146e2e196be55cde14bde2ed",
+    "coordinator_sha256": "0a6e9c70e71d03d31015b4dbcc19ef0ad705ddc918aa877ef7e50b148b2c4859",
+    "release_binary_sha256": "b98e4e7efb7c6a3520a8a11733f00c97aa02683f3c437e2483b3867cae79ea16",
+    "source_manifest_sha256": "f1231e3e4d7fa25eadc2d3c4b85dfbb76359c025db3059ddf1e3290dc513a8a8"
+  },
+  "limits_per_phase": {
+    "attempts": 512,
+    "batch_delete_parts": 512,
+    "hybrid_recovery_logical_copy_bytes": 4194304,
+    "request_body_bytes": 524288,
+    "response_bytes_per_attempt": 65536
+  },
+  "runs": [
+    {
+      "case": "pure",
+      "cleanup": {
+        "azure_cli_actions": {
+          "conditional_delete": 26,
+          "current_list": 3,
+          "version_list": 1
+        },
+        "deleted_current": 26,
+        "listed_current": 26,
+        "status": "verified_zero_current",
+        "verified_zero_current": true
+      },
+      "coordinator_sha256": "0a6e9c70e71d03d31015b4dbcc19ef0ad705ddc918aa877ef7e50b148b2c4859",
+      "cost_estimate_usd": {
+        "actual_billing_observed": false,
+        "azure_cli_one_transaction_per_command_proxy": 0.0003495,
+        "known_retained_bytes_one_month": 4.258e-07,
+        "worker_http_upper_bound": 0.00238825
+      },
+      "crash_proof_sha256": "3aaa3e1b7770ca1cddb4b778c31bb327b6885bd2aea0055199356c66ecad7c58",
+      "finished_utc": "2026-12-06T05:54:27.896621+00:00",
+      "limits": {
+        "attempts_per_phase": 512,
+        "batch_parts_per_phase": 512,
+        "hybrid_recovery_logical_copy_bytes": 0,
+        "request_body_bytes_per_phase": 524288,
+        "response_bytes_per_attempt": 65536
+      },
+      "prefix": "rockstream-g02-e7a3f8e2-f213-4b81-b286-31271a5e0f07/",
+      "preflight_receipt_sha256": "67de900c46b77c0ea01aa3c38f235a43c56b014d6dd4a92e7c3b4702ed659884",
+      "publish_stdout_sha256": "f34c06ad0b29c8e2051f8f3eda094c4edda025ad6f413dbddae7ed3b8ad8f0ef",
+      "publisher": {
+        "attempts": 58,
+        "batch_delete_parts": 0,
+        "elapsed_seconds": 4.777,
+        "exit_signal": 9,
+        "journal": {
+          "bytes": 8562,
+          "complete": true,
+          "dispatches": 13,
+          "outcomes": 13,
+          "sha256": "a217e69197497df984ebd1942707cf0451b4c91cb3184066f99ab192721f0e2c",
+          "unresolved_mutation_outcomes": 0
+        },
+        "max_sampled_rss_kib": 21632,
+        "ready_observed": true,
+        "request_body_declared_bytes": 1330,
+        "response_body_consumed_bytes": 6732,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_content_length_advertised_bytes": 146,
+        "response_length_unknown": 43,
+        "rss_sampling_interval_max_ms": 500,
+        "status_2xx": 19,
+        "status_4xx": 39,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "recovery": {
+        "attempts": 147,
+        "batch_delete_parts": 0,
+        "elapsed_seconds": 11.124,
+        "journal": {
+          "bytes": 6533,
+          "complete": true,
+          "dispatches": 16,
+          "outcomes": 16,
+          "sha256": "75831e2202fa0d4ad3d8a9696507b730888167001aa2c01f0c7324293ce85498",
+          "unresolved_mutation_outcomes": 0
+        },
+        "max_sampled_rss_kib": 23408,
+        "request_body_declared_bytes": 3668,
+        "response_body_consumed_bytes": 59175,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_content_length_advertised_bytes": 4859,
+        "response_length_unknown": 101,
+        "returncode": 0,
+        "rss_sampling_interval_max_ms": null,
+        "rss_sampling_interval_ms": 250,
+        "state_assertion": "PURE-W1G-RECOVERED visible=3 progressed=4 retained=4",
+        "status_2xx": 57,
+        "status_4xx": 90,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "recovery_stdout_sha256": "7d3ab869e16b2462593c8561eae4bffd8b3d409ad86714619b7a5a534718be31",
+      "release_binary_sha256": "b98e4e7efb7c6a3520a8a11733f00c97aa02683f3c437e2483b3867cae79ea16",
+      "result_json_sha256": "5612ee5e070f191b22ae5a71d3ddc130f7e751db8feb393ec6f6db38b6e4f27e",
+      "retained_versions": {
+        "complete": true,
+        "delete_markers_true": 0,
+        "delete_state_unknown": 29,
+        "known_size_bytes": 4998,
+        "known_size_rows": 29,
+        "missing_version_ids": 0,
+        "rows": 29,
+        "unknown_size_rows": 0
+      },
+      "run_id": "e7a3f8e2-f213-4b81-b286-31271a5e0f07",
+      "sas_file_removed": true,
+      "source_commit": "323ec4ea0b1fad00146e2e196be55cde14bde2ed",
+      "source_manifest_sha256": "f1231e3e4d7fa25eadc2d3c4b85dfbb76359c025db3059ddf1e3290dc513a8a8",
+      "started_utc": "2026-12-06T05:53:47.284739+00:00",
+      "status": "passed",
+      "worker_id": "78aeed8f-b1ca-4f23-a54b-9ebeb903f2f2",
+      "coordinator_reported_status": "passed",
+      "qualification_status": "inconclusive_case_attempt_minimums_not_met",
+      "frozen_minimums": {
+        "publisher": {
+          "attempts": 60,
+          "request_body_declared_bytes": 1330,
+          "observed_attempts": 58,
+          "observed_request_body_declared_bytes": 1330,
+          "attempt_minimum_met": false,
+          "request_body_minimum_met": true
+        },
+        "recovery": {
+          "attempts": 156,
+          "request_body_declared_bytes": 3668,
+          "observed_attempts": 147,
+          "observed_request_body_declared_bytes": 3668,
+          "attempt_minimum_met": false,
+          "request_body_minimum_met": true
+        }
+      }
+    },
+    {
+      "case": "after-cas",
+      "cleanup": {
+        "azure_cli_actions": {
+          "conditional_delete": 58,
+          "current_list": 3,
+          "version_list": 1
+        },
+        "deleted_current": 58,
+        "listed_current": 58,
+        "status": "verified_zero_current",
+        "verified_zero_current": true
+      },
+      "coordinator_sha256": "0a6e9c70e71d03d31015b4dbcc19ef0ad705ddc918aa877ef7e50b148b2c4859",
+      "cost_estimate_usd": {
+        "actual_billing_observed": false,
+        "azure_cli_one_transaction_per_command_proxy": 0.0007223,
+        "known_retained_bytes_one_month": 1.5497e-06,
+        "worker_http_upper_bound": 0.0056386
+      },
+      "crash_proof_sha256": "696b8e01e81060b52ec36e2a83748e114be051910ae1b9235ddee627e034365b",
+      "finished_utc": "2026-12-06T05:56:33.767307+00:00",
+      "limits": {
+        "attempts_per_phase": 512,
+        "batch_parts_per_phase": 512,
+        "hybrid_recovery_logical_copy_bytes": 4194304,
+        "request_body_bytes_per_phase": 524288,
+        "response_bytes_per_attempt": 65536
+      },
+      "prefix": "rockstream-g02-17714571-cb9f-413b-936c-9e5371df6c11/",
+      "preflight_receipt_sha256": "6eaa08010bb8dc789b76e7338b97cc38c19397d67503874a83f34fac51913cac",
+      "publish_stdout_sha256": "d4d9c896befe6e289b2670afd2b0d73e7f9136b1e985bbf368ad73e276599bf7",
+      "publisher": {
+        "attempts": 182,
+        "batch_delete_parts": 0,
+        "elapsed_seconds": 10.144,
+        "exit_signal": 9,
+        "journal": {
+          "bytes": 13793,
+          "complete": true,
+          "dispatches": 26,
+          "outcomes": 26,
+          "sha256": "16cd588b2a5ad0d72fdbb0f390b8ab4e8609921dabe56e74c59353b9e49d5c7e",
+          "unresolved_mutation_outcomes": 0
+        },
+        "max_sampled_rss_kib": 22672,
+        "ready_observed": true,
+        "request_body_declared_bytes": 3349,
+        "response_body_consumed_bytes": 20249,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_content_length_advertised_bytes": 937,
+        "response_length_unknown": 140,
+        "rss_sampling_interval_max_ms": 500,
+        "status_2xx": 56,
+        "status_4xx": 126,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "recovery": {
+        "attempts": 302,
+        "batch_delete_parts": 0,
+        "elapsed_seconds": 23.496,
+        "journal": {
+          "bytes": 14609,
+          "complete": true,
+          "dispatches": 36,
+          "outcomes": 36,
+          "sha256": "f5dd7b8aa025f1e8ace3e408ae0e6e38d1640390e00e494d676f2509c3fff1cd",
+          "unresolved_mutation_outcomes": 0
+        },
+        "max_sampled_rss_kib": 23168,
+        "request_body_declared_bytes": 14840,
+        "response_body_consumed_bytes": 113233,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_content_length_advertised_bytes": 13350,
+        "response_length_unknown": 214,
+        "returncode": 0,
+        "rss_sampling_interval_max_ms": null,
+        "rss_sampling_interval_ms": 250,
+        "state_assertion": "HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4",
+        "status_2xx": 113,
+        "status_4xx": 189,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "recovery_stdout_sha256": "b1648155eb4fa5ecdba5b525107ab936bb6f6cbe95c92904a43789df2f98a981",
+      "release_binary_sha256": "b98e4e7efb7c6a3520a8a11733f00c97aa02683f3c437e2483b3867cae79ea16",
+      "result_json_sha256": "62403f80644ad58816656ee99d98c5ce2d749b5cef15792ec2ecb3350c33e4f1",
+      "retained_versions": {
+        "complete": true,
+        "delete_markers_true": 0,
+        "delete_state_unknown": 62,
+        "known_size_bytes": 18189,
+        "known_size_rows": 62,
+        "missing_version_ids": 0,
+        "rows": 62,
+        "unknown_size_rows": 0
+      },
+      "run_id": "17714571-cb9f-413b-936c-9e5371df6c11",
+      "sas_file_removed": true,
+      "source_commit": "323ec4ea0b1fad00146e2e196be55cde14bde2ed",
+      "source_manifest_sha256": "f1231e3e4d7fa25eadc2d3c4b85dfbb76359c025db3059ddf1e3290dc513a8a8",
+      "started_utc": "2026-12-06T05:55:14.858053+00:00",
+      "status": "passed",
+      "worker_id": "0f9cf3a6-8f75-4926-8625-b012e6926a40",
+      "coordinator_reported_status": "passed",
+      "qualification_status": "inconclusive_case_attempt_minimums_not_met",
+      "frozen_minimums": {
+        "publisher": {
+          "attempts": 216,
+          "request_body_declared_bytes": 3349,
+          "observed_attempts": 182,
+          "observed_request_body_declared_bytes": 3349,
+          "attempt_minimum_met": false,
+          "request_body_minimum_met": true
+        },
+        "recovery": {
+          "attempts": 320,
+          "request_body_declared_bytes": 14840,
+          "observed_attempts": 302,
+          "observed_request_body_declared_bytes": 14840,
+          "attempt_minimum_met": false,
+          "request_body_minimum_met": true
+        }
+      }
+    },
+    {
+      "case": "mid-apply",
+      "cleanup": {
+        "azure_cli_actions": {
+          "conditional_delete": 62,
+          "current_list": 3,
+          "version_list": 1
+        },
+        "deleted_current": 62,
+        "listed_current": 62,
+        "status": "verified_zero_current",
+        "verified_zero_current": true
+      },
+      "coordinator_sha256": "0a6e9c70e71d03d31015b4dbcc19ef0ad705ddc918aa877ef7e50b148b2c4859",
+      "cost_estimate_usd": {
+        "actual_billing_observed": false,
+        "azure_cli_one_transaction_per_command_proxy": 0.0007689,
+        "known_retained_bytes_one_month": 1.7156e-06,
+        "worker_http_upper_bound": 0.00583665
+      },
+      "crash_proof_sha256": "1095b12317bac5d7d9d5e07a49188e34b8c7f98bd88f050826b1c65d8e6d19a7",
+      "finished_utc": "2026-12-06T05:58:04.976979+00:00",
+      "limits": {
+        "attempts_per_phase": 512,
+        "batch_parts_per_phase": 512,
+        "hybrid_recovery_logical_copy_bytes": 4194304,
+        "request_body_bytes_per_phase": 524288,
+        "response_bytes_per_attempt": 65536
+      },
+      "prefix": "rockstream-g02-b4c1b985-cca5-4d46-be1d-cf9478f08291/",
+      "preflight_receipt_sha256": "5db966c33f9d5075409e09c4c7ab1e6794308452cfb08b0b758b4a2f44d102ea",
+      "publish_stdout_sha256": "57d594671e75995141a9aa787024750b6cd66f0c8f6094b72116eac4cf3dde5d",
+      "publisher": {
+        "attempts": 187,
+        "batch_delete_parts": 0,
+        "elapsed_seconds": 11.018,
+        "exit_signal": 9,
+        "journal": {
+          "bytes": 14601,
+          "complete": true,
+          "dispatches": 28,
+          "outcomes": 28,
+          "sha256": "559b435a319e6ab9de29d53fbc73a94aa7729a3a82fb09f0024f715be64530a9",
+          "unresolved_mutation_outcomes": 0
+        },
+        "max_sampled_rss_kib": 22768,
+        "ready_observed": true,
+        "request_body_declared_bytes": 3818,
+        "response_body_consumed_bytes": 20249,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_content_length_advertised_bytes": 937,
+        "response_length_unknown": 143,
+        "rss_sampling_interval_max_ms": 500,
+        "status_2xx": 58,
+        "status_4xx": 129,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "recovery": {
+        "attempts": 314,
+        "batch_delete_parts": 0,
+        "elapsed_seconds": 23.642,
+        "journal": {
+          "bytes": 15413,
+          "complete": true,
+          "dispatches": 38,
+          "outcomes": 38,
+          "sha256": "9122856d6f387a7e8dc3201709f034df65370b54fc3aee5ca36c899dda75c7cc",
+          "unresolved_mutation_outcomes": 0
+        },
+        "max_sampled_rss_kib": 23360,
+        "request_body_declared_bytes": 16318,
+        "response_body_consumed_bytes": 120158,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "response_content_length_advertised_bytes": 14358,
+        "response_length_unknown": 221,
+        "returncode": 0,
+        "rss_sampling_interval_max_ms": null,
+        "rss_sampling_interval_ms": 250,
+        "state_assertion": "HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4",
+        "status_2xx": 119,
+        "status_4xx": 195,
+        "status_5xx": 0,
+        "status_other": 0,
+        "transport_errors": 0
+      },
+      "recovery_stdout_sha256": "415058cdbb254365f6b4d7467b516639e6c575f25f80901ec33b420c436ec184",
+      "release_binary_sha256": "b98e4e7efb7c6a3520a8a11733f00c97aa02683f3c437e2483b3867cae79ea16",
+      "result_json_sha256": "06ddf1b127ec6722913bbea377b44cf80fee256e9e2decbc4bf8aba9d6e56a66",
+      "retained_versions": {
+        "complete": true,
+        "delete_markers_true": 0,
+        "delete_state_unknown": 66,
+        "known_size_bytes": 20136,
+        "known_size_rows": 66,
+        "missing_version_ids": 0,
+        "rows": 66,
+        "unknown_size_rows": 0
+      },
+      "run_id": "b4c1b985-cca5-4d46-be1d-cf9478f08291",
+      "sas_file_removed": true,
+      "source_commit": "323ec4ea0b1fad00146e2e196be55cde14bde2ed",
+      "source_manifest_sha256": "f1231e3e4d7fa25eadc2d3c4b85dfbb76359c025db3059ddf1e3290dc513a8a8",
+      "started_utc": "2026-12-06T05:56:42.319580+00:00",
+      "status": "passed",
+      "worker_id": "97f67c81-b655-4de3-b559-7e17c55272ff",
+      "coordinator_reported_status": "passed",
+      "qualification_status": "inconclusive_case_attempt_minimums_not_met",
+      "frozen_minimums": {
+        "publisher": {
+          "attempts": 220,
+          "request_body_declared_bytes": 3818,
+          "observed_attempts": 187,
+          "observed_request_body_declared_bytes": 3818,
+          "attempt_minimum_met": false,
+          "request_body_minimum_met": true
+        },
+        "recovery": {
+          "attempts": 332,
+          "request_body_declared_bytes": 16318,
+          "observed_attempts": 314,
+          "observed_request_body_declared_bytes": 16318,
+          "attempt_minimum_met": false,
+          "request_body_minimum_met": true
+        }
+      }
+    }
+  ],
+  "sampling_note": "RSS values are sampled maxima, not guaranteed process peaks; publish sampling interval is at most 500 ms and recovery interval is 250 ms.",
+  "schema": "rockstream-azure-crash-accounting-v1",
+  "qualification_status": "inconclusive_case_attempt_minimums_not_met",
+  "classification_note": "The private coordinator raw result.json files report status=passed and are preserved. Post-run comparison against frozen case-specific minimum attempts found all six phases below the required attempt floors, although their request-body byte floors were met. The coordinator lacked minimum admission checks; no crash qualification credit is assigned."
+}

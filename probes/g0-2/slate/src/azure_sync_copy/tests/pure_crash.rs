@@ -3,10 +3,11 @@ use super::{http_date, Backend, Blob, Connector, Fixture};
 use crate::{
     abort_on_sync_copy_fault,
     azure_metadata_worker::{CrashCase, HybridPoint, Worker, Workload},
-    http_metrics::HttpMetrics,
-    run_azure_cold, run_azure_layout, run_crash_worker, run_synthetic_worker, store_from_env,
+    http_metrics::{self, HttpMetrics},
+    run_azure_cold, run_azure_layout, run_crash_worker, run_synthetic_worker,
+    store_from_env_with_journal,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use slatedb::{
     object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt},
@@ -27,12 +28,32 @@ use std::{
 const PHASE: &str = "ROCKSTREAM_G02_FAKE_CRASH_PHASE";
 const STATE: &str = "ROCKSTREAM_G02_FAKE_CRASH_STATE";
 const CHILD: &str = "azure_sync_copy::tests::checkpoint_clone::pure_crash::fake_crash_worker_child";
-const MAX_STDOUT: u64 = 16384;
+const MAX_STDOUT: u64 = 32768;
 const READY: &[u8] = b"READY\n";
+const SNAPSHOT_END: &[u8] = b"CRASH-PUBLISH-SNAPSHOT-END\n";
 const PURE_ROOT: &str = "pure-w1g-post-crash/pure-history/root";
 const HYBRID_ROOT: &str = "hybrid-w1g-crash/root";
 const PURE_RECOVERED: &[u8] = b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
 const HYBRID_RECOVERED: &[u8] = b"HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
+const CRASH_COUNTERS: [&str; 17] = [
+    "attempts",
+    "request_body_declared_bytes",
+    "status_2xx",
+    "status_4xx",
+    "status_5xx",
+    "status_other",
+    "transport_errors",
+    "response_content_length_advertised_bytes",
+    "response_body_consumed_bytes",
+    "response_body_errors",
+    "response_body_incomplete",
+    "response_length_unknown",
+    "blob_batch_requests",
+    "blob_batch_delete_parts",
+    "blob_batch_response_parts_validated",
+    "blob_batch_response_2xx_parts_validated",
+    "blob_batch_response_validation_errors",
+];
 
 fn point_name(point: HybridPoint) -> &'static str {
     match point {
@@ -59,6 +80,7 @@ fn fake_crash_worker_child() {
     };
     let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, phase).unwrap();
     let case = worker.crash_case;
+    let run_prefix = format!("rockstream-g02-{}", worker.run_id);
     let namespace = case.map(|case| match case {
         CrashCase::Pure => "pure-w1g-post-crash",
         CrashCase::Hybrid(_) => "hybrid-w1g-crash",
@@ -86,6 +108,7 @@ fn fake_crash_worker_child() {
         provider: provider.clone(),
         account: worker.account.clone(),
         container: worker.container.clone(),
+        run_prefix: run_prefix.clone(),
         last_modified: http_date(),
         crash_state: Some(state),
         crash_namespace: namespace,
@@ -105,11 +128,11 @@ fn fake_crash_worker_child() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let fatal = Arc::new(AtomicBool::new(false));
         let metrics = Arc::new(if phase == Workload::ColdPrepare {
-            HttpMetrics::for_azure_layout(worker.container.clone())
+            HttpMetrics::for_azure_layout(worker.container.clone(), run_prefix.clone())
         } else {
             HttpMetrics::default()
         });
-        let store = store_from_env(
+        let (store, journal) = store_from_env_with_journal(
             metrics.clone(),
             fatal.clone(),
             None,
@@ -120,7 +143,15 @@ fn fake_crash_worker_child() {
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             let report = match phase {
                 Workload::CrashPublish | Workload::CrashRecover => {
-                    return run_crash_worker(store, phase, case.unwrap(), fatal, &metrics).await;
+                    return run_crash_worker(
+                        store,
+                        phase,
+                        case.unwrap(),
+                        fatal,
+                        &metrics,
+                        journal.as_deref().unwrap(),
+                    )
+                    .await;
                 }
                 Workload::ColdPrepare => {
                     abort_on_sync_copy_fault(run_azure_layout(store, &metrics), fatal, true).await?
@@ -131,7 +162,7 @@ fn fake_crash_worker_child() {
                     abort_on_sync_copy_fault(run_azure_cold(store, kind, &metrics), fatal, hybrid)
                         .await?
                 }
-                _ => return run_synthetic_worker(store, phase, &metrics).await,
+                _ => return run_synthetic_worker(store, phase, &metrics, None).await,
             };
             io::stdout().lock().write_all(report.as_bytes())?;
             Ok(())
@@ -170,7 +201,12 @@ fn spawn(role: &str, packet: &[u8], state: &Path) -> Child {
     child
 }
 
-fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i32 {
+fn kill_at_ready(
+    mut child: Child,
+    ready_timeout: Duration,
+    context: &str,
+    max_batch_delete_parts: u64,
+) -> i32 {
     let (tx, rx) = mpsc::channel();
     let pipe = child.stdout.take().unwrap();
     let reader = thread::spawn(move || -> io::Result<()> {
@@ -183,10 +219,17 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
         }
     });
     let deadline = Instant::now() + ready_timeout;
+    let mut snapshot = Vec::new();
     let ready = loop {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
             Ok(line) if line == READY => break Ok(()),
             Ok(line) if line == b"\n" || line == b"running 1 test\n" => continue,
+            Ok(line)
+                if line.starts_with(b"CRASH-PUBLISH-SNAPSHOT")
+                    || line.starts_with(b"HTTP_CLASS ") =>
+            {
+                snapshot.push(line);
+            }
             Ok(line) => {
                 break Err(format!(
                     "unexpected stdout {:?}",
@@ -202,8 +245,9 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
     reader.join().unwrap().unwrap();
     assert!(
         ready.is_ok() && status_before_kill.is_none() && kill.is_ok(),
-        "publisher {context}: readiness={ready:?}, status_before_kill={status_before_kill:?}, kill={kill:?}, final_status={exited:?}, deadline={ready_timeout:?}"
+        "publisher {context}: readiness={ready:?}, snapshot={snapshot:?}, status_before_kill={status_before_kill:?}, kill={kill:?}, final_status={exited:?}, deadline={ready_timeout:?}"
     );
+    assert_crash_publish_snapshot(&snapshot, context, max_batch_delete_parts);
     assert!(
         rx.try_recv().is_err(),
         "publisher emitted output after READY"
@@ -213,6 +257,223 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
     -signal
 }
 
+fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_delete_parts: u64) {
+    assert_eq!(
+        lines.len(),
+        http_metrics::CLASS_NAMES.len() + 2,
+        "publisher {context}: incomplete connector snapshot: {:?}",
+        lines
+    );
+    let header = std::str::from_utf8(&lines[0]).expect("snapshot header must be UTF-8");
+    let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 7, "publisher {context}: {header:?}");
+    assert_eq!(fields[0], "CRASH-PUBLISH-SNAPSHOT", "publisher {context}");
+    assert_eq!(fields[1], "outcome=complete", "publisher {context}");
+    assert_eq!(fields[2], "scope=connector_dispatch", "publisher {context}");
+    assert_eq!(fields[3], "sealed=true", "publisher {context}");
+    assert_eq!(fields[4], "in_flight=0", "publisher {context}");
+    assert_eq!(fields[5], "quiescence=pass", "publisher {context}");
+    assert_eq!(fields[6], "classes=9", "publisher {context}");
+    assert_eq!(lines[lines.len() - 1], SNAPSHOT_END, "publisher {context}");
+
+    let mut totals = BTreeMap::<String, u64>::new();
+    for (line, expected_class) in lines[1..lines.len() - 1]
+        .iter()
+        .zip(http_metrics::CLASS_NAMES)
+    {
+        let line = std::str::from_utf8(line).expect("snapshot line must be UTF-8");
+        let mut words = line.split_ascii_whitespace();
+        assert_eq!(words.next(), Some("HTTP_CLASS"), "publisher {context}");
+        assert_eq!(
+            words.next(),
+            Some(format!("class={expected_class}").as_str()),
+            "publisher {context}"
+        );
+        let mut fields = BTreeMap::new();
+        for word in words {
+            let (name, value) = word
+                .split_once('=')
+                .unwrap_or_else(|| panic!("publisher {context}: malformed counter {word:?}"));
+            let value = value
+                .parse::<u64>()
+                .unwrap_or_else(|_| panic!("publisher {context}: nonnumeric counter {word:?}"));
+            assert!(fields.insert(name.to_owned(), value).is_none());
+        }
+        assert_eq!(fields.len(), CRASH_COUNTERS.len(), "publisher {context}");
+        for counter in CRASH_COUNTERS {
+            assert!(
+                fields.contains_key(counter),
+                "publisher {context}: {counter}"
+            );
+            let total = totals.entry(counter.to_owned()).or_default();
+            *total = total
+                .checked_add(fields[counter])
+                .expect("counter sum overflow");
+        }
+        let requests = fields["blob_batch_requests"];
+        let parts = fields["blob_batch_delete_parts"];
+        let validated = fields["blob_batch_response_parts_validated"];
+        let successful = fields["blob_batch_response_2xx_parts_validated"];
+        assert!(
+            requests <= fields["attempts"],
+            "publisher {context}: Blob Batch requests exceed class attempts"
+        );
+        assert!(
+            parts <= requests.checked_mul(256).expect("part limit overflow"),
+            "publisher {context}: Blob Batch exceeds the service's 256-part limit"
+        );
+        assert!(
+            successful <= validated && validated <= parts,
+            "publisher {context}: Blob Batch response counters are inconsistent"
+        );
+        assert_eq!(
+            fields["blob_batch_response_validation_errors"], 0,
+            "publisher {context}: Blob Batch response validation failed"
+        );
+        if expected_class != "other" {
+            assert!(
+                CRASH_COUNTERS[12..]
+                    .iter()
+                    .all(|counter| fields[*counter] == 0),
+                "publisher {context}: Blob Batch counters reported outside class=other"
+            );
+        }
+    }
+    assert!(totals["attempts"] > 0, "publisher {context}: no attempts");
+    assert!(
+        totals["blob_batch_requests"] <= totals["attempts"],
+        "publisher {context}: Blob Batch requests exceed HTTP attempts"
+    );
+    assert!(
+        totals["blob_batch_delete_parts"] <= totals["blob_batch_requests"] * 256,
+        "publisher {context}: Blob Batch exceeds the service's 256-part limit"
+    );
+    assert!(
+        totals["blob_batch_delete_parts"] <= max_batch_delete_parts,
+        "publisher {context}: Blob Batch part allotment exceeded"
+    );
+    assert!(
+        totals["status_2xx"] > 0,
+        "publisher {context}: no HTTP status"
+    );
+    assert!(
+        totals["request_body_declared_bytes"] > 0,
+        "publisher {context}: no request body bytes"
+    );
+    assert!(
+        totals["response_body_consumed_bytes"] > 0,
+        "publisher {context}: no consumed response bytes"
+    );
+    assert_eq!(
+        totals["response_body_errors"], 0,
+        "publisher {context}: response body did not settle"
+    );
+    assert_eq!(
+        totals["response_body_incomplete"], 0,
+        "publisher {context}: response body was dropped early"
+    );
+    assert!(
+        totals["attempts"] <= 512,
+        "publisher {context}: attempt cap"
+    );
+    assert!(
+        totals["request_body_declared_bytes"] <= 512 * 1024,
+        "publisher {context}: request body cap"
+    );
+    assert!(
+        totals["response_body_consumed_bytes"] <= 512 * 64 * 1024,
+        "publisher {context}: response body cap"
+    );
+}
+
+#[test]
+fn crash_snapshot_requires_coherent_blob_batch_response_counters() {
+    fn fixture() -> Vec<Vec<u8>> {
+        let mut lines = vec![b"CRASH-PUBLISH-SNAPSHOT outcome=complete scope=connector_dispatch sealed=true in_flight=0 quiescence=pass classes=9\n".to_vec()];
+        for class in http_metrics::CLASS_NAMES {
+            let mut fields = CRASH_COUNTERS
+                .iter()
+                .map(|counter| ((*counter).to_owned(), 0))
+                .collect::<BTreeMap<_, _>>();
+            if class == "other" {
+                fields.insert("attempts".to_owned(), 1);
+                fields.insert("request_body_declared_bytes".to_owned(), 2);
+                fields.insert("status_2xx".to_owned(), 1);
+                fields.insert("response_body_consumed_bytes".to_owned(), 2);
+                fields.insert("blob_batch_requests".to_owned(), 1);
+                fields.insert("blob_batch_delete_parts".to_owned(), 2);
+                fields.insert("blob_batch_response_parts_validated".to_owned(), 2);
+                fields.insert("blob_batch_response_2xx_parts_validated".to_owned(), 2);
+            }
+            let counters = CRASH_COUNTERS
+                .iter()
+                .map(|counter| format!("{counter}={}", fields[*counter]))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!("HTTP_CLASS class={class} {counters}\n").into_bytes());
+        }
+        lines.push(SNAPSHOT_END.to_vec());
+        lines
+    }
+
+    let valid = fixture();
+    assert_crash_publish_snapshot(&valid, "valid batch fixture", 512);
+    for (field, value) in [
+        (
+            "blob_batch_response_2xx_parts_validated=2",
+            "blob_batch_response_2xx_parts_validated=3",
+        ),
+        (
+            "blob_batch_response_parts_validated=2",
+            "blob_batch_response_parts_validated=3",
+        ),
+        (
+            "blob_batch_response_validation_errors=0",
+            "blob_batch_response_validation_errors=1",
+        ),
+        ("blob_batch_requests=1", "blob_batch_requests=2"),
+        ("blob_batch_delete_parts=2", "blob_batch_delete_parts=257"),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[9] = String::from_utf8(invalid[9].clone())
+            .unwrap()
+            .replace(field, value)
+            .into_bytes();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_crash_publish_snapshot(&invalid, "invalid batch fixture", 512)
+        }))
+        .is_err());
+    }
+
+    let mut misattributed = valid;
+    let mut put = String::from_utf8(misattributed[4].clone()).unwrap();
+    put = put.replace("attempts=0", "attempts=1");
+    put = put.replace(
+        "request_body_declared_bytes=0",
+        "request_body_declared_bytes=1",
+    );
+    put = put.replace("status_2xx=0", "status_2xx=1");
+    put = put.replace(
+        "response_body_consumed_bytes=0",
+        "response_body_consumed_bytes=1",
+    );
+    put = put.replace("blob_batch_requests=0", "blob_batch_requests=1");
+    put = put.replace("blob_batch_delete_parts=0", "blob_batch_delete_parts=1");
+    put = put.replace(
+        "blob_batch_response_parts_validated=0",
+        "blob_batch_response_parts_validated=1",
+    );
+    put = put.replace(
+        "blob_batch_response_2xx_parts_validated=0",
+        "blob_batch_response_2xx_parts_validated=1",
+    );
+    misattributed[4] = put.into_bytes();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_crash_publish_snapshot(&misattributed, "misattributed batch fixture", 512)
+    }))
+    .is_err());
+}
+
 #[test]
 fn readiness_failure_reports_unexpected_child_output() {
     let child = Command::new("sh")
@@ -220,8 +481,9 @@ fn readiness_failure_reports_unexpected_child_output() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let panic = std::panic::catch_unwind(|| kill_at_ready(child, Duration::from_secs(2), "test"))
-        .expect_err("unexpected output must fail readiness");
+    let panic =
+        std::panic::catch_unwind(|| kill_at_ready(child, Duration::from_secs(2), "test", 1_024))
+            .expect_err("unexpected output must fail readiness");
     let message = panic
         .downcast_ref::<String>()
         .expect("readiness diagnostic");
@@ -237,8 +499,21 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn journal_digest(directory: &Path, run: &str, root: &str, expected_publications: usize) -> String {
-    verified_journal(directory, run, root, expected_publications).0
+fn journal_digest(
+    directory: &Path,
+    run: &str,
+    root: &str,
+    expected_publications: usize,
+    publisher_snapshot: bool,
+) -> String {
+    verified_journal(
+        directory,
+        run,
+        root,
+        expected_publications,
+        publisher_snapshot,
+    )
+    .0
 }
 
 fn verified_journal(
@@ -246,6 +521,7 @@ fn verified_journal(
     run: &str,
     root: &str,
     expected_publications: usize,
+    publisher_snapshot: bool,
 ) -> (String, usize) {
     let mut entries = fs::read_dir(directory).unwrap();
     let journal = entries.next().unwrap().unwrap();
@@ -259,8 +535,17 @@ fn verified_journal(
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    assert_eq!(records[0], json!({"version":1,"event":"run","run_id":run}));
-    let root_hash = digest(format!("/rockstream-g02-{run}/rockstream-g02-{run}/{root}").as_bytes());
+    assert_eq!(records[0]["version"], 1);
+    assert_eq!(records[0]["event"], "run");
+    assert_eq!(records[0]["run_id"], run);
+    assert!(records[0]["started_unix_ms"].as_u64().is_some());
+    let root_hash = digest(
+        format!(
+            "/{}/rockstream-g02-{run}/{root}",
+            crate::azure_target::CONTAINER
+        )
+        .as_bytes(),
+    );
     assert_eq!(
         records
             .iter()
@@ -279,7 +564,7 @@ fn verified_journal(
             .filter(|row| {
                 row["event"] == "outcome"
                     && row["id"] == attempt["id"]
-                    && row["state"] == "ambiguous"
+                    && row["state"] == "terminal"
                     && row["status"] == 201
             })
             .count();
@@ -289,18 +574,29 @@ fn verified_journal(
     assert_eq!(confirmed, expected_publications);
     let mut dispatches = BTreeSet::new();
     let mut outcomes = BTreeSet::new();
+    let mut publisher_snapshots = 0;
     for record in &records[1..] {
-        let id = record["id"].as_str().unwrap();
         match record["event"].as_str().unwrap() {
-            "dispatch" => assert!(dispatches.insert(id)),
+            "dispatch" => assert!(dispatches.insert(record["id"].as_str().unwrap())),
             "outcome" => {
-                assert_eq!(record["state"], "ambiguous");
-                assert!(outcomes.insert(id));
+                assert!(matches!(
+                    record["state"].as_str(),
+                    Some("terminal" | "ambiguous")
+                ));
+                assert!(outcomes.insert(record["id"].as_str().unwrap()));
+            }
+            "publisher_http_snapshot" => {
+                let report = record["report"].as_str().unwrap();
+                assert!(report.starts_with("CRASH-PUBLISH-SNAPSHOT outcome=complete "));
+                assert!(report.ends_with("CRASH-PUBLISH-SNAPSHOT-END\n"));
+                assert!(!report.contains("sig="));
+                publisher_snapshots += 1;
             }
             event => panic!("unexpected journal event {event}"),
         }
     }
     assert_eq!(dispatches, outcomes);
+    assert_eq!(publisher_snapshots, usize::from(publisher_snapshot));
     if expected_publications == 1 {
         println!("FAKE-RECOVERY-JOURNAL attempts={}", dispatches.len());
     }
@@ -370,9 +666,10 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
         spawn("publish", &original, &state),
         Duration::from_secs(15),
         "pure",
+        grant["crash"]["publish"]["attempts"].as_u64().unwrap(),
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
-    let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3);
+    let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3, true);
     let root = format!("rockstream-g02-{run}/{PURE_ROOT}");
     let blobs: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     assert_eq!(blobs[&root].body, b"3:attempt-1,attempt-2,attempt-3");
@@ -389,9 +686,9 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
     );
     assert_recovery_records(&output.stdout, PURE_RECOVERED);
     let recovered_journal = Path::new(journal["directory"].as_str().unwrap());
-    journal_digest(recovered_journal, run, PURE_ROOT, 1);
+    journal_digest(recovered_journal, run, PURE_ROOT, 1, false);
     assert_eq!(
-        journal_digest(writer_journal, run, PURE_ROOT, 3),
+        journal_digest(writer_journal, run, PURE_ROOT, 3, true),
         writer_sha256
     );
     let blobs: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
@@ -449,9 +746,10 @@ fn exercise_hybrid(point: HybridPoint) {
         spawn("publish", &publish, &state),
         Duration::from_secs(15),
         point_name(point),
+        grant["crash"]["publish"]["attempts"].as_u64().unwrap(),
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
-    let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4);
+    let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4, true);
     let checkpoint = hybrid_root(&state, run, 3);
 
     let recovery = fixture.seal_observed_crash(&grant, exit, &writer_sha256);
@@ -466,13 +764,13 @@ fn exercise_hybrid(point: HybridPoint) {
         String::from_utf8_lossy(&output.stdout)
     );
     assert_eq!(
-        journal_digest(writer_journal, run, HYBRID_ROOT, 4),
+        journal_digest(writer_journal, run, HYBRID_ROOT, 4, true),
         writer_sha256
     );
     let recovery_journal = Path::new(recovery["journal_directory"].as_str().unwrap());
     assert_ne!(writer_journal, recovery_journal);
     assert_recovery_records(&output.stdout, HYBRID_RECOVERED);
-    journal_digest(recovery_journal, run, HYBRID_ROOT, 1);
+    journal_digest(recovery_journal, run, HYBRID_ROOT, 1, false);
     assert_eq!(hybrid_root(&state, run, 4), checkpoint);
 }
 
@@ -500,9 +798,10 @@ fn admitted_synthetic_replay_resumes_after_real_sigkill() {
         spawn("publish", &original, &state),
         Duration::from_secs(40),
         "synthetic",
+        grant["crash"]["publish"]["attempts"].as_u64().unwrap(),
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
-    let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35);
+    let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35, true);
     assert!(writer_attempts >= 67);
 
     let before: BTreeMap<String, Blob> =
@@ -535,10 +834,10 @@ fn admitted_synthetic_replay_resumes_after_real_sigkill() {
     let recovery_journal = Path::new(recovery["journal_directory"].as_str().unwrap());
     assert_ne!(writer_journal, recovery_journal);
     assert_eq!(
-        verified_journal(writer_journal, run, ROOT, 35),
+        verified_journal(writer_journal, run, ROOT, 35, true),
         (writer_sha256, writer_attempts)
     );
-    let (_, recovery_attempts) = verified_journal(recovery_journal, run, ROOT, 0);
+    let (_, recovery_attempts) = verified_journal(recovery_journal, run, ROOT, 0, false);
     let records = recovery_records(&output.stdout);
     let mut reported_mutations = 0;
     let mut successful_gets = 0;

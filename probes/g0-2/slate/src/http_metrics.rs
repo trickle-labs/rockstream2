@@ -1,19 +1,22 @@
 //! Connector-level observations; not transmitted bytes or billed operations.
 
 use async_trait::async_trait;
+use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
 use slatedb::object_store::{
     client::{
-        ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse,
-        HttpResponseBody, HttpService,
+        ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
+        HttpResponse, HttpResponseBody, HttpService,
     },
     signer::Url,
     Result,
 };
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
-    Arc,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    Arc, Mutex,
 };
+use std::{pin::Pin, task::Context, task::Poll};
 
 #[derive(Debug, Default)]
 pub struct HttpMetrics {
@@ -25,8 +28,37 @@ pub struct HttpMetrics {
     status_other: AtomicU64,
     transport_errors: AtomicU64,
     copied_logical_bytes: AtomicU64,
+    in_flight: AtomicU64,
+    sealed: AtomicBool,
     classes: [ClassCounters; CLASS_NAMES.len()],
     layout: Option<LayoutCounters>,
+    provider_errors: Mutex<Vec<String>>,
+}
+
+fn provider_error(path_sha256: Option<&str>, response: &HttpResponse) -> Option<String> {
+    let status = response.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return None;
+    }
+    let path_sha256 = path_sha256?;
+    let error_code = response
+        .headers()
+        .get("x-ms-error-code")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| match value {
+            "BlobNotFound"
+            | "ContainerNotFound"
+            | "AuthenticationFailed"
+            | "AuthorizationPermissionMismatch"
+            | "AuthorizationFailure"
+            | "AuthorizationSourceIPMismatch" => value,
+            _ => "other",
+        })
+        .unwrap_or("unknown");
+    Some(format!(
+        "HTTP_PROVIDER_ERROR method=GET path_sha256={path_sha256} status={} azure_error_code={error_code}",
+        status.as_u16()
+    ))
 }
 
 pub const LAYOUT_SCOPES: [&str; 4] = ["pure-history", "hybrid", "copy-control", "unattributed"];
@@ -34,23 +66,28 @@ pub const LAYOUT_SCOPES: [&str; 4] = ["pure-history", "hybrid", "copy-control", 
 #[derive(Debug)]
 struct LayoutCounters {
     container: String,
+    run_prefix: String,
     classes: [[ClassCounters; CLASS_NAMES.len()]; LAYOUT_SCOPES.len()],
     copied_bytes: [AtomicU64; LAYOUT_SCOPES.len()],
 }
 
 impl LayoutCounters {
-    fn strip_container<'a>(&self, value: &'a str) -> &'a str {
+    fn strip_run_prefix<'a>(&self, value: &'a str) -> &'a str {
         value
-            .strip_prefix(&self.container)
+            .strip_prefix(&self.run_prefix)
             .and_then(|suffix| suffix.strip_prefix('/'))
             .unwrap_or_default()
     }
 
     fn key_scope(&self, key: &str) -> usize {
-        let key = self.strip_container(key);
-        if key.starts_with("layout-comparison/pure-history/") {
+        let key = self.strip_run_prefix(key);
+        if key.starts_with("layout-comparison/pure-history/")
+            || key.starts_with("synthetic-history/")
+        {
             0
-        } else if key.starts_with("layout-comparison/hybrid/") {
+        } else if key.starts_with("layout-comparison/hybrid/")
+            || key.starts_with("synthetic-delta/")
+        {
             1
         } else if key.starts_with("copy-control/") {
             2
@@ -59,10 +96,31 @@ impl LayoutCounters {
         }
     }
 
+    fn blob_batch_scope(&self, targets: &[(&str, &str)]) -> usize {
+        let prefix = format!("/{}/", self.container);
+        let mut scopes = targets.iter().map(|(path, _)| {
+            path.strip_prefix(&prefix)
+                .map(|key| self.key_scope(key))
+                .unwrap_or(3)
+        });
+        let first = scopes.next().unwrap_or(3);
+        if scopes.all(|scope| scope == first) {
+            first
+        } else {
+            3
+        }
+    }
+
     fn scope(&self, request: &HttpRequest, class: usize) -> usize {
         let path = request.uri().path().strip_prefix('/').unwrap_or_default();
+        if let Some(key) = path
+            .strip_prefix(&self.container)
+            .and_then(|suffix| suffix.strip_prefix('/'))
+        {
+            return self.key_scope(key);
+        }
         if path != self.container {
-            return self.key_scope(self.strip_container(path));
+            return 3;
         }
         if CLASS_NAMES[class] == "list" {
             if let Ok(url) = Url::parse(&request.uri().to_string()) {
@@ -102,7 +160,13 @@ struct ClassCounters {
     response_advertised_bytes: AtomicU64,
     response_consumed_bytes: AtomicU64,
     response_body_errors: AtomicU64,
+    response_body_incomplete: AtomicU64,
     response_length_unknown: AtomicU64,
+    blob_batch_requests: AtomicU64,
+    blob_batch_delete_parts: AtomicU64,
+    blob_batch_response_parts_validated: AtomicU64,
+    blob_batch_response_2xx_parts_validated: AtomicU64,
+    blob_batch_response_validation_errors: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -117,7 +181,13 @@ pub struct ClassSnapshot {
     pub response_advertised_bytes: u64,
     pub response_consumed_bytes: u64,
     pub response_body_errors: u64,
+    pub response_body_incomplete: u64,
     pub response_length_unknown: u64,
+    pub blob_batch_requests: u64,
+    pub blob_batch_delete_parts: u64,
+    pub blob_batch_response_parts_validated: u64,
+    pub blob_batch_response_2xx_parts_validated: u64,
+    pub blob_batch_response_validation_errors: u64,
 }
 
 impl ClassSnapshot {
@@ -139,9 +209,29 @@ impl ClassSnapshot {
             response_body_errors: self
                 .response_body_errors
                 .checked_sub(before.response_body_errors)?,
+            response_body_incomplete: self
+                .response_body_incomplete
+                .checked_sub(before.response_body_incomplete)?,
             response_length_unknown: self
                 .response_length_unknown
                 .checked_sub(before.response_length_unknown)?,
+            blob_batch_requests: self
+                .blob_batch_requests
+                .checked_sub(before.blob_batch_requests)?,
+            blob_batch_delete_parts: self
+                .blob_batch_delete_parts
+                .checked_sub(before.blob_batch_delete_parts)?,
+            blob_batch_response_parts_validated: self
+                .blob_batch_response_parts_validated
+                .checked_sub(before.blob_batch_response_parts_validated)?,
+            blob_batch_response_2xx_parts_validated: self
+                .blob_batch_response_2xx_parts_validated
+                .checked_sub(
+                before.blob_batch_response_2xx_parts_validated,
+            )?,
+            blob_batch_response_validation_errors: self
+                .blob_batch_response_validation_errors
+                .checked_sub(before.blob_batch_response_validation_errors)?,
         })
     }
 }
@@ -159,7 +249,19 @@ impl ClassCounters {
             response_advertised_bytes: self.response_advertised_bytes.load(Ordering::Relaxed),
             response_consumed_bytes: self.response_consumed_bytes.load(Ordering::Relaxed),
             response_body_errors: self.response_body_errors.load(Ordering::Relaxed),
+            response_body_incomplete: self.response_body_incomplete.load(Ordering::Relaxed),
             response_length_unknown: self.response_length_unknown.load(Ordering::Relaxed),
+            blob_batch_requests: self.blob_batch_requests.load(Ordering::Relaxed),
+            blob_batch_delete_parts: self.blob_batch_delete_parts.load(Ordering::Relaxed),
+            blob_batch_response_parts_validated: self
+                .blob_batch_response_parts_validated
+                .load(Ordering::Relaxed),
+            blob_batch_response_2xx_parts_validated: self
+                .blob_batch_response_2xx_parts_validated
+                .load(Ordering::Relaxed),
+            blob_batch_response_validation_errors: self
+                .blob_batch_response_validation_errors
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -249,10 +351,11 @@ fn add(counter: &AtomicU64, value: u64) {
 }
 
 impl HttpMetrics {
-    pub(crate) fn for_azure_layout(container: String) -> Self {
+    pub(crate) fn for_azure_layout(container: String, run_prefix: String) -> Self {
         Self {
             layout: Some(LayoutCounters {
                 container,
+                run_prefix,
                 classes: Default::default(),
                 copied_bytes: Default::default(),
             }),
@@ -276,6 +379,15 @@ impl HttpMetrics {
                 .zip(scope)
                 .map(|(layout, scope)| &layout.classes[scope][class]),
         )
+    }
+
+    fn record_provider_error(&self, error: String) {
+        if let Ok(mut errors) = self.provider_errors.lock() {
+            // shortcut: keep the first 16 GET errors, raise only if later events are needed.
+            if errors.len() < 16 {
+                errors.push(error);
+            }
+        }
     }
 
     pub(crate) fn record_copy_bytes(&self, destination: &str, bytes: u64) {
@@ -302,6 +414,50 @@ impl HttpMetrics {
         std::array::from_fn(|index| self.classes[index].snapshot())
     }
 
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn seal_and_wait_for_quiescence(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), &'static str> {
+        self.sealed.store(true, Ordering::SeqCst);
+        self.wait_for_quiescence(timeout).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_quiescence(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), &'static str> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut previous = self.class_snapshot();
+        let mut stable_samples = 0;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let in_flight = self.in_flight();
+            let current = self.class_snapshot();
+            let complete = current
+                .iter()
+                .all(|row| row.response_body_errors == 0 && row.response_body_incomplete == 0);
+            if in_flight == 0 && complete && current == previous {
+                stable_samples += 1;
+                if stable_samples == 3 {
+                    return Ok(());
+                }
+            } else {
+                stable_samples = 0;
+            }
+            previous = current;
+        }
+        Err("HTTP metrics did not quiesce")
+    }
+
     #[cfg(not(test))]
     pub fn idle_counts(&self) -> [u64; 4] {
         [
@@ -321,14 +477,22 @@ impl HttpMetrics {
         for (name, metrics) in CLASS_NAMES.into_iter().zip(self.class_snapshot()) {
             println!("{}", format_class(name, metrics));
         }
+        if let Ok(errors) = self.provider_errors.lock() {
+            for error in errors.iter() {
+                println!("{error}");
+            }
+        }
     }
 }
 
 pub(crate) fn format_class(name: &str, metrics: ClassSnapshot) -> String {
-    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_length_unknown={}",
+    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_body_incomplete={} response_length_unknown={} blob_batch_requests={} blob_batch_delete_parts={} blob_batch_response_parts_validated={} blob_batch_response_2xx_parts_validated={} blob_batch_response_validation_errors={}",
         metrics.attempts, metrics.request_bytes, metrics.responses_2xx, metrics.responses_4xx,
         metrics.responses_5xx, metrics.responses_other, metrics.transport_errors,
-        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_length_unknown)
+        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_body_incomplete, metrics.response_length_unknown,
+        metrics.blob_batch_requests, metrics.blob_batch_delete_parts,
+        metrics.blob_batch_response_parts_validated, metrics.blob_batch_response_2xx_parts_validated,
+        metrics.blob_batch_response_validation_errors)
 }
 
 #[derive(Debug)]
@@ -347,20 +511,275 @@ impl HttpConnector for CountingConnector {
 }
 
 #[derive(Debug)]
+pub struct BatchResponseValidationConnector {
+    pub inner: Arc<dyn HttpConnector>,
+    pub metrics: Arc<HttpMetrics>,
+}
+
+impl HttpConnector for BatchResponseValidationConnector {
+    fn connect(&self, options: &ClientOptions) -> Result<HttpClient> {
+        Ok(HttpClient::new(BatchResponseValidationService {
+            inner: self.inner.connect(options)?,
+            metrics: self.metrics.clone(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct BatchResponseValidationService {
+    inner: HttpClient,
+    metrics: Arc<HttpMetrics>,
+}
+
+impl BatchResponseValidationService {
+    fn record_response_validation(
+        &self,
+        scope: Option<usize>,
+        result: Option<crate::blob_batch::DeleteResponseSummary>,
+    ) {
+        for counters in self.metrics.counters(8, scope) {
+            match result {
+                Some(result) => {
+                    add(
+                        &counters.blob_batch_response_parts_validated,
+                        result.parts as u64,
+                    );
+                    add(
+                        &counters.blob_batch_response_2xx_parts_validated,
+                        result.successful_parts as u64,
+                    );
+                }
+                None => add(&counters.blob_batch_response_validation_errors, 1),
+            }
+        }
+    }
+}
+
+fn invalid_batch_response() -> HttpError {
+    HttpError::new(
+        HttpErrorKind::Decode,
+        std::io::Error::other("invalid Azure Blob Batch response"),
+    )
+}
+
+#[async_trait]
+impl HttpService for BatchResponseValidationService {
+    async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        if !crate::blob_batch::is_delete_candidate(&request) {
+            return self.inner.execute(request).await;
+        }
+        let targets =
+            crate::blob_batch::delete_targets(&request).ok_or_else(invalid_batch_response)?;
+        let expected_parts = targets.len();
+        let scope = self
+            .metrics
+            .layout
+            .as_ref()
+            .map(|layout| layout.blob_batch_scope(&targets));
+        drop(targets);
+        self.metrics.in_flight.fetch_add(1, Ordering::SeqCst);
+        let _validation_guard = InFlightGuard(self.metrics.clone());
+        let response = self.inner.execute(request).await?;
+        let status = response.status().as_u16();
+        let advertised_length = response_length(&response);
+        let valid_length_header = response.headers().get_all("content-length").iter().count() <= 1
+            && (response.headers().get("content-length").is_none() || advertised_length.is_some());
+        let content_types = response.headers().get_all("content-type");
+        let content_type = (content_types.iter().count() == 1)
+            .then(|| content_types.iter().next())
+            .flatten()
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let (parts, mut body) = response.into_parts();
+        // shortcut: object_store 0.14.2 buffers 20 batches; captures add at most 1.25 MiB, excluding transport-owned frames and allocator overhead; revisit if SDK concurrency or the cap changes.
+        let mut captured = Vec::new();
+        if let Err(error) = captured.try_reserve_exact(crate::blob_batch::MAX_BATCH_RESPONSE_BYTES)
+        {
+            self.record_response_validation(scope, None);
+            return Err(HttpError::new(HttpErrorKind::Unknown, error));
+        }
+        if captured.capacity() > crate::blob_batch::MAX_BATCH_RESPONSE_BYTES {
+            self.record_response_validation(scope, None);
+            return Err(invalid_batch_response());
+        }
+        while let Some(frame) = body.frame().await {
+            let frame = frame?;
+            let Some(data) = frame.data_ref() else {
+                self.record_response_validation(scope, None);
+                return Err(invalid_batch_response());
+            };
+            if captured
+                .len()
+                .checked_add(data.len())
+                .is_none_or(|length| length > crate::blob_batch::MAX_BATCH_RESPONSE_BYTES)
+            {
+                self.record_response_validation(scope, None);
+                return Err(invalid_batch_response());
+            }
+            captured.extend_from_slice(data);
+        }
+        if status != 202
+            || !valid_length_header
+            || advertised_length
+                .is_some_and(|length| usize::try_from(length).ok() != Some(captured.len()))
+        {
+            self.record_response_validation(scope, None);
+            return Err(invalid_batch_response());
+        }
+        let Some(summary) = crate::blob_batch::validate_delete_response(
+            status,
+            content_type.as_deref(),
+            &captured,
+            expected_parts,
+        ) else {
+            self.record_response_validation(scope, None);
+            return Err(invalid_batch_response());
+        };
+        self.record_response_validation(scope, Some(summary));
+        let body: HttpResponseBody = captured.into();
+        Ok(HttpResponse::from_parts(parts, body))
+    }
+}
+
+#[derive(Debug)]
 struct CountingService {
     inner: HttpClient,
     metrics: Arc<HttpMetrics>,
 }
 
+struct InFlightGuard(Arc<HttpMetrics>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let previous = self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        assert!(previous > 0, "HTTP in-flight request counter underflow");
+    }
+}
+
+struct CountedResponseBody {
+    inner: HttpResponseBody,
+    metrics: Arc<HttpMetrics>,
+    class_index: usize,
+    scope: Option<usize>,
+    guard: Option<InFlightGuard>,
+    advertised_bytes: Option<u64>,
+    consumed_bytes: u64,
+    complete: bool,
+}
+
+impl CountedResponseBody {
+    fn finish(&mut self) {
+        self.complete = true;
+        self.guard = None;
+    }
+
+    fn record_body_error(&self) {
+        for class in self.metrics.counters(self.class_index, self.scope) {
+            add(&class.response_body_errors, 1);
+        }
+    }
+}
+
+impl Drop for CountedResponseBody {
+    fn drop(&mut self) {
+        if !self.complete {
+            for class in self.metrics.counters(self.class_index, self.scope) {
+                add(&class.response_body_incomplete, 1);
+            }
+        }
+    }
+}
+
+impl Body for CountedResponseBody {
+    type Data = <HttpResponseBody as Body>::Data;
+    type Error = HttpError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.complete {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let bytes =
+                        u64::try_from(data.len()).expect("HTTP response body length overflow");
+                    for class in this.metrics.counters(this.class_index, this.scope) {
+                        add(&class.response_consumed_bytes, bytes);
+                    }
+                    this.consumed_bytes = this
+                        .consumed_bytes
+                        .checked_add(bytes)
+                        .expect("HTTP response body length overflow");
+                }
+                let advertised_complete = this
+                    .advertised_bytes
+                    .is_some_and(|expected| expected == this.consumed_bytes);
+                if advertised_complete
+                    || (this.advertised_bytes.is_none() && this.inner.is_end_stream())
+                {
+                    this.finish();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.record_body_error();
+                this.finish();
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                if this
+                    .advertised_bytes
+                    .is_some_and(|expected| expected != this.consumed_bytes)
+                {
+                    this.record_body_error();
+                }
+                this.finish();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.complete
+            || (self.advertised_bytes == Some(self.consumed_bytes) && self.inner.is_end_stream())
+            || (self.advertised_bytes.is_none() && self.inner.is_end_stream())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 #[async_trait]
 impl HttpService for CountingService {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        let head_request = request.method().as_str() == "HEAD";
+        self.metrics.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightGuard(self.metrics.clone());
+        if self.metrics.sealed.load(Ordering::SeqCst) {
+            drop(guard);
+            return Err(HttpError::new(
+                slatedb::object_store::client::HttpErrorKind::Unknown,
+                std::io::Error::other("HTTP dispatch is sealed"),
+            ));
+        }
         let class_index = class(&request);
-        let scope = self
-            .metrics
-            .layout
-            .as_ref()
-            .map(|layout| layout.scope(&request, class_index));
+        let provider_error_path = (request.method().as_str() == "GET")
+            .then(|| format!("{:x}", Sha256::digest(request.uri().path().as_bytes())));
+        let batch_targets = (class_index == 8)
+            .then(|| crate::blob_batch::delete_targets(&request))
+            .flatten();
+        let scope = self.metrics.layout.as_ref().map(|layout| {
+            batch_targets
+                .as_ref()
+                .map(|targets| layout.blob_batch_scope(targets))
+                .unwrap_or_else(|| layout.scope(&request, class_index))
+        });
         let counters = || self.metrics.counters(class_index, scope);
         let body_bytes = u64::try_from(request.body().content_length())
             .expect("HTTP request body length overflow");
@@ -368,8 +787,34 @@ impl HttpService for CountingService {
             add(&class.attempts, 1);
             add(&class.request_bytes, body_bytes);
         }
+        if let Some(targets) = &batch_targets {
+            let global = &self.metrics.classes[class_index];
+            add(&global.blob_batch_requests, 1);
+            add(
+                &global.blob_batch_delete_parts,
+                u64::try_from(targets.len()).expect("Blob Batch part count overflow"),
+            );
+            if let Some(layout) = &self.metrics.layout {
+                for (path, _) in targets {
+                    let prefix = format!("/{}/", layout.container);
+                    let part_scope = path
+                        .strip_prefix(&prefix)
+                        .map(|key| layout.key_scope(key))
+                        .unwrap_or(3);
+                    add(
+                        &layout.classes[part_scope][class_index].blob_batch_delete_parts,
+                        1,
+                    );
+                }
+                add(
+                    &layout.classes[scope.unwrap_or(3)][class_index].blob_batch_requests,
+                    1,
+                );
+            }
+        }
         add(&self.metrics.attempts, 1);
         add(&self.metrics.request_body_declared_bytes, body_bytes);
+        drop(batch_targets);
         let result = self.inner.execute(request).await;
         match &result {
             Ok(response) => {
@@ -401,6 +846,9 @@ impl HttpService for CountingService {
                         None => add(&class.response_length_unknown, 1),
                     }
                 }
+                if let Some(error) = provider_error(provider_error_path.as_deref(), &response) {
+                    self.metrics.record_provider_error(error);
+                }
             }
             Err(_) => {
                 for class in counters() {
@@ -410,27 +858,31 @@ impl HttpService for CountingService {
             }
         }
         result.map(|response| {
+            let status = response.status();
+            let advertised_bytes = response_length(&response);
             let (parts, body) = response.into_parts();
-            let metrics = self.metrics.clone();
-            let error_metrics = metrics.clone();
-            let body = body
-                .map_frame(move |frame| {
-                    if let Some(data) = frame.data_ref() {
-                        let bytes =
-                            u64::try_from(data.len()).expect("HTTP response body length overflow");
-                        for class in metrics.counters(class_index, scope) {
-                            add(&class.response_consumed_bytes, bytes);
-                        }
-                    }
-                    frame
-                })
-                .map_err(move |error| {
-                    for class in error_metrics.counters(class_index, scope) {
-                        add(&class.response_body_errors, 1);
-                    }
-                    error
-                });
-            HttpResponse::from_parts(parts, HttpResponseBody::new(body))
+            if head_request
+                || status.is_informational()
+                || matches!(status.as_u16(), 204 | 205 | 304)
+                || (advertised_bytes == Some(0) && body.is_end_stream())
+                || (advertised_bytes.is_none() && body.is_end_stream())
+            {
+                drop(guard);
+                return HttpResponse::from_parts(parts, body);
+            }
+            HttpResponse::from_parts(
+                parts,
+                HttpResponseBody::new(CountedResponseBody {
+                    inner: body,
+                    metrics: self.metrics.clone(),
+                    class_index,
+                    scope,
+                    guard: Some(guard),
+                    advertised_bytes,
+                    consumed_bytes: 0,
+                    complete: false,
+                }),
+            )
         })
     }
 }
@@ -438,6 +890,7 @@ impl HttpService for CountingService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
     use slatedb::object_store::{
         aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, path::Path, ObjectStore,
         ObjectStoreExt, RetryConfig,
@@ -452,20 +905,275 @@ mod tests {
     }
 
     #[test]
+    fn provider_get_error_is_bounded_and_redacts_the_request_target() {
+        let request = request(
+            "GET",
+            "https://example.invalid/container/private-root?sig=do-not-log",
+        );
+        let path_sha256 = format!("{:x}", Sha256::digest(request.uri().path().as_bytes()));
+        let mut response = HttpResponse::new(Vec::<u8>::new().into());
+        *response.status_mut() = 403_u16.try_into().unwrap();
+        response
+            .headers_mut()
+            .insert("x-ms-error-code", "BearerSecret".parse().unwrap());
+
+        let diagnostic = provider_error(Some(&path_sha256), &response).unwrap();
+        assert_eq!(
+            diagnostic,
+            format!("HTTP_PROVIDER_ERROR method=GET path_sha256={path_sha256} status=403 azure_error_code=other")
+        );
+        assert!(!diagnostic.contains("private-root") && !diagnostic.contains("do-not-log"));
+        assert!(provider_error(None, &response).is_none());
+
+        let metrics = HttpMetrics::default();
+        for _ in 0..17 {
+            metrics.record_provider_error("safe diagnostic".to_owned());
+        }
+        assert_eq!(metrics.provider_errors.lock().unwrap().len(), 16);
+    }
+
+    #[tokio::test]
+    async fn counting_service_records_sanitized_get_provider_error() {
+        #[derive(Debug)]
+        struct Forbidden;
+
+        #[async_trait]
+        impl HttpService for Forbidden {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                let mut response = HttpResponse::new(Vec::<u8>::new().into());
+                *response.status_mut() = 403_u16.try_into().unwrap();
+                response
+                    .headers_mut()
+                    .insert("x-ms-error-code", "AuthorizationFailure".parse().unwrap());
+                Ok(response)
+            }
+        }
+
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(Forbidden),
+            metrics: metrics.clone(),
+        };
+        let target = "https://example.invalid/container/private-root?sig=do-not-log";
+        drop(service.call(request("GET", target)).await.unwrap());
+
+        let errors = metrics.provider_errors.lock().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0],
+            format!(
+                "HTTP_PROVIDER_ERROR method=GET path_sha256={:x} status=403 azure_error_code=AuthorizationFailure",
+                Sha256::digest(b"/container/private-root")
+            )
+        );
+        assert!(!errors[0].contains("private-root") && !errors[0].contains("do-not-log"));
+    }
+
+    fn batch_request(content_id: &str) -> HttpRequest {
+        let boundary = "batch_abcdefghijklmnopqrstuv";
+        let target = "/container/run/object?sig=do-not-log";
+        let body = format!(
+            "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\nContent-ID: 0\r\n\r\nDELETE {target} HTTP/1.1\r\nContent-Length: 0\r\nAuthorization: Bearer do-not-log\r\n\r\n\r\n--{boundary}--\r\n"
+        )
+        .replace("Content-ID: 0", &format!("Content-ID: {content_id}"));
+        let mut request = request(
+            "POST",
+            "https://example.invalid/container?restype=container&comp=batch",
+        );
+        *request.body_mut() = body.clone().into();
+        request.headers_mut().insert(
+            "content-type",
+            format!("multipart/mixed; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert("content-length", body.len().to_string().parse().unwrap());
+        request
+    }
+
+    fn batch_response(include_id: bool) -> Vec<u8> {
+        let id = if include_id { "Content-ID: 0\r\n" } else { "" };
+        format!(
+            "--batchresponse_test\r\nContent-Type: application/http\r\n{id}\r\nHTTP/1.1 202 Accepted\r\n\r\n--batchresponse_test--\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[derive(Debug)]
+    struct BatchResponseConnector {
+        body: Arc<Vec<u8>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl HttpConnector for BatchResponseConnector {
+        fn connect(&self, _: &ClientOptions) -> Result<HttpClient> {
+            Ok(HttpClient::new(BatchResponseService {
+                body: self.body.clone(),
+                calls: self.calls.clone(),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct BatchResponseService {
+        body: Arc<Vec<u8>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HttpService for BatchResponseService {
+        async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut response = HttpResponse::new(self.body.as_ref().clone().into());
+            *response.status_mut() = 202_u16.try_into().unwrap();
+            response.headers_mut().insert(
+                "content-type",
+                "multipart/mixed; boundary=batchresponse_test"
+                    .parse()
+                    .unwrap(),
+            );
+            Ok(response)
+        }
+    }
+
+    fn batch_client(
+        dir: &std::path::Path,
+        metrics: Arc<HttpMetrics>,
+        body: Vec<u8>,
+        calls: Arc<AtomicUsize>,
+    ) -> HttpClient {
+        use crate::mutation_journal::{JournalConnector, MutationJournal};
+        let journal = Arc::new(MutationJournal::create(dir, uuid::Uuid::new_v4()).unwrap());
+        let counted: Arc<dyn HttpConnector> = Arc::new(CountingConnector {
+            inner: Arc::new(BatchResponseConnector {
+                body: Arc::new(body),
+                calls,
+            }),
+            metrics: metrics.clone(),
+        });
+        let journaled: Arc<dyn HttpConnector> = Arc::new(JournalConnector {
+            inner: counted,
+            journal,
+            force_ambiguous: false,
+        });
+        BatchResponseValidationConnector {
+            inner: journaled,
+            metrics,
+        }
+        .connect(&ClientOptions::new())
+        .unwrap()
+    }
+
+    fn journal_text(dir: &std::path::Path) -> String {
+        let path = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn private_temp_dir() -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("g02-batch-validation-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn batch_validator_replays_valid_unknown_length_body_after_journaling_202() {
+        let dir = private_temp_dir();
+        let metrics = Arc::new(HttpMetrics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = batch_client(&dir, metrics.clone(), batch_response(true), calls.clone());
+        let response = client.execute(batch_request("0")).await.unwrap();
+        assert_eq!(response.status().as_u16(), 202);
+        assert_eq!(
+            response.into_body().bytes().await.unwrap().as_ref(),
+            batch_response(true)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.class_snapshot()[8];
+        assert_eq!(snapshot.blob_batch_response_parts_validated, 1);
+        assert_eq!(snapshot.blob_batch_response_2xx_parts_validated, 1);
+        assert_eq!(snapshot.blob_batch_response_validation_errors, 0);
+        let report = format_class("other", snapshot);
+        assert!(report.contains("blob_batch_response_parts_validated=1"));
+        assert!(report.contains("blob_batch_response_2xx_parts_validated=1"));
+        assert!(report.contains("blob_batch_response_validation_errors=0"));
+        let journal = journal_text(&dir);
+        assert!(journal.contains("\"state\":\"ambiguous\",\"status\":202"));
+        assert!(!journal.contains("do-not-log") && !journal.contains("Bearer"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_validator_rejects_unknown_length_body_over_capture_cap() {
+        let dir = private_temp_dir();
+        let metrics = Arc::new(HttpMetrics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = batch_client(
+            &dir,
+            metrics.clone(),
+            vec![b'x'; crate::blob_batch::MAX_BATCH_RESPONSE_BYTES + 1],
+            calls.clone(),
+        );
+        assert!(client.execute(batch_request("0")).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.class_snapshot()[8];
+        assert_eq!(snapshot.response_length_unknown, 1);
+        assert_eq!(snapshot.blob_batch_response_parts_validated, 0);
+        assert_eq!(snapshot.blob_batch_response_validation_errors, 1);
+        let journal = journal_text(&dir);
+        assert!(journal.contains("\"state\":\"ambiguous\",\"status\":202"));
+        assert!(!journal.contains("do-not-log"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_validator_rejects_bad_request_before_dispatch_and_bad_response_after_202_journal(
+    ) {
+        let dir = private_temp_dir();
+        let metrics = Arc::new(HttpMetrics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = batch_client(&dir, metrics.clone(), batch_response(false), calls.clone());
+        assert!(client.execute(batch_request("1")).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.class_snapshot()[8].attempts, 0);
+        assert!(!journal_text(&dir).contains("\"event\":\"dispatch\""));
+
+        assert!(client.execute(batch_request("0")).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.class_snapshot()[8];
+        assert_eq!(snapshot.blob_batch_response_parts_validated, 0);
+        assert_eq!(snapshot.blob_batch_response_validation_errors, 1);
+        let journal = journal_text(&dir);
+        assert!(journal.contains("\"state\":\"ambiguous\",\"status\":202"));
+        assert!(!journal.contains("do-not-log") && !journal.contains("Bearer"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn layout_attribution_follows_exact_blob_paths_and_unambiguous_listing_prefixes() {
-        let metrics = HttpMetrics::for_azure_layout("run".into());
+        let metrics = HttpMetrics::for_azure_layout("container".into(), "run".into());
         let layout = metrics.layout.unwrap();
         for (path, expected) in [
-            ("run/run/layout-comparison/pure-history/root", "pure-history"),
-            ("run/run/layout-comparison/hybrid/index/manifest", "hybrid"),
-            ("run/run/copy-control/source/wal", "copy-control"),
-            ("run/run/layout-comparison/hybrid-lookalike/root", "unattributed"),
-            ("run/run-lookalike/layout-comparison/hybrid/root", "unattributed"),
+            ("container/run/layout-comparison/pure-history/root", "pure-history"),
+            ("container/run/layout-comparison/hybrid/index/manifest", "hybrid"),
+            ("container/run/synthetic-history/root", "pure-history"),
+            ("container/run/synthetic-delta/root", "hybrid"),
+            ("container/run/copy-control/source/wal", "copy-control"),
+            ("container/run/layout-comparison/hybrid-lookalike/root", "unattributed"),
+            ("container/run-sibling/layout-comparison/hybrid/root", "unattributed"),
             ("other/run/layout-comparison/hybrid/root", "unattributed"),
-            ("run?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid%2Findex%2F", "hybrid"),
-            ("run?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid", "unattributed"),
-            ("run?restype=container&comp=list&prefix=run%2Fcopy-control%2F&prefix=run", "unattributed"),
-            ("run?restype=container&comp=list", "unattributed"),
+            ("container?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid%2Findex%2F", "hybrid"),
+            ("container?restype=container&comp=list&prefix=run%2Flayout-comparison%2Fhybrid", "unattributed"),
+            ("container?restype=container&comp=list&prefix=run%2Fcopy-control%2F&prefix=run", "unattributed"),
+            ("container?restype=container&comp=list", "unattributed"),
         ] {
             let req = request("GET", &format!("https://example.invalid/{path}"));
             assert_eq!(LAYOUT_SCOPES[layout.scope(&req, class(&req))], expected);
@@ -504,6 +1212,61 @@ mod tests {
         assert_eq!(CLASS_NAMES[class(&req)], "copy");
     }
 
+    #[tokio::test]
+    async fn blob_batch_parts_are_counted_and_attributed_without_logging_targets() {
+        #[derive(Debug)]
+        struct Success;
+        #[async_trait]
+        impl HttpService for Success {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                let mut response = HttpResponse::new(Vec::<u8>::new().into());
+                *response.status_mut() = 202_u16.try_into().unwrap();
+                Ok(response)
+            }
+        }
+
+        let boundary = "batch_abcdefghijklmnopqrstuv";
+        let target = "/container/run/layout-comparison/pure-history/root?sig=opaque";
+        let body = format!(
+            "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\nContent-ID: 0\r\n\r\nDELETE {target} HTTP/1.1\r\nContent-Length: 0\r\n\r\n\r\n--{boundary}--\r\n"
+        );
+        let mut req = request(
+            "POST",
+            "https://example.invalid/container?restype=container&comp=batch",
+        );
+        *req.body_mut() = body.clone().into();
+        req.headers_mut().insert(
+            "content-type",
+            format!("multipart/mixed; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        req.headers_mut()
+            .insert("content-length", body.len().to_string().parse().unwrap());
+
+        let metrics = Arc::new(HttpMetrics::for_azure_layout(
+            "container".into(),
+            "run".into(),
+        ));
+        let service = CountingService {
+            inner: HttpClient::new(Success),
+            metrics: metrics.clone(),
+        };
+        drop(service.call(req).await.unwrap());
+
+        let global = metrics.class_snapshot()[8];
+        assert_eq!(global.attempts, 1);
+        assert_eq!(global.blob_batch_requests, 1);
+        assert_eq!(global.blob_batch_delete_parts, 1);
+        let scopes = metrics.layout_class_snapshot().unwrap();
+        assert_eq!(scopes[0][8].attempts, 1);
+        assert_eq!(scopes[0][8].blob_batch_requests, 1);
+        assert_eq!(scopes[0][8].blob_batch_delete_parts, 1);
+        assert_eq!(scopes[3][8].attempts, 0);
+        let report = format_class("other", global);
+        assert!(!report.contains("opaque") && !report.contains("pure-history"));
+    }
+
     #[test]
     fn snapshot_difference_is_checked_for_all_fields() {
         let before = ClassSnapshot {
@@ -528,6 +1291,13 @@ mod tests {
             ..Default::default()
         };
         assert!(ClassSnapshot::default().checked_difference(error).is_none());
+        let incomplete = ClassSnapshot {
+            response_body_incomplete: 1,
+            ..Default::default()
+        };
+        assert!(ClassSnapshot::default()
+            .checked_difference(incomplete)
+            .is_none());
     }
 
     #[test]
@@ -588,8 +1358,158 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(metrics.class_snapshot()[0].response_consumed_bytes, 4);
-        assert_eq!(metrics.class_snapshot()[0].response_advertised_bytes, 8);
+        let snapshot = metrics.class_snapshot()[0];
+        assert_eq!(snapshot.response_consumed_bytes, 4);
+        assert_eq!(snapshot.response_advertised_bytes, 8);
+        assert_eq!(snapshot.response_body_incomplete, 1);
+        assert!(metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn head_and_bodyless_status_lengths_are_not_bodies() {
+        #[derive(Debug)]
+        struct BodylessService;
+        #[async_trait]
+        impl HttpService for BodylessService {
+            async fn call(
+                &self,
+                request: HttpRequest,
+            ) -> std::result::Result<HttpResponse, HttpError> {
+                let mut response = HttpResponse::new(b"data".to_vec().into());
+                response
+                    .headers_mut()
+                    .insert("content-length", "4".parse().unwrap());
+                if let Some(status) = request
+                    .uri()
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .ok()
+                {
+                    *response.status_mut() = status;
+                }
+                Ok(response)
+            }
+        }
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(BodylessService),
+            metrics: metrics.clone(),
+        };
+        for (method, path) in [
+            ("HEAD", "200"),
+            ("GET", "204"),
+            ("GET", "205"),
+            ("GET", "304"),
+        ] {
+            drop(
+                service
+                    .call(request(method, &format!("https://example.invalid/{path}")))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let snapshots = metrics.class_snapshot();
+        assert_eq!(snapshots[0].attempts, 3);
+        assert_eq!(snapshots[0].responses_2xx, 2);
+        assert_eq!(snapshots[0].responses_other, 1);
+        assert_eq!(snapshots[0].response_advertised_bytes, 12);
+        assert_eq!(snapshots[0].response_consumed_bytes, 0);
+        assert_eq!(snapshots[0].response_body_incomplete, 0);
+        assert_eq!(snapshots[1].attempts, 1);
+        assert_eq!(snapshots[1].response_advertised_bytes, 4);
+        assert_eq!(snapshots[1].response_consumed_bytes, 0);
+        assert_eq!(snapshots[1].response_body_incomplete, 0);
+        metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_unresponsive_request_releases_local_slot_but_stays_unclassified() {
+        #[derive(Debug)]
+        struct Unresponsive;
+        #[async_trait]
+        impl HttpService for Unresponsive {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                std::future::pending().await
+            }
+        }
+
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(Unresponsive),
+            metrics: metrics.clone(),
+        };
+        let task = tokio::spawn(async move {
+            service
+                .call(request("GET", "https://example.invalid/key"))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(metrics.in_flight(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(metrics.in_flight(), 0);
+        assert_eq!(metrics.class_snapshot()[0].attempts, 1);
+        metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
+            .await
+            .unwrap();
+        let snapshot = metrics.class_snapshot()[0];
+        assert_eq!(snapshot.attempts, 1);
+        assert_eq!(snapshot.responses_2xx, 0);
+        assert_eq!(snapshot.responses_4xx, 0);
+        assert_eq!(snapshot.responses_5xx, 0);
+        assert_eq!(snapshot.responses_other, 0);
+        assert_eq!(snapshot.transport_errors, 0);
+        assert!(metrics.is_sealed());
+    }
+
+    #[tokio::test]
+    async fn sealed_service_rejects_late_call_without_counting_a_connector_attempt() {
+        #[derive(Debug)]
+        struct Responds(Arc<AtomicUsize>);
+        #[async_trait]
+        impl HttpService for Responds {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let mut response = HttpResponse::new(Vec::<u8>::new().into());
+                *response.status_mut() = 200_u16.try_into().unwrap();
+                Ok(response)
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = HttpClient::new(Responds(calls.clone()));
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner,
+            metrics: metrics.clone(),
+        };
+        drop(
+            service
+                .call(request("GET", "https://example.invalid/key"))
+                .await
+                .unwrap(),
+        );
+        metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let sealed_snapshot = metrics.class_snapshot();
+        assert!(service
+            .call(request("GET", "https://example.invalid/key"))
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.class_snapshot(), sealed_snapshot);
     }
 
     #[derive(Debug)]
@@ -636,6 +1556,11 @@ mod tests {
         let snapshot = metrics.class_snapshot()[0];
         assert_eq!(snapshot.response_consumed_bytes, 3);
         assert_eq!(snapshot.response_body_errors, 0);
+        assert_eq!(snapshot.response_body_incomplete, 1);
+        assert!(metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -671,6 +1596,7 @@ mod tests {
         let snapshot = metrics.class_snapshot()[0];
         assert_eq!(snapshot.response_consumed_bytes, 3);
         assert_eq!(snapshot.response_body_errors, 1);
+        assert_eq!(snapshot.response_body_incomplete, 0);
         assert_eq!(snapshot.transport_errors, 0);
         assert_eq!(snapshot.responses_2xx, 1);
     }

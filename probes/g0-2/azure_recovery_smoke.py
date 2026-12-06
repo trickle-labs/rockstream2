@@ -6,6 +6,9 @@ import subprocess
 import sys
 import uuid
 
+AUTHORIZED_ACCOUNT = "grovetest3"
+AUTHORIZED_CONTAINER = "rockstream-g2-qualification"
+
 
 def run(binary, timeout=120, execute=subprocess.run):
     run_id = str(uuid.uuid4())
@@ -28,9 +31,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", help="built azure_recovery_smoke executable")
     args = parser.parse_args()
-    if not (all(os.environ.get(k) for k in ("AZURE_STORAGE_ACCOUNT", "AZURE_STORAGE_CONTAINER"))
-            and (os.environ.get("AZURE_STORAGE_ACCESS_KEY_FILE") or os.environ.get("AZURE_STORAGE_BEARER_TOKEN"))):
-        print("Azure account, container and bearer token are required", file=sys.stderr)
+    if (os.environ.get("AZURE_STORAGE_ACCOUNT") != AUTHORIZED_ACCOUNT
+            or os.environ.get("AZURE_STORAGE_CONTAINER") != AUTHORIZED_CONTAINER
+            or not os.environ.get("AZURE_STORAGE_BEARER_TOKEN")):
+        print("The authorized Azure target and bearer token are required", file=sys.stderr)
         return 1
     return run(args.binary)
 

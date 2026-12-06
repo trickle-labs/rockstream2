@@ -1,0 +1,290 @@
+{
+  "schema_version": 1,
+  "purpose": "Sanitized preservation of the five b66a089 Azure follow-up runs and the separate cdbdeae retention confirmation.",
+  "campaign_estimated_total_usd": 8.75,
+  "campaign_estimated_limit_usd": 25.0,
+  "campaign_reforecast_marker_usd": 20.0,
+  "billing_observed": false,
+  "rate_estimate": {
+    "usd_per_10000_provider_transactions": 0.1165,
+    "basis": "Frozen North Europe highest transaction rate; Blob Batch parts count separately from outer HTTP attempts."
+  },
+  "b66_candidate": {
+    "source_commit": "b66a08904e989257f0f050bb2a67a05c79e96865",
+    "source_manifest_sha256": "ab80ee5c453ae3dab4f603594c1b9a1f49a5a3fffaabe3741c58518e2068f8b3",
+    "release_binary_sha256": "1713f66aef9150db6c20e22f9d379f51e10a4e738c11822b4be9deb86f330a75"
+  },
+  "runs": [
+    {
+      "run_id": "0c1c1cf9-835b-4506-9ab4-1ed05630ec58",
+      "profile": "bounded-retention-v1",
+      "status": "inconclusive_unresolved_mutation_outcome",
+      "worker_elapsed_seconds": 79.886,
+      "max_sampled_rss_kib": 23728,
+      "writer": {
+        "markers_passed": true,
+        "history_current_objects": 58,
+        "history_current_bytes": 15490,
+        "hybrid_current_objects": 42,
+        "hybrid_current_bytes": 16831,
+        "http_attempts": 885,
+        "blob_batch_requests": 25,
+        "blob_batch_delete_parts": 25,
+        "blob_batch_response_parts_validated": 25,
+        "blob_batch_response_2xx_parts_validated": 25,
+        "request_body_bytes": 49984,
+        "response_body_bytes_consumed": 610600,
+        "mutation_journal_dispatches": 217,
+        "mutation_journal_outcomes": 217,
+        "mutation_journal_complete": true
+      },
+      "delta_reader": {
+        "status": "reader_correctness_marker",
+        "settled_seconds": 0.25,
+        "forced_termination": false,
+        "provider_http_requests": 0,
+        "journal_file_or_claim_created": false,
+        "handoff_refusal": "Azure serialized worker handoff refused"
+      },
+      "cleanup": {
+        "status": "not_attempted_unresolved_mutation_outcome",
+        "further_prefix_access": false
+      },
+      "qualification_credit": false
+    },
+    {
+      "run_id": "412123b3-c71d-44eb-b30f-544a413648b3",
+      "profile": "serialized-capacity",
+      "status": "passed",
+      "worker_elapsed_seconds": 50.831,
+      "max_sampled_rss_kib": 18624,
+      "cells": [
+        {
+          "groups": 1,
+          "offered_operations_per_second": 8,
+          "operations_reconciled": 80,
+          "attempts": 1086,
+          "request_body_bytes": 54192,
+          "response_body_bytes_consumed": 52978,
+          "control_reads": 48,
+          "maximum_control_latency_us": 227245
+        },
+        {
+          "groups": 10,
+          "offered_operations_per_second": 8,
+          "operations_reconciled": 80,
+          "attempts": 206,
+          "request_body_bytes": 640,
+          "response_body_bytes_consumed": 666,
+          "control_reads": 26,
+          "maximum_control_latency_us": 222863
+        },
+        {
+          "groups": 10,
+          "offered_operations_per_second": 16,
+          "operations_reconciled": 80,
+          "attempts": 199,
+          "request_body_bytes": 645,
+          "response_body_bytes_consumed": 660,
+          "control_reads": 17,
+          "maximum_control_latency_us": 195577
+        }
+      ],
+      "totals": {
+        "attempts": 1491,
+        "request_body_bytes": 55477,
+        "response_body_bytes_consumed": 54304,
+        "blob_batch_parts": 0,
+        "worker_list_requests": 0,
+        "worker_copy_requests": 0
+      },
+      "cleanup": {
+        "deleted_current_objects": 22,
+        "independently_verified_zero_current": true,
+        "retained_version_rows": 262,
+        "retained_known_size_rows": 241,
+        "retained_known_size_bytes": 10244,
+        "retained_unknown_size_rows": 21,
+        "versions_deleted": false
+      },
+      "reserved_cost_micro_usd": 750000
+    },
+    {
+      "run_id": "45a6c83f-eead-41aa-94d4-d4f7a4aabeee",
+      "case": "pure",
+      "status": "inconclusive_case_minimums_not_met",
+      "ready_observed": true,
+      "publisher_signal": 9,
+      "recovery_state": "visible=3 progressed=4 retained=4",
+      "publisher": {
+        "attempts": 57,
+        "request_body_bytes": 1330,
+        "response_body_bytes_consumed": 6732,
+        "sampled_max_rss_kib": 21712,
+        "frozen_attempt_minimum": 60,
+        "frozen_request_body_minimum_bytes": 1330
+      },
+      "recovery": {
+        "attempts": 147,
+        "request_body_bytes": 3668,
+        "response_body_bytes_consumed": 59175,
+        "sampled_max_rss_kib": 23472,
+        "frozen_attempt_minimum": 156,
+        "frozen_request_body_minimum_bytes": 3668
+      },
+      "cleanup": {
+        "deleted_current_objects": 26,
+        "independently_verified_zero_current": true,
+        "retained_version_rows": 29,
+        "retained_known_size_bytes": 4998,
+        "versions_deleted": false
+      }
+    },
+    {
+      "run_id": "5760edbc-ebeb-4456-b6e4-550378507f1f",
+      "case": "hybrid-after-cas",
+      "status": "inconclusive_case_minimums_not_met",
+      "ready_observed": true,
+      "publisher_signal": 9,
+      "recovery_state": "visible=3 progressed=4 retained=4",
+      "publisher": {
+        "attempts": 184,
+        "request_body_bytes": 3349,
+        "response_body_bytes_consumed": 20249,
+        "sampled_max_rss_kib": 22896,
+        "frozen_attempt_minimum": 216,
+        "frozen_request_body_minimum_bytes": 3349
+      },
+      "recovery": {
+        "attempts": 306,
+        "request_body_bytes": 14840,
+        "response_body_bytes_consumed": 115085,
+        "sampled_max_rss_kib": 23456,
+        "frozen_attempt_minimum": 320,
+        "frozen_request_body_minimum_bytes": 14840
+      },
+      "cleanup": {
+        "deleted_current_objects": 58,
+        "independently_verified_zero_current": true,
+        "retained_version_rows": 62,
+        "retained_known_size_bytes": 18189,
+        "versions_deleted": false
+      }
+    },
+    {
+      "run_id": "98458755-101d-44b1-a9e6-fa6f4cb2935d",
+      "case": "hybrid-mid-apply",
+      "status": "inconclusive_case_minimums_not_met",
+      "ready_observed": true,
+      "publisher_signal": 9,
+      "recovery_state": "visible=3 progressed=4 retained=4",
+      "publisher": {
+        "attempts": 189,
+        "request_body_bytes": 3818,
+        "response_body_bytes_consumed": 20249,
+        "sampled_max_rss_kib": 23040,
+        "frozen_attempt_minimum": 220,
+        "frozen_request_body_minimum_bytes": 3818
+      },
+      "recovery": {
+        "attempts": 315,
+        "request_body_bytes": 16318,
+        "response_body_bytes_consumed": 120880,
+        "sampled_max_rss_kib": 23552,
+        "frozen_attempt_minimum": 332,
+        "frozen_request_body_minimum_bytes": 16318
+      },
+      "cleanup": {
+        "deleted_current_objects": 62,
+        "independently_verified_zero_current": true,
+        "retained_version_rows": 66,
+        "retained_known_size_bytes": 20136,
+        "versions_deleted": false
+      }
+    },
+    {
+      "run_id": "97b66c20-d8f9-48c0-8ba5-86fb80c533a4",
+      "source_commit": "cdbdeae61582419c6dedecc28ae308229a3c0dba",
+      "source_manifest_sha256": "19a530e3879803c0c0f92241a460018f77d8d228a8def3abd0b95f957c62af27",
+      "release_binary_sha256": "6243ab9ef0f01bfa7f5cf9208d024febe18ff7464bae433d5d25b2e0dede8037",
+      "profile": "bounded-retention-v1",
+      "status": "failed_or_inconclusive_worker",
+      "initial_current_objects": 0,
+      "writer": {
+        "elapsed_seconds": 80.201,
+        "sampled_max_rss_kib": 23760,
+        "http_attempts": 894,
+        "blob_batch_requests": 25,
+        "blob_batch_delete_parts": 25,
+        "blob_batch_response_parts_validated": 25,
+        "blob_batch_response_2xx_parts_validated": 25,
+        "request_body_bytes": 49984,
+        "response_body_bytes_consumed": 610239,
+        "status_2xx": 437,
+        "status_4xx": 457,
+        "status_5xx": 0,
+        "transport_errors": 0,
+        "response_body_errors": 0,
+        "response_body_incomplete": 0,
+        "mutation_journal_dispatches": 217,
+        "mutation_journal_outcomes": 217,
+        "mutation_journal_complete": true,
+        "history_objects": 58,
+        "history_bytes": 15490,
+        "hybrid_objects": 42,
+        "hybrid_bytes": 16831
+      },
+      "delta_reader": {
+        "elapsed_seconds": 0.25,
+        "returncode": 1,
+        "error_category": "reader_correctness_marker",
+        "http_attempts": 1,
+        "http_method": "GET",
+        "http_status_class": "4xx",
+        "response_body_bytes_consumed": 0,
+        "response_content_length_known": false,
+        "transport_errors": 0,
+        "mutation_journal_dispatches": 0,
+        "mutation_journal_outcomes": 0,
+        "provider_status_code_retained": false,
+        "azure_error_code_retained": false,
+        "path_hash_retained": false
+      },
+      "cleanup": {
+        "deleted_current_objects": 100,
+        "independently_verified_zero_current": true,
+        "retained_version_rows": 192,
+        "retained_version_ids_present": 192,
+        "retained_known_size_rows": 186,
+        "retained_known_size_bytes": 33468,
+        "retained_unknown_size_rows": 6,
+        "deleted_state_unknown_rows": 192,
+        "versions_deleted": false,
+        "retained_version_receipt_sha256": "34260541af69bcdd9dd723c96ac7eb3fcf7babed71233864161a86ac4cf940f0"
+      },
+      "qualification_credit": false
+    }
+  ],
+  "aggregates": {
+    "b66_attempts": 3574,
+    "b66_blob_batch_parts": 25,
+    "b66_request_body_bytes": 148784,
+    "b66_response_body_bytes_consumed": 1007274,
+    "all_six_attempts": 4469,
+    "all_six_blob_batch_parts": 50,
+    "all_six_provider_transaction_upper_bound": 4519,
+    "all_six_request_body_bytes": 198768,
+    "all_six_response_body_bytes_consumed": 1617513,
+    "provider_transaction_estimate_usd": 0.05264635,
+    "worker_cleanups_independently_verified": 5,
+    "worker_cleanup_current_objects_deleted": 268,
+    "retained_versions_observed": 611,
+    "retained_known_size_bytes": 87035,
+    "retained_unknown_size_rows": 27,
+    "actual_billing_observed": false
+  },
+  "qualification_disposition": {
+    "selected_layout": null,
+    "reason": "The b66 retention reader failed; the separately identified cdb retention reader got one Azure GET 4xx with no exact status or error code retained. All three b66 crash cases missed frozen per-phase attempt minima despite correct SIGKILL/recovery behavior and complete publisher snapshots."
+  }
+}

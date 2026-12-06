@@ -1,0 +1,167 @@
+{
+  "schema": "rockstream-g02-azure-retention-run-v1",
+  "run_id": "a7eb63e3-58a0-46a2-9038-f0ba6a482bc7",
+  "worker_id": "911a0887-0728-43eb-b101-217bfa924294",
+  "prefix": "rockstream-g02-a7eb63e3-58a0-46a2-9038-f0ba6a482bc7/",
+  "status": "failed_layout_markers",
+  "source_commit": "840f5392d014177cb59451c5bffb8b97291207cb",
+  "source_manifest_sha256": "eee8c7be5476dc634b07e7a330d90615a87d4694670afa5c9df0c48191d93912",
+  "worker_binary_sha256": "af720cafa45eb332e62e9cbee2235eb8359c67db9c379a3d8b9d69d5f0780f67",
+  "coordinator_sha256": "44a7160aec1b3b42cc8f4f096ae34855787f273d705b0c4152f30ad93455a80d",
+  "authority_preflight": {
+    "verified": true,
+    "account": "grovetest3",
+    "container": "rockstream-g2-qualification",
+    "region": "northeurope",
+    "kind": "StorageV2",
+    "tier": "Hot",
+    "redundancy": "Standard_GZRS",
+    "https_only": true,
+    "roles_and_scopes_verified": true,
+    "versioning_enabled": true,
+    "change_feed_enabled": true,
+    "blob_soft_delete_days": 7,
+    "container_soft_delete_days": 7,
+    "restore_days": 6,
+    "account_settings_or_role_assignments_changed": false,
+    "account_keys_retrieved": false
+  },
+  "authentication": {
+    "worker_transport": "https",
+    "worker_credential": "short_lived_user_delegation_sas",
+    "scope": "container",
+    "permissions": "rcwdl",
+    "grant_expires_utc": "2026-12-06T01:33:55Z",
+    "sas_expires_utc": "2026-12-06T01:47:00Z",
+    "sas_removed_after_settlement": true
+  },
+  "timing_and_resources": {
+    "started_utc": "2026-12-06T01:31:58.680459Z",
+    "settled_utc": "2026-12-06T01:33:14.940086Z",
+    "worker_elapsed_seconds": 69.245,
+    "sample_interval_ms": 250,
+    "max_sampled_rss_kib": 23824
+  },
+  "limits": {
+    "per_phase_attempts": 1024,
+    "per_phase_request_body_bytes": 131072,
+    "per_attempt_response_bytes": 65536,
+    "worker_deadline_seconds": 110,
+    "settle_grace_seconds": 30,
+    "current_or_version_listing_rows": 1000
+  },
+  "worker_http": {
+    "attempts": 821,
+    "request_body_declared_bytes": 33827,
+    "response_body_consumed_bytes": 498428,
+    "status_2xx": 395,
+    "status_4xx": 425,
+    "status_5xx": 0,
+    "status_other": 0,
+    "transport_errors": 1,
+    "response_body_errors": 0,
+    "response_body_incomplete": 0,
+    "classes": {
+      "get": 523,
+      "head": 56,
+      "list": 49,
+      "put": 192,
+      "other": 1,
+      "copy": 0,
+      "block": 0,
+      "blocklist": 0,
+      "delete": 0
+    }
+  },
+  "writer_result": {
+    "returncode": 1,
+    "error_category": "writer_layout_markers",
+    "history_marker": {
+      "latest_cut": 32,
+      "pinned_cut": 24,
+      "recent_cuts": [29, 30, 31, 32],
+      "current_objects_at_observation": 58,
+      "current_object_bytes_at_observation": 15490,
+      "elapsed_us": 36638726
+    },
+    "hybrid_marker_emitted": false,
+    "reader_phases_started": false,
+    "logical_layout_comparison_credit": false
+  },
+  "statusless_post": {
+    "method": "POST",
+    "http_class": "other",
+    "request_body_bytes": 359,
+    "path_sha256": "e1b3f16a6522eb19194caa286c289e573af5efac19f8a738b12463471d9ae474",
+    "dispatch_since_journal_start_seconds": 68.797298,
+    "outcome_since_journal_start_seconds": 68.803739,
+    "request_elapsed_us": 20,
+    "error_kind": "unknown",
+    "provider_status": null,
+    "credential_expired_at_dispatch": false,
+    "worker_grant_remaining_at_settlement_seconds": 40.059914,
+    "sas_remaining_at_settlement_seconds": 825.059914,
+    "azure_request_dispatched": false,
+    "commit_outcome": "no_provider_request"
+  },
+  "source_based_post_interpretation": {
+    "pinned_object_store_version": "0.14.2",
+    "worker_authentication_path": "delegation-sas",
+    "operation_family": "container-level Azure Blob Batch POST from bulk_delete_request / ObjectStore::delete_stream",
+    "path_sha256_matches_known_container_path": true,
+    "basis": "The sanitized path hash equals SHA-256 of /rockstream-g2-qualification. In the exact candidate Cargo.lock, object_store 0.14.2 bulk_delete_request is the container-level POST path (restype=container, comp=batch); the worker SAS wiring does not use the service-level user-delegation-key POST path.",
+    "transport_disposition": "rejected_by_local_sas_scope_guard_before_one_shot_transport",
+    "local_rejection_basis": "The sanitized method/path hash identifies the container-level POST. The journal wraps the dispatch-budget and SAS transport; the SAS guard accepts container-root GET only, rejects POST before calling its inner OneShot connector, and reports the generic unknown transport category. Therefore no Azure request or Blob Batch subrequest was dispatched and this POST caused no provider mutation.",
+    "limitation": "The journal does not retain the POST query or body members, so the attempted operation family is attributed from the exact candidate's object_store 0.14.2 call path and container path hash. The local rejection is established from source call order; there is no Azure provider status or request ID because the request never reached Azure."
+  },
+  "mutation_journal": {
+    "bytes": 78004,
+    "dispatches": 193,
+    "outcomes": 193,
+    "sha256": "e04ebbaf5c8952e80093f6a4a096008f7c316a1ea3b4f4ef2ec1eb0ff85b0043",
+    "methods": {
+      "PUT": 192,
+      "POST": 1
+    },
+    "provider_status_counts": {
+      "201": 192,
+      "missing": 1
+    },
+    "all_query_bearing_mutations_conservatively_marked_ambiguous": true
+  },
+  "cleanup": {
+    "cleanup_run": "one_time_exact_prefix_reconciliation",
+    "current_before": 125,
+    "conditional_etag_deletes": 125,
+    "current_after_independent_listing": 0,
+    "current_inventory_sha256": "4f53cda18c2baa0c0354bb4a8e11ba873c2f11161202b945",
+    "retained_version_rows_after": 192,
+    "retained_versions_with_known_size": 186,
+    "known_retained_bytes": 33468,
+    "retained_rows_with_unknown_size": 6,
+    "delete_markers_positively_identified": 0,
+    "version_or_delete_marker_rows_deleted": 0,
+    "version_inventory_sha256": "526e49cb87b76664eef61a1c3af3c82954cb6578cab5b69bb14e193abbef0282",
+    "cleanup_does_not_change_run_result": true
+  },
+  "cost": {
+    "estimated_worker_request_usd": 0.0096,
+    "estimated_cleanup_request_usd": 0.0015,
+    "worker_provider_http_requests_observed": 820,
+    "statusless_post_provider_transactions": 0,
+    "worker_request_estimate_uses_observed_provider_requests": true,
+    "estimated_known_retained_bytes_storage_and_replication_usd_per_month": 0.000003,
+    "retained_byte_estimate_excludes_six_unknown_size_rows": true,
+    "actual_billing_queried": false,
+    "campaign_estimate_usd": 6.75,
+    "campaign_estimate_is_hard_cap": false,
+    "adr_0015_estimated_limit_usd": 25.0,
+    "reforecast_marker_usd": 20.0,
+    "azure_cli_arm_storage_retention_and_replication_charges_not_queried": true
+  },
+  "private_artifacts": {
+    "result_json_sha256": "c1bbcf5da45600b5c23b7304e6cf5d29f165f0a9c479ebfbcdf7b3397be6dfa7",
+    "worker_output_sha256": "c42762b2c3800aba3a494371f81b85f3f96cf93ac33325d969106debf4609854",
+    "raw_journal_sha256": "e04ebbaf5c8952e80093f6a4a096008f7c316a1ea3b4f4ef2ec1eb0ff85b0043"
+  }
+}
