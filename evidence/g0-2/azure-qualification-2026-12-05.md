@@ -1040,6 +1040,15 @@ Versions and delete markers were not deleted. See the sanitized follow-up
 receipt and issue comment
 [#7460261736](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7460261736).
 
+The 7b hybrid reader ran for 98.905 seconds with 23,856 KiB sampled peak RSS.
+In the separate 30-second hybrid writable-idle observation, the current
+inventory grew from 66 objects / 32,389 bytes to 72 / 36,599 bytes. The cause
+is unknown; the added 4,210 bytes estimate to about $0.000000264/month for Hot
+GZRS storage and replication at the frozen rates. The 80.001-second writer
+sampled at 23,648 KiB maximum RSS. For the separate fd1 history run, neither
+history nor hybrid idle instance costs were observed; per-layout transaction
+estimates in its receipt are not a comparable layout result.
+
 The original c19 third-freshness root PUT remains unknown. Its retained receipt
 has one statusless dispatched PUT among 46 PUT dispatches, but the raw
 mutation journal, exact dispatch time, transport error category and worker SAS

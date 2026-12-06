@@ -37,7 +37,33 @@
       "prefix": "rockstream-g02-7b037758-defc-48d5-8b71-63c3790f2c84/",
       "original_result_status": "inconclusive_unresolved_mutation_outcome",
       "supplemental_reconciliation": {
-        "hybrid_reader_observation": "passed retained point/scan, writable reopen, idle observation, missing-delta delete and restore markers",
+        "hybrid_reader_observation": "passed retained point/scan, writable reopen, missing-delta delete and restore markers",
+        "hybrid_reader_idle_observation": {
+          "observed": true,
+          "elapsed_seconds": 30.001331
+        },
+        "writer_elapsed_seconds": 80.001,
+        "writer_max_sampled_rss_kib": 23648,
+        "hybrid_reader_elapsed_seconds": 98.905,
+        "hybrid_reader_max_sampled_rss_kib": 23856,
+        "hybrid_writable_idle_observation": {
+          "idle_seconds": 30,
+          "elapsed_seconds": 30.001734,
+          "inventory_before": {
+            "current_objects": 66,
+            "current_bytes": 32389
+          },
+          "inventory_after": {
+            "current_objects": 72,
+            "current_bytes": 36599
+          },
+          "increase": {
+            "current_objects": 6,
+            "current_bytes": 4210
+          },
+          "cause_established": false,
+          "incremental_hot_gzrs_storage_and_replication_estimate_per_month_usd": 0.000000264
+        },
         "whole_worker_http_attempts": 1441,
         "blob_batch_parts": 26,
         "request_body_declared_bytes": 71512,
@@ -212,7 +238,13 @@
         "unknown_retained_sizes_excluded": 9,
         "actual_billing_observed": false,
         "cpu_or_temporary_disk_measured": false,
-        "rss_is_sampled_not_a_hard_peak": true
+        "rss_is_sampled_not_a_hard_peak": true,
+        "idle_instance_cost_observed": false,
+        "layout_transaction_cost_upper_usd_at_highest_rate": {
+          "history": 0.0081783,
+          "hybrid": 0.005592,
+          "comparable_layout_result": false
+        }
       },
       "limits": {
         "per_role_http_attempts_and_batch_parts": 1024,
