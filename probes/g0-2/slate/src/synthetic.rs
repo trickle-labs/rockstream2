@@ -1299,6 +1299,7 @@ async fn restore_control_delta(
 pub(crate) async fn assert_bounded_hybrid_missing_delta_fails_closed(
     store: Arc<dyn ObjectStore>,
     name: &str,
+    redacted_prefix: &str,
 ) -> Result<MissingDeltaControlResult, Box<dyn Error>> {
     // Open before deleting so only the exact delta read occurs while the
     // required object is absent; a cancelled control is then prefix-cleanable.
@@ -1354,7 +1355,7 @@ pub(crate) async fn assert_bounded_hybrid_missing_delta_fails_closed(
     let restore_response = restore_control_delta(&store, &path, &existing.into()).await?;
     // SAS-backed errors retain only a digest, which still identifies this exact missing delta.
     match observed {
-        Err(error) if is_not_found_for_path(error.as_ref(), &path) => {
+        Err(error) if is_not_found_for_path(error.as_ref(), &path, redacted_prefix) => {
             Ok(MissingDeltaControlResult {
                 delete_response: if delete_was_successful {
                     "ok_absent"
@@ -1368,8 +1369,16 @@ pub(crate) async fn assert_bounded_hybrid_missing_delta_fails_closed(
     }
 }
 
-fn is_not_found_for_path(error: &(dyn Error + 'static), expected: &Path) -> bool {
-    let expected = expected.to_string();
+fn is_not_found_for_path(
+    error: &(dyn Error + 'static),
+    expected: &Path,
+    redacted_prefix: &str,
+) -> bool {
+    let expected = if redacted_prefix.is_empty() {
+        expected.to_string()
+    } else {
+        format!("{redacted_prefix}/{expected}")
+    };
     let redacted = crate::sas_redact::redacted_path_digest(&expected);
     matches!(
         error.downcast_ref::<slatedb::object_store::Error>(),
@@ -2160,7 +2169,7 @@ mod tests {
             .iter()
             .any(|checkpoint| checkpoint.id == checkpoint32));
 
-        assert_bounded_hybrid_missing_delta_fails_closed(store.clone(), hybrid_name)
+        assert_bounded_hybrid_missing_delta_fails_closed(store.clone(), hybrid_name, "")
             .await
             .unwrap();
         let restored = open_bounded_hybrid_reader(store.clone(), hybrid_name)
@@ -2176,7 +2185,7 @@ mod tests {
         let name = "bounded-hybrid-delete-response-test";
         write_bounded_hybrid(base.clone(), name).await.unwrap();
         let store = response_loss_store(base.clone(), true, false, false);
-        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name, "")
             .await
             .unwrap();
         assert_eq!(result.delete_response, "error_absent");
@@ -2197,17 +2206,21 @@ mod tests {
     async fn missing_delta_control_accepts_redacted_not_found_path() {
         let base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let name = "bounded-hybrid-redacted-not-found-test";
-        write_bounded_hybrid(base.clone(), name).await.unwrap();
-        let store: Arc<dyn ObjectStore> =
+        let prefix = "bounded-hybrid-run-prefix";
+        let redacted: Arc<dyn ObjectStore> =
             Arc::new(crate::sas_redact::RedactedStore(base.clone()));
+        let store: Arc<dyn ObjectStore> = Arc::new(
+            slatedb::object_store::prefix::PrefixStore::new(redacted, Path::from(prefix)),
+        );
+        write_bounded_hybrid(store.clone(), name).await.unwrap();
 
-        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name, prefix)
             .await
             .unwrap();
         assert_eq!(result.delete_response, "ok_absent");
         assert_eq!(result.restore_response, "ok_present");
         assert_eq!(
-            base.get(&Path::from(format!("{name}/delta/30")))
+            base.get(&Path::from(format!("{prefix}/{name}/delta/30")))
                 .await
                 .unwrap()
                 .bytes()
@@ -2221,11 +2234,14 @@ mod tests {
     #[test]
     fn missing_delta_control_rejects_redacted_not_found_for_another_path() {
         let expected = Path::from("bounded-hybrid-redacted-not-found-test/delta/30");
+        let prefix = "bounded-hybrid-run-prefix";
         let error = slatedb::object_store::Error::NotFound {
-            path: crate::sas_redact::redacted_path_digest("bounded-hybrid-redacted-not-found-test/root"),
+            path: crate::sas_redact::redacted_path_digest(
+                "bounded-hybrid-run-prefix/bounded-hybrid-redacted-not-found-test/root",
+            ),
             source: Box::new(io::Error::other("test")),
         };
-        assert!(!is_not_found_for_path(&error, &expected));
+        assert!(!is_not_found_for_path(&error, &expected, prefix));
     }
 
     #[tokio::test]
@@ -2234,7 +2250,7 @@ mod tests {
         let name = "bounded-hybrid-restore-response-test";
         write_bounded_hybrid(base.clone(), name).await.unwrap();
         let store = response_loss_store(base.clone(), false, true, false);
-        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name, "")
             .await
             .unwrap();
         assert_eq!(result.delete_response, "ok_absent");
@@ -2258,7 +2274,7 @@ mod tests {
         write_bounded_hybrid(base.clone(), name).await.unwrap();
         let store = response_loss_store(base.clone(), false, false, true);
         assert!(
-            assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+            assert_bounded_hybrid_missing_delta_fails_closed(store, name, "")
                 .await
                 .is_err()
         );

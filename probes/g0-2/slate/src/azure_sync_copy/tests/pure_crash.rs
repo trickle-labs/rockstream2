@@ -162,7 +162,7 @@ fn fake_crash_worker_child() {
                     abort_on_sync_copy_fault(run_azure_cold(store, kind, &metrics), fatal, hybrid)
                         .await?
                 }
-                _ => return run_synthetic_worker(store, phase, &metrics, None).await,
+                _ => return run_synthetic_worker(store, phase, &metrics, None, "").await,
             };
             io::stdout().lock().write_all(report.as_bytes())?;
             Ok(())

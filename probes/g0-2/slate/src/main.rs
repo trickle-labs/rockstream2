@@ -744,6 +744,7 @@ async fn run_synthetic_worker(
     workload: azure_metadata_worker::Workload,
     metrics: &http_metrics::HttpMetrics,
     profile: Option<azure_metadata_worker::SyntheticProfile>,
+    run_prefix: &str,
 ) -> Result<(), Box<dyn Error>> {
     use azure_metadata_worker::Workload;
     use std::fmt::Write as _;
@@ -881,6 +882,7 @@ async fn run_synthetic_worker(
             let fault = synthetic::assert_bounded_hybrid_missing_delta_fails_closed(
                 store.clone(),
                 "synthetic-delta",
+                run_prefix,
             )
             .await?;
             let after_control = metrics.class_snapshot();
@@ -1040,6 +1042,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         let deadline = tokio::time::Instant::from_std(worker.deadline);
         let crash_case = worker.crash_case;
+        let run_prefix = azure_run_prefix(&worker.run_id)?.to_string();
         let fault = if workload == Workload::Metadata {
             Some(Arc::new(metadata_response_loss::MetadataFault::new(
                 &worker.run_id,
@@ -1053,7 +1056,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         {
             Arc::new(http_metrics::HttpMetrics::for_azure_layout(
                 worker.container.clone(),
-                azure_run_prefix(&worker.run_id)?.to_string(),
+                run_prefix.clone(),
             ))
         } else {
             http_metrics
@@ -1107,8 +1110,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 | Workload::SyntheticDelta
                 | Workload::SyntheticHistory => {
                     let result =
-                        run_synthetic_worker(store, workload, &http_metrics, synthetic_profile)
-                            .await;
+                        run_synthetic_worker(
+                            store,
+                            workload,
+                            &http_metrics,
+                            synthetic_profile,
+                            &run_prefix,
+                        )
+                        .await;
                     if result.is_err()
                         && synthetic_profile
                             == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1)
