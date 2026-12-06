@@ -13,26 +13,26 @@
     "transport_errors": 0
   },
   "authority": {
-    "account": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourceGroups/grove/providers/Microsoft.Storage/storageAccounts/grovetest3",
+    "account": "grovetest3",
     "account_keys_retrieved": false,
     "account_settings_or_role_assignments_changed": false,
     "active_principal": {
-      "application_id": "4af1bd2c-2e3b-49c3-bd15-5e3679f95021",
+      "identity_verified": true,
       "type": "servicePrincipal"
     },
     "container": "rockstream-g2-qualification",
     "effective_roles": [
       {
         "role": "Reader",
-        "scope": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourcegroups/grove/providers/microsoft.storage/storageaccounts/grovetest3"
+        "scope": "storage_account"
       },
       {
         "role": "Storage Blob Data Contributor",
-        "scope": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourcegroups/grove/providers/microsoft.storage/storageaccounts/grovetest3/blobservices/default/containers/rockstream-g2-qualification"
+        "scope": "container:rockstream-g2-qualification"
       },
       {
         "role": "Storage Blob Delegator",
-        "scope": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourcegroups/grove/providers/microsoft.storage/storageaccounts/grovetest3"
+        "scope": "storage_account"
       }
     ],
     "endpoint": "https://grovetest3.blob.core.windows.net/",
@@ -58,8 +58,8 @@
       "transport": "https"
     },
     "sku": "Standard_GZRS",
-    "subscription_id": "f8630753-f67d-4346-85ea-086f6f825ba4",
-    "tenant_id": "1ad9c2fd-8502-4923-ad04-74783e68b311",
+    "subscription_identity_verified": true,
+    "tenant_identity_verified": true,
     "tier": "Hot"
   },
   "cleanup": {

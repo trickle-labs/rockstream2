@@ -882,9 +882,10 @@ and retained-data charges. Five of these run prefixes had independently
 verified cleanup: 268 current objects were conditionally deleted, and 611
 version rows with 87,035 known bytes were observed; 27 version sizes remain
 unknown. The earlier b66 retention prefix remains cleanup-unverified under its
-original stop decision. The campaign estimate remains USD $8.75 against ADR
-0015's USD $25 estimated limit and USD $20 reforecast marker; it is an estimate,
-not a billing cap or an observed bill.
+original stop decision. At that point in the campaign, before the metadata
+diagnostic, the estimate was USD $8.75 against ADR 0015's USD $25 estimated
+limit and USD $20 reforecast marker; it was an estimate, not a billing cap or
+an observed bill.
 
 No layout is selected. The cdb reader failed and the three crash cases did not
 meet frozen attempt minima. The existing accepted-then-dropped and
@@ -936,15 +937,14 @@ The fresh delta reader settled in 0.399 seconds and failed its correctness
 marker on one GET. Azure returned numeric status 404 with the allowlisted
 `BlobNotFound` code; the response had no consumed body, unknown content length,
 and no transport error. The new diagnostic retained only the SHA-256 of the
-request path, `d4042715ae0735dd893ec9bf5714f1473c6661fabba57e7edd55301733daae36`.
-It did not match any version-listed object path, so the missing blob's name and
-the reason it was requested remain unknown. This narrows this run to an Azure
-missing-blob response but does not establish the cause, reclassify the prior
-cdb 4xx, or retroactively resolve the original c19 root PUT. The delta reader
-journal was complete with zero mutation dispatches and outcomes. The history
-reader was not started after the delta failure; no reader-idle estimate or
-layout acceptance was recorded. The accepted-then-dropped control was not
-repeated.
+request path, `d4042715ae0735dd893ec9bf5714f1473c6661fabba57e7edd55301733daae36`;
+it does not identify the requested object name. The missing key and reason it
+was requested remain unknown. This narrows this run to an Azure missing-blob
+response but does not establish the cause, reclassify the prior cdb 4xx, or
+retroactively resolve the original c19 root PUT. The delta reader journal was
+complete with zero mutation dispatches and outcomes. The history reader was
+not started after the delta failure; no reader-idle estimate or layout
+acceptance was recorded. The accepted-then-dropped control was not repeated.
 
 Across the executed workers, 924 HTTP attempts plus 25 Batch parts give a
 provider-transaction upper bound of 949. Request and response bytes remained
