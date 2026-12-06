@@ -1163,3 +1163,197 @@ reader arm ran. The bounded diagnostic correction is justified by the 367
 dropped events and is the only basis for the next paired confirmation. Issue
 #139 remains open while that evidence and the frozen G2 acceptance criteria
 are completed.
+
+### Preserved paired-retention outcomes 6f and 83985
+
+The two separately frozen retention attempts below remain immutable; their
+original statuses are not upgraded by later offline reconciliation.
+
+Run `6f96d003-9d81-478a-8571-9fbc17f77f7f` used source `a8ac06d`
+and SlateDB 0.18.1. Its writer settled in 80.351 seconds with 896 HTTP
+attempts plus 25 validated Batch parts, 50,034 declared request bytes and
+610,239 consumed response bytes. The hybrid reader settled in 98.108 seconds
+with 541 attempts plus one validated Batch part, 21,426 request bytes and
+756,491 response bytes. The original result remains
+`inconclusive_unresolved_mutation_outcome` because its one-part Batch POST was
+recorded as outer 202/ambiguous. The additive terminal proof and independent
+review bind that POST to a validated inner 2xx part and the missing-delta,
+fail-closed, byte-verified restore sequence. They support safe cleanup only;
+the original status is preserved. The offline aggregate replay found
+phase-attribution gaps of +2, +1, -3, +1 and -1 attempts (net zero); the
+aggregate totals agree, but the phase gaps remain visible and the history arm
+did not run. After the terminal proof, 131 current objects were conditionally
+deleted by fresh ETags and a separate exact-prefix Entra list returned zero.
+The 224-row version inventory has IDs, 54,231 known bytes and nine unknown
+sizes; deleted-state is unknown for every row. No versions or delete markers
+were deleted. The worker transaction proxy is USD $0.01704395 and the 135
+cleanup/list CLI actions add a one-request-per-command proxy of $0.00157275,
+for $0.01861670 total. Known retained storage and geo-replication estimate to
+$0.00000231024 and $0.00000108462 per 30-day month; unknown sizes and actual
+billing are not observed. Original result SHA-256:
+`68079d55ffa5b462870301b2689f77ba53f952f2e76c7efb6a00619ef9e65e06`;
+terminal proof SHA-256:
+`1113fa7a70c2e4f3de96303f9c261405f5b0a18c6606a64b1b027c5b7af89812`;
+cleanup receipt SHA-256:
+`48e170af22b73f182a38abc7b4ca1318c7b49a6af7a2df59e7074f575d0db91a`.
+
+Run `83985e4f-cbd9-4902-8b3a-7e73ec120f79` used the same pinned source and
+binary. Its writer passed in 100.941 seconds with 918 attempts plus 25
+validated Batch parts, 49,984 request bytes and 599,774 response bytes. Its
+hybrid reader reached the retained read/scan and missing-delta fault/restore
+markers, but the frozen 110-second worker lease ended at 108.733 seconds
+before writable reopen/idle completed. The history arm did not start. The
+settled reader had 542 attempts plus one Batch part, 21,424 request bytes and
+752,381 response bytes. It emitted 281 `BlobNotFound` GET diagnostics with
+zero dropped; all had no Azure version or snapshot selector. Those records do
+not identify the logical retained read that produced each GET. A separate
+terminal proof reconciles its one-part Batch POST for cleanup only. The
+original result remains `inconclusive_unresolved_mutation_outcome`; its
+SHA-256 is
+`18900cb6f9904de75bb310332abdde48e4fcae4b24a281fca0ae68530ced773f`.
+After terminal review, 131 exact-prefix current objects were conditionally
+deleted and a separate Entra listing found zero. Its 224 retained version
+rows have all IDs, 54,231 known bytes and nine unknown sizes; deleted-state
+is unknown, and no version was deleted. The worker transaction proxy is
+$0.01731190; 134 CLI cleanup/inventory actions estimate to $0.00156110, for
+$0.01887300 total. Known retained storage and geo-replication use the same
+$0.00000231024/$0.00000108462 per-month estimates; actual billing is not
+observed. The additive terminal proof SHA-256 is
+`87251292db1b19c99082ac0305d57f9a6dd5d80465770c77da7580cc5004a9a6`, and
+the cleanup receipt SHA-256 is
+`d7193f1d026f58392317529f5c5f5f3c4507755bea22ef9109c28ad5de5f9fd1`.
+
+The 83985 settlement was therefore a bounded diagnostic failure, not evidence
+that a completed hybrid/history pair passed. Extending only the bounded
+retention worker grant/deadline to 150 seconds and preserving a safe path from
+a settled delta result to the history arm was reviewed before the next
+separately frozen confirmation. No prior result was retried or reclassified.
+
+### Fresh same-prefix retention confirmation c4d4300b
+
+The exact candidate, limits, one-run workload and USD $0.75 reserve were
+frozen before Azure data writes in issue comment
+[#7465552277](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7465552277).
+The first allocated ID `9332c9d6-458f-4aa1-bb79-18c5f8d44ba9` remains an
+inconclusive preflight result: the sandbox could not select the dedicated
+Azure CLI subscription, so it stopped before authority verification, prefix
+listing, SAS creation or any Storage/Blob call. That prefix is not reused or
+accessed. The authorized host-context CLI identity check succeeded; a fresh
+run ID and separately frozen prefix were then used. Run
+`c4d4300b-cf39-4544-81e2-d4c6d9329667` used source
+`892be3124418b1d0d70f60bd2db5fcf5c597dd12`, the pinned 0.18.1 release binary,
+and reviewed coordinator `41979e4fe1e33362d15a4d05b568a11c7671f13294bf5191258334984e0d81df`.
+Its additive, credential-free [receipt](azure-retention-paired-followup-2026-12-06.json)
+records source/build/coordinator pins, per-phase results, resource/cost
+reconciliation, diagnostics and cleanup hashes. The original result SHA-256
+is `c9b803701edb40934e2a301a3aefc3a3e2a5cfde1411d5d6444c095da40271df`; it
+remains `failed_or_inconclusive_worker` and is unchanged.
+
+Preflight verified the exact dedicated principal, tenant/subscription, three
+existing role assignments, StorageV2/North Europe/Hot/Standard_GZRS/HTTPS-only
+configuration, versioning, seven-day soft deletes, six-day restore and change
+feed. The unique prefix was empty. No account keys, settings, roles or other
+resources were changed. The writer passed in 77.151 seconds at 24,096 KiB
+sampled peak RSS: 879 HTTP attempts plus 25 validated Batch parts, 49,984
+declared request bytes and 611,569 consumed response bytes; its journal had
+217/217 terminal outcomes. The hybrid reader passed its frozen read, scan,
+reopen, idle and missing-delta fail-closed/restore markers in 98.590 seconds
+at 24,080 KiB. It had 546 HTTP attempts plus one validated Batch part, 21,424
+request bytes, 752,549 response bytes and 33/33 terminal mutation outcomes.
+Its 285 `BlobNotFound` GET diagnostics covered 22 unique hashed paths; no
+Azure version/snapshot selector was present and no diagnostic was dropped.
+Two failed GET events matched the current inventory before the reader and
+108 matched its post-reader inventory, consistent with the explicit
+delete/restore control; the aggregate counts alone do not assign every
+404 to that control.
+
+The pure-history reader settled in 21.378 seconds at 23,680 KiB, but failed
+the correctness marker. Its 279 attempts included 111 2xx, 167 4xx and one
+unclassified attempt; it consumed 584,341 response bytes and one LIST body was
+incomplete. There were no 5xx, transport errors or response-body errors. Its
+20/20 journaled PUTs all returned 201 with no unresolved mutation. It emitted
+144 `BlobNotFound` GET diagnostics across 13 unique hashed paths; all had no
+version/snapshot selector and none were dropped. None matched a current path
+before the reader. Forty-three events matched a same-run version/path row in
+the post-reader inventory; 101 matched neither the post-reader current
+inventory nor version rows. Since the after-inventory follows the failed
+reader's own writes and the diagnostics identify only hashed paths, this does
+not establish which requested cut caused each 404 or prove a provider defect.
+The exact failed result remains preserved; no layout credit is assigned to
+the pure-history arm.
+
+Across the three settled workers the run recorded 1,704 HTTP attempts plus
+26 validated Batch parts (1,730 provider-transaction upper bound), 80,038
+declared request bytes, 1,948,459 consumed response bytes, 787 2xx, 916 4xx
+and one unclassified attempt. One response body was incomplete. There were
+zero 5xx, transport errors, body errors or dropped diagnostics. Peak sampled
+RSS was 24,096 KiB at 250 ms intervals; CPU and temporary disk were not
+measured. The private result contains 244 retained version rows with all
+version IDs, 62,861 known bytes and 12 unknown sizes; deleted-state is unknown
+and `is_current_version` is unknown for all 244 rows; no delete marker was
+observed. No retained version or delete marker was deleted.
+
+The coordinator conditionally deleted the 151 current objects under this
+exact prefix using ETags and its post-delete listing found zero. A separate
+Entra-authenticated `az storage blob list` using this exact prefix also
+returned zero current blobs. The `sas` handoff file was removed. The preserved
+result shows the retained inventory completed, but its final cost postprocessor
+raised `KeyError('writable_idle')` when the history phase failed before idle;
+it therefore left `retained_version_count` and `cost_estimates` null. The
+additive receipt recomputes these values from the saved result and inventory
+without changing the original run. A focused quota test command also passed:
+`cargo test --manifest-path probes/g0-2/slate/Cargo.toml --locked --offline crash_grants`
+(3 passed), covering pure/hybrid below-floor rejection and exact-floor
+admission.
+
+The worker transaction proxy estimates to $0.02015450 at the frozen
+$0.1165/10,000 rate. The runner recorded 159 data-command invocations; the
+independent cleanup relist adds one more. At one request per CLI command the
+combined transaction proxy is $0.02201850. Known retained storage estimates
+to $0.0000026778786 per 30-day month and geo-replication to $0.00000125722;
+12 unknown-size rows are excluded. The request-body replication estimate is
+$0.00000160076. These are proxies, not billing observations; the campaign
+estimate remains $15.50, below the $20 reforecast marker and $25 estimated
+limit. Actual billing and response-egress charges were not observed.
+
+In the 30.001728-second hybrid writable-idle sample, 168 requests and 4,210
+declared request bytes accompanied growth from 66 objects/32,389 bytes to 72
+objects/36,599 bytes. The 30.001466-second hybrid reader-idle sample had zero
+requests. A mechanical 30-day linear extrapolation of the writable-idle
+request count is 14,514,364 attempts and a $169.092341 transaction proxy;
+this is a single synthetic idle sample, not a validated production instance
+or billing estimate. The known 4,210-byte growth estimates to $0.000000263546
+per month for storage plus geo-replication. Pure-history idle cost was not
+observed because its correctness phase failed before idle.
+
+### Crash accounting, metadata and final layout disposition
+
+Independent source review traced the publisher's nine-class HTTP snapshot
+through seal, request/response quiescence, durable journal write and READY
+before SIGKILL. Attempts and declared request bodies are recorded before
+connector dispatch; response statuses/body consumption are separately
+recorded. Cancellation can leave an attempt unclassified, and mutation journal
+row counts are not substitutes for HTTP attempts. No aggregate publisher
+accounting defect was found. Per-case grant admission is verified by the
+three focused crash quota tests above. The six frozen current-source crash
+publish/recovery phases still miss their per-case attempt minima while meeting
+the byte floors; they receive no crash credit and are not rerun to clear the
+minimums.
+
+Metadata run `9ed21721-3f38-40a7-8d46-461793d831bd` remains a separate pass for
+its eight freshness rounds, accepted-then-dropped response (one accepted
+Azure 201 before suppression) and never-dispatched control (zero wire
+attempts). It does not classify c19's statusless third-round root PUT and is
+not repeated. For c19 the available receipt proves one dispatched root PUT
+without provider status, but the raw journal, request time, transport error
+category and SAS expiry are not retained. Later root value/version inventory
+cannot prove whether that PUT committed. Its outcome remains unknown.
+
+The current same-prefix confirmation has a passing hybrid observation and a
+failed pure-history correctness observation; earlier incomplete/cross-run
+retention and crash-floor results remain in force. No layout satisfies the
+full frozen G2 contract. Pure history remains the simpler baseline candidate,
+not a selected or qualified layout. The 150-second source-bound change is
+reviewed and exact-head checks pass; broader #139 stays open pending a
+correctness-level resolution of the pure-history reads and crash-phase
+minimums. No result supports changing the frozen acceptance criteria.
