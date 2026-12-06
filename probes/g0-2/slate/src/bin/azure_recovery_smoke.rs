@@ -1,6 +1,8 @@
 //! A deliberately small, opt-in Azure restart probe.
 #[path = "../azure_target.rs"]
 mod azure_target;
+#[path = "../blob_batch.rs"]
+mod blob_batch;
 #[allow(dead_code)] // The single-phase smoke does not use worker deadlines or control reserves.
 #[path = "../dispatch_cap.rs"]
 mod dispatch_cap;

@@ -248,6 +248,26 @@ const SAS_KEYS: &[&str] = &[
     "saoid", "suoid", "scid", "ses", "sip", "si",
 ];
 
+pub(crate) fn is_user_delegation_sas_query(uri: &impl fmt::Display) -> bool {
+    const REQUIRED: &[&str] = &[
+        "sp", "st", "se", "spr", "sv", "sr", "sig", "skoid", "sktid", "skt", "ske", "sks", "skv",
+    ];
+    let Ok(parsed) = Url::parse(&uri.to_string()) else {
+        return false;
+    };
+    let mut fields = BTreeMap::new();
+    for (key, value) in parsed.query_pairs() {
+        let key = key.into_owned();
+        if !REQUIRED.contains(&key.as_str())
+            || value.is_empty()
+            || fields.insert(key, value.into_owned()).is_some()
+        {
+            return false;
+        }
+    }
+    fields.len() == REQUIRED.len() && REQUIRED.iter().all(|key| fields.contains_key(*key))
+}
+
 fn parsed_query(parsed: &Url, token: &SasToken) -> Option<BTreeMap<String, String>> {
     let expected: BTreeMap<_, _> = token.query_pairs.iter().cloned().collect();
     let mut auth = BTreeMap::new();
@@ -312,7 +332,6 @@ fn blob_batch_is_run_scoped(
     run_prefix: &str,
     token: &SasToken,
 ) -> bool {
-    const MAX_BATCH_BYTES: usize = 131_072;
     let Some(operation) = request_query(request.uri(), token) else {
         return false;
     };
@@ -322,160 +341,22 @@ fn blob_batch_is_run_scoped(
     {
         return false;
     }
-    let Some(content_type) = request.headers().get("content-type") else {
+    let Some(targets) = crate::blob_batch::delete_targets(request) else {
         return false;
     };
-    let Ok(content_type) = content_type.to_str() else {
-        return false;
-    };
-    let Some(boundary) = content_type.strip_prefix("multipart/mixed; boundary=batch_") else {
-        return false;
-    };
-    if boundary.len() != 22
-        || !boundary
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
-        || request.headers().get_all("content-type").iter().count() != 1
-        || request.headers().get_all("content-length").iter().count() != 1
-    {
-        return false;
-    }
-    let Some(body) = request.body().as_bytes() else {
-        return false;
-    };
-    if body.is_empty()
-        || body.len() > MAX_BATCH_BYTES
-        || request
-            .headers()
-            .get("content-length")
-            .and_then(|value| value.to_str().ok())
-            != Some(body.len().to_string().as_str())
-    {
-        return false;
-    }
-
-    fn line<'a>(body: &'a [u8], cursor: &mut usize) -> Option<&'a [u8]> {
-        let rest = body.get(*cursor..)?;
-        let end = rest.windows(2).position(|window| window == b"\r\n")?;
-        let line = &rest[..end];
-        *cursor += end + 2;
-        Some(line)
-    }
-    fn header(line: &[u8]) -> Option<(&str, &str)> {
-        let line = std::str::from_utf8(line).ok()?;
-        let (name, value) = line.split_once(": ")?;
-        (!name.is_empty() && name.is_ascii() && value.is_ascii()).then_some((name, value))
-    }
-
-    let marker = format!("--batch_{boundary}");
-    let closing = format!("{marker}--");
-    let mut cursor = 0;
-    let mut parts = 0usize;
-    loop {
-        let Some(part) = line(body, &mut cursor) else {
+    let expected_path = format!("/{container}/{run_prefix}/");
+    targets.into_iter().all(|(path, query)| {
+        if !path.starts_with(&expected_path) || path.len() <= expected_path.len() {
+            return false;
+        }
+        let Ok(nested) = Url::parse(&format!(
+            "https://{account}.blob.core.windows.net{path}?{query}"
+        )) else {
             return false;
         };
-        if part == closing.as_bytes() {
-            return cursor == body.len() && parts > 0;
-        }
-        if part != marker.as_bytes() || parts >= 256 {
-            return false;
-        }
-        let mut part_headers = BTreeMap::new();
-        loop {
-            let Some(value) = line(body, &mut cursor) else {
-                return false;
-            };
-            if value.is_empty() {
-                break;
-            }
-            let Some((name, value)) = header(value) else {
-                return false;
-            };
-            if part_headers
-                .insert(name.to_ascii_lowercase(), value.to_owned())
-                .is_some()
-            {
-                return false;
-            }
-        }
-        if part_headers.get("content-type").map(String::as_str) != Some("application/http")
-            || part_headers
-                .get("content-transfer-encoding")
-                .map(String::as_str)
-                != Some("binary")
-            || part_headers.get("content-id").map(String::as_str)
-                != Some(parts.to_string().as_str())
-        {
-            return false;
-        }
-        let Some(request_line) = line(body, &mut cursor) else {
-            return false;
-        };
-        let Ok(request_line) = std::str::from_utf8(request_line) else {
-            return false;
-        };
-        let mut words = request_line.split(' ');
-        let (Some("DELETE"), Some(target), Some("HTTP/1.1"), None) =
-            (words.next(), words.next(), words.next(), words.next())
-        else {
-            return false;
-        };
-        let Some((path, query)) = target.split_once('?') else {
-            return false;
-        };
-        let expected_path = format!("/{container}/{run_prefix}/");
-        if !path.starts_with(&expected_path)
-            || path.len() <= expected_path.len()
-            || !path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
-            || path
-                .split('/')
-                .any(|segment| segment == "." || segment == "..")
-        {
-            return false;
-        }
-        let Ok(nested) = Url::parse(&format!("https://{account}.blob.core.windows.net{target}"))
-        else {
-            return false;
-        };
-        if parsed_query(&nested, token).is_none_or(|operation| !operation.is_empty())
-            || nested.query() != Some(query)
-        {
-            return false;
-        }
-        let mut subrequest_headers = BTreeMap::new();
-        loop {
-            let Some(value) = line(body, &mut cursor) else {
-                return false;
-            };
-            if value.is_empty() {
-                break;
-            }
-            let Some((name, value)) = header(value) else {
-                return false;
-            };
-            let name = name.to_ascii_lowercase();
-            if matches!(
-                name.as_str(),
-                "authorization"
-                    | "x-ms-copy-source"
-                    | "x-ms-copy-source-authorization"
-                    | "x-ms-source-if-match"
-            ) || subrequest_headers.insert(name, value.to_owned()).is_some()
-            {
-                return false;
-            }
-        }
-        if subrequest_headers.get("content-length").map(String::as_str) != Some("0") {
-            return false;
-        }
-        if line(body, &mut cursor) != Some(&b""[..]) {
-            return false;
-        }
-        parts += 1;
-    }
+        parsed_query(&nested, token).is_some_and(|operation| operation.is_empty())
+            && nested.query() == Some(query.as_str())
+    })
 }
 impl fmt::Debug for SasService {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -738,6 +619,23 @@ mod tests {
             assert!(!format!("{err:?}").contains(MARKER));
         }
     }
+
+    #[test]
+    fn user_delegation_query_shape_is_exact_and_unique() {
+        let query = token(OffsetDateTime::now_utc());
+        let uri = |query: &str| format!("https://example.invalid/object?{query}");
+        assert!(is_user_delegation_sas_query(&uri(&query)));
+        assert!(!is_user_delegation_sas_query(&uri(&format!(
+            "{query}&timeout=5"
+        ))));
+        assert!(!is_user_delegation_sas_query(&uri(&format!(
+            "{query}&sp=rcwdl"
+        ))));
+        assert!(!is_user_delegation_sas_query(&uri(
+            &query.replace("&sig=", "&missing=")
+        )));
+    }
+
     #[derive(Debug)]
     struct FakeConnector {
         calls: Arc<AtomicUsize>,
@@ -1018,7 +916,7 @@ mod tests {
         );
         let deleted = store
             .delete_stream(Box::pin(stream::iter(
-                (0..32).map(|index| Ok(Path::from(format!("object-{index:03}")))),
+                (0..125).map(|index| Ok(Path::from(format!("object-{index:03}")))),
             )))
             .try_collect::<Vec<_>>()
             .await;
@@ -1035,7 +933,7 @@ mod tests {
             "DELETE /{container}/rockstream-g02-{RUN}/object-000?"
         )));
         assert!(body_text.contains(&format!(
-            "DELETE /{container}/rockstream-g02-{RUN}/object-031?"
+            "DELETE /{container}/rockstream-g02-{RUN}/object-124?"
         )));
         assert!(String::from_utf8_lossy(&body).contains("sig="));
 
@@ -1068,6 +966,10 @@ mod tests {
             request
         };
         let valid = make_request(&uri, body.clone());
+        assert_eq!(
+            crate::blob_batch::delete_targets(&valid).unwrap().len(),
+            125
+        );
         assert!(blob_batch_is_run_scoped(
             &valid,
             "testaccount",
@@ -1166,6 +1068,15 @@ mod tests {
         assert!(blocked.execute(too_large).await.is_err());
         assert_eq!(blocked_calls.load(Ordering::SeqCst), 0);
         let body_text = String::from_utf8(body.clone()).unwrap();
+        let invalid_headers = body_text.replacen(
+            "\r\n\r\n\r\n--",
+            "\r\nx-ms-delete-snapshots: include\r\n\r\n\r\n--",
+            1,
+        );
+        let invalid = make_request(&uri, invalid_headers.into_bytes());
+        assert!(crate::blob_batch::delete_targets(&invalid).is_none());
+        assert!(guarded.execute(invalid).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         for (before, after) in [
             ("DELETE ", "PUT___ "),
             ("sp=rcwdl", "sp=rcwdx"),

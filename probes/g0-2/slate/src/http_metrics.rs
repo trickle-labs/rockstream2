@@ -52,12 +52,31 @@ impl LayoutCounters {
 
     fn key_scope(&self, key: &str) -> usize {
         let key = self.strip_run_prefix(key);
-        if key.starts_with("layout-comparison/pure-history/") {
+        if key.starts_with("layout-comparison/pure-history/")
+            || key.starts_with("synthetic-history/")
+        {
             0
-        } else if key.starts_with("layout-comparison/hybrid/") {
+        } else if key.starts_with("layout-comparison/hybrid/")
+            || key.starts_with("synthetic-delta/")
+        {
             1
         } else if key.starts_with("copy-control/") {
             2
+        } else {
+            3
+        }
+    }
+
+    fn blob_batch_scope(&self, targets: &[(String, String)]) -> usize {
+        let prefix = format!("/{}/", self.container);
+        let mut scopes = targets.iter().map(|(path, _)| {
+            path.strip_prefix(&prefix)
+                .map(|key| self.key_scope(key))
+                .unwrap_or(3)
+        });
+        let first = scopes.next().unwrap_or(3);
+        if scopes.all(|scope| scope == first) {
+            first
         } else {
             3
         }
@@ -114,6 +133,8 @@ struct ClassCounters {
     response_body_errors: AtomicU64,
     response_body_incomplete: AtomicU64,
     response_length_unknown: AtomicU64,
+    blob_batch_requests: AtomicU64,
+    blob_batch_delete_parts: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,6 +151,8 @@ pub struct ClassSnapshot {
     pub response_body_errors: u64,
     pub response_body_incomplete: u64,
     pub response_length_unknown: u64,
+    pub blob_batch_requests: u64,
+    pub blob_batch_delete_parts: u64,
 }
 
 impl ClassSnapshot {
@@ -157,6 +180,12 @@ impl ClassSnapshot {
             response_length_unknown: self
                 .response_length_unknown
                 .checked_sub(before.response_length_unknown)?,
+            blob_batch_requests: self
+                .blob_batch_requests
+                .checked_sub(before.blob_batch_requests)?,
+            blob_batch_delete_parts: self
+                .blob_batch_delete_parts
+                .checked_sub(before.blob_batch_delete_parts)?,
         })
     }
 }
@@ -176,6 +205,8 @@ impl ClassCounters {
             response_body_errors: self.response_body_errors.load(Ordering::Relaxed),
             response_body_incomplete: self.response_body_incomplete.load(Ordering::Relaxed),
             response_length_unknown: self.response_length_unknown.load(Ordering::Relaxed),
+            blob_batch_requests: self.blob_batch_requests.load(Ordering::Relaxed),
+            blob_batch_delete_parts: self.blob_batch_delete_parts.load(Ordering::Relaxed),
         }
     }
 }
@@ -347,17 +378,10 @@ impl HttpMetrics {
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             let in_flight = self.in_flight();
             let current = self.class_snapshot();
-            let classified = current.iter().all(|row| {
-                row.attempts
-                    == row.responses_2xx
-                        + row.responses_4xx
-                        + row.responses_5xx
-                        + row.responses_other
-                        + row.transport_errors
-                    && row.response_body_errors == 0
-                    && row.response_body_incomplete == 0
-            });
-            if in_flight == 0 && classified && current == previous {
+            let complete = current
+                .iter()
+                .all(|row| row.response_body_errors == 0 && row.response_body_incomplete == 0);
+            if in_flight == 0 && complete && current == previous {
                 stable_samples += 1;
                 if stable_samples == 3 {
                     return Ok(());
@@ -393,10 +417,11 @@ impl HttpMetrics {
 }
 
 pub(crate) fn format_class(name: &str, metrics: ClassSnapshot) -> String {
-    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_body_incomplete={} response_length_unknown={}",
+    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_body_incomplete={} response_length_unknown={} blob_batch_requests={} blob_batch_delete_parts={}",
         metrics.attempts, metrics.request_bytes, metrics.responses_2xx, metrics.responses_4xx,
         metrics.responses_5xx, metrics.responses_other, metrics.transport_errors,
-        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_body_incomplete, metrics.response_length_unknown)
+        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_body_incomplete, metrics.response_length_unknown,
+        metrics.blob_batch_requests, metrics.blob_batch_delete_parts)
 }
 
 #[derive(Debug)]
@@ -542,17 +567,46 @@ impl HttpService for CountingService {
             ));
         }
         let class_index = class(&request);
-        let scope = self
-            .metrics
-            .layout
-            .as_ref()
-            .map(|layout| layout.scope(&request, class_index));
+        let batch_targets = (class_index == 8)
+            .then(|| crate::blob_batch::delete_targets(&request))
+            .flatten();
+        let scope = self.metrics.layout.as_ref().map(|layout| {
+            batch_targets
+                .as_ref()
+                .map(|targets| layout.blob_batch_scope(targets))
+                .unwrap_or_else(|| layout.scope(&request, class_index))
+        });
         let counters = || self.metrics.counters(class_index, scope);
         let body_bytes = u64::try_from(request.body().content_length())
             .expect("HTTP request body length overflow");
         for class in counters() {
             add(&class.attempts, 1);
             add(&class.request_bytes, body_bytes);
+        }
+        if let Some(targets) = &batch_targets {
+            let global = &self.metrics.classes[class_index];
+            add(&global.blob_batch_requests, 1);
+            add(
+                &global.blob_batch_delete_parts,
+                u64::try_from(targets.len()).expect("Blob Batch part count overflow"),
+            );
+            if let Some(layout) = &self.metrics.layout {
+                for (path, _) in targets {
+                    let prefix = format!("/{}/", layout.container);
+                    let part_scope = path
+                        .strip_prefix(&prefix)
+                        .map(|key| layout.key_scope(key))
+                        .unwrap_or(3);
+                    add(
+                        &layout.classes[part_scope][class_index].blob_batch_delete_parts,
+                        1,
+                    );
+                }
+                add(
+                    &layout.classes[scope.unwrap_or(3)][class_index].blob_batch_requests,
+                    1,
+                );
+            }
         }
         add(&self.metrics.attempts, 1);
         add(&self.metrics.request_body_declared_bytes, body_bytes);
@@ -649,6 +703,8 @@ mod tests {
         for (path, expected) in [
             ("container/run/layout-comparison/pure-history/root", "pure-history"),
             ("container/run/layout-comparison/hybrid/index/manifest", "hybrid"),
+            ("container/run/synthetic-history/root", "pure-history"),
+            ("container/run/synthetic-delta/root", "hybrid"),
             ("container/run/copy-control/source/wal", "copy-control"),
             ("container/run/layout-comparison/hybrid-lookalike/root", "unattributed"),
             ("container/run-sibling/layout-comparison/hybrid/root", "unattributed"),
@@ -693,6 +749,61 @@ mod tests {
             "https://example.invalid/source?sig=secret".parse().unwrap(),
         );
         assert_eq!(CLASS_NAMES[class(&req)], "copy");
+    }
+
+    #[tokio::test]
+    async fn blob_batch_parts_are_counted_and_attributed_without_logging_targets() {
+        #[derive(Debug)]
+        struct Success;
+        #[async_trait]
+        impl HttpService for Success {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                let mut response = HttpResponse::new(Vec::<u8>::new().into());
+                *response.status_mut() = 202_u16.try_into().unwrap();
+                Ok(response)
+            }
+        }
+
+        let boundary = "batch_abcdefghijklmnopqrstuv";
+        let target = "/container/run/layout-comparison/pure-history/root?sig=opaque";
+        let body = format!(
+            "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\nContent-ID: 0\r\n\r\nDELETE {target} HTTP/1.1\r\nContent-Length: 0\r\n\r\n\r\n--{boundary}--\r\n"
+        );
+        let mut req = request(
+            "POST",
+            "https://example.invalid/container?restype=container&comp=batch",
+        );
+        *req.body_mut() = body.clone().into();
+        req.headers_mut().insert(
+            "content-type",
+            format!("multipart/mixed; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        req.headers_mut()
+            .insert("content-length", body.len().to_string().parse().unwrap());
+
+        let metrics = Arc::new(HttpMetrics::for_azure_layout(
+            "container".into(),
+            "run".into(),
+        ));
+        let service = CountingService {
+            inner: HttpClient::new(Success),
+            metrics: metrics.clone(),
+        };
+        drop(service.call(req).await.unwrap());
+
+        let global = metrics.class_snapshot()[8];
+        assert_eq!(global.attempts, 1);
+        assert_eq!(global.blob_batch_requests, 1);
+        assert_eq!(global.blob_batch_delete_parts, 1);
+        let scopes = metrics.layout_class_snapshot().unwrap();
+        assert_eq!(scopes[0][8].attempts, 1);
+        assert_eq!(scopes[0][8].blob_batch_requests, 1);
+        assert_eq!(scopes[0][8].blob_batch_delete_parts, 1);
+        assert_eq!(scopes[3][8].attempts, 0);
+        let report = format_class("other", global);
+        assert!(!report.contains("opaque") && !report.contains("pure-history"));
     }
 
     #[test]
@@ -886,10 +997,17 @@ mod tests {
         assert!(task.await.unwrap_err().is_cancelled());
         assert_eq!(metrics.in_flight(), 0);
         assert_eq!(metrics.class_snapshot()[0].attempts, 1);
-        assert!(metrics
+        metrics
             .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
             .await
-            .is_err());
+            .unwrap();
+        let snapshot = metrics.class_snapshot()[0];
+        assert_eq!(snapshot.attempts, 1);
+        assert_eq!(snapshot.responses_2xx, 0);
+        assert_eq!(snapshot.responses_4xx, 0);
+        assert_eq!(snapshot.responses_5xx, 0);
+        assert_eq!(snapshot.responses_other, 0);
+        assert_eq!(snapshot.transport_errors, 0);
         assert!(metrics.is_sealed());
     }
 

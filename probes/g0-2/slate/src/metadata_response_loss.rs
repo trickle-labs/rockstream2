@@ -129,7 +129,7 @@ impl MetadataFault {
             || request.uri().path() != armed.path
             || request.uri().scheme_str() != Some("https")
             || request.uri().authority().map(|host| host.as_str()) != Some(self.host.as_str())
-            || request.uri().query().is_some_and(|query| !query.is_empty())
+            || !crate::sas_auth::is_user_delegation_sas_query(request.uri())
             || headers.get_all("if-match").iter().count() != 1
             || headers
                 .get("if-match")
@@ -475,7 +475,7 @@ mod tests {
             .headers_mut()
             .insert("if-match", etag(1).parse().unwrap());
         assert!(fault.claim(&request).is_err());
-        *request.uri_mut() = endpoint.parse().unwrap();
+        *request.uri_mut() = format!("{endpoint}?{}", token()).parse().unwrap();
         request
             .headers_mut()
             .append("if-match", etag(2).parse().unwrap());

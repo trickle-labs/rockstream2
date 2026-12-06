@@ -185,7 +185,8 @@ def validate_serialized(result):
     response_counts = ("status_2xx", "status_4xx", "status_5xx", "status_other", "transport_errors")
     counters = ("attempts", "request_body_declared_bytes", *response_counts,
                 "response_content_length_advertised_bytes", "response_body_consumed_bytes",
-                "response_body_errors", "response_body_incomplete", "response_length_unknown")
+                "response_body_errors", "response_body_incomplete", "response_length_unknown",
+                "blob_batch_requests", "blob_batch_delete_parts")
 
     def record(line, label, names):
         parts = line.split()
@@ -392,7 +393,8 @@ def validate_paired_http(lines, kind, phases, required_class):
     keys = ("layout", "phase", "class", "attempts", "request_body_declared_bytes", "status_2xx",
             "status_4xx", "status_5xx", "status_other", "transport_errors",
             "response_content_length_advertised_bytes", "response_body_consumed_bytes",
-            "response_body_errors", "response_body_incomplete", "response_length_unknown")
+            "response_body_errors", "response_body_incomplete", "response_length_unknown",
+            "blob_batch_requests", "blob_batch_delete_parts")
     for line, (phase, cls) in zip(lines, ((p, c) for p in phases for c in classes)):
         fields = ordered_fields(line, "PAIRED-HTTP", keys)
         if (fields["layout"], fields["phase"], fields["class"]) != (kind, phase, cls):

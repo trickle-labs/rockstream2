@@ -1032,7 +1032,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else {
             None
         };
-        let http_metrics = if matches!(workload, Workload::Layout | Workload::ColdPrepare) {
+        let http_metrics = if matches!(workload, Workload::Layout | Workload::ColdPrepare)
+            || worker.synthetic_profile
+                == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1)
+        {
             Arc::new(http_metrics::HttpMetrics::for_azure_layout(
                 worker.container.clone(),
                 azure_run_prefix(&worker.run_id)?.to_string(),
@@ -1527,6 +1530,7 @@ mod azure_metadata_worker;
 mod azure_no_copy;
 mod azure_sync_copy;
 mod azure_target;
+mod blob_batch;
 mod copy_claims;
 mod count;
 mod durable_input;

@@ -640,3 +640,70 @@ confirmation needs a distinct run identity and a separately reviewed freeze
 grounded in new discriminating instrumentation. The issue remains open.
 
 Before the 2026-12-06 current-source retention run, the measured follow-up subtotal was 3,574 worker attempts, 187,979 request-body bytes and 502,026 response-body bytes consumed. Applying the frozen highest transaction rate of USD $0.1165 per 10,000 operations gives a conservative estimate of about USD $0.0416 for those worker requests, excluding Azure CLI control/list/delete/version-download transactions. The frozen maximum of 9,216 attempts gives about USD $0.1074 at that same rate. Applying the frozen North Europe Hot GZRS storage and replication rates to the maximum 13,635,584-byte body-plus-copy bound gives an estimated USD $0.00086 for one month of storage plus geo-replication; the observed 228,130 retained bytes alone correspond to about USD $0.000014 per month at those rates. Prices were taken from the [Microsoft Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices) and [Blob Storage pricing](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/) on 2026-12-05. These are estimates, not a billing query; no account invoice or usage endpoint was accessed. At that time the campaign estimate was USD $4.50; the newer cumulative estimate is USD $6.75, as recorded in the 2026-12-06 retention section above.
+
+### Retrospective metadata diagnosis and Blob Batch accounting (2026-12-06)
+
+The original serialized-metadata run `c19dacd5-54b7-40f3-9643-842d08b981cb`
+remains failed/inconclusive. Its receipt establishes that freshness round 3's
+delta PUT succeeded and the following root PUT returned a transport error with
+no provider status. It also records 79 HTTP attempts and 46 PUT dispatches /
+239 request-body bytes, with 16 responses 201, one expected 409, 28 expected
+412 and one dispatched PUT without a status. The original raw mutation journal
+and grant/SAS expiry record were not retained, so the statusless call cannot be
+bound to a path hash and exact dispatch time. The probe had a 10-second
+freshness-round deadline and a 30-second one-shot HTTP timeout; without the
+missing monotonic timing and error category, cancellation at the round
+deadline cannot be distinguished from the client timeout or another transport
+failure. The 110-second grant is known, but the original SAS expiry is not.
+The seven-day service-principal certificate lifetime authenticates the CLI
+session that obtains delegation and does not establish the worker SAS lifetime.
+The post-cleanup observation of `freshness/root=2` and no later root version
+after `delta-3` does not establish whether the missing request committed.
+No commit result is inferred. The separately identified metadata confirmation
+`9ed21721-3f38-40a7-8d46-461793d831bd` passed the accepted-then-dropped control
+(one wire attempt with provider 201 before suppression), the never-dispatched
+control (zero wire attempts), and all eight freshness rounds. That pass does
+not resolve `c19dacd5` and will not be rerun.
+
+The current probe keeps the frozen outer HTTP-attempt limit and gives Blob
+Batch delete parts a separate cap of the same size per worker phase. The
+bounded 125-part request test exercises the pinned SDK's multipart shape; the
+generated 256-part request exceeds Rockstream's stricter 128-KiB body cap and
+is rejected locally before transport. Azure permits up to 256 subrequests and
+counts both the parent request and every subrequest as transactions, so
+provider-cost accounting uses `outer HTTP attempts + Blob Batch delete parts`;
+`blob_batch_requests` is already part of the outer attempt count and is not
+added again. Metrics are recorded at the connector and can include local SAS
+guard rejections; they are reported as conservative transaction upper bounds
+unless the mutation journal establishes provider dispatch. [Microsoft's Blob
+Batch billing and request documentation](https://learn.microsoft.com/en-us/rest/api/storageservices/blob-batch#billing)
+also notes that each subrequest has its own response status, which is not
+separately counted by the outer HTTP metrics.
+
+One distinct retention confirmation remains authorized after the source-based
+diagnosis of the preserved `a7eb63e3-58a0-46a2-9038-f0ba6a482bc7` local SAS
+guard rejection and independent review in issue comment
+[#7449620075](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7449620075).
+Before that run and the three crash accounting confirmations, freeze the
+source/binary/coordinator fingerprints,
+identity/configuration/retention checks, new UUID prefixes, acceptance tests,
+the separate attempt and batch-part ceilings, body/response/deadline/copy
+limits, cleanup boundary, and cost budget in the issue. The intended remaining
+phase caps are 1,024 HTTP attempts and 1,024 batch delete parts per retention
+role, and 512 of each per crash publish or recovery phase. This preserves the
+frozen HTTP request ceilings; the cost upper bound counts both dimensions.
+The existing case-specific crash minimums remain 60/1330 publish and 156/3668
+recovery for pure, 216/3349 and 320/14840 for after-CAS, and 220/3818 and
+332/16318 for mid-apply (attempts/request-body bytes). Exact-floor admission
+tests pass; historical receipts do not justify changing those values.
+
+For the outstanding retention confirmation and three crash cases, the maximum
+worker transaction count is 12,288 (6,144 outer requests plus 6,144 batch
+subrequests). At the already recorded North Europe highest transaction rate
+of USD $0.1165 per 10,000 operations, the added batch-part ceiling is estimated
+at USD $0.0716. The previous USD $7.50 campaign estimate therefore reforecasts
+to USD $7.58, below ADR 0015's USD $20 reforecast marker and USD $25 estimated
+limit. This is an estimate, not a bill or hard cap; CLI/ARM requests, internal
+pagination, retained-version uncertainty and actual billing remain unobserved.
+No Azure data-plane write has been made from this corrected candidate, and no
+layout is selected by these local accounting changes.

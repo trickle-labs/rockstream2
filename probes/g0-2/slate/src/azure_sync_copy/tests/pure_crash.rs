@@ -28,7 +28,7 @@ use std::{
 const PHASE: &str = "ROCKSTREAM_G02_FAKE_CRASH_PHASE";
 const STATE: &str = "ROCKSTREAM_G02_FAKE_CRASH_STATE";
 const CHILD: &str = "azure_sync_copy::tests::checkpoint_clone::pure_crash::fake_crash_worker_child";
-const MAX_STDOUT: u64 = 16384;
+const MAX_STDOUT: u64 = 32768;
 const READY: &[u8] = b"READY\n";
 const SNAPSHOT_END: &[u8] = b"CRASH-PUBLISH-SNAPSHOT-END\n";
 const PURE_ROOT: &str = "pure-w1g-post-crash/pure-history/root";
@@ -182,7 +182,12 @@ fn spawn(role: &str, packet: &[u8], state: &Path) -> Child {
     child
 }
 
-fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i32 {
+fn kill_at_ready(
+    mut child: Child,
+    ready_timeout: Duration,
+    context: &str,
+    max_batch_delete_parts: u64,
+) -> i32 {
     let (tx, rx) = mpsc::channel();
     let pipe = child.stdout.take().unwrap();
     let reader = thread::spawn(move || -> io::Result<()> {
@@ -223,7 +228,7 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
         ready.is_ok() && status_before_kill.is_none() && kill.is_ok(),
         "publisher {context}: readiness={ready:?}, snapshot={snapshot:?}, status_before_kill={status_before_kill:?}, kill={kill:?}, final_status={exited:?}, deadline={ready_timeout:?}"
     );
-    assert_crash_publish_snapshot(&snapshot, context);
+    assert_crash_publish_snapshot(&snapshot, context, max_batch_delete_parts);
     assert!(
         rx.try_recv().is_err(),
         "publisher emitted output after READY"
@@ -233,8 +238,8 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
     -signal
 }
 
-fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
-    const COUNTERS: [&str; 12] = [
+fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_delete_parts: u64) {
+    const COUNTERS: [&str; 14] = [
         "attempts",
         "request_body_declared_bytes",
         "status_2xx",
@@ -247,6 +252,8 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
         "response_body_errors",
         "response_body_incomplete",
         "response_length_unknown",
+        "blob_batch_requests",
+        "blob_batch_delete_parts",
     ];
     assert_eq!(
         lines.len(),
@@ -303,6 +310,18 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
     }
     assert!(totals["attempts"] > 0, "publisher {context}: no attempts");
     assert!(
+        totals["blob_batch_requests"] <= totals["attempts"],
+        "publisher {context}: Blob Batch requests exceed HTTP attempts"
+    );
+    assert!(
+        totals["blob_batch_delete_parts"] <= totals["blob_batch_requests"] * 256,
+        "publisher {context}: Blob Batch exceeds the service's 256-part limit"
+    );
+    assert!(
+        totals["blob_batch_delete_parts"] <= max_batch_delete_parts,
+        "publisher {context}: Blob Batch part allotment exceeded"
+    );
+    assert!(
         totals["status_2xx"] > 0,
         "publisher {context}: no HTTP status"
     );
@@ -343,8 +362,9 @@ fn readiness_failure_reports_unexpected_child_output() {
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    let panic = std::panic::catch_unwind(|| kill_at_ready(child, Duration::from_secs(2), "test"))
-        .expect_err("unexpected output must fail readiness");
+    let panic =
+        std::panic::catch_unwind(|| kill_at_ready(child, Duration::from_secs(2), "test", 1_024))
+            .expect_err("unexpected output must fail readiness");
     let message = panic
         .downcast_ref::<String>()
         .expect("readiness diagnostic");
@@ -527,6 +547,7 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
         spawn("publish", &original, &state),
         Duration::from_secs(15),
         "pure",
+        grant["crash"]["publish"]["attempts"].as_u64().unwrap(),
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3, true);
@@ -606,6 +627,7 @@ fn exercise_hybrid(point: HybridPoint) {
         spawn("publish", &publish, &state),
         Duration::from_secs(15),
         point_name(point),
+        grant["crash"]["publish"]["attempts"].as_u64().unwrap(),
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4, true);
@@ -657,6 +679,7 @@ fn admitted_synthetic_replay_resumes_after_real_sigkill() {
         spawn("publish", &original, &state),
         Duration::from_secs(40),
         "synthetic",
+        grant["crash"]["publish"]["attempts"].as_u64().unwrap(),
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
     let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35, true);
