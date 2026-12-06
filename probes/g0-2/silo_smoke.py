@@ -22,6 +22,10 @@ PASSWORD = "rockstream-local-test-only"
 NAME = "rockstream-g0-2-" + uuid.uuid4().hex[:12]
 PORT = 19020
 BASE = f"http://127.0.0.1:{PORT}/g0-probe"
+BLOB_BATCH_COUNTERS = (
+    "blob_batch_requests", "blob_batch_delete_parts", "blob_batch_response_parts_validated",
+    "blob_batch_response_2xx_parts_validated", "blob_batch_response_validation_errors",
+)
 
 
 def silo_environment():
@@ -228,11 +232,8 @@ def validate_serialized(result):
                 for name, line in zip(classes, lines[9:])}
         if any(sum(row[name] for name in response_counts) != row["attempts"] for row in http.values()):
             raise ValueError("HTTP requests and outcomes differ")
-        if any(row["blob_batch_response_validation_errors"]
-               or row["blob_batch_response_2xx_parts_validated"] > row["blob_batch_response_parts_validated"]
-               or row["blob_batch_response_parts_validated"] > row["blob_batch_delete_parts"]
-               for row in http.values()):
-            raise ValueError("invalid or failed Blob Batch response evidence")
+        if any(row[field] for row in http.values() for field in BLOB_BATCH_COUNTERS):
+            raise ValueError("unexpected Blob Batch activity in serialized CAS workload")
         if any(row["response_body_errors"] or row["response_body_incomplete"] for row in http.values()):
             raise ValueError("HTTP response body did not settle")
         puts, reads = http["put"], http["get"]
@@ -411,10 +412,8 @@ def validate_paired_http(lines, kind, phases, required_class):
         counters = {key: unsigned_counter(fields[key]) for key in keys[3:]}
         if counters["response_body_errors"] or counters["response_body_incomplete"]:
             raise ValueError("HTTP response body did not settle")
-        if (counters["blob_batch_response_validation_errors"]
-                or counters["blob_batch_response_2xx_parts_validated"] > counters["blob_batch_response_parts_validated"]
-                or counters["blob_batch_response_parts_validated"] > counters["blob_batch_delete_parts"]):
-            raise ValueError("invalid or failed Blob Batch response evidence")
+        if any(counters[field] for field in BLOB_BATCH_COUNTERS):
+            raise ValueError("unexpected Blob Batch activity in paired Silo workload")
         if cls == required_class and counters["attempts"] == 0:
             raise ValueError("required HTTP activity missing from phase")
         if cls == required_class == "put":

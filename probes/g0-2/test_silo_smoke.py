@@ -72,6 +72,12 @@ class SerializedEvidenceTests(unittest.TestCase):
             altered[index] = altered[index].replace(prior, changed)
             with self.subTest(changed=changed), self.assertRaises(AssertionError):
                 validate_serialized(self.result(altered))
+        misattributed = list(lines)
+        for field in ("blob_batch_requests", "blob_batch_delete_parts",
+                      "blob_batch_response_parts_validated", "blob_batch_response_2xx_parts_validated"):
+            misattributed[12] = misattributed[12].replace(f"{field}=0", f"{field}=1")
+        with self.assertRaises(AssertionError):
+            validate_serialized(self.result(misattributed))
         for result in (self.result(lines + [lines[-1]]), self.result(lines, returncode=1)):
             with self.subTest(result=result.returncode), self.assertRaises(AssertionError):
                 validate_serialized(result)
@@ -373,6 +379,12 @@ class PairedWriteTests(unittest.TestCase):
                      "history")
         with self.assertRaises(AssertionError):
             validate(good, returncode=1)
+        misattributed = good.splitlines(keepends=True)
+        for field in (b"blob_batch_requests", b"blob_batch_delete_parts",
+                      b"blob_batch_response_parts_validated", b"blob_batch_response_2xx_parts_validated"):
+            misattributed[4] = misattributed[4].replace(field + b"=0", field + b"=1")
+        with self.assertRaises(AssertionError):
+            validate(b"".join(misattributed))
         for bad in (
             good.replace(b"published=32", b"published=31"),
             good.replace(b"retained=32", b"retained=31"),
@@ -391,12 +403,6 @@ class PairedWriteTests(unittest.TestCase):
                 .replace(b"request_body_declared_bytes=1099", b"request_body_declared_bytes=32"),
             good.replace(b"phase=write", b"phase=read", 1),
             good.replace(b"class=get", b"class=head"),
-            good.replace(b"blob_batch_response_2xx_parts_validated=0",
-                         b"blob_batch_response_2xx_parts_validated=1"),
-            good.replace(b"blob_batch_response_parts_validated=0",
-                         b"blob_batch_response_parts_validated=1"),
-            good.replace(b"blob_batch_response_validation_errors=0",
-                         b"blob_batch_response_validation_errors=1"),
             good + header,
             good + records[0],
             good.removesuffix(records[-1]),

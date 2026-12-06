@@ -35,6 +35,25 @@ const PURE_ROOT: &str = "pure-w1g-post-crash/pure-history/root";
 const HYBRID_ROOT: &str = "hybrid-w1g-crash/root";
 const PURE_RECOVERED: &[u8] = b"PURE-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
 const HYBRID_RECOVERED: &[u8] = b"HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4\n";
+const CRASH_COUNTERS: [&str; 17] = [
+    "attempts",
+    "request_body_declared_bytes",
+    "status_2xx",
+    "status_4xx",
+    "status_5xx",
+    "status_other",
+    "transport_errors",
+    "response_content_length_advertised_bytes",
+    "response_body_consumed_bytes",
+    "response_body_errors",
+    "response_body_incomplete",
+    "response_length_unknown",
+    "blob_batch_requests",
+    "blob_batch_delete_parts",
+    "blob_batch_response_parts_validated",
+    "blob_batch_response_2xx_parts_validated",
+    "blob_batch_response_validation_errors",
+];
 
 fn point_name(point: HybridPoint) -> &'static str {
     match point {
@@ -239,25 +258,6 @@ fn kill_at_ready(
 }
 
 fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_delete_parts: u64) {
-    const COUNTERS: [&str; 17] = [
-        "attempts",
-        "request_body_declared_bytes",
-        "status_2xx",
-        "status_4xx",
-        "status_5xx",
-        "status_other",
-        "transport_errors",
-        "response_content_length_advertised_bytes",
-        "response_body_consumed_bytes",
-        "response_body_errors",
-        "response_body_incomplete",
-        "response_length_unknown",
-        "blob_batch_requests",
-        "blob_batch_delete_parts",
-        "blob_batch_response_parts_validated",
-        "blob_batch_response_2xx_parts_validated",
-        "blob_batch_response_validation_errors",
-    ];
     assert_eq!(
         lines.len(),
         http_metrics::CLASS_NAMES.len() + 2,
@@ -299,8 +299,8 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_del
                 .unwrap_or_else(|_| panic!("publisher {context}: nonnumeric counter {word:?}"));
             assert!(fields.insert(name.to_owned(), value).is_none());
         }
-        assert_eq!(fields.len(), COUNTERS.len(), "publisher {context}");
-        for counter in COUNTERS {
+        assert_eq!(fields.len(), CRASH_COUNTERS.len(), "publisher {context}");
+        for counter in CRASH_COUNTERS {
             assert!(
                 fields.contains_key(counter),
                 "publisher {context}: {counter}"
@@ -309,6 +309,34 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_del
             *total = total
                 .checked_add(fields[counter])
                 .expect("counter sum overflow");
+        }
+        let requests = fields["blob_batch_requests"];
+        let parts = fields["blob_batch_delete_parts"];
+        let validated = fields["blob_batch_response_parts_validated"];
+        let successful = fields["blob_batch_response_2xx_parts_validated"];
+        assert!(
+            requests <= fields["attempts"],
+            "publisher {context}: Blob Batch requests exceed class attempts"
+        );
+        assert!(
+            parts <= requests.checked_mul(256).expect("part limit overflow"),
+            "publisher {context}: Blob Batch exceeds the service's 256-part limit"
+        );
+        assert!(
+            successful <= validated && validated <= parts,
+            "publisher {context}: Blob Batch response counters are inconsistent"
+        );
+        assert_eq!(
+            fields["blob_batch_response_validation_errors"], 0,
+            "publisher {context}: Blob Batch response validation failed"
+        );
+        if expected_class != "other" {
+            assert!(
+                CRASH_COUNTERS[12..]
+                    .iter()
+                    .all(|counter| fields[*counter] == 0),
+                "publisher {context}: Blob Batch counters reported outside class=other"
+            );
         }
     }
     assert!(totals["attempts"] > 0, "publisher {context}: no attempts");
@@ -356,6 +384,94 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_del
         totals["response_body_consumed_bytes"] <= 512 * 64 * 1024,
         "publisher {context}: response body cap"
     );
+}
+
+#[test]
+fn crash_snapshot_requires_coherent_blob_batch_response_counters() {
+    fn fixture() -> Vec<Vec<u8>> {
+        let mut lines = vec![b"CRASH-PUBLISH-SNAPSHOT outcome=complete scope=connector_dispatch sealed=true in_flight=0 quiescence=pass classes=9\n".to_vec()];
+        for class in http_metrics::CLASS_NAMES {
+            let mut fields = CRASH_COUNTERS
+                .iter()
+                .map(|counter| ((*counter).to_owned(), 0))
+                .collect::<BTreeMap<_, _>>();
+            if class == "other" {
+                fields.insert("attempts".to_owned(), 1);
+                fields.insert("request_body_declared_bytes".to_owned(), 2);
+                fields.insert("status_2xx".to_owned(), 1);
+                fields.insert("response_body_consumed_bytes".to_owned(), 2);
+                fields.insert("blob_batch_requests".to_owned(), 1);
+                fields.insert("blob_batch_delete_parts".to_owned(), 2);
+                fields.insert("blob_batch_response_parts_validated".to_owned(), 2);
+                fields.insert("blob_batch_response_2xx_parts_validated".to_owned(), 2);
+            }
+            let counters = CRASH_COUNTERS
+                .iter()
+                .map(|counter| format!("{counter}={}", fields[*counter]))
+                .collect::<Vec<_>>()
+                .join(" ");
+            lines.push(format!("HTTP_CLASS class={class} {counters}\n").into_bytes());
+        }
+        lines.push(SNAPSHOT_END.to_vec());
+        lines
+    }
+
+    let valid = fixture();
+    assert_crash_publish_snapshot(&valid, "valid batch fixture", 512);
+    for (field, value) in [
+        (
+            "blob_batch_response_2xx_parts_validated=2",
+            "blob_batch_response_2xx_parts_validated=3",
+        ),
+        (
+            "blob_batch_response_parts_validated=2",
+            "blob_batch_response_parts_validated=3",
+        ),
+        (
+            "blob_batch_response_validation_errors=0",
+            "blob_batch_response_validation_errors=1",
+        ),
+        ("blob_batch_requests=1", "blob_batch_requests=2"),
+        ("blob_batch_delete_parts=2", "blob_batch_delete_parts=257"),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[9] = String::from_utf8(invalid[9].clone())
+            .unwrap()
+            .replace(field, value)
+            .into_bytes();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_crash_publish_snapshot(&invalid, "invalid batch fixture", 512)
+        }))
+        .is_err());
+    }
+
+    let mut misattributed = valid;
+    let mut put = String::from_utf8(misattributed[4].clone()).unwrap();
+    put = put.replace("attempts=0", "attempts=1");
+    put = put.replace(
+        "request_body_declared_bytes=0",
+        "request_body_declared_bytes=1",
+    );
+    put = put.replace("status_2xx=0", "status_2xx=1");
+    put = put.replace(
+        "response_body_consumed_bytes=0",
+        "response_body_consumed_bytes=1",
+    );
+    put = put.replace("blob_batch_requests=0", "blob_batch_requests=1");
+    put = put.replace("blob_batch_delete_parts=0", "blob_batch_delete_parts=1");
+    put = put.replace(
+        "blob_batch_response_parts_validated=0",
+        "blob_batch_response_parts_validated=1",
+    );
+    put = put.replace(
+        "blob_batch_response_2xx_parts_validated=0",
+        "blob_batch_response_2xx_parts_validated=1",
+    );
+    misattributed[4] = put.into_bytes();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        assert_crash_publish_snapshot(&misattributed, "misattributed batch fixture", 512)
+    }))
+    .is_err());
 }
 
 #[test]
