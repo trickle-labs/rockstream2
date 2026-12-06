@@ -860,7 +860,7 @@ impl Worker {
             || !sha256(&grant.sas_sha256)
             || !sha256(&grant.preflight_sha256)
             || expires <= started
-            || expires > started + Duration::seconds(120)
+            || expires > started + Duration::seconds(150)
         {
             return Err(refused());
         }
@@ -2415,7 +2415,7 @@ pub(crate) mod tests {
             ("expires_unix", json!(fixture.started.unix_timestamp())),
             (
                 "expires_unix",
-                json!(fixture.started.unix_timestamp() + 121),
+                json!(fixture.started.unix_timestamp() + 151),
             ),
             ("journal_directory", json!(fixture.directory)),
             ("unknown", json!(true)),
@@ -2462,6 +2462,15 @@ pub(crate) mod tests {
         fixture.json(&ticket_name, &ticket);
         assert!(fixture.consume(&grant).is_err());
         fixture.unclaimed();
+    }
+
+    #[test]
+    fn accepts_grant_expiring_at_150_seconds() {
+        let fixture = Fixture::new();
+        let mut grant = fixture.install(200);
+        grant["expires_unix"] = json!(fixture.started.unix_timestamp() + 150);
+        let bytes = fixture.json(&format!("grant-{WORKER}.json"), &grant);
+        assert!(Worker::consume(&bytes[..], || fixture.started, Workload::Metadata).is_ok());
     }
 
     #[test]
