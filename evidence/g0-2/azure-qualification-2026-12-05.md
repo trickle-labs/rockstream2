@@ -1084,9 +1084,10 @@ counter mismatches as observed evidence. Likewise, the history-run
 worker-observed-totals complete flag is only a cap check, not complete
 request-outcome accounting.
 
-### Layout decision at the initial 2026-12-06 review
+### Layout decision
 
-No layout satisfies the frozen G2 acceptance criteria. The history reader
+At the initial 2026-12-06 review, no layout satisfied the frozen G2 acceptance
+criteria. The history reader
 failed; the 7b hybrid evidence is an incomplete cross-run observation; the
 six crash phases missed their minimum attempt counts. Older provider, capacity,
 synthetic and cold-recovery passes remain scoped to their own candidates and
