@@ -835,12 +835,17 @@ each met its request-body-byte minimum. Their status remains
 | Hybrid after CAS | `5760edbc-ebeb-4456-b6e4-550378507f1f` | 184 / 3,349 / 20,249 | 306 / 14,840 / 115,085 | 216 / 320 |
 | Hybrid mid-apply | `98458755-101d-44b1-a9e6-fa6f4cb2935d` | 189 / 3,818 / 20,249 | 315 / 16,318 / 120,880 | 220 / 332 |
 
-The source now enforces each case's publish and recovery quota floors before
-claiming a worker grant. Local tests reject a one-below attempt or byte quota
-for each pure and hybrid phase and accept the exact floors. This resolves the
-review finding in admission validation; it does not make the measured b66 runs
-meet those minima. The criteria and evidence were not rewritten to turn them
-green.
+The source rejects grants whose case-specific publish or recovery quota is
+below the frozen values. Tests reject one-below and accept exact-floor quotas;
+this proves admission behavior, not a minimum number of requests the workload
+will dispatch. An independent source review found no deterministic derivation
+from the pinned workload and connector path for the receipt-derived attempt
+values. The semantic operation sequence does not fix SlateDB's runtime HTTP
+request count. Connector snapshots count dispatches and were sealed before
+READY; they are not wire-level or billing counts. Keep the attempt thresholds
+and all six observed misses unchanged. The failure cause is unknown; do not
+attribute it to undercounting or repeat the crash cases merely to try to clear
+the threshold.
 
 A separately frozen follow-up on `cdbdeae61582419c6dedecc28ae308229a3c0dba`
 ran as `97b66c20-d8f9-48c0-8ba5-86fb80c533a4`. The writer passed its 32-update
@@ -859,8 +864,9 @@ this run. It does not identify the cause of the 4xx or change the earlier
 Cleanup for `97b66c20` conditionally deleted 100 current objects and an
 independent exact-prefix listing verified zero current objects. The scoped
 version inventory contained 192 rows: all had version IDs; 186 had known sizes
-totalling 33,468 bytes and six sizes were unknown. Azure returned no deleted
-state for any row; no version or delete marker was deleted. The worker's
+totalling 33,468 bytes and six sizes were unknown. The `deleted` state is
+unknown for all 192 rows. Cleanup issued no version-specific deletes; no
+versions or delete markers were intentionally removed. The worker's
 provider-transaction upper bound was 920 (895 HTTP attempts plus 25 Blob
 Batch parts), estimated at USD $0.010718 using the frozen highest regional
 rate. The 100 deletes and four inventory calls add a one-command-per-request

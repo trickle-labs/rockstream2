@@ -932,6 +932,43 @@ mod tests {
         assert_eq!(metrics.provider_errors.lock().unwrap().len(), 16);
     }
 
+    #[tokio::test]
+    async fn counting_service_records_sanitized_get_provider_error() {
+        #[derive(Debug)]
+        struct Forbidden;
+
+        #[async_trait]
+        impl HttpService for Forbidden {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                let mut response = HttpResponse::new(Vec::<u8>::new().into());
+                *response.status_mut() = 403_u16.try_into().unwrap();
+                response
+                    .headers_mut()
+                    .insert("x-ms-error-code", "AuthorizationFailure".parse().unwrap());
+                Ok(response)
+            }
+        }
+
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(Forbidden),
+            metrics: metrics.clone(),
+        };
+        let target = "https://example.invalid/container/private-root?sig=do-not-log";
+        drop(service.call(request("GET", target)).await.unwrap());
+
+        let errors = metrics.provider_errors.lock().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(
+            errors[0],
+            format!(
+                "HTTP_PROVIDER_ERROR method=GET path_sha256={:x} status=403 azure_error_code=AuthorizationFailure",
+                Sha256::digest(b"/container/private-root")
+            )
+        );
+        assert!(!errors[0].contains("private-root") && !errors[0].contains("do-not-log"));
+    }
+
     fn batch_request(content_id: &str) -> HttpRequest {
         let boundary = "batch_abcdefghijklmnopqrstuv";
         let target = "/container/run/object?sig=do-not-log";
