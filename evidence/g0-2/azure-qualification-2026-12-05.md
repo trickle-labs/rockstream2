@@ -135,14 +135,15 @@ visible cut 3, progressed to cut 4, and retained cut 4. Recovery reported no
 | Hybrid after CAS | `3cd7de60-221b-4c63-893e-e821c6281665` / `b0ea1677-1850-4353-ae9b-2afc59b7e80f` | 23.742 s | 301 attempts; 14,840 request-body bytes; 112,111 response bytes consumed | 58 conditional deletes; zero current blobs verified |
 | Hybrid mid-apply | `24a99eef-61d0-479b-bcce-64ad7589965c` / `6816a34b-81ad-4027-b413-b32ebda6fee5` | 24.989 s | 317 attempts; 16,318 request-body bytes; 127,231 response bytes consumed | 62 conditional deletes; zero current blobs verified |
 
-The writer journals recorded 13, 26 and 28 successful PUTs respectively (all
-201), with 1,330, 3,349 and 3,818 request-body bytes. They do not record
+The earlier writer journals recorded 13, 26 and 28 successful PUTs respectively
+(all 201), with 1,330, 3,349 and 3,818 request-body bytes. They do not record
 GET/HEAD attempts or response-body consumption. The worker-side dispatch and
 response caps were active, so the frozen ceilings were enforced, but actual
-publisher-wide attempt/body/response totals cannot be reconstructed after the
-SIGKILL. This is an evidence gap, not a cap overrun. The run coordinator and
-full private raw receipts remain outside the repository under the owner's
-private temporary directory. The controller was invoked once per case with:
+publisher-wide attempt/body/response totals cannot be reconstructed for those
+earlier SIGKILL runs. This is an evidence gap, not a cap overrun. The run
+coordinator and full private raw receipts remain outside the repository under
+the owner's private temporary directory. The controller was invoked once per
+case with:
 
 ```sh
 python3 -B /private/tmp/issue139-crash-runner.py pure
@@ -175,16 +176,32 @@ behavior for asynchronous copy. The real Azure nonempty synchronous copy
 control passed and copied 249 logical bytes in the recorded layout run; this
 only establishes that tested control's adapter path.
 
+The pinned `object_store 0.14.2` Blob Batch parser can treat absent or
+misidentified success parts as successful deletes. The probe now validates the
+outer 202 response, bounded complete multipart body, exact unique Content-ID
+coverage, and each subrequest status before replaying the unchanged response
+to the SDK for its existing per-path mapping. Local tests cover reordered
+parts, valid per-part failures, missing/duplicate/extra/out-of-range IDs,
+malformed/truncated/oversized responses, unknown-length capture, and
+redaction. The validator borrows inner target paths/queries only until
+dispatch and preallocates a checked 64 KiB capture buffer per response; for
+the pinned 20-batch concurrency this bounds retained capture storage to about
+1.25 MiB. Transport-owned response frames and allocator overhead are excluded
+and not bounded by that estimate. Publisher snapshots
+include validated/2xx/invalid part counts, and the crash receipt parser checks
+all three fields. This local evidence does not replace the separately frozen
+real-Azure retention comparison.
+
 The original layout, paired, cold and crash/reopen runs passed their frozen
-correctness criteria. The independent review found that the initial crash
-worker versions admitted any positive per-phase quota whose sum fit the
-overall ticket. The follow-up below adds case-specific per-phase floors and
-verifies publisher-wide snapshots in three separately identified crash runs.
-The original metadata run remains failed/inconclusive; a separate confirmation
-below passes the controlled response-loss and freshness checks without
-resolving the original request's commit outcome. At this point the initial
-serialized-capacity comparison was also failed/inconclusive; its later
-separately frozen current-candidate confirmation is recorded below.
+correctness criteria. A later freeze specified case-specific crash minimums.
+The 2026-12-06 publisher-accounting coordinator captured complete snapshots
+but did not enforce those minimums; its raw pass statuses are reclassified
+against the frozen criteria in the current-source crash section below. The
+original metadata run remains failed/inconclusive; its separate response-loss
+and freshness confirmation passes the controls without resolving the original
+request's commit outcome. The initial serialized-capacity comparison also
+remains failed/inconclusive; the later current-candidate confirmation is
+recorded below.
 
 ## Separately frozen follow-up (2026-12-05; before new blob writes)
 
@@ -247,8 +264,10 @@ uses fresh UUID prefixes and three separately scoped experiment types:
    bind the proof to the journal, and retain the existing fresh-reopen state
    assertions. Snapshot counters are sampled field-by-field and need not form
    a transactional equality; any discrepancy is recorded, not normalized.
-   The publisher quota floors will be raised from successful-PUT lower bounds
-   to the observed per-case total attempt/body values after the runs.
+   The later freeze set case-specific attempt/request-byte minima. A post-run
+   audit found that the coordinator did not enforce those minima; see the
+   current-source crash accounting section for the preserved run outcomes and
+   corrected qualification classification.
 
 The metadata and capacity cases use the existing 0.18.1 source, candidate and
 container-scoped HTTPS user-delegation SAS flow; each process receives a
@@ -680,22 +699,19 @@ Batch billing and request documentation](https://learn.microsoft.com/en-us/rest/
 also notes that each subrequest has its own response status, which is not
 separately counted by the outer HTTP metrics.
 
-One distinct retention confirmation remains authorized after the source-based
-diagnosis of the preserved `a7eb63e3-58a0-46a2-9038-f0ba6a482bc7` local SAS
-guard rejection and independent review in issue comment
-[#7449620075](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7449620075).
-Before that run and the three crash accounting confirmations, freeze the
-source/binary/coordinator fingerprints,
-identity/configuration/retention checks, new UUID prefixes, acceptance tests,
-the separate attempt and batch-part ceilings, body/response/deadline/copy
-limits, cleanup boundary, and cost budget in the issue. The intended remaining
-phase caps are 1,024 HTTP attempts and 1,024 batch delete parts per retention
-role, and 512 of each per crash publish or recovery phase. This preserves the
-frozen HTTP request ceilings; the cost upper bound counts both dimensions.
-The existing case-specific crash minimums remain 60/1330 publish and 156/3668
+The source-based diagnosis of the preserved
+`a7eb63e3-58a0-46a2-9038-f0ba6a482bc7` local SAS-guard rejection is recorded in
+issue comment [#7449620075](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7449620075).
+The later freeze authorized retention run `2ccb8bf2-6177-457e-9134-af87f05a1f9b`
+and three crash-accounting confirmations. The retention result is preserved
+as inconclusive above. The crash-phase upper caps were 512 HTTP attempts and
+512 Blob Batch parts, each, with 512 KiB request bodies and 64 KiB per
+response. The case-specific crash minima were 60/1330 publish and 156/3668
 recovery for pure, 216/3349 and 320/14840 for after-CAS, and 220/3818 and
-332/16318 for mid-apply (attempts/request-body bytes). Exact-floor admission
-tests pass; historical receipts do not justify changing those values.
+332/16318 for mid-apply (attempts/request-body bytes). A later source review
+found the coordinator enforced only upper bounds and its self-test did not
+exercise these minima. The minima remain the frozen criteria; the crash
+results below are reclassified against them.
 
 For the outstanding retention confirmation and three crash cases, the maximum
 worker transaction count is 12,288 (6,144 outer requests plus 6,144 batch
@@ -705,5 +721,81 @@ at USD $0.0716. The previous USD $7.50 campaign estimate therefore reforecasts
 to USD $7.58, below ADR 0015's USD $20 reforecast marker and USD $25 estimated
 limit. This is an estimate, not a bill or hard cap; CLI/ARM requests, internal
 pagination, retained-version uncertainty and actual billing remain unobserved.
-No Azure data-plane write has been made from this corrected candidate, and no
-layout is selected by these local accounting changes.
+At the time of the freeze no Azure data-plane write had been made from this
+candidate; the three crash confirmations below followed it. No layout is
+selected by the accounting changes alone.
+
+### Current-source publisher-wide crash confirmations (2026-12-06)
+
+The three separately frozen confirmations in issue comment
+[#7452342513](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7452342513)
+ran sequentially on commit `323ec4ea0b1fad00146e2e196be55cde14bde2ed`,
+source manifest
+`f1231e3e4d7fa25eadc2d3c4b85dfbb76359c025db3059ddf1e3290dc513a8a8`, release
+worker `b98e4e7efb7c6a3520a8a11733f00c97aa02683f3c437e2483b3867cae79ea16`,
+and crash coordinator
+`0a6e9c70e71d03d31015b4dbcc19ef0ad705ddc918aa877ef7e50b148b2c4859`. Each
+publisher emitted the complete nine-class snapshot and exact `READY`, remained
+alive, and was terminated by SIGKILL (signal 9). Each fresh recovery worker
+passed `visible=3 progressed=4 retained=4`; no double-apply, 5xx, transport
+error, response-body error/incomplete body or logical copy was observed. The
+coordinator recorded `status=passed` for each raw run, but a post-run comparison
+against the freeze found every case below its minimum attempt count. These runs
+therefore receive no crash qualification credit; the raw coordinator status
+and measured accounting remain preserved here and in the private receipts.
+The runner verified the source manifest and binary before each launch. An
+independent reviewer reproduced manifest `f1231e3e…` from the clean Git tree at
+commit `323ec4ea…` (26 Rust files); the retained release binary still matches
+its recorded SHA-256. The build itself was not reproduced.
+
+| Case / run | Publish attempts / request bytes / response bytes | Recovery attempts / request bytes / response bytes | Sampled max RSS, publish / recovery | Cleanup |
+| --- | --- | --- | --- | --- |
+| Pure exact-parent `e7a3f8e2-f213-4b81-b286-31271a5e0f07` | 58 / 1,330 / 6,732 | 147 / 3,668 / 59,175 | 21,632 / 23,408 KiB | 26 conditional deletes; zero current blobs verified |
+| Hybrid after-CAS `17714571-cb9f-413b-936c-9e5371df6c11` | 182 / 3,349 / 20,249 | 302 / 14,840 / 113,233 | 22,672 / 23,168 KiB | 58 conditional deletes; zero current blobs verified |
+| Hybrid mid-apply `b4c1b985-cca5-4d46-be1d-cf9478f08291` | 187 / 3,818 / 20,249 | 314 / 16,318 / 120,158 | 22,768 / 23,360 KiB | 62 conditional deletes; zero current blobs verified |
+
+Against the frozen minimums, pure publish/recovery were 58/60 and 147/156
+attempts; after-CAS were 182/216 and 302/320; mid-apply were 187/220 and
+314/332. Every phase met its frozen request-body byte minimum, but every phase
+missed its attempt minimum. The coordinator lacked this admission check, so
+its raw `passed` status is retained as an execution result only. The corrected
+private coordinator now checks per-case attempts and request bytes and its
+self-test accepts exact floors and rejects one-below floors for every phase.
+The audit is recorded in issue comment
+[#7453814521](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7453814521).
+These three run IDs remain immutable under that no-retry freeze. Any later
+confirmatory crash attempt must use fresh IDs and a separate pre-write freeze.
+
+The writer mutation journals were complete with matched dispatch/outcome pairs
+(13, 26 and 28); recovery journals were complete (16, 36 and 38). No Blob
+Batch requests or parts were observed. The 512-attempt, 512-KiB request-body,
+64-KiB-per-response phase ceilings remained in force; hybrid recovery copy was
+capped at 4 MiB per case. Publisher RSS sampling was at most 500 ms and
+recovery sampling was 250 ms. These sampled maxima are not guaranteed process
+peaks; CPU and temporary-disk usage were not measured.
+
+Across the six publisher/recovery phases, observed totals were 1,190 attempts,
+43,323 declared request-body bytes and 339,796 consumed response-body bytes.
+The connector observed 34,587 advertised response bytes and 862 responses
+without an advertised length; all bodies were complete and consumed within
+the configured per-attempt cap. Status totals were 422 2xx and 768 4xx, with
+zero 5xx, other statuses or transport errors. The raw snapshots retain the
+per-class counters and are not normalized into transactional counters.
+
+The scoped version receipts contain 157 retained versions totaling 43,323
+known bytes; all version IDs and sizes were present, while current/delete
+state remains unknown. The runs did not delete versions or delete markers.
+Worker request-cost estimate is USD $0.0138635 at the previously recorded
+highest regional rate. The 146 conditional deletes, nine current listings and
+three version listings give a USD $0.0018407 one-request-per-command CLI
+proxy; Azure CLI pagination and internal requests are not observed. The
+known retained bytes estimate to about USD $0.0000037 for one month of storage
+and replication. No invoice or billing endpoint was queried. The frozen
+campaign estimate remains USD $7.58, below ADR 0015's USD $20 reforecast
+marker and USD $25 estimated limit; these figures are estimates, not a bill
+or hard cap.
+
+The sanitized [current-source crash receipts](azure-crash-accounting-receipts-2026-12-06.json)
+preserve per-phase classes, caps, sampled resources, journal/proof digests,
+cleanup verification and cost estimates. The earlier crash cases and the
+inconclusive telemetry attempt remain unchanged.

@@ -355,7 +355,7 @@ fn blob_batch_is_run_scoped(
             return false;
         };
         parsed_query(&nested, token).is_some_and(|operation| operation.is_empty())
-            && nested.query() == Some(query.as_str())
+            && nested.query() == Some(query)
     })
 }
 impl fmt::Debug for SasService {

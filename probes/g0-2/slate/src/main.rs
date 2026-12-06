@@ -63,9 +63,11 @@ fn crash_snapshot_complete(
 ) -> bool {
     quiescence_passed
         && in_flight == 0
-        && snapshots
-            .iter()
-            .all(|row| row.response_body_errors == 0 && row.response_body_incomplete == 0)
+        && snapshots.iter().all(|row| {
+            row.response_body_errors == 0
+                && row.response_body_incomplete == 0
+                && row.blob_batch_response_validation_errors == 0
+        })
 }
 
 async fn write_crash_publish_snapshot(
@@ -297,11 +299,14 @@ fn store_from_env_with_journal(
             } else {
                 counted
             };
-            let guarded = mutation_journal::JournalConnector {
-                inner: dispatch,
-                journal,
-                // The journal ignores SAS authentication keys but keeps operation queries ambiguous.
-                force_ambiguous: false,
+            let guarded = http_metrics::BatchResponseValidationConnector {
+                inner: Arc::new(mutation_journal::JournalConnector {
+                    inner: dispatch,
+                    journal,
+                    // The journal ignores SAS authentication keys but keeps operation queries ambiguous.
+                    force_ambiguous: false,
+                }),
+                metrics: metrics.clone(),
             };
             let copy_config = match admitted_copy {
                 Some(copy) => Some((
@@ -978,6 +983,10 @@ fn report_retention_http(
             http_metrics::format_class(class, difference)
         )?;
     }
+    let batch_response = after[8]
+        .checked_difference(before[8])
+        .ok_or("retention batch-response counter regressed")?;
+    writeln!(output, "RETENTION-BATCH-RESPONSE layout={layout} phase={phase} response_parts_validated={} response_2xx_parts_validated={} validation_errors={}", batch_response.blob_batch_response_parts_validated, batch_response.blob_batch_response_2xx_parts_validated, batch_response.blob_batch_response_validation_errors)?;
     Ok(())
 }
 
@@ -1571,6 +1580,9 @@ mod tests {
         assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
         snapshots[0].response_body_errors = 0;
         snapshots[0].response_body_incomplete = 1;
+        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
+        snapshots[0].response_body_incomplete = 0;
+        snapshots[8].blob_batch_response_validation_errors = 1;
         assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
         assert!(!super::crash_snapshot_complete(false, 0, &snapshots));
     }

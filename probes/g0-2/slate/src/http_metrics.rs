@@ -2,10 +2,11 @@
 
 use async_trait::async_trait;
 use http_body::{Body, Frame, SizeHint};
+use http_body_util::BodyExt;
 use slatedb::object_store::{
     client::{
-        ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse,
-        HttpResponseBody, HttpService,
+        ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
+        HttpResponse, HttpResponseBody, HttpService,
     },
     signer::Url,
     Result,
@@ -67,7 +68,7 @@ impl LayoutCounters {
         }
     }
 
-    fn blob_batch_scope(&self, targets: &[(String, String)]) -> usize {
+    fn blob_batch_scope(&self, targets: &[(&str, &str)]) -> usize {
         let prefix = format!("/{}/", self.container);
         let mut scopes = targets.iter().map(|(path, _)| {
             path.strip_prefix(&prefix)
@@ -135,6 +136,9 @@ struct ClassCounters {
     response_length_unknown: AtomicU64,
     blob_batch_requests: AtomicU64,
     blob_batch_delete_parts: AtomicU64,
+    blob_batch_response_parts_validated: AtomicU64,
+    blob_batch_response_2xx_parts_validated: AtomicU64,
+    blob_batch_response_validation_errors: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,6 +157,9 @@ pub struct ClassSnapshot {
     pub response_length_unknown: u64,
     pub blob_batch_requests: u64,
     pub blob_batch_delete_parts: u64,
+    pub blob_batch_response_parts_validated: u64,
+    pub blob_batch_response_2xx_parts_validated: u64,
+    pub blob_batch_response_validation_errors: u64,
 }
 
 impl ClassSnapshot {
@@ -186,6 +193,17 @@ impl ClassSnapshot {
             blob_batch_delete_parts: self
                 .blob_batch_delete_parts
                 .checked_sub(before.blob_batch_delete_parts)?,
+            blob_batch_response_parts_validated: self
+                .blob_batch_response_parts_validated
+                .checked_sub(before.blob_batch_response_parts_validated)?,
+            blob_batch_response_2xx_parts_validated: self
+                .blob_batch_response_2xx_parts_validated
+                .checked_sub(
+                before.blob_batch_response_2xx_parts_validated,
+            )?,
+            blob_batch_response_validation_errors: self
+                .blob_batch_response_validation_errors
+                .checked_sub(before.blob_batch_response_validation_errors)?,
         })
     }
 }
@@ -207,6 +225,15 @@ impl ClassCounters {
             response_length_unknown: self.response_length_unknown.load(Ordering::Relaxed),
             blob_batch_requests: self.blob_batch_requests.load(Ordering::Relaxed),
             blob_batch_delete_parts: self.blob_batch_delete_parts.load(Ordering::Relaxed),
+            blob_batch_response_parts_validated: self
+                .blob_batch_response_parts_validated
+                .load(Ordering::Relaxed),
+            blob_batch_response_2xx_parts_validated: self
+                .blob_batch_response_2xx_parts_validated
+                .load(Ordering::Relaxed),
+            blob_batch_response_validation_errors: self
+                .blob_batch_response_validation_errors
+                .load(Ordering::Relaxed),
         }
     }
 }
@@ -417,11 +444,13 @@ impl HttpMetrics {
 }
 
 pub(crate) fn format_class(name: &str, metrics: ClassSnapshot) -> String {
-    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_body_incomplete={} response_length_unknown={} blob_batch_requests={} blob_batch_delete_parts={}",
+    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_body_incomplete={} response_length_unknown={} blob_batch_requests={} blob_batch_delete_parts={} blob_batch_response_parts_validated={} blob_batch_response_2xx_parts_validated={} blob_batch_response_validation_errors={}",
         metrics.attempts, metrics.request_bytes, metrics.responses_2xx, metrics.responses_4xx,
         metrics.responses_5xx, metrics.responses_other, metrics.transport_errors,
         metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_body_incomplete, metrics.response_length_unknown,
-        metrics.blob_batch_requests, metrics.blob_batch_delete_parts)
+        metrics.blob_batch_requests, metrics.blob_batch_delete_parts,
+        metrics.blob_batch_response_parts_validated, metrics.blob_batch_response_2xx_parts_validated,
+        metrics.blob_batch_response_validation_errors)
 }
 
 #[derive(Debug)]
@@ -436,6 +465,137 @@ impl HttpConnector for CountingConnector {
             inner: self.inner.connect(options)?,
             metrics: self.metrics.clone(),
         }))
+    }
+}
+
+#[derive(Debug)]
+pub struct BatchResponseValidationConnector {
+    pub inner: Arc<dyn HttpConnector>,
+    pub metrics: Arc<HttpMetrics>,
+}
+
+impl HttpConnector for BatchResponseValidationConnector {
+    fn connect(&self, options: &ClientOptions) -> Result<HttpClient> {
+        Ok(HttpClient::new(BatchResponseValidationService {
+            inner: self.inner.connect(options)?,
+            metrics: self.metrics.clone(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct BatchResponseValidationService {
+    inner: HttpClient,
+    metrics: Arc<HttpMetrics>,
+}
+
+impl BatchResponseValidationService {
+    fn record_response_validation(
+        &self,
+        scope: Option<usize>,
+        result: Option<crate::blob_batch::DeleteResponseSummary>,
+    ) {
+        for counters in self.metrics.counters(8, scope) {
+            match result {
+                Some(result) => {
+                    add(
+                        &counters.blob_batch_response_parts_validated,
+                        result.parts as u64,
+                    );
+                    add(
+                        &counters.blob_batch_response_2xx_parts_validated,
+                        result.successful_parts as u64,
+                    );
+                }
+                None => add(&counters.blob_batch_response_validation_errors, 1),
+            }
+        }
+    }
+}
+
+fn invalid_batch_response() -> HttpError {
+    HttpError::new(
+        HttpErrorKind::Decode,
+        std::io::Error::other("invalid Azure Blob Batch response"),
+    )
+}
+
+#[async_trait]
+impl HttpService for BatchResponseValidationService {
+    async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        if !crate::blob_batch::is_delete_candidate(&request) {
+            return self.inner.execute(request).await;
+        }
+        let targets =
+            crate::blob_batch::delete_targets(&request).ok_or_else(invalid_batch_response)?;
+        let expected_parts = targets.len();
+        let scope = self
+            .metrics
+            .layout
+            .as_ref()
+            .map(|layout| layout.blob_batch_scope(&targets));
+        drop(targets);
+        self.metrics.in_flight.fetch_add(1, Ordering::SeqCst);
+        let _validation_guard = InFlightGuard(self.metrics.clone());
+        let response = self.inner.execute(request).await?;
+        let status = response.status().as_u16();
+        let advertised_length = response_length(&response);
+        let valid_length_header = response.headers().get_all("content-length").iter().count() <= 1
+            && (response.headers().get("content-length").is_none() || advertised_length.is_some());
+        let content_types = response.headers().get_all("content-type");
+        let content_type = (content_types.iter().count() == 1)
+            .then(|| content_types.iter().next())
+            .flatten()
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned);
+        let (parts, mut body) = response.into_parts();
+        // shortcut: object_store 0.14.2 buffers 20 batches; captures add at most 1.25 MiB, excluding transport-owned frames and allocator overhead; revisit if SDK concurrency or the cap changes.
+        let mut captured = Vec::new();
+        if let Err(error) = captured.try_reserve_exact(crate::blob_batch::MAX_BATCH_RESPONSE_BYTES)
+        {
+            self.record_response_validation(scope, None);
+            return Err(HttpError::new(HttpErrorKind::Unknown, error));
+        }
+        if captured.capacity() > crate::blob_batch::MAX_BATCH_RESPONSE_BYTES {
+            self.record_response_validation(scope, None);
+            return Err(invalid_batch_response());
+        }
+        while let Some(frame) = body.frame().await {
+            let frame = frame?;
+            let Some(data) = frame.data_ref() else {
+                self.record_response_validation(scope, None);
+                return Err(invalid_batch_response());
+            };
+            if captured
+                .len()
+                .checked_add(data.len())
+                .is_none_or(|length| length > crate::blob_batch::MAX_BATCH_RESPONSE_BYTES)
+            {
+                self.record_response_validation(scope, None);
+                return Err(invalid_batch_response());
+            }
+            captured.extend_from_slice(data);
+        }
+        if status != 202
+            || !valid_length_header
+            || advertised_length
+                .is_some_and(|length| usize::try_from(length).ok() != Some(captured.len()))
+        {
+            self.record_response_validation(scope, None);
+            return Err(invalid_batch_response());
+        }
+        let Some(summary) = crate::blob_batch::validate_delete_response(
+            status,
+            content_type.as_deref(),
+            &captured,
+            expected_parts,
+        ) else {
+            self.record_response_validation(scope, None);
+            return Err(invalid_batch_response());
+        };
+        self.record_response_validation(scope, Some(summary));
+        let body: HttpResponseBody = captured.into();
+        Ok(HttpResponse::from_parts(parts, body))
     }
 }
 
@@ -610,6 +770,7 @@ impl HttpService for CountingService {
         }
         add(&self.metrics.attempts, 1);
         add(&self.metrics.request_body_declared_bytes, body_bytes);
+        drop(batch_targets);
         let result = self.inner.execute(request).await;
         match &result {
             Ok(response) => {
@@ -694,6 +855,194 @@ mod tests {
         *request.method_mut() = method.parse().unwrap();
         *request.uri_mut() = uri.parse().unwrap();
         request
+    }
+
+    fn batch_request(content_id: &str) -> HttpRequest {
+        let boundary = "batch_abcdefghijklmnopqrstuv";
+        let target = "/container/run/object?sig=do-not-log";
+        let body = format!(
+            "--{boundary}\r\nContent-Type: application/http\r\nContent-Transfer-Encoding: binary\r\nContent-ID: 0\r\n\r\nDELETE {target} HTTP/1.1\r\nContent-Length: 0\r\nAuthorization: Bearer do-not-log\r\n\r\n\r\n--{boundary}--\r\n"
+        )
+        .replace("Content-ID: 0", &format!("Content-ID: {content_id}"));
+        let mut request = request(
+            "POST",
+            "https://example.invalid/container?restype=container&comp=batch",
+        );
+        *request.body_mut() = body.clone().into();
+        request.headers_mut().insert(
+            "content-type",
+            format!("multipart/mixed; boundary={boundary}")
+                .parse()
+                .unwrap(),
+        );
+        request
+            .headers_mut()
+            .insert("content-length", body.len().to_string().parse().unwrap());
+        request
+    }
+
+    fn batch_response(include_id: bool) -> Vec<u8> {
+        let id = if include_id { "Content-ID: 0\r\n" } else { "" };
+        format!(
+            "--batchresponse_test\r\nContent-Type: application/http\r\n{id}\r\nHTTP/1.1 202 Accepted\r\n\r\n--batchresponse_test--\r\n"
+        )
+        .into_bytes()
+    }
+
+    #[derive(Debug)]
+    struct BatchResponseConnector {
+        body: Arc<Vec<u8>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl HttpConnector for BatchResponseConnector {
+        fn connect(&self, _: &ClientOptions) -> Result<HttpClient> {
+            Ok(HttpClient::new(BatchResponseService {
+                body: self.body.clone(),
+                calls: self.calls.clone(),
+            }))
+        }
+    }
+
+    #[derive(Debug)]
+    struct BatchResponseService {
+        body: Arc<Vec<u8>>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl HttpService for BatchResponseService {
+        async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            let mut response = HttpResponse::new(self.body.as_ref().clone().into());
+            *response.status_mut() = 202_u16.try_into().unwrap();
+            response.headers_mut().insert(
+                "content-type",
+                "multipart/mixed; boundary=batchresponse_test"
+                    .parse()
+                    .unwrap(),
+            );
+            Ok(response)
+        }
+    }
+
+    fn batch_client(
+        dir: &std::path::Path,
+        metrics: Arc<HttpMetrics>,
+        body: Vec<u8>,
+        calls: Arc<AtomicUsize>,
+    ) -> HttpClient {
+        use crate::mutation_journal::{JournalConnector, MutationJournal};
+        let journal = Arc::new(MutationJournal::create(dir, uuid::Uuid::new_v4()).unwrap());
+        let counted: Arc<dyn HttpConnector> = Arc::new(CountingConnector {
+            inner: Arc::new(BatchResponseConnector {
+                body: Arc::new(body),
+                calls,
+            }),
+            metrics: metrics.clone(),
+        });
+        let journaled: Arc<dyn HttpConnector> = Arc::new(JournalConnector {
+            inner: counted,
+            journal,
+            force_ambiguous: false,
+        });
+        BatchResponseValidationConnector {
+            inner: journaled,
+            metrics,
+        }
+        .connect(&ClientOptions::new())
+        .unwrap()
+    }
+
+    fn journal_text(dir: &std::path::Path) -> String {
+        let path = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+            .unwrap();
+        std::fs::read_to_string(path).unwrap()
+    }
+
+    fn private_temp_dir() -> std::path::PathBuf {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("g02-batch-validation-{}", uuid::Uuid::new_v4()));
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    async fn batch_validator_replays_valid_unknown_length_body_after_journaling_202() {
+        let dir = private_temp_dir();
+        let metrics = Arc::new(HttpMetrics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = batch_client(&dir, metrics.clone(), batch_response(true), calls.clone());
+        let response = client.execute(batch_request("0")).await.unwrap();
+        assert_eq!(response.status().as_u16(), 202);
+        assert_eq!(
+            response.into_body().bytes().await.unwrap().as_ref(),
+            batch_response(true)
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.class_snapshot()[8];
+        assert_eq!(snapshot.blob_batch_response_parts_validated, 1);
+        assert_eq!(snapshot.blob_batch_response_2xx_parts_validated, 1);
+        assert_eq!(snapshot.blob_batch_response_validation_errors, 0);
+        let report = format_class("other", snapshot);
+        assert!(report.contains("blob_batch_response_parts_validated=1"));
+        assert!(report.contains("blob_batch_response_2xx_parts_validated=1"));
+        assert!(report.contains("blob_batch_response_validation_errors=0"));
+        let journal = journal_text(&dir);
+        assert!(journal.contains("\"state\":\"ambiguous\",\"status\":202"));
+        assert!(!journal.contains("do-not-log") && !journal.contains("Bearer"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_validator_rejects_unknown_length_body_over_capture_cap() {
+        let dir = private_temp_dir();
+        let metrics = Arc::new(HttpMetrics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = batch_client(
+            &dir,
+            metrics.clone(),
+            vec![b'x'; crate::blob_batch::MAX_BATCH_RESPONSE_BYTES + 1],
+            calls.clone(),
+        );
+        assert!(client.execute(batch_request("0")).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.class_snapshot()[8];
+        assert_eq!(snapshot.response_length_unknown, 1);
+        assert_eq!(snapshot.blob_batch_response_parts_validated, 0);
+        assert_eq!(snapshot.blob_batch_response_validation_errors, 1);
+        let journal = journal_text(&dir);
+        assert!(journal.contains("\"state\":\"ambiguous\",\"status\":202"));
+        assert!(!journal.contains("do-not-log"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_validator_rejects_bad_request_before_dispatch_and_bad_response_after_202_journal(
+    ) {
+        let dir = private_temp_dir();
+        let metrics = Arc::new(HttpMetrics::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let client = batch_client(&dir, metrics.clone(), batch_response(false), calls.clone());
+        assert!(client.execute(batch_request("1")).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.class_snapshot()[8].attempts, 0);
+        assert!(!journal_text(&dir).contains("\"event\":\"dispatch\""));
+
+        assert!(client.execute(batch_request("0")).await.is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        let snapshot = metrics.class_snapshot()[8];
+        assert_eq!(snapshot.blob_batch_response_parts_validated, 0);
+        assert_eq!(snapshot.blob_batch_response_validation_errors, 1);
+        let journal = journal_text(&dir);
+        assert!(journal.contains("\"state\":\"ambiguous\",\"status\":202"));
+        assert!(!journal.contains("do-not-log") && !journal.contains("Bearer"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

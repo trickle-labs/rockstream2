@@ -115,13 +115,17 @@ async fn run() -> Result<()> {
         inner: transport,
         metrics: metrics.clone(),
     });
-    let connector = dispatch_cap::CappedConnector {
+    let capped: Arc<dyn HttpConnector> = Arc::new(dispatch_cap::CappedConnector {
         inner: counted,
         budget: Arc::new(dispatch_cap::DispatchBudget::new(
             MAX_ATTEMPTS,
             MAX_REQUEST_BODY_BYTES,
             MAX_RESPONSE_BYTES_PER_ATTEMPT,
         )),
+    });
+    let connector = http_metrics::BatchResponseValidationConnector {
+        inner: capped,
+        metrics: metrics.clone(),
     };
     let builder = MicrosoftAzureBuilder::new()
         .with_account(account)

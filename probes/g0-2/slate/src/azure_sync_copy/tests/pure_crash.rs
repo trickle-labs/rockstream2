@@ -239,7 +239,7 @@ fn kill_at_ready(
 }
 
 fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_delete_parts: u64) {
-    const COUNTERS: [&str; 14] = [
+    const COUNTERS: [&str; 17] = [
         "attempts",
         "request_body_declared_bytes",
         "status_2xx",
@@ -254,6 +254,9 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str, max_batch_del
         "response_length_unknown",
         "blob_batch_requests",
         "blob_batch_delete_parts",
+        "blob_batch_response_parts_validated",
+        "blob_batch_response_2xx_parts_validated",
+        "blob_batch_response_validation_errors",
     ];
     assert_eq!(
         lines.len(),

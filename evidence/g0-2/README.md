@@ -40,3 +40,5 @@ The separate [G2 Azure qualification record](azure-qualification-2026-12-05.md)
 preserves the real provider, metadata, capacity, layout, crash and cleanup
 experiments. It includes failed and inconclusive results and does not represent
 the earlier bounded restart smoke as crash conformance or a final layout choice.
+The [sanitized publisher-wide crash accounting receipts](azure-crash-accounting-receipts-2026-12-06.json)
+retain all six per-phase snapshots and the post-run minimum-quota audit.
