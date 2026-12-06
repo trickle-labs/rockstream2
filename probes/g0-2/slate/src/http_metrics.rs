@@ -1037,9 +1037,15 @@ mod tests {
         );
 
         let metrics = HttpMetrics::default();
-        for _ in 0..=MAX_PROVIDER_ERRORS {
+        for _ in 0..MAX_PROVIDER_ERRORS {
             metrics.record_provider_error("safe diagnostic".to_owned());
         }
+        assert_eq!(
+            metrics.provider_errors.lock().unwrap().len(),
+            MAX_PROVIDER_ERRORS
+        );
+        assert_eq!(metrics.provider_errors_dropped.load(Ordering::Relaxed), 0);
+        metrics.record_provider_error("safe diagnostic".to_owned());
         assert_eq!(
             metrics.provider_errors.lock().unwrap().len(),
             MAX_PROVIDER_ERRORS
