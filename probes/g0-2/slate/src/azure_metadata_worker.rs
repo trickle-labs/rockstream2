@@ -794,6 +794,8 @@ fn synthetic_limits(
         } else {
             writer.synthetic_role = Some(role);
         }
+        // Each reader gets a fresh, bounded handoff deadline after the writer settles.
+        writer.expires_unix = grant.expires_unix;
         writer.proof_sha256.clone_from(&grant.proof_sha256);
         writer
             .journal_directory
@@ -1328,7 +1330,6 @@ pub(crate) mod tests {
 
         pub(crate) fn install_cold(&self) -> Value {
             let mut grant = self.install_synthetic_pair();
-            grant["expires_unix"] = json!(self.started.unix_timestamp() + 90);
             let claims = self.directory.join(RUN);
             std::fs::DirBuilder::new()
                 .mode(0o700)
@@ -1656,10 +1657,22 @@ pub(crate) mod tests {
             (&delta, Workload::SyntheticDelta),
             (&history, Workload::SyntheticHistory),
         ] {
-            let reader = consume_pair(&fixture, packet, role).unwrap();
+            let mut fresh_deadline = packet.clone();
+            fresh_deadline["expires_unix"] = json!(writer.expires.unix_timestamp() + 15);
+            let bytes = fixture.place_synthetic_pair(&fresh_deadline, role);
+            let reader = Worker::consume(
+                bytes.as_slice(),
+                || fixture.started + Duration::seconds(61),
+                role,
+            )
+            .unwrap();
             assert_eq!(
                 reader.synthetic_profile,
                 Some(SyntheticProfile::BoundedRetentionV1)
+            );
+            assert_eq!(
+                reader.expires.unix_timestamp(),
+                writer.expires.unix_timestamp() + 15
             );
         }
     }
@@ -1756,16 +1769,18 @@ pub(crate) mod tests {
         fixture.write(JOURNAL, journal);
         let [pure, hybrid] =
             fixture.seal_cold(&grant, &digest(journal), &digest(b"validated cold output"));
-        let pure_bytes = fixture.place_synthetic_pair(&pure, Workload::ColdPure);
+        let mut pure_fresh_deadline = pure.clone();
+        pure_fresh_deadline["expires_unix"] = json!(writer.expires.unix_timestamp() + 15);
+        let pure_bytes = fixture.place_synthetic_pair(&pure_fresh_deadline, Workload::ColdPure);
         assert!(Worker::consume(
             pure_bytes.as_slice(),
-            || fixture.started,
+            || fixture.started + Duration::seconds(61),
             Workload::ColdHybrid
         )
         .is_err());
         let pure_worker = Worker::consume(
             pure_bytes.as_slice(),
-            || fixture.started,
+            || fixture.started + Duration::seconds(61),
             Workload::ColdPure,
         )
         .unwrap();
@@ -1776,7 +1791,10 @@ pub(crate) mod tests {
             Workload::ColdPure
         )
         .is_err());
-        let hybrid_bytes = fixture.place_synthetic_pair(&hybrid, Workload::ColdHybrid);
+        let mut hybrid_fresh_deadline = hybrid.clone();
+        hybrid_fresh_deadline["expires_unix"] = json!(writer.expires.unix_timestamp() + 15);
+        let hybrid_bytes =
+            fixture.place_synthetic_pair(&hybrid_fresh_deadline, Workload::ColdHybrid);
         fixture.write(JOURNAL, b"changed journal");
         assert!(Worker::consume(
             hybrid_bytes.as_slice(),
@@ -1787,7 +1805,7 @@ pub(crate) mod tests {
         fixture.write(JOURNAL, journal);
         let hybrid_worker = Worker::consume(
             hybrid_bytes.as_slice(),
-            || fixture.started,
+            || fixture.started + Duration::seconds(61),
             Workload::ColdHybrid,
         )
         .unwrap();
@@ -1856,14 +1874,14 @@ pub(crate) mod tests {
         let packet = fixture.place_synthetic_pair(&grant, Workload::ColdPrepare);
         assert!(Worker::consume(
             packet.as_slice(),
-            || fixture.started + Duration::seconds(86),
+            || fixture.started + Duration::seconds(56),
             Workload::ColdPrepare
         )
         .is_err());
         fixture.unclaimed();
         assert!(Worker::consume(
             packet.as_slice(),
-            || fixture.started + Duration::seconds(85),
+            || fixture.started + Duration::seconds(55),
             Workload::ColdPrepare
         )
         .is_ok());
