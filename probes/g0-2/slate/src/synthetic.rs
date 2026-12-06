@@ -1352,12 +1352,12 @@ pub(crate) async fn assert_bounded_hybrid_missing_delta_fails_closed(
         }
     };
     let restore_response = restore_control_delta(&store, &path, &existing.into()).await?;
+    // SAS-backed errors redact paths; the exact delta's absence was confirmed immediately before this isolated read.
     match observed {
         Err(error)
             if matches!(
                 error.downcast_ref::<slatedb::object_store::Error>(),
-                Some(slatedb::object_store::Error::NotFound { path, .. })
-                    if path.ends_with(&format!("{name}/delta/30"))
+                Some(slatedb::object_store::Error::NotFound { .. })
             ) =>
         {
             Ok(MissingDeltaControlResult {
@@ -2175,6 +2175,31 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(result.delete_response, "error_absent");
+        assert_eq!(result.restore_response, "ok_present");
+        assert_eq!(
+            base.get(&Path::from(format!("{name}/delta/30")))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"1"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_delta_control_accepts_redacted_not_found_path() {
+        let base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let name = "bounded-hybrid-redacted-not-found-test";
+        write_bounded_hybrid(base.clone(), name).await.unwrap();
+        let store: Arc<dyn ObjectStore> =
+            Arc::new(crate::sas_redact::RedactedStore(base.clone()));
+
+        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+            .await
+            .unwrap();
+        assert_eq!(result.delete_response, "ok_absent");
         assert_eq!(result.restore_response, "ok_present");
         assert_eq!(
             base.get(&Path::from(format!("{name}/delta/30")))

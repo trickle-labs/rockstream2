@@ -40,6 +40,7 @@ fn sanitized(error: os::Error) -> os::Error {
         },
     }
 }
+
 pub struct RedactedStore(pub Arc<dyn ObjectStore>);
 impl fmt::Debug for RedactedStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
