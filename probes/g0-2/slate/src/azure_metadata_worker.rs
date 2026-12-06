@@ -829,6 +829,14 @@ impl Worker {
         let grant: Grant = decode(&bytes)?;
         validate_synthetic_fields(&bytes, grant.version, false)?;
         let synthetic_role = workload.synthetic_role(grant.version);
+        let max_grant_lifetime_seconds =
+            if grant.synthetic_plan.as_ref().and_then(|plan| plan.profile)
+                == Some(SyntheticProfile::BoundedRetentionV1)
+            {
+                150
+            } else {
+                120
+            };
         let cold_role = workload.cold_role();
         run_uuid(&grant.run_id)?;
         let id = run_uuid(&grant.worker_id)?;
@@ -860,7 +868,7 @@ impl Worker {
             || !sha256(&grant.sas_sha256)
             || !sha256(&grant.preflight_sha256)
             || expires <= started
-            || expires > started + Duration::seconds(120)
+            || expires > started + Duration::seconds(max_grant_lifetime_seconds)
         {
             return Err(refused());
         }
@@ -1282,7 +1290,7 @@ pub(crate) mod tests {
         }
 
         pub(crate) fn install_synthetic_pair(&self) -> Value {
-            let mut grant = self.install_with_limits(90, 3072, 384 * 1024, 64 * 1024);
+            let mut grant = self.install_with_limits(200, 3072, 384 * 1024, 64 * 1024);
             let create_journal = |name| {
                 let path = self.directory.join(name);
                 std::fs::DirBuilder::new()
@@ -2461,6 +2469,23 @@ pub(crate) mod tests {
         ticket["worker"]["body_bytes"] = json!(1);
         fixture.json(&ticket_name, &ticket);
         assert!(fixture.consume(&grant).is_err());
+        fixture.unclaimed();
+    }
+
+    #[test]
+    fn accepts_bounded_retention_grant_expiring_at_150_seconds() {
+        let fixture = Fixture::new();
+        let mut grant = fixture.install_bounded_retention_pair();
+        grant["expires_unix"] = json!(fixture.started.unix_timestamp() + 150);
+        assert!(fixture.consume_synthetic(&grant).is_ok());
+    }
+
+    #[test]
+    fn rejects_bounded_retention_grant_expiring_at_151_seconds() {
+        let fixture = Fixture::new();
+        let mut grant = fixture.install_bounded_retention_pair();
+        grant["expires_unix"] = json!(fixture.started.unix_timestamp() + 151);
+        assert!(fixture.consume_synthetic(&grant).is_err());
         fixture.unclaimed();
     }
 
