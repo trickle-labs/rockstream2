@@ -1084,7 +1084,7 @@ counter mismatches as observed evidence. Likewise, the history-run
 worker-observed-totals complete flag is only a cap check, not complete
 request-outcome accounting.
 
-### Layout decision
+### Layout decision at the initial 2026-12-06 review
 
 No layout satisfies the frozen G2 acceptance criteria. The history reader
 failed; the 7b hybrid evidence is an incomplete cross-run observation; the
@@ -1094,6 +1094,71 @@ do not substitute for the failed current-source retention comparison. The
 simpler pure-history path remains the baseline for a future comparison, not a
 qualified selection. The campaign estimate is USD $12.50, below ADR 0015's
 $20 reforecast marker and $25 estimated limit; this is not a hard billing cap,
-and actual billing, CPU and temporary-disk use remain unobserved. No further
-Azure workload is justified by the current investigation. Issue #139 remains
-open and inconclusive.
+and actual billing, CPU and temporary-disk use remain unobserved. At that
+review point no further Azure workload was justified by the available
+evidence. The later, separately frozen diagnostic follow-up below was
+authorized after the retention trace showed that the 64-event cap dropped 367
+provider diagnostics and prevented both reader arms from starting.
+
+### Bounded retention trace attempt e057 (2026-12-06)
+
+The pre-write freeze is issue comment
+[#7462933005](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7462933005).
+Run `e0570d9b-e60f-4d21-ba78-8737f8c19b78` used the pinned SlateDB 0.18.1
+candidate `4bf4c04c77b2f9ee173d07424ecfe66527d6152f` and its frozen
+`bounded-retention-v1` workload. The writer settled normally in 94.194 seconds
+with a 23,600 KiB sampled maximum RSS. It recorded 908 HTTP attempts and 25
+Blob Batch requests / parts (933 estimated provider transactions), 49,934
+declared request-body bytes, 600,430 consumed response bytes and 60,037
+advertised response bytes. There were 558 unknown response lengths, 431 2xx,
+477 4xx, zero 5xx or transport errors, and no response-body errors or
+incomplete bodies.
+
+The writer emitted 431 GET error diagnostics, retained only 64, and dropped
+367. The 64 retained records were GET 404 `BlobNotFound` responses with no
+version or snapshot selector. The other 367 diagnostic outcomes are not
+classified. The writer result therefore remains
+`inconclusive_unresolved_mutation_outcome`; neither reader arm ran, and no
+retention or layout credit is assigned. The sanitized, additive
+[reconciliation receipt](azure-retention-trace-reconciliation-2026-12-06.json)
+binds the original result, stdout and journal hashes to the independent batch
+reconciliation and cleanup observation. It does not change the original
+result or infer a provider commit outcome from the truncated diagnostics.
+
+The journal had 217 dispatches and 217 outcomes: 192 PUT 201s and 25 outer
+POST 202 responses. The saved worker output records 25 batch requests and
+parts, all 25 response parts validated as successful 2xx, with zero response
+validation errors or incomplete bodies. The pinned coordinator's
+post-run reconciliation, independently reviewed, resolves those 25 outer
+202 outcomes for cleanup only. It does not remove the run's diagnostic failure.
+
+Before cleanup, the exact run prefix contained 100 current objects and 192
+version rows (33,468 known bytes; six version rows had unknown size). The
+verified authorization, account configuration and retention settings still
+matched the freeze. Cleanup conditionally deleted those 100 current objects by
+ETag; an independent exact-prefix listing returned zero. A second version
+inventory still contained all 192 prior version IDs, and no versions or
+delete markers were deleted. The cleanup made 104 data-action CLI invocations
+(100 deletes, two current listings, two version listings). At the frozen
+USD 0.1165 / 10,000 upper transaction rate, the 933 worker transactions and
+104 cleanup invocations estimate to USD $0.01208105. The known retained bytes
+estimate to USD $0.00000213 for one month of storage and replication; six
+unknown-size rows are excluded. Actual billing was not observed.
+
+The follow-up makes the truncation actionable: at most one diagnostic is
+recorded per GET attempt, and the existing per-worker attempt limit is 1,024.
+The next separately frozen confirmation raises the bounded diagnostic cap to
+that same 1,024-event ceiling and updates the coordinator parser accordingly;
+it does not repeat c19, the accepted-then-dropped control, or a crash case.
+
+### Current disposition after e057
+
+The original c19 statusless root PUT remains unknown. The separate
+accepted-then-dropped and never-dispatched controls and all eight freshness
+rounds still pass only for their own run. All six current-source crash phases
+still miss their frozen attempt minima and receive no crash credit; no crash
+case is rerun to clear those floors. No layout is selected by e057 because no
+reader arm ran. The bounded diagnostic correction is justified by the 367
+dropped events and is the only basis for the next paired confirmation. Issue
+#139 remains open while that evidence and the frozen G2 acceptance criteria
+are completed.

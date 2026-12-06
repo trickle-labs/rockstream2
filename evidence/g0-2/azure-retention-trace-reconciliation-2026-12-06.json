@@ -1,0 +1,95 @@
+{
+  "cleanup": {
+    "conditional_etag_deletes": 100,
+    "current_after_independent_exact_prefix_relist": 0,
+    "current_before": 100,
+    "data_action_invocations": {
+      "conditional_delete": 100,
+      "current_list": 2,
+      "version_download": 0,
+      "version_list": 2
+    },
+    "delete_failures": 0,
+    "known_version_bytes": 33468,
+    "status": "verified_empty_exact_prefix",
+    "version_ids_preserved": true,
+    "version_rows_with_unknown_size": 6,
+    "versions_after": 192,
+    "versions_before": 192,
+    "versions_or_delete_markers_deleted": false
+  },
+  "cost": {
+    "billing_observed": false,
+    "known_size_only_storage_and_replication_estimate_usd_per_month": 2.1278e-06,
+    "unknown_size_rows_excluded_from_storage_estimate": 6,
+    "upper_transaction_rate_usd_per_10000": 0.1165,
+    "worker_and_cleanup_transaction_estimate_usd": 0.01208105
+  },
+  "journal_reconciliation": {
+    "batch_post_202": 25,
+    "batch_response_incomplete": 0,
+    "batch_response_validation_errors": 0,
+    "dispatches": 217,
+    "independent_reviewed_cleanup_gate": true,
+    "outcomes": 217,
+    "put_201": 192,
+    "qualification_status_changed": false,
+    "successful_batch_parts": 25,
+    "validated_batch_parts": 25
+  },
+  "limitations": [
+    "The original writer result remains inconclusive because provider diagnostics were truncated; this reconciliation does not reclassify it.",
+    "No reader arm ran in this experiment.",
+    "The 367 dropped diagnostic records remain unclassified.",
+    "Command-count cost figures are estimates at the frozen upper transaction rate, not billing observations."
+  ],
+  "original_result": {
+    "cleanup_status_before_reconciliation": "not_attempted_unresolved_mutation_outcome",
+    "result_json_sha256": "778dba20fe2a895018b8df252b0aa9dbe9a0866c73aa0bbe9352aa6bc470b320",
+    "status": "inconclusive_unresolved_mutation_outcome",
+    "writer_journal_bytes": 87583,
+    "writer_journal_sha256": "cf2859c51e58c477d0b76cb5e19c3cba35dd59f819a4c25d597cc51b9c26a98b",
+    "writer_stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "writer_stdout_sha256": "7bc76b75d77cec989b90e1126702640b44fccbedc36e7ae188071673b66d8b6b"
+  },
+  "run_id": "e0570d9b-e60f-4d21-ba78-8737f8c19b78",
+  "schema": "rockstream.azure-retention-trace-reconciliation.v1",
+  "source": {
+    "binary_sha256": "054b877af78603a6b38630858d2ba2bdd578236120b37d4dd8c04b3ae9dc1657",
+    "coordinator_sha256": "1f643252177090a1cb542da91ec58b1137ac071d978d21a7654d68979d5a31d5",
+    "helper_sha256": "a62e5ce9235faad6528ee8324a5f6d8ba32a7f053e3e913368034fa22185fcf6",
+    "source_commit": "4bf4c04c77b2f9ee173d07424ecfe66527d6152f",
+    "source_manifest_sha256": "66e0edd1bd020283737c340a181aadb43fca547997b2f40338a866f5258c2314"
+  },
+  "writer": {
+    "attempts": 908,
+    "batch_parts": 25,
+    "batch_requests": 25,
+    "dropped_diagnostic_outcomes_classified": false,
+    "elapsed_seconds": 94.194,
+    "estimated_provider_transaction_upper_bound": 933,
+    "forced_termination": false,
+    "max_sampled_rss_kib": 23600,
+    "provider_error_diagnostics_dropped": 367,
+    "provider_error_diagnostics_retained": 64,
+    "request_body_bytes": 49934,
+    "response_body_bytes_consumed": 600430,
+    "response_body_errors": 0,
+    "response_body_incomplete": 0,
+    "response_content_length_advertised_bytes": 60037,
+    "responses_with_unknown_content_length": 558,
+    "retained_sample": {
+      "azure_error_code": "BlobNotFound",
+      "count": 64,
+      "method": "GET",
+      "selectors": "none",
+      "status": 404
+    },
+    "returncode": 0,
+    "settled": true,
+    "status_2xx": 431,
+    "status_4xx": 477,
+    "status_5xx": 0,
+    "transport_errors": 0
+  }
+}

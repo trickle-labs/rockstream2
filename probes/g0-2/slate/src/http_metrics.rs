@@ -18,7 +18,7 @@ use std::sync::{
 };
 use std::{pin::Pin, task::Context, task::Poll, time::Instant};
 
-const MAX_PROVIDER_ERRORS: usize = 64;
+const MAX_PROVIDER_ERRORS: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct HttpMetrics {

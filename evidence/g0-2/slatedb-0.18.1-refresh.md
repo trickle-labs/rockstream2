@@ -58,7 +58,15 @@ That smoke emits no request-class metrics, and its per-process timeout is not a
 request or billing cap. Subsequent #139 preflights verified the dedicated
 account configuration and retention settings; run receipts inventory retained
 versions and label request/storage prices as estimates. Actual billing was not
-observed. The latest pure-history reader remains failed/inconclusive, the six
-crash phases remain inconclusive against their attempt minima, and c19's
-statusless root PUT remains unknown. No layout qualifies, so #139 stays open.
-Silo and simulated tests do not replace those Azure results.
+observed. The latest retention trace attempt `e0570d9b` remains
+inconclusive: its writer dropped 367 of 431 GET error diagnostics, so no
+reader phase ran. An independently reviewed batch reconciliation allowed
+conditional cleanup of 100 current objects; the exact prefix relisted empty,
+with all 192 versions retained. The sanitized
+[trace reconciliation](azure-retention-trace-reconciliation-2026-12-06.json)
+preserves hashes and measured resource totals without reclassifying the run.
+The bounded diagnostic cap now matches the existing 1,024-attempt worker
+limit; a separately frozen run is required before any paired-reader result can
+be claimed. The six crash phases remain inconclusive against their attempt
+minima, and c19's statusless root PUT remains unknown. No layout qualifies, so
+#139 stays open. Silo and simulated tests do not replace those Azure results.
