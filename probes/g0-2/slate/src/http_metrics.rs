@@ -797,32 +797,62 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn head_response_representation_length_is_not_a_body() {
+    async fn head_and_bodyless_status_lengths_are_not_bodies() {
         #[derive(Debug)]
-        struct HeadService;
+        struct BodylessService;
         #[async_trait]
-        impl HttpService for HeadService {
-            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        impl HttpService for BodylessService {
+            async fn call(
+                &self,
+                request: HttpRequest,
+            ) -> std::result::Result<HttpResponse, HttpError> {
                 let mut response = HttpResponse::new(b"data".to_vec().into());
                 response
                     .headers_mut()
                     .insert("content-length", "4".parse().unwrap());
+                if let Some(status) = request
+                    .uri()
+                    .path()
+                    .rsplit('/')
+                    .next()
+                    .unwrap()
+                    .parse()
+                    .ok()
+                {
+                    *response.status_mut() = status;
+                }
                 Ok(response)
             }
         }
         let metrics = Arc::new(HttpMetrics::default());
         let service = CountingService {
-            inner: HttpClient::new(HeadService),
+            inner: HttpClient::new(BodylessService),
             metrics: metrics.clone(),
         };
-        let _response = service
-            .call(request("HEAD", "https://example.invalid/key"))
-            .await
-            .unwrap();
-        let snapshot = metrics.class_snapshot()[1];
-        assert_eq!(snapshot.response_advertised_bytes, 4);
-        assert_eq!(snapshot.response_consumed_bytes, 0);
-        assert_eq!(snapshot.response_body_incomplete, 0);
+        for (method, path) in [
+            ("HEAD", "200"),
+            ("GET", "204"),
+            ("GET", "205"),
+            ("GET", "304"),
+        ] {
+            drop(
+                service
+                    .call(request(method, &format!("https://example.invalid/{path}")))
+                    .await
+                    .unwrap(),
+            );
+        }
+        let snapshots = metrics.class_snapshot();
+        assert_eq!(snapshots[0].attempts, 3);
+        assert_eq!(snapshots[0].responses_2xx, 2);
+        assert_eq!(snapshots[0].responses_other, 1);
+        assert_eq!(snapshots[0].response_advertised_bytes, 12);
+        assert_eq!(snapshots[0].response_consumed_bytes, 0);
+        assert_eq!(snapshots[0].response_body_incomplete, 0);
+        assert_eq!(snapshots[1].attempts, 1);
+        assert_eq!(snapshots[1].response_advertised_bytes, 4);
+        assert_eq!(snapshots[1].response_consumed_bytes, 0);
+        assert_eq!(snapshots[1].response_body_incomplete, 0);
         metrics
             .seal_and_wait_for_quiescence(std::time::Duration::from_secs(1))
             .await
