@@ -411,7 +411,10 @@ async fn exercise(pending_copy: bool) -> Result<(), Box<dyn Error>> {
         match record["event"].as_str().unwrap() {
             "dispatch" => assert!(dispatches.insert(id)),
             "outcome" => {
-                assert_eq!(record["state"], "ambiguous");
+                assert!(matches!(
+                    record["state"].as_str(),
+                    Some("terminal" | "ambiguous")
+                ));
                 assert!(unresolved.insert(id));
                 pending_statuses += usize::from(record["status"] == 202);
             }
@@ -621,7 +624,7 @@ async fn guarded_synthetic_writer_uses_only_the_fixed_namespaces_and_journal(
         attempts,
         mutations
             .iter()
-            .filter(|record| record["state"] == "ambiguous")
+            .filter(|record| record["event"] == "outcome")
             .count()
     );
     assert_eq!(receipt.lines().count(), 38);
@@ -734,20 +737,20 @@ async fn guarded_layout_controls_use_scoped_fake_sdk_and_journal() -> Result<(),
         .filter(|r| r["event"] == "dispatch")
         .map(|r| r["id"].as_str().unwrap())
         .collect();
-    let unresolved: BTreeSet<_> = records
+    let outcomes: BTreeSet<_> = records
         .iter()
-        .filter(|r| r["event"] == "outcome" && r["state"] == "ambiguous")
+        .filter(|r| r["event"] == "outcome")
         .map(|r| r["id"].as_str().unwrap())
         .collect();
     assert!(!dispatched.is_empty());
-    assert_eq!(dispatched, unresolved);
+    assert_eq!(dispatched, outcomes);
     assert_eq!(
         records.iter().filter(|r| r["event"] == "dispatch").count(),
         dispatched.len()
     );
     assert_eq!(
         records.iter().filter(|r| r["event"] == "outcome").count(),
-        unresolved.len()
+        outcomes.len()
     );
     let classes = metrics.class_snapshot();
     let mutation_attempts: u64 = ["put", "delete", "copy", "block", "blocklist"]

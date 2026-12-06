@@ -2418,7 +2418,7 @@ mod tests {
         db.put(b"key", b"value").await.unwrap();
         db.close().await.unwrap();
 
-        let admin = slatedb::admin::AdminBuilder::new(path, store).build();
+        let admin = slatedb::admin::AdminBuilder::new(path, store.clone()).build();
         let created = admin
             .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
                 lifetime: Some(Duration::from_secs(60)),
@@ -2426,11 +2426,143 @@ mod tests {
             })
             .await
             .unwrap();
-        let checkpoints = admin.list_checkpoints(None).await.unwrap();
-        let checkpoint = checkpoints
+        let checkpoint = admin.list_checkpoints(None).await.unwrap();
+        let checkpoint = checkpoint
             .iter()
             .find(|checkpoint| checkpoint.id == created.id)
             .expect("completed checkpoint must be listed");
         assert!(checkpoint.expire_time.is_some());
+        assert!(store
+            .get(&Path::from(format!("{path}/root")))
+            .await
+            .is_err());
+
+        // Expire the unregistered orphan deterministically instead of sleeping through its TTL.
+        admin
+            .refresh_checkpoint(created.id, Some(Duration::ZERO))
+            .await
+            .unwrap();
+
+        admin
+            .run_gc_once(slatedb::config::GarbageCollectorOptions::default())
+            .await
+            .unwrap();
+        assert!(!admin
+            .list_checkpoints(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|checkpoint| checkpoint.id == created.id));
+        assert!(admin.refresh_checkpoint(created.id, None).await.is_err());
+        assert!(store
+            .get(&Path::from(format!("{path}/root")))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn two_phase_checkpoint_registers_before_overlay_trim() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let name = "two-phase-checkpoint-registration";
+        let db_path = format!("{name}/index");
+        let db = Db::builder(db_path.as_str(), store.clone())
+            .with_settings(Settings {
+                flush_interval: Some(Duration::from_secs(3600)),
+                garbage_collector_options: None,
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap();
+
+        for cut in 1_u32..=24 {
+            store
+                .put(&Path::from(format!("{name}/delta/{cut}")), "1".into())
+                .await
+                .unwrap();
+        }
+        let mut cut24 = WriteBatch::new();
+        cut24.put(b"value", b"24");
+        cut24.put(b"_meta/applied_cut", b"24");
+        db.write(cut24).await.unwrap();
+
+        let handle = db
+            .begin_checkpoint(
+                slatedb::config::CheckpointScope::All,
+                &slatedb::config::CheckpointOptions::default(),
+            )
+            .await
+            .unwrap();
+        let mut cut32 = WriteBatch::new();
+        cut32.put(b"value", b"32");
+        cut32.put(b"_meta/applied_cut", b"32");
+        db.write(cut32).await.unwrap();
+        for cut in 25_u32..=32 {
+            store
+                .put(&Path::from(format!("{name}/delta/{cut}")), "1".into())
+                .await
+                .unwrap();
+        }
+        let checkpoint24 = handle.wait().await.unwrap();
+        assert_eq!(
+            db.get("value").await.unwrap().as_deref(),
+            Some(b"32".as_slice())
+        );
+        let checkpoint24_reader = DbReader::builder(db_path.as_str(), store.clone())
+            .with_reader_mode(DbReaderMode::Checkpoint(checkpoint24.id))
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(read_slate_cut(&checkpoint24_reader, 24).await.unwrap(), 24);
+        checkpoint24_reader.close().await.unwrap();
+
+        let checkpoint32 = db
+            .create_checkpoint(
+                slatedb::config::CheckpointScope::All,
+                &slatedb::config::CheckpointOptions::default(),
+            )
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+        let admin = slatedb::admin::AdminBuilder::new(db_path.as_str(), store.clone()).build();
+        let checkpoints = admin.list_checkpoints(None).await.unwrap();
+        for id in [checkpoint24.id, checkpoint32.id] {
+            assert!(checkpoints.iter().any(|checkpoint| checkpoint.id == id));
+        }
+
+        let root_path = Path::from(format!("{name}/root"));
+        let old_root = format!("24:{}", checkpoint24.id);
+        store
+            .put_opts(&root_path, old_root.clone().into(), PutMode::Create.into())
+            .await
+            .unwrap();
+        let retained = RetentionRoot::bounded_hybrid(checkpoint24.id, checkpoint32.id);
+        cas_retention_root(&store, name, &old_root, &retained)
+            .await
+            .unwrap();
+        let (registered, _) = load_retention_root(&store, name).await.unwrap();
+        registered.validate_hybrid().unwrap();
+        assert_eq!(registered.checkpoint24, Some(checkpoint24.id));
+        assert_eq!(registered.checkpoint32, Some(checkpoint32.id));
+
+        // Registration is the root-CAS boundary; this local order check is not crash evidence.
+        for cut in 1_u32..=32 {
+            if !(25..=31).contains(&cut) {
+                store
+                    .delete(&Path::from(format!("{name}/delta/{cut}")))
+                    .await
+                    .unwrap();
+            }
+        }
+        let reader = open_bounded_hybrid_reader(store, name).await.unwrap();
+        for cut in [24, 29, 30, 31, 32] {
+            assert_eq!(reader.read_cut(cut).await.unwrap(), cut);
+        }
+        assert_eq!(
+            reader.scan_retained_cuts().await.unwrap(),
+            [24, 29, 30, 31, 32]
+        );
+        assert!(reader.read_cut(28).await.is_err());
+        reader.close().await.unwrap();
     }
 }

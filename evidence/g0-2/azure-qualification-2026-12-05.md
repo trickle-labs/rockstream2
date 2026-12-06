@@ -520,4 +520,123 @@ The original 18:03 audit downloaded no blob bodies; the diagnostic later
 downloaded three exact versions under its own prefix. Totals combine only
 these scoped receipts and are not an account-wide or container-wide inventory.
 
-The measured follow-up subtotal is 3,574 worker attempts, 187,979 request-body bytes and 502,026 response-body bytes consumed. Applying the frozen highest transaction rate of USD $0.1165 per 10,000 operations gives a conservative estimate of about USD $0.0416 for those worker requests, excluding Azure CLI control/list/delete/version-download transactions. The frozen maximum of 9,216 attempts gives about USD $0.1074 at that same rate. Applying the frozen North Europe Hot GZRS storage and replication rates to the maximum 13,635,584-byte body-plus-copy bound gives an estimated USD $0.00086 for one month of storage plus geo-replication; the observed 228,130 retained bytes alone correspond to about USD $0.000014 per month at those rates. Prices were taken from the [Microsoft Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices) and [Blob Storage pricing](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/) on 2026-12-05. These are estimates, not a billing query; no account invoice or usage endpoint was accessed. The full campaign estimate is USD $4.50 against ADR 0015's USD $25 estimated limit and $20 reforecast marker.
+### Current-candidate retention run and exact-prefix cleanup (2026-12-06)
+
+The separately frozen current-source retention writer ran once as run
+`a7eb63e3-58a0-46a2-9038-f0ba6a482bc7`, worker
+`911a0887-0728-43eb-b101-217bfa924294`, prefix
+`rockstream-g02-a7eb63e3-58a0-46a2-9038-f0ba6a482bc7/`, source commit
+`840f5392d014177cb59451c5bffb8b97291207cb`, source manifest
+`eee8c7be5476dc634b07e7a330d90615a87d4694670afa5c9df0c48191d93912`, worker
+binary `af720cafa45eb332e62e9cbee2235eb8359c67db9c379a3d8b9d69d5f0780f67`,
+and coordinator `44a7160aec1b3b42cc8f4f096ae34855787f273d705b0c4152f30ad93455a80d`.
+The exact target, effective RBAC, account properties, versioning, change feed,
+and seven-day soft-delete / six-day restore settings were rechecked. The
+initial prefix was empty. The worker used a one-use HTTPS container-scoped
+user-delegation SAS with `rcwdl`; it settled in 69.245 seconds, before its
+110-second worker grant expired. Sampled peak RSS was 23,824 KiB at 250-ms
+intervals.
+
+The publisher recorded 821 HTTP attempts, 33,827 declared request-body bytes,
+and 498,428 response-body bytes consumed: 395 2xx, 425 4xx, no 5xx or other
+statuses, and one transport error. Response-body errors and incomplete bodies
+were zero. Classes were GET 523, HEAD 56, LIST 49, PUT 192 and OTHER 1. The
+history writer emitted latest cut 32, pinned cut 24 and recent cuts 29–32;
+the observation contained 58 current objects / 15,490 bytes after 36.639
+seconds of writes. The hybrid marker was not emitted and neither reader phase
+started. The worker returned `writer_layout_markers`; the run is
+failed/inconclusive and earns no layout-comparison credit.
+
+The mutation journal is structurally complete: 193 dispatch/outcome pairs,
+192 PUTs with status 201, and one 359-byte POST with no provider status. The
+POST dispatch was recorded 68.797 seconds after mutation-journal start (the
+journal offset is not a wall-clock timestamp). Its sanitized transport
+category is `unknown`; the journal retains the method and path hash
+`e1b3f16a6522eb19194caa286c289e573af5efac19f8a738b12463471d9ae474`, but not
+the query or batch members. That hash exactly matches SHA-256 of the known
+container path `/rockstream-g2-qualification`. The worker uses the SAS
+connector with `object_store` 0.14.2 from the exact candidate lockfile; in that Azure client, the
+container-level `POST` is `bulk_delete_request` from `delete_stream`, which
+sends `restype=container&comp=batch`. The journal is outside the
+dispatch-budget, SAS-guard and one-shot transport layers. The SAS guard
+allowed a container-root GET only, rejected this container-root POST before
+calling the one-shot connector, and returned the generic `unknown` transport
+category. The source call order and path establish that Azure received no
+request or batch subrequest and this POST caused no Azure mutation. The
+attempted operation family is Blob Batch deletion, likely during SlateDB
+compaction or cleanup; the query and batch members were not retained. The
+worker settled by 01:33:14.940Z, while its grant expired at 01:33:55Z and SAS
+at 01:47Z, so at least 40.060 seconds of grant lifetime and 825.060 seconds
+of SAS lifetime remained at settlement and at the earlier POST; expiry is
+ruled out as its cause. There is no provider status or request ID because the
+request never reached Azure. This local rejection is separate from the
+original statusless root PUT in run `c19dacd5`, whose Azure commit outcome
+remains undetermined.
+
+The private result retains the journal digest and sanitized worker output;
+the raw journal is not present in the retained `c19dacd5` artifacts. For that
+original request, the receipt gives a 10-second freshness-round deadline, a
+30-second one-shot HTTP timeout and a 110-second worker grant, but no exact
+dispatch/outcome time, path hash, transport error category or original SAS
+expiry. The seven-day CLI certificate lifetime authenticates the principal
+that obtains a delegation and says nothing about the delegated SAS lifetime.
+Its latest retained root value was 2 with no later root version following
+`delta-3`; that observation, like the receipt, does not establish whether the
+missing root PUT committed. The later metadata confirmation
+`9ed21721-3f38-40a7-8d46-461793d831bd` remains a separate pass: it observed
+one Azure 201 before suppressing the accepted response, observed zero wire
+attempts for the never-dispatched control, and passed all eight freshness
+rounds. It does not repair or classify `c19dacd5`.
+
+The first retention result was preserved unchanged and remains failed as a
+layout qualification because the hybrid marker and both reader phases were
+absent. After the publisher settled, a separate one-time Entra-authenticated reconciliation listed only
+this run's exact prefix, conditionally deleted 125 current objects by ETag,
+and independently verified zero current objects. Its later version listing
+contained 192 rows: 186 known sizes totaling 33,468 bytes and six unknown
+sizes. No versions or delete markers were directly deleted. Azure exposed no
+deleted-state field for those rows, so their marker state is unknown. Cleanup
+does not change the run result or grant layout credit. The run and cleanup receipts
+are in [the sanitized retention receipt](azure-retention-failure-receipt-2026-12-06.json)
+and issue comments [#7449367509](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7449367509)
+and [#7449421763](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7449421763).
+The source-correlated transport analysis is in issue comment
+[#7449620075](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7449620075).
+
+The publisher made 821 counted attempts: 820 provider HTTP requests and one
+local SAS-guard rejection. The 820 provider requests estimate to USD $0.0096
+using the recorded highest regional transaction rate; the rejected POST and
+its unissued Blob Batch subrequests incurred no provider transaction charge.
+Its 125
+conditional deletes plus four inventory calls are estimated at USD $0.0015.
+The 33,468 known retained bytes have an estimated one-month storage and
+replication cost below USD $0.000003 at the dated rates; six unknown-size rows
+are excluded. Azure CLI/ARM and actual billing were not queried. Adding this
+worker to the previously reported follow-up subtotal gives 4,395 counted attempts,
+221,806 request-body bytes and 1,000,454 response-body bytes consumed. These
+follow-up attempts include that local rejection and estimate to USD $0.0512
+at the same per-request rate, with no Blob Batch subrequest adjustment for
+this event. The enumerated retained-version
+observations add 192 rows and 33,468 known bytes
+to the earlier 1,064-row / 228,130-byte scoped subtotal, giving 1,256 rows and
+261,598 known bytes; at least 27 rows have unknown sizes. These are scoped
+observations, not an account-wide inventory or bill. The latest frozen
+campaign estimate remains USD $6.75 against ADR 0015's USD $25 estimated
+limit and USD $20 reforecast marker; it is not a hard billing cap.
+
+### Layout disposition after current-candidate retention failure
+
+The prior pure-history and hybrid comparison, paired workload, cold recovery,
+crash/reopen and current-source serialized-capacity comparison retain their
+original scoped passes and fingerprints. The new current-source retention
+writer did not finish both layouts or launch either reader, so it cannot
+qualify either layout under the frozen retained-history, recovery and
+cost/resource criteria. A successful old-source layout run or the separate
+capacity pass cannot substitute for that missing comparison. No single
+qualifying layout is selected; the simpler pure-history path remains the
+baseline to compare, not a qualified choice. ADR 0004 and the storage
+specification stay unchanged. Do not retry this writer into green; any future
+confirmation needs a distinct run identity and a separately reviewed freeze
+grounded in new discriminating instrumentation. The issue remains open.
+
+Before the 2026-12-06 current-source retention run, the measured follow-up subtotal was 3,574 worker attempts, 187,979 request-body bytes and 502,026 response-body bytes consumed. Applying the frozen highest transaction rate of USD $0.1165 per 10,000 operations gives a conservative estimate of about USD $0.0416 for those worker requests, excluding Azure CLI control/list/delete/version-download transactions. The frozen maximum of 9,216 attempts gives about USD $0.1074 at that same rate. Applying the frozen North Europe Hot GZRS storage and replication rates to the maximum 13,635,584-byte body-plus-copy bound gives an estimated USD $0.00086 for one month of storage plus geo-replication; the observed 228,130 retained bytes alone correspond to about USD $0.000014 per month at those rates. Prices were taken from the [Microsoft Retail Prices API](https://learn.microsoft.com/en-us/rest/api/cost-management/retail-prices/azure-retail-prices) and [Blob Storage pricing](https://azure.microsoft.com/en-us/pricing/details/storage/blobs/) on 2026-12-05. These are estimates, not a billing query; no account invoice or usage endpoint was accessed. At that time the campaign estimate was USD $4.50; the newer cumulative estimate is USD $6.75, as recorded in the 2026-12-06 retention section above.

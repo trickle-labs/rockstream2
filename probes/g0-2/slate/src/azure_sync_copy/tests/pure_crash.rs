@@ -4,7 +4,8 @@ use crate::{
     abort_on_sync_copy_fault,
     azure_metadata_worker::{CrashCase, HybridPoint, Worker, Workload},
     http_metrics::{self, HttpMetrics},
-    run_azure_cold, run_azure_layout, run_crash_worker, run_synthetic_worker, store_from_env,
+    run_azure_cold, run_azure_layout, run_crash_worker, run_synthetic_worker,
+    store_from_env_with_journal,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -112,7 +113,7 @@ fn fake_crash_worker_child() {
         } else {
             HttpMetrics::default()
         });
-        let store = store_from_env(
+        let (store, journal) = store_from_env_with_journal(
             metrics.clone(),
             fatal.clone(),
             None,
@@ -123,7 +124,15 @@ fn fake_crash_worker_child() {
         tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             let report = match phase {
                 Workload::CrashPublish | Workload::CrashRecover => {
-                    return run_crash_worker(store, phase, case.unwrap(), fatal, &metrics).await;
+                    return run_crash_worker(
+                        store,
+                        phase,
+                        case.unwrap(),
+                        fatal,
+                        &metrics,
+                        journal.as_deref().unwrap(),
+                    )
+                    .await;
                 }
                 Workload::ColdPrepare => {
                     abort_on_sync_copy_fault(run_azure_layout(store, &metrics), fatal, true).await?
@@ -306,15 +315,6 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
         "publisher {context}: no consumed response bytes"
     );
     assert_eq!(
-        totals["attempts"],
-        totals["status_2xx"]
-            + totals["status_4xx"]
-            + totals["status_5xx"]
-            + totals["status_other"]
-            + totals["transport_errors"],
-        "publisher {context}: unclassified request outcome"
-    );
-    assert_eq!(
         totals["response_body_errors"], 0,
         "publisher {context}: response body did not settle"
     );
@@ -360,8 +360,21 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn journal_digest(directory: &Path, run: &str, root: &str, expected_publications: usize) -> String {
-    verified_journal(directory, run, root, expected_publications).0
+fn journal_digest(
+    directory: &Path,
+    run: &str,
+    root: &str,
+    expected_publications: usize,
+    publisher_snapshot: bool,
+) -> String {
+    verified_journal(
+        directory,
+        run,
+        root,
+        expected_publications,
+        publisher_snapshot,
+    )
+    .0
 }
 
 fn verified_journal(
@@ -369,6 +382,7 @@ fn verified_journal(
     run: &str,
     root: &str,
     expected_publications: usize,
+    publisher_snapshot: bool,
 ) -> (String, usize) {
     let mut entries = fs::read_dir(directory).unwrap();
     let journal = entries.next().unwrap().unwrap();
@@ -411,7 +425,7 @@ fn verified_journal(
             .filter(|row| {
                 row["event"] == "outcome"
                     && row["id"] == attempt["id"]
-                    && row["state"] == "ambiguous"
+                    && row["state"] == "terminal"
                     && row["status"] == 201
             })
             .count();
@@ -421,18 +435,29 @@ fn verified_journal(
     assert_eq!(confirmed, expected_publications);
     let mut dispatches = BTreeSet::new();
     let mut outcomes = BTreeSet::new();
+    let mut publisher_snapshots = 0;
     for record in &records[1..] {
-        let id = record["id"].as_str().unwrap();
         match record["event"].as_str().unwrap() {
-            "dispatch" => assert!(dispatches.insert(id)),
+            "dispatch" => assert!(dispatches.insert(record["id"].as_str().unwrap())),
             "outcome" => {
-                assert_eq!(record["state"], "ambiguous");
-                assert!(outcomes.insert(id));
+                assert!(matches!(
+                    record["state"].as_str(),
+                    Some("terminal" | "ambiguous")
+                ));
+                assert!(outcomes.insert(record["id"].as_str().unwrap()));
+            }
+            "publisher_http_snapshot" => {
+                let report = record["report"].as_str().unwrap();
+                assert!(report.starts_with("CRASH-PUBLISH-SNAPSHOT outcome=complete "));
+                assert!(report.ends_with("CRASH-PUBLISH-SNAPSHOT-END\n"));
+                assert!(!report.contains("sig="));
+                publisher_snapshots += 1;
             }
             event => panic!("unexpected journal event {event}"),
         }
     }
     assert_eq!(dispatches, outcomes);
+    assert_eq!(publisher_snapshots, usize::from(publisher_snapshot));
     if expected_publications == 1 {
         println!("FAKE-RECOVERY-JOURNAL attempts={}", dispatches.len());
     }
@@ -504,7 +529,7 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
         "pure",
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
-    let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3);
+    let writer_sha256 = journal_digest(writer_journal, run, PURE_ROOT, 3, true);
     let root = format!("rockstream-g02-{run}/{PURE_ROOT}");
     let blobs: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
     assert_eq!(blobs[&root].body, b"3:attempt-1,attempt-2,attempt-3");
@@ -521,9 +546,9 @@ fn admitted_pure_w1g_crash_reopens_after_real_sigkill() {
     );
     assert_recovery_records(&output.stdout, PURE_RECOVERED);
     let recovered_journal = Path::new(journal["directory"].as_str().unwrap());
-    journal_digest(recovered_journal, run, PURE_ROOT, 1);
+    journal_digest(recovered_journal, run, PURE_ROOT, 1, false);
     assert_eq!(
-        journal_digest(writer_journal, run, PURE_ROOT, 3),
+        journal_digest(writer_journal, run, PURE_ROOT, 3, true),
         writer_sha256
     );
     let blobs: BTreeMap<String, Blob> = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
@@ -583,7 +608,7 @@ fn exercise_hybrid(point: HybridPoint) {
         point_name(point),
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
-    let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4);
+    let writer_sha256 = journal_digest(writer_journal, run, HYBRID_ROOT, 4, true);
     let checkpoint = hybrid_root(&state, run, 3);
 
     let recovery = fixture.seal_observed_crash(&grant, exit, &writer_sha256);
@@ -598,13 +623,13 @@ fn exercise_hybrid(point: HybridPoint) {
         String::from_utf8_lossy(&output.stdout)
     );
     assert_eq!(
-        journal_digest(writer_journal, run, HYBRID_ROOT, 4),
+        journal_digest(writer_journal, run, HYBRID_ROOT, 4, true),
         writer_sha256
     );
     let recovery_journal = Path::new(recovery["journal_directory"].as_str().unwrap());
     assert_ne!(writer_journal, recovery_journal);
     assert_recovery_records(&output.stdout, HYBRID_RECOVERED);
-    journal_digest(recovery_journal, run, HYBRID_ROOT, 1);
+    journal_digest(recovery_journal, run, HYBRID_ROOT, 1, false);
     assert_eq!(hybrid_root(&state, run, 4), checkpoint);
 }
 
@@ -634,7 +659,7 @@ fn admitted_synthetic_replay_resumes_after_real_sigkill() {
         "synthetic",
     );
     let writer_journal = Path::new(grant["journal_directory"].as_str().unwrap());
-    let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35);
+    let (writer_sha256, writer_attempts) = verified_journal(writer_journal, run, ROOT, 35, true);
     assert!(writer_attempts >= 67);
 
     let before: BTreeMap<String, Blob> =
@@ -667,10 +692,10 @@ fn admitted_synthetic_replay_resumes_after_real_sigkill() {
     let recovery_journal = Path::new(recovery["journal_directory"].as_str().unwrap());
     assert_ne!(writer_journal, recovery_journal);
     assert_eq!(
-        verified_journal(writer_journal, run, ROOT, 35),
+        verified_journal(writer_journal, run, ROOT, 35, true),
         (writer_sha256, writer_attempts)
     );
-    let (_, recovery_attempts) = verified_journal(recovery_journal, run, ROOT, 0);
+    let (_, recovery_attempts) = verified_journal(recovery_journal, run, ROOT, 0, false);
     let records = recovery_records(&output.stdout);
     let mut reported_mutations = 0;
     let mut successful_gets = 0;

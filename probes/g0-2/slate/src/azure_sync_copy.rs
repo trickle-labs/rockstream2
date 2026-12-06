@@ -582,11 +582,13 @@ mod tests {
             size,
             variant,
         });
+        let token = Arc::new(token());
         let sas = SasConnector {
             inner,
-            token: Arc::new(token()),
+            token,
             account: ACCOUNT.into(),
             container: crate::azure_target::CONTAINER.into(),
+            run_prefix: format!("rockstream-g02-{RUN}"),
         };
         let metrics = Arc::new(HttpMetrics::default());
         let counted = CountingConnector {
@@ -793,6 +795,7 @@ mod tests {
             token: Arc::new(token()),
             account: ACCOUNT.into(),
             container: container.into(),
+            run_prefix: format!("rockstream-g02-{RUN}"),
         };
         let client = connector.connect(&ClientOptions::default()).unwrap();
         for variant in [

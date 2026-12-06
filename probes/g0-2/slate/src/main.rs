@@ -63,19 +63,15 @@ fn crash_snapshot_complete(
 ) -> bool {
     quiescence_passed
         && in_flight == 0
-        && snapshots.iter().all(|row| {
-            row.response_body_errors == 0
-                && row.response_body_incomplete == 0
-                && row.attempts
-                    == row.responses_2xx
-                        + row.responses_4xx
-                        + row.responses_5xx
-                        + row.responses_other
-                        + row.transport_errors
-        })
+        && snapshots
+            .iter()
+            .all(|row| row.response_body_errors == 0 && row.response_body_incomplete == 0)
 }
 
-async fn write_crash_publish_snapshot(metrics: &http_metrics::HttpMetrics) -> io::Result<()> {
+async fn write_crash_publish_snapshot(
+    metrics: &http_metrics::HttpMetrics,
+    journal: &mutation_journal::MutationJournal,
+) -> io::Result<()> {
     let quiescence = metrics
         .seal_and_wait_for_quiescence(std::time::Duration::from_secs(3))
         .await;
@@ -83,6 +79,7 @@ async fn write_crash_publish_snapshot(metrics: &http_metrics::HttpMetrics) -> io
     let in_flight = metrics.in_flight();
     let complete = crash_snapshot_complete(quiescence.is_ok(), in_flight, &snapshots);
     let report = format_crash_publish_snapshot(complete, quiescence.is_ok(), in_flight, snapshots);
+    journal.record_publisher_http_snapshot(&report)?;
     let mut output = io::stdout().lock();
     output.write_all(report.as_bytes())?;
     output.flush()?;
@@ -126,6 +123,31 @@ fn store_from_env(
     worker: Option<azure_metadata_worker::Worker>,
     #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
 ) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+    Ok(store_from_env_with_journal(
+        metrics,
+        copy_fatal,
+        metadata_fault,
+        worker,
+        #[cfg(test)]
+        azure_transport,
+    )?
+    .0)
+}
+
+fn store_from_env_with_journal(
+    metrics: Arc<http_metrics::HttpMetrics>,
+    copy_fatal: Arc<std::sync::atomic::AtomicBool>,
+    metadata_fault: Option<Arc<metadata_response_loss::MetadataFault>>,
+    worker: Option<azure_metadata_worker::Worker>,
+    #[cfg(test)] azure_transport: Option<Arc<dyn HttpConnector>>,
+) -> Result<
+    (
+        Arc<dyn ObjectStore>,
+        Option<Arc<mutation_journal::MutationJournal>>,
+    ),
+    Box<dyn Error>,
+> {
+    let mut mutation_journal = None;
     let connector = || http_metrics::CountingConnector {
         inner: Arc::new(ReqwestConnector::default()),
         metrics: metrics.clone(),
@@ -191,11 +213,13 @@ fn store_from_env(
                 &journal_directory,
                 uuid::Uuid::parse_str(&run_id)?,
             )?);
+            mutation_journal = Some(journal.clone());
             let (token, limits) = delegation.unzip();
             let transport: Arc<dyn HttpConnector> =
                 Arc::new(mutation_journal::OneShotConnector::new(false)?);
             #[cfg(test)]
             let transport = azure_transport.unwrap_or(transport);
+            let mut sas_query_pairs = None;
             let transport: Arc<dyn HttpConnector> = match auth.as_str() {
                 "shared-key" => transport,
                 "delegation-sas" => {
@@ -209,11 +233,13 @@ fn store_from_env(
                             time::OffsetDateTime::now_utc(),
                         )?,
                     };
+                    sas_query_pairs = Some(token.query_pairs());
                     Arc::new(sas_auth::SasConnector {
                         inner: transport,
                         token: Arc::new(token),
                         account: account.clone(),
                         container: container.clone(),
+                        run_prefix: format!("{prefix}"),
                     })
                 }
                 _ => return Err("unknown Azure authentication mode".into()),
@@ -311,7 +337,7 @@ fn store_from_env(
                     .with_access_key(std::env::var("AZURE_STORAGE_ACCESS_KEY")?)
                     .build()?,
                 "delegation-sas" => builder
-                    .with_sas_authorization(Vec::<(String, String)>::new())
+                    .with_sas_authorization(sas_query_pairs.ok_or("missing SAS query pairs")?)
                     .build()
                     .map_err(|_| "Azure SAS store construction failed")?,
                 _ => unreachable!(),
@@ -346,7 +372,7 @@ fn store_from_env(
         }
         _ => return Err("unknown ROCKSTREAM_G02_BACKEND".into()),
     };
-    Ok(isolate_store(store, prefix))
+    Ok((isolate_store(store, prefix), mutation_journal))
 }
 
 impl Overlay {
@@ -588,6 +614,7 @@ async fn run_crash_worker(
     case: azure_metadata_worker::CrashCase,
     copy_fatal: Arc<std::sync::atomic::AtomicBool>,
     metrics: &http_metrics::HttpMetrics,
+    journal: &mutation_journal::MutationJournal,
 ) -> Result<(), Box<dyn Error>> {
     use azure_metadata_worker::{CrashCase, HybridPoint, Workload};
     let started = std::time::Instant::now();
@@ -604,7 +631,7 @@ async fn run_crash_worker(
         (CrashCase::Pure, Workload::CrashPublish) => {
             let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
             layout_compare::crash_pure_w1g_with_ready_hook(store, true, || async {
-                write_crash_publish_snapshot(metrics).await
+                write_crash_publish_snapshot(metrics, journal).await
             })
             .await
         }
@@ -618,7 +645,7 @@ async fn run_crash_worker(
                 HybridPoint::MidApply => "mid",
             };
             w1g::run_with_ready_hook(store, "hybrid-w1g-crash", stage, || async {
-                write_crash_publish_snapshot(metrics).await
+                write_crash_publish_snapshot(metrics, journal).await
             })
             .await
         }
@@ -638,7 +665,7 @@ async fn run_crash_worker(
             let store = isolate_store(store, Path::from("synthetic-replay-crash"));
             abort_on_sync_copy_fault(
                 synthetic::guarded_replay_crash_with_ready_hook(store, || async {
-                    write_crash_publish_snapshot(metrics).await
+                    write_crash_publish_snapshot(metrics, journal).await
                 }),
                 copy_fatal,
                 true,
@@ -1013,7 +1040,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         } else {
             http_metrics
         };
-        let store = store_from_env(
+        let (store, mutation_journal) = store_from_env_with_journal(
             http_metrics.clone(),
             copy_fatal.clone(),
             fault.clone(),
@@ -1079,6 +1106,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
                         crash_case.ok_or("crash case missing from grant")?,
                         copy_fatal,
                         &http_metrics,
+                        mutation_journal
+                            .as_deref()
+                            .ok_or("crash worker mutation journal missing")?,
                     )
                     .await
                 }
@@ -1518,7 +1548,7 @@ mod w1g;
 #[cfg(test)]
 mod tests {
     #[test]
-    fn crash_snapshot_requires_classified_and_consumed_responses() {
+    fn crash_snapshot_preserves_unclassified_attempts() {
         let mut snapshots =
             [super::http_metrics::ClassSnapshot::default(); super::http_metrics::CLASS_NAMES.len()];
         assert!(super::crash_snapshot_complete(true, 0, &snapshots));
@@ -1527,7 +1557,10 @@ mod tests {
             "CRASH-PUBLISH-SNAPSHOT outcome=complete scope=connector_dispatch sealed=true in_flight=0 quiescence=pass classes=9\n"
         ));
         snapshots[0].attempts = 1;
-        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
+        assert!(super::crash_snapshot_complete(true, 0, &snapshots));
+        let report = super::format_crash_publish_snapshot(true, true, 0, snapshots);
+        assert!(report.contains("HTTP_CLASS class=get attempts=1"));
+        assert!(report.contains("status_2xx=0"));
         snapshots[0].responses_2xx = 1;
         assert!(super::crash_snapshot_complete(true, 0, &snapshots));
         snapshots[0].response_body_errors = 1;

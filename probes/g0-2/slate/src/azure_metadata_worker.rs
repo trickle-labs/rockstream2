@@ -185,6 +185,16 @@ const MID_APPLY_RECOVER_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
     attempts: 332,
     body_bytes: 16_318,
 };
+const SYNTHETIC_REPLAY_PUBLISH_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 104,
+    body_bytes: 1_099,
+};
+// The version-9 local fake replay exercised 251 recovery requests and 18,090
+// request bytes; this admission floor is not Azure qualification evidence.
+const SYNTHETIC_REPLAY_RECOVER_FLOOR: CrashQuotaFloor = CrashQuotaFloor {
+    attempts: 251,
+    body_bytes: 18_090,
+};
 
 fn crash_quota_floors(
     version: u8,
@@ -194,6 +204,10 @@ fn crash_quota_floors(
         (4, None) => Some((PURE_PUBLISH_FLOOR, PURE_RECOVER_FLOOR)),
         (5, Some(CrashPoint::AfterCas)) => Some((AFTER_CAS_PUBLISH_FLOOR, AFTER_CAS_RECOVER_FLOOR)),
         (5, Some(CrashPoint::MidApply)) => Some((MID_APPLY_PUBLISH_FLOOR, MID_APPLY_RECOVER_FLOOR)),
+        (9, Some(CrashPoint::SyntheticReplay)) => Some((
+            SYNTHETIC_REPLAY_PUBLISH_FLOOR,
+            SYNTHETIC_REPLAY_RECOVER_FLOOR,
+        )),
         _ => None,
     }
 }
@@ -505,10 +519,6 @@ fn phase_limits(
             below_crash_quota_floor(&crash.publish, publish)
                 || below_crash_quota_floor(&crash.recover, recover)
         })
-        || (grant.version == 9
-            && (crash.publish.attempts < 104
-                || crash.publish.body_bytes < 1099
-                || crash.recover.attempts < 13))
         || crash
             .publish
             .attempts
@@ -2113,18 +2123,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn synthetic_replay_rejects_each_phase_quota_below_case_floor() {
+        for (phase, floor) in [
+            ("publish", SYNTHETIC_REPLAY_PUBLISH_FLOOR),
+            ("recover", SYNTHETIC_REPLAY_RECOVER_FLOOR),
+        ] {
+            for (field, minimum) in [
+                ("attempts", floor.attempts),
+                ("body_bytes", floor.body_bytes),
+            ] {
+                let fixture = Fixture::new();
+                let mut grant = fixture.install_synthetic_crash_workload();
+                grant["crash"][phase][field] = json!(minimum - 1);
+                fixture.refresh_crash_preflight(&mut grant);
+                assert!(
+                    fixture
+                        .consume_crash(&grant, Workload::CrashPublish)
+                        .is_err(),
+                    "accepted synthetic replay {phase} {field} below {minimum}"
+                );
+                fixture.unclaimed();
+            }
+        }
+    }
+
+    #[test]
     fn synthetic_replay_accepts_exact_minimum_phase_limits() {
         let fixture = Fixture::new();
         let mut grant = fixture.install_synthetic_crash_workload();
-        grant["crash"]["publish"]["attempts"] = json!(104);
-        grant["crash"]["publish"]["body_bytes"] = json!(1099);
-        grant["crash"]["recover"]["attempts"] = json!(13);
-        grant["crash"]["recover"]["body_bytes"] = json!(1);
-        let name = format!("launch-{WORKER}.preflight.json");
-        let mut record: Value =
-            serde_json::from_slice(&std::fs::read(fixture.directory.join(&name)).unwrap()).unwrap();
-        record["crash"] = grant["crash"].clone();
-        grant["preflight_sha256"] = json!(digest(&fixture.json(&name, &record)));
+        for (phase, floor) in [
+            ("publish", SYNTHETIC_REPLAY_PUBLISH_FLOOR),
+            ("recover", SYNTHETIC_REPLAY_RECOVER_FLOOR),
+        ] {
+            grant["crash"][phase]["attempts"] = json!(floor.attempts);
+            grant["crash"][phase]["body_bytes"] = json!(floor.body_bytes);
+        }
+        fixture.refresh_crash_preflight(&mut grant);
         fixture
             .consume_crash(&grant, Workload::CrashPublish)
             .unwrap();

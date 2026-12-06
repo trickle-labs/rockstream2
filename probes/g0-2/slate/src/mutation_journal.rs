@@ -128,6 +128,19 @@ impl MutationJournal {
         Ok(journal)
     }
 
+    pub(crate) fn record_publisher_http_snapshot(&self, report: &str) -> io::Result<()> {
+        if !report.starts_with("CRASH-PUBLISH-SNAPSHOT ")
+            || !report.ends_with("CRASH-PUBLISH-SNAPSHOT-END\n")
+            || report.contains("sig=")
+        {
+            return Err(io::Error::other("invalid publisher HTTP snapshot"));
+        }
+        let report = serde_json::to_string(report).map_err(io::Error::other)?;
+        self.record(&format!(
+            "{{\"version\":1,\"event\":\"publisher_http_snapshot\",\"report\":{report}}}\n"
+        ))
+    }
+
     fn record(&self, line: &str) -> io::Result<()> {
         let mut state = self
             .state
