@@ -757,9 +757,11 @@ its recorded SHA-256. The build itself was not reproduced.
 Against the frozen minimums, pure publish/recovery were 58/60 and 147/156
 attempts; after-CAS were 182/216 and 302/320; mid-apply were 187/220 and
 314/332. Every phase met its frozen request-body byte minimum, but every phase
-missed its attempt minimum. The coordinator lacked this admission check, so
-its raw `passed` status is retained as an execution result only. The corrected
-private coordinator now checks per-case attempts and request bytes and its
+missed its attempt minimum. Worker admission enforced the case-specific phase
+quota floors, but this coordinator version did not compare observed attempts
+with the frozen post-run floors before recording raw `passed`; that status is
+retained as an execution result only. The corrected private coordinator now
+checks per-case attempts and request bytes and its
 self-test accepts exact floors and rejects one-below floors for every phase.
 The audit is recorded in issue comment
 [#7453814521](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7453814521).
