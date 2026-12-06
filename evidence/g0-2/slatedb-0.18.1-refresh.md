@@ -30,19 +30,35 @@ has no existing transaction call to replace. Two-phase checkpoint protection,
 cache accounting and iterator cancellation under unresponsive storage remain
 G2/P2.5 work in [#139](https://github.com/trickle-labs/rockstream2/issues/139).
 
-The existing fake Azure adapter tests retain the historical observation: HTTP
-202 with pending, failed, or missing copy status returns success; HTTP 500 is
-rejected. The guarded probe's separate simulated controls stop on an ambiguous
-copy and do not redispatch. These are local simulated responses, not live Azure
-behavior. The unresolved raw adapter behavior blocks relying on a copy-dependent
-G2 path until addressed and independently verified.
+The fake Azure-adapter regression preserves the historical behavior of the
+pinned upstream `MicrosoftAzureBuilder`: a simulated HTTP 202 response is
+accepted as success even when `x-ms-copy-status` is `pending`, `failed`, or
+missing; HTTP 500 is rejected. This is a fake-transport observation, not Azure
+behavior. The G2 probe's synchronous copy path uses `AzureSyncCopyStore`, which
+counts only HTTP 201 as a completed copy. Its simulated adapter tests reject
+202-without-status, 202-with-failed-status, and 500; the SlateDB clone control
+aborts on an ambiguous result without redispatching. In Azure run
+[`776c75eb`](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7439059596),
+the nonempty copy control succeeded and recorded 249 logical bytes. That is a
+live positive control, not evidence about how Azure would answer 202 with a
+pending, failed, or missing copy status. The #148 closeout still records that
+simulated upstream behavior as unresolved and blocks the affected copy-dependent
+G2 path
+([closeout](https://github.com/trickle-labs/rockstream2/issues/148#issuecomment-7302625124)).
+The upstream `ObjectStore::copy` path remains unsuitable for this
+correctness-sensitive use; the overall #139 provider/layout qualification
+remains open.
 
-The documented bounded Azure smoke for 0.18.1 was not executed. This session
-has none of the runner's account, container or credential environment inputs,
-and the owner directed: “Just use Silo for this.” The earlier dedicated account
-was recorded as retained, so absent session inputs do not establish that all
-resources or credentials are unavailable. Independent review of the owner-led
-deferral is recorded in #148; no infrastructure was provisioned. The gap is
-tracked in #139; neither provider qualification nor cleanup of a new run is
-claimed. Soft delete, retained versions and cost remain unmeasured. Local Silo
-and simulated tests do not fill that gap.
+The #148 refresh session did not execute the documented bounded Azure smoke;
+the owner then directed that session to use Silo. Later, under #139, the pinned
+SlateDB 0.18.1 smoke passed a write, separate-process read, scoped cleanup, and
+an independent exact-prefix listing with zero current objects
+([result](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7438564049)).
+That smoke emits no request-class metrics, and its per-process timeout is not a
+request or billing cap. Subsequent #139 preflights verified the dedicated
+account configuration and retention settings; run receipts inventory retained
+versions and label request/storage prices as estimates. Actual billing was not
+observed. The latest pure-history reader remains failed/inconclusive, the six
+crash phases remain inconclusive against their attempt minima, and c19's
+statusless root PUT remains unknown. No layout qualifies, so #139 stays open.
+Silo and simulated tests do not replace those Azure results.

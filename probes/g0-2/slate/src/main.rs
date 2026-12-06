@@ -1109,20 +1109,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Workload::SyntheticWrite
                 | Workload::SyntheticDelta
                 | Workload::SyntheticHistory => {
-                    let result =
-                        run_synthetic_worker(
-                            store,
-                            workload,
-                            &http_metrics,
-                            synthetic_profile,
-                            &run_prefix,
-                        )
-                        .await;
-                    if result.is_err()
-                        && synthetic_profile
-                            == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1)
+                    let result = run_synthetic_worker(
+                        store,
+                        workload,
+                        &http_metrics,
+                        synthetic_profile,
+                        &run_prefix,
+                    )
+                    .await;
+                    if synthetic_profile
+                        == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1)
                     {
-                        http_metrics.report(false);
+                        http_metrics.report(result.is_ok());
                     }
                     result
                 }
