@@ -799,3 +799,102 @@ The sanitized [current-source crash receipts](azure-crash-accounting-receipts-20
 preserve per-phase classes, caps, sampled resources, journal/proof digests,
 cleanup verification and cost estimates. The earlier crash cases and the
 inconclusive telemetry attempt remain unchanged.
+
+### PR-candidate follow-up runs and retained-history confirmation (2026-12-06)
+
+The five separately frozen runs on PR candidate `b66a08904e989257f0f050bb2a67a05c79e96865`
+are preserved in [the sanitized follow-up receipt](azure-followup-attempts-2026-12-06.json).
+That candidate used source manifest
+`ab80ee5c453ae3dab4f603594c1b9a1f49a5a3fffaabe3741c58518e2068f8b3` and release
+binary `1713f66aef9150db6c20e22f9d379f51e10a4e738c11822b4be9deb86f330a75`.
+
+The retention run `0c1c1cf9-835b-4506-9ab4-1ed05630ec58` passed its writer
+markers and completed 217/217 mutation-journal outcomes, including 25
+validated successful Blob Batch parts. Its delta reader was refused before
+transport, created no reader journal or claim, and made no HTTP request. The
+coordinator withheld cleanup because the reader phase had no journal receipt;
+this original inconclusive result and its prefix were not reused. The separate
+capacity run `412123b3-c71d-44eb-b30f-544a413648b3` passed all three 80-operation
+cells and their control-read criteria, using 1,491 attempts, 55,477 request
+bytes and 54,304 consumed response bytes. It conditionally deleted 22 current
+objects and independently verified zero; 262 version rows remained, with
+10,244 known bytes and 21 unknown-size rows.
+
+The three b66 crash runs retained complete publisher-wide nine-class HTTP
+snapshots in the mutation journal before the exact `READY` barrier. The
+publisher counters were sealed and quiescent before the coordinator observed
+the still-running process and sent SIGKILL. All recovery assertions passed and
+all three prefixes were independently verified to have zero current objects.
+However, all six publish/recovery phases missed their frozen attempt minima;
+each met its request-body-byte minimum. Their status remains
+`inconclusive_case_minimums_not_met`, with no crash qualification credit:
+
+| Case | Run | Publish attempts / request / response bytes | Recovery attempts / request / response bytes | Frozen attempt minima publish / recovery |
+| --- | --- | ---: | ---: | ---: |
+| Pure exact-parent | `45a6c83f-eead-41aa-94d4-d4f7a4aabeee` | 57 / 1,330 / 6,732 | 147 / 3,668 / 59,175 | 60 / 156 |
+| Hybrid after CAS | `5760edbc-ebeb-4456-b6e4-550378507f1f` | 184 / 3,349 / 20,249 | 306 / 14,840 / 115,085 | 216 / 320 |
+| Hybrid mid-apply | `98458755-101d-44b1-a9e6-fa6f4cb2935d` | 189 / 3,818 / 20,249 | 315 / 16,318 / 120,880 | 220 / 332 |
+
+The source now enforces each case's publish and recovery quota floors before
+claiming a worker grant. Local tests reject a one-below attempt or byte quota
+for each pure and hybrid phase and accept the exact floors. This resolves the
+review finding in admission validation; it does not make the measured b66 runs
+meet those minima. The criteria and evidence were not rewritten to turn them
+green.
+
+A separately frozen follow-up on `cdbdeae61582419c6dedecc28ae308229a3c0dba`
+ran as `97b66c20-d8f9-48c0-8ba5-86fb80c533a4`. The writer passed its 32-update
+retention markers in 80.201 seconds with 894 HTTP attempts, 49,984 request
+bytes and 610,239 consumed response bytes. Its 25 Blob Batch parts were all
+validated as successful; the writer journal had 217 dispatches and 217
+outcomes. The delta reader settled after 0.25 seconds and made one GET. Azure
+returned a 4xx response class; the response had no retained body and the
+receipt lacks the numeric status, `x-ms-error-code`, and request-path hash.
+The reader journal had zero dispatches and zero outcomes because the GET was
+not a mutation. This is evidence that the worker passed handoff validation and
+reached Azure, correcting the earlier pre-transport-refusal hypothesis for
+this run. It does not identify the cause of the 4xx or change the earlier
+`0c1c1cf9` result.
+
+Cleanup for `97b66c20` conditionally deleted 100 current objects and an
+independent exact-prefix listing verified zero current objects. The scoped
+version inventory contained 192 rows: all had version IDs; 186 had known sizes
+totalling 33,468 bytes and six sizes were unknown. Azure returned no deleted
+state for any row; no version or delete marker was deleted. The worker's
+provider-transaction upper bound was 920 (895 HTTP attempts plus 25 Blob
+Batch parts), estimated at USD $0.010718 using the frozen highest regional
+rate. The 100 deletes and four inventory calls add a one-command-per-request
+proxy of USD $0.0012116. CLI/ARM preflight transactions and actual billing were
+not measured. Known retained bytes estimate below USD $0.000003 per month at
+the recorded Hot GZRS rates; six unknown-size rows are excluded.
+
+Across the five b66 runs and the separate cdb retention run, observed totals
+were 4,469 HTTP attempts, 50 Blob Batch parts, 198,768 declared request-body
+bytes, and 1,617,513 consumed response bytes. The provider-transaction upper
+bound is 4,519, or about USD $0.05264635 at the frozen rate, excluding CLI/ARM
+and retained-data charges. Five of these run prefixes had independently
+verified cleanup: 268 current objects were conditionally deleted, and 611
+version rows with 87,035 known bytes were observed; 27 version sizes remain
+unknown. The earlier b66 retention prefix remains cleanup-unverified under its
+original stop decision. The campaign estimate remains USD $8.75 against ADR
+0015's USD $25 estimated limit and USD $20 reforecast marker; it is an estimate,
+not a billing cap or an observed bill.
+
+No layout is selected. The cdb reader failed and the three crash cases did not
+meet frozen attempt minima. The existing accepted-then-dropped and
+never-dispatched metadata controls remain passed in run
+`9ed21721-3f38-40a7-8d46-461793d831bd`; they are not being repeated. The
+original third-freshness root PUT in `c19dacd5-54b7-40f3-9643-842d08b981cb`
+still has no provider status. Its old raw journal and grant/SAS expiry were
+not retained, so available timing bounds (10-second round deadline,
+30-second HTTP timeout and 110-second grant) cannot distinguish cancellation,
+timeout or another transport failure. The certificate's seven-day lifetime
+does not establish that SAS's lifetime. Later root-version observations do
+not establish whether Azure committed the write.
+
+The next diagnostic candidate adds only sanitized GET-error evidence: numeric
+HTTP status, a small allowlist of Azure error-code categories, and SHA-256 of
+the request path without its query. No further Azure run has used that
+instrumentation yet. Any confirmation will have a new run ID and prefix, a
+pre-write freeze, the existing workload/resource limits, and the unchanged
+budget and cleanup boundaries.

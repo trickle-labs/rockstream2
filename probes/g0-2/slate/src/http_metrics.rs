@@ -3,6 +3,7 @@
 use async_trait::async_trait;
 use http_body::{Body, Frame, SizeHint};
 use http_body_util::BodyExt;
+use sha2::{Digest, Sha256};
 use slatedb::object_store::{
     client::{
         ClientOptions, HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest,
@@ -13,7 +14,7 @@ use slatedb::object_store::{
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use std::{pin::Pin, task::Context, task::Poll};
 
@@ -31,6 +32,33 @@ pub struct HttpMetrics {
     sealed: AtomicBool,
     classes: [ClassCounters; CLASS_NAMES.len()],
     layout: Option<LayoutCounters>,
+    provider_errors: Mutex<Vec<String>>,
+}
+
+fn provider_error(path_sha256: Option<&str>, response: &HttpResponse) -> Option<String> {
+    let status = response.status();
+    if !status.is_client_error() && !status.is_server_error() {
+        return None;
+    }
+    let path_sha256 = path_sha256?;
+    let error_code = response
+        .headers()
+        .get("x-ms-error-code")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| match value {
+            "BlobNotFound"
+            | "ContainerNotFound"
+            | "AuthenticationFailed"
+            | "AuthorizationPermissionMismatch"
+            | "AuthorizationFailure"
+            | "AuthorizationSourceIPMismatch" => value,
+            _ => "other",
+        })
+        .unwrap_or("unknown");
+    Some(format!(
+        "HTTP_PROVIDER_ERROR method=GET path_sha256={path_sha256} status={} azure_error_code={error_code}",
+        status.as_u16()
+    ))
 }
 
 pub const LAYOUT_SCOPES: [&str; 4] = ["pure-history", "hybrid", "copy-control", "unattributed"];
@@ -353,6 +381,15 @@ impl HttpMetrics {
         )
     }
 
+    fn record_provider_error(&self, error: String) {
+        if let Ok(mut errors) = self.provider_errors.lock() {
+            // shortcut: keep the first 16 GET errors, raise only if later events are needed.
+            if errors.len() < 16 {
+                errors.push(error);
+            }
+        }
+    }
+
     pub(crate) fn record_copy_bytes(&self, destination: &str, bytes: u64) {
         // This is the total from a single copy adapter with a bounded allowance.
         self.copied_logical_bytes
@@ -439,6 +476,11 @@ impl HttpMetrics {
             self.transport_errors.load(Ordering::Relaxed));
         for (name, metrics) in CLASS_NAMES.into_iter().zip(self.class_snapshot()) {
             println!("{}", format_class(name, metrics));
+        }
+        if let Ok(errors) = self.provider_errors.lock() {
+            for error in errors.iter() {
+                println!("{error}");
+            }
         }
     }
 }
@@ -727,6 +769,8 @@ impl HttpService for CountingService {
             ));
         }
         let class_index = class(&request);
+        let provider_error_path = (request.method().as_str() == "GET")
+            .then(|| format!("{:x}", Sha256::digest(request.uri().path().as_bytes())));
         let batch_targets = (class_index == 8)
             .then(|| crate::blob_batch::delete_targets(&request))
             .flatten();
@@ -802,6 +846,9 @@ impl HttpService for CountingService {
                         None => add(&class.response_length_unknown, 1),
                     }
                 }
+                if let Some(error) = provider_error(provider_error_path.as_deref(), &response) {
+                    self.metrics.record_provider_error(error);
+                }
             }
             Err(_) => {
                 for class in counters() {
@@ -855,6 +902,34 @@ mod tests {
         *request.method_mut() = method.parse().unwrap();
         *request.uri_mut() = uri.parse().unwrap();
         request
+    }
+
+    #[test]
+    fn provider_get_error_is_bounded_and_redacts_the_request_target() {
+        let request = request(
+            "GET",
+            "https://example.invalid/container/private-root?sig=do-not-log",
+        );
+        let path_sha256 = format!("{:x}", Sha256::digest(request.uri().path().as_bytes()));
+        let mut response = HttpResponse::new(Vec::<u8>::new().into());
+        *response.status_mut() = 403_u16.try_into().unwrap();
+        response
+            .headers_mut()
+            .insert("x-ms-error-code", "BearerSecret".parse().unwrap());
+
+        let diagnostic = provider_error(Some(&path_sha256), &response).unwrap();
+        assert_eq!(
+            diagnostic,
+            format!("HTTP_PROVIDER_ERROR method=GET path_sha256={path_sha256} status=403 azure_error_code=other")
+        );
+        assert!(!diagnostic.contains("private-root") && !diagnostic.contains("do-not-log"));
+        assert!(provider_error(None, &response).is_none());
+
+        let metrics = HttpMetrics::default();
+        for _ in 0..17 {
+            metrics.record_provider_error("safe diagnostic".to_owned());
+        }
+        assert_eq!(metrics.provider_errors.lock().unwrap().len(), 16);
     }
 
     fn batch_request(content_id: &str) -> HttpRequest {
