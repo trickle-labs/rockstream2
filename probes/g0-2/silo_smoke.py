@@ -185,7 +185,7 @@ def validate_serialized(result):
     response_counts = ("status_2xx", "status_4xx", "status_5xx", "status_other", "transport_errors")
     counters = ("attempts", "request_body_declared_bytes", *response_counts,
                 "response_content_length_advertised_bytes", "response_body_consumed_bytes",
-                "response_body_errors", "response_length_unknown")
+                "response_body_errors", "response_body_incomplete", "response_length_unknown")
 
     def record(line, label, names):
         parts = line.split()
@@ -225,6 +225,8 @@ def validate_serialized(result):
                 for name, line in zip(classes, lines[9:])}
         if any(sum(row[name] for name in response_counts) != row["attempts"] for row in http.values()):
             raise ValueError("HTTP requests and outcomes differ")
+        if any(row["response_body_errors"] or row["response_body_incomplete"] for row in http.values()):
+            raise ValueError("HTTP response body did not settle")
         puts, reads = http["put"], http["get"]
         conflicts = batch["attempts"] - 8
         if any(any(row.values()) for name, row in http.items() if name not in ("put", "get")):
@@ -390,12 +392,14 @@ def validate_paired_http(lines, kind, phases, required_class):
     keys = ("layout", "phase", "class", "attempts", "request_body_declared_bytes", "status_2xx",
             "status_4xx", "status_5xx", "status_other", "transport_errors",
             "response_content_length_advertised_bytes", "response_body_consumed_bytes",
-            "response_body_errors", "response_length_unknown")
+            "response_body_errors", "response_body_incomplete", "response_length_unknown")
     for line, (phase, cls) in zip(lines, ((p, c) for p in phases for c in classes)):
         fields = ordered_fields(line, "PAIRED-HTTP", keys)
         if (fields["layout"], fields["phase"], fields["class"]) != (kind, phase, cls):
             raise ValueError("invalid HTTP phase or class")
         counters = {key: unsigned_counter(fields[key]) for key in keys[3:]}
+        if counters["response_body_errors"] or counters["response_body_incomplete"]:
+            raise ValueError("HTTP response body did not settle")
         if cls == required_class and counters["attempts"] == 0:
             raise ValueError("required HTTP activity missing from phase")
         if cls == required_class == "put":

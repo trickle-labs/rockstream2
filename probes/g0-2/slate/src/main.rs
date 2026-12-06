@@ -65,6 +65,7 @@ fn crash_snapshot_complete(
         && in_flight == 0
         && snapshots.iter().all(|row| {
             row.response_body_errors == 0
+                && row.response_body_incomplete == 0
                 && row.attempts
                     == row.responses_2xx
                         + row.responses_4xx
@@ -1530,6 +1531,9 @@ mod tests {
         snapshots[0].responses_2xx = 1;
         assert!(super::crash_snapshot_complete(true, 0, &snapshots));
         snapshots[0].response_body_errors = 1;
+        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
+        snapshots[0].response_body_errors = 0;
+        snapshots[0].response_body_incomplete = 1;
         assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
         assert!(!super::crash_snapshot_complete(false, 0, &snapshots));
     }

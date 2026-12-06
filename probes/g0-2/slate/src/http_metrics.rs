@@ -1,7 +1,7 @@
 //! Connector-level observations; not transmitted bytes or billed operations.
 
 use async_trait::async_trait;
-use http_body_util::BodyExt;
+use http_body::{Body, Frame, SizeHint};
 use slatedb::object_store::{
     client::{
         ClientOptions, HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse,
@@ -14,6 +14,7 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
+use std::{pin::Pin, task::Context, task::Poll};
 
 #[derive(Debug, Default)]
 pub struct HttpMetrics {
@@ -111,6 +112,7 @@ struct ClassCounters {
     response_advertised_bytes: AtomicU64,
     response_consumed_bytes: AtomicU64,
     response_body_errors: AtomicU64,
+    response_body_incomplete: AtomicU64,
     response_length_unknown: AtomicU64,
 }
 
@@ -126,6 +128,7 @@ pub struct ClassSnapshot {
     pub response_advertised_bytes: u64,
     pub response_consumed_bytes: u64,
     pub response_body_errors: u64,
+    pub response_body_incomplete: u64,
     pub response_length_unknown: u64,
 }
 
@@ -148,6 +151,9 @@ impl ClassSnapshot {
             response_body_errors: self
                 .response_body_errors
                 .checked_sub(before.response_body_errors)?,
+            response_body_incomplete: self
+                .response_body_incomplete
+                .checked_sub(before.response_body_incomplete)?,
             response_length_unknown: self
                 .response_length_unknown
                 .checked_sub(before.response_length_unknown)?,
@@ -168,6 +174,7 @@ impl ClassCounters {
             response_advertised_bytes: self.response_advertised_bytes.load(Ordering::Relaxed),
             response_consumed_bytes: self.response_consumed_bytes.load(Ordering::Relaxed),
             response_body_errors: self.response_body_errors.load(Ordering::Relaxed),
+            response_body_incomplete: self.response_body_incomplete.load(Ordering::Relaxed),
             response_length_unknown: self.response_length_unknown.load(Ordering::Relaxed),
         }
     }
@@ -347,6 +354,8 @@ impl HttpMetrics {
                         + row.responses_5xx
                         + row.responses_other
                         + row.transport_errors
+                    && row.response_body_errors == 0
+                    && row.response_body_incomplete == 0
             });
             if in_flight == 0 && classified && current == previous {
                 stable_samples += 1;
@@ -384,10 +393,10 @@ impl HttpMetrics {
 }
 
 pub(crate) fn format_class(name: &str, metrics: ClassSnapshot) -> String {
-    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_length_unknown={}",
+    format!("HTTP_CLASS class={name} attempts={} request_body_declared_bytes={} status_2xx={} status_4xx={} status_5xx={} status_other={} transport_errors={} response_content_length_advertised_bytes={} response_body_consumed_bytes={} response_body_errors={} response_body_incomplete={} response_length_unknown={}",
         metrics.attempts, metrics.request_bytes, metrics.responses_2xx, metrics.responses_4xx,
         metrics.responses_5xx, metrics.responses_other, metrics.transport_errors,
-        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_length_unknown)
+        metrics.response_advertised_bytes, metrics.response_consumed_bytes, metrics.response_body_errors, metrics.response_body_incomplete, metrics.response_length_unknown)
 }
 
 #[derive(Debug)]
@@ -420,11 +429,111 @@ impl Drop for InFlightGuard {
     }
 }
 
+struct CountedResponseBody {
+    inner: HttpResponseBody,
+    metrics: Arc<HttpMetrics>,
+    class_index: usize,
+    scope: Option<usize>,
+    guard: Option<InFlightGuard>,
+    advertised_bytes: Option<u64>,
+    consumed_bytes: u64,
+    complete: bool,
+}
+
+impl CountedResponseBody {
+    fn finish(&mut self) {
+        self.complete = true;
+        self.guard = None;
+    }
+
+    fn record_body_error(&self) {
+        for class in self.metrics.counters(self.class_index, self.scope) {
+            add(&class.response_body_errors, 1);
+        }
+    }
+}
+
+impl Drop for CountedResponseBody {
+    fn drop(&mut self) {
+        if !self.complete {
+            for class in self.metrics.counters(self.class_index, self.scope) {
+                add(&class.response_body_incomplete, 1);
+            }
+        }
+    }
+}
+
+impl Body for CountedResponseBody {
+    type Data = <HttpResponseBody as Body>::Data;
+    type Error = HttpError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.complete {
+            return Poll::Ready(None);
+        }
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let bytes =
+                        u64::try_from(data.len()).expect("HTTP response body length overflow");
+                    for class in this.metrics.counters(this.class_index, this.scope) {
+                        add(&class.response_consumed_bytes, bytes);
+                    }
+                    this.consumed_bytes = this
+                        .consumed_bytes
+                        .checked_add(bytes)
+                        .expect("HTTP response body length overflow");
+                }
+                let advertised_complete = this
+                    .advertised_bytes
+                    .is_some_and(|expected| expected == this.consumed_bytes);
+                if advertised_complete
+                    || (this.advertised_bytes.is_none() && this.inner.is_end_stream())
+                {
+                    this.finish();
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(error))) => {
+                this.record_body_error();
+                this.finish();
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => {
+                if this
+                    .advertised_bytes
+                    .is_some_and(|expected| expected != this.consumed_bytes)
+                {
+                    this.record_body_error();
+                }
+                this.finish();
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.complete
+            || (self.advertised_bytes == Some(self.consumed_bytes) && self.inner.is_end_stream())
+            || (self.advertised_bytes.is_none() && self.inner.is_end_stream())
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 #[async_trait]
 impl HttpService for CountingService {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        let head_request = request.method().as_str() == "HEAD";
         self.metrics.in_flight.fetch_add(1, Ordering::SeqCst);
-        let guard = Arc::new(InFlightGuard(self.metrics.clone()));
+        let guard = InFlightGuard(self.metrics.clone());
         if self.metrics.sealed.load(Ordering::SeqCst) {
             drop(guard);
             return Err(HttpError::new(
@@ -487,30 +596,31 @@ impl HttpService for CountingService {
             }
         }
         result.map(|response| {
+            let status = response.status();
+            let advertised_bytes = response_length(&response);
             let (parts, body) = response.into_parts();
-            let metrics = self.metrics.clone();
-            let error_metrics = metrics.clone();
-            let error_guard = guard.clone();
-            let body = body
-                .map_frame(move |frame| {
-                    let _guard = &guard;
-                    if let Some(data) = frame.data_ref() {
-                        let bytes =
-                            u64::try_from(data.len()).expect("HTTP response body length overflow");
-                        for class in metrics.counters(class_index, scope) {
-                            add(&class.response_consumed_bytes, bytes);
-                        }
-                    }
-                    frame
-                })
-                .map_err(move |error| {
-                    let _guard = &error_guard;
-                    for class in error_metrics.counters(class_index, scope) {
-                        add(&class.response_body_errors, 1);
-                    }
-                    error
-                });
-            HttpResponse::from_parts(parts, HttpResponseBody::new(body))
+            if head_request
+                || status.is_informational()
+                || matches!(status.as_u16(), 204 | 205 | 304)
+                || (advertised_bytes == Some(0) && body.is_end_stream())
+                || (advertised_bytes.is_none() && body.is_end_stream())
+            {
+                drop(guard);
+                return HttpResponse::from_parts(parts, body);
+            }
+            HttpResponse::from_parts(
+                parts,
+                HttpResponseBody::new(CountedResponseBody {
+                    inner: body,
+                    metrics: self.metrics.clone(),
+                    class_index,
+                    scope,
+                    guard: Some(guard),
+                    advertised_bytes,
+                    consumed_bytes: 0,
+                    complete: false,
+                }),
+            )
         })
     }
 }
@@ -518,6 +628,7 @@ impl HttpService for CountingService {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
     use slatedb::object_store::{
         aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, path::Path, ObjectStore,
         ObjectStoreExt, RetryConfig,
@@ -608,6 +719,13 @@ mod tests {
             ..Default::default()
         };
         assert!(ClassSnapshot::default().checked_difference(error).is_none());
+        let incomplete = ClassSnapshot {
+            response_body_incomplete: 1,
+            ..Default::default()
+        };
+        assert!(ClassSnapshot::default()
+            .checked_difference(incomplete)
+            .is_none());
     }
 
     #[test]
@@ -668,8 +786,47 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        assert_eq!(metrics.class_snapshot()[0].response_consumed_bytes, 4);
-        assert_eq!(metrics.class_snapshot()[0].response_advertised_bytes, 8);
+        let snapshot = metrics.class_snapshot()[0];
+        assert_eq!(snapshot.response_consumed_bytes, 4);
+        assert_eq!(snapshot.response_advertised_bytes, 8);
+        assert_eq!(snapshot.response_body_incomplete, 1);
+        assert!(metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn head_response_representation_length_is_not_a_body() {
+        #[derive(Debug)]
+        struct HeadService;
+        #[async_trait]
+        impl HttpService for HeadService {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                let mut response = HttpResponse::new(b"data".to_vec().into());
+                response
+                    .headers_mut()
+                    .insert("content-length", "4".parse().unwrap());
+                Ok(response)
+            }
+        }
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(HeadService),
+            metrics: metrics.clone(),
+        };
+        let _response = service
+            .call(request("HEAD", "https://example.invalid/key"))
+            .await
+            .unwrap();
+        let snapshot = metrics.class_snapshot()[1];
+        assert_eq!(snapshot.response_advertised_bytes, 4);
+        assert_eq!(snapshot.response_consumed_bytes, 0);
+        assert_eq!(snapshot.response_body_incomplete, 0);
+        metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -790,6 +947,11 @@ mod tests {
         let snapshot = metrics.class_snapshot()[0];
         assert_eq!(snapshot.response_consumed_bytes, 3);
         assert_eq!(snapshot.response_body_errors, 0);
+        assert_eq!(snapshot.response_body_incomplete, 1);
+        assert!(metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -825,6 +987,7 @@ mod tests {
         let snapshot = metrics.class_snapshot()[0];
         assert_eq!(snapshot.response_consumed_bytes, 3);
         assert_eq!(snapshot.response_body_errors, 1);
+        assert_eq!(snapshot.response_body_incomplete, 0);
         assert_eq!(snapshot.transport_errors, 0);
         assert_eq!(snapshot.responses_2xx, 1);
     }

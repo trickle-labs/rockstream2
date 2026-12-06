@@ -9,6 +9,7 @@ default-run = "g0-2-slate-probe"
 
 [dependencies]
 async-trait = "0.1"
+http-body = "=1.1.0"
 futures-util = "0.3"
 http-body-util = "=0.1.5"
 reqwest = { version = "=0.13.5", default-features = false, features = ["rustls", "http2"] }
@@ -26,4 +27,3 @@ uuid = "1"
 
 [dev-dependencies]
 bytes = "=1.12.2"
-http-body = "=1.1.0"

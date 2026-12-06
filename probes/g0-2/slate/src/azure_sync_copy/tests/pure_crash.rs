@@ -225,7 +225,7 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
 }
 
 fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
-    const COUNTERS: [&str; 11] = [
+    const COUNTERS: [&str; 12] = [
         "attempts",
         "request_body_declared_bytes",
         "status_2xx",
@@ -236,6 +236,7 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
         "response_content_length_advertised_bytes",
         "response_body_consumed_bytes",
         "response_body_errors",
+        "response_body_incomplete",
         "response_length_unknown",
     ];
     assert_eq!(
@@ -316,6 +317,10 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
     assert_eq!(
         totals["response_body_errors"], 0,
         "publisher {context}: response body did not settle"
+    );
+    assert_eq!(
+        totals["response_body_incomplete"], 0,
+        "publisher {context}: response body was dropped early"
     );
     assert!(
         totals["attempts"] <= 512,
