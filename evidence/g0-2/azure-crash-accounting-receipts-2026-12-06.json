@@ -429,5 +429,5 @@
   "sampling_note": "RSS values are sampled maxima, not guaranteed process peaks; publish sampling interval is at most 500 ms and recovery interval is 250 ms.",
   "schema": "rockstream-azure-crash-accounting-v1",
   "qualification_status": "inconclusive_case_attempt_minimums_not_met",
-  "classification_note": "The private coordinator raw result.json files report status=passed and are preserved. Post-run comparison against frozen case-specific minimum attempts found all six phases below the required attempt floors, although their request-body byte floors were met. The coordinator lacked minimum admission checks; no crash qualification credit is assigned."
+  "classification_note": "The private coordinator raw result.json files report status=passed and are preserved. Post-run comparison against frozen case-specific minimum attempts found all six phases below the required attempt floors, although their request-body byte floors were met. Worker admission enforced the case-specific phase quotas, but this coordinator version did not compare observed attempts with the frozen post-run floors before recording status=passed; no crash qualification credit is assigned."
 }
