@@ -1101,6 +1101,18 @@ evidence. The later, separately frozen diagnostic follow-up below was
 authorized after the retention trace showed that the 64-event cap dropped 367
 provider diagnostics and prevented both reader arms from starting.
 
+The later one-run reserves carry forward as frozen estimates, not observed
+bills: e057's $12.50 pre-run estimate plus $0.75 reserve gave $13.25
+([freeze](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7462933005));
+6f's $13.25 plus $0.75 gave $14.00
+([freeze](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7463737197));
+83985's $14.00 plus $0.75 gave $14.75
+([freeze](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7464753619));
+and c4's $14.75 plus $0.75 gave $15.50
+([fresh freeze](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7465552277)).
+The c4 sandbox-only preflight failure used no Storage/Blob calls; its $0.75
+reserve remained unused and was reassigned to the distinct c4 run ID.
+
 ### Bounded retention trace attempt e057 (2026-12-06)
 
 The pre-write freeze is issue comment
@@ -1294,10 +1306,13 @@ and `is_current_version` is unknown for all 244 rows; no delete marker was
 observed. No retained version or delete marker was deleted.
 
 The coordinator conditionally deleted the 151 current objects under this
-exact prefix using ETags and its post-delete listing found zero. A separate
-Entra-authenticated `az storage blob list` using this exact prefix also
-returned zero current blobs. The `sas` handoff file was removed. The preserved
-result shows the retained inventory completed, but its final cost postprocessor
+exact prefix using ETags and its post-delete listing found zero. An earlier
+Entra-authenticated exact-prefix listing was observed to return zero, but its
+raw output, hash and timestamp were not retained. Two later independent
+listings at 2026-12-06T22:14:37Z and 22:21:44Z each returned exactly `0\n`;
+the [sanitized listing receipt](azure-retention-paired-followup-2026-12-06.json)
+records both outputs and hashes. The `sas` handoff file was removed.
+The preserved result shows the retained inventory completed, but its final cost postprocessor
 raised `KeyError('writable_idle')` when the history phase failed before idle;
 it therefore left `retained_version_count` and `cost_estimates` null. The
 additive receipt recomputes these values from the saved result and inventory
@@ -1307,9 +1322,10 @@ without changing the original run. A focused quota test command also passed:
 admission.
 
 The worker transaction proxy estimates to $0.02015450 at the frozen
-$0.1165/10,000 rate. The runner recorded 159 data-command invocations; the
-independent cleanup relist adds one more. At one request per CLI command the
-combined transaction proxy is $0.02201850. Known retained storage estimates
+$0.1165/10,000 rate. The runner recorded 159 data-command invocations; three
+independent exact-prefix listings add three more (the earliest has no retained
+raw output). At one request per CLI command the combined transaction proxy is
+$0.02204180. Known retained storage estimates
 to $0.0000026778786 per 30-day month and geo-replication to $0.00000125722;
 12 unknown-size rows are excluded. The request-body replication estimate is
 $0.00000160076. These are proxies, not billing observations; the campaign
@@ -1354,6 +1370,8 @@ failed pure-history correctness observation; earlier incomplete/cross-run
 retention and crash-floor results remain in force. No layout satisfies the
 full frozen G2 contract. Pure history remains the simpler baseline candidate,
 not a selected or qualified layout. The 150-second source-bound change is
-reviewed and exact-head checks pass; broader #139 stays open pending a
+reviewed and checks passed for exact source commit
+`892be3124418b1d0d70f60bd2db5fcf5c597dd12` ([fast](https://github.com/trickle-labs/rockstream2/actions/runs/47704700127),
+[audit](https://github.com/trickle-labs/rockstream2/actions/runs/47704700144)); broader #139 stays open pending a
 correctness-level resolution of the pure-history reads and crash-phase
 minimums. No result supports changing the frozen acceptance criteria.

@@ -206,15 +206,32 @@
     "conditional_etag_deletes": 151,
     "coordinator_post_delete_listing_zero": true,
     "independent_entra_exact_prefix_listing_count": 0,
+    "independent_listing_commands_outside_runner": 3,
+    "prior_independent_listing_output_retained": false,
+    "prior_independent_listing_note": "An earlier exact-prefix Entra-authenticated listing was observed to return zero but its raw stdout, hash and timestamp were not retained. It is included in the command and cost count.",
+    "independent_followup_listings": [
+      {
+        "timestamp_utc": "2026-12-06T22:14:37Z",
+        "command": "az storage blob list --account-name grovetest3 --container-name rockstream-g2-qualification --prefix rockstream-g02-c4d4300b-cf39-4544-81e2-d4c6d9329667/ --auth-mode login --query length(@) --output tsv",
+        "stdout": "0\n",
+        "stdout_sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      },
+      {
+        "timestamp_utc": "2026-12-06T22:21:44Z",
+        "command": "az storage blob list --account-name grovetest3 --container-name rockstream-g2-qualification --prefix rockstream-g02-c4d4300b-cf39-4544-81e2-d4c6d9329667/ --auth-mode login --query length(@) --output tsv",
+        "stdout": "0\n",
+        "stdout_sha256": "9a271f2a916b0b6ee6cecb2426f0b3206ef074578be55d9bc94f6f3fe3ab86aa"
+      }
+    ],
     "versions_or_delete_markers_deleted": 0,
     "sas_file_removed": true
   },
   "cost_estimates": {
     "worker_transaction_proxy_usd": 0.0201545,
     "azure_cli_data_actions_in_runner": 159,
-    "independent_cleanup_listing_actions": 1,
-    "cli_proxy_usd_at_one_request_per_command": 0.001864,
-    "combined_transaction_proxy_usd": 0.0220185,
+    "independent_cleanup_listing_actions": 3,
+    "cli_proxy_usd_at_one_request_per_command": 0.0018873,
+    "combined_transaction_proxy_usd": 0.0220418,
     "request_body_geo_replication_usd": 0.00000160076,
     "known_retained_storage_usd_per_30_day_month": 0.0000026778786,
     "known_retained_geo_replication_usd_per_30_day_month": 0.00000125722,
