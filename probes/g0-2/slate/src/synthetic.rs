@@ -980,8 +980,12 @@ pub(crate) async fn reopen_bounded_layout(
     let write_started = Instant::now();
     let mut batch = WriteBatch::new();
     batch.put("_meta/qualification_reopen", b"32");
-    retention_reopen_stage(metrics, started, layout, "durable-marker-write", async {
-        db.write(batch).await?.await_durable().await?;
+    let write = retention_reopen_stage(metrics, started, layout, "durable-marker-write", async {
+        Ok::<_, Box<dyn Error>>(db.write(batch).await?)
+    })
+    .await?;
+    retention_reopen_stage(metrics, started, layout, "durable-marker-wait", async {
+        write.await_durable().await?;
         Ok::<_, Box<dyn Error>>(())
     })
     .await?;
@@ -1020,23 +1024,43 @@ pub(crate) async fn reopen_bounded_layout(
 
     let admin = slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
     if hybrid {
-        retention_reopen_stage(metrics, started, layout, "retire-checkpoints", async {
-            let root_bytes = store
-                .get(&Path::from(format!("{name}/root")))
-                .await?
-                .bytes()
-                .await?;
-            let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
-            root.validate_hybrid()?;
-            let retained = [root.checkpoint24, root.checkpoint32]
-                .into_iter()
-                .flatten()
-                .collect::<std::collections::HashSet<_>>();
-            for checkpoint in admin.list_checkpoints(None).await? {
+        let root_response =
+            retention_reopen_stage(metrics, started, layout, "retire-root-get", async {
+                Ok::<_, Box<dyn Error>>(store.get(&Path::from(format!("{name}/root"))).await?)
+            })
+            .await?;
+        let root_bytes =
+            retention_reopen_stage(metrics, started, layout, "retire-root-body", async {
+                Ok::<_, Box<dyn Error>>(root_response.bytes().await?)
+            })
+            .await?;
+        let retained =
+            retention_reopen_stage(metrics, started, layout, "retire-root-validation", async {
+                let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
+                root.validate_hybrid()?;
+                Ok::<_, Box<dyn Error>>(
+                    [root.checkpoint24, root.checkpoint32]
+                        .into_iter()
+                        .flatten()
+                        .collect::<std::collections::HashSet<_>>(),
+                )
+            })
+            .await?;
+        let checkpoints =
+            retention_reopen_stage(metrics, started, layout, "checkpoint-list", async {
+                Ok::<_, Box<dyn Error>>(admin.list_checkpoints(None).await?)
+            })
+            .await?;
+        retention_reopen_stage(metrics, started, layout, "checkpoint-delete-loop", async {
+            for checkpoint in &checkpoints {
                 if !retained.contains(&checkpoint.id) {
                     admin.delete_checkpoint(checkpoint.id).await?;
                 }
             }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
+        retention_reopen_stage(metrics, started, layout, "checkpoint-verify", async {
             let checkpoints = admin.list_checkpoints(None).await?;
             if checkpoints.len() != retained.len()
                 || checkpoints
@@ -1057,34 +1081,39 @@ pub(crate) async fn reopen_bounded_layout(
     })
     .await?;
     if hybrid {
-        retention_reopen_stage(
-            metrics,
-            started,
-            layout,
-            "post-gc-checkpoint-validation",
-            async {
-                let root_bytes = store
-                    .get(&Path::from(format!("{name}/root")))
-                    .await?
-                    .bytes()
-                    .await?;
+        let root_response =
+            retention_reopen_stage(metrics, started, layout, "post-gc-root-get", async {
+                Ok::<_, Box<dyn Error>>(store.get(&Path::from(format!("{name}/root"))).await?)
+            })
+            .await?;
+        let root_bytes =
+            retention_reopen_stage(metrics, started, layout, "post-gc-root-body", async {
+                Ok::<_, Box<dyn Error>>(root_response.bytes().await?)
+            })
+            .await?;
+        let retained =
+            retention_reopen_stage(metrics, started, layout, "post-gc-root-validation", async {
                 let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
                 root.validate_hybrid()?;
-                let retained = [root.checkpoint24, root.checkpoint32]
-                    .into_iter()
-                    .flatten()
-                    .collect::<std::collections::HashSet<_>>();
-                let checkpoints = admin.list_checkpoints(None).await?;
-                if checkpoints.len() != retained.len()
-                    || checkpoints
-                        .iter()
-                        .any(|checkpoint| !retained.contains(&checkpoint.id))
-                {
-                    return Err("checkpoint inventory changed during bounded GC".into());
-                }
-                Ok::<_, Box<dyn Error>>(())
-            },
-        )
+                Ok::<_, Box<dyn Error>>(
+                    [root.checkpoint24, root.checkpoint32]
+                        .into_iter()
+                        .flatten()
+                        .collect::<std::collections::HashSet<_>>(),
+                )
+            })
+            .await?;
+        retention_reopen_stage(metrics, started, layout, "post-gc-checkpoint-list", async {
+            let checkpoints = admin.list_checkpoints(None).await?;
+            if checkpoints.len() != retained.len()
+                || checkpoints
+                    .iter()
+                    .any(|checkpoint| !retained.contains(&checkpoint.id))
+            {
+                return Err("checkpoint inventory changed during bounded GC".into());
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
         .await?;
     }
     let (current_objects, current_bytes) =
