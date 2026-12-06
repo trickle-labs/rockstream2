@@ -1,16 +1,21 @@
 //! Sanitizes all SAS-backed store errors while preserving object-store categories.
 use async_trait::async_trait;
 use futures_util::{stream::BoxStream, TryFutureExt, TryStreamExt};
+use sha2::{Digest, Sha256};
 use slatedb::object_store::{self as os, path::Path, ObjectStore};
 use std::{fmt, sync::Arc};
+
+pub(crate) fn redacted_path_digest(path: &str) -> String {
+    format!("[redacted:{:x}]", Sha256::digest(path.as_bytes()))
+}
 
 fn sanitized(error: os::Error) -> os::Error {
     let source = || -> Box<dyn std::error::Error + Send + Sync> {
         Box::new(std::io::Error::other("Azure SAS operation failed"))
     };
     match error {
-        os::Error::NotFound { .. } => os::Error::NotFound {
-            path: "[redacted]".into(),
+        os::Error::NotFound { path, .. } => os::Error::NotFound {
+            path: redacted_path_digest(&path),
             source: source(),
         },
         os::Error::AlreadyExists { .. } => os::Error::AlreadyExists {

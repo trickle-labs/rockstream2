@@ -1352,14 +1352,9 @@ pub(crate) async fn assert_bounded_hybrid_missing_delta_fails_closed(
         }
     };
     let restore_response = restore_control_delta(&store, &path, &existing.into()).await?;
-    // SAS-backed errors redact paths; the exact delta's absence was confirmed immediately before this isolated read.
+    // SAS-backed errors retain only a digest, which still identifies this exact missing delta.
     match observed {
-        Err(error)
-            if matches!(
-                error.downcast_ref::<slatedb::object_store::Error>(),
-                Some(slatedb::object_store::Error::NotFound { .. })
-            ) =>
-        {
+        Err(error) if is_not_found_for_path(error.as_ref(), &path) => {
             Ok(MissingDeltaControlResult {
                 delete_response: if delete_was_successful {
                     "ok_absent"
@@ -1371,6 +1366,16 @@ pub(crate) async fn assert_bounded_hybrid_missing_delta_fails_closed(
         }
         _ => Err("missing hybrid delta did not fail closed with NotFound".into()),
     }
+}
+
+fn is_not_found_for_path(error: &(dyn Error + 'static), expected: &Path) -> bool {
+    let expected = expected.to_string();
+    let redacted = crate::sas_redact::redacted_path_digest(&expected);
+    matches!(
+        error.downcast_ref::<slatedb::object_store::Error>(),
+        Some(slatedb::object_store::Error::NotFound { path, .. })
+            if path == &expected || path == &redacted
+    )
 }
 
 pub async fn history_crash(
@@ -2211,6 +2216,16 @@ mod tests {
                 .as_ref(),
             b"1"
         );
+    }
+
+    #[test]
+    fn missing_delta_control_rejects_redacted_not_found_for_another_path() {
+        let expected = Path::from("bounded-hybrid-redacted-not-found-test/delta/30");
+        let error = slatedb::object_store::Error::NotFound {
+            path: crate::sas_redact::redacted_path_digest("bounded-hybrid-redacted-not-found-test/root"),
+            source: Box::new(io::Error::other("test")),
+        };
+        assert!(!is_not_found_for_path(&error, &expected));
     }
 
     #[tokio::test]
