@@ -3,14 +3,15 @@ use crate::{
     http_metrics::{self, HttpMetrics},
 };
 use futures_util::StreamExt;
+use slatedb::config::{ReadOptions, ScanOptions, Settings};
 use slatedb::object_store::{path::Path, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion};
-use slatedb::{Db, WriteBatch};
+use slatedb::{Db, DbReader, DbReaderMode, WriteBatch};
 use std::{
     error::Error,
     fmt::Write as _,
     io::{self, Write},
     sync::{atomic::Ordering, Arc},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 type HttpSnapshot = [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()];
@@ -28,10 +29,11 @@ async fn write_and_verify(
     name: &str,
     delta_layout: bool,
     metrics: Option<&HttpMetrics>,
+    disable_cache: bool,
 ) -> Result<(Option<String>, Option<WriteObservation>), Box<dyn Error>> {
     let before = metrics.map(HttpMetrics::class_snapshot);
     let start = Instant::now();
-    let db = Db::open(format!("{name}/index"), store.clone()).await?;
+    let db = open_profile_db(format!("{name}/index"), store.clone(), disable_cache).await?;
     let mut root_version = None;
     let mut checkpoint_id = String::new();
     let mut checkpoint_cuts = Vec::new();
@@ -115,7 +117,7 @@ async fn write_and_verify(
     assert_eq!(checkpoint_cuts, expected_checkpoints);
     assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
     let verify_start = Instant::now();
-    let reopened = Db::open(format!("{name}/index"), store.clone()).await?;
+    let reopened = open_profile_db(format!("{name}/index"), store.clone(), disable_cache).await?;
     assert_eq!(reopened.get(key).await?.as_deref(), Some(checkpoint_value));
     let root = store
         .get(&Path::from(format!("{name}/root")))
@@ -161,6 +163,22 @@ async fn write_and_verify(
     Ok((registered_checkpoint, observation))
 }
 
+async fn open_profile_db(
+    path: String,
+    store: Arc<dyn ObjectStore>,
+    disable_cache: bool,
+) -> Result<Db, Box<dyn Error>> {
+    let builder = Db::builder(path, store).with_settings(Settings {
+        manifest_poll_interval: Duration::from_secs(1),
+        ..Settings::default()
+    });
+    Ok(if disable_cache {
+        builder.with_db_cache_disabled().build().await?
+    } else {
+        builder.build().await?
+    })
+}
+
 async fn exercise(
     inner: Arc<dyn ObjectStore>,
     delta_layout: bool,
@@ -178,7 +196,7 @@ async fn exercise(
     };
     let name = &format!("synthetic-{kind}");
     let (registered_checkpoint, observation) =
-        write_and_verify(&store, name, delta_layout, metrics).await?;
+        write_and_verify(&store, name, delta_layout, metrics, false).await?;
     // Freeze both layouts at the same lifecycle boundary, before delta-only
     // recovery and negative controls. Background work may cross this boundary.
     let baseline = [
@@ -261,7 +279,7 @@ pub(crate) async fn guarded_paired_write(
     let mut report = String::new();
     for (kind, checkpoints, delta) in [("delta", "8,16,24", true), ("history", "none", false)] {
         let name = format!("synthetic-{kind}");
-        let (_, observation) = write_and_verify(&inner, &name, delta, Some(metrics)).await?;
+        let (_, observation) = write_and_verify(&inner, &name, delta, Some(metrics), false).await?;
         let observation = observation.ok_or("missing synthetic HTTP observations")?;
         writeln!(report, "SYNTHETIC-WRITE layout={kind} published=32 retained=32 checkpoints={checkpoints} write_elapsed_us={} verify_elapsed_us={}", observation.write_elapsed_us, observation.verify_elapsed_us)?;
         for (phase, before, after) in [
@@ -456,6 +474,905 @@ async fn publish_history_cut(
         .into())
 }
 
+/// The bounded retention fixture is intentionally separate from the paired
+/// all-history baseline above. Its root is the authority for which cuts a
+/// caller may read; physical keys/checkpoints alone never grant retention.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RetentionRoot {
+    pinned: Option<u32>,
+    recent: Vec<u32>,
+    checkpoint24: Option<uuid::Uuid>,
+    checkpoint32: Option<uuid::Uuid>,
+}
+
+impl RetentionRoot {
+    fn bounded_history() -> Self {
+        Self {
+            pinned: Some(24),
+            recent: vec![29, 30, 31, 32],
+            checkpoint24: None,
+            checkpoint32: None,
+        }
+    }
+
+    fn bounded_hybrid(checkpoint24: uuid::Uuid, checkpoint32: uuid::Uuid) -> Self {
+        Self {
+            pinned: Some(24),
+            recent: vec![29, 30, 31, 32],
+            checkpoint24: Some(checkpoint24),
+            checkpoint32: Some(checkpoint32),
+        }
+    }
+
+    fn encode(&self) -> String {
+        let pinned = self
+            .pinned
+            .map_or_else(|| "none".to_owned(), |cut| cut.to_string());
+        let recent = self
+            .recent
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let checkpoint24 = self
+            .checkpoint24
+            .map_or_else(|| "none".to_owned(), |id| id.to_string());
+        let checkpoint32 = self
+            .checkpoint32
+            .map_or_else(|| "none".to_owned(), |id| id.to_string());
+        format!(
+            "retained-v1;latest=32;pinned={pinned};recent={recent};checkpoint24={checkpoint24};checkpoint32={checkpoint32}"
+        )
+    }
+
+    fn parse(raw: &str) -> Result<Self, Box<dyn Error>> {
+        let mut fields = raw.split(';');
+        if fields.next() != Some("retained-v1")
+            || fields.next() != Some("latest=32")
+            || fields.next().is_none()
+            || fields.next().is_none()
+            || fields.next().is_none()
+            || fields.next().is_none()
+            || fields.next().is_some()
+        {
+            return Err("invalid bounded retention root".into());
+        }
+        let mut fields = raw.split(';').skip(2);
+        let pinned = parse_optional_cut(
+            fields
+                .next()
+                .and_then(|field| field.strip_prefix("pinned="))
+                .ok_or("invalid bounded retention pin")?,
+        )?;
+        let recent_field = fields
+            .next()
+            .and_then(|field| field.strip_prefix("recent="))
+            .ok_or("invalid bounded retention window")?;
+        let recent = recent_field
+            .split(',')
+            .map(str::parse::<u32>)
+            .collect::<Result<Vec<_>, _>>()?;
+        let checkpoint24 = parse_optional_checkpoint(
+            fields
+                .next()
+                .and_then(|field| field.strip_prefix("checkpoint24="))
+                .ok_or("invalid checkpoint-24 reference")?,
+        )?;
+        let checkpoint32 = parse_optional_checkpoint(
+            fields
+                .next()
+                .and_then(|field| field.strip_prefix("checkpoint32="))
+                .ok_or("invalid checkpoint-32 reference")?,
+        )?;
+        if recent.is_empty() || recent.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("invalid bounded retention window".into());
+        }
+        Ok(Self {
+            pinned,
+            recent,
+            checkpoint24,
+            checkpoint32,
+        })
+    }
+
+    fn validate_history(&self) -> Result<(), Box<dyn Error>> {
+        if self == &Self::bounded_history() {
+            Ok(())
+        } else {
+            Err("unexpected bounded history retention".into())
+        }
+    }
+
+    fn validate_hybrid(&self) -> Result<(), Box<dyn Error>> {
+        let full = self.pinned == Some(24)
+            && self.recent == [29, 30, 31, 32]
+            && self.checkpoint24.is_some()
+            && self.checkpoint32.is_some();
+        // The unpinned state still references cp24 as the replay base for the
+        // recent cuts. The retired state drops that base only after the window.
+        let released = self.pinned.is_none()
+            && self.recent == [29, 30, 31, 32]
+            && self.checkpoint24.is_some()
+            && self.checkpoint32.is_some();
+        let retired = self.pinned.is_none()
+            && self.recent == [32]
+            && self.checkpoint24.is_none()
+            && self.checkpoint32.is_some();
+        if full || released || retired {
+            Ok(())
+        } else {
+            Err("unexpected bounded hybrid retention".into())
+        }
+    }
+
+    fn retains(&self, cut: u32) -> bool {
+        self.pinned == Some(cut) || self.recent.contains(&cut)
+    }
+}
+
+fn parse_optional_cut(raw: &str) -> Result<Option<u32>, Box<dyn Error>> {
+    if raw == "none" {
+        Ok(None)
+    } else {
+        Ok(Some(raw.parse()?))
+    }
+}
+
+fn parse_optional_checkpoint(raw: &str) -> Result<Option<uuid::Uuid>, Box<dyn Error>> {
+    if raw == "none" {
+        Ok(None)
+    } else {
+        Ok(Some(uuid::Uuid::parse_str(raw)?))
+    }
+}
+
+async fn load_retention_root(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+) -> Result<(RetentionRoot, UpdateVersion), Box<dyn Error>> {
+    let result = store.get(&Path::from(format!("{name}/root"))).await?;
+    let version = UpdateVersion {
+        e_tag: result.meta.e_tag.clone(),
+        version: result.meta.version.clone(),
+    };
+    let body = result.bytes().await?;
+    let root = RetentionRoot::parse(std::str::from_utf8(&body)?)?;
+    Ok((root, version))
+}
+
+async fn cas_retention_root(
+    store: &Arc<dyn ObjectStore>,
+    name: &str,
+    expected: &str,
+    root: &RetentionRoot,
+) -> Result<(), Box<dyn Error>> {
+    let path = Path::from(format!("{name}/root"));
+    let current = store.get(&path).await?;
+    let version = UpdateVersion {
+        e_tag: current.meta.e_tag.clone(),
+        version: current.meta.version.clone(),
+    };
+    let body = current.bytes().await?;
+    if std::str::from_utf8(&body)? != expected {
+        return Err("bounded retention root changed".into());
+    }
+    store
+        .put_opts(&path, root.encode().into(), PutMode::Update(version).into())
+        .await?;
+    Ok(())
+}
+
+/// Writes all 32 synthetic cuts, then publishes the retained-cut contract
+/// before removing the other history rows. `name` must be a run-owned prefix.
+pub(crate) async fn write_bounded_history(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+) -> Result<(), Box<dyn Error>> {
+    write_and_verify(&store, name, false, None, true).await?;
+    cas_retention_root(&store, name, "32", &RetentionRoot::bounded_history()).await?;
+
+    let db = open_profile_db(format!("{name}/index"), store.clone(), true).await?;
+    let mut batch = WriteBatch::new();
+    for cut in 1_u32..=32 {
+        if cut != 24 && !(29..=32).contains(&cut) {
+            batch.delete(format!("cut/{cut}"));
+        }
+    }
+    db.write(batch).await?.await_durable().await?;
+    db.close().await?;
+    let admin = slatedb::admin::AdminBuilder::new(format!("{name}/index"), store).build();
+    admin
+        .run_gc_once(slatedb::config::GarbageCollectorOptions::default())
+        .await?;
+    Ok(())
+}
+
+/// Reuses the 32-update hybrid fixture. It registers durable checkpoints for
+/// cuts 24 and 32 in the root before pruning every delta except 25–31.
+pub(crate) async fn write_bounded_hybrid(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+) -> Result<(), Box<dyn Error>> {
+    let (checkpoint24, _) = write_and_verify(&store, name, true, None, true).await?;
+    let checkpoint24 =
+        uuid::Uuid::parse_str(checkpoint24.as_deref().ok_or("missing cut-24 checkpoint")?)?;
+
+    let db = open_profile_db(format!("{name}/index"), store.clone(), true).await?;
+    let mut batch = WriteBatch::new();
+    batch.put(b"value", b"32");
+    batch.put(b"_meta/applied_cut", b"32");
+    db.write(batch).await?.await_durable().await?;
+    let checkpoint32 = db
+        .create_checkpoint(
+            slatedb::config::CheckpointScope::All,
+            &slatedb::config::CheckpointOptions {
+                lifetime: None,
+                source: None,
+                name: Some("bounded-retention-32".to_owned()),
+            },
+        )
+        .await?
+        .id;
+    db.close().await?;
+
+    let admin = slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
+    let checkpoints = admin.list_checkpoints(None).await?;
+    if !checkpoints
+        .iter()
+        .any(|checkpoint| checkpoint.id == checkpoint24)
+        || !checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.id == checkpoint32)
+    {
+        return Err("required hybrid checkpoint is not durable".into());
+    }
+    let old_root = format!("32:{checkpoint24}");
+    let root = RetentionRoot::bounded_hybrid(checkpoint24, checkpoint32);
+    cas_retention_root(&store, name, &old_root, &root).await?;
+
+    // The root CAS above is the retention linearization point. Pruning before
+    // it could leave a visible root without its promised data or checkpoint.
+    for checkpoint in checkpoints {
+        if checkpoint.id != checkpoint24 && checkpoint.id != checkpoint32 {
+            admin.delete_checkpoint(checkpoint.id).await?;
+        }
+    }
+    for cut in 1_u32..=32 {
+        if !(25..=31).contains(&cut) {
+            store
+                .delete(&Path::from(format!("{name}/delta/{cut}")))
+                .await?;
+        }
+    }
+    admin
+        .run_gc_once(slatedb::config::GarbageCollectorOptions::default())
+        .await?;
+    Ok(())
+}
+
+/// Counts current objects under this run's storage prefix after bounded
+/// retention pruning/GC. The object limit keeps the diagnostic listing finite.
+pub(crate) async fn measure_bounded_retained_bytes(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+) -> Result<(u64, u64), Box<dyn Error>> {
+    const MAX_OBJECTS: u64 = 1000;
+    let prefix = Path::from(format!("{name}/"));
+    let mut objects = store.list(Some(&prefix));
+    let mut count = 0_u64;
+    let mut bytes = 0_u64;
+    while let Some(object) = objects.next().await {
+        let object = object?;
+        count = count
+            .checked_add(1)
+            .ok_or("retained object count overflow")?;
+        if count > MAX_OBJECTS {
+            return Err("bounded retention object listing limit exceeded".into());
+        }
+        let size = u64::try_from(object.size)?;
+        bytes = bytes
+            .checked_add(size)
+            .ok_or("retained object byte count overflow")?;
+    }
+    Ok((count, bytes))
+}
+
+pub(crate) async fn reopen_bounded_layout(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+    hybrid: bool,
+) -> Result<(u128, u128, u128, u64, u64), Box<dyn Error>> {
+    let root = store
+        .get(&Path::from(format!("{name}/root")))
+        .await?
+        .bytes()
+        .await?;
+    let root = RetentionRoot::parse(std::str::from_utf8(&root)?)?;
+    if hybrid {
+        root.validate_hybrid()?;
+        let admin =
+            slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
+        let checkpoints = admin.list_checkpoints(None).await?;
+        if [root.checkpoint24, root.checkpoint32]
+            .into_iter()
+            .flatten()
+            .any(|id| !checkpoints.iter().any(|checkpoint| checkpoint.id == id))
+        {
+            return Err("registered checkpoint missing before writable reopen".into());
+        }
+    } else {
+        root.validate_history()?;
+    }
+
+    let open_started = Instant::now();
+    let db = open_profile_db(format!("{name}/index"), store.clone(), true).await?;
+    let open_us = open_started.elapsed().as_micros();
+    let options = ReadOptions::new()
+        .with_cache_blocks(false)
+        .with_max_concurrent_sources(1);
+    if hybrid {
+        for key in ["value", "_meta/applied_cut"] {
+            if db.get_with_options(key, &options).await?.as_deref() != Some(b"32".as_slice()) {
+                return Err("hybrid writable reopen did not recover the committed cut".into());
+            }
+        }
+    } else {
+        for cut in [24_u32, 29, 30, 31, 32] {
+            if db
+                .get_with_options(format!("cut/{cut}"), &options)
+                .await?
+                .as_deref()
+                != Some(cut.to_string().as_bytes())
+            {
+                return Err("history writable reopen lost a retained cut".into());
+            }
+        }
+        if db.get_with_options("cut/28", &options).await?.is_some() {
+            return Err("history writable reopen exposed an unretained cut".into());
+        }
+    }
+
+    let write_started = Instant::now();
+    let mut batch = WriteBatch::new();
+    batch.put("_meta/qualification_reopen", b"32");
+    db.write(batch).await?.await_durable().await?;
+    let write_us = write_started.elapsed().as_micros();
+    db.close().await?;
+
+    let reopen_started = Instant::now();
+    let reopened = open_profile_db(format!("{name}/index"), store.clone(), true).await?;
+    if reopened
+        .get_with_options("_meta/qualification_reopen", &options)
+        .await?
+        .as_deref()
+        != Some(b"32".as_slice())
+    {
+        return Err("writable reopen marker was not durable".into());
+    }
+    let reopen_us = reopen_started.elapsed().as_micros();
+    reopened.close().await?;
+
+    let admin = slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
+    if hybrid {
+        let root_bytes = store
+            .get(&Path::from(format!("{name}/root")))
+            .await?
+            .bytes()
+            .await?;
+        let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
+        root.validate_hybrid()?;
+        let retained = [root.checkpoint24, root.checkpoint32]
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::HashSet<_>>();
+        for checkpoint in admin.list_checkpoints(None).await? {
+            if !retained.contains(&checkpoint.id) {
+                admin.delete_checkpoint(checkpoint.id).await?;
+            }
+        }
+        let checkpoints = admin.list_checkpoints(None).await?;
+        if checkpoints.len() != retained.len()
+            || checkpoints
+                .iter()
+                .any(|checkpoint| !retained.contains(&checkpoint.id))
+        {
+            return Err("hybrid checkpoint inventory differs from the retention root".into());
+        }
+    }
+    admin
+        .run_gc_once(slatedb::config::GarbageCollectorOptions::default())
+        .await?;
+    if hybrid {
+        let root_bytes = store
+            .get(&Path::from(format!("{name}/root")))
+            .await?
+            .bytes()
+            .await?;
+        let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
+        root.validate_hybrid()?;
+        let retained = [root.checkpoint24, root.checkpoint32]
+            .into_iter()
+            .flatten()
+            .collect::<std::collections::HashSet<_>>();
+        let checkpoints = admin.list_checkpoints(None).await?;
+        if checkpoints.len() != retained.len()
+            || checkpoints
+                .iter()
+                .any(|checkpoint| !retained.contains(&checkpoint.id))
+        {
+            return Err("checkpoint inventory changed during bounded GC".into());
+        }
+    }
+    let (current_objects, current_bytes) = measure_bounded_retained_bytes(store, name).await?;
+    Ok((open_us, write_us, reopen_us, current_objects, current_bytes))
+}
+
+pub(crate) async fn open_bounded_writable_layout(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+    hybrid: bool,
+) -> Result<Db, Box<dyn Error>> {
+    let (root, _) = load_retention_root(&store, name).await?;
+    if hybrid {
+        root.validate_hybrid()?;
+    } else {
+        root.validate_history()?;
+    }
+    let db = open_profile_db(format!("{name}/index"), store, true).await?;
+    let options = ReadOptions::new()
+        .with_cache_blocks(false)
+        .with_max_concurrent_sources(1);
+    if hybrid {
+        if db.get_with_options("value", &options).await?.as_deref() != Some(b"32".as_slice()) {
+            return Err("hybrid idle writer lost the latest committed cut".into());
+        }
+    } else {
+        for cut in [24_u32, 29, 30, 31, 32] {
+            if db
+                .get_with_options(format!("cut/{cut}"), &options)
+                .await?
+                .as_deref()
+                != Some(cut.to_string().as_bytes())
+            {
+                return Err("history idle writer lost a retained cut".into());
+            }
+        }
+    }
+    Ok(db)
+}
+
+pub(crate) struct BoundedHistoryReader {
+    store: Arc<dyn ObjectStore>,
+    name: String,
+    db: DbReader,
+}
+
+pub(crate) async fn open_bounded_history_reader(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+) -> Result<BoundedHistoryReader, Box<dyn Error>> {
+    let (root, _) = load_retention_root(&store, name).await?;
+    root.validate_history()?;
+    let db = DbReader::builder(format!("{name}/index"), store.clone())
+        .with_reader_mode(DbReaderMode::FollowLatest)
+        .with_db_cache_disabled()
+        .build()
+        .await?;
+    Ok(BoundedHistoryReader {
+        store,
+        name: name.to_owned(),
+        db,
+    })
+}
+
+impl BoundedHistoryReader {
+    pub(crate) async fn read_cut(&self, cut: u32) -> Result<u32, Box<dyn Error>> {
+        let (root, _) = load_retention_root(&self.store, &self.name).await?;
+        root.validate_history()?;
+        if !root.retains(cut) {
+            return Err("requested history cut is not retained".into());
+        }
+        let options = ReadOptions::new()
+            .with_cache_blocks(false)
+            .with_max_concurrent_sources(1);
+        let value = self
+            .db
+            .get_with_options(format!("cut/{cut}"), &options)
+            .await?
+            .ok_or("missing retained history cut")?;
+        if value.as_ref() != cut.to_string().as_bytes() {
+            return Err("history cut differs from requested cut".into());
+        }
+        Ok(cut)
+    }
+
+    pub(crate) async fn scan_retained_cuts(&self) -> Result<Vec<u32>, Box<dyn Error>> {
+        let (root, _) = load_retention_root(&self.store, &self.name).await?;
+        root.validate_history()?;
+        let options = ScanOptions::new()
+            .with_cache_blocks(false)
+            .with_max_fetch_tasks(1);
+        let mut scan = self
+            .db
+            .scan_prefix_with_options("cut/", .., &options)
+            .await?;
+        let mut cuts = Vec::new();
+        while let Some(entry) = scan.next().await? {
+            let key = std::str::from_utf8(&entry.key)?;
+            let cut: u32 = key
+                .strip_prefix("cut/")
+                .ok_or("history scan returned an unexpected key")?
+                .parse()?;
+            if !root.retains(cut) || entry.value.as_ref() != cut.to_string().as_bytes() {
+                return Err("history scan exposed invalid or unretained data".into());
+            }
+            cuts.push(cut);
+        }
+        if cuts != [24, 29, 30, 31, 32] {
+            return Err("history scan did not return the complete retained set".into());
+        }
+        Ok(cuts)
+    }
+
+    pub(crate) async fn close(self) -> Result<(), Box<dyn Error>> {
+        self.db.close().await?;
+        Ok(())
+    }
+}
+
+pub(crate) struct BoundedHybridReader {
+    store: Arc<dyn ObjectStore>,
+    name: String,
+    checkpoint24_id: Option<uuid::Uuid>,
+    checkpoint24: Option<DbReader>,
+    checkpoint32_id: uuid::Uuid,
+    checkpoint32: DbReader,
+}
+
+pub(crate) async fn open_bounded_hybrid_reader(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+) -> Result<BoundedHybridReader, Box<dyn Error>> {
+    let (root, _) = load_retention_root(&store, name).await?;
+    root.validate_hybrid()?;
+    let checkpoint24_id = root.checkpoint24;
+    let checkpoint32_id = root
+        .checkpoint32
+        .ok_or("missing required latest checkpoint reference")?;
+    let admin = slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
+    let checkpoints = admin.list_checkpoints(None).await?;
+    if !checkpoints
+        .iter()
+        .any(|checkpoint| checkpoint.id == checkpoint32_id)
+        || checkpoint24_id
+            .is_some_and(|id| !checkpoints.iter().any(|checkpoint| checkpoint.id == id))
+    {
+        return Err("root references a missing hybrid checkpoint".into());
+    }
+    let checkpoint24 = match checkpoint24_id {
+        Some(id) => Some(
+            DbReader::builder(format!("{name}/index"), store.clone())
+                .with_reader_mode(DbReaderMode::Checkpoint(id))
+                .with_db_cache_disabled()
+                .build()
+                .await?,
+        ),
+        None => None,
+    };
+    let checkpoint32 = DbReader::builder(format!("{name}/index"), store.clone())
+        .with_reader_mode(DbReaderMode::Checkpoint(checkpoint32_id))
+        .with_db_cache_disabled()
+        .build()
+        .await?;
+    if let Some(reader) = checkpoint24.as_ref() {
+        read_slate_cut(reader, 24).await?;
+    }
+    read_slate_cut(&checkpoint32, 32).await?;
+    Ok(BoundedHybridReader {
+        store,
+        name: name.to_owned(),
+        checkpoint24_id,
+        checkpoint24,
+        checkpoint32_id,
+        checkpoint32,
+    })
+}
+
+impl BoundedHybridReader {
+    pub(crate) async fn read_cut(&self, cut: u32) -> Result<u32, Box<dyn Error>> {
+        let (root, _) = load_retention_root(&self.store, &self.name).await?;
+        root.validate_hybrid()?;
+        if !root.retains(cut) {
+            return Err("requested hybrid cut is not retained".into());
+        }
+        if cut == 32 {
+            if root.checkpoint32 != Some(self.checkpoint32_id) {
+                return Err("latest checkpoint reference changed".into());
+            }
+            return read_slate_cut(&self.checkpoint32, 32).await;
+        }
+        if !(cut == 24 || (29..=31).contains(&cut)) || root.checkpoint24 != self.checkpoint24_id {
+            return Err("pinned checkpoint reference changed".into());
+        }
+        let checkpoint24 = self
+            .checkpoint24
+            .as_ref()
+            .ok_or("missing required pinned checkpoint reference")?;
+        let mut total = read_slate_cut(checkpoint24, 24).await?;
+        if cut == 24 {
+            return Ok(total);
+        }
+        for epoch in 25..=cut {
+            let bytes = self
+                .store
+                .get(&Path::from(format!("{}/delta/{epoch}", self.name)))
+                .await?
+                .bytes()
+                .await?;
+            if bytes.as_ref() != b"1" {
+                return Err("invalid required hybrid delta".into());
+            }
+            total = total.checked_add(1).ok_or("hybrid replay overflow")?;
+        }
+        if total != cut {
+            return Err("hybrid retained read differs from requested cut".into());
+        }
+        Ok(total)
+    }
+
+    pub(crate) async fn scan_retained_cuts(&self) -> Result<Vec<u32>, Box<dyn Error>> {
+        let (root, _) = load_retention_root(&self.store, &self.name).await?;
+        root.validate_hybrid()?;
+        let mut cuts = Vec::new();
+        if root.checkpoint24.is_some() {
+            let checkpoint24 = self
+                .checkpoint24
+                .as_ref()
+                .ok_or("missing required replay checkpoint")?;
+            read_slate_cut(checkpoint24, 24).await?;
+            let prefix = Path::from(format!("{}/delta/", self.name));
+            let mut objects = self.store.list(Some(&prefix));
+            let mut deltas = std::collections::BTreeMap::new();
+            while let Some(object) = objects.next().await {
+                let object = object?;
+                let path = object.location.to_string();
+                let epoch: u32 = path
+                    .strip_prefix(&format!("{}/delta/", self.name))
+                    .ok_or("hybrid scan returned an object outside the exact delta prefix")?
+                    .parse()?;
+                if !(25..=31).contains(&epoch) || deltas.insert(epoch, path).is_some() {
+                    return Err("hybrid scan returned an unexpected delta".into());
+                }
+            }
+            if deltas.len() != 7
+                || deltas.keys().copied().collect::<Vec<_>>() != (25..=31).collect::<Vec<_>>()
+            {
+                return Err("hybrid scan did not discover all retained deltas".into());
+            }
+            if root.retains(24) {
+                cuts.push(24);
+            }
+            let mut total = 24_u32;
+            for epoch in 25..=31 {
+                let path = deltas.get(&epoch).ok_or("missing scanned delta")?;
+                let body = self
+                    .store
+                    .get(&Path::from(path.as_str()))
+                    .await?
+                    .bytes()
+                    .await?;
+                if body.as_ref() != b"1" {
+                    return Err("hybrid scan read an invalid delta".into());
+                }
+                total = total.checked_add(1).ok_or("hybrid scan overflow")?;
+                if root.retains(epoch) {
+                    cuts.push(total);
+                }
+            }
+            if total != 31 {
+                return Err("hybrid scan did not cover its retained prefix".into());
+            }
+        } else if self
+            .store
+            .list(Some(&Path::from(format!("{}/delta/", self.name))))
+            .next()
+            .await
+            .transpose()?
+            .is_some()
+        {
+            return Err("retired hybrid replay window still has deltas".into());
+        }
+        if root.retains(32) {
+            read_slate_cut(&self.checkpoint32, 32).await?;
+            cuts.push(32);
+        }
+        let mut expected = root
+            .pinned
+            .into_iter()
+            .chain(root.recent.iter().copied())
+            .collect::<Vec<_>>();
+        expected.sort_unstable();
+        if cuts != expected {
+            return Err("hybrid scan returned the wrong retained cuts".into());
+        }
+        Ok(cuts)
+    }
+
+    pub(crate) async fn close(self) -> Result<(), Box<dyn Error>> {
+        let checkpoint24_result = match self.checkpoint24 {
+            Some(reader) => reader.close().await.map_err(Box::<dyn Error>::from),
+            None => Ok(()),
+        };
+        let checkpoint32_result = self
+            .checkpoint32
+            .close()
+            .await
+            .map_err(Box::<dyn Error>::from);
+        checkpoint24_result?;
+        checkpoint32_result?;
+        Ok(())
+    }
+}
+
+async fn read_slate_cut(db: &DbReader, cut: u32) -> Result<u32, Box<dyn Error>> {
+    let expected = cut.to_string();
+    let options = ReadOptions::new()
+        .with_cache_blocks(false)
+        .with_max_concurrent_sources(1);
+    for key in ["value", "_meta/applied_cut"] {
+        let value = db
+            .get_with_options(key, &options)
+            .await?
+            .ok_or("missing checkpoint state")?;
+        if value.as_ref() != expected.as_bytes() {
+            return Err("checkpoint state does not match its registered cut".into());
+        }
+    }
+    Ok(cut)
+}
+
+/// Temporarily removes the run-owned delta for cut 30. The expected result is
+/// the provider's NotFound error from the bounded read; the object is restored
+/// before this helper returns, including when the negative control fails.
+pub(crate) struct MissingDeltaControlResult {
+    pub(crate) delete_response: &'static str,
+    pub(crate) restore_response: &'static str,
+}
+
+async fn restore_control_delta(
+    store: &Arc<dyn ObjectStore>,
+    path: &Path,
+    expected: &slatedb::object_store::PutPayload,
+) -> Result<&'static str, Box<dyn Error>> {
+    let first = store
+        .put_opts(path, expected.clone(), PutMode::Create.into())
+        .await;
+    match store.get(path).await {
+        Ok(result) => {
+            if result.bytes().await?.as_ref() == b"1" {
+                Ok(if first.is_ok() {
+                    "ok_present"
+                } else {
+                    "error_present"
+                })
+            } else {
+                Err("hybrid negative-control delta changed before restoration".into())
+            }
+        }
+        Err(slatedb::object_store::Error::NotFound { .. }) => {
+            // A failed restore may not have committed. Retry only this
+            // run-owned create to avoid leaving the injected control damaged.
+            let _ = store
+                .put_opts(path, expected.clone(), PutMode::Create.into())
+                .await;
+            match store.get(path).await {
+                Ok(result) => {
+                    if result.bytes().await?.as_ref() == b"1" {
+                        Err("hybrid negative-control delta required a restoration retry".into())
+                    } else {
+                        Err("hybrid negative-control delta restoration is unverified".into())
+                    }
+                }
+                _ => Err("hybrid negative-control delta restoration is unverified".into()),
+            }
+        }
+        Err(_) => {
+            // Create mode cannot overwrite an existing object; use it as a
+            // safe recovery attempt, then refuse to pass on uncertain state.
+            let _ = store
+                .put_opts(path, expected.clone(), PutMode::Create.into())
+                .await;
+            match store.get(path).await {
+                Ok(result) => {
+                    if result.bytes().await?.as_ref() == b"1" {
+                        Err("hybrid negative-control restoration read needed recovery".into())
+                    } else {
+                        Err("hybrid negative-control delta restoration is unverified".into())
+                    }
+                }
+                _ => Err("hybrid negative-control delta restoration is unverified".into()),
+            }
+        }
+    }
+}
+
+pub(crate) async fn assert_bounded_hybrid_missing_delta_fails_closed(
+    store: Arc<dyn ObjectStore>,
+    name: &str,
+) -> Result<MissingDeltaControlResult, Box<dyn Error>> {
+    // Open before deleting so only the exact delta read occurs while the
+    // required object is absent; a cancelled control is then prefix-cleanable.
+    let reader = open_bounded_hybrid_reader(store.clone(), name).await?;
+    let path = Path::from(format!("{name}/delta/30"));
+    let existing = store.get(&path).await?.bytes().await?;
+    if existing.as_ref() != b"1" {
+        return Err("required hybrid delta is not in its expected state".into());
+    }
+    let delete_result = store.delete(&path).await;
+    let delete_was_successful = delete_result.is_ok();
+    // A provider error does not establish whether the DELETE committed.
+    // Read the owned object back and proceed only when absence is observed.
+    match store.get(&path).await {
+        Ok(result) => {
+            if result.bytes().await?.as_ref() != b"1" {
+                return Err("required hybrid delta changed during negative control".into());
+            }
+            return Err("negative-control delete left required delta present".into());
+        }
+        Err(slatedb::object_store::Error::NotFound { .. }) => {}
+        Err(_) => {
+            // The delete's state cannot be established. Attempt a conditional
+            // create to restore an absent object without overwriting a present
+            // one, then confirm the expected bytes before reporting incomplete.
+            let _ = store
+                .put_opts(&path, existing.clone().into(), PutMode::Create.into())
+                .await;
+            match store.get(&path).await {
+                Ok(result) => {
+                    if result.bytes().await?.as_ref() == b"1" {
+                        return Err(
+                            "negative-control delete outcome unreadable; delta restored".into()
+                        );
+                    }
+                    return Err("negative-control delete outcome and restoration unverified".into());
+                }
+                _ => {
+                    return Err("negative-control delete outcome and restoration unverified".into())
+                }
+            }
+        }
+    }
+    let observed = {
+        let result = reader.read_cut(30).await;
+        let close = reader.close().await;
+        match (result, close) {
+            (Err(error), Ok(())) => Err(error),
+            (Ok(value), Ok(())) => Ok(value),
+            (_, Err(error)) => Err(error),
+        }
+    };
+    let restore_response = restore_control_delta(&store, &path, &existing.into()).await?;
+    match observed {
+        Err(error)
+            if matches!(
+                error.downcast_ref::<slatedb::object_store::Error>(),
+                Some(slatedb::object_store::Error::NotFound { path, .. })
+                    if path.ends_with(&format!("{name}/delta/30"))
+            ) =>
+        {
+            Ok(MissingDeltaControlResult {
+                delete_response: if delete_was_successful {
+                    "ok_absent"
+                } else {
+                    "error_absent"
+                },
+                restore_response,
+            })
+        }
+        _ => Err("missing hybrid delta did not fail closed with NotFound".into()),
+    }
+}
+
 pub async fn history_crash(
     store: Arc<dyn ObjectStore>,
     post_cas: bool,
@@ -537,7 +1454,7 @@ async fn recover_checkpoint(
     target_name: &str,
     crash_during_replay: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let mut before_ready = || Ok(());
+    let mut before_ready = || async { Ok(()) };
     recover_checkpoint_with_ready_hook(
         store,
         name,
@@ -549,14 +1466,18 @@ async fn recover_checkpoint(
     .await
 }
 
-async fn recover_checkpoint_with_ready_hook(
+async fn recover_checkpoint_with_ready_hook<F, Fut>(
     store: Arc<dyn ObjectStore>,
     name: &str,
     checkpoint_id: &str,
     target_name: &str,
     crash_during_replay: bool,
-    before_ready: &mut dyn FnMut() -> io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
+    before_ready: &mut F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
     let source = format!("{name}/index");
     let target = format!("{name}/{target_name}");
     let checkpoint = uuid::Uuid::parse_str(checkpoint_id)?;
@@ -601,14 +1522,18 @@ async fn recover_checkpoint_with_ready_hook(
     Ok(())
 }
 
-async fn replay_trailing(
+async fn replay_trailing<F, Fut>(
     store: &Arc<dyn ObjectStore>,
     name: &str,
     recovered: &Db,
     replay_from_checkpoint: bool,
     crash_during_replay: bool,
-    before_ready: &mut dyn FnMut() -> io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
+    before_ready: &mut F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
     let applied = recovered
         .get(b"_meta/applied_cut")
         .await?
@@ -640,7 +1565,7 @@ async fn replay_trailing(
         batch.put(b"_meta/applied_cut", cut.to_string().as_bytes());
         recovered.write(batch).await?.await_durable().await?;
         if crash_during_replay && cut == 27 {
-            before_ready()?;
+            before_ready().await?;
             println!("READY");
             io::stdout().flush()?;
             std::future::pending::<()>().await;
@@ -655,11 +1580,15 @@ async fn replay_trailing(
 
 const GUARDED_REPLAY_TARGET: &str = "replay-interrupted";
 
-pub(crate) async fn guarded_replay_crash_with_ready_hook(
+pub(crate) async fn guarded_replay_crash_with_ready_hook<F, Fut>(
     store: Arc<dyn ObjectStore>,
-    before_ready: impl FnMut() -> io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
-    write_and_verify(&store, "synthetic-delta", true, None).await?;
+    before_ready: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
+    write_and_verify(&store, "synthetic-delta", true, None, false).await?;
     crash_replay_with_ready_hook(store, GUARDED_REPLAY_TARGET, before_ready).await
 }
 
@@ -673,14 +1602,18 @@ pub(crate) async fn guarded_resume_replay(
 }
 
 pub async fn crash_replay(store: Arc<dyn ObjectStore>, target: &str) -> Result<(), Box<dyn Error>> {
-    crash_replay_with_ready_hook(store, target, || Ok(())).await
+    crash_replay_with_ready_hook(store, target, || async { Ok(()) }).await
 }
 
-async fn crash_replay_with_ready_hook(
+async fn crash_replay_with_ready_hook<F, Fut>(
     store: Arc<dyn ObjectStore>,
     target: &str,
-    mut before_ready: impl FnMut() -> io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
+    mut before_ready: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
     let root = store
         .get(&Path::from("synthetic-delta/root"))
         .await?
@@ -729,7 +1662,7 @@ async fn resume_replay_observed(
         Some(b"27".as_slice())
     );
     observe("restore");
-    let mut before_ready = || Ok(());
+    let mut before_ready = || async { Ok(()) };
     replay_trailing(
         &store,
         "synthetic-delta",
@@ -848,7 +1781,124 @@ pub async fn paired_write(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use futures_util::stream::{BoxStream, StreamExt};
+    use slatedb::object_store as os;
     use slatedb::object_store::memory::InMemory;
+
+    #[derive(Debug)]
+    struct LostMutationResponseStore {
+        inner: Arc<dyn ObjectStore>,
+        lose_delete_response: std::sync::atomic::AtomicBool,
+        lose_restore_response: std::sync::atomic::AtomicBool,
+        fail_restore_before_commit: std::sync::atomic::AtomicBool,
+    }
+
+    impl std::fmt::Display for LostMutationResponseStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "lost-mutation-response({})", self.inner)
+        }
+    }
+
+    fn dropped_response(operation: &'static str) -> os::Error {
+        os::Error::Generic {
+            store: "synthetic-retention-response-loss",
+            source: Box::new(io::Error::new(io::ErrorKind::Other, operation)),
+        }
+    }
+
+    #[async_trait]
+    impl ObjectStore for LostMutationResponseStore {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: os::PutPayload,
+            options: os::PutOptions,
+        ) -> os::Result<os::PutResult> {
+            if self
+                .fail_restore_before_commit
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err(dropped_response("restore failed before commit"));
+            }
+            let result = self.inner.put_opts(path, payload, options).await?;
+            if self
+                .lose_restore_response
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                Err(dropped_response("restore response dropped after commit"))
+            } else {
+                Ok(result)
+            }
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            options: os::PutMultipartOptions,
+        ) -> os::Result<Box<dyn os::MultipartUpload>> {
+            self.inner.put_multipart_opts(path, options).await
+        }
+
+        async fn get_opts(
+            &self,
+            path: &Path,
+            options: os::GetOptions,
+        ) -> os::Result<os::GetResult> {
+            self.inner.get_opts(path, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            paths: BoxStream<'static, os::Result<Path>>,
+        ) -> BoxStream<'static, os::Result<Path>> {
+            let result = self.inner.delete_stream(paths);
+            if self
+                .lose_delete_response
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                Box::pin(result.map(|item| match item {
+                    Ok(_) => Err(dropped_response("delete response dropped after commit")),
+                    Err(error) => Err(error),
+                }))
+            } else {
+                result
+            }
+        }
+
+        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, os::Result<os::ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(&self, prefix: Option<&Path>) -> os::Result<os::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            options: os::CopyOptions,
+        ) -> os::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    fn response_loss_store(
+        inner: Arc<dyn ObjectStore>,
+        lose_delete: bool,
+        lose_restore: bool,
+        fail_restore_before_commit: bool,
+    ) -> Arc<dyn ObjectStore> {
+        Arc::new(LostMutationResponseStore {
+            inner,
+            lose_delete_response: std::sync::atomic::AtomicBool::new(lose_delete),
+            lose_restore_response: std::sync::atomic::AtomicBool::new(lose_restore),
+            fail_restore_before_commit: std::sync::atomic::AtomicBool::new(
+                fail_restore_before_commit,
+            ),
+        })
+    }
 
     #[tokio::test]
     async fn guarded_replay_resumes_non_idempotent_increments_after_cut_27() {
@@ -996,5 +2046,391 @@ mod tests {
         exercise(Arc::new(InMemory::new()), true, None)
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_retention_reads_exact_cuts_and_rejects_unretained_cuts() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let history_name = "bounded-history-test";
+        write_bounded_history(store.clone(), history_name)
+            .await
+            .unwrap();
+        reopen_bounded_layout(store.clone(), history_name, false)
+            .await
+            .unwrap();
+        let (history_objects, history_bytes) =
+            measure_bounded_retained_bytes(store.clone(), history_name)
+                .await
+                .unwrap();
+        assert!(history_objects > 0 && history_bytes > 0);
+        let history = open_bounded_history_reader(store.clone(), history_name)
+            .await
+            .unwrap();
+        assert_eq!(
+            history.scan_retained_cuts().await.unwrap(),
+            [24, 29, 30, 31, 32]
+        );
+        for cut in [24, 29, 30, 31, 32] {
+            assert_eq!(history.read_cut(cut).await.unwrap(), cut);
+        }
+        for cut in [1, 23, 25, 28, 33] {
+            assert!(history.read_cut(cut).await.is_err());
+        }
+        history.close().await.unwrap();
+        let history_db = Db::open(format!("{history_name}/index"), store.clone())
+            .await
+            .unwrap();
+        for cut in 1_u32..=32 {
+            let value = history_db.get(format!("cut/{cut}")).await.unwrap();
+            if cut == 24 || (29..=32).contains(&cut) {
+                assert_eq!(value.as_deref(), Some(cut.to_string().as_bytes()));
+            } else {
+                assert_eq!(value, None);
+            }
+        }
+        history_db.close().await.unwrap();
+
+        let hybrid_name = "bounded-hybrid-test";
+        write_bounded_hybrid(store.clone(), hybrid_name)
+            .await
+            .unwrap();
+        reopen_bounded_layout(store.clone(), hybrid_name, true)
+            .await
+            .unwrap();
+        let (hybrid_objects, hybrid_bytes) =
+            measure_bounded_retained_bytes(store.clone(), hybrid_name)
+                .await
+                .unwrap();
+        assert!(hybrid_objects > 0 && hybrid_bytes > 0);
+        let hybrid = open_bounded_hybrid_reader(store.clone(), hybrid_name)
+            .await
+            .unwrap();
+        assert_eq!(
+            hybrid.scan_retained_cuts().await.unwrap(),
+            [24, 29, 30, 31, 32]
+        );
+        for cut in [24, 29, 30, 31, 32] {
+            assert_eq!(hybrid.read_cut(cut).await.unwrap(), cut);
+        }
+        for cut in [1, 23, 25, 28, 33] {
+            assert!(hybrid.read_cut(cut).await.is_err());
+        }
+        hybrid.close().await.unwrap();
+
+        for cut in 1_u32..=32 {
+            let path = Path::from(format!("{hybrid_name}/delta/{cut}"));
+            if (25..=31).contains(&cut) {
+                assert_eq!(
+                    store
+                        .get(&path)
+                        .await
+                        .unwrap()
+                        .bytes()
+                        .await
+                        .unwrap()
+                        .as_ref(),
+                    b"1"
+                );
+            } else {
+                assert!(matches!(
+                    store.get(&path).await,
+                    Err(slatedb::object_store::Error::NotFound { .. })
+                ));
+            }
+        }
+
+        let (root, _) = load_retention_root(&store, hybrid_name).await.unwrap();
+        root.validate_hybrid().unwrap();
+        let checkpoint24 = root.checkpoint24.unwrap();
+        let checkpoint32 = root.checkpoint32.unwrap();
+        let admin =
+            slatedb::admin::AdminBuilder::new(format!("{hybrid_name}/index"), store.clone())
+                .build();
+        let checkpoints = admin.list_checkpoints(None).await.unwrap();
+        assert_eq!(checkpoints.len(), 2);
+        assert!(checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.id == checkpoint24));
+        assert!(checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.id == checkpoint32));
+
+        assert_bounded_hybrid_missing_delta_fails_closed(store.clone(), hybrid_name)
+            .await
+            .unwrap();
+        let restored = open_bounded_hybrid_reader(store.clone(), hybrid_name)
+            .await
+            .unwrap();
+        assert_eq!(restored.read_cut(30).await.unwrap(), 30);
+        restored.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn missing_delta_control_reconciles_delete_error_after_commit() {
+        let base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let name = "bounded-hybrid-delete-response-test";
+        write_bounded_hybrid(base.clone(), name).await.unwrap();
+        let store = response_loss_store(base.clone(), true, false, false);
+        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+            .await
+            .unwrap();
+        assert_eq!(result.delete_response, "error_absent");
+        assert_eq!(result.restore_response, "ok_present");
+        assert_eq!(
+            base.get(&Path::from(format!("{name}/delta/30")))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"1"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_delta_control_reconciles_restore_error_after_commit() {
+        let base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let name = "bounded-hybrid-restore-response-test";
+        write_bounded_hybrid(base.clone(), name).await.unwrap();
+        let store = response_loss_store(base.clone(), false, true, false);
+        let result = assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+            .await
+            .unwrap();
+        assert_eq!(result.delete_response, "ok_absent");
+        assert_eq!(result.restore_response, "error_present");
+        assert_eq!(
+            base.get(&Path::from(format!("{name}/delta/30")))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"1"
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_delta_control_restores_after_precommit_restore_failure_and_fails_closed() {
+        let base: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let name = "bounded-hybrid-precommit-restore-test";
+        write_bounded_hybrid(base.clone(), name).await.unwrap();
+        let store = response_loss_store(base.clone(), false, false, true);
+        assert!(
+            assert_bounded_hybrid_missing_delta_fails_closed(store, name)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            base.get(&Path::from(format!("{name}/delta/30")))
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()
+                .as_ref(),
+            b"1"
+        );
+    }
+
+    #[tokio::test]
+    async fn hybrid_pin_release_keeps_checkpoint_until_recent_window_retires() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let name = "bounded-hybrid-pin-test";
+        write_bounded_hybrid(store.clone(), name).await.unwrap();
+        let (root, _) = load_retention_root(&store, name).await.unwrap();
+        root.validate_hybrid().unwrap();
+        let checkpoint24 = root.checkpoint24.unwrap();
+        let checkpoint32 = root.checkpoint32.unwrap();
+        let admin =
+            slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
+        let checkpoints = admin.list_checkpoints(None).await.unwrap();
+        assert!(checkpoints
+            .iter()
+            .any(|checkpoint| checkpoint.id == checkpoint24));
+
+        // Releasing the explicit pin does not release its checkpoint while the
+        // recent cuts still replay from it.
+        let mut unpinned = root;
+        unpinned.pinned = None;
+        cas_retention_root(
+            &store,
+            name,
+            &RetentionRoot::bounded_hybrid(checkpoint24, checkpoint32).encode(),
+            &unpinned,
+        )
+        .await
+        .unwrap();
+        let (observed, _) = load_retention_root(&store, name).await.unwrap();
+        assert_eq!(observed, unpinned);
+        let recent = open_bounded_hybrid_reader(store.clone(), name)
+            .await
+            .unwrap();
+        assert!(recent.read_cut(24).await.is_err());
+        for cut in [29, 30, 31, 32] {
+            assert_eq!(recent.read_cut(cut).await.unwrap(), cut);
+        }
+        assert_eq!(recent.scan_retained_cuts().await.unwrap(), [29, 30, 31, 32]);
+        recent.close().await.unwrap();
+        assert!(admin
+            .list_checkpoints(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|checkpoint| checkpoint.id == checkpoint24));
+
+        // Retire the replay window from the root. Only then release checkpoint24.
+        let retired = RetentionRoot {
+            pinned: None,
+            recent: vec![32],
+            checkpoint24: None,
+            checkpoint32: Some(checkpoint32),
+        };
+        cas_retention_root(&store, name, &unpinned.encode(), &retired)
+            .await
+            .unwrap();
+        let (observed, _) = load_retention_root(&store, name).await.unwrap();
+        assert_eq!(observed, retired);
+        admin.delete_checkpoint(checkpoint24).await.unwrap();
+        for epoch in 25..=31 {
+            store
+                .delete(&Path::from(format!("{name}/delta/{epoch}")))
+                .await
+                .unwrap();
+        }
+        admin
+            .run_gc_once(slatedb::config::GarbageCollectorOptions::default())
+            .await
+            .unwrap();
+        let after_release = admin.list_checkpoints(None).await.unwrap();
+        assert!(!after_release
+            .iter()
+            .any(|checkpoint| checkpoint.id == checkpoint24));
+        assert!(after_release
+            .iter()
+            .any(|checkpoint| checkpoint.id == checkpoint32));
+        let latest = open_bounded_hybrid_reader(store, name).await.unwrap();
+        assert_eq!(latest.read_cut(32).await.unwrap(), 32);
+        assert_eq!(latest.scan_retained_cuts().await.unwrap(), [32]);
+        assert!(latest.read_cut(24).await.is_err());
+        assert!(latest.read_cut(30).await.is_err());
+        latest.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_phase_checkpoint_excludes_later_writes() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "two-phase-checkpoint-cut";
+        let db = Db::builder(path, store.clone())
+            .with_settings(Settings {
+                flush_interval: Some(Duration::from_secs(3600)),
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        db.put(b"before", b"v1").await.unwrap();
+        let handle = db
+            .begin_checkpoint(
+                slatedb::config::CheckpointScope::All,
+                &slatedb::config::CheckpointOptions::default(),
+            )
+            .await
+            .unwrap();
+        db.put(b"after", b"v2").await.unwrap();
+        let checkpoint = handle.wait().await.unwrap();
+        let reader = DbReader::builder(path, store)
+            .with_reader_mode(DbReaderMode::Checkpoint(checkpoint.id))
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.get(b"before").await.unwrap().as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(reader.get(b"after").await.unwrap(), None);
+        reader.close().await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn dropping_two_phase_checkpoint_handle_does_not_cancel_accepted_work() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "two-phase-checkpoint-dropped-handle";
+        let db = Db::builder(path, store.clone())
+            .with_settings(Settings {
+                flush_interval: Some(Duration::from_secs(3600)),
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        db.put(b"before", b"v1").await.unwrap();
+        let handle = db
+            .begin_checkpoint(
+                slatedb::config::CheckpointScope::All,
+                &slatedb::config::CheckpointOptions::default(),
+            )
+            .await
+            .unwrap();
+        let checkpoint_id = handle.id();
+        drop(handle);
+        db.put(b"after", b"v2").await.unwrap();
+
+        let admin = slatedb::admin::AdminBuilder::new(path, store.clone()).build();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if admin
+                    .list_checkpoints(None)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|checkpoint| checkpoint.id == checkpoint_id)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("dropping the handle must not cancel the checkpoint");
+
+        let reader = DbReader::builder(path, store)
+            .with_reader_mode(DbReaderMode::Checkpoint(checkpoint_id))
+            .build()
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.get(b"before").await.unwrap().as_deref(),
+            Some(b"v1".as_slice())
+        );
+        assert_eq!(reader.get(b"after").await.unwrap(), None);
+        reader.close().await.unwrap();
+        db.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finite_lifetime_checkpoint_records_expiry() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let path = "finite-lifetime-checkpoint";
+        let db = Db::builder(path, store.clone()).build().await.unwrap();
+        db.put(b"key", b"value").await.unwrap();
+        db.close().await.unwrap();
+
+        let admin = slatedb::admin::AdminBuilder::new(path, store).build();
+        let created = admin
+            .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+                lifetime: Some(Duration::from_secs(60)),
+                ..slatedb::config::CheckpointOptions::default()
+            })
+            .await
+            .unwrap();
+        let checkpoints = admin.list_checkpoints(None).await.unwrap();
+        let checkpoint = checkpoints
+            .iter()
+            .find(|checkpoint| checkpoint.id == created.id)
+            .expect("completed checkpoint must be listed");
+        assert!(checkpoint.expire_time.is_some());
     }
 }

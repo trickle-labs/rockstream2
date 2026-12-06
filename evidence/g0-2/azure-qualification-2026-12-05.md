@@ -182,9 +182,9 @@ overall ticket. The follow-up below adds case-specific per-phase floors and
 verifies publisher-wide snapshots in three separately identified crash runs.
 The original metadata run remains failed/inconclusive; a separate confirmation
 below passes the controlled response-loss and freshness checks without
-resolving the original request's commit outcome. Capacity acceptance remains
-failed, so no production layout, provider guarantee, sustained-throughput
-claim or billing total is established.
+resolving the original request's commit outcome. At this point the initial
+serialized-capacity comparison was also failed/inconclusive; its later
+separately frozen current-candidate confirmation is recorded below.
 
 ## Separately frozen follow-up (2026-12-05; before new blob writes)
 
@@ -229,11 +229,14 @@ uses fresh UUID prefixes and three separately scoped experiment types:
    burst, idle and steady schedule, and a reserved read-only control GET every
    500 ms. Each cell must reconcile every input and root outcome; each control
    cell requires at least ten successful reads and no read over 2 seconds.
-   Cap: 2,048 attempts, 131,072 request-body bytes, 65,536 response bytes per
-   attempt, and the same one-use 110-second grant. Admission requires 619
-   attempts and 10,166 request-body bytes: 523 ordinary attempts including the
-   seed PUT plus 96 reserved control reads. This bounded result makes no claim
-   for 100/1,000 groups or production capacity.
+   The original comparison used 2,048 attempts, 131,072 request-body bytes,
+   65,536 response bytes per attempt and a one-use 110-second grant. Its
+   admission floor reserved 96 control reads (619 attempts total). After that
+   comparison failed and a separate diagnosis showed that a 110-second
+   schedule at 500 ms can require 220 control reads, the current-candidate
+   confirmation used a separately reviewed reserve of 224 and a 747-attempt
+   admission floor. Neither profile makes a claim for 100/1,000 groups or
+   production capacity.
 3. **Crash publisher accounting confirmation:** separately repeat the pure
    exact-parent, hybrid after-CAS and hybrid mid-apply process-kill cases only
    to retain publisher-wide HTTP snapshots across SIGKILL. Each publish and
@@ -401,22 +404,46 @@ The separate one-cell diagnostic reservation adds USD $0.25 to the estimated cam
 
 The original capacity comparison remains failed in its first cell, with the other cells not run. It recorded one unclassified GET transport error and 79 of 80 unique IDs in the retained root. Because GET paths were not recorded in that mutation journal, the transport error is not attributed to the missing ID. The one-cell diagnostic below did not reproduce that failure; it cannot replace the frozen comparison. The earlier statusless metadata root PUT likewise remains unresolved; its reported post-cleanup root value and missing later root version do not prove whether Azure committed it. The metadata response-loss confirmation passed separately, but neither ambiguity is retroactively resolved.
 
-### Layout disposition — no qualifying layout
+### Current-candidate serialized capacity comparison — passed; earlier outcomes preserved
+
+The separately frozen current-candidate run `ddad838a-a27c-4b27-b930-0697ffd9909d` used prefix `rockstream-g02-ddad838a-a27c-4b27-b930-0697ffd9909d/`, worker `b17eaa73-0bfc-4424-ba7f-1b2e83efbcfa`, source commit `fcb3d8744d1b079c50491a78daf1b19e7d90076b`, sorted source manifest SHA-256 `99b00333aeff81198134a116da60e8d5976d0ea7edb310ad5927140916ce6e21`, worker binary SHA-256 `2ec842ce5bff78ff17e52ca0b7bfa8b42f002a841eec5766bbc5217b08a14f15`, and coordinator SHA-256 `4a90dcd5a58b53f085cdd4ad1753b2d65b00a427a57d3c6e8f20974769f6788d`. The coordinator self-test passed and verified the pinned source, binary, dedicated service-principal identity, and qualification-profile markers.
+
+The three cells each reconciled all 80 logical inputs, owners, positions, and per-group roots. They ran with at most eight submitters and the frozen singleton/burst/idle/steady/finish/idle schedule. The control GETs were reserved by the corrected 224-attempt allowance (220 half-second ticks plus four boundary slots). The one-group cell passed 67/67 controls, maximum latency 898,553 microseconds; the ten-group at 8/s cell passed 26/26, maximum 244,277 microseconds; the ten-group at 16/s cell passed 17/17, maximum 244,140 microseconds. All were below the two-second control limit. No worker LIST or copy occurred.
+
+| Cell | Operations | Attempts | Request bytes | Response bytes consumed | Queue P50/P95 | Execution P50/P95 | Elapsed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 group, 8/s | 80/80 | 1,117 | 52,007 | 50,846 | 7.256/17.464 s | 1.081/11.922 s | 34.003 s |
+| 10 groups, 8/s | 80/80 | 206 | 640 | 666 | 2.808/8.575 ms | 0.349/0.521 s | 13.502 s |
+| 10 groups, 16/s | 80/80 | 197 | 640 | 657 | 2.375/8.154 ms | 0.345/0.393 s | 9.003 s |
+
+Across the worker, including one initial one-byte control-probe PUT, there were 1,521 attempts, 53,288 declared request-body bytes, and 52,169 response-body bytes consumed. Counters recorded 815 successful GETs and 706 PUTs: 262 status 201 and 444 expected stale-CAS 412 outcomes. There were zero 5xx responses, other statuses, transport errors, or response-body errors. The mutation journal contains 706 matched PUT dispatch/outcome pairs and no unmatched dispatches; its SHA-256 is `d9cb76a434447d16b538b55309aec260e0bc6c95c28ae8cb14b44aeefb402fa2`.
+
+The worker ran for 62.254 seconds under the 110-second grant. Sampled maximum RSS was 26,896 KiB at 250-ms intervals; this is not an enforced memory ceiling. Cleanup conditionally deleted 22 current objects under this exact prefix and independently verified zero current objects. The version listing contained 262 rows: 241 rows with known size totaling 10,244 bytes, and 21 rows with unknown size. It reported no delete markers; `isCurrentVersion` values were null, so the listing does not establish current-object state. No retained payload was downloaded. The worker's in-run root oracle establishes this comparison's logical result.
+
+Preflight rechecked StorageV2, Hot, Standard_GZRS, North Europe, HTTPS-only, versioning, change feed, seven-day blob/container soft delete, six-day point-in-time restore, and the three intended RBAC scopes. The active CLI principal matched the dedicated application ID and service-principal type. The worker used a short-lived HTTPS container-scoped user-delegation SAS with `rcwdl`; the SAS file was removed after settlement. No account keys, settings, role assignments, infrastructure, or other prefixes were accessed or changed.
+
+The freeze clarification in issue comment [#7444963412](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7444963412) corrected an imprecise sentence in the pre-write freeze. The actual implementation and tests already enforced the clarified mapping: global IDs 0–79 exactly once; owner `id % groups`; local position `id / groups + 1`; and each group root's local sequence. The clarification was posted after the run (freeze comment #7444892236 at 20:31:33 UTC; run ended 20:33:27.904 UTC; clarification at 20:36:46 UTC). Independent reviewers found this a wording correction to the already-implemented oracle, not a changed criterion. Preserve that chronology; the clarification was not pre-run.
+
+The post-rebase layout-source equivalence review found that rebase added `durable_input.rs`, explicit mode branches, and rock-core/rock-meta dependency entries, while leaving the `azure-layout-worker` and `layout_compare` code paths and pinned SlateDB/ObjectStore/Tokio dependencies unchanged. The current `MetadataCapacity` reserve change is confined to that worker profile and did not alter layout behavior. Thus the older layout results remain attributed to their original source manifest `7f20bef44bb39203364e861ae92d592c0065868687e5890c327cd1524dfb92b7` and binary `acf2bb455c028b7ab2e4053c6462e8c163a6774dc017be3371153c3ad77278d`; the later capacity pass is a separate current-candidate result. No claim is made that the older layout worker binary was rerun.
+
+The separately reserved increment was USD $0.75, moving the recorded estimated campaign total from USD $4.50 to USD $5.25. Applying the previously recorded highest transaction rate of USD $0.1165/10,000 to all 1,521 worker attempts estimates USD $0.01771965 for worker transactions; request-byte geo-replication is estimated at USD $0.000001066. The 10,244 known retained bytes correspond to about USD $0.00000044 for one month of Hot GZRS storage, plus about USD $0.00000021 of geo-replication at the recorded rates. Those estimates omit 21 retained version rows with unknown size. Azure CLI control/list/delete charges and actual billing were not queried. These are estimates, not a hard billing cap or bill.
+
+This pass qualifies only the three serialized-capacity cells and the measured resource envelope. It does not resolve the original metadata PUT or capacity GET ambiguity, establish a production capacity claim, or select a layout. The layout candidates still lack a bounded latest/pinned/recent retained-history comparison and per-instance idle/storage-cost evidence; their existing four-cut and 32-update samples retain all cuts. The current disposition remains no layout selected pending that bounded retention/cost evidence. The current worker receipt is [azure-capacity-confirmation-receipt-2026-12-05.json](azure-capacity-confirmation-receipt-2026-12-05.json), SHA-256 `00e1a638dce0b70fbf6870a5a8565d047dc34bfb0d7eb6398ef21b5dde1758e5`.
+
+### Initial layout disposition after the first capacity comparison — historical
 
 The pure-history and hybrid layout runs passed their recorded comparison,
 recovery and negative-control checks. The cold-recovery and crash/reopen
-follow-ups also passed for both paths. However, the required serialized-root
-capacity comparison failed its first cell, and the later one-cell diagnostic
-was explicitly non-qualifying, so neither candidate meets the frozen full
-acceptance. The layout run used source fingerprint
+follow-ups also passed for both paths. At this point, the serialized-root
+capacity comparison had failed its first cell and the later one-cell diagnostic
+was explicitly non-qualifying. The layout run used source fingerprint
 `7f20bef44bb39203364e861ae92d592c0065868687e5890c327cd1524dfb92b7`, while
 the capacity run used
 `6f117e3861d77950b9cb707107c2323e074a8813f5c7565ba8d2b338f155ad44`;
 they are retained as separate candidate evidence and are not represented as
-one exact-candidate comparison. No single layout is selected, and ADR 0004
-and the storage specification remain unchanged. The original capacity
-comparison's freeze prohibited retry; the diagnostic used its own reviewed
-profile and earns no capacity or layout qualification credit.
+one exact-candidate comparison. The later current-candidate capacity result
+and its limited source-equivalence review are recorded below. This historical
+disposition does not include that later result.
 
 ### Bounded restart smoke with request accounting — passed
 

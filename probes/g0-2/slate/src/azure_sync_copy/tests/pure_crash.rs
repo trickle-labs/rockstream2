@@ -29,7 +29,6 @@ const STATE: &str = "ROCKSTREAM_G02_FAKE_CRASH_STATE";
 const CHILD: &str = "azure_sync_copy::tests::checkpoint_clone::pure_crash::fake_crash_worker_child";
 const MAX_STDOUT: u64 = 16384;
 const READY: &[u8] = b"READY\n";
-const SNAPSHOT_HEADER: &[u8] = b"CRASH-PUBLISH-SNAPSHOT classes=9\n";
 const SNAPSHOT_END: &[u8] = b"CRASH-PUBLISH-SNAPSHOT-END\n";
 const PURE_ROOT: &str = "pure-w1g-post-crash/pure-history/root";
 const HYBRID_ROOT: &str = "hybrid-w1g-crash/root";
@@ -135,7 +134,7 @@ fn fake_crash_worker_child() {
                     abort_on_sync_copy_fault(run_azure_cold(store, kind, &metrics), fatal, hybrid)
                         .await?
                 }
-                _ => return run_synthetic_worker(store, phase, &metrics).await,
+                _ => return run_synthetic_worker(store, phase, &metrics, None).await,
             };
             io::stdout().lock().write_all(report.as_bytes())?;
             Ok(())
@@ -213,7 +212,7 @@ fn kill_at_ready(mut child: Child, ready_timeout: Duration, context: &str) -> i3
     reader.join().unwrap().unwrap();
     assert!(
         ready.is_ok() && status_before_kill.is_none() && kill.is_ok(),
-        "publisher {context}: readiness={ready:?}, status_before_kill={status_before_kill:?}, kill={kill:?}, final_status={exited:?}, deadline={ready_timeout:?}"
+        "publisher {context}: readiness={ready:?}, snapshot={snapshot:?}, status_before_kill={status_before_kill:?}, kill={kill:?}, final_status={exited:?}, deadline={ready_timeout:?}"
     );
     assert_crash_publish_snapshot(&snapshot, context);
     assert!(
@@ -245,7 +244,16 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
         "publisher {context}: incomplete connector snapshot: {:?}",
         lines
     );
-    assert_eq!(lines[0], SNAPSHOT_HEADER, "publisher {context}");
+    let header = std::str::from_utf8(&lines[0]).expect("snapshot header must be UTF-8");
+    let fields = header.split_ascii_whitespace().collect::<Vec<_>>();
+    assert_eq!(fields.len(), 7, "publisher {context}: {header:?}");
+    assert_eq!(fields[0], "CRASH-PUBLISH-SNAPSHOT", "publisher {context}");
+    assert_eq!(fields[1], "outcome=complete", "publisher {context}");
+    assert_eq!(fields[2], "scope=connector_dispatch", "publisher {context}");
+    assert_eq!(fields[3], "sealed=true", "publisher {context}");
+    assert_eq!(fields[4], "in_flight=0", "publisher {context}");
+    assert_eq!(fields[5], "quiescence=pass", "publisher {context}");
+    assert_eq!(fields[6], "classes=9", "publisher {context}");
     assert_eq!(lines[lines.len() - 1], SNAPSHOT_END, "publisher {context}");
 
     let mut totals = BTreeMap::<String, u64>::new();
@@ -295,6 +303,19 @@ fn assert_crash_publish_snapshot(lines: &[Vec<u8>], context: &str) {
     assert!(
         totals["response_body_consumed_bytes"] > 0,
         "publisher {context}: no consumed response bytes"
+    );
+    assert_eq!(
+        totals["attempts"],
+        totals["status_2xx"]
+            + totals["status_4xx"]
+            + totals["status_5xx"]
+            + totals["status_other"]
+            + totals["transport_errors"],
+        "publisher {context}: unclassified request outcome"
+    );
+    assert_eq!(
+        totals["response_body_errors"], 0,
+        "publisher {context}: response body did not settle"
     );
     assert!(
         totals["attempts"] <= 512,

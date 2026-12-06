@@ -32,20 +32,62 @@ fn cold_byte_difference(
     )
 }
 
-fn write_crash_publish_snapshot(metrics: &http_metrics::HttpMetrics) -> io::Result<()> {
-    let mut output = io::stdout().lock();
+fn format_crash_publish_snapshot(
+    complete: bool,
+    quiescence_passed: bool,
+    in_flight: u64,
+    snapshots: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+) -> String {
+    use std::fmt::Write as _;
+    let mut report = String::new();
     writeln!(
-        output,
-        "CRASH-PUBLISH-SNAPSHOT classes={}",
+        report,
+        "CRASH-PUBLISH-SNAPSHOT outcome={} scope=connector_dispatch sealed=true in_flight={} quiescence={} classes={}",
+        if complete { "complete" } else { "incomplete" },
+        in_flight,
+        if quiescence_passed { "pass" } else { "fail" },
         http_metrics::CLASS_NAMES.len()
-    )?;
-    for (name, snapshot) in http_metrics::CLASS_NAMES
-        .into_iter()
-        .zip(metrics.class_snapshot())
-    {
-        writeln!(output, "{}", http_metrics::format_class(name, snapshot))?;
+    )
+    .unwrap();
+    for (name, snapshot) in http_metrics::CLASS_NAMES.into_iter().zip(snapshots) {
+        writeln!(report, "{}", http_metrics::format_class(name, snapshot)).unwrap();
     }
-    writeln!(output, "CRASH-PUBLISH-SNAPSHOT-END")?;
+    writeln!(report, "CRASH-PUBLISH-SNAPSHOT-END").unwrap();
+    report
+}
+
+fn crash_snapshot_complete(
+    quiescence_passed: bool,
+    in_flight: u64,
+    snapshots: &[http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+) -> bool {
+    quiescence_passed
+        && in_flight == 0
+        && snapshots.iter().all(|row| {
+            row.response_body_errors == 0
+                && row.attempts
+                    == row.responses_2xx
+                        + row.responses_4xx
+                        + row.responses_5xx
+                        + row.responses_other
+                        + row.transport_errors
+        })
+}
+
+async fn write_crash_publish_snapshot(metrics: &http_metrics::HttpMetrics) -> io::Result<()> {
+    let quiescence = metrics
+        .seal_and_wait_for_quiescence(std::time::Duration::from_secs(3))
+        .await;
+    let snapshots = metrics.class_snapshot();
+    let in_flight = metrics.in_flight();
+    let complete = crash_snapshot_complete(quiescence.is_ok(), in_flight, &snapshots);
+    let report = format_crash_publish_snapshot(complete, quiescence.is_ok(), in_flight, snapshots);
+    let mut output = io::stdout().lock();
+    output.write_all(report.as_bytes())?;
+    output.flush()?;
+    if !complete {
+        return Err(io::Error::other("publisher HTTP snapshot is incomplete"));
+    }
     output.flush()
 }
 
@@ -231,7 +273,8 @@ fn store_from_env(
             let guarded = mutation_journal::JournalConnector {
                 inner: dispatch,
                 journal,
-                force_ambiguous: auth == "delegation-sas",
+                // The journal ignores SAS authentication keys but keeps operation queries ambiguous.
+                force_ambiguous: false,
             };
             let copy_config = match admitted_copy {
                 Some(copy) => Some((
@@ -559,8 +602,8 @@ async fn run_crash_worker(
     match (case, workload) {
         (CrashCase::Pure, Workload::CrashPublish) => {
             let store = isolate_store(store, Path::from("pure-w1g-post-crash"));
-            layout_compare::crash_pure_w1g_with_ready_hook(store, true, || {
-                write_crash_publish_snapshot(metrics)
+            layout_compare::crash_pure_w1g_with_ready_hook(store, true, || async {
+                write_crash_publish_snapshot(metrics).await
             })
             .await
         }
@@ -573,8 +616,8 @@ async fn run_crash_worker(
                 HybridPoint::AfterCas => "root",
                 HybridPoint::MidApply => "mid",
             };
-            w1g::run_with_ready_hook(store, "hybrid-w1g-crash", stage, || {
-                write_crash_publish_snapshot(metrics)
+            w1g::run_with_ready_hook(store, "hybrid-w1g-crash", stage, || async {
+                write_crash_publish_snapshot(metrics).await
             })
             .await
         }
@@ -593,8 +636,8 @@ async fn run_crash_worker(
         (CrashCase::SyntheticReplay, Workload::CrashPublish) => {
             let store = isolate_store(store, Path::from("synthetic-replay-crash"));
             abort_on_sync_copy_fault(
-                synthetic::guarded_replay_crash_with_ready_hook(store, || {
-                    write_crash_publish_snapshot(metrics)
+                synthetic::guarded_replay_crash_with_ready_hook(store, || async {
+                    write_crash_publish_snapshot(metrics).await
                 }),
                 copy_fatal,
                 true,
@@ -656,8 +699,224 @@ async fn run_synthetic_worker(
     store: Arc<dyn ObjectStore>,
     workload: azure_metadata_worker::Workload,
     metrics: &http_metrics::HttpMetrics,
+    profile: Option<azure_metadata_worker::SyntheticProfile>,
 ) -> Result<(), Box<dyn Error>> {
     use azure_metadata_worker::Workload;
+    use std::fmt::Write as _;
+    if profile == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1) {
+        let name = match workload {
+            Workload::SyntheticWrite => {
+                for (kind, name) in [
+                    ("history", "synthetic-history"),
+                    ("hybrid", "synthetic-delta"),
+                ] {
+                    let mut report = String::new();
+                    let before = metrics.class_snapshot();
+                    let started = std::time::Instant::now();
+                    match kind {
+                        "history" => synthetic::write_bounded_history(store.clone(), name).await?,
+                        "hybrid" => synthetic::write_bounded_hybrid(store.clone(), name).await?,
+                        _ => unreachable!(),
+                    }
+                    let (current_objects, current_bytes) =
+                        synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
+                    let elapsed_us = started.elapsed().as_micros();
+                    let after = metrics.class_snapshot();
+                    writeln!(report, "RETENTION-WRITE layout={kind} latest=32 pinned=24 recent=29,30,31,32 current_objects={current_objects} current_object_bytes={current_bytes} elapsed_us={elapsed_us}")?;
+                    report_retention_http(&mut report, kind, "write", before, after)?;
+                    io::stdout().lock().write_all(report.as_bytes())?;
+                }
+                println!("AZURE-RETENTION-WRITER profile=bounded-retention-v1");
+                return Ok(());
+            }
+            Workload::SyntheticDelta => "hybrid",
+            Workload::SyntheticHistory => "history",
+            _ => return Err("invalid bounded-retention worker role".into()),
+        };
+        let mut report = String::new();
+        let before_reopen = metrics.class_snapshot();
+        let (
+            reopen_open_us,
+            reopen_write_us,
+            reopen_second_open_us,
+            current_objects,
+            current_bytes,
+        ) = synthetic::reopen_bounded_layout(store.clone(), name, name == "hybrid").await?;
+        let after_reopen = metrics.class_snapshot();
+        writeln!(report, "RETENTION-REOPEN layout={name} outcome=pass open_us={reopen_open_us} durable_write_us={reopen_write_us} second_open_us={reopen_second_open_us} current_objects={current_objects} current_object_bytes={current_bytes}")?;
+        report_retention_http(
+            &mut report,
+            name,
+            "writable-reopen",
+            before_reopen,
+            after_reopen,
+        )?;
+        let before_writer_open = metrics.class_snapshot();
+        let writer =
+            synthetic::open_bounded_writable_layout(store.clone(), name, name == "hybrid").await?;
+        let after_writer_open = metrics.class_snapshot();
+        let (current_objects_before_idle, current_bytes_before_idle) =
+            synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
+        let after_before_idle_inventory = metrics.class_snapshot();
+        let before_writer_idle = after_before_idle_inventory;
+        let writer_idle_start = std::time::Instant::now();
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        let writer_idle_us = writer_idle_start.elapsed().as_micros();
+        let after_writer_idle = metrics.class_snapshot();
+        let (current_objects_after_idle, current_bytes_after_idle) =
+            synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
+        let after_after_idle_inventory = metrics.class_snapshot();
+        writer.close().await?;
+        let after_writer_close = metrics.class_snapshot();
+        writeln!(report, "RETENTION-WRITER-IDLE layout={name} outcome=pass manifest_poll_interval_ms=1000 elapsed_us={writer_idle_us} current_objects_before={current_objects_before_idle} current_objects_after={current_objects_after_idle} current_object_bytes_before={current_bytes_before_idle} current_object_bytes_after={current_bytes_after_idle}")?;
+        report_retention_http(
+            &mut report,
+            name,
+            "writable-open",
+            before_writer_open,
+            after_writer_open,
+        )?;
+        report_retention_http(
+            &mut report,
+            name,
+            "writable-idle-inventory-before",
+            after_writer_open,
+            after_before_idle_inventory,
+        )?;
+        report_retention_http(
+            &mut report,
+            name,
+            "writable-idle",
+            before_writer_idle,
+            after_writer_idle,
+        )?;
+        report_retention_http(
+            &mut report,
+            name,
+            "writable-idle-inventory-after",
+            after_writer_idle,
+            after_after_idle_inventory,
+        )?;
+        report_retention_http(
+            &mut report,
+            name,
+            "writable-close",
+            after_after_idle_inventory,
+            after_writer_close,
+        )?;
+        let before_open = metrics.class_snapshot();
+        let started = std::time::Instant::now();
+        if name == "hybrid" {
+            let reader =
+                synthetic::open_bounded_hybrid_reader(store.clone(), "synthetic-delta").await?;
+            let opened_us = started.elapsed().as_micros();
+            let before_read = metrics.class_snapshot();
+            let read_started = std::time::Instant::now();
+            for cut in [24, 29, 30, 31, 32] {
+                let value = reader.read_cut(cut).await?;
+                if value != cut {
+                    return Err(format!("hybrid retained cut {cut} returned {value}").into());
+                }
+            }
+            let read_us = read_started.elapsed().as_micros();
+            match reader.read_cut(28).await {
+                Err(error) if error.to_string() == "requested hybrid cut is not retained" => {}
+                Err(error) => {
+                    return Err(
+                        format!("unretained hybrid cut failed unexpectedly: {error}").into(),
+                    )
+                }
+                Ok(_) => return Err("unretained hybrid cut 28 was available".into()),
+            }
+            let after_read = metrics.class_snapshot();
+            let before_scan = metrics.class_snapshot();
+            let scan_started = std::time::Instant::now();
+            let scanned = reader.scan_retained_cuts().await?;
+            let scan_us = scan_started.elapsed().as_micros();
+            if scanned != [24, 29, 30, 31, 32] {
+                return Err("hybrid retained scan returned the wrong cuts".into());
+            }
+            let after_scan = metrics.class_snapshot();
+            let before_control = metrics.class_snapshot();
+            let fault = synthetic::assert_bounded_hybrid_missing_delta_fails_closed(
+                store.clone(),
+                "synthetic-delta",
+            )
+            .await?;
+            let after_control = metrics.class_snapshot();
+            println!("RETENTION-READ layout=hybrid cuts=24,29,30,31,32 unretained=28 outcome=pass open_us={opened_us} read_us={read_us}");
+            println!("RETENTION-SCAN layout=hybrid cuts=24,29,30,31,32 outcome=pass elapsed_us={scan_us}");
+            println!(
+                "RETENTION-FAULT layout=hybrid delete_response={} restore_response={} outcome=pass",
+                fault.delete_response, fault.restore_response
+            );
+            let before_idle = metrics.class_snapshot();
+            let idle_start = std::time::Instant::now();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let idle_us = idle_start.elapsed().as_micros();
+            let after_idle = metrics.class_snapshot();
+            println!("RETENTION-IDLE layout=hybrid elapsed_us={idle_us}");
+            report_retention_http(&mut report, name, "open", before_open, before_read)?;
+            report_retention_http(&mut report, name, "read", before_read, after_read)?;
+            report_retention_http(&mut report, name, "scan", before_scan, after_scan)?;
+            report_retention_http(
+                &mut report,
+                name,
+                "missing-delta-control",
+                before_control,
+                after_control,
+            )?;
+            report_retention_http(&mut report, name, "idle", before_idle, after_idle)?;
+            io::stdout().lock().write_all(report.as_bytes())?;
+            reader.close().await?;
+        } else {
+            let reader =
+                synthetic::open_bounded_history_reader(store.clone(), "synthetic-history").await?;
+            let opened_us = started.elapsed().as_micros();
+            let before_read = metrics.class_snapshot();
+            let read_started = std::time::Instant::now();
+            for cut in [24, 29, 30, 31, 32] {
+                let value = reader.read_cut(cut).await?;
+                if value != cut {
+                    return Err(format!("history retained cut {cut} returned {value}").into());
+                }
+            }
+            let read_us = read_started.elapsed().as_micros();
+            match reader.read_cut(28).await {
+                Err(error) if error.to_string() == "requested history cut is not retained" => {}
+                Err(error) => {
+                    return Err(
+                        format!("unretained history cut failed unexpectedly: {error}").into(),
+                    )
+                }
+                Ok(_) => return Err("unretained history cut 28 was available".into()),
+            }
+            let after_read = metrics.class_snapshot();
+            let before_scan = metrics.class_snapshot();
+            let scan_started = std::time::Instant::now();
+            let scanned = reader.scan_retained_cuts().await?;
+            let scan_us = scan_started.elapsed().as_micros();
+            if scanned != [24, 29, 30, 31, 32] {
+                return Err("history retained scan returned the wrong cuts".into());
+            }
+            let after_scan = metrics.class_snapshot();
+            println!("RETENTION-READ layout=history cuts=24,29,30,31,32 unretained=28 outcome=pass open_us={opened_us} read_us={read_us}");
+            println!("RETENTION-SCAN layout=history cuts=24,29,30,31,32 outcome=pass elapsed_us={scan_us}");
+            let before_idle = metrics.class_snapshot();
+            let idle_start = std::time::Instant::now();
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+            let idle_us = idle_start.elapsed().as_micros();
+            let after_idle = metrics.class_snapshot();
+            println!("RETENTION-IDLE layout=history elapsed_us={idle_us}");
+            report_retention_http(&mut report, name, "open", before_open, before_read)?;
+            report_retention_http(&mut report, name, "read", before_read, after_read)?;
+            report_retention_http(&mut report, name, "scan", before_scan, after_scan)?;
+            report_retention_http(&mut report, name, "idle", before_idle, after_idle)?;
+            io::stdout().lock().write_all(report.as_bytes())?;
+            reader.close().await?;
+        }
+        return Ok(());
+    }
     match workload {
         Workload::SyntheticWrite => {
             let report = synthetic::guarded_paired_write(store, metrics).await?;
@@ -668,6 +927,30 @@ async fn run_synthetic_worker(
         Workload::SyntheticHistory => synthetic::paired_read(store, "history", metrics).await,
         _ => Err("invalid synthetic worker phase".into()),
     }
+}
+
+fn report_retention_http(
+    output: &mut String,
+    layout: &str,
+    phase: &str,
+    before: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+    after: [http_metrics::ClassSnapshot; http_metrics::CLASS_NAMES.len()],
+) -> Result<(), Box<dyn Error>> {
+    use std::fmt::Write;
+    for (class, (before, after)) in http_metrics::CLASS_NAMES
+        .into_iter()
+        .zip(before.into_iter().zip(after))
+    {
+        let difference = after
+            .checked_difference(before)
+            .ok_or("retention HTTP counter regressed")?;
+        writeln!(
+            output,
+            "RETENTION-HTTP layout={layout} phase={phase} {}",
+            http_metrics::format_class(class, difference)
+        )?;
+    }
+    Ok(())
 }
 
 #[tokio::main]
@@ -686,9 +969,15 @@ async fn main() -> Result<(), Box<dyn Error>> {
         "azure-cold-prepare-worker" => Some(Workload::ColdPrepare),
         "azure-cold-pure-reader" => Some(Workload::ColdPure),
         "azure-cold-hybrid-reader" => Some(Workload::ColdHybrid),
-        "azure-synthetic-write-worker" => Some(Workload::SyntheticWrite),
-        "azure-synthetic-delta-reader" => Some(Workload::SyntheticDelta),
-        "azure-synthetic-history-reader" => Some(Workload::SyntheticHistory),
+        "azure-synthetic-write-worker" | "azure-synthetic-retention-write-worker" => {
+            Some(Workload::SyntheticWrite)
+        }
+        "azure-synthetic-delta-reader" | "azure-synthetic-retention-delta-reader" => {
+            Some(Workload::SyntheticDelta)
+        }
+        "azure-synthetic-history-reader" | "azure-synthetic-retention-history-reader" => {
+            Some(Workload::SyntheticHistory)
+        }
         "azure-crash-publish-worker" => Some(Workload::CrashPublish),
         "azure-crash-recover-worker" => Some(Workload::CrashRecover),
         _ => None,
@@ -698,6 +987,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
             return Err("invalid Azure worker invocation".into());
         }
         let worker = Worker::consume(io::stdin().lock(), time::OffsetDateTime::now_utc, workload)?;
+        let retention_mode = mode.starts_with("azure-synthetic-retention-");
+        let synthetic_profile = worker.synthetic_profile;
+        if retention_mode
+            != (synthetic_profile
+                == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1))
+        {
+            return Err("synthetic qualification profile mismatch".into());
+        }
         let deadline = tokio::time::Instant::from_std(worker.deadline);
         let crash_case = worker.crash_case;
         let fault = if workload == Workload::Metadata {
@@ -763,7 +1060,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 Workload::SyntheticWrite
                 | Workload::SyntheticDelta
                 | Workload::SyntheticHistory => {
-                    run_synthetic_worker(store, workload, &http_metrics).await
+                    let result =
+                        run_synthetic_worker(store, workload, &http_metrics, synthetic_profile)
+                            .await;
+                    if result.is_err()
+                        && synthetic_profile
+                            == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1)
+                    {
+                        http_metrics.report(false);
+                    }
+                    result
                 }
                 Workload::CrashPublish | Workload::CrashRecover => {
                     run_crash_worker(
@@ -777,9 +1083,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 }
             }
         };
-        return tokio::time::timeout_at(deadline, run)
-            .await
-            .map_err(|_| "Azure worker deadline elapsed")?;
+        let result = tokio::time::timeout_at(deadline, run).await;
+        if result.is_err()
+            && synthetic_profile
+                == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1)
+        {
+            http_metrics.report(false);
+        }
+        return result.map_err(|_| "Azure worker deadline elapsed")?;
     }
     let prefix = args.get(2).ok_or("missing prefix")?;
     #[cfg(not(test))]
@@ -1205,6 +1516,38 @@ mod w1g;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn crash_snapshot_requires_classified_and_consumed_responses() {
+        let mut snapshots =
+            [super::http_metrics::ClassSnapshot::default(); super::http_metrics::CLASS_NAMES.len()];
+        assert!(super::crash_snapshot_complete(true, 0, &snapshots));
+        let report = super::format_crash_publish_snapshot(true, true, 0, snapshots);
+        assert!(report.starts_with(
+            "CRASH-PUBLISH-SNAPSHOT outcome=complete scope=connector_dispatch sealed=true in_flight=0 quiescence=pass classes=9\n"
+        ));
+        snapshots[0].attempts = 1;
+        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
+        snapshots[0].responses_2xx = 1;
+        assert!(super::crash_snapshot_complete(true, 0, &snapshots));
+        snapshots[0].response_body_errors = 1;
+        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
+        assert!(!super::crash_snapshot_complete(false, 0, &snapshots));
+    }
+
+    #[test]
+    fn incomplete_crash_snapshot_keeps_all_class_counters_without_ready() {
+        let mut snapshots =
+            [super::http_metrics::ClassSnapshot::default(); super::http_metrics::CLASS_NAMES.len()];
+        snapshots[0].attempts = 1;
+        let report = super::format_crash_publish_snapshot(false, false, 1, snapshots);
+        assert!(report.starts_with(
+            "CRASH-PUBLISH-SNAPSHOT outcome=incomplete scope=connector_dispatch sealed=true in_flight=1 quiescence=fail classes=9\n"
+        ));
+        assert!(report.contains("HTTP_CLASS class=get attempts=1"));
+        assert!(report.ends_with("CRASH-PUBLISH-SNAPSHOT-END\n"));
+        assert!(!report.contains("READY\n"));
+    }
+
     #[tokio::test]
     async fn cold_worker_reports_verified_phases_with_bounded_idle() {
         use slatedb::object_store::{memory::InMemory, path::Path, ObjectStore};

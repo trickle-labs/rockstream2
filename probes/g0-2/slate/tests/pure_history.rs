@@ -180,14 +180,18 @@ pub(crate) async fn crash_pure_w1g(
     store: Arc<dyn ObjectStore>,
     after_publication: bool,
 ) -> Result<(), Box<dyn Error>> {
-    crash_pure_w1g_with_ready_hook(store, after_publication, || Ok(())).await
+    crash_pure_w1g_with_ready_hook(store, after_publication, || async { Ok(()) }).await
 }
 
-pub(crate) async fn crash_pure_w1g_with_ready_hook(
+pub(crate) async fn crash_pure_w1g_with_ready_hook<F, Fut>(
     store: Arc<dyn ObjectStore>,
     after_publication: bool,
-    before_ready: impl FnOnce() -> io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
+    before_ready: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
     let generated = transaction_results(include_str!("../../../../fixtures/w1g/transactions.csv"))?;
     if generated != fixture()? {
         return Err("complete generated W1-G rows differ from frozen results".into());
@@ -201,7 +205,7 @@ pub(crate) async fn crash_pure_w1g_with_ready_hook(
             version = Some(publish_pure_history(store.as_ref(), selected, version).await?);
         }
     }
-    before_ready()?;
+    before_ready().await?;
     println!("READY");
     io::stdout().flush()?;
     std::future::pending::<()>().await;

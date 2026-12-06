@@ -178,15 +178,19 @@ pub async fn run(
     namespace: &str,
     crash: &str,
 ) -> Result<(), Box<dyn Error>> {
-    run_with_ready_hook(store, namespace, crash, || Ok(())).await
+    run_with_ready_hook(store, namespace, crash, || async { Ok(()) }).await
 }
 
-pub async fn run_with_ready_hook(
+pub async fn run_with_ready_hook<F, Fut>(
     store: Arc<dyn ObjectStore>,
     namespace: &str,
     crash: &str,
-    mut before_ready: impl FnMut() -> io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
+    mut before_ready: F,
+) -> Result<(), Box<dyn Error>>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = io::Result<()>>,
+{
     let mut expected = golden_cuts()?;
     let generated = input_cuts()?;
     let index = Db::open(format!("{namespace}/delta-index"), store.clone()).await?;
@@ -230,7 +234,7 @@ pub async fn run_with_ready_hook(
         );
         digests.push(format!("{:x}", Sha256::digest(delta.as_bytes())));
         if crash == "pre-root" && cut == 3 {
-            before_ready()?;
+            before_ready().await?;
             println!("READY");
             io::stdout().flush()?;
             std::future::pending::<()>().await;
@@ -251,7 +255,7 @@ pub async fn run_with_ready_hook(
         );
         assert_eq!(reconstruct(&store, namespace, cut).await?, result);
         if crash == "root" && cut == 3 {
-            before_ready()?;
+            before_ready().await?;
             println!("READY");
             io::stdout().flush()?;
             std::future::pending::<()>().await;
@@ -262,7 +266,7 @@ pub async fn run_with_ready_hook(
             partial.put(b"North", encode(result.get("North")).as_bytes());
             partial.put(b"_meta/dirty", b"1");
             index.write(partial).await?.await_durable().await?;
-            before_ready()?;
+            before_ready().await?;
             println!("READY");
             io::stdout().flush()?;
             std::future::pending::<()>().await;

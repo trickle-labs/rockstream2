@@ -60,13 +60,13 @@ pub(crate) enum Workload {
     CrashRecover,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 enum SyntheticWorkload {
     PairedWrite,
 }
 
-#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum SyntheticRole {
     Write,
@@ -77,12 +77,19 @@ enum SyntheticRole {
 #[derive(Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 struct SyntheticPlan {
+    profile: Option<SyntheticProfile>,
     write: PhaseQuota,
     delta: PhaseQuota,
     history: PhaseQuota,
     write_journal: JournalBinding,
     delta_journal: JournalBinding,
     history_journal: JournalBinding,
+}
+
+#[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum SyntheticProfile {
+    BoundedRetentionV1,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +301,7 @@ pub(crate) struct Worker {
     pub(crate) expires: OffsetDateTime,
     pub(crate) deadline: std::time::Instant,
     pub(crate) reserved_control_path: Option<String>,
+    pub(crate) synthetic_profile: Option<SyntheticProfile>,
     pub(crate) copy: Option<CopyGrant>,
     pub(crate) crash_case: Option<CrashCase>,
 }
@@ -1036,6 +1044,7 @@ impl Worker {
             expires,
             deadline,
             reserved_control_path,
+            synthetic_profile: grant.synthetic_plan.as_ref().and_then(|plan| plan.profile),
             copy: if workload == Workload::CrashRecover {
                 grant.crash.and_then(|plan| plan.recover_copy)
             } else if workload == Workload::CrashPublish && grant.version == 9 {
@@ -1292,6 +1301,18 @@ pub(crate) mod tests {
             grant["synthetic_plan"] = synthetic;
             grant["synthetic_role"] = json!("write");
             grant["preflight_sha256"] = json!(digest(&self.json(&name, &record)));
+            grant
+        }
+
+        fn install_bounded_retention_pair(&self) -> Value {
+            let mut grant = self.install_synthetic_pair();
+            let name = format!("launch-{WORKER}.preflight.json");
+            let mut preflight: Value =
+                serde_json::from_slice(&std::fs::read(self.directory.join(&name)).unwrap())
+                    .unwrap();
+            preflight["synthetic_plan"]["profile"] = json!("bounded-retention-v1");
+            grant["synthetic_plan"]["profile"] = json!("bounded-retention-v1");
+            grant["preflight_sha256"] = json!(digest(&self.json(&name, &preflight)));
             grant
         }
 
@@ -1603,6 +1624,33 @@ pub(crate) mod tests {
             );
             assert!(reader.copy.is_none());
             assert!(consume_pair(&fixture, packet, role).is_err());
+        }
+    }
+
+    #[test]
+    fn bounded_retention_profile_is_bound_to_each_synthetic_role() {
+        let fixture = Fixture::new();
+        let grant = fixture.install_bounded_retention_pair();
+        let writer = consume_pair(&fixture, &grant, Workload::SyntheticWrite).unwrap();
+        assert_eq!(
+            writer.synthetic_profile,
+            Some(SyntheticProfile::BoundedRetentionV1)
+        );
+        fixture.write(JOURNAL, b"verified retention writer journal\n");
+        let [delta, history] = fixture.seal_synthetic_pair(
+            &grant,
+            &digest(b"verified retention writer journal\n"),
+            &digest(b"retention writer stdout"),
+        );
+        for (packet, role) in [
+            (&delta, Workload::SyntheticDelta),
+            (&history, Workload::SyntheticHistory),
+        ] {
+            let reader = consume_pair(&fixture, packet, role).unwrap();
+            assert_eq!(
+                reader.synthetic_profile,
+                Some(SyntheticProfile::BoundedRetentionV1)
+            );
         }
     }
 

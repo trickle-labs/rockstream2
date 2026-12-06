@@ -33,3 +33,10 @@ usage, invoice data, or a G0.2 verdict.
 The [Norway East retail price capture](azure-norwayeast-retail-inputs-2026-11-30.md)
 records public Hot ZRS rates and the source response for the planned disposable
 trial forecast. Posted account usage is still pending.
+
+## G2 Azure qualification (#139)
+
+The separate [G2 Azure qualification record](azure-qualification-2026-12-05.md)
+preserves the real provider, metadata, capacity, layout, crash and cleanup
+experiments. It includes failed and inconclusive results and does not represent
+the earlier bounded restart smoke as crash conformance or a final layout choice.

@@ -11,7 +11,7 @@ use slatedb::object_store::{
     Result,
 };
 use std::sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc,
 };
 
@@ -25,6 +25,8 @@ pub struct HttpMetrics {
     status_other: AtomicU64,
     transport_errors: AtomicU64,
     copied_logical_bytes: AtomicU64,
+    in_flight: AtomicU64,
+    sealed: AtomicBool,
     classes: [ClassCounters; CLASS_NAMES.len()],
     layout: Option<LayoutCounters>,
 }
@@ -310,6 +312,55 @@ impl HttpMetrics {
         std::array::from_fn(|index| self.classes[index].snapshot())
     }
 
+    pub(crate) fn in_flight(&self) -> u64 {
+        self.in_flight.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn seal_and_wait_for_quiescence(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), &'static str> {
+        self.sealed.store(true, Ordering::SeqCst);
+        self.wait_for_quiescence(timeout).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.sealed.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn wait_for_quiescence(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), &'static str> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut previous = self.class_snapshot();
+        let mut stable_samples = 0;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            let in_flight = self.in_flight();
+            let current = self.class_snapshot();
+            let classified = current.iter().all(|row| {
+                row.attempts
+                    == row.responses_2xx
+                        + row.responses_4xx
+                        + row.responses_5xx
+                        + row.responses_other
+                        + row.transport_errors
+            });
+            if in_flight == 0 && classified && current == previous {
+                stable_samples += 1;
+                if stable_samples == 3 {
+                    return Ok(());
+                }
+            } else {
+                stable_samples = 0;
+            }
+            previous = current;
+        }
+        Err("HTTP metrics did not quiesce")
+    }
+
     #[cfg(not(test))]
     pub fn idle_counts(&self) -> [u64; 4] {
         [
@@ -360,9 +411,27 @@ struct CountingService {
     metrics: Arc<HttpMetrics>,
 }
 
+struct InFlightGuard(Arc<HttpMetrics>);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let previous = self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        assert!(previous > 0, "HTTP in-flight request counter underflow");
+    }
+}
+
 #[async_trait]
 impl HttpService for CountingService {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+        self.metrics.in_flight.fetch_add(1, Ordering::SeqCst);
+        let guard = Arc::new(InFlightGuard(self.metrics.clone()));
+        if self.metrics.sealed.load(Ordering::SeqCst) {
+            drop(guard);
+            return Err(HttpError::new(
+                slatedb::object_store::client::HttpErrorKind::Unknown,
+                std::io::Error::other("HTTP dispatch is sealed"),
+            ));
+        }
         let class_index = class(&request);
         let scope = self
             .metrics
@@ -421,8 +490,10 @@ impl HttpService for CountingService {
             let (parts, body) = response.into_parts();
             let metrics = self.metrics.clone();
             let error_metrics = metrics.clone();
+            let error_guard = guard.clone();
             let body = body
                 .map_frame(move |frame| {
+                    let _guard = &guard;
                     if let Some(data) = frame.data_ref() {
                         let bytes =
                             u64::try_from(data.len()).expect("HTTP response body length overflow");
@@ -433,6 +504,7 @@ impl HttpService for CountingService {
                     frame
                 })
                 .map_err(move |error| {
+                    let _guard = &error_guard;
                     for class in error_metrics.counters(class_index, scope) {
                         add(&class.response_body_errors, 1);
                     }
@@ -598,6 +670,80 @@ mod tests {
         );
         assert_eq!(metrics.class_snapshot()[0].response_consumed_bytes, 4);
         assert_eq!(metrics.class_snapshot()[0].response_advertised_bytes, 8);
+    }
+
+    #[tokio::test]
+    async fn cancelled_unresponsive_request_releases_local_slot_but_stays_unclassified() {
+        #[derive(Debug)]
+        struct Unresponsive;
+        #[async_trait]
+        impl HttpService for Unresponsive {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                std::future::pending().await
+            }
+        }
+
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner: HttpClient::new(Unresponsive),
+            metrics: metrics.clone(),
+        };
+        let task = tokio::spawn(async move {
+            service
+                .call(request("GET", "https://example.invalid/key"))
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(metrics.in_flight(), 1);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert_eq!(metrics.in_flight(), 0);
+        assert_eq!(metrics.class_snapshot()[0].attempts, 1);
+        assert!(metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
+            .await
+            .is_err());
+        assert!(metrics.is_sealed());
+    }
+
+    #[tokio::test]
+    async fn sealed_service_rejects_late_call_without_counting_a_connector_attempt() {
+        #[derive(Debug)]
+        struct Responds(Arc<AtomicUsize>);
+        #[async_trait]
+        impl HttpService for Responds {
+            async fn call(&self, _: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                let mut response = HttpResponse::new(Vec::<u8>::new().into());
+                *response.status_mut() = 200_u16.try_into().unwrap();
+                Ok(response)
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let inner = HttpClient::new(Responds(calls.clone()));
+        let metrics = Arc::new(HttpMetrics::default());
+        let service = CountingService {
+            inner,
+            metrics: metrics.clone(),
+        };
+        drop(
+            service
+                .call(request("GET", "https://example.invalid/key"))
+                .await
+                .unwrap(),
+        );
+        metrics
+            .seal_and_wait_for_quiescence(std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+        let sealed_snapshot = metrics.class_snapshot();
+        assert!(service
+            .call(request("GET", "https://example.invalid/key"))
+            .await
+            .is_err());
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.class_snapshot(), sealed_snapshot);
     }
 
     #[derive(Debug)]

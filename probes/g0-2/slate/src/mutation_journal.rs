@@ -235,6 +235,19 @@ fn error_kind_name(kind: HttpErrorKind) -> &'static str {
     }
 }
 
+fn has_operation_query(request: &HttpRequest) -> bool {
+    const SAS_AUTH_KEYS: &[&str] = &[
+        "sig", "sv", "sp", "spr", "se", "st", "sr", "si", "sip", "srt", "ss", "skoid", "sktid",
+        "skt", "ske", "sks", "skv", "saoid", "suoid", "scid", "sdd", "ses",
+    ];
+    request.uri().query().is_some_and(|query| {
+        query.split('&').any(|pair| {
+            let key = pair.split_once('=').map_or(pair, |(key, _)| key);
+            !SAS_AUTH_KEYS.contains(&key)
+        })
+    })
+}
+
 #[async_trait]
 impl HttpService for JournalService {
     async fn call(&self, request: HttpRequest) -> std::result::Result<HttpResponse, HttpError> {
@@ -252,7 +265,7 @@ impl HttpService for JournalService {
         let id = uuid::Uuid::new_v4();
         let is_copy = request.headers().contains_key("x-ms-copy-source");
         // Query-bearing mutations may be multipart or other multi-step operations.
-        let has_query = request.uri().query().is_some();
+        let has_operation_query = has_operation_query(&request);
         // The query and all headers may contain credentials; neither is persisted.
         let path_hash = format!("{:x}", Sha256::digest(request.uri().path().as_bytes()));
         let size = request.body().content_length();
@@ -271,7 +284,7 @@ impl HttpService for JournalService {
                 let terminal = !self.force_ambiguous
                     && !is_copy
                     && !copy_pending
-                    && !has_query
+                    && !has_operation_query
                     && matches!(
                         status,
                         200 | 201 | 204 | 400 | 401 | 403 | 404 | 409 | 412 | 413 | 415 | 422
@@ -409,6 +422,36 @@ mod tests {
             201
         );
         assert!(contents(&dir).contains("\"state\":\"ambiguous\""));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_sas_query_does_not_hide_terminal_put_status() {
+        let dir = directory();
+        let journal = Arc::new(MutationJournal::create(&dir, uuid::Uuid::new_v4()).unwrap());
+        let guarded = service(journal, fake(Arc::new(AtomicUsize::new(0)), 201, false));
+        let mut request = request("PUT");
+        *request.uri_mut() = "https://example.invalid/container/run/key?sp=rcwdl&sv=2023-11-03&sr=c&se=2099-01-01T00%3A00Z&sig=private".parse().unwrap();
+        assert_eq!(guarded.call(request).await.unwrap().status().as_u16(), 201);
+        let journal = contents(&dir);
+        assert!(journal.contains("\"state\":\"terminal\",\"status\":201"));
+        assert!(!journal.contains("private"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sas_operation_query_remains_ambiguous() {
+        let dir = directory();
+        let journal = Arc::new(MutationJournal::create(&dir, uuid::Uuid::new_v4()).unwrap());
+        let guarded = service(journal, fake(Arc::new(AtomicUsize::new(0)), 201, false));
+        let mut request = request("PUT");
+        *request.uri_mut() = "https://example.invalid/container/run/key?comp=block&sig=private"
+            .parse()
+            .unwrap();
+        assert_eq!(guarded.call(request).await.unwrap().status().as_u16(), 201);
+        let journal = contents(&dir);
+        assert!(journal.contains("\"state\":\"ambiguous\",\"status\":201"));
+        assert!(!journal.contains("private"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
