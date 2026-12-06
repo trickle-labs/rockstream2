@@ -980,3 +980,118 @@ $25 estimated limit.
 This run remains failed/inconclusive and earns no retention or layout credit.
 It does not change any frozen criterion or prior result. No additional Azure
 retry is authorized by this freeze.
+
+### Pure-history completion attempt and final G2 disposition (2026-12-06)
+
+The separately frozen fresh-prefix run fd1ed572-7dab-408a-99d9-0bbeefdc7344
+used the same pinned SlateDB 0.18.1 source and corrected physical namespaces.
+Its pre-write freeze is issue comment
+[#7459884556](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7459884556);
+the result and cleanup reconciliation are in
+[#7460261736](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7460261736)
+and the sanitized
+[history follow-up receipt](azure-retention-history-followup-2026-12-06.json).
+The writer passed all 32-update markers in 75.409 seconds with 217/217
+terminal mutation outcomes. The pure-history reader then failed its correctness
+marker after 16 Azure 404 BlobNotFound responses. It settled without forced
+termination and its 20 PUT mutations all had terminal 201 outcomes.
+
+The history reader recorded 279 HTTP starts: 110 2xx, 167 4xx and two
+unclassified starts (one GET and one LIST), plus one incomplete LIST response
+body. There were no 5xx, other statuses or transport errors. The writer
+recorded 878 classified HTTP attempts. In total, the run observed 1,157 HTTP
+starts plus 25 validated successful Blob Batch parts (a 1,182 provider
+transaction upper bound), 58,564 declared request bytes and 1,183,714 consumed
+response bytes. Aggregate classifications were 547 2xx and 608 4xx, with no
+5xx, other statuses or transport errors; two starts remain unclassified. The
+worker-level complete field only indicates that its configured caps were
+observed; it does not mean every started request has a classified response.
+
+The sanitized 404 path digests overlap three successful PUT paths and three
+names in the complete 212-row version inventory: history manifests 14 and 15,
+and history compactions 10. Two other digests match no inventory name. The
+digests exclude query and version identifiers, and the inventory does not
+record which version was current. This establishes the missing-blob responses
+and the path overlap, but not which version was requested, why Azure returned
+404, or a provider inconsistency. The corrected root namespace mapping explains
+the earlier /hybrid/root and /history/root failures; it does not explain these
+different history-internal paths. The failed result remains immutable and
+earns no history or layout credit.
+
+The runner conditionally deleted 120 current objects. A separate
+Entra-authenticated exact-prefix listing returned zero current objects. Its
+version inventory contained 212 rows with IDs, 42,098 known bytes and nine
+unknown sizes; no versions or delete markers were deleted. The observed worker
+transaction upper bound estimates to USD $0.0137703. The 124 cleanup and
+inventory CLI commands estimate to $0.0014446, and the separate verification
+listing adds a $0.00001165 one-command proxy. Known retained-byte storage and
+geo-replication estimate to $0.00000264 per month, excluding nine unknown-size
+rows. Sampled RSS was 23,456 KiB at 250 ms intervals; CPU and temporary disk
+were not measured. These costs are estimates, not billing observations.
+
+For run 7b037758-defc-48d5-8b71-63c3790f2c84, the original result remains
+inconclusive_unresolved_mutation_outcome; a supplemental whole-worker replay
+supports a passing hybrid-reader observation but does not make it a paired
+history comparison. After preserving the result and obtaining independent
+review, its exact-prefix cleanup conditionally deleted 131 listed current
+objects and a separate Entra-authenticated listing returned zero. The 224-row
+version inventory had all IDs, 54,231 known bytes and nine unknown sizes.
+Versions and delete markers were not deleted. See the sanitized follow-up
+receipt and issue comment
+[#7460261736](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7460261736).
+
+The 7b hybrid reader ran for 98.905 seconds with 23,856 KiB sampled peak RSS.
+In the separate 30-second hybrid writable-idle observation, the current
+inventory grew from 66 objects / 32,389 bytes to 72 / 36,599 bytes. The cause
+is unknown; the added 4,210 bytes estimate to about $0.000000264/month for Hot
+GZRS storage and replication at the frozen rates. The 80.001-second writer
+sampled at 23,648 KiB maximum RSS. For the separate fd1 history run, neither
+history nor hybrid idle instance costs were observed; per-layout transaction
+estimates in its receipt are not a comparable layout result.
+
+The original c19 third-freshness root PUT remains unknown. Its retained receipt
+has one statusless dispatched PUT among 46 PUT dispatches, but the raw
+mutation journal, exact dispatch time, transport error category and worker SAS
+expiry were not retained. The 10-second round deadline, 30-second HTTP timeout
+and 110-second grant do not distinguish cancellation, timeout or another
+transport failure. The service-principal certificate lifetime does not
+establish the SAS lifetime. Neither the later root value nor the absence of a
+subsequent root version proves whether Azure committed that PUT. The separate
+accepted-then-dropped response control and never-dispatched control passed
+with all eight freshness rounds in run
+9ed21721-3f38-40a7-8d46-461793d831bd; these controls do not classify c19 and
+are not repeated.
+
+The publisher-wide crash accounting gap is addressed by a nine-class connector
+snapshot that is sealed and waits for in-flight requests and response bodies
+to settle, then is written to the mutation journal before the READY barrier
+and SIGKILL. The three 2026-12-06 crash cases produced complete snapshots and
+terminal publisher/recovery journals. Admission now maps the frozen
+publish/recovery minimums by crash case and phase; tests reject a one-below
+attempt or byte quota and accept each exact floor. This validates grant
+admission only. All six observed crash phases still missed their frozen
+attempt minima while meeting their request-byte minima, so they remain
+inconclusive with no crash credit. The thresholds and outcomes are preserved;
+no case is rerun to clear them.
+
+Here, snapshot outcome=complete means collection completed after sealing and
+quiescence, with no incomplete/error response bodies or Blob Batch validation
+errors. It does not assert that attempt counts equal classified outcome counts,
+or that counters form a transactional snapshot. The frozen protocol preserves
+counter mismatches as observed evidence. Likewise, the history-run
+worker-observed-totals complete flag is only a cap check, not complete
+request-outcome accounting.
+
+### Layout decision
+
+No layout satisfies the frozen G2 acceptance criteria. The history reader
+failed; the 7b hybrid evidence is an incomplete cross-run observation; the
+six crash phases missed their minimum attempt counts. Older provider, capacity,
+synthetic and cold-recovery passes remain scoped to their own candidates and
+do not substitute for the failed current-source retention comparison. The
+simpler pure-history path remains the baseline for a future comparison, not a
+qualified selection. The campaign estimate is USD $12.50, below ADR 0015's
+$20 reforecast marker and $25 estimated limit; this is not a hard billing cap,
+and actual billing, CPU and temporary-disk use remain unobserved. No further
+Azure workload is justified by the current investigation. Issue #139 remains
+open and inconclusive.

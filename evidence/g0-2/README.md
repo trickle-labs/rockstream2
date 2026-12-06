@@ -42,3 +42,6 @@ experiments. It includes failed and inconclusive results and does not represent
 the earlier bounded restart smoke as crash conformance or a final layout choice.
 The [sanitized publisher-wide crash accounting receipts](azure-crash-accounting-receipts-2026-12-06.json)
 retain all six per-phase snapshots and the post-run minimum-quota audit.
+The [retention history follow-up receipt](azure-retention-history-followup-2026-12-06.json)
+preserves the failed pure-history attempt, both exact-prefix cleanup checks,
+resource and cost observations, and the remaining unknowns.

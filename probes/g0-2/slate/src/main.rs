@@ -728,44 +728,54 @@ async fn run_crash_worker(
     Ok(())
 }
 
+fn bounded_retention_layout(
+    workload: azure_metadata_worker::Workload,
+) -> Option<(&'static str, &'static str)> {
+    use azure_metadata_worker::Workload;
+    match workload {
+        Workload::SyntheticDelta => Some(("hybrid", "synthetic-delta")),
+        Workload::SyntheticHistory => Some(("history", "synthetic-history")),
+        _ => None,
+    }
+}
+
 async fn run_synthetic_worker(
     store: Arc<dyn ObjectStore>,
     workload: azure_metadata_worker::Workload,
     metrics: &http_metrics::HttpMetrics,
     profile: Option<azure_metadata_worker::SyntheticProfile>,
+    run_prefix: &str,
 ) -> Result<(), Box<dyn Error>> {
     use azure_metadata_worker::Workload;
     use std::fmt::Write as _;
     if profile == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1) {
-        let name = match workload {
-            Workload::SyntheticWrite => {
-                for (kind, name) in [
-                    ("history", "synthetic-history"),
-                    ("hybrid", "synthetic-delta"),
-                ] {
-                    let mut report = String::new();
-                    let before = metrics.class_snapshot();
-                    let started = std::time::Instant::now();
-                    match kind {
-                        "history" => synthetic::write_bounded_history(store.clone(), name).await?,
-                        "hybrid" => synthetic::write_bounded_hybrid(store.clone(), name).await?,
-                        _ => unreachable!(),
-                    }
-                    let (current_objects, current_bytes) =
-                        synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
-                    let elapsed_us = started.elapsed().as_micros();
-                    let after = metrics.class_snapshot();
-                    writeln!(report, "RETENTION-WRITE layout={kind} latest=32 pinned=24 recent=29,30,31,32 current_objects={current_objects} current_object_bytes={current_bytes} elapsed_us={elapsed_us}")?;
-                    report_retention_http(&mut report, kind, "write", before, after)?;
-                    io::stdout().lock().write_all(report.as_bytes())?;
+        if workload == Workload::SyntheticWrite {
+            for (kind, name) in [
+                ("history", "synthetic-history"),
+                ("hybrid", "synthetic-delta"),
+            ] {
+                let mut report = String::new();
+                let before = metrics.class_snapshot();
+                let started = std::time::Instant::now();
+                match kind {
+                    "history" => synthetic::write_bounded_history(store.clone(), name).await?,
+                    "hybrid" => synthetic::write_bounded_hybrid(store.clone(), name).await?,
+                    _ => unreachable!(),
                 }
-                println!("AZURE-RETENTION-WRITER profile=bounded-retention-v1");
-                return Ok(());
+                let (current_objects, current_bytes) =
+                    synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
+                let elapsed_us = started.elapsed().as_micros();
+                let after = metrics.class_snapshot();
+                writeln!(report, "RETENTION-WRITE layout={kind} latest=32 pinned=24 recent=29,30,31,32 current_objects={current_objects} current_object_bytes={current_bytes} elapsed_us={elapsed_us}")?;
+                report_retention_http(&mut report, kind, "write", before, after)?;
+                io::stdout().lock().write_all(report.as_bytes())?;
             }
-            Workload::SyntheticDelta => "hybrid",
-            Workload::SyntheticHistory => "history",
-            _ => return Err("invalid bounded-retention worker role".into()),
-        };
+            println!("AZURE-RETENTION-WRITER profile=bounded-retention-v1");
+            return Ok(());
+        }
+        let (layout, name) =
+            bounded_retention_layout(workload).ok_or("invalid bounded-retention worker role")?;
+        let hybrid = workload == Workload::SyntheticDelta;
         let mut report = String::new();
         let before_reopen = metrics.class_snapshot();
         let (
@@ -774,19 +784,18 @@ async fn run_synthetic_worker(
             reopen_second_open_us,
             current_objects,
             current_bytes,
-        ) = synthetic::reopen_bounded_layout(store.clone(), name, name == "hybrid").await?;
+        ) = synthetic::reopen_bounded_layout(store.clone(), name, hybrid).await?;
         let after_reopen = metrics.class_snapshot();
-        writeln!(report, "RETENTION-REOPEN layout={name} outcome=pass open_us={reopen_open_us} durable_write_us={reopen_write_us} second_open_us={reopen_second_open_us} current_objects={current_objects} current_object_bytes={current_bytes}")?;
+        writeln!(report, "RETENTION-REOPEN layout={layout} outcome=pass open_us={reopen_open_us} durable_write_us={reopen_write_us} second_open_us={reopen_second_open_us} current_objects={current_objects} current_object_bytes={current_bytes}")?;
         report_retention_http(
             &mut report,
-            name,
+            layout,
             "writable-reopen",
             before_reopen,
             after_reopen,
         )?;
         let before_writer_open = metrics.class_snapshot();
-        let writer =
-            synthetic::open_bounded_writable_layout(store.clone(), name, name == "hybrid").await?;
+        let writer = synthetic::open_bounded_writable_layout(store.clone(), name, hybrid).await?;
         let after_writer_open = metrics.class_snapshot();
         let (current_objects_before_idle, current_bytes_before_idle) =
             synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
@@ -801,47 +810,46 @@ async fn run_synthetic_worker(
         let after_after_idle_inventory = metrics.class_snapshot();
         writer.close().await?;
         let after_writer_close = metrics.class_snapshot();
-        writeln!(report, "RETENTION-WRITER-IDLE layout={name} outcome=pass manifest_poll_interval_ms=1000 elapsed_us={writer_idle_us} current_objects_before={current_objects_before_idle} current_objects_after={current_objects_after_idle} current_object_bytes_before={current_bytes_before_idle} current_object_bytes_after={current_bytes_after_idle}")?;
+        writeln!(report, "RETENTION-WRITER-IDLE layout={layout} outcome=pass manifest_poll_interval_ms=1000 elapsed_us={writer_idle_us} current_objects_before={current_objects_before_idle} current_objects_after={current_objects_after_idle} current_object_bytes_before={current_bytes_before_idle} current_object_bytes_after={current_bytes_after_idle}")?;
         report_retention_http(
             &mut report,
-            name,
+            layout,
             "writable-open",
             before_writer_open,
             after_writer_open,
         )?;
         report_retention_http(
             &mut report,
-            name,
+            layout,
             "writable-idle-inventory-before",
             after_writer_open,
             after_before_idle_inventory,
         )?;
         report_retention_http(
             &mut report,
-            name,
+            layout,
             "writable-idle",
             before_writer_idle,
             after_writer_idle,
         )?;
         report_retention_http(
             &mut report,
-            name,
+            layout,
             "writable-idle-inventory-after",
             after_writer_idle,
             after_after_idle_inventory,
         )?;
         report_retention_http(
             &mut report,
-            name,
+            layout,
             "writable-close",
             after_after_idle_inventory,
             after_writer_close,
         )?;
         let before_open = metrics.class_snapshot();
         let started = std::time::Instant::now();
-        if name == "hybrid" {
-            let reader =
-                synthetic::open_bounded_hybrid_reader(store.clone(), "synthetic-delta").await?;
+        if hybrid {
+            let reader = synthetic::open_bounded_hybrid_reader(store.clone(), name).await?;
             let opened_us = started.elapsed().as_micros();
             let before_read = metrics.class_snapshot();
             let read_started = std::time::Instant::now();
@@ -874,13 +882,14 @@ async fn run_synthetic_worker(
             let fault = synthetic::assert_bounded_hybrid_missing_delta_fails_closed(
                 store.clone(),
                 "synthetic-delta",
+                run_prefix,
             )
             .await?;
             let after_control = metrics.class_snapshot();
-            println!("RETENTION-READ layout=hybrid cuts=24,29,30,31,32 unretained=28 outcome=pass open_us={opened_us} read_us={read_us}");
-            println!("RETENTION-SCAN layout=hybrid cuts=24,29,30,31,32 outcome=pass elapsed_us={scan_us}");
+            println!("RETENTION-READ layout={layout} cuts=24,29,30,31,32 unretained=28 outcome=pass open_us={opened_us} read_us={read_us}");
+            println!("RETENTION-SCAN layout={layout} cuts=24,29,30,31,32 outcome=pass elapsed_us={scan_us}");
             println!(
-                "RETENTION-FAULT layout=hybrid delete_response={} restore_response={} outcome=pass",
+                "RETENTION-FAULT layout={layout} delete_response={} restore_response={} outcome=pass",
                 fault.delete_response, fault.restore_response
             );
             let before_idle = metrics.class_snapshot();
@@ -888,23 +897,22 @@ async fn run_synthetic_worker(
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let idle_us = idle_start.elapsed().as_micros();
             let after_idle = metrics.class_snapshot();
-            println!("RETENTION-IDLE layout=hybrid elapsed_us={idle_us}");
-            report_retention_http(&mut report, name, "open", before_open, before_read)?;
-            report_retention_http(&mut report, name, "read", before_read, after_read)?;
-            report_retention_http(&mut report, name, "scan", before_scan, after_scan)?;
+            println!("RETENTION-IDLE layout={layout} elapsed_us={idle_us}");
+            report_retention_http(&mut report, layout, "open", before_open, before_read)?;
+            report_retention_http(&mut report, layout, "read", before_read, after_read)?;
+            report_retention_http(&mut report, layout, "scan", before_scan, after_scan)?;
             report_retention_http(
                 &mut report,
-                name,
+                layout,
                 "missing-delta-control",
                 before_control,
                 after_control,
             )?;
-            report_retention_http(&mut report, name, "idle", before_idle, after_idle)?;
+            report_retention_http(&mut report, layout, "idle", before_idle, after_idle)?;
             io::stdout().lock().write_all(report.as_bytes())?;
             reader.close().await?;
         } else {
-            let reader =
-                synthetic::open_bounded_history_reader(store.clone(), "synthetic-history").await?;
+            let reader = synthetic::open_bounded_history_reader(store.clone(), name).await?;
             let opened_us = started.elapsed().as_micros();
             let before_read = metrics.class_snapshot();
             let read_started = std::time::Instant::now();
@@ -933,18 +941,18 @@ async fn run_synthetic_worker(
                 return Err("history retained scan returned the wrong cuts".into());
             }
             let after_scan = metrics.class_snapshot();
-            println!("RETENTION-READ layout=history cuts=24,29,30,31,32 unretained=28 outcome=pass open_us={opened_us} read_us={read_us}");
-            println!("RETENTION-SCAN layout=history cuts=24,29,30,31,32 outcome=pass elapsed_us={scan_us}");
+            println!("RETENTION-READ layout={layout} cuts=24,29,30,31,32 unretained=28 outcome=pass open_us={opened_us} read_us={read_us}");
+            println!("RETENTION-SCAN layout={layout} cuts=24,29,30,31,32 outcome=pass elapsed_us={scan_us}");
             let before_idle = metrics.class_snapshot();
             let idle_start = std::time::Instant::now();
             tokio::time::sleep(std::time::Duration::from_secs(30)).await;
             let idle_us = idle_start.elapsed().as_micros();
             let after_idle = metrics.class_snapshot();
-            println!("RETENTION-IDLE layout=history elapsed_us={idle_us}");
-            report_retention_http(&mut report, name, "open", before_open, before_read)?;
-            report_retention_http(&mut report, name, "read", before_read, after_read)?;
-            report_retention_http(&mut report, name, "scan", before_scan, after_scan)?;
-            report_retention_http(&mut report, name, "idle", before_idle, after_idle)?;
+            println!("RETENTION-IDLE layout={layout} elapsed_us={idle_us}");
+            report_retention_http(&mut report, layout, "open", before_open, before_read)?;
+            report_retention_http(&mut report, layout, "read", before_read, after_read)?;
+            report_retention_http(&mut report, layout, "scan", before_scan, after_scan)?;
+            report_retention_http(&mut report, layout, "idle", before_idle, after_idle)?;
             io::stdout().lock().write_all(report.as_bytes())?;
             reader.close().await?;
         }
@@ -1034,6 +1042,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
         let deadline = tokio::time::Instant::from_std(worker.deadline);
         let crash_case = worker.crash_case;
+        let run_prefix = azure_run_prefix(&worker.run_id)?.to_string();
         let fault = if workload == Workload::Metadata {
             Some(Arc::new(metadata_response_loss::MetadataFault::new(
                 &worker.run_id,
@@ -1047,7 +1056,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         {
             Arc::new(http_metrics::HttpMetrics::for_azure_layout(
                 worker.container.clone(),
-                azure_run_prefix(&worker.run_id)?.to_string(),
+                run_prefix.clone(),
             ))
         } else {
             http_metrics
@@ -1101,8 +1110,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 | Workload::SyntheticDelta
                 | Workload::SyntheticHistory => {
                     let result =
-                        run_synthetic_worker(store, workload, &http_metrics, synthetic_profile)
-                            .await;
+                        run_synthetic_worker(
+                            store,
+                            workload,
+                            &http_metrics,
+                            synthetic_profile,
+                            &run_prefix,
+                        )
+                        .await;
                     if result.is_err()
                         && synthetic_profile
                             == Some(azure_metadata_worker::SyntheticProfile::BoundedRetentionV1)
@@ -1560,6 +1575,49 @@ mod w1g;
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn bounded_retention_worker_maps_layout_labels_to_store_namespaces() {
+        use slatedb::object_store::{memory::InMemory, ObjectStore};
+        use std::sync::Arc;
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for (workload, layout, namespace, hybrid) in [
+            (
+                super::azure_metadata_worker::Workload::SyntheticHistory,
+                "history",
+                "synthetic-history",
+                false,
+            ),
+            (
+                super::azure_metadata_worker::Workload::SyntheticDelta,
+                "hybrid",
+                "synthetic-delta",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                super::bounded_retention_layout(workload),
+                Some((layout, namespace))
+            );
+            match workload {
+                super::azure_metadata_worker::Workload::SyntheticHistory => {
+                    super::synthetic::write_bounded_history(store.clone(), namespace)
+                        .await
+                        .unwrap();
+                }
+                super::azure_metadata_worker::Workload::SyntheticDelta => {
+                    super::synthetic::write_bounded_hybrid(store.clone(), namespace)
+                        .await
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            super::synthetic::reopen_bounded_layout(store.clone(), namespace, hybrid)
+                .await
+                .unwrap();
+        }
+    }
+
     #[test]
     fn crash_snapshot_preserves_unclassified_attempts() {
         let mut snapshots =

@@ -223,6 +223,8 @@ Logical MVCC is decoupled from SlateDB sequence numbers and physical checkpoints
 
 **G0.2** checks pinned SlateDB on Silo and a bounded Azure read/write/process-restart path. G2 selects and qualifies one storage layout before the affected durable-preview claim; arbitrary-cut history and live-reader deletion remain G3b-I and G4.0 work.
 
+**G2 qualification status (2026-12-06):** No single storage layout currently qualifies. The pure-history reader failed its retained-boundary correctness check; hybrid retained-reader evidence is an incomplete cross-run observation; and all six frozen crash phases missed their attempt minima. The full Azure observations and limits are recorded in the [qualification evidence](../../evidence/g0-2/azure-qualification-2026-12-05.md#pure-history-completion-attempt-and-final-g2-disposition-2026-12-06). Keep the hybrid design below as a candidate and the pure-history path as a comparison baseline until the owning issue records a qualifying result.
+
 ### 5.2 Exact-parent recovery, checkpoint registration, and writable reopen
 
 If G2 selects the immutable-delta + SlateDB-index + bounded overlay layout:
