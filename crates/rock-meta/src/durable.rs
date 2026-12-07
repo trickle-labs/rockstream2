@@ -1773,9 +1773,18 @@ impl Encoder {
         if next > self.limit.saturating_sub(CHECKSUM_BYTES) {
             return Err(DurableError::ResourceLimit);
         }
-        self.bytes
-            .try_reserve_exact(value.len())
-            .map_err(|_| DurableError::ResourceLimit)?;
+        if next > self.bytes.capacity() {
+            let body_limit = self.limit.saturating_sub(CHECKSUM_BYTES);
+            let target = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(next)
+                .min(body_limit);
+            self.bytes
+                .try_reserve_exact(target - self.bytes.len())
+                .map_err(|_| DurableError::ResourceLimit)?;
+        }
         self.bytes.extend_from_slice(value);
         Ok(())
     }
