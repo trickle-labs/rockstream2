@@ -763,7 +763,10 @@ pub(crate) async fn measure_bounded_retained_bytes(
     let mut count = 0_u64;
     let mut bytes = 0_u64;
     while let Some(object) = objects.next().await {
-        let object = object?;
+        let object = match object {
+            Ok(object) => object,
+            Err(_) => return Err(retained_inventory_list_item_error()),
+        };
         count = count
             .checked_add(1)
             .ok_or("retained object count overflow")?;
@@ -776,6 +779,11 @@ pub(crate) async fn measure_bounded_retained_bytes(
             .ok_or("retained object byte count overflow")?;
     }
     Ok((count, bytes))
+}
+
+fn retained_inventory_list_item_error() -> Box<dyn Error> {
+    println!("RETENTION-INVENTORY-ERROR category=list_item");
+    Box::new(io::Error::other("retained inventory list item error"))
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2051,6 +2059,7 @@ mod tests {
         lose_delete_response: std::sync::atomic::AtomicBool,
         lose_restore_response: std::sync::atomic::AtomicBool,
         fail_restore_before_commit: std::sync::atomic::AtomicBool,
+        fail_list: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Display for LostMutationResponseStore {
@@ -2126,7 +2135,16 @@ mod tests {
         }
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, os::Result<os::ObjectMeta>> {
-            self.inner.list(prefix)
+            if self
+                .fail_list
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                Box::pin(futures_util::stream::once(async {
+                    Err(dropped_response("list item error"))
+                }))
+            } else {
+                self.inner.list(prefix)
+            }
         }
 
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> os::Result<os::ListResult> {
@@ -2156,7 +2174,23 @@ mod tests {
             fail_restore_before_commit: std::sync::atomic::AtomicBool::new(
                 fail_restore_before_commit,
             ),
+            fail_list: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[tokio::test]
+    async fn retained_inventory_list_error_has_a_safe_category() {
+        let store: Arc<dyn ObjectStore> = Arc::new(LostMutationResponseStore {
+            inner: Arc::new(InMemory::new()),
+            lose_delete_response: std::sync::atomic::AtomicBool::new(false),
+            lose_restore_response: std::sync::atomic::AtomicBool::new(false),
+            fail_restore_before_commit: std::sync::atomic::AtomicBool::new(false),
+            fail_list: std::sync::atomic::AtomicBool::new(true),
+        });
+        let error = measure_bounded_retained_bytes(store, "run")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "retained inventory list item error");
     }
 
     #[tokio::test]
