@@ -9,6 +9,10 @@ publish = false
 object_store = { version = "=0.14.2", default-features = false }
 rock-core = { path = "../rock-core" }
 sha2 = "=0.10.9"
+slatedb = { version = "=0.18.1", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints.rust]
 unsafe_code = "forbid"

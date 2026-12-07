@@ -9,14 +9,19 @@ use rock_core::{
     scaled_numeric::ScaledNumeric,
 };
 use sha2::{Digest, Sha256};
+use slatedb::Db;
 use std::{collections::BTreeMap, sync::Arc};
 
 const FORMAT_VERSION: u16 = 1;
+const MANIFEST_FORMAT_WITH_PUBLICATIONS: u16 = 2;
+const MANIFEST_FORMAT_VERSION: u16 = 3;
 const CHECKSUM_BYTES: usize = 32;
 const ROOT_MAGIC: &[u8; 4] = b"RSRT";
 const MANIFEST_MAGIC: &[u8; 4] = b"RSMF";
 const SEGMENT_MAGIC: &[u8; 4] = b"RSIN";
 const PAYLOAD_MAGIC: &[u8; 4] = b"RSPY";
+const RESULT_MAGIC: &[u8; 4] = b"RSOR";
+const SNAPSHOT_KEY_PREFIX: &str = "g2/history";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Scope {
@@ -67,6 +72,46 @@ pub struct InputTransaction {
     pub changes: Vec<crate::PkChange>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcceptedInput {
+    pub position: Epoch,
+    pub digest: PayloadDigest,
+    pub input: InputTransaction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DurableInputReceipt {
+    pub identity: InputIdentity,
+    pub digest: PayloadDigest,
+    pub outcome: Outcome,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublicationId(pub [u8; 32]);
+
+/// Immutable result snapshot selected by the authoritative admission root.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Publication {
+    pub id: PublicationId,
+    pub parent: Option<PublicationId>,
+    pub upper: Epoch,
+    pub owner_generation: u64,
+    pub staging_owner_generation: u64,
+    pub plan_revision: u64,
+    pub plan_digest: [u8; 32],
+    pub schema_revision: u64,
+    pub schema_digest: [u8; 32],
+    pub snapshot_key: String,
+    pub snapshot_bytes: usize,
+    pub snapshot_digest: [u8; 32],
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultSnapshot {
+    pub schema: Schema,
+    pub rows: Vec<(Row, i64)>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DurableLimits {
     pub admission: crate::Limits,
@@ -86,6 +131,7 @@ pub enum DurableError {
     Corrupt,
     OutcomeUnknown,
     Storage(object_store::Error),
+    Slate(slatedb::Error),
 }
 
 impl std::fmt::Display for DurableError {
@@ -100,6 +146,72 @@ impl From<AdmissionError> for DurableError {
     fn from(value: AdmissionError) -> Self {
         Self::Admission(value)
     }
+}
+
+impl From<slatedb::Error> for DurableError {
+    fn from(value: slatedb::Error) -> Self {
+        Self::Slate(value)
+    }
+}
+
+pub fn publication_id(
+    scope: Scope,
+    owner_generation: u64,
+    upper: Epoch,
+    parent: Option<PublicationId>,
+    plan: [u8; 32],
+    schema: [u8; 32],
+    snapshot: [u8; 32],
+) -> PublicationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"rockstream-publication-v1\0");
+    hash_scope(&mut hasher, scope);
+    hasher.update(owner_generation.to_le_bytes());
+    hasher.update(upper.0.to_le_bytes());
+    if let Some(parent) = parent {
+        hasher.update([1]);
+        hasher.update(parent.0);
+    } else {
+        hasher.update([0]);
+    }
+    hasher.update(plan);
+    hasher.update(schema);
+    hasher.update(snapshot);
+    PublicationId(hasher.finalize().into())
+}
+
+pub fn snapshot_key(
+    scope: Scope,
+    staging_owner_generation: u64,
+    upper: Epoch,
+    plan: [u8; 32],
+    schema: [u8; 32],
+    snapshot: [u8; 32],
+) -> String {
+    format!(
+        "{SNAPSHOT_KEY_PREFIX}/{}/{}/{}/{}/{}/{}",
+        hex(&scope_digest(scope)),
+        staging_owner_generation,
+        upper.0,
+        hex(&plan),
+        hex(&schema),
+        hex(&snapshot)
+    )
+}
+
+fn hash_scope(hasher: &mut Sha256, scope: Scope) {
+    hasher.update(scope.run);
+    hasher.update(scope.tenant);
+    hasher.update(scope.database);
+    hasher.update(scope.domain);
+    hasher.update(scope.stream);
+}
+
+fn scope_digest(scope: Scope) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"rockstream-snapshot-scope-v1\0");
+    hash_scope(&mut hasher, scope);
+    hasher.finalize().into()
 }
 
 #[derive(Clone, Debug)]
@@ -133,8 +245,11 @@ struct Manifest {
     fence: Fence,
     revision: u64,
     input_head: Epoch,
+    slate_epoch: u64,
+    pending_publication: Option<Publication>,
     clients: BTreeMap<ClientId, Client>,
     segments: Vec<SegmentRef>,
+    publications: Vec<Publication>,
 }
 
 #[derive(Clone, Debug)]
@@ -167,10 +282,26 @@ impl DurableAdmission {
         fence: Fence,
         limits: DurableLimits,
     ) -> Result<Self, DurableError> {
+        Self::open_with_replay(store, root_path, scope, fence, limits)
+            .await
+            .map(|(instance, _)| instance)
+    }
+
+    /// Open the root and return its committed inputs in position order for
+    /// cold engine reconstruction. Rejected identities are not in this log.
+    pub async fn open_with_replay(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        fence: Fence,
+        limits: DurableLimits,
+    ) -> Result<(Self, Vec<AcceptedInput>), DurableError> {
         validate_limits(limits)?;
         match Self::load(&store, &root_path, scope, limits).await {
-            Ok((manifest, root_version, admission)) => {
-                if !fence_at_least(fence, manifest.fence) {
+            Ok((manifest, root_version, admission, accepted)) => {
+                if fence.owner_generation <= manifest.fence.owner_generation
+                    || !fence_at_least(fence, manifest.fence)
+                {
                     return Err(DurableError::Fenced);
                 }
                 let mut instance = Self {
@@ -186,7 +317,7 @@ impl DurableAdmission {
                 if instance.manifest.fence != fence {
                     instance.advance_fence(fence).await?;
                 }
-                Ok(instance)
+                Ok((instance, accepted))
             }
             Err(LoadError::Missing) => {
                 let mut instance = Self {
@@ -199,8 +330,11 @@ impl DurableAdmission {
                         fence,
                         revision: 0,
                         input_head: Epoch(0),
+                        slate_epoch: 0,
+                        pending_publication: None,
                         clients: BTreeMap::new(),
                         segments: Vec::new(),
+                        publications: Vec::new(),
                     },
                     root_version: UpdateVersion {
                         e_tag: None,
@@ -210,27 +344,30 @@ impl DurableAdmission {
                     poisoned: false,
                 };
                 match instance.create_root().await {
-                    Ok(()) => Ok(instance),
+                    Ok(()) => Ok((instance, Vec::new())),
                     Err(DurableError::Storage(object_store::Error::AlreadyExists { .. }))
                     | Err(DurableError::Storage(object_store::Error::Precondition { .. })) => {
-                        instance.refresh().await?;
-                        if !fence_at_least(fence, instance.manifest.fence) {
+                        let accepted = instance.refresh_with_replay().await?;
+                        if fence.owner_generation <= instance.manifest.fence.owner_generation
+                            || !fence_at_least(fence, instance.manifest.fence)
+                        {
                             return Err(DurableError::Fenced);
                         }
                         if instance.manifest.fence != fence {
                             instance.advance_fence(fence).await?;
                         }
-                        Ok(instance)
+                        Ok((instance, accepted))
                     }
                     Err(error) => {
                         // A failed create response may follow a successful root creation.
-                        if let Ok(()) = instance.refresh().await
+                        if let Ok(accepted) = instance.refresh_with_replay().await
+                            && fence.owner_generation > instance.manifest.fence.owner_generation
                             && fence_at_least(fence, instance.manifest.fence)
                         {
                             if instance.manifest.fence != fence {
                                 instance.advance_fence(fence).await?;
                             }
-                            return Ok(instance);
+                            return Ok((instance, accepted));
                         }
                         Err(error)
                     }
@@ -251,6 +388,212 @@ impl DurableAdmission {
 
     pub fn revision(&self) -> u64 {
         self.manifest.revision
+    }
+
+    pub fn fence(&self) -> Fence {
+        self.manifest.fence
+    }
+
+    pub fn published_upper(&self) -> Option<Epoch> {
+        self.manifest
+            .publications
+            .last()
+            .map(|publication| publication.upper)
+    }
+
+    pub fn publications(&self) -> &[Publication] {
+        &self.manifest.publications
+    }
+
+    pub fn slate_epoch(&self) -> u64 {
+        self.manifest.slate_epoch
+    }
+
+    /// Reserve an unpublished snapshot key. A takeover reuses the same
+    /// immutable intent after recomputing and verifying its bytes.
+    pub async fn reserve_publication(
+        &mut self,
+        publication: &Publication,
+    ) -> Result<(String, u64), DurableError> {
+        self.ensure_healthy()?;
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            if self.manifest.fence.owner_generation != publication.owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            if let Some(pending) = &self.manifest.pending_publication {
+                if !same_publication_content(pending, publication) {
+                    return Err(DurableError::Conflict);
+                }
+                return Ok((
+                    pending.snapshot_key.clone(),
+                    pending.staging_owner_generation,
+                ));
+            }
+            validate_publication(&self.manifest, publication.parent, publication, self.limits)?;
+            let mut next = self.manifest.clone();
+            next.pending_publication = Some(publication.clone());
+            match self.commit_manifest(next).await {
+                Ok(()) => {
+                    return Ok((
+                        publication.snapshot_key.clone(),
+                        publication.staging_owner_generation,
+                    ));
+                }
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if let Some(pending) = &self.manifest.pending_publication {
+                        if same_publication_content(pending, publication) {
+                            return Ok((
+                                pending.snapshot_key.clone(),
+                                pending.staging_owner_generation,
+                            ));
+                        }
+                        return Err(DurableError::Conflict);
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
+    }
+
+    /// Record the SlateDB writer epoch acquired by the current fenced owner.
+    /// A crash between backend fencing and this root update is recovered by a
+    /// bounded expected-epoch probe on the next activation.
+    pub async fn record_slate_epoch(
+        &mut self,
+        owner_generation: u64,
+        epoch: u64,
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            if self.manifest.fence.owner_generation != owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            if epoch == self.manifest.slate_epoch {
+                return Ok(());
+            }
+            let max_advance =
+                u64::try_from(self.limits.max_attempts).map_err(|_| DurableError::ResourceLimit)?;
+            if epoch < self.manifest.slate_epoch
+                || epoch
+                    .checked_sub(self.manifest.slate_epoch)
+                    .is_none_or(|advance| advance > max_advance)
+            {
+                return Err(DurableError::ResourceLimit);
+            }
+            let mut next = self.manifest.clone();
+            next.slate_epoch = epoch;
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(()),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if self.manifest.slate_epoch == epoch
+                        && self.manifest.fence.owner_generation == owner_generation
+                    {
+                        return Ok(());
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
+    }
+
+    /// Select one already-durable immutable snapshot from the same root that
+    /// records accepted input. A stable id resolves a lost CAS response even
+    /// if later input-only roots have advanced the manifest revision.
+    pub async fn publish_cut(
+        &mut self,
+        db: &Db,
+        expected_parent: Option<PublicationId>,
+        publication: Publication,
+    ) -> Result<Publication, DurableError> {
+        self.ensure_healthy()?;
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            if let Some(existing) = self
+                .manifest
+                .publications
+                .iter()
+                .find(|existing| existing.id == publication.id)
+            {
+                verify_staged_publication(db, self.scope, existing, self.limits).await?;
+                return if existing == &publication {
+                    Ok(existing.clone())
+                } else {
+                    Err(DurableError::Conflict)
+                };
+            }
+            validate_publication(&self.manifest, expected_parent, &publication, self.limits)?;
+            let pending = self
+                .manifest
+                .pending_publication
+                .as_ref()
+                .ok_or(DurableError::Conflict)?;
+            if !same_publication_content(pending, &publication)
+                || pending.snapshot_key != publication.snapshot_key
+                || pending.staging_owner_generation != publication.staging_owner_generation
+            {
+                return Err(DurableError::Conflict);
+            }
+            verify_staged_publication(db, self.scope, &publication, self.limits).await?;
+            let mut next = self.manifest.clone();
+            next.publications
+                .try_reserve(1)
+                .map_err(|_| DurableError::ResourceLimit)?;
+            next.publications.push(publication.clone());
+            next.pending_publication = None;
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(publication),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if let Some(existing) = self
+                        .manifest
+                        .publications
+                        .iter()
+                        .find(|existing| existing.id == publication.id)
+                    {
+                        return if existing == &publication {
+                            Ok(existing.clone())
+                        } else {
+                            Err(DurableError::Conflict)
+                        };
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
     }
 
     /// Advance owner, catalog, or authorization generations after the caller
@@ -371,11 +714,47 @@ impl DurableAdmission {
 
     /// Accept or durably reject one normalized transaction. The manifest/root
     /// CAS is the only acknowledgement point; upload success alone is not.
-    pub async fn accept(&mut self, mut input: InputTransaction) -> Result<Outcome, DurableError> {
+    pub async fn accept(&mut self, input: InputTransaction) -> Result<Outcome, DurableError> {
+        self.accept_with_receipt(input)
+            .await
+            .map(|receipt| receipt.outcome)
+    }
+
+    /// Return a previously recorded outcome without modifying metadata. This
+    /// lets the runtime avoid preparing an epoch for an identity replay.
+    pub fn check_replay(
+        &self,
+        input: &InputTransaction,
+    ) -> Result<Option<DurableInputReceipt>, DurableError> {
         self.ensure_healthy()?;
-        if input.fence != self.manifest.fence {
-            return Err(DurableError::Fenced);
+        if input.changes.len() > self.limits.admission.max_changes_per_transaction
+            || transaction_bytes(&input.changes, input.changes.capacity())
+                .is_none_or(|bytes| bytes > self.limits.admission.max_transaction_bytes)
+        {
+            return Err(DurableError::ResourceLimit);
         }
+        let payload = encode_payload_parts(
+            &input.schemas,
+            &input.changes,
+            self.limits.max_segment_bytes,
+        )?;
+        let digest = PayloadDigest(Sha256::digest(payload).into());
+        match self.recorded(input.identity, digest)? {
+            Some(outcome) => Ok(Some(DurableInputReceipt {
+                identity: input.identity,
+                digest,
+                outcome,
+            })),
+            None if input.fence != self.manifest.fence => Err(DurableError::Fenced),
+            None => Ok(None),
+        }
+    }
+
+    pub async fn accept_with_receipt(
+        &mut self,
+        mut input: InputTransaction,
+    ) -> Result<DurableInputReceipt, DurableError> {
+        self.ensure_healthy()?;
         if input.changes.len() > self.limits.admission.max_changes_per_transaction
             || transaction_bytes(&input.changes, input.changes.capacity())
                 .is_none_or(|bytes| bytes > self.limits.admission.max_transaction_bytes)
@@ -393,6 +772,16 @@ impl DurableAdmission {
         let digest = PayloadDigest(Sha256::digest(&payload).into());
         let identity = input.identity;
         let fence = input.fence;
+        if let Some(outcome) = self.recorded(identity, digest)? {
+            return Ok(DurableInputReceipt {
+                identity,
+                digest,
+                outcome,
+            });
+        }
+        if fence != self.manifest.fence {
+            return Err(DurableError::Fenced);
+        }
         let schema_rejection = validate_input(&input).err();
         let mut last_commit_unknown = false;
         for _ in 0..self.limits.max_attempts {
@@ -406,7 +795,13 @@ impl DurableAdmission {
                 None => self.admission.prepare(transaction)?,
             };
             let (prepared, outcome) = match prepared {
-                PrepareResult::Replay(outcome) => return Ok(outcome),
+                PrepareResult::Replay(outcome) => {
+                    return Ok(DurableInputReceipt {
+                        identity,
+                        digest,
+                        outcome,
+                    });
+                }
                 PrepareResult::New(prepared) => {
                     let outcome = prepared.outcome;
                     (prepared, outcome)
@@ -455,7 +850,11 @@ impl DurableAdmission {
                         self.poisoned = true;
                         return Err(DurableError::OutcomeUnknown);
                     }
-                    return Ok(outcome);
+                    return Ok(DurableInputReceipt {
+                        identity,
+                        digest,
+                        outcome,
+                    });
                 }
                 Err(CommitError::Conflict) => {
                     self.refresh().await?;
@@ -467,7 +866,13 @@ impl DurableAdmission {
                         return Err(DurableError::OutcomeUnknown);
                     }
                     match self.recorded(input.identity, digest)? {
-                        Some(outcome) => return Ok(outcome),
+                        Some(outcome) => {
+                            return Ok(DurableInputReceipt {
+                                identity,
+                                digest,
+                                outcome,
+                            });
+                        }
                         None => last_commit_unknown = true,
                     }
                 }
@@ -647,7 +1052,11 @@ impl DurableAdmission {
     }
 
     async fn refresh(&mut self) -> Result<(), DurableError> {
-        let (manifest, root_version, admission) =
+        self.refresh_with_replay().await.map(|_| ())
+    }
+
+    async fn refresh_with_replay(&mut self) -> Result<Vec<AcceptedInput>, DurableError> {
+        let (manifest, root_version, admission, accepted) =
             Self::load(&self.store, &self.root_path, self.scope, self.limits)
                 .await
                 .map_err(|error| match error {
@@ -659,7 +1068,7 @@ impl DurableAdmission {
         self.root_version = root_version;
         self.admission = admission;
         self.poisoned = false;
-        Ok(())
+        Ok(accepted)
     }
 
     async fn load(
@@ -667,7 +1076,7 @@ impl DurableAdmission {
         root_path: &Path,
         expected_scope: Scope,
         limits: DurableLimits,
-    ) -> Result<(Manifest, UpdateVersion, Admission), LoadError> {
+    ) -> Result<(Manifest, UpdateVersion, Admission, Vec<AcceptedInput>), LoadError> {
         let root_result = match store.get(root_path).await {
             Ok(value) => value,
             Err(object_store::Error::NotFound { .. }) => return Err(LoadError::Missing),
@@ -761,7 +1170,18 @@ impl DurableAdmission {
         }
         let admission =
             restore_admission(&manifest, &decoded, limits.admission).map_err(LoadError::Invalid)?;
-        Ok((manifest, root_version, admission))
+        let mut accepted = Vec::new();
+        accepted
+            .try_reserve_exact(decoded.len())
+            .map_err(|_| LoadError::Invalid(DurableError::ResourceLimit))?;
+        for segment in decoded {
+            accepted.push(AcceptedInput {
+                position: segment.position,
+                digest: segment.digest,
+                input: segment.input,
+            });
+        }
+        Ok((manifest, root_version, admission, accepted))
     }
 }
 
@@ -1005,6 +1425,247 @@ fn restore_admission(
     Ok(admission)
 }
 
+fn validate_publication(
+    manifest: &Manifest,
+    expected_parent: Option<PublicationId>,
+    publication: &Publication,
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    if publication.owner_generation != manifest.fence.owner_generation {
+        return Err(DurableError::Fenced);
+    }
+    if publication.staging_owner_generation == 0
+        || publication.staging_owner_generation > publication.owner_generation
+        || publication.id
+            != publication_id(
+                manifest.scope,
+                publication.owner_generation,
+                publication.upper,
+                publication.parent,
+                publication.plan_digest,
+                publication.schema_digest,
+                publication.snapshot_digest,
+            )
+        || publication.snapshot_key
+            != snapshot_key(
+                manifest.scope,
+                publication.staging_owner_generation,
+                publication.upper,
+                publication.plan_digest,
+                publication.schema_digest,
+                publication.snapshot_digest,
+            )
+    {
+        return Err(DurableError::Corrupt);
+    }
+    let parent = manifest.publications.last();
+    let next_upper = parent
+        .map(|published| published.upper.checked_next())
+        .unwrap_or(Some(Epoch(0)))
+        .ok_or(DurableError::ResourceLimit)?;
+    let max_publications = limits
+        .max_input_segments
+        .checked_add(1)
+        .ok_or(DurableError::ResourceLimit)?;
+    if manifest.publications.len() >= max_publications
+        || publication.parent != expected_parent
+        || parent.map(|published| published.id) != expected_parent
+        || publication.upper != next_upper
+        || publication.upper > manifest.input_head
+        || publication.plan_revision != 1
+        || publication.schema_revision != 1
+        || publication.snapshot_key.is_empty()
+        || publication.snapshot_key.len() > limits.max_manifest_bytes
+        || publication.snapshot_bytes == 0
+        || publication.snapshot_bytes > limits.max_segment_bytes
+    {
+        return Err(DurableError::Conflict);
+    }
+    if let Some(previous) = parent
+        && (publication.plan_revision != previous.plan_revision
+            || publication.plan_digest != previous.plan_digest
+            || publication.schema_revision != previous.schema_revision
+            || publication.schema_digest != previous.schema_digest)
+    {
+        return Err(DurableError::Conflict);
+    }
+    Ok(())
+}
+
+fn same_publication_content(left: &Publication, right: &Publication) -> bool {
+    left.parent == right.parent
+        && left.upper == right.upper
+        && left.plan_revision == right.plan_revision
+        && left.plan_digest == right.plan_digest
+        && left.schema_revision == right.schema_revision
+        && left.schema_digest == right.schema_digest
+        && left.snapshot_bytes == right.snapshot_bytes
+        && left.snapshot_digest == right.snapshot_digest
+}
+
+async fn verify_staged_publication(
+    db: &Db,
+    scope: Scope,
+    publication: &Publication,
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    if publication.snapshot_bytes == 0
+        || publication.snapshot_bytes > limits.max_segment_bytes
+        || publication.snapshot_key.is_empty()
+        || publication.snapshot_key.len() > limits.max_manifest_bytes
+    {
+        return Err(DurableError::ResourceLimit);
+    }
+    if publication.id
+        != publication_id(
+            scope,
+            publication.owner_generation,
+            publication.upper,
+            publication.parent,
+            publication.plan_digest,
+            publication.schema_digest,
+            publication.snapshot_digest,
+        )
+        || publication.snapshot_key
+            != snapshot_key(
+                scope,
+                publication.staging_owner_generation,
+                publication.upper,
+                publication.plan_digest,
+                publication.schema_digest,
+                publication.snapshot_digest,
+            )
+    {
+        return Err(DurableError::Corrupt);
+    }
+    let bytes = db
+        .get(publication.snapshot_key.as_str())
+        .await?
+        .ok_or(DurableError::Corrupt)?;
+    if bytes.len() != publication.snapshot_bytes
+        || <[u8; 32]>::from(Sha256::digest(&bytes)) != publication.snapshot_digest
+    {
+        return Err(DurableError::Corrupt);
+    }
+    let snapshot = decode_result_snapshot(&bytes, limits.max_segment_bytes)?;
+    let empty = encode_result_snapshot(&snapshot.schema, &[], limits.max_segment_bytes)?;
+    if <[u8; 32]>::from(Sha256::digest(empty)) != publication.schema_digest {
+        return Err(DurableError::Corrupt);
+    }
+    Ok(())
+}
+
+fn validate_publication_history(
+    manifest: &Manifest,
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut parent = None;
+    let mut plan = None;
+    let mut schema = None;
+    let max_publications = limits
+        .max_input_segments
+        .checked_add(1)
+        .ok_or(DurableError::ResourceLimit)?;
+    if manifest.publications.len() > max_publications {
+        return Err(DurableError::ResourceLimit);
+    }
+    for (index, publication) in manifest.publications.iter().enumerate() {
+        let upper = u64::try_from(index).map_err(|_| DurableError::Corrupt)?;
+        if publication.upper != Epoch(upper)
+            || publication.upper > manifest.input_head
+            || publication.parent != parent
+            || publication.owner_generation == 0
+            || publication.owner_generation > manifest.fence.owner_generation
+            || publication.staging_owner_generation == 0
+            || publication.staging_owner_generation > publication.owner_generation
+            || publication.plan_revision != 1
+            || publication.schema_revision != 1
+            || publication.snapshot_key.is_empty()
+            || publication.snapshot_key.len() > limits.max_manifest_bytes
+            || publication.snapshot_bytes == 0
+            || publication.snapshot_bytes > limits.max_segment_bytes
+            || publication.id
+                != publication_id(
+                    manifest.scope,
+                    publication.owner_generation,
+                    publication.upper,
+                    publication.parent,
+                    publication.plan_digest,
+                    publication.schema_digest,
+                    publication.snapshot_digest,
+                )
+            || publication.snapshot_key
+                != snapshot_key(
+                    manifest.scope,
+                    publication.staging_owner_generation,
+                    publication.upper,
+                    publication.plan_digest,
+                    publication.schema_digest,
+                    publication.snapshot_digest,
+                )
+            || !ids.insert(publication.id)
+        {
+            return Err(DurableError::Corrupt);
+        }
+        let current_plan = (publication.plan_revision, publication.plan_digest);
+        let current_schema = (publication.schema_revision, publication.schema_digest);
+        if plan.is_some_and(|value| value != current_plan)
+            || schema.is_some_and(|value| value != current_schema)
+        {
+            return Err(DurableError::Corrupt);
+        }
+        plan = Some(current_plan);
+        schema = Some(current_schema);
+        parent = Some(publication.id);
+    }
+    if let Some(pending) = &manifest.pending_publication {
+        let next_upper = manifest
+            .publications
+            .last()
+            .map(|publication| publication.upper.checked_next())
+            .unwrap_or(Some(Epoch(0)))
+            .ok_or(DurableError::ResourceLimit)?;
+        if pending.upper != next_upper
+            || pending.upper > manifest.input_head
+            || pending.parent != parent
+            || pending.owner_generation == 0
+            || pending.owner_generation > manifest.fence.owner_generation
+            || pending.staging_owner_generation == 0
+            || pending.staging_owner_generation > pending.owner_generation
+            || pending.plan_revision != 1
+            || pending.schema_revision != 1
+            || pending.snapshot_key.len() > limits.max_manifest_bytes
+            || pending.snapshot_bytes == 0
+            || pending.snapshot_bytes > limits.max_segment_bytes
+            || pending.id
+                != publication_id(
+                    manifest.scope,
+                    pending.owner_generation,
+                    pending.upper,
+                    pending.parent,
+                    pending.plan_digest,
+                    pending.schema_digest,
+                    pending.snapshot_digest,
+                )
+            || pending.snapshot_key
+                != snapshot_key(
+                    manifest.scope,
+                    pending.staging_owner_generation,
+                    pending.upper,
+                    pending.plan_digest,
+                    pending.schema_digest,
+                    pending.snapshot_digest,
+                )
+            || plan.is_some_and(|value| value != (pending.plan_revision, pending.plan_digest))
+            || schema.is_some_and(|value| value != (pending.schema_revision, pending.schema_digest))
+        {
+            return Err(DurableError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
 fn validate_input(input: &InputTransaction) -> Result<(), Rejection> {
     if input.schemas.iter().any(|schema| schema.version == 0)
         || input
@@ -1140,10 +1801,20 @@ impl Encoder {
 struct Decoder<'a> {
     bytes: &'a [u8],
     offset: usize,
+    format_version: u16,
 }
 
 impl<'a> Decoder<'a> {
     fn new(bytes: &'a [u8], limit: usize, magic: &[u8; 4]) -> Result<Self, DurableError> {
+        Self::new_with_versions(bytes, limit, magic, &[FORMAT_VERSION])
+    }
+
+    fn new_with_versions(
+        bytes: &'a [u8],
+        limit: usize,
+        magic: &[u8; 4],
+        supported_versions: &[u16],
+    ) -> Result<Self, DurableError> {
         if bytes.len() > limit || bytes.len() < 4 + 2 + CHECKSUM_BYTES {
             return Err(DurableError::Corrupt);
         }
@@ -1155,10 +1826,14 @@ impl<'a> Decoder<'a> {
         let mut decoder = Self {
             bytes: body,
             offset: 0,
+            format_version: 0,
         };
-        if decoder.raw(4)? != magic || decoder.u16()? != FORMAT_VERSION {
+        let found_magic = decoder.raw(4)?;
+        let format_version = decoder.u16()?;
+        if found_magic != magic || !supported_versions.contains(&format_version) {
             return Err(DurableError::Corrupt);
         }
+        decoder.format_version = format_version;
         Ok(decoder)
     }
 
@@ -1317,11 +1992,12 @@ fn decode_root(bytes: &[u8], limit: usize) -> Result<Root, DurableError> {
 fn encode_manifest(manifest: &Manifest, limit: usize) -> Result<Vec<u8>, DurableError> {
     let mut encoder = Encoder::new(limit);
     encoder.raw(MANIFEST_MAGIC)?;
-    encoder.u16(FORMAT_VERSION)?;
+    encoder.u16(MANIFEST_FORMAT_VERSION)?;
     encode_scope(&mut encoder, manifest.scope)?;
     encode_fence(&mut encoder, manifest.fence)?;
     encoder.u64(manifest.revision)?;
     encoder.u64(manifest.input_head.0)?;
+    encoder.u64(manifest.slate_epoch)?;
     encoder.u32(u32::try_from(manifest.clients.len()).map_err(|_| DurableError::ResourceLimit)?)?;
     for (id, client) in &manifest.clients {
         encoder.u128(id.0)?;
@@ -1347,15 +2023,43 @@ fn encode_manifest(manifest: &Manifest, limit: usize) -> Result<Vec<u8>, Durable
         encoder.raw(&segment.digest.0)?;
         encoder.raw(&segment.checksum)?;
     }
+    encoder.u32(
+        u32::try_from(manifest.publications.len()).map_err(|_| DurableError::ResourceLimit)?,
+    )?;
+    for publication in &manifest.publications {
+        encode_publication(&mut encoder, publication)?;
+    }
+    match &manifest.pending_publication {
+        Some(publication) => {
+            encoder.u8(1)?;
+            encode_publication(&mut encoder, publication)?;
+        }
+        None => encoder.u8(0)?,
+    }
     encoder.sealed()
 }
 
 fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, DurableError> {
-    let mut decoder = Decoder::new(bytes, limits.max_manifest_bytes, MANIFEST_MAGIC)?;
+    let mut decoder = Decoder::new_with_versions(
+        bytes,
+        limits.max_manifest_bytes,
+        MANIFEST_MAGIC,
+        &[
+            FORMAT_VERSION,
+            MANIFEST_FORMAT_WITH_PUBLICATIONS,
+            MANIFEST_FORMAT_VERSION,
+        ],
+    )?;
+    let manifest_format = decoder.format_version;
     let scope = decode_scope(&mut decoder)?;
     let fence = decode_fence(&mut decoder)?;
     let revision = decoder.u64()?;
     let input_head = Epoch(decoder.u64()?);
+    let slate_epoch = if manifest_format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+        decoder.u64()?
+    } else {
+        0
+    };
     let client_count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
     if client_count > limits.admission.max_clients {
         return Err(DurableError::ResourceLimit);
@@ -1451,14 +2155,126 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             checksum,
         });
     }
+    let mut publications = Vec::new();
+    if manifest_format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+        let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+        if count > limits.max_input_segments.saturating_add(1) {
+            return Err(DurableError::ResourceLimit);
+        }
+        publications
+            .try_reserve_exact(count)
+            .map_err(|_| DurableError::ResourceLimit)?;
+        for _ in 0..count {
+            publications.push(decode_publication(&mut decoder, limits, manifest_format)?);
+        }
+    }
+    let pending_publication = if manifest_format >= MANIFEST_FORMAT_VERSION {
+        match decoder.u8()? {
+            0 => None,
+            1 => Some(decode_publication(&mut decoder, limits, manifest_format)?),
+            _ => return Err(DurableError::Corrupt),
+        }
+    } else {
+        None
+    };
     decoder.finish()?;
-    Ok(Manifest {
+    let manifest = Manifest {
         scope,
         fence,
         revision,
         input_head,
+        slate_epoch,
+        pending_publication,
         clients,
         segments,
+        publications,
+    };
+    validate_publication_history(&manifest, limits)?;
+    Ok(manifest)
+}
+
+fn encode_publication(
+    encoder: &mut Encoder,
+    publication: &Publication,
+) -> Result<(), DurableError> {
+    encoder.raw(&publication.id.0)?;
+    match publication.parent {
+        Some(parent) => {
+            encoder.u8(1)?;
+            encoder.raw(&parent.0)?;
+        }
+        None => encoder.u8(0)?,
+    }
+    encoder.u64(publication.upper.0)?;
+    encoder.u64(publication.owner_generation)?;
+    encoder.u64(publication.staging_owner_generation)?;
+    encoder.u64(publication.plan_revision)?;
+    encoder.raw(&publication.plan_digest)?;
+    encoder.u64(publication.schema_revision)?;
+    encoder.raw(&publication.schema_digest)?;
+    encoder.string(&publication.snapshot_key)?;
+    encoder
+        .u64(u64::try_from(publication.snapshot_bytes).map_err(|_| DurableError::ResourceLimit)?)?;
+    encoder.raw(&publication.snapshot_digest)
+}
+
+fn decode_publication(
+    decoder: &mut Decoder<'_>,
+    limits: DurableLimits,
+    format_version: u16,
+) -> Result<Publication, DurableError> {
+    let id = PublicationId(
+        decoder
+            .raw(32)?
+            .try_into()
+            .map_err(|_| DurableError::Corrupt)?,
+    );
+    let parent = match decoder.u8()? {
+        0 => None,
+        1 => Some(PublicationId(
+            decoder
+                .raw(32)?
+                .try_into()
+                .map_err(|_| DurableError::Corrupt)?,
+        )),
+        _ => return Err(DurableError::Corrupt),
+    };
+    let upper = Epoch(decoder.u64()?);
+    let owner_generation = decoder.u64()?;
+    let staging_owner_generation = if format_version >= MANIFEST_FORMAT_VERSION {
+        decoder.u64()?
+    } else {
+        owner_generation
+    };
+    let plan_revision = decoder.u64()?;
+    let plan_digest = decoder
+        .raw(32)?
+        .try_into()
+        .map_err(|_| DurableError::Corrupt)?;
+    let schema_revision = decoder.u64()?;
+    let schema_digest = decoder
+        .raw(32)?
+        .try_into()
+        .map_err(|_| DurableError::Corrupt)?;
+    let snapshot_key = decoder.string(limits.max_manifest_bytes)?;
+    let snapshot_bytes = usize::try_from(decoder.u64()?).map_err(|_| DurableError::Corrupt)?;
+    let snapshot_digest = decoder
+        .raw(32)?
+        .try_into()
+        .map_err(|_| DurableError::Corrupt)?;
+    Ok(Publication {
+        id,
+        parent,
+        upper,
+        owner_generation,
+        staging_owner_generation,
+        plan_revision,
+        plan_digest,
+        schema_revision,
+        schema_digest,
+        snapshot_key,
+        snapshot_bytes,
+        snapshot_digest,
     })
 }
 
@@ -1748,6 +2564,31 @@ fn encode_payload_parts(
     changes: &[crate::PkChange],
     limit: usize,
 ) -> Result<Vec<u8>, DurableError> {
+    let mut schema_refs = Vec::new();
+    schema_refs
+        .try_reserve_exact(schemas.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    schema_refs.extend(schemas.iter());
+    schema_refs.sort_by_key(|schema| schema.relation);
+    let mut change_refs = Vec::new();
+    change_refs
+        .try_reserve_exact(changes.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    change_refs.extend(changes.iter());
+    change_refs.sort_by(|a, b| {
+        a.key
+            .cmp(&b.key)
+            .then_with(|| a.before.cmp(&b.before))
+            .then_with(|| a.after.cmp(&b.after))
+    });
+    encode_payload_refs(&schema_refs, &change_refs, limit)
+}
+
+fn encode_payload_refs(
+    schemas: &[&RelationSchema],
+    changes: &[&crate::PkChange],
+    limit: usize,
+) -> Result<Vec<u8>, DurableError> {
     let mut encoder = Encoder::new(limit);
     encoder.raw(PAYLOAD_MAGIC)?;
     encoder.u16(FORMAT_VERSION)?;
@@ -1839,6 +2680,54 @@ fn decode_payload(
     Ok((schemas, changes))
 }
 
+pub fn encode_result_snapshot(
+    schema: &Schema,
+    rows: &[(Row, i64)],
+    limit: usize,
+) -> Result<Vec<u8>, DurableError> {
+    let mut encoder = Encoder::new(limit);
+    encoder.raw(RESULT_MAGIC)?;
+    encoder.u16(FORMAT_VERSION)?;
+    encode_schema(&mut encoder, schema)?;
+    encoder.u32(u32::try_from(rows.len()).map_err(|_| DurableError::ResourceLimit)?)?;
+    let mut previous: Option<&Row> = None;
+    for (row, weight) in rows {
+        row.validate(schema).map_err(|_| DurableError::Corrupt)?;
+        if *weight <= 0 || previous.is_some_and(|previous| previous >= row) {
+            return Err(DurableError::Corrupt);
+        }
+        encode_row(&mut encoder, row)?;
+        encoder.u64(u64::try_from(*weight).map_err(|_| DurableError::Corrupt)?)?;
+        previous = Some(row);
+    }
+    encoder.sealed()
+}
+
+pub fn decode_result_snapshot(bytes: &[u8], limit: usize) -> Result<ResultSnapshot, DurableError> {
+    let mut decoder = Decoder::new(bytes, limit, RESULT_MAGIC)?;
+    let schema = decode_schema(&mut decoder, limit)?;
+    let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+    if count > limit / 16 {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut rows: Vec<(Row, i64)> = Vec::new();
+    rows.try_reserve_exact(count)
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for _ in 0..count {
+        let row = decode_row(&mut decoder, &schema, limit)?;
+        let weight = i64::try_from(decoder.u64()?).map_err(|_| DurableError::Corrupt)?;
+        if weight <= 0 || rows.last().is_some_and(|(previous, _)| previous >= &row) {
+            return Err(DurableError::Corrupt);
+        }
+        rows.push((row, weight));
+    }
+    decoder.finish()?;
+    if encode_result_snapshot(&schema, &rows, limit)? != bytes {
+        return Err(DurableError::Corrupt);
+    }
+    Ok(ResultSnapshot { schema, rows })
+}
+
 fn encode_segment(
     scope: Scope,
     fence: Fence,
@@ -1902,6 +2791,7 @@ fn copy_bounded(bytes: &[u8]) -> Result<Vec<u8>, DurableError> {
 #[cfg(test)]
 mod codec_tests {
     use super::*;
+    use slatedb::WriteBatch;
 
     fn schema() -> RelationSchema {
         RelationSchema {
@@ -1950,6 +2840,304 @@ mod codec_tests {
             schemas: vec![schema()],
             changes: vec![change],
         }
+    }
+
+    fn durable_limits() -> DurableLimits {
+        DurableLimits {
+            admission: crate::Limits {
+                max_clients: 4,
+                max_outcomes: 32,
+                max_sequence_span: 32,
+                max_changes_per_transaction: 8,
+                max_transaction_bytes: 4096,
+                max_primary_key_images: 32,
+                max_primary_key_bytes: 16_384,
+            },
+            max_manifest_bytes: 32_768,
+            max_segment_bytes: 8192,
+            max_input_segments: 4,
+            max_attempts: 4,
+        }
+    }
+
+    fn scope() -> Scope {
+        Scope {
+            run: [1; 16],
+            tenant: [2; 16],
+            database: [3; 16],
+            domain: [4; 16],
+            stream: [5; 16],
+        }
+    }
+
+    fn fence() -> Fence {
+        Fence {
+            owner_generation: 9,
+            catalog_revision: 10,
+            authorization_revision: 11,
+        }
+    }
+
+    fn snapshot_bytes(value: u8) -> Vec<u8> {
+        let schema = schema().image;
+        encode_result_snapshot(&schema, &[(row(2, i64::from(value)), 1)], 4096).unwrap()
+    }
+
+    fn publication(
+        owner_generation: u64,
+        parent: Option<PublicationId>,
+        upper: u64,
+        value: u8,
+    ) -> Publication {
+        let bytes = snapshot_bytes(value);
+        let staging_owner_generation = owner_generation;
+        let plan_digest = [20; 32];
+        let schema = schema().image;
+        let empty = encode_result_snapshot(&schema, &[], 4096).unwrap();
+        let schema_digest = Sha256::digest(empty).into();
+        let snapshot_digest = Sha256::digest(&bytes).into();
+        let id = publication_id(
+            scope(),
+            owner_generation,
+            Epoch(upper),
+            parent,
+            plan_digest,
+            schema_digest,
+            snapshot_digest,
+        );
+        Publication {
+            id,
+            parent,
+            upper: Epoch(upper),
+            owner_generation,
+            staging_owner_generation,
+            plan_revision: 1,
+            plan_digest,
+            schema_revision: 1,
+            schema_digest,
+            snapshot_key: snapshot_key(
+                scope(),
+                staging_owner_generation,
+                Epoch(upper),
+                plan_digest,
+                schema_digest,
+                snapshot_digest,
+            ),
+            snapshot_bytes: bytes.len(),
+            snapshot_digest,
+        }
+    }
+
+    fn restage_for_owner(
+        mut publication: Publication,
+        owner_generation: u64,
+        staging_owner_generation: u64,
+        snapshot_key: String,
+    ) -> Publication {
+        publication.owner_generation = owner_generation;
+        publication.staging_owner_generation = staging_owner_generation;
+        publication.snapshot_key = snapshot_key;
+        publication.id = publication_id(
+            scope(),
+            publication.owner_generation,
+            publication.upper,
+            publication.parent,
+            publication.plan_digest,
+            publication.schema_digest,
+            publication.snapshot_digest,
+        );
+        publication
+    }
+
+    async fn stage(db: &Db, publication: &Publication, id: u8) {
+        let mut batch = WriteBatch::new();
+        batch.put(
+            publication.snapshot_key.as_str(),
+            snapshot_bytes(id).as_slice(),
+        );
+        db.write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn accepted_replay_and_publication_receipts_share_one_bounded_root() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let db = Db::builder("g2/slate", store.clone())
+            .build()
+            .await
+            .unwrap();
+        let root = Path::from("g2/root");
+        let limits = durable_limits();
+        let mut state =
+            DurableAdmission::open(store.clone(), root.clone(), scope(), fence(), limits)
+                .await
+                .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        let accepted = input(crate::PkChange::new(
+            PrimaryKey::new(RelationId(7), row(1, 99)),
+            None,
+            Some(row(2, 123)),
+        ));
+        assert_eq!(
+            state.accept(accepted.clone()).await.unwrap(),
+            Outcome::Accepted { position: Epoch(0) }
+        );
+
+        let mut rejected = input(crate::PkChange::new(
+            PrimaryKey::new(RelationId(7), row(1, 99)),
+            Some(row(2, 122)),
+            Some(row(2, 124)),
+        ));
+        rejected.identity.sequence = Sequence(16);
+        assert!(matches!(
+            state.accept(rejected).await.unwrap(),
+            Outcome::Rejected {
+                reason: Rejection::StalePreimage,
+                ..
+            }
+        ));
+
+        assert!(matches!(
+            DurableAdmission::open(store.clone(), root.clone(), scope(), fence(), limits,).await,
+            Err(DurableError::Fenced)
+        ));
+        let (mut recovered, replay) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root,
+            scope(),
+            Fence {
+                owner_generation: 10,
+                ..fence()
+            },
+            limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.input_head(), Epoch(1));
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].position, Epoch(0));
+        assert_eq!(replay[0].input.changes[0].after, Some(row(2, 123)));
+        assert_eq!(
+            recovered.image(&replay[0].input.changes[0].key),
+            Some(&row(2, 123))
+        );
+
+        let proposal = publication(10, None, 0, 1);
+        let (stage_key, stage_owner) = recovered.reserve_publication(&proposal).await.unwrap();
+        assert_eq!(stage_owner, 10);
+        assert_eq!(stage_key, proposal.snapshot_key);
+        let (mut recovered, _) = DurableAdmission::open_with_replay(
+            store.clone(),
+            Path::from("g2/root"),
+            scope(),
+            Fence {
+                owner_generation: 11,
+                ..fence()
+            },
+            limits,
+        )
+        .await
+        .unwrap();
+        let next_proposal = publication(11, None, 0, 1);
+        let (reused_key, reused_owner) =
+            recovered.reserve_publication(&next_proposal).await.unwrap();
+        assert_eq!(reused_key, stage_key);
+        assert_eq!(reused_owner, stage_owner);
+        let first = restage_for_owner(next_proposal, 11, reused_owner, reused_key);
+        assert!(matches!(
+            recovered.publish_cut(&db, None, first.clone()).await,
+            Err(DurableError::Corrupt)
+        ));
+        assert!(recovered.publications().is_empty());
+        stage(&db, &first, 2).await;
+        assert!(matches!(
+            recovered.publish_cut(&db, None, first.clone()).await,
+            Err(DurableError::Corrupt)
+        ));
+        stage(&db, &first, 1).await;
+        let mut malformed_id = first.clone();
+        malformed_id.id = PublicationId([99; 32]);
+        assert!(
+            recovered
+                .publish_cut(&db, None, malformed_id)
+                .await
+                .is_err()
+        );
+        let mut malformed_key = first.clone();
+        malformed_key.snapshot_key.push_str("/wrong");
+        assert!(
+            recovered
+                .publish_cut(&db, None, malformed_key)
+                .await
+                .is_err()
+        );
+        let mut malformed_revision = first.clone();
+        malformed_revision.plan_revision = 2;
+        assert!(
+            recovered
+                .publish_cut(&db, None, malformed_revision)
+                .await
+                .is_err()
+        );
+        assert!(recovered.publications().is_empty());
+        recovered
+            .publish_cut(&db, None, first.clone())
+            .await
+            .unwrap();
+        let second_proposal = publication(11, Some(first.id), 1, 2);
+        let (second_key, second_owner) = recovered
+            .reserve_publication(&second_proposal)
+            .await
+            .unwrap();
+        let second = restage_for_owner(second_proposal, 11, second_owner, second_key);
+        stage(&db, &second, 2).await;
+        recovered
+            .publish_cut(&db, Some(first.id), second.clone())
+            .await
+            .unwrap();
+        let revision = recovered.revision();
+        assert_eq!(
+            recovered
+                .publish_cut(&db, Some(first.id), second.clone())
+                .await
+                .unwrap(),
+            second
+        );
+        assert_eq!(recovered.revision(), revision);
+        assert_eq!(recovered.published_upper(), Some(Epoch(1)));
+        assert_eq!(recovered.publications(), &[first.clone(), second.clone()]);
+        assert!(matches!(
+            recovered
+                .publish_cut(&db, None, publication(11, None, 2, 3))
+                .await,
+            Err(DurableError::Conflict)
+        ));
+
+        recovered
+            .advance_fence(Fence {
+                owner_generation: 11,
+                ..fence()
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.check_replay(&accepted).unwrap().unwrap().outcome,
+            Outcome::Accepted { position: Epoch(0) }
+        );
+        assert_eq!(
+            recovered
+                .publish_cut(&db, Some(first.id), second.clone())
+                .await
+                .unwrap(),
+            second
+        );
     }
 
     #[test]
@@ -2119,5 +3307,53 @@ mod codec_tests {
         assert_eq!(schemas, input.schemas);
         assert_eq!(changes, input.changes);
         assert!(validate_input(&input).is_ok());
+    }
+
+    #[test]
+    fn result_snapshot_is_typed_bounded_and_canonical() {
+        let schema = schema().image;
+        let rows = vec![(row(2, 123), 2)];
+        let encoded = encode_result_snapshot(&schema, &rows, 4096).unwrap();
+        assert_eq!(decode_result_snapshot(&encoded, 4096).unwrap().rows, rows);
+        assert!(matches!(
+            encode_result_snapshot(&schema, &[(row(2, 123), 0)], 4096),
+            Err(DurableError::Corrupt)
+        ));
+        let mut corrupt = encoded;
+        corrupt[7] ^= 1;
+        assert!(decode_result_snapshot(&corrupt, 4096).is_err());
+    }
+
+    #[tokio::test]
+    async fn pending_stage_key_is_reused_across_repeated_owner_takeovers() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let root = Path::from("g2/pending-stage");
+        let limits = durable_limits();
+        let proposal = publication(9, None, 0, 1);
+        let mut state =
+            DurableAdmission::open(store.clone(), root.clone(), scope(), fence(), limits)
+                .await
+                .unwrap();
+        let (key, owner) = state.reserve_publication(&proposal).await.unwrap();
+        assert_eq!(owner, 9);
+
+        for generation in 10..=14 {
+            let (mut next, _) = DurableAdmission::open_with_replay(
+                store.clone(),
+                root.clone(),
+                scope(),
+                Fence {
+                    owner_generation: generation,
+                    ..fence()
+                },
+                limits,
+            )
+            .await
+            .unwrap();
+            let candidate = publication(generation, None, 0, 1);
+            let (reused_key, reused_owner) = next.reserve_publication(&candidate).await.unwrap();
+            assert_eq!(reused_key, key);
+            assert_eq!(reused_owner, owner);
+        }
     }
 }

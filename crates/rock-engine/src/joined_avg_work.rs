@@ -88,7 +88,7 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
         e.apply(Epoch(background as u64), &left_add, &right_add)
             .unwrap();
     });
-    let first = (e.0.test_last_work(), snapshot().visits, a.bytes_total);
+    let first = (e.0.last_work(), snapshot().visits, a.bytes_total);
     assert_eq!(show(&e), vec![("1000:2.0000000000000000:16".into(), 1)]);
     let more = vec![(r(&right, k, 1, 400), 1)];
     reset();
@@ -96,7 +96,7 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
         e.apply(Epoch(background as u64 + 1), &vec![], &more)
             .unwrap();
     });
-    let second = (e.0.test_last_work(), snapshot().visits, a.bytes_total);
+    let second = (e.0.last_work(), snapshot().visits, a.bytes_total);
     assert_eq!(
         show(&e),
         vec![
@@ -111,7 +111,7 @@ fn run(background: usize, control: Control) -> [(usize, usize, u64); 3] {
         e.apply(Epoch(background as u64 + 2), &remove_l, &remove_r)
             .unwrap();
     });
-    let third = (e.0.test_last_work(), snapshot().visits, a.bytes_total);
+    let third = (e.0.last_work(), snapshot().visits, a.bytes_total);
     set_control(Control::Indexed);
     assert_eq!(show(&e), vec![("1000:3.0000000000000000:16".into(), -1)]);
     [first, second, third]
@@ -161,7 +161,7 @@ fn true_fanout_increases_work_and_preserves_avg() {
         reset();
         e.apply(Epoch(n as u64), &vec![(key.clone(), 1)], &vec![])
             .unwrap();
-        observed.push((snapshot().matches, e.0.test_last_work()));
+        observed.push((snapshot().matches, e.0.last_work()));
         assert_eq!(show(&e), vec![("1:2.0000000000000000:16".into(), 1)]);
         e.apply(Epoch(n as u64 + 1), &vec![(key, -1)], &vec![])
             .unwrap();
