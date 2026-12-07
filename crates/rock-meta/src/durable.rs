@@ -3100,18 +3100,45 @@ mod codec_tests {
     }
 
     #[test]
-    fn manifest_v3_decodes_without_a_plan_descriptor() {
+    fn manifests_v1_and_v2_decode_without_publication_descriptors() {
+        for format in [FORMAT_VERSION, MANIFEST_FORMAT_WITH_PUBLICATIONS] {
+            let mut encoder = Encoder::new(32_768);
+            encoder.raw(MANIFEST_MAGIC).unwrap();
+            encoder.u16(format).unwrap();
+            encode_scope(&mut encoder, scope()).unwrap();
+            encode_fence(&mut encoder, fence()).unwrap();
+            encoder.u64(0).unwrap();
+            encoder.u64(0).unwrap();
+            if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+                encoder.u64(0).unwrap();
+            }
+            encoder.u32(0).unwrap();
+            encoder.u32(0).unwrap();
+            if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+                encoder.u32(0).unwrap();
+            }
+            let decoded = decode_manifest(&encoder.sealed().unwrap(), durable_limits()).unwrap();
+            assert_eq!(decoded.plan_descriptor, None);
+            assert!(decoded.publications.is_empty());
+            assert_eq!(decoded.slate_epoch, 0);
+        }
+    }
+
+    #[test]
+    fn manifest_v3_upgrade_preserves_publication_identity() {
+        let first = publication(fence().owner_generation, None, 0, 1);
+        let second = publication(fence().owner_generation, Some(first.id), 1, 2);
         let manifest = Manifest {
             scope: scope(),
             fence: fence(),
             revision: 0,
-            input_head: Epoch(0),
-            slate_epoch: 0,
+            input_head: Epoch(2),
+            slate_epoch: 2,
             plan_descriptor: None,
             pending_publication: None,
             clients: BTreeMap::new(),
             segments: Vec::new(),
-            publications: Vec::new(),
+            publications: vec![first.clone(), second.clone()],
         };
         let encoded = encode_manifest(&manifest, 32_768).unwrap();
         let mut legacy = encoded[..encoded.len() - CHECKSUM_BYTES].to_vec();
@@ -3122,8 +3149,24 @@ mod codec_tests {
 
         let decoded = decode_manifest(&legacy, durable_limits()).unwrap();
         assert_eq!(decoded.plan_descriptor, None);
-        assert_eq!(decoded.slate_epoch, 0);
+        assert_eq!(decoded.slate_epoch, 2);
         assert_eq!(decoded.pending_publication, None);
+        assert_eq!(decoded.publications, vec![first.clone(), second.clone()]);
+
+        let mut upgraded = decoded;
+        upgraded.plan_descriptor = Some(b"versioned-plan-descriptor".to_vec());
+        let upgraded = decode_manifest(
+            &encode_manifest(&upgraded, 32_768).unwrap(),
+            durable_limits(),
+        )
+        .unwrap();
+        assert_eq!(upgraded.publications, vec![first.clone(), second.clone()]);
+        assert_eq!(upgraded.publications[0].id, first.id);
+        assert_eq!(upgraded.publications[1].id, second.id);
+        assert_eq!(
+            upgraded.plan_descriptor.as_deref(),
+            Some(b"versioned-plan-descriptor".as_slice())
+        );
     }
 
     fn snapshot_bytes(value: u8) -> Vec<u8> {

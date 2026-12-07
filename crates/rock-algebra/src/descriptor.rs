@@ -779,6 +779,20 @@ mod tests {
     use super::*;
     use rock_core::{Field, LogicalType};
 
+    fn field(id: u64, name: &str, data_type: LogicalType) -> Field {
+        Field {
+            id: FieldId(id),
+            name: name.into(),
+            data_type,
+            nullable: false,
+        }
+    }
+
+    fn assert_round_trip(plan: &Plan) {
+        let encoded = plan.encode_descriptor(32_768).unwrap();
+        assert_eq!(Plan::decode_descriptor(&encoded, 32_768).unwrap(), *plan);
+    }
+
     #[test]
     fn descriptor_round_trips_a_validated_plan_and_fails_closed_on_version_or_size() {
         let left_schema = Schema::new(vec![Field {
@@ -820,5 +834,215 @@ mod tests {
             Plan::decode_descriptor(&unsupported, 4096),
             Err(PlanError::WrongExpressionType)
         ));
+    }
+
+    #[test]
+    fn descriptor_round_trips_union_join_ordered_stages_and_all_aggregate_slots() {
+        let decimal_type = DecimalType::new(18, 2).unwrap();
+        let source_schema = Schema::new(vec![
+            field(1, "key", LogicalType::BigInt),
+            field(2, "region", LogicalType::BinaryUtf8V1),
+            field(3, "small", LogicalType::SmallInt),
+            field(4, "decimal", LogicalType::Decimal(decimal_type)),
+            field(5, "amount", LogicalType::BigInt),
+        ])
+        .unwrap();
+        let right_schema = Schema::new(vec![field(21, "key", LogicalType::BigInt)]).unwrap();
+        let predicate = Expr::Equal(
+            Box::new(Expr::Column(FieldId(2))),
+            Box::new(Expr::Literal {
+                value: Value::Text("north".into()),
+                data_type: LogicalType::BinaryUtf8V1,
+            }),
+        );
+        let role = || {
+            let filtered = Plan::filter(
+                Plan::source(RelationId(1), source_schema.clone()),
+                predicate.clone(),
+            )
+            .unwrap();
+            Plan::project(
+                filtered,
+                vec![
+                    Projection {
+                        id: FieldId(11),
+                        name: "key".into(),
+                        expr: Expr::Column(FieldId(1)),
+                    },
+                    Projection {
+                        id: FieldId(12),
+                        name: "region".into(),
+                        expr: Expr::Column(FieldId(2)),
+                    },
+                    Projection {
+                        id: FieldId(13),
+                        name: "small".into(),
+                        expr: Expr::Column(FieldId(3)),
+                    },
+                    Projection {
+                        id: FieldId(14),
+                        name: "decimal".into(),
+                        expr: Expr::CastDecimal {
+                            field: FieldId(4),
+                            target: decimal_type,
+                        },
+                    },
+                    Projection {
+                        id: FieldId(15),
+                        name: "amount".into(),
+                        expr: Expr::Column(FieldId(5)),
+                    },
+                    Projection {
+                        id: FieldId(16),
+                        name: "decimal_literal".into(),
+                        expr: Expr::Literal {
+                            value: Value::Decimal(Decimal::new(decimal_type, 123).unwrap()),
+                            data_type: LogicalType::Decimal(decimal_type),
+                        },
+                    },
+                    Projection {
+                        id: FieldId(17),
+                        name: "boolean_literal".into(),
+                        expr: Expr::Literal {
+                            value: Value::Boolean(true),
+                            data_type: LogicalType::Boolean,
+                        },
+                    },
+                    Projection {
+                        id: FieldId(18),
+                        name: "null_literal".into(),
+                        expr: Expr::Literal {
+                            value: Value::Null,
+                            data_type: LogicalType::BigInt,
+                        },
+                    },
+                ],
+            )
+            .unwrap()
+        };
+        let union = Plan::union_all(role(), role()).unwrap();
+        let join = Plan::inner_join(
+            union,
+            Plan::source(RelationId(2), right_schema),
+            vec![(FieldId(11), FieldId(21))],
+        )
+        .unwrap();
+        let count_expr = Expr::Greater(
+            Box::new(Expr::Add(
+                Box::new(Expr::Column(FieldId(15))),
+                Box::new(Expr::Literal {
+                    value: Value::BigInt(5),
+                    data_type: LogicalType::BigInt,
+                }),
+            )),
+            Box::new(Expr::Literal {
+                value: Value::BigInt(0),
+                data_type: LogicalType::BigInt,
+            }),
+        );
+        let plan = Plan::ordered_aggregates(
+            join,
+            vec![FieldId(12)],
+            vec![
+                AggregateSlot::CountStar {
+                    id: FieldId(30),
+                    name: "rows".into(),
+                },
+                AggregateSlot::Count {
+                    field: FieldId(12),
+                    id: FieldId(31),
+                    name: "regions".into(),
+                },
+                AggregateSlot::CountExpr {
+                    expr: Box::new(count_expr),
+                    id: FieldId(32),
+                    name: "positive".into(),
+                },
+                AggregateSlot::SumInteger {
+                    field: FieldId(13),
+                    id: FieldId(33),
+                    name: "small_sum".into(),
+                },
+                AggregateSlot::SumDecimal {
+                    field: FieldId(14),
+                    id: FieldId(34),
+                    name: "decimal_sum".into(),
+                },
+                AggregateSlot::AvgDecimal {
+                    field: FieldId(14),
+                    id: FieldId(35),
+                    name: "decimal_avg".into(),
+                },
+                AggregateSlot::AvgInteger {
+                    field: FieldId(15),
+                    id: FieldId(36),
+                    name: "amount_avg".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_round_trip(&plan);
+    }
+
+    #[test]
+    fn descriptor_round_trips_remaining_plan_variants_and_logical_types() {
+        let decimal_type = DecimalType::new(10, 2).unwrap();
+        let source_schema = Schema::new(vec![
+            field(1, "integer", LogicalType::Integer),
+            field(2, "bigint", LogicalType::BigInt),
+            field(3, "decimal", LogicalType::Decimal(decimal_type)),
+            field(4, "boolean", LogicalType::Boolean),
+            field(5, "text", LogicalType::BinaryUtf8V1),
+        ])
+        .unwrap();
+        let source = || Plan::source(RelationId(3), source_schema.clone());
+        let plans = [
+            Plan::sum_bigint(source(), vec![], FieldId(2), FieldId(20), "sum".into()).unwrap(),
+            Plan::avg_bigint(source(), vec![], FieldId(2), FieldId(21), "avg".into()).unwrap(),
+            Plan::sum_decimal(source(), vec![], FieldId(3), FieldId(22), "sum".into()).unwrap(),
+            Plan::avg_decimal(source(), vec![], FieldId(3), FieldId(23), "avg".into()).unwrap(),
+            Plan::union_all(source(), Plan::source(RelationId(4), source_schema.clone())).unwrap(),
+            Plan::filter(
+                source(),
+                Expr::Equal(
+                    Box::new(Expr::Column(FieldId(4))),
+                    Box::new(Expr::Literal {
+                        value: Value::Boolean(true),
+                        data_type: LogicalType::Boolean,
+                    }),
+                ),
+            )
+            .unwrap(),
+            Plan::source(
+                RelationId(5),
+                Schema::new(vec![field(50, "numeric", LogicalType::Numeric)]).unwrap(),
+            ),
+        ];
+        for plan in &plans {
+            assert_round_trip(plan);
+        }
+
+        let left = Schema::new(vec![field(60, "left_key", LogicalType::BigInt)]).unwrap();
+        let right = Schema::new(vec![
+            field(61, "right_key", LogicalType::BigInt),
+            field(62, "decimal", LogicalType::Decimal(decimal_type)),
+        ])
+        .unwrap();
+        let count_sum = Plan::count_sum_decimal(
+            Plan::inner_join(
+                Plan::source(RelationId(6), left),
+                Plan::source(RelationId(7), right),
+                vec![(FieldId(60), FieldId(61))],
+            )
+            .unwrap(),
+            vec![FieldId(60)],
+            FieldId(62),
+            FieldId(63),
+            "count".into(),
+            FieldId(64),
+            "sum".into(),
+        )
+        .unwrap();
+        assert_round_trip(&count_sum);
     }
 }
