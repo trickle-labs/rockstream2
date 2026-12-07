@@ -1743,3 +1743,45 @@ transport class, exact dispatch timing, raw mutation journal and delegated-SAS
 expiry are unavailable. Neither deadline nor certificate lifetime establishes
 whether Azure committed it. The separate accepted-then-dropped run remains its
 own passing control and does not classify c19.
+
+### SlateDB 0.18.1 upstream API evaluation (2026-12-07)
+
+This source and existing-test review records how the upgraded APIs fit the
+current contracts. It adds no acceptance criterion and does not claim new
+Azure or process-crash coverage.
+
+| Upstream change | Existing evidence | Disposition and remaining limit |
+| --- | --- | --- |
+| [Two-phase checkpoints](https://github.com/slatedb/slatedb/pull/2084) | `synthetic.rs` covers an exact cut excluding later writes, accepted work continuing after a dropped handle, finite expiry/orphan GC, and checkpoint registration before overlay trim. `overlay_probe.rs` checks stale registration and cap backpressure. | Keep the existing checkpoint path for now; no measured benefit justifies switching. These are local in-memory tests, not process-kill tests before/after registration or exact-parent recovery after interruption. |
+| [Epoch-checked manifest acquisition](https://github.com/slatedb/slatedb/pull/2153) and [writer validation after WAL replay](https://github.com/slatedb/slatedb/pull/2231) | `tests/fenced_open.rs` rejects a stale expected backend epoch after takeover; `durable_input.rs` separately checks Rockstream generation/fence rejection on reopen. | Keep both backend epoch fencing and Rockstream root/generation authority. No test pauses an old writer during WAL replay while a successor takes ownership, so the upstream replay race is not claimed closed. |
+| [Point-read source concurrency](https://github.com/slatedb/slatedb/pull/2218) | The retention reader uses `max_concurrent_sources(1)`; the Azure reader run records its bounded point/scan schedule and aggregate HTTP totals. | Keep the one-source setting. The Azure evidence does not separate point versus scan bytes, requests, retries or memory, so it does not justify raising concurrency. |
+| [Iterator fetch cancellation](https://github.com/slatedb/slatedb/pull/2140) | `tests/iterator_cancel.rs` cancels a scan blocked on ranged reads and observes all local range futures dropped and in-flight count return to zero before close. | Reuse SlateDB's cancellation behavior. The fake store proves local future cancellation only; it does not prove Azure stopped dispatched requests or charges, and there is no provider-side reservation-release measurement. |
+| [Caller-configured Foyer cache](https://github.com/slatedb/slatedb/pull/2121) | SlateDB 0.18.1 is built with its default Foyer feature. The pinned default capacities are 512 MiB for blocks and 128 MiB for metadata; the probes do not install a custom cache. Azure RSS figures are sampled process maxima. | Keep the upstream default. No cache admission, shared-allocation or hard process-memory bound was measured; sampled RSS is not that bound. |
+
+The upgraded pin is used without introducing a second checkpoint protocol,
+higher read concurrency, custom cache or provider-cancellation claim. The
+unverified process-crash, provider-side cancellation and physical-memory
+containment questions remain visible for the owning P2.5 evidence. They do not
+change this run's results or establish a qualifying G2 layout.
+
+### Current-source serialized-capacity confirmation (2026-12-07) — preserved failed/inconclusive
+
+The separately frozen run [`e1f69c37-4b97-419f-a1b5-74771730dcd5`](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7475064694) used source commit `a342ea6a2fed9b778911b8f58a3f67ca7b63a840`, sorted source-manifest SHA-256 `5294d18c9a8ff4fad590a78b6976f827b9ea3ca647e2e682ab5c473ae4b36d9d`, SlateDB 0.18.1 worker SHA-256 `b331458b78b20376edd9d53c53f9fad567f4f837b84c39d8c6f634b1590c437c`, and independently reviewed coordinator SHA-256 `24ba19105f8916950c0d8e04afd198923b2733182a9f8a0401bcb7bb618fcedd`. The sanitized [receipt](azure-capacity-current-source-confirmation-2026-12-07.json) binds the original private result, worker stdout, mutation journal and version inventory hashes. The original result remains `failed_or_inconclusive`; it has no qualification credit and is not rerun.
+
+The worker exited 0 within 48.077 seconds; its three correctness markers reported 80 operations each and all controls passed. Per-cell request/latency measurements were:
+
+| Cell | HTTP attempts | Request / response bytes | Control GETs | Control max latency | Queue P50 / P95 | Execution P50 / P95 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 group, 8/s | 905 | 48,240 / 47,270 | 41/41 | 218.637 ms | 1.907 / 5.125 s | 0.889 / 5.237 s |
+| 10 groups, 8/s | 206 | 640 / 666 | 26/26 | 209.366 ms | 1.563 / 5.729 ms | 279.181 / 385.942 ms |
+| 10 groups, 16/s | 199 | 649 / 664 | 17/17 | 187.277 ms | 1.953 / 4.532 ms | 275.091 / 343.288 ms |
+
+Worker-wide HTTP accounting is authoritative: 1,311 attempts = 959 2xx + 352 4xx, with zero 5xx, other statuses, transport errors, response-body errors or incomplete bodies. The nine class counters reconcile exactly to the aggregate. GETs were 697/697 status 200; 614 PUT dispatches each had one unique terminal journal outcome (262 status 201 and 352 expected stale-CAS 412). There were zero diagnostic drops. The cell markers sum to 1,310 attempts, one fewer than the worker aggregate; the one remaining attempt is classified in the aggregate, but not attributed to a cell marker.
+
+The coordinator nevertheless recorded `http_metrics.quality_pass=false` and the run `failed_or_inconclusive`: its predicate required zero `HTTP_RESPONSE_BODY` diagnostic lines. Independent offline review verified that all 676 such lines were informational GET traces with status 200, `terminal=complete`, and advertised bytes equal to consumed bytes; their sum is 48,600 bytes. This is not a body failure and was not a frozen stop condition. The result remains failed/inconclusive as recorded, with no retroactive pass or retry.
+
+The worker used a 110-second grant and a 20-minute container-scoped SAS; it settled in 48.077 seconds and its local SAS file was removed. Sampled maximum RSS was 19,280 KiB at 250-ms intervals; it is not a hard memory bound. CPU and temporary disk were not measured. The run declared 49,530 request-body bytes. The coordinator conditionally deleted 22 current objects by ETag and verified zero. A separate Entra-authenticated listing of only this prefix at `2026-12-07T07:33:50Z` also returned zero. The retained inventory has 262 version rows for 22 object names; 241 rows have known sizes totaling 10,189 bytes, and 21 sizes are unknown. Version IDs are present, while current/deleted state is unknown for every row. No versions or delete markers were deleted.
+
+The coordinator recorded 33 Azure CLI command invocations; the independent cleanup listing added one. Applying the captured highest worker transaction rate to 1,311 attempts gives an estimated USD $0.015273 worker-request proxy. A coarse one-transaction-per-command proxy for 34 CLI invocations is USD $0.000396; pagination/internal requests are unobserved. Gross egress estimated from 48,600 response bytes at USD $0.087/GB is USD $0.00000423. Known retained bytes estimate to USD $0.00000043 per 30-day month at USD $0.0426/GB-month; this excludes the 21 unknown-size rows. Request-byte geo-replication is estimated at USD $0.00000099. These are estimates, not billing observations; actual billing was not queried. The frozen USD $0.35 reserve moved the campaign estimate from USD $19.25 to USD $19.60, below the USD $20 reforecast marker and USD $25 estimated limit. The pre-write modeled run estimate was USD $0.1545 and is not a hard cost cap.
+
+This result adds current-source capacity measurements but does not resolve c19, any crash attempt minimum, or the no-layout-qualifies disposition.
