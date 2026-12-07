@@ -21,6 +21,7 @@ const MANIFEST_MAGIC: &[u8; 4] = b"RSMF";
 const SEGMENT_MAGIC: &[u8; 4] = b"RSIN";
 const PAYLOAD_MAGIC: &[u8; 4] = b"RSPY";
 const RESULT_MAGIC: &[u8; 4] = b"RSOR";
+const RESULT_DELTA_MAGIC: &[u8; 4] = b"RSDL";
 const SNAPSHOT_KEY_PREFIX: &str = "g2/history";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +111,18 @@ pub struct Publication {
 pub struct ResultSnapshot {
     pub schema: Schema,
     pub rows: Vec<(Row, i64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultDelta {
+    pub schema: Schema,
+    pub rows: Vec<(Row, i64)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResultRecord {
+    Snapshot(ResultSnapshot),
+    Delta(ResultDelta),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1547,8 +1560,12 @@ async fn verify_staged_publication(
     {
         return Err(DurableError::Corrupt);
     }
-    let snapshot = decode_result_snapshot(&bytes, limits.max_segment_bytes)?;
-    let empty = encode_result_snapshot(&snapshot.schema, &[], limits.max_segment_bytes)?;
+    let record = decode_result_record(&bytes, limits.max_segment_bytes)?;
+    let schema = match record {
+        ResultRecord::Snapshot(snapshot) => snapshot.schema,
+        ResultRecord::Delta(delta) => delta.schema,
+    };
+    let empty = encode_result_snapshot(&schema, &[], limits.max_segment_bytes)?;
     if <[u8; 32]>::from(Sha256::digest(empty)) != publication.schema_digest {
         return Err(DurableError::Corrupt);
     }
@@ -1772,6 +1789,9 @@ impl Encoder {
     fn u32(&mut self, value: u32) -> Result<(), DurableError> {
         self.raw(&value.to_le_bytes())
     }
+    fn i64(&mut self, value: i64) -> Result<(), DurableError> {
+        self.raw(&value.to_le_bytes())
+    }
     fn u64(&mut self, value: u64) -> Result<(), DurableError> {
         self.raw(&value.to_le_bytes())
     }
@@ -1860,6 +1880,11 @@ impl<'a> Decoder<'a> {
     fn u32(&mut self) -> Result<u32, DurableError> {
         Ok(u32::from_le_bytes(
             self.raw(4)?.try_into().map_err(|_| DurableError::Corrupt)?,
+        ))
+    }
+    fn i64(&mut self) -> Result<i64, DurableError> {
+        Ok(i64::from_le_bytes(
+            self.raw(8)?.try_into().map_err(|_| DurableError::Corrupt)?,
         ))
     }
     fn u64(&mut self) -> Result<u64, DurableError> {
@@ -2728,6 +2753,62 @@ pub fn decode_result_snapshot(bytes: &[u8], limit: usize) -> Result<ResultSnapsh
     Ok(ResultSnapshot { schema, rows })
 }
 
+pub fn encode_result_delta(
+    schema: &Schema,
+    rows: &[(Row, i64)],
+    limit: usize,
+) -> Result<Vec<u8>, DurableError> {
+    let mut encoder = Encoder::new(limit);
+    encoder.raw(RESULT_DELTA_MAGIC)?;
+    encoder.u16(FORMAT_VERSION)?;
+    encode_schema(&mut encoder, schema)?;
+    encoder.u32(u32::try_from(rows.len()).map_err(|_| DurableError::ResourceLimit)?)?;
+    let mut previous: Option<&Row> = None;
+    for (row, weight) in rows {
+        row.validate(schema).map_err(|_| DurableError::Corrupt)?;
+        if *weight == 0 || previous.is_some_and(|previous| previous >= row) {
+            return Err(DurableError::Corrupt);
+        }
+        encode_row(&mut encoder, row)?;
+        encoder.i64(*weight)?;
+        previous = Some(row);
+    }
+    encoder.sealed()
+}
+
+pub fn decode_result_delta(bytes: &[u8], limit: usize) -> Result<ResultDelta, DurableError> {
+    let mut decoder = Decoder::new(bytes, limit, RESULT_DELTA_MAGIC)?;
+    let schema = decode_schema(&mut decoder, limit)?;
+    let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+    if count > limit / 16 {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut rows: Vec<(Row, i64)> = Vec::new();
+    rows.try_reserve_exact(count)
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for _ in 0..count {
+        let row = decode_row(&mut decoder, &schema, limit)?;
+        let weight = decoder.i64()?;
+        if weight == 0 || rows.last().is_some_and(|(previous, _)| previous >= &row) {
+            return Err(DurableError::Corrupt);
+        }
+        rows.push((row, weight));
+    }
+    decoder.finish()?;
+    if encode_result_delta(&schema, &rows, limit)? != bytes {
+        return Err(DurableError::Corrupt);
+    }
+    Ok(ResultDelta { schema, rows })
+}
+
+pub fn decode_result_record(bytes: &[u8], limit: usize) -> Result<ResultRecord, DurableError> {
+    if bytes.starts_with(RESULT_DELTA_MAGIC) {
+        decode_result_delta(bytes, limit).map(ResultRecord::Delta)
+    } else {
+        decode_result_snapshot(bytes, limit).map(ResultRecord::Snapshot)
+    }
+}
+
 fn encode_segment(
     scope: Scope,
     fence: Fence,
@@ -3322,6 +3403,34 @@ mod codec_tests {
         let mut corrupt = encoded;
         corrupt[7] ^= 1;
         assert!(decode_result_snapshot(&corrupt, 4096).is_err());
+    }
+
+    #[test]
+    fn result_delta_is_signed_canonical_and_snapshot_compatible() {
+        let schema = schema().image;
+        let rows = vec![(row(2, 1), -1), (row(2, 2), 3)];
+        let encoded = encode_result_delta(&schema, &rows, 4096).unwrap();
+        assert_eq!(decode_result_delta(&encoded, 4096).unwrap().rows, rows);
+        assert!(matches!(
+            decode_result_record(&encoded, 4096).unwrap(),
+            ResultRecord::Delta(_)
+        ));
+        let snapshot = encode_result_snapshot(&schema, &[(row(2, 2), 1)], 4096).unwrap();
+        assert!(matches!(
+            decode_result_record(&snapshot, 4096).unwrap(),
+            ResultRecord::Snapshot(_)
+        ));
+        assert!(matches!(
+            encode_result_delta(&schema, &[(row(2, 1), 0)], 4096),
+            Err(DurableError::Corrupt)
+        ));
+        assert!(matches!(
+            encode_result_delta(&schema, &[(row(2, 2), 1), (row(2, 1), -1)], 4096),
+            Err(DurableError::Corrupt)
+        ));
+        let mut corrupt = encoded;
+        corrupt[7] ^= 1;
+        assert!(decode_result_delta(&corrupt, 4096).is_err());
     }
 
     #[tokio::test]

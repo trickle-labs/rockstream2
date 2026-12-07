@@ -6,12 +6,13 @@ use rock_core::{Epoch, RelationId, Row, Schema};
 use rock_engine::{Error as EngineError, JoinCountEngine, Limits as EngineLimits};
 use rock_meta::{
     DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence, InputIdentity,
-    InputTransaction, Outcome, PayloadDigest, Publication, RelationSchema, ResultSnapshot, Scope,
-    decode_result_snapshot, encode_result_snapshot, publication_id, snapshot_key,
+    InputTransaction, Outcome, PayloadDigest, Publication, RelationSchema, ResultRecord,
+    ResultSnapshot, Scope, decode_result_record, encode_result_delta, encode_result_snapshot,
+    publication_id, snapshot_key,
 };
 use sha2::{Digest, Sha256};
 use slatedb::{CloseReason, Db, Error as SlateError, ErrorKind, Settings, WriteBatch};
-use std::{fmt::Write as _, sync::Arc};
+use std::{cmp::Ordering, fmt::Write as _, mem::size_of, sync::Arc};
 
 const PLAN_DESCRIPTOR_VERSION: &[u8] = b"rockstream-plan-descriptor-v1\0";
 
@@ -44,6 +45,17 @@ pub struct RuntimeStatus {
     pub owner_generation: u64,
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StageMetrics {
+    materialized_rows: usize,
+    materialized_bytes: usize,
+    serialized_bytes: usize,
+    hashed_bytes: usize,
+    allocated_bytes: u64,
+    peak_allocation_bytes: u64,
+}
+
 #[derive(Debug)]
 pub enum RuntimeError {
     Metadata(Box<DurableError>),
@@ -56,6 +68,9 @@ pub enum RuntimeError {
     Backpressured,
     AcceptedButUncomputed(Box<(WriteToken, EngineError)>),
 }
+
+#[cfg(test)]
+type StageSerialization = Result<(Vec<u8>, usize, usize), RuntimeError>;
 
 impl std::fmt::Display for RuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,6 +111,8 @@ pub struct DurableJoinCount<'plan> {
     schema_digest: [u8; 32],
     limits: RuntimeLimits,
     poisoned: bool,
+    #[cfg(test)]
+    last_stage_metrics: StageMetrics,
 }
 
 impl<'plan> DurableJoinCount<'plan> {
@@ -173,6 +190,8 @@ impl<'plan> DurableJoinCount<'plan> {
             schema_digest,
             limits,
             poisoned: false,
+            #[cfg(test)]
+            last_stage_metrics: StageMetrics::default(),
         };
         runtime.recover(accepted).await?;
         Ok(runtime)
@@ -331,19 +350,22 @@ impl<'plan> DurableJoinCount<'plan> {
     /// Pin one exact root-selected interval boundary in this process.
     pub fn pin_cut(&self, upper: Epoch) -> Result<PinnedResult, RuntimeError> {
         self.ensure_healthy()?;
-        let publication = self
-            .admission
-            .publications()
+        let publications = self.admission.publications();
+        let (index, publication) = publications
             .iter()
-            .find(|publication| publication.upper == upper)
+            .enumerate()
+            .find(|(_, publication)| publication.upper == upper)
             .ok_or(RuntimeError::WrongToken)?;
         self.check_publication_identity(publication)?;
         Ok(PinnedResult {
             db: self.db.clone(),
             publication: publication.clone(),
+            publications: publications[..=index].to_vec(),
             plan_digest: self.plan_digest,
             schema_digest: self.schema_digest,
-            max_bytes: self.limits.max_snapshot_bytes,
+            max_record_bytes: self.limits.max_snapshot_bytes,
+            max_state_bytes: self.limits.engine.bytes,
+            max_rows: self.limits.engine.output_rows,
         })
     }
 
@@ -399,9 +421,46 @@ impl<'plan> DurableJoinCount<'plan> {
     }
 
     async fn stage_snapshot(&mut self, upper: Epoch) -> Result<Publication, RuntimeError> {
-        let rows = self.result_rows()?;
-        let bytes = encode_result_snapshot(&self.schema, &rows, self.limits.max_snapshot_bytes)?;
+        #[cfg(test)]
+        let (bytes, materialized_rows, materialized_bytes, allocation) = {
+            let mut result: Option<StageSerialization> = None;
+            let allocation = allocation_counter::measure(|| {
+                result = Some((|| {
+                    let (rows, materialized_bytes) = canonical_result_delta(
+                        self.engine.output(),
+                        self.limits.engine.output_rows,
+                        self.limits.engine.bytes,
+                    )?;
+                    let materialized_rows = rows.len();
+                    let bytes =
+                        encode_result_delta(&self.schema, &rows, self.limits.max_snapshot_bytes)?;
+                    Ok((bytes, materialized_rows, materialized_bytes))
+                })());
+            });
+            let (bytes, rows, row_bytes) = result.ok_or(RuntimeError::Corrupt)??;
+            (bytes, rows, row_bytes, allocation)
+        };
+        #[cfg(not(test))]
+        let bytes = {
+            let (rows, _) = canonical_result_delta(
+                self.engine.output(),
+                self.limits.engine.output_rows,
+                self.limits.engine.bytes,
+            )?;
+            encode_result_delta(&self.schema, &rows, self.limits.max_snapshot_bytes)?
+        };
         let snapshot_digest: [u8; 32] = Sha256::digest(&bytes).into();
+        #[cfg(test)]
+        {
+            self.last_stage_metrics = StageMetrics {
+                materialized_rows,
+                materialized_bytes,
+                serialized_bytes: bytes.len(),
+                hashed_bytes: bytes.len(),
+                allocated_bytes: allocation.bytes_total,
+                peak_allocation_bytes: allocation.bytes_max,
+            };
+        }
         let parent = self
             .admission
             .publications()
@@ -482,16 +541,28 @@ impl<'plan> DurableJoinCount<'plan> {
 
     async fn verify_snapshot(&self, publication: &Publication) -> Result<(), RuntimeError> {
         self.check_publication_identity(publication)?;
-        let pinned = PinnedResult {
-            db: self.db.clone(),
-            publication: publication.clone(),
-            plan_digest: self.plan_digest,
-            schema_digest: self.schema_digest,
-            max_bytes: self.limits.max_snapshot_bytes,
+        let record = read_result_record(
+            &self.db,
+            publication,
+            self.plan_digest,
+            self.schema_digest,
+            self.limits.max_snapshot_bytes,
+        )
+        .await?;
+        let matches = match record {
+            ResultRecord::Snapshot(snapshot) => {
+                snapshot.schema == self.schema && snapshot.rows == self.result_rows()?
+            }
+            ResultRecord::Delta(delta) => {
+                let (expected_delta, _) = canonical_result_delta(
+                    self.engine.output(),
+                    self.limits.engine.output_rows,
+                    self.limits.engine.bytes,
+                )?;
+                delta.schema == self.schema && delta.rows == expected_delta
+            }
         };
-        let stored = pinned.read().await?;
-        let current = self.result_rows()?;
-        if stored.schema != self.schema || stored.rows != current {
+        if !matches {
             return Err(RuntimeError::Corrupt);
         }
         Ok(())
@@ -535,12 +606,112 @@ impl<'plan> DurableJoinCount<'plan> {
     }
 }
 
-pub struct PinnedResult {
-    db: Arc<Db>,
-    publication: Publication,
+fn canonical_result_delta(
+    rows: &[(Row, i64)],
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<(Vec<(Row, i64)>, usize), RuntimeError> {
+    if rows.len() > max_rows {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    let mut canonical = Vec::new();
+    canonical
+        .try_reserve_exact(rows.len())
+        .map_err(|_| RuntimeError::ResourceLimit)?;
+    let mut bytes = canonical
+        .capacity()
+        .checked_mul(size_of::<(Row, i64)>())
+        .ok_or(RuntimeError::ResourceLimit)?;
+    for (row, weight) in rows {
+        let next_bytes = bytes
+            .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
+            .ok_or(RuntimeError::ResourceLimit)?;
+        if next_bytes > max_bytes {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        bytes = next_bytes;
+        if *weight != 0 {
+            canonical.push((row.clone(), *weight));
+        }
+    }
+    // Projection can merge distinct aggregate groups, so normalize only this epoch's delta.
+    canonical.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+    let mut write = 0usize;
+    let mut read = 0usize;
+    while read < canonical.len() {
+        let first = read;
+        let mut weight = 0i128;
+        while read < canonical.len() && canonical[first].0 == canonical[read].0 {
+            weight = weight
+                .checked_add(i128::from(canonical[read].1))
+                .ok_or(RuntimeError::Corrupt)?;
+            read += 1;
+        }
+        if weight < i128::from(i64::MIN) || weight > i128::from(i64::MAX) {
+            return Err(RuntimeError::Corrupt);
+        }
+        if weight != 0 {
+            if write != first {
+                canonical.swap(write, first);
+            }
+            canonical[write].1 = i64::try_from(weight).map_err(|_| RuntimeError::Corrupt)?;
+            write += 1;
+        }
+    }
+    canonical.truncate(write);
+    let mut materialized_bytes = canonical
+        .capacity()
+        .checked_mul(size_of::<(Row, i64)>())
+        .ok_or(RuntimeError::ResourceLimit)?;
+    for (row, _) in &canonical {
+        materialized_bytes = materialized_bytes
+            .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
+            .ok_or(RuntimeError::ResourceLimit)?;
+    }
+    Ok((canonical, materialized_bytes))
+}
+
+async fn read_result_record(
+    db: &Db,
+    publication: &Publication,
     plan_digest: [u8; 32],
     schema_digest: [u8; 32],
     max_bytes: usize,
+) -> Result<ResultRecord, RuntimeError> {
+    if publication.plan_digest != plan_digest {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
+    let bytes = db
+        .get(publication.snapshot_key.as_str())
+        .await?
+        .ok_or(RuntimeError::Corrupt)?;
+    if bytes.len() != publication.snapshot_bytes
+        || bytes.len() > max_bytes
+        || <[u8; 32]>::from(Sha256::digest(&bytes)) != publication.snapshot_digest
+    {
+        return Err(RuntimeError::Corrupt);
+    }
+    let record = decode_result_record(&bytes, max_bytes)?;
+    let schema = match &record {
+        ResultRecord::Snapshot(snapshot) => &snapshot.schema,
+        ResultRecord::Delta(delta) => &delta.schema,
+    };
+    let empty = encode_result_snapshot(schema, &[], max_bytes)?;
+    if <[u8; 32]>::from(Sha256::digest(empty)) != schema_digest {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
+    Ok(record)
+}
+
+pub struct PinnedResult {
+    db: Arc<Db>,
+    publication: Publication,
+    publications: Vec<Publication>,
+    plan_digest: [u8; 32],
+    schema_digest: [u8; 32],
+    max_record_bytes: usize,
+    max_state_bytes: usize,
+    max_rows: usize,
 }
 
 impl PinnedResult {
@@ -549,26 +720,191 @@ impl PinnedResult {
     }
 
     pub async fn read(&self) -> Result<ResultSnapshot, RuntimeError> {
-        let bytes = self
-            .db
-            .get(self.publication.snapshot_key.as_str())
-            .await?
-            .ok_or(RuntimeError::Corrupt)?;
-        if bytes.len() != self.publication.snapshot_bytes
-            || bytes.len() > self.max_bytes
-            || <[u8; 32]>::from(Sha256::digest(&bytes)) != self.publication.snapshot_digest
-        {
+        if self.publications.last() != Some(&self.publication) {
             return Err(RuntimeError::Corrupt);
         }
-        let snapshot = decode_result_snapshot(&bytes, self.max_bytes)?;
-        let empty = encode_result_snapshot(&snapshot.schema, &[], self.max_bytes)?;
-        if <[u8; 32]>::from(Sha256::digest(empty)) != self.schema_digest
-            || self.publication.plan_digest != self.plan_digest
-        {
-            return Err(RuntimeError::IncompatiblePlan);
+        let mut rows = Vec::new();
+        let mut schema = None;
+        let mut parent = None;
+        for (index, publication) in self.publications.iter().enumerate() {
+            let upper = u64::try_from(index).map_err(|_| RuntimeError::ResourceLimit)?;
+            if publication.upper != Epoch(upper) || publication.parent != parent {
+                return Err(RuntimeError::Corrupt);
+            }
+            let record = read_result_record(
+                &self.db,
+                publication,
+                self.plan_digest,
+                self.schema_digest,
+                self.max_record_bytes,
+            )
+            .await?;
+            let record_schema = match &record {
+                ResultRecord::Snapshot(snapshot) => &snapshot.schema,
+                ResultRecord::Delta(delta) => &delta.schema,
+            };
+            if schema
+                .as_ref()
+                .is_some_and(|previous| previous != record_schema)
+            {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+            schema = Some(record_schema.clone());
+            match record {
+                ResultRecord::Snapshot(snapshot) => {
+                    validate_result_state(
+                        &snapshot.rows,
+                        snapshot.rows.capacity(),
+                        self.max_rows,
+                        self.max_state_bytes,
+                    )?;
+                    rows = snapshot.rows;
+                }
+                ResultRecord::Delta(delta) => {
+                    rows =
+                        apply_result_delta(rows, delta.rows, self.max_rows, self.max_state_bytes)?;
+                }
+            }
+            parent = Some(publication.id);
         }
-        Ok(snapshot)
+        Ok(ResultSnapshot {
+            schema: schema.ok_or(RuntimeError::Corrupt)?,
+            rows,
+        })
     }
+}
+
+fn validate_result_state(
+    rows: &[(Row, i64)],
+    row_capacity: usize,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<(), RuntimeError> {
+    if rows.len() > max_rows {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    let mut bytes = row_capacity
+        .checked_mul(size_of::<(Row, i64)>())
+        .ok_or(RuntimeError::ResourceLimit)?;
+    for (index, (row, weight)) in rows.iter().enumerate() {
+        if *weight <= 0 || rows.get(index + 1).is_some_and(|(next, _)| row >= next) {
+            return Err(RuntimeError::Corrupt);
+        }
+        bytes = bytes
+            .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
+            .ok_or(RuntimeError::ResourceLimit)?;
+    }
+    if bytes > max_bytes {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    Ok(())
+}
+
+fn apply_result_delta(
+    current: Vec<(Row, i64)>,
+    delta: Vec<(Row, i64)>,
+    max_rows: usize,
+    max_bytes: usize,
+) -> Result<Vec<(Row, i64)>, RuntimeError> {
+    let mut current = current.into_iter().peekable();
+    let mut delta = delta.into_iter().peekable();
+    let mut result = Vec::new();
+    let mut row_bytes = 0usize;
+
+    fn push(
+        rows: &mut Vec<(Row, i64)>,
+        row_bytes: &mut usize,
+        row: Row,
+        weight: i64,
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> Result<(), RuntimeError> {
+        if rows.len() >= max_rows {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        let next_row_bytes = row_bytes
+            .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
+            .ok_or(RuntimeError::ResourceLimit)?;
+        rows.try_reserve_exact(1)
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        let vector_bytes = rows
+            .capacity()
+            .checked_mul(size_of::<(Row, i64)>())
+            .ok_or(RuntimeError::ResourceLimit)?;
+        if next_row_bytes
+            .checked_add(vector_bytes)
+            .is_none_or(|bytes| bytes > max_bytes)
+        {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        *row_bytes = next_row_bytes;
+        rows.push((row, weight));
+        Ok(())
+    }
+
+    while let (Some((current_row, _)), Some((delta_row, _))) = (current.peek(), delta.peek()) {
+        match current_row.cmp(delta_row) {
+            Ordering::Less => {
+                let (row, weight) = current.next().ok_or(RuntimeError::Corrupt)?;
+                push(
+                    &mut result,
+                    &mut row_bytes,
+                    row,
+                    weight,
+                    max_rows,
+                    max_bytes,
+                )?;
+            }
+            Ordering::Greater => {
+                let (row, weight) = delta.next().ok_or(RuntimeError::Corrupt)?;
+                if weight <= 0 {
+                    return Err(RuntimeError::Corrupt);
+                }
+                push(
+                    &mut result,
+                    &mut row_bytes,
+                    row,
+                    weight,
+                    max_rows,
+                    max_bytes,
+                )?;
+            }
+            Ordering::Equal => {
+                let (row, current_weight) = current.next().ok_or(RuntimeError::Corrupt)?;
+                let (_, delta_weight) = delta.next().ok_or(RuntimeError::Corrupt)?;
+                let weight = i128::from(current_weight)
+                    .checked_add(i128::from(delta_weight))
+                    .ok_or(RuntimeError::Corrupt)?;
+                if weight < 0 || weight > i128::from(i64::MAX) {
+                    return Err(RuntimeError::Corrupt);
+                }
+                if weight > 0 {
+                    push(
+                        &mut result,
+                        &mut row_bytes,
+                        row,
+                        i64::try_from(weight).map_err(|_| RuntimeError::Corrupt)?,
+                        max_rows,
+                        max_bytes,
+                    )?;
+                }
+            }
+        }
+    }
+    for (row, weight) in current.chain(delta) {
+        if weight <= 0 {
+            return Err(RuntimeError::Corrupt);
+        }
+        push(
+            &mut result,
+            &mut row_bytes,
+            row,
+            weight,
+            max_rows,
+            max_bytes,
+        )?;
+    }
+    Ok(result)
 }
 
 async fn open_fenced_db(
