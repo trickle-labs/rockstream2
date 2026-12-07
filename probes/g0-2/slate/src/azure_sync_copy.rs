@@ -512,6 +512,11 @@ mod tests {
                             .append("x-ms-error-code", "SourceConditionNotMet".parse().unwrap());
                     }
                 }
+                if self.variant == Some("pending-copy-status") {
+                    response
+                        .headers_mut()
+                        .insert("x-ms-copy-status", "pending".parse().unwrap());
+                }
                 if self.variant == Some("failed-copy-status") {
                     response
                         .headers_mut()
@@ -700,6 +705,7 @@ mod tests {
     async fn ambiguous_source_and_budget_failures_do_not_redispatch_or_delete_source() {
         for (status, code, size, limit, variant) in [
             (202, None, 3, 3, None),
+            (202, None, 3, 3, Some("pending-copy-status")),
             (202, None, 3, 3, Some("failed-copy-status")),
             (412, Some("SourceConditionNotMet"), 3, 3, None),
             (201, None, 4, 3, None),
