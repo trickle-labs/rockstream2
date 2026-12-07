@@ -1,0 +1,1447 @@
+use super::*;
+use futures_util::stream::BoxStream;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMode, PutMultipartOptions,
+    PutOptions, PutPayload, PutResult, UpdateVersion, local::LocalFileSystem, memory::InMemory,
+};
+use rock_core::{
+    Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
+    decimal::{Decimal, DecimalType},
+};
+use rock_meta::{
+    ClientGeneration, ClientId, DurableLimits, Fence, InputIdentity, InputTransaction, Limits,
+    PkChange, PrimaryKey, RelationSchema, Scope, Sequence,
+};
+use rock_sql::{Relation, bind_join};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::{Path as FsPath, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+const SQL: &str = include_str!("../../../fixtures/w1g/query.sql");
+const TRANSACTIONS: &str = include_str!("../../../fixtures/w1g/transactions.csv");
+const CUSTOMERS: RelationId = RelationId(1);
+const ORDERS: RelationId = RelationId(2);
+const CLIENT: ClientId = ClientId(44);
+const GENERATION: ClientGeneration = ClientGeneration(1);
+static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct FixtureCut {
+    input: InputTransaction,
+    customers: BTreeMap<i64, Row>,
+    orders: BTreeMap<i64, Row>,
+}
+
+fn field(id: u64, name: &str, data_type: LogicalType) -> Field {
+    Field {
+        id: FieldId(id),
+        name: name.into(),
+        data_type,
+        nullable: false,
+    }
+}
+
+fn plans() -> (rock_algebra::Plan, [RelationSchema; 2]) {
+    let customers = Schema::new(vec![
+        field(1, "customer_id", LogicalType::BigInt),
+        field(2, "region", LogicalType::BinaryUtf8V1),
+    ])
+    .unwrap();
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let orders = Schema::new(vec![
+        field(1, "order_id", LogicalType::BigInt),
+        field(2, "customer_id", LogicalType::BigInt),
+        field(3, "amount", LogicalType::Decimal(decimal)),
+    ])
+    .unwrap();
+    let customer_key = Schema::new(vec![field(1, "customer_id", LogicalType::BigInt)]).unwrap();
+    let order_key = Schema::new(vec![field(1, "order_id", LogicalType::BigInt)]).unwrap();
+    let relations = [
+        Relation {
+            id: CUSTOMERS,
+            name: "customers",
+            schema: &customers,
+        },
+        Relation {
+            id: ORDERS,
+            name: "orders",
+            schema: &orders,
+        },
+    ];
+    let plan = bind_join(SQL, &relations).unwrap();
+    (
+        plan,
+        [
+            RelationSchema {
+                relation: CUSTOMERS,
+                version: 1,
+                key: customer_key,
+                image: customers,
+            },
+            RelationSchema {
+                relation: ORDERS,
+                version: 1,
+                key: order_key,
+                image: orders,
+            },
+        ],
+    )
+}
+
+fn fixture(fence: Fence, schemas: &[RelationSchema; 2]) -> Vec<FixtureCut> {
+    struct Operation {
+        relation: RelationId,
+        weight: i64,
+        id: i64,
+        row: Row,
+    }
+    let customers = &schemas[0].image;
+    let orders = &schemas[1].image;
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let mut operations: [Vec<Operation>; 4] = std::array::from_fn(|_| Vec::new());
+    for line in TRANSACTIONS
+        .lines()
+        .filter(|line| !line.starts_with('#') && !line.is_empty())
+    {
+        let fields: Vec<_> = line.split(',').collect();
+        let [epoch, table, weight, id, value, cents] = fields[..] else {
+            panic!("invalid W1-G fixture row")
+        };
+        let relation = match table {
+            "customer" => CUSTOMERS,
+            "order" => ORDERS,
+            _ => panic!("unexpected W1-G relation"),
+        };
+        let id: i64 = id.parse().unwrap();
+        let row = if relation == CUSTOMERS {
+            Row::new(
+                customers,
+                vec![Value::BigInt(id), Value::Text(value.to_owned())],
+            )
+            .unwrap()
+        } else {
+            Row::new(
+                orders,
+                vec![
+                    Value::BigInt(id),
+                    Value::BigInt(value.parse().unwrap()),
+                    Value::Decimal(Decimal::new(decimal, cents.parse().unwrap()).unwrap()),
+                ],
+            )
+            .unwrap()
+        };
+        operations[epoch.parse::<usize>().unwrap()].push(Operation {
+            relation,
+            weight: weight.parse().unwrap(),
+            id,
+            row,
+        });
+    }
+
+    let mut customers_now = BTreeMap::new();
+    let mut orders_now = BTreeMap::new();
+    let mut cuts = Vec::new();
+    for (epoch, batch) in operations.into_iter().enumerate() {
+        let customers_before = customers_now.clone();
+        let orders_before = orders_now.clone();
+        for operation in batch {
+            let table = if operation.relation == CUSTOMERS {
+                &mut customers_now
+            } else {
+                &mut orders_now
+            };
+            match operation.weight {
+                1 => assert!(table.insert(operation.id, operation.row).is_none()),
+                -1 => assert_eq!(table.remove(&operation.id), Some(operation.row)),
+                _ => panic!("invalid W1-G input weight"),
+            }
+        }
+        let mut changes = Vec::new();
+        changes.extend(pk_changes(
+            CUSTOMERS,
+            &schemas[0].key,
+            &customers_before,
+            &customers_now,
+        ));
+        changes.extend(pk_changes(
+            ORDERS,
+            &schemas[1].key,
+            &orders_before,
+            &orders_now,
+        ));
+        cuts.push(FixtureCut {
+            input: InputTransaction {
+                identity: InputIdentity {
+                    client: CLIENT,
+                    generation: GENERATION,
+                    sequence: Sequence(epoch as u64),
+                },
+                fence,
+                schemas: schemas.to_vec(),
+                changes,
+            },
+            customers: customers_now.clone(),
+            orders: orders_now.clone(),
+        });
+    }
+    cuts
+}
+
+fn pk_changes(
+    relation: RelationId,
+    key_schema: &Schema,
+    before: &BTreeMap<i64, Row>,
+    after: &BTreeMap<i64, Row>,
+) -> Vec<PkChange> {
+    let ids: BTreeSet<_> = before.keys().chain(after.keys()).copied().collect();
+    ids.into_iter()
+        .filter_map(|id| {
+            let old = before.get(&id).cloned();
+            let new = after.get(&id).cloned();
+            (old != new).then(|| {
+                PkChange::new(
+                    PrimaryKey::new(
+                        relation,
+                        Row::new(key_schema, vec![Value::BigInt(id)]).unwrap(),
+                    ),
+                    old,
+                    new,
+                )
+            })
+        })
+        .collect()
+}
+
+fn unrelated_customers(
+    fence: Fence,
+    schemas: &[RelationSchema; 2],
+    count: usize,
+) -> (InputTransaction, BTreeMap<i64, Row>) {
+    let after = (0..count)
+        .map(|index| {
+            let id = 10_000 + index as i64;
+            let row = Row::new(
+                &schemas[0].image,
+                vec![Value::BigInt(id), Value::Text(format!("unrelated-{index}"))],
+            )
+            .unwrap();
+            (id, row)
+        })
+        .collect();
+    (
+        InputTransaction {
+            identity: InputIdentity {
+                client: CLIENT,
+                generation: GENERATION,
+                sequence: Sequence(1),
+            },
+            fence,
+            schemas: schemas.to_vec(),
+            changes: pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &after),
+        },
+        after,
+    )
+}
+
+fn fixed_customer_change(
+    fence: Fence,
+    schemas: &[RelationSchema; 2],
+    customers: &BTreeMap<i64, Row>,
+) -> (InputTransaction, BTreeMap<i64, Row>) {
+    let id = *customers.keys().next().unwrap();
+    let mut after = customers.clone();
+    after.insert(
+        id,
+        Row::new(
+            &schemas[0].image,
+            vec![Value::BigInt(id), Value::Text("South".into())],
+        )
+        .unwrap(),
+    );
+    (
+        InputTransaction {
+            identity: InputIdentity {
+                client: CLIENT,
+                generation: GENERATION,
+                sequence: Sequence(2),
+            },
+            fence,
+            schemas: schemas.to_vec(),
+            changes: pk_changes(CUSTOMERS, &schemas[0].key, customers, &after),
+        },
+        after,
+    )
+}
+
+fn expected(
+    customers: &BTreeMap<i64, Row>,
+    orders: &BTreeMap<i64, Row>,
+) -> BTreeMap<String, (i64, String)> {
+    let customers = customers
+        .iter()
+        .map(|(id, row)| {
+            let [Value::BigInt(_), Value::Text(region)] = row.values() else {
+                panic!("bad customer image")
+            };
+            (*id, region.clone())
+        })
+        .collect();
+    let orders = orders
+        .iter()
+        .map(|(id, row)| {
+            let [
+                Value::BigInt(_),
+                Value::BigInt(customer),
+                Value::Decimal(amount),
+            ] = row.values()
+            else {
+                panic!("bad order image")
+            };
+            (
+                *id,
+                (*customer, i64::try_from(amount.coefficient()).unwrap()),
+            )
+        })
+        .collect();
+    w1g_oracle::evaluate(&customers, &orders)
+        .into_iter()
+        .map(|(region, (count, cents))| (region, (count, format_cents(cents))))
+        .collect()
+}
+
+fn observed(snapshot: &ResultSnapshot) -> BTreeMap<String, (i64, String)> {
+    snapshot
+        .rows
+        .iter()
+        .map(|(row, weight)| {
+            assert_eq!(*weight, 1);
+            let [
+                Value::Text(region),
+                Value::BigInt(count),
+                Value::Numeric(sum),
+            ] = row.values()
+            else {
+                panic!("unexpected W1-G output schema")
+            };
+            assert_eq!(sum.scale(), 2);
+            let cents = sum.try_coefficient().unwrap().to_string().parse().unwrap();
+            (region.clone(), (*count, format_cents(cents)))
+        })
+        .collect()
+}
+
+fn format_cents(cents: i64) -> String {
+    let magnitude = cents.unsigned_abs();
+    format!(
+        "{}{}.{:02}",
+        if cents < 0 { "-" } else { "" },
+        magnitude / 100,
+        magnitude % 100
+    )
+}
+
+fn runtime_limits() -> (DurableLimits, RuntimeLimits) {
+    (
+        DurableLimits {
+            admission: Limits {
+                max_clients: 4,
+                max_outcomes: 32,
+                max_sequence_span: 64,
+                max_changes_per_transaction: 32,
+                max_transaction_bytes: 64 * 1024,
+                max_primary_key_images: 64,
+                max_primary_key_bytes: 64 * 1024,
+            },
+            max_manifest_bytes: 64 * 1024,
+            max_segment_bytes: 64 * 1024,
+            max_input_segments: 4,
+            max_attempts: 4,
+        },
+        RuntimeLimits {
+            engine: EngineLimits {
+                input_rows: 128,
+                state_rows: 1000,
+                output_rows: 128,
+                bytes: 16_000_000,
+                work: 150_000_000,
+            },
+            max_snapshot_bytes: 64 * 1024,
+            max_plan_descriptor_bytes: 128 * 1024,
+        },
+    )
+}
+
+fn fence(owner_generation: u64) -> Fence {
+    Fence {
+        owner_generation,
+        catalog_revision: 1,
+        authorization_revision: 1,
+    }
+}
+
+fn scope() -> Scope {
+    Scope {
+        run: [1; 16],
+        tenant: [2; 16],
+        database: [3; 16],
+        domain: [4; 16],
+        stream: [5; 16],
+    }
+}
+
+fn new_dir(label: &str) -> PathBuf {
+    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!(
+        "rockstream-issue448-{}-{nanos}-{id}-{label}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+fn local_store(path: &FsPath) -> Arc<dyn ObjectStore> {
+    local_store_with_boundaries(path, None).0
+}
+
+fn local_store_with_boundaries(
+    path: &FsPath,
+    ready_path: Option<PathBuf>,
+) -> (
+    Arc<dyn ObjectStore>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
+) {
+    let block_root_put = Arc::new(AtomicBool::new(false));
+    let block_slate_write = Arc::new(AtomicBool::new(false));
+    let skip_root_puts = Arc::new(AtomicUsize::new(0));
+    let store = Arc::new(LocalConditionalStore {
+        inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
+        update_lock: tokio::sync::Mutex::new(()),
+        block_root_put: block_root_put.clone(),
+        block_slate_write: block_slate_write.clone(),
+        skip_root_puts: skip_root_puts.clone(),
+        ready_path,
+    });
+    (store, block_root_put, block_slate_write, skip_root_puts)
+}
+
+async fn open_runtime<'a>(
+    store: Arc<dyn ObjectStore>,
+    owner_generation: u64,
+    plan: &'a rock_algebra::Plan,
+    schemas: [RelationSchema; 2],
+) -> DurableJoinCount<'a> {
+    let (durable_limits, limits) = runtime_limits();
+    DurableJoinCount::open(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(owner_generation),
+        durable_limits,
+        limits,
+        schemas,
+        plan,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn takeover_preserves_old_publications_and_isolates_new_staging() {
+    let (plan, schemas) = plans();
+    let root = new_dir("takeover");
+    let store = local_store(&root);
+    let mut first_owner = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    first_owner
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cuts = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(first) = first_owner.accept(cuts[0].input.clone()).await.unwrap()
+    else {
+        panic!("first W1-G input unexpectedly rejected")
+    };
+    let first_result = first_owner.wait_for_publication(first).await.unwrap();
+    let first_publication = first_result.publication().clone();
+    drop(first_result);
+    drop(first_owner);
+
+    let mut next_owner = open_runtime(store.clone(), 2, &plan, schemas.clone()).await;
+    let recovered = next_owner.pin_cut(Epoch(1)).unwrap();
+    assert_eq!(recovered.publication().owner_generation, 1);
+    assert_eq!(
+        recovered.publication().snapshot_key,
+        first_publication.snapshot_key
+    );
+    assert_eq!(
+        observed(&recovered.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+
+    let (durable_limits, limits) = runtime_limits();
+    assert!(matches!(
+        DurableJoinCount::open(
+            store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &plan,
+        )
+        .await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Fenced)
+    ));
+
+    let next_cuts = fixture(fence(2), &schemas);
+    let AcceptResult::Accepted(second) =
+        next_owner.accept(next_cuts[1].input.clone()).await.unwrap()
+    else {
+        panic!("second W1-G input unexpectedly rejected")
+    };
+    let second_result = next_owner.wait_for_publication(second).await.unwrap();
+    assert_eq!(second_result.publication().owner_generation, 2);
+    assert_ne!(
+        second_result.publication().snapshot_key,
+        first_publication.snapshot_key
+    );
+    assert_eq!(
+        observed(&second_result.read().await.unwrap()),
+        expected(&next_cuts[1].customers, &next_cuts[1].orders)
+    );
+    drop(next_owner);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn slate_database_path_is_stable_and_scoped() {
+    let root = object_store::path::Path::from("metadata/root");
+    assert_eq!(slate_db_path(scope(), &root), slate_db_path(scope(), &root));
+    assert_ne!(
+        slate_db_path(scope(), &root),
+        slate_db_path(scope(), &object_store::path::Path::from("metadata/other"))
+    );
+    let mut other_scope = scope();
+    other_scope.stream[0] += 1;
+    assert_ne!(
+        slate_db_path(scope(), &root),
+        slate_db_path(other_scope, &root)
+    );
+}
+
+#[tokio::test]
+async fn writer_epoch_probe_limit_fails_closed_and_raised_bound_recovers() {
+    let root = object_store::path::Path::from("metadata/root");
+    let path = slate_db_path(scope(), &root);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    for expected_epoch in 0..=4 {
+        Db::builder(path.clone(), store.clone())
+            .with_expected_epoch(expected_epoch)
+            .build()
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    assert!(matches!(
+        open_fenced_db(path.clone(), store.clone(), 1, 4, 1_048_576).await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Fenced)
+    ));
+    let (db, slate_epoch) = open_fenced_db(path, store, 1, 5, 1_048_576).await.unwrap();
+    assert_eq!(slate_epoch, 6);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn full_w1g_history_is_published_pinned_and_matches_independent_oracle() {
+    let (plan, schemas) = plans();
+    let root = new_dir("complete");
+    let store = local_store(&root);
+    let mut runtime = open_runtime(store, 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let empty = runtime.pin_cut(Epoch(0)).unwrap().read().await.unwrap();
+    assert!(empty.rows.is_empty());
+    let cuts = fixture(fence(1), &schemas);
+    let mut bad = cuts[0].input.clone();
+    bad.schemas[0].version += 1;
+    assert!(matches!(
+        runtime.accept(bad).await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+    assert_eq!(runtime.status().accepted_upper, Epoch(0));
+    for (index, cut) in cuts.iter().enumerate() {
+        let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+            panic!("W1-G fixture input unexpectedly rejected")
+        };
+        assert_eq!(token.position, Epoch(index as u64));
+        let pinned = runtime.wait_for_publication(token).await.unwrap();
+        assert_eq!(pinned.publication().upper, Epoch(index as u64 + 1));
+        assert_eq!(
+            observed(&pinned.read().await.unwrap()),
+            expected(&cut.customers, &cut.orders),
+            "cut {}",
+            index + 1
+        );
+    }
+    assert_eq!(runtime.status().accepted_upper, Epoch(4));
+    assert_eq!(runtime.status().computed_upper, Epoch(4));
+    assert_eq!(runtime.status().published_upper, Epoch(4));
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
+    let (plan, schemas) = plans();
+    let root = new_dir("accepted-resource-repair");
+    let store = local_store(&root);
+    let (durable_limits, mut constrained) = runtime_limits();
+    constrained.engine.state_rows = 1;
+    let mut runtime = DurableJoinCount::open(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        constrained,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let Err(RuntimeError::AcceptedButUncomputed(error)) = runtime.accept(cut.input.clone()).await
+    else {
+        panic!("resource-ineligible input was not explicitly left accepted but uncomputed")
+    };
+    let (token, engine_error) = *error;
+    assert_eq!(token.position, Epoch(0));
+    assert!(matches!(engine_error, EngineError::StateLimit));
+    assert_eq!(runtime.status().accepted_upper, Epoch(1));
+    assert_eq!(runtime.status().computed_upper, Epoch(0));
+    assert_eq!(runtime.status().published_upper, Epoch(0));
+    drop(runtime);
+
+    let (_, repaired_limits) = runtime_limits();
+    let recovered = DurableJoinCount::open(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        repaired_limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    assert_eq!(recovered.status().computed_upper, Epoch(1));
+    assert_eq!(recovered.status().published_upper, Epoch(1));
+    assert_eq!(
+        observed(&recovered.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
+        expected(&cut.customers, &cut.orders)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
+    for mode in [
+        "accepted",
+        "staged",
+        "stage-inflight",
+        "published",
+        "publish-inflight",
+        "writer-acquired",
+    ] {
+        let root = new_dir(mode);
+        let executable = std::env::current_exe().unwrap();
+        let mut child = Command::new(executable)
+            .arg("--exact")
+            .arg("tests::sigkill_child")
+            .arg("--nocapture")
+            .env("ROCKSTREAM_ISSUE448_CHILD", mode)
+            .env("ROCKSTREAM_ISSUE448_ROOT", &root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let ready_path = root.join("ready");
+        let mut ready = false;
+        for _ in 0..3000 {
+            if ready_path.exists() {
+                ready = true;
+                break;
+            }
+            if child.try_wait().unwrap().is_some() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(ready, "child did not reach crash boundary: {mode}");
+        assert!(
+            Command::new("kill")
+                .arg("-KILL")
+                .arg(child.id().to_string())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let status = child.wait().unwrap();
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(status.signal(), Some(9));
+
+        let (plan, schemas) = plans();
+        let store = local_store(&root);
+        let mut runtime = open_runtime(store, 2, &plan, schemas.clone()).await;
+        if mode == "writer-acquired" {
+            runtime
+                .register_generation(CLIENT, GENERATION)
+                .await
+                .unwrap();
+        }
+        let recovered = fixture(
+            fence(if mode == "writer-acquired" { 2 } else { 1 }),
+            &schemas,
+        );
+        let AcceptResult::Accepted(token) =
+            runtime.accept(recovered[0].input.clone()).await.unwrap()
+        else {
+            panic!("replayed W1-G input was rejected")
+        };
+        assert_eq!(token.position, Epoch(0));
+        let result = runtime.wait_for_publication(token).await.unwrap();
+        assert_eq!(result.publication().upper, Epoch(1));
+        assert_eq!(
+            observed(&result.read().await.unwrap()),
+            expected(&recovered[0].customers, &recovered[0].orders)
+        );
+        assert_eq!(runtime.status().published_upper, Epoch(1));
+        drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn accepted_then_dropped_root_response_resolves_after_later_root_advance() {
+    let (plan, schemas) = plans();
+    let inner = Arc::new(InMemory::new());
+    let store = Arc::new(DropRootResponseStore {
+        inner,
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: false,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let wrapped: Arc<dyn ObjectStore> = store.clone();
+    let mut runtime = open_runtime(wrapped, 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cuts = fixture(fence(1), &schemas);
+    store.armed.store(true, Ordering::Release);
+    let AcceptResult::Accepted(first) = runtime.accept(cuts[0].input.clone()).await.unwrap() else {
+        panic!("first W1-G input unexpectedly rejected")
+    };
+    assert!(!store.armed.load(Ordering::Acquire));
+    let first_result = runtime.wait_for_publication(first).await.unwrap();
+    assert_eq!(
+        observed(&first_result.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+    let AcceptResult::Accepted(second) = runtime.accept(cuts[1].input.clone()).await.unwrap()
+    else {
+        panic!("second W1-G input unexpectedly rejected")
+    };
+    runtime.wait_for_publication(second).await.unwrap();
+    assert_eq!(runtime.status().published_upper, Epoch(2));
+
+    let AcceptResult::Accepted(replayed) = runtime.accept(cuts[0].input.clone()).await.unwrap()
+    else {
+        panic!("accepted identity replay was rejected")
+    };
+    assert_eq!(replayed, first);
+    let latest = runtime.pin_cut(Epoch(2)).unwrap().read().await.unwrap();
+    assert_eq!(
+        observed(&latest),
+        expected(&cuts[1].customers, &cuts[1].orders)
+    );
+}
+
+#[tokio::test]
+async fn lost_publication_response_resolves_after_reopen_and_later_root_advance() {
+    let (plan, schemas) = plans();
+    let inner = Arc::new(InMemory::new());
+    let store = Arc::new(DropRootResponseStore {
+        inner,
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: true,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let wrapped: Arc<dyn ObjectStore> = store.clone();
+    let mut old_owner = open_runtime(wrapped, 1, &plan, schemas.clone()).await;
+    old_owner
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let old_cuts = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(first) = old_owner.accept(old_cuts[0].input.clone()).await.unwrap()
+    else {
+        panic!("first W1-G input unexpectedly rejected")
+    };
+    store.skip_root_puts.store(1, Ordering::Release);
+    store.armed.store(true, Ordering::Release);
+    assert!(matches!(
+        old_owner.wait_for_publication(first).await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::OutcomeUnknown)
+    ));
+    drop(old_owner);
+
+    let mut new_owner = open_runtime(store.clone(), 2, &plan, schemas.clone()).await;
+    assert_eq!(new_owner.status().published_upper, Epoch(1));
+    let first_result = new_owner.pin_cut(Epoch(1)).unwrap().read().await.unwrap();
+    assert_eq!(
+        observed(&first_result),
+        expected(&old_cuts[0].customers, &old_cuts[0].orders)
+    );
+
+    let new_cuts = fixture(fence(2), &schemas);
+    let AcceptResult::Accepted(second) = new_owner.accept(new_cuts[1].input.clone()).await.unwrap()
+    else {
+        panic!("second W1-G input unexpectedly rejected")
+    };
+    new_owner.wait_for_publication(second).await.unwrap();
+    assert_eq!(new_owner.status().published_upper, Epoch(2));
+    let replay = new_owner.accept(old_cuts[0].input.clone()).await.unwrap();
+    assert_eq!(replay, AcceptResult::Accepted(first));
+    assert_eq!(
+        observed(&new_owner.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
+        expected(&old_cuts[0].customers, &old_cuts[0].orders)
+    );
+    assert_eq!(
+        observed(&new_owner.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
+        expected(&new_cuts[1].customers, &new_cuts[1].orders)
+    );
+}
+
+#[tokio::test]
+async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle() {
+    let mut target_io = Vec::new();
+    let mut cold_input_bytes = Vec::new();
+    let mut fixed_engine_work = Vec::new();
+    for unrelated_count in [1usize, 10, 100] {
+        let (plan, schemas) = plans();
+        let (mut durable_limits, mut limits) = runtime_limits();
+        durable_limits.admission.max_changes_per_transaction = 128;
+        durable_limits.admission.max_primary_key_images = 128;
+        limits.engine.state_rows = 512;
+        limits.engine.work = 2_000_000_000;
+        let root = new_dir(&format!("fixed-delta-{unrelated_count}"));
+        let metrics = Arc::new(StoreMetrics::default());
+        let store = Arc::new(DropRootResponseStore {
+            inner: Arc::new(InMemory::new()),
+            root: "metadata/root".to_owned(),
+            armed: AtomicBool::new(false),
+            skip_root_puts: AtomicUsize::new(0),
+            fail_reconcile_read: false,
+            fail_next_root_read: AtomicBool::new(false),
+            metrics: metrics.clone(),
+        });
+        let store_ref: Arc<dyn ObjectStore> = store;
+        let mut runtime = DurableJoinCount::open(
+            store_ref.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &plan,
+        )
+        .await
+        .unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+
+        let seed = fixture(fence(1), &schemas).remove(0);
+        let AcceptResult::Accepted(seed_token) = runtime.accept(seed.input).await.unwrap() else {
+            panic!("W1-G seed was rejected")
+        };
+        runtime.wait_for_publication(seed_token).await.unwrap();
+        let (background, mut customers) = unrelated_customers(fence(1), &schemas, unrelated_count);
+        customers.extend(seed.customers.clone());
+        let AcceptResult::Accepted(background_token) = runtime.accept(background).await.unwrap()
+        else {
+            panic!("unrelated-key background was rejected")
+        };
+        runtime
+            .wait_for_publication(background_token)
+            .await
+            .unwrap();
+        let (fixed_input, expected_customers) =
+            fixed_customer_change(fence(1), &schemas, &customers);
+
+        metrics.reset();
+        let AcceptResult::Accepted(fixed_token) = runtime.accept(fixed_input).await.unwrap() else {
+            panic!("fixed-delta input was rejected")
+        };
+        let accepted_io = metrics.snapshot();
+        let accepted_status = runtime.status();
+        assert_eq!(accepted_status.accepted_upper, Epoch(3));
+        assert_eq!(accepted_status.computed_upper, Epoch(3));
+        assert_eq!(accepted_status.published_upper, Epoch(2));
+        let deferred_publications =
+            accepted_status.accepted_upper.0 - accepted_status.published_upper.0;
+        assert_eq!(deferred_publications, 1);
+        let fixed_work = runtime.last_apply_work();
+        fixed_engine_work.push(fixed_work);
+
+        let published = runtime.wait_for_publication(fixed_token).await.unwrap();
+        assert_eq!(published.publication().upper, Epoch(3));
+        let observed_result = published.read().await.unwrap();
+        let expected_result = expected(&expected_customers, &seed.orders);
+        assert_eq!(observed(&observed_result), expected_result);
+        assert_eq!(runtime.status().published_upper, Epoch(3));
+        let operation_io = metrics.snapshot();
+        let publication_io = operation_io.delta(accepted_io);
+        assert_eq!(accepted_io.input.puts, 1);
+        assert!(accepted_io.input.put_bytes > 0);
+        assert!(publication_io.slate.puts > 0);
+        assert!(operation_io.root.puts > 0);
+        target_io.push(operation_io);
+
+        if unrelated_count == 100 {
+            let left: Vec<_> = expected_customers
+                .values()
+                .cloned()
+                .map(|row| (row, 1))
+                .collect();
+            let right: Vec<_> = seed.orders.values().cloned().map(|row| (row, 1)).collect();
+            let mut whole_state = JoinCountEngine::new(&plan, limits.engine).unwrap();
+            whole_state.apply(Epoch(0), &left, &right).unwrap();
+            let expected_full = ResultSnapshot {
+                schema: plan.schema().clone(),
+                rows: whole_state.current_results().unwrap(),
+            };
+            assert_eq!(
+                observed(&expected_full),
+                expected(&expected_customers, &seed.orders)
+            );
+            let whole_state_work = whole_state.last_work();
+            assert!(whole_state_work > fixed_work);
+
+            let mut bounded = limits.engine;
+            bounded.work = fixed_work;
+            let mut negative_control = JoinCountEngine::new(&plan, bounded).unwrap();
+            assert!(matches!(
+                negative_control.apply(Epoch(0), &left, &right),
+                Err(EngineError::WorkLimit)
+            ));
+            eprintln!(
+                "whole-state negative control: correct rebuild work={whole_state_work}, fixed-delta bound={fixed_work}, rebuild rejected"
+            );
+        }
+
+        drop(runtime);
+        metrics.reset();
+        let recovered = DurableJoinCount::open(
+            store_ref,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(2),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &plan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.status().published_upper, Epoch(3));
+        let cold = metrics.snapshot();
+        cold_input_bytes.push(cold.input.get_bytes);
+        assert_eq!(
+            observed(&recovered.pin_cut(Epoch(3)).unwrap().read().await.unwrap()),
+            expected_result
+        );
+        std::fs::remove_dir_all(root).unwrap();
+        eprintln!(
+            "fixed-delta N={unrelated_count}: durable-prep=1 input segment ({} bytes); target IO={operation_io:?}; deferred publications={deferred_publications}; cold-rebuild={cold:?}; oracle materialized independently",
+            accepted_io.input.put_bytes
+        );
+    }
+    assert_eq!(target_io[0], target_io[1]);
+    assert_eq!(target_io[1], target_io[2]);
+    assert_eq!(fixed_engine_work[0], fixed_engine_work[1]);
+    assert_eq!(fixed_engine_work[1], fixed_engine_work[2]);
+    assert!(cold_input_bytes[0] < cold_input_bytes[1]);
+    assert!(cold_input_bytes[1] < cold_input_bytes[2]);
+}
+
+#[tokio::test]
+async fn sigkill_child() {
+    let Ok(mode) = std::env::var("ROCKSTREAM_ISSUE448_CHILD") else {
+        return;
+    };
+    let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
+    let (plan, schemas) = plans();
+    if mode == "writer-acquired" {
+        let store = local_store(&root);
+        drop(open_runtime(store.clone(), 1, &plan, schemas.clone()).await);
+        let _db = Db::builder(
+            slate_db_path(scope(), &object_store::path::Path::from("metadata/root")),
+            store,
+        )
+        .with_expected_epoch(1)
+        .build()
+        .await
+        .unwrap();
+        std::fs::write(root.join("ready"), mode).unwrap();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    }
+    let (store, block_root_put, block_slate_write, skip_root_puts) =
+        local_store_with_boundaries(&root, Some(root.join("ready")));
+    let mut runtime = open_runtime(store, 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let first = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(token) = runtime.accept(first.input).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+    if mode == "staged" {
+        runtime.stage_snapshot(Epoch(1)).await.unwrap();
+        assert!(matches!(
+            runtime.pin_cut(Epoch(1)),
+            Err(RuntimeError::WrongToken)
+        ));
+    } else if mode == "stage-inflight" {
+        block_slate_write.store(true, Ordering::Release);
+        runtime.publish_pending().await.unwrap();
+    } else if mode == "published" {
+        let published = runtime.wait_for_publication(token).await.unwrap();
+        assert_eq!(published.publication().upper, Epoch(1));
+    } else if mode == "publish-inflight" {
+        skip_root_puts.store(1, Ordering::Release);
+        block_root_put.store(true, Ordering::Release);
+        runtime.wait_for_publication(token).await.unwrap();
+    }
+    std::fs::write(root.join("ready"), mode).unwrap();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    }
+}
+
+#[derive(Debug)]
+struct DropRootResponseStore {
+    inner: Arc<InMemory>,
+    root: String,
+    armed: AtomicBool,
+    skip_root_puts: AtomicUsize,
+    fail_reconcile_read: bool,
+    fail_next_root_read: AtomicBool,
+    metrics: Arc<StoreMetrics>,
+}
+
+#[derive(Debug, Default)]
+struct StoreMetrics {
+    root: RequestMeter,
+    input: RequestMeter,
+    slate: RequestMeter,
+}
+
+#[derive(Debug, Default)]
+struct RequestMeter {
+    gets: AtomicUsize,
+    get_bytes: AtomicUsize,
+    puts: AtomicUsize,
+    put_bytes: AtomicUsize,
+    lists: AtomicUsize,
+    multipart_puts: AtomicUsize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct MeterSnapshot {
+    gets: usize,
+    get_bytes: usize,
+    puts: usize,
+    put_bytes: usize,
+    lists: usize,
+    multipart_puts: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StoreSnapshot {
+    root: MeterSnapshot,
+    input: MeterSnapshot,
+    slate: MeterSnapshot,
+}
+
+impl RequestMeter {
+    fn snapshot(&self) -> MeterSnapshot {
+        MeterSnapshot {
+            gets: self.gets.load(Ordering::Relaxed),
+            get_bytes: self.get_bytes.load(Ordering::Relaxed),
+            puts: self.puts.load(Ordering::Relaxed),
+            put_bytes: self.put_bytes.load(Ordering::Relaxed),
+            lists: self.lists.load(Ordering::Relaxed),
+            multipart_puts: self.multipart_puts.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.gets.store(0, Ordering::Relaxed);
+        self.get_bytes.store(0, Ordering::Relaxed);
+        self.puts.store(0, Ordering::Relaxed);
+        self.put_bytes.store(0, Ordering::Relaxed);
+        self.lists.store(0, Ordering::Relaxed);
+        self.multipart_puts.store(0, Ordering::Relaxed);
+    }
+
+    fn note_get(&self) {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_get_bytes(&self, bytes: usize) {
+        self.get_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn note_put(&self, bytes: usize) {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+        self.put_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn note_list(&self) {
+        self.lists.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn note_multipart_put(&self) {
+        self.multipart_puts.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+impl StoreMetrics {
+    fn meter(&self, path: &str) -> Option<&RequestMeter> {
+        if path == "metadata/root" || path.starts_with("metadata/root/manifests/") {
+            Some(&self.root)
+        } else if path.starts_with("metadata/root/attempts/") {
+            Some(&self.input)
+        } else if path.starts_with("g2/db/") {
+            Some(&self.slate)
+        } else {
+            None
+        }
+    }
+
+    fn snapshot(&self) -> StoreSnapshot {
+        StoreSnapshot {
+            root: self.root.snapshot(),
+            input: self.input.snapshot(),
+            slate: self.slate.snapshot(),
+        }
+    }
+
+    fn reset(&self) {
+        self.root.reset();
+        self.input.reset();
+        self.slate.reset();
+    }
+}
+
+impl MeterSnapshot {
+    fn delta(self, before: Self) -> Self {
+        Self {
+            gets: self.gets - before.gets,
+            get_bytes: self.get_bytes - before.get_bytes,
+            puts: self.puts - before.puts,
+            put_bytes: self.put_bytes - before.put_bytes,
+            lists: self.lists - before.lists,
+            multipart_puts: self.multipart_puts - before.multipart_puts,
+        }
+    }
+}
+
+impl StoreSnapshot {
+    fn delta(self, before: Self) -> Self {
+        Self {
+            root: self.root.delta(before.root),
+            input: self.input.delta(before.input),
+            slate: self.slate.delta(before.slate),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LocalConditionalStore {
+    inner: Arc<LocalFileSystem>,
+    update_lock: tokio::sync::Mutex<()>,
+    block_root_put: Arc<AtomicBool>,
+    block_slate_write: Arc<AtomicBool>,
+    skip_root_puts: Arc<AtomicUsize>,
+    ready_path: Option<PathBuf>,
+}
+
+impl fmt::Display for LocalConditionalStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("test-local-conditional-store")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for LocalConditionalStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: PutPayload,
+        mut options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let _guard = self.update_lock.lock().await;
+        let physical = local_path(location);
+        if let PutMode::Update(expected) = &options.mode {
+            let actual = match self.inner.get_opts(&physical, GetOptions::default()).await {
+                Ok(result) => UpdateVersion {
+                    e_tag: result.meta.e_tag,
+                    version: result.meta.version,
+                },
+                Err(object_store::Error::NotFound { .. }) => {
+                    return Err(precondition(&physical));
+                }
+                Err(error) => return Err(error),
+            };
+            if actual != *expected {
+                return Err(precondition(&physical));
+            }
+            options.mode = PutMode::Overwrite;
+        }
+        let result = self.inner.put_opts(&physical, payload, options).await?;
+        let skip_root_put = location.as_ref() == "metadata/root"
+            && self
+                .skip_root_puts
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok();
+        let blocked = (location.as_ref() == "metadata/root"
+            && !skip_root_put
+            && self.block_root_put.swap(false, Ordering::AcqRel))
+            || (location.as_ref().starts_with("g2/db/")
+                && self.block_slate_write.swap(false, Ordering::AcqRel));
+        if blocked {
+            if let Some(path) = &self.ready_path {
+                std::fs::write(path, location.as_ref()).unwrap();
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
+        Ok(result)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(&local_path(location), options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+fn local_path(path: &object_store::path::Path) -> object_store::path::Path {
+    if path.as_ref() == "metadata/root" {
+        object_store::path::Path::from("metadata/root-object")
+    } else {
+        path.clone()
+    }
+}
+
+fn precondition(location: &object_store::path::Path) -> object_store::Error {
+    object_store::Error::Precondition {
+        path: location.to_string(),
+        source: Box::new(std::io::Error::other("stale local test-store version")),
+    }
+}
+
+impl fmt::Display for DropRootResponseStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("drop-root-response-store")
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for DropRootResponseStore {
+    async fn put_opts(
+        &self,
+        location: &object_store::path::Path,
+        payload: PutPayload,
+        options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        if let Some(meter) = self.metrics.meter(location.as_ref()) {
+            meter.note_put(payload.content_length());
+        }
+        let result = self.inner.put_opts(location, payload, options).await?;
+        let skip_root_put = location.as_ref() == self.root
+            && self.armed.load(Ordering::Acquire)
+            && self
+                .skip_root_puts
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |remaining| {
+                    remaining.checked_sub(1)
+                })
+                .is_ok();
+        if location.as_ref() == self.root
+            && !skip_root_put
+            && self.armed.swap(false, Ordering::AcqRel)
+        {
+            if self.fail_reconcile_read {
+                self.fail_next_root_read.store(true, Ordering::Release);
+            }
+            return Err(object_store::Error::Generic {
+                store: "drop-root-response",
+                source: Box::new(std::io::Error::other("injected accepted PUT response loss")),
+            });
+        }
+        Ok(result)
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        if let Some(meter) = self.metrics.meter(location.as_ref()) {
+            meter.note_multipart_put();
+        }
+        self.inner.put_multipart_opts(location, options).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &object_store::path::Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        let meter = self.metrics.meter(location.as_ref());
+        if let Some(meter) = meter {
+            meter.note_get();
+        }
+        if location.as_ref() == self.root && self.fail_next_root_read.swap(false, Ordering::AcqRel)
+        {
+            return Err(object_store::Error::Generic {
+                store: "drop-root-reconcile",
+                source: Box::new(std::io::Error::other("injected reconciliation read loss")),
+            });
+        }
+        let result = self.inner.get_opts(location, options).await?;
+        if let Some(meter) = meter {
+            meter.note_get_bytes(usize::try_from(result.meta.size).unwrap());
+        }
+        Ok(result)
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if let Some(meter) = prefix.and_then(|path| self.metrics.meter(path.as_ref())) {
+            meter.note_list();
+        }
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&object_store::path::Path>,
+    ) -> object_store::Result<ListResult> {
+        if let Some(meter) = prefix.and_then(|path| self.metrics.meter(path.as_ref())) {
+            meter.note_list();
+        }
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}

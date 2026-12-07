@@ -574,6 +574,73 @@ impl<'a> CountEngine<'a> {
         &self.output
     }
 
+    /// Complete current COUNT/SUM result state, independent of the last delta.
+    /// AVG uses a distinct representation and has no row view here.
+    pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
+        if self.avg_mode || matches!(self.plan.node(), Node::OrderedAggregates { .. }) {
+            return Err(Error::UnsupportedPlan);
+        }
+        let mut budget = Budget {
+            remaining_bytes: self.limits.bytes,
+            remaining_work: self.limits.work,
+        };
+        budget.bytes(self.plan_bytes)?;
+        budget.bytes(self.state_bytes)?;
+        if !self.results.is_empty() || self.groups.is_empty() {
+            if self.results.len() > self.limits.output_rows {
+                return Err(Error::OutputLimit);
+            }
+            let mut rows = Vec::new();
+            budget.reserve(&mut rows, self.results.len())?;
+            for (row, stored) in &self.results {
+                charge_result_probe(&mut budget, row)?;
+                rows.push((budget.copy_row(row)?, stored.count));
+            }
+            return Ok(rows);
+        }
+
+        if self.groups.len() > self.limits.output_rows {
+            return Err(Error::OutputLimit);
+        }
+        let mut rows = Vec::new();
+        budget.reserve(&mut rows, self.groups.len())?;
+        let mut bytes = 0usize;
+        for (key, group) in &self.groups {
+            charge_group(&mut budget, key)?;
+            if !self.indices.is_empty() && group.total == i256::ZERO {
+                continue;
+            }
+            let (count, value) = if let Some(wide) = self.wide_groups.get(key) {
+                let count = self.output_values(group.total, group.count, group.sum)?.0;
+                (
+                    count,
+                    wide_value(self.sum_scale, wide.support, wide.sum, &mut budget)?,
+                )
+            } else {
+                self.output_values(group.total, group.count, group.sum)?
+            };
+            push_output(
+                self.plan.schema(),
+                key,
+                (count, value),
+                1,
+                &mut rows,
+                &mut bytes,
+                &mut budget,
+            )?;
+            if rows.len() > self.limits.output_rows {
+                return Err(Error::OutputLimit);
+            }
+        }
+        if let Some(outer) = self.output_plan {
+            rows = project_output(outer, &self.projection, rows, &mut budget)?.0;
+            if rows.len() > self.limits.output_rows {
+                return Err(Error::OutputLimit);
+            }
+        }
+        Ok(rows)
+    }
+
     /// Rejecting an epoch leaves both arrangements, the output and cut unchanged.
     #[allow(clippy::ptr_arg)]
     pub fn apply(

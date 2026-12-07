@@ -36,6 +36,13 @@ fn scope() -> Scope {
     }
 }
 
+fn next_fence(fence: Fence) -> Fence {
+    Fence {
+        owner_generation: fence.owner_generation.checked_add(1).unwrap(),
+        ..fence
+    }
+}
+
 fn limits() -> DurableLimits {
     DurableLimits {
         admission: rock_meta::Limits {
@@ -100,17 +107,26 @@ fn change(key: i64, before: Option<i64>, after: Option<i64>) -> PkChange {
     )
 }
 
-fn transaction(client: ClientId, sequence: u64, changes: Vec<PkChange>) -> InputTransaction {
+fn transaction_at_fence(
+    client: ClientId,
+    sequence: u64,
+    changes: Vec<PkChange>,
+    fence: Fence,
+) -> InputTransaction {
     InputTransaction {
         identity: InputIdentity {
             client,
             generation: GENERATION,
             sequence: Sequence(sequence),
         },
-        fence: FENCE,
+        fence,
         schemas: vec![relation_schema()],
         changes,
     }
+}
+
+fn transaction(client: ClientId, sequence: u64, changes: Vec<PkChange>) -> InputTransaction {
+    transaction_at_fence(client, sequence, changes, FENCE)
 }
 
 async fn open(
@@ -121,53 +137,43 @@ async fn open(
     DurableAdmission::open(store, root.clone(), scope(), fence, limits()).await
 }
 
-async fn check_conflict_revalidation(
+async fn check_takeover_fences_stale_owner(
     store: Arc<dyn ObjectStore>,
     prefix: &str,
 ) -> Result<(), Box<dyn Error>> {
     let root = Path::from(format!("{prefix}/root"));
-    let mut initialized = open(store.clone(), &root, FENCE).await?;
-    initialized
-        .register_generation(CLIENT_A, GENERATION)
-        .await?;
-    initialized
-        .register_generation(CLIENT_B, GENERATION)
-        .await?;
-    drop(initialized);
+    let mut stale = open(store.clone(), &root, FENCE).await?;
+    stale.register_generation(CLIENT_A, GENERATION).await?;
+    let fence = next_fence(FENCE);
+    let mut current = open(store.clone(), &root, fence).await?;
 
-    let faults = Arc::new(Faults::default());
-    let fault_store: Arc<dyn ObjectStore> = Arc::new(FaultStore {
-        inner: store.clone(),
-        root: root.to_string(),
-        faults: faults.clone(),
-    });
-    let mut losing = open(fault_store, &root, FENCE).await?;
-    let winning = open(store.clone(), &root, FENCE).await?;
-    faults.arm_conflict_after_advance(
-        winning,
-        transaction(CLIENT_B, 0, vec![change(1, None, Some(10))]),
-    );
-
-    let stale_insert = transaction(CLIENT_A, 0, vec![change(1, None, Some(20))]);
-    let expected = Outcome::Rejected {
-        at: rock_core::Epoch(1),
-        reason: rock_meta::Rejection::StalePreimage,
-    };
-    assert_eq!(losing.accept(stale_insert.clone()).await?, expected);
-    assert!(faults.advanced.load(Ordering::Acquire));
-    assert_eq!(losing.input_head().0, 1);
+    assert!(matches!(
+        stale
+            .accept(transaction(CLIENT_A, 0, vec![change(1, None, Some(10))]))
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    assert_eq!(current.input_head().0, 0);
     assert_eq!(
-        losing.image(&PrimaryKey::new(RELATION, row(1, 1))),
-        Some(&row(2, 10))
+        current
+            .accept(transaction_at_fence(
+                CLIENT_A,
+                0,
+                vec![change(1, None, Some(20))],
+                fence,
+            ))
+            .await?,
+        Outcome::Accepted {
+            position: rock_core::Epoch(0)
+        }
     );
 
-    drop(losing);
-    let mut recovered = open(store, &root, FENCE).await?;
+    drop(current);
+    let recovered = open(store, &root, next_fence(fence)).await?;
     assert_eq!(recovered.input_head().0, 1);
-    assert_eq!(recovered.accept(stale_insert).await?, expected);
     assert_eq!(
         recovered.image(&PrimaryKey::new(RELATION, row(1, 1))),
-        Some(&row(2, 10))
+        Some(&row(2, 20))
     );
     Ok(())
 }
@@ -176,7 +182,7 @@ pub async fn run_fault_checks(
     store: Arc<dyn ObjectStore>,
     prefix: &str,
 ) -> Result<(), Box<dyn Error>> {
-    check_conflict_revalidation(store.clone(), &format!("{prefix}/concurrent-writers")).await?;
+    check_takeover_fences_stale_owner(store.clone(), &format!("{prefix}/stale-owner")).await?;
     let root = Path::from(format!("{prefix}/acceptance/root"));
     let faults = Arc::new(Faults::default());
     let fault_store: Arc<dyn ObjectStore> = Arc::new(FaultStore {
@@ -236,7 +242,6 @@ pub async fn run_fault_checks(
     );
     assert_eq!(faults.delivered.load(Ordering::Relaxed), 3);
 
-    let replica = open(store.clone(), &root, FENCE).await?;
     faults.arm(FaultSite::RootAfter);
     assert_eq!(
         state
@@ -249,11 +254,12 @@ pub async fn run_fault_checks(
     assert_eq!(faults.delivered.load(Ordering::Relaxed), 4);
     assert_eq!(state.input_head().0, 4);
 
-    // The first CAS commits but loses its response. A second writer advances
+    // The first CAS commits but loses its response. A new owner advances
     // the root before reconciliation; the first identity still resolves once.
+    let takeover_fence = next_fence(FENCE);
     faults.arm_after_root_and_advance(
-        replica,
-        transaction(CLIENT_B, 0, vec![change(5, None, Some(50))]),
+        takeover_fence,
+        transaction_at_fence(CLIENT_B, 0, vec![change(5, None, Some(50))], takeover_fence),
     );
     assert_eq!(
         state
@@ -265,7 +271,7 @@ pub async fn run_fault_checks(
     );
     assert!(faults.advanced.load(Ordering::Relaxed));
     assert_eq!(state.input_head().0, 6);
-    let reopened = open(store, &root, FENCE).await?;
+    let reopened = open(store, &root, next_fence(takeover_fence)).await?;
     assert_eq!(reopened.input_head().0, 6);
     assert_eq!(
         reopened.image(&PrimaryKey::new(RELATION, row(1, 6))),
@@ -300,7 +306,7 @@ pub async fn run_crash_recovery(
     prefix: &str,
 ) -> Result<(), Box<dyn Error>> {
     let root = Path::from(format!("{prefix}/acceptance/root"));
-    let mut state = open(store, &root, FENCE).await?;
+    let mut state = open(store, &root, next_fence(FENCE)).await?;
     assert_eq!(state.input_head().0, 2);
     assert_eq!(
         state.image(&PrimaryKey::new(RELATION, row(1, 1))),
@@ -328,7 +334,6 @@ enum FaultSite {
     SegmentBefore,
     ManifestBefore,
     RootConflict,
-    RootConflictAfterAdvance,
     RootAfter,
     RootAfterAdvance,
 }
@@ -339,7 +344,7 @@ struct Faults {
     delivered: AtomicUsize,
     advanced: AtomicBool,
     lose_response: AtomicBool,
-    advance: Mutex<Option<(DurableAdmission, InputTransaction)>>,
+    advance: Mutex<Option<(Fence, InputTransaction)>>,
 }
 
 impl Faults {
@@ -347,14 +352,9 @@ impl Faults {
         *self.site.lock().unwrap() = Some(site);
     }
 
-    fn arm_after_root_and_advance(&self, admission: DurableAdmission, input: InputTransaction) {
-        *self.advance.try_lock().expect("single test writer") = Some((admission, input));
+    fn arm_after_root_and_advance(&self, fence: Fence, input: InputTransaction) {
+        *self.advance.try_lock().expect("single test writer") = Some((fence, input));
         self.arm(FaultSite::RootAfterAdvance);
-    }
-
-    fn arm_conflict_after_advance(&self, admission: DurableAdmission, input: InputTransaction) {
-        *self.advance.try_lock().expect("single test writer") = Some((admission, input));
-        self.arm(FaultSite::RootConflictAfterAdvance);
     }
 
     fn take(&self, path: &Path, root: &str) -> Option<FaultSite> {
@@ -362,12 +362,9 @@ impl Faults {
         let matches = match *site {
             Some(FaultSite::SegmentBefore) => path.as_ref().contains("/attempts/"),
             Some(FaultSite::ManifestBefore) => path.as_ref().contains("/manifests/"),
-            Some(
-                FaultSite::RootConflict
-                | FaultSite::RootConflictAfterAdvance
-                | FaultSite::RootAfter
-                | FaultSite::RootAfterAdvance,
-            ) => path.as_ref() == root,
+            Some(FaultSite::RootConflict | FaultSite::RootAfter | FaultSite::RootAfterAdvance) => {
+                path.as_ref() == root
+            }
             None => false,
         };
         if matches {
@@ -426,27 +423,6 @@ impl ObjectStore for FaultStore {
                     source: Box::new(io::Error::other("injected stale root token")),
                 })
             }
-            FaultSite::RootConflictAfterAdvance => {
-                let (mut admission, input) = self
-                    .faults
-                    .advance
-                    .lock()
-                    .await
-                    .take()
-                    .ok_or_else(|| injected(path))?;
-                admission
-                    .accept(input)
-                    .await
-                    .map_err(|error| os::Error::Generic {
-                        store: "rockstream-input-fault",
-                        source: Box::new(io::Error::other(format!(
-                            "competing root advance failed: {error:?}"
-                        ))),
-                    })?;
-                self.faults.advanced.store(true, Ordering::Release);
-                self.faults.delivered.fetch_add(1, Ordering::Relaxed);
-                self.inner.put_opts(path, payload, options).await
-            }
             FaultSite::RootAfter | FaultSite::RootAfterAdvance => {
                 let committed = self.inner.put_opts(path, payload, options).await?;
                 self.faults.delivered.fetch_add(1, Ordering::Relaxed);
@@ -469,7 +445,19 @@ impl ObjectStore for FaultStore {
 
     async fn get_opts(&self, path: &Path, options: os::GetOptions) -> os::Result<os::GetResult> {
         if path.as_ref() == self.root && self.faults.lose_response.swap(false, Ordering::AcqRel) {
-            if let Some((mut admission, input)) = self.faults.advance.lock().await.take() {
+            if let Some((fence, input)) = self.faults.advance.lock().await.take() {
+                let mut admission = DurableAdmission::open(
+                    self.inner.clone(),
+                    Path::from(self.root.clone()),
+                    scope(),
+                    fence,
+                    limits(),
+                )
+                .await
+                .map_err(|error| os::Error::Generic {
+                    store: "rockstream-input-fault",
+                    source: Box::new(io::Error::other(format!("takeover open failed: {error:?}"))),
+                })?;
                 admission
                     .accept(input)
                     .await
@@ -566,7 +554,7 @@ mod tests {
         );
         drop(state);
 
-        let mut recovered = open(store.clone(), &root, FENCE).await.unwrap();
+        let mut recovered = open(store.clone(), &root, next_fence(FENCE)).await.unwrap();
         assert_eq!(recovered.input_head().0, 2);
         assert_eq!(
             recovered.accept(original).await.unwrap(),
@@ -677,7 +665,7 @@ mod tests {
             }
         );
         drop(state);
-        let mut state = open(store.clone(), &root, FENCE).await.unwrap();
+        let mut state = open(store.clone(), &root, next_fence(FENCE)).await.unwrap();
         assert_eq!(
             state.accept(malformed).await.unwrap(),
             Outcome::Rejected {
@@ -741,7 +729,7 @@ mod tests {
             .unwrap();
         drop(state);
 
-        let mut current = open(store.clone(), &root, FENCE).await.unwrap();
+        let mut current = open(store.clone(), &root, next_fence(FENCE)).await.unwrap();
         assert!(matches!(
             current
                 .accept(transaction(CLIENT_A, 0, vec![change(1, None, Some(10))]))
@@ -754,10 +742,10 @@ mod tests {
             authorization_revision: 2,
         };
         current.advance_fence(newer_fence).await.unwrap();
+        let mut stale_fence = transaction(CLIENT_A, 1, vec![change(2, None, Some(20))]);
+        stale_fence.identity.generation = ClientGeneration(2);
         assert!(matches!(
-            current
-                .accept(transaction(CLIENT_A, 1, vec![change(2, None, Some(20))]))
-                .await,
+            current.accept(stale_fence).await,
             Err(DurableError::Fenced)
         ));
         let mut next_generation = transaction(CLIENT_A, 1, vec![change(2, None, Some(20))]);
@@ -774,7 +762,9 @@ mod tests {
             open(store.clone(), &root, FENCE).await,
             Err(DurableError::Fenced)
         ));
-        let current = open(store.clone(), &root, newer_fence).await.unwrap();
+        let current = open(store.clone(), &root, next_fence(newer_fence))
+            .await
+            .unwrap();
         assert_eq!(current.input_head().0, 2);
         let wrong_scope = Scope {
             tenant: [99; 16],
@@ -805,10 +795,10 @@ mod tests {
             .register_generation(CLIENT_B, GENERATION)
             .await
             .unwrap();
-        let second = open(store.clone(), &root, FENCE).await.unwrap();
+        let takeover_fence = next_fence(FENCE);
         faults.arm_after_root_and_advance(
-            second,
-            transaction(CLIENT_B, 0, vec![change(2, None, Some(20))]),
+            takeover_fence,
+            transaction_at_fence(CLIENT_B, 0, vec![change(2, None, Some(20))], takeover_fence),
         );
         assert_eq!(
             first
@@ -820,7 +810,9 @@ mod tests {
             }
         );
         assert!(faults.advanced.load(Ordering::Acquire));
-        let recovered = open(store, &root, FENCE).await.unwrap();
+        let recovered = open(store, &root, next_fence(takeover_fence))
+            .await
+            .unwrap();
         assert_eq!(recovered.input_head().0, 2);
         assert_eq!(
             recovered.image(&PrimaryKey::new(RELATION, row(1, 1))),
@@ -840,10 +832,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cas_conflict_revalidates_against_the_competing_accepted_image() {
-        check_conflict_revalidation(memory(), "concurrent-writers")
+    async fn takeover_fences_a_stale_owner_before_acceptance() {
+        check_takeover_fences_stale_owner(memory(), "stale-owner")
             .await
-            .expect("concurrent writer conflict must be refreshed and revalidated");
+            .expect("a prior owner must not accept after takeover");
     }
 
     #[tokio::test]

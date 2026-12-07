@@ -33,7 +33,6 @@ pub struct JoinCountEngine<'a> {
     input: &'a Plan,
     staged: bool,
     limits: Limits,
-    #[cfg(test)]
     last_work: usize,
 }
 
@@ -231,12 +230,11 @@ impl<'a> JoinCountEngine<'a> {
             input,
             staged,
             limits,
-            #[cfg(test)]
             last_work: 0,
         })
     }
-    #[cfg(test)]
-    pub(super) fn test_last_work(&self) -> usize {
+    /// Logical work charged by the latest successful epoch application.
+    pub fn last_work(&self) -> usize {
         self.last_work
     }
     pub fn epoch(&self) -> Epoch {
@@ -245,8 +243,22 @@ impl<'a> JoinCountEngine<'a> {
     pub fn output(&self) -> &[(Row, i64)] {
         self.count.output()
     }
+    pub fn current_results(&self) -> Result<Vec<(Row, i64)>, Error> {
+        self.count.current_results()
+    }
     pub fn sources(&self) -> (RelationId, RelationId) {
         self.join.sources()
+    }
+    pub fn source_schemas(
+        &self,
+    ) -> (
+        (RelationId, &rock_core::Schema),
+        (RelationId, &rock_core::Schema),
+    ) {
+        (
+            (self.join.left_id, self.join.left_schema),
+            (self.join.right_id, self.join.right_schema),
+        )
     }
     /// Apply a single transaction to both aliases of a self-join.
     #[allow(clippy::ptr_arg)]
@@ -346,10 +358,7 @@ impl<'a> JoinCountEngine<'a> {
         {
             return Err(Error::StateLimit);
         }
-        #[cfg(test)]
-        {
-            self.last_work = self.limits.work - budget.remaining_work;
-        }
+        self.last_work = self.limits.work - budget.remaining_work;
         self.join.commit_epoch(joined);
         self.count.commit_epoch(counted);
         #[cfg(any(test, rockstream_w1_ladder))]

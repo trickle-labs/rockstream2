@@ -1,0 +1,29 @@
+[package]
+name = "rock-runtime"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+object_store = { version = "=0.14.2", default-features = false }
+rock-algebra = { path = "../rock-algebra" }
+rock-core = { path = "../rock-core" }
+rock-engine = { path = "../rock-engine" }
+rock-meta = { path = "../rock-meta" }
+sha2 = "=0.10.9"
+slatedb = { version = "=0.18.1", default-features = false }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+
+[dev-dependencies]
+async-trait = "0.1"
+futures-util = "0.3"
+object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }
+rock-sql = { path = "../rock-sql" }
+w1g-oracle = { path = "../w1g-oracle" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

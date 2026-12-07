@@ -1946,6 +1946,7 @@ dependencies = [
  "object_store",
  "rock-core",
  "sha2",
+ "slatedb",
 ]
 
 [[package]]

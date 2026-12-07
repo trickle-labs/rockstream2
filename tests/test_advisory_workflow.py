@@ -49,6 +49,17 @@ class AdvisoryWorkflow(unittest.TestCase):
             'unmaintained': [warning('RUSTSEC-2026-0542', 'humantime', '2.4.0')],
         }
         audit.validate(storage_dependency, 'Cargo.lock', current)
+        yaml_warning = warning('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11')
+        for lockfile in ('Cargo.lock', 'probes/g0-2/slate/Cargo.lock'):
+            report_with_yaml = report()
+            report_with_yaml['warnings'] = {'unmaintained': [yaml_warning]}
+            audit.validate(report_with_yaml, lockfile, current)
+        for item in (warning('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.12'),
+                     warning('RUSTSEC-2024-0436', 'unsafe-libyaml', '0.2.11')):
+            changed = report()
+            changed['warnings'] = {'unmaintained': [item]}
+            with self.assertRaises(ValueError):
+                audit.validate(changed, 'Cargo.lock', current)
         for item in (warning(version='0.4.46'), warning('RUSTSEC-2025-0141', 'bincode', '1.3.3'),
                      warning('RUSTSEC-2026-0542', 'humantime', '2.4.1')):
             changed = report()

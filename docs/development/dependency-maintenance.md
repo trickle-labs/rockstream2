@@ -27,7 +27,7 @@ or G2 qualification. Reassess sooner if new security evidence appears.
 | RUSTSEC-2025-0141 | bincode 1.3.3 | Storage | Foyer depends on it; assess upstream replacement and any serialized-format effects before changing it. |
 | RUSTSEC-2026-0542 | humantime 2.4.0 | Both | object_store depends on it; assess an upstream replacement and compatibility. |
 | RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Foyer uses this procedural macro; assess its upstream replacement rather than patching it blindly. |
-| RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Storage | SlateDB depends on it through figment/serde_yaml; assess replacement and configuration semantics. |
+| RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Both | SlateDB depends on it through figment/serde_yaml in both dependency graphs; assess an upstream replacement and configuration semantics. |
 
 The [independent review](https://github.com/trickle-labs/rockstream2/issues/148#issuecomment-7294051654)
 records their scope and remaining limits. The dispositions do not assert that alternatives are incompatible or that an unmaintained crate is

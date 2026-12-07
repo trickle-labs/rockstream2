@@ -53,6 +53,7 @@ fn complete_cuts_match_handwritten_fixture_and_reference() {
     };
     let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
     assert!(engine.output().is_empty());
+    assert_eq!(engine.current_results().unwrap().len(), 0);
     let mut left = BTreeMap::<Row, i64>::new();
     let mut right = BTreeMap::<Row, i64>::new();
     let mut output = BTreeMap::<Row, i64>::new();
@@ -106,6 +107,16 @@ fn complete_cuts_match_handwritten_fixture_and_reference() {
             *output.entry(r.clone()).or_default() += w;
         }
         output.retain(|_, w| *w != 0);
+        assert_eq!(
+            engine
+                .current_results()
+                .unwrap()
+                .into_iter()
+                .collect::<BTreeMap<_, _>>(),
+            output,
+            "maintained state at cut {}",
+            epoch + 1
+        );
         for (batch, state) in [(&lc, &mut left), (&rc, &mut right)] {
             for (r, w) in batch {
                 *state.entry(r.clone()).or_default() += w;

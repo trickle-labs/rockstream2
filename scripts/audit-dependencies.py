@@ -16,6 +16,7 @@ EXCEPTIONS = {
     'Cargo.lock': {
         ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
         ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
+        ('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11'),
     },
     'probes/g0-2/slate/Cargo.lock': {
         ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
