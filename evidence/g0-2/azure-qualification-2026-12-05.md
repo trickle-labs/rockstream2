@@ -165,16 +165,22 @@ The SAS parser now accepts Azure CLI's exact UTC minute form for `st` and `se`
 alongside RFC3339; delegation-key timestamps remain second precision. The
 regression covers that form.
 
-The historical fake-transport copy anomaly is fail-closed in the pinned
-adapter: only HTTP 201 is accepted as a completed copy, with a narrowly checked
-create-mode 412/`TargetConditionNotMet` classified as a destination conflict.
-Other statuses, including HTTP 202 regardless of `x-ms-copy-status` and HTTP
-500, stop the run as ambiguous. Local controls cover 202 with pending, failed,
-and missing copy status, plus HTTP 500; they assert no successful byte credit,
-redispatch, or source deletion. The test fake does not establish Azure's
-behavior for asynchronous copy. The real Azure nonempty synchronous copy
-control passed and copied 249 logical bytes in the recorded layout run; this
-only establishes that tested control's adapter path.
+The raw pinned `object_store 0.14.2` Azure client's `copy` method still accepts
+HTTP 202 even when a fake response reports `pending`, `failed`, or no copy
+status. The [raw SDK regression](../../probes/g0-2/slate/tests/azure_copy_status.rs)
+preserves that historical transport anomaly and does not establish Azure
+behavior. The qualification executable
+routes its synchronous copy control through [`AzureSyncCopyStore`](../../probes/g0-2/slate/src/azure_sync_copy.rs),
+which sends a direct `Put Blob From URL` request and accepts only HTTP 201 as a
+completed copy. It treats every other status, including HTTP 202 regardless of
+`x-ms-copy-status` and HTTP 500, as ambiguous; only a narrowly checked
+create-mode 412/`TargetConditionNotMet` is classified as a destination
+conflict. The wrapper's fake controls cover HTTP 202 with pending, failed, and
+missing copy status plus HTTP 500, and assert no successful byte
+credit, redispatch, or source deletion. These fake controls establish the
+wrapper's response classification only. The real Azure nonempty synchronous
+copy control passed and copied 249 logical bytes in the recorded layout run;
+this establishes only that tested control's adapter path.
 
 The pinned `object_store 0.14.2` Blob Batch parser can treat absent or
 misidentified success parts as successful deletes. The probe now validates the
