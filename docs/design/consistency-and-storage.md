@@ -185,7 +185,7 @@ Embedded OpenRaft is compiled into the single Rockstream binary (not an external
 
 The initial bounded G2 storage profile selects **pure SlateDB history**, governed by one authoritative metadata root. SlateDB holds the arrangement history for each publication group; the root selects the visible parent and published cut. Staged rows remain invisible until the expected-parent root CAS commits. The profile promises published interval-boundary cuts and bounded latest, pinned, and recent history only. Its functional envelope and limits are recorded in [ADR 0004](../adr/0004-arrangement-storage.md) and the [#139 reassessment](../../evidence/g0-2/azure-revised-methodology-assessment-2026-12-07.md). This layout selection does not qualify the full G2 public path or physical process-resource envelope.
 
-The following **hybrid alternative** is unselected. Its SlateDB/overlay details apply only if a future reviewed decision selects it.
+The logical publication, exact-cut, ownership, recovery, retention and resource contracts are representation-independent. The following **hybrid alternative** is unselected. Its SlateDB/overlay details apply only if a future reviewed decision selects it. A material measured benefit on a named workload, not only a failure of the current layout, can justify evolving the physical representations under [ADR 0004](../adr/0004-arrangement-storage.md); this does not alter the #448 selection.
 
 The hybrid separates **authoritative durable history** from **indexed working state**:
 
@@ -230,7 +230,7 @@ Logical MVCC is decoupled from SlateDB sequence numbers and physical checkpoints
 The initial profile retains published interval-boundary cuts only. The 32-update retention case is separate from W1-G and is not a combined throughput workload. Arbitrary-cut coverage in the preceding hot-window description is future G3b-I work, not part of this initial profile.
 ### 5.2 Hybrid-specific exact-parent recovery, checkpoint registration, and writable reopen
 
-If G2 selects the immutable-delta + SlateDB-index + bounded overlay layout:
+If a future reviewed layout decision selects the immutable-delta + SlateDB-index + bounded overlay layout:
 - A maintenance attempt holds tentative index updates in memory, stages its immutable delta segments under its pre-allocated owner-generation namespace (`attempts/{pub_group}/{owner_gen}/{attempt_id}/`), and records a sealed receipt before publication CAS.
 - SlateDB working-index updates are applied *only after* publication CAS commits (`U <= Cp`). An abandoned attempt never writes to SlateDB: aborting simply discards the in-memory overlay.
 - **Checkpoint registration before overlay trimming:** When trailing committed deltas `(Cp_ckpt, Cp]` reach the configured count or byte cap, the owner creates a non-expiring SlateDB checkpoint at an exact committed interval boundary `ckpt_cut <= Cp`, then durably registers `(slatedb_instance_id, checkpoint_id, ckpt_cut)` in the metadata root (`advance_checkpoint`, either piggybacked on a subsequent publication CAS or as an explicit CAS checking `ownership_generation`, `expected_prev_ckpt`, and `ckpt_cut <= Cp`). Only *after* that metadata transition commits may the owner discard in-memory overlay entries `<= ckpt_cut` and mark the prior checkpoint eligible for GC retirement (once no pin or `G3b-I` `[S_hot, Cp]` window references it). A checkpoint created before a crash that was never registered in metadata remains an unreferenced orphan cleaned up under the owner's namespace/GC rules; recovery falls back cleanly to the last manifest-referenced checkpoint.
@@ -405,10 +405,10 @@ RAM holds active working sets; local NVMe holds caches and spill. Spill may boun
 | Point indexes and join arrangements | Indexed SlateDB state with committed logical-history selection |
 | Hot aggregate working state | Bounded memory cache backed by durable state or an exact protected reconstruction recipe |
 | Durable input | Append-oriented immutable segments with complete transaction boundaries |
-| Logical history and sequential scans | Immutable object-backed delta segments (G2 qualifies and selects one path) |
+| Logical history and sequential scans | SlateDB arrangement history for the initial bounded G2 profile; immutable object-backed delta segments are an unselected alternative |
 | Temporary execution/spill | RAM/local NVMe; never the sole copy of acknowledged state |
 
-Specialized immutable layouts complement the selected backend only after the same exact-cut, checksum, authorization, retention and recovery qualification. They do not introduce a general-purpose storage engine or a second public semantics. Object count, metadata fanout, compaction amplification, and cache refill cost are qualification dimensions, not implementation afterthoughts.
+Specialized immutable layouts or other complementary representations may be adopted only after demonstrating a material workload benefit or satisfying an unmet requirement, with the same applicable exact-cut, checksum, authorization, retention, fencing, resource and recovery qualification. They participate in one authoritative publication protocol, not a second public semantics or a general-purpose storage engine. Object count, metadata fanout, compaction amplification, and cache refill cost are qualification dimensions, not implementation afterthoughts. Version representation changes and preserve or explicitly migrate protected recovery and history obligations under the existing compatibility policy.
 
 ## 11. Subscription and sink boundaries
 
