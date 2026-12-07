@@ -1789,7 +1789,7 @@ mod tests {
         let response = service
             .call(request(
                 "GET",
-                "https://example.invalid/container?comp=list&prefix=private%2Fdiagnostic&sig=do-not-log",
+                "https://example.invalid/container/private-path/diagnostic?comp=list&prefix=private%2Fdiagnostic&sig=do-not-log",
             ))
             .await
             .unwrap();
@@ -1809,7 +1809,9 @@ mod tests {
         assert!(diagnostics[0].contains(
             "status=200 advertised_bytes=unknown consumed_bytes=3 terminal=early_drop"
         ));
-        assert!(!diagnostics[0].contains("private") && !diagnostics[0].contains("do-not-log"));
+        for sensitive in ["private-path", "diagnostic", "private", "do-not-log"] {
+            assert!(!diagnostics[0].contains(sensitive));
+        }
         assert!(metrics
             .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
             .await
