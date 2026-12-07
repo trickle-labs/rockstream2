@@ -722,7 +722,11 @@ fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    assert!(ready, "child did not reach crash boundary: {mode}");
+    if !ready {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!("child did not reach crash boundary: {mode}");
+    }
     let boundary = std::fs::read_to_string(ready_path).unwrap();
     assert!(
         Command::new("kill")
