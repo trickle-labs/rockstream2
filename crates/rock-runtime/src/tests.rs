@@ -827,6 +827,159 @@ async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn persisted_plan_descriptor_matches_cold_recovery_and_rejects_incompatible_versions() {
+    let (plan, schemas) = plans();
+    assert!(matches!(
+        plan_descriptor(&plan, &schemas, 1),
+        Err(RuntimeError::ResourceLimit)
+    ));
+    let (durable_limits, limits) = runtime_limits();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let runtime = DurableJoinCount::open(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    let descriptor = runtime.admission.plan_descriptor().unwrap().to_vec();
+    assert!(descriptor.starts_with(RUNTIME_PLAN_DESCRIPTOR_VERSION));
+    drop(runtime);
+
+    let (reconstructed_plan, reconstructed_schemas) = DurableJoinCount::reconstruct_plan(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        durable_limits,
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconstructed_plan, plan);
+    let mut expected_schemas = schemas.clone();
+    expected_schemas.sort_by_key(|schema| schema.relation);
+    assert_eq!(reconstructed_schemas, expected_schemas);
+
+    let incompatible_right = Schema::new(vec![
+        field(3, "order_id", LogicalType::BigInt),
+        field(4, "customer_id", LogicalType::BigInt),
+        field(5, "amount", LogicalType::BigInt),
+    ])
+    .unwrap();
+    let incompatible = Plan::count(
+        Plan::inner_join(
+            Plan::source(RelationId(99), schemas[0].image.clone()),
+            Plan::source(RelationId(100), incompatible_right.clone()),
+            vec![(FieldId(1), FieldId(4))],
+        )
+        .unwrap(),
+        vec![FieldId(2)],
+        None,
+        FieldId(6),
+        "order_count".into(),
+    )
+    .unwrap();
+    let incompatible_schemas = [
+        RelationSchema {
+            relation: RelationId(99),
+            version: 1,
+            key: schemas[0].key.clone(),
+            image: schemas[0].image.clone(),
+        },
+        RelationSchema {
+            relation: RelationId(100),
+            version: 1,
+            key: Schema::new(vec![field(3, "order_id", LogicalType::BigInt)]).unwrap(),
+            image: incompatible_right,
+        },
+    ];
+    assert!(matches!(
+        DurableJoinCount::open(
+            store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(2),
+            durable_limits,
+            limits,
+            incompatible_schemas,
+            &incompatible,
+        )
+        .await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+    let recovered = DurableJoinCount::open(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(3),
+        durable_limits,
+        limits,
+        reconstructed_schemas,
+        &reconstructed_plan,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered.admission.plan_descriptor(),
+        Some(descriptor.as_slice())
+    );
+    assert_eq!(recovered.status().published_upper, Epoch(0));
+
+    let other_store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (mut admission, _) = DurableAdmission::open_with_replay(
+        other_store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+    )
+    .await
+    .unwrap();
+    let unsupported = b"rockstream-plan-descriptor-v99\0unknown".to_vec();
+    let unsupported_digest: [u8; 32] = Sha256::digest(&unsupported).into();
+    admission
+        .bind_plan_descriptor(
+            unsupported,
+            limits.max_plan_descriptor_bytes,
+            1,
+            unsupported_digest,
+        )
+        .await
+        .unwrap();
+    drop(admission);
+    assert!(matches!(
+        DurableJoinCount::reconstruct_plan(
+            other_store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            durable_limits,
+            limits,
+        )
+        .await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+    assert!(matches!(
+        DurableJoinCount::open(
+            other_store,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(2),
+            durable_limits,
+            limits,
+            schemas,
+            &plan,
+        )
+        .await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+}
+
 #[cfg(unix)]
 fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
     let mut child = ChildGuard(
@@ -928,6 +1081,16 @@ async fn sigkill_after_scaled_publish_cas_response_loss_recovers_and_advances() 
         let (plan, schemas) = plans();
         let (durable_limits, limits) = scaled_runtime_limits();
         let store: Arc<dyn ObjectStore> = local_store(&root);
+        let (recovered_plan, recovered_schemas) = DurableJoinCount::reconstruct_plan(
+            store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            durable_limits,
+            limits,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered_plan, plan);
         let mut recovered = DurableJoinCount::open(
             store.clone(),
             object_store::path::Path::from("metadata/root"),
@@ -935,8 +1098,8 @@ async fn sigkill_after_scaled_publish_cas_response_loss_recovers_and_advances() 
             fence(2),
             durable_limits,
             limits,
-            schemas.clone(),
-            &plan,
+            recovered_schemas,
+            &recovered_plan,
         )
         .await
         .unwrap();
