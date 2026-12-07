@@ -297,6 +297,19 @@ fn projected_output_delta_narrows_only_after_duplicate_rows_cancel() {
     assert_eq!(normalized, vec![(row, i64::MIN)]);
 }
 
+#[test]
+fn pinned_delta_merge_respects_exact_output_byte_budget() {
+    let schema = Schema::new(vec![field(100, "value", LogicalType::BigInt)]).unwrap();
+    let row = Row::new(&schema, vec![Value::BigInt(1)]).unwrap();
+    let exact_bytes = size_of::<(Row, i64)>() + row.allocated_bytes().unwrap();
+    let merged = apply_result_delta(Vec::new(), vec![(row.clone(), 1)], 1, exact_bytes).unwrap();
+    assert_eq!(merged, vec![(row.clone(), 1)]);
+    assert!(matches!(
+        apply_result_delta(Vec::new(), vec![(row, 1)], 1, exact_bytes - 1),
+        Err(RuntimeError::ResourceLimit)
+    ));
+}
+
 fn expected(
     customers: &BTreeMap<i64, Row>,
     orders: &BTreeMap<i64, Row>,
@@ -473,6 +486,111 @@ async fn open_runtime<'a>(
     )
     .await
     .unwrap()
+}
+
+async fn populated_pinned_read_case(
+    unrelated_count: usize,
+) -> (PinnedResult, BTreeMap<String, (i64, String)>) {
+    let (plan, schemas) = plans();
+    let (mut durable_limits, mut limits) = runtime_limits();
+    durable_limits.admission.max_changes_per_transaction = 256;
+    durable_limits.admission.max_primary_key_images = 256;
+    durable_limits.admission.max_transaction_bytes = 512 * 1024;
+    durable_limits.admission.max_primary_key_bytes = 512 * 1024;
+    durable_limits.max_segment_bytes = 512 * 1024;
+    limits.engine.state_rows = 512;
+    limits.engine.input_rows = 256;
+    limits.engine.work = 100_000_000_000;
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut runtime = DurableJoinCount::open(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let history = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(seed) = runtime.accept(history[0].input.clone()).await.unwrap()
+    else {
+        panic!("W1-G seed was rejected")
+    };
+    runtime.wait_for_publication(seed).await.unwrap();
+
+    let (background, background_customers, background_orders) =
+        unrelated_populated_groups(fence(1), &schemas, unrelated_count);
+    let AcceptResult::Accepted(populate) = runtime.accept(background).await.unwrap() else {
+        panic!("unrelated populated groups were rejected")
+    };
+    runtime.wait_for_publication(populate).await.unwrap();
+
+    let mut fixed_input = history[1].input.clone();
+    fixed_input.identity.sequence = Sequence(2);
+    let AcceptResult::Accepted(fixed) = runtime.accept(fixed_input).await.unwrap() else {
+        panic!("fixed-delta input was rejected")
+    };
+    runtime.wait_for_publication(fixed).await.unwrap();
+
+    let mut customers = history[1].customers.clone();
+    customers.extend(background_customers);
+    let mut orders = history[1].orders.clone();
+    orders.extend(background_orders);
+    drop(runtime);
+
+    let recovered = DurableJoinCount::open(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &plan,
+    )
+    .await
+    .unwrap();
+    let pinned = recovered.pin_cut(Epoch(3)).unwrap();
+    drop(recovered);
+    (pinned, expected(&customers, &orders))
+}
+
+#[test]
+fn pinned_read_allocation_ladder_matches_exact_cut() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut measurements = Vec::new();
+    for unrelated_count in [1usize, 10, 100] {
+        let (pinned, expected_result) =
+            executor.block_on(populated_pinned_read_case(unrelated_count));
+        let mut actual = None;
+        let allocation = allocation_counter::measure(|| {
+            actual = Some(executor.block_on(pinned.read()).unwrap());
+        });
+        assert_eq!(observed(actual.as_ref().unwrap()), expected_result);
+        measurements.push(allocation);
+        eprintln!(
+            "pinned-read populated-groups={unrelated_count}: allocation total={} B, peak={} B",
+            allocation.bytes_total, allocation.bytes_max
+        );
+    }
+    assert!(
+        measurements
+            .iter()
+            .all(|allocation| allocation.bytes_current > 0)
+    );
+    assert!(measurements[2].bytes_total <= measurements[1].bytes_total * 20);
+    assert!(measurements[2].bytes_max <= measurements[1].bytes_max * 20);
 }
 
 #[tokio::test]
