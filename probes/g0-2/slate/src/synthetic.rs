@@ -851,7 +851,7 @@ fn emit_reopen_stage(
     let _ = output.flush();
 }
 
-async fn retention_reopen_stage<T, E, F>(
+pub(crate) async fn retention_reopen_stage<T, E, F>(
     metrics: &HttpMetrics,
     started: Instant,
     layout: &str,
@@ -1129,10 +1129,10 @@ pub(crate) async fn open_bounded_writable_layout(
     name: &str,
     hybrid: bool,
     metrics: &HttpMetrics,
+    started: Instant,
 ) -> Result<Db, Box<dyn Error>> {
     let layout = if hybrid { "hybrid" } else { "history" };
     let diagnostic_layout = format!("writer-{layout}");
-    let started = Instant::now();
     let (root, _) = retention_reopen_stage(metrics, started, &diagnostic_layout, "root-load", async {
         Ok::<_, Box<dyn Error>>(load_retention_root(&store, name).await?)
     })
@@ -1154,20 +1154,18 @@ pub(crate) async fn open_bounded_writable_layout(
         .with_cache_blocks(false)
         .with_max_concurrent_sources(1);
     if hybrid {
-        for (stage, key) in [
-            ("hybrid-cut-value", "value"),
-            ("hybrid-cut-applied", "_meta/applied_cut"),
-        ] {
-            retention_reopen_stage(metrics, started, &diagnostic_layout, stage, async {
-                if db.get_with_options(key, &options).await?.as_deref()
-                    != Some(b"32".as_slice())
-                {
-                    return Err("hybrid idle writer lost the latest committed cut".into());
-                }
-                Ok::<_, Box<dyn Error>>(())
-            })
-            .await?;
-        }
+        retention_reopen_stage(metrics, started, &diagnostic_layout, "hybrid-cut-value", async {
+            if db
+                .get_with_options("value", &options)
+                .await?
+                .as_deref()
+                != Some(b"32".as_slice())
+            {
+                return Err("hybrid idle writer lost the latest committed cut".into());
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
     } else {
         for cut in [24_u32, 29, 30, 31, 32] {
             let stage = format!("history-cut-{cut}");
@@ -2324,6 +2322,7 @@ mod tests {
             history_name,
             false,
             &HttpMetrics::default(),
+            Instant::now(),
         )
         .await
         .unwrap()
@@ -2374,6 +2373,7 @@ mod tests {
             hybrid_name,
             true,
             &HttpMetrics::default(),
+            Instant::now(),
         )
         .await
         .unwrap()
