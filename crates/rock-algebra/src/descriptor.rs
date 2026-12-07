@@ -997,6 +997,14 @@ mod tests {
         .unwrap();
         let source = || Plan::source(RelationId(3), source_schema.clone());
         let plans = [
+            Plan::count(
+                source(),
+                vec![],
+                Some(Expr::Column(FieldId(2))),
+                FieldId(19),
+                "count_expr".into(),
+            )
+            .unwrap(),
             Plan::sum_bigint(source(), vec![], FieldId(2), FieldId(20), "sum".into()).unwrap(),
             Plan::avg_bigint(source(), vec![], FieldId(2), FieldId(21), "avg".into()).unwrap(),
             Plan::sum_decimal(source(), vec![], FieldId(3), FieldId(22), "sum".into()).unwrap(),

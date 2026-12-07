@@ -3125,6 +3125,31 @@ mod codec_tests {
     }
 
     #[test]
+    fn manifest_v2_preserves_publication_chain_without_staging_owner_field() {
+        let first = publication(fence().owner_generation, None, 0, 1);
+        let second = publication(fence().owner_generation, Some(first.id), 1, 2);
+        let mut encoder = Encoder::new(32_768);
+        encoder.raw(MANIFEST_MAGIC).unwrap();
+        encoder.u16(MANIFEST_FORMAT_WITH_PUBLICATIONS).unwrap();
+        encode_scope(&mut encoder, scope()).unwrap();
+        encode_fence(&mut encoder, fence()).unwrap();
+        encoder.u64(0).unwrap();
+        encoder.u64(2).unwrap();
+        encoder.u64(2).unwrap();
+        encoder.u32(0).unwrap();
+        encoder.u32(0).unwrap();
+        encoder.u32(2).unwrap();
+        encode_publication_v2(&mut encoder, &first);
+        encode_publication_v2(&mut encoder, &second);
+
+        let decoded = decode_manifest(&encoder.sealed().unwrap(), durable_limits()).unwrap();
+        assert_eq!(decoded.publications, vec![first.clone(), second.clone()]);
+        assert_eq!(decoded.publications[0].id, first.id);
+        assert_eq!(decoded.publications[1].id, second.id);
+        assert!(decoded.plan_descriptor.is_none());
+    }
+
+    #[test]
     fn manifest_v3_upgrade_preserves_publication_identity() {
         let first = publication(fence().owner_generation, None, 0, 1);
         let second = publication(fence().owner_generation, Some(first.id), 1, 2);
@@ -3217,6 +3242,28 @@ mod codec_tests {
             snapshot_bytes: bytes.len(),
             snapshot_digest,
         }
+    }
+
+    fn encode_publication_v2(encoder: &mut Encoder, publication: &Publication) {
+        encoder.raw(&publication.id.0).unwrap();
+        match publication.parent {
+            Some(parent) => {
+                encoder.u8(1).unwrap();
+                encoder.raw(&parent.0).unwrap();
+            }
+            None => encoder.u8(0).unwrap(),
+        }
+        encoder.u64(publication.upper.0).unwrap();
+        encoder.u64(publication.owner_generation).unwrap();
+        encoder.u64(publication.plan_revision).unwrap();
+        encoder.raw(&publication.plan_digest).unwrap();
+        encoder.u64(publication.schema_revision).unwrap();
+        encoder.raw(&publication.schema_digest).unwrap();
+        encoder.string(&publication.snapshot_key).unwrap();
+        encoder
+            .u64(u64::try_from(publication.snapshot_bytes).unwrap())
+            .unwrap();
+        encoder.raw(&publication.snapshot_digest).unwrap();
     }
 
     fn restage_for_owner(
