@@ -1,0 +1,596 @@
+{
+  "audit_date": "2026-12-07",
+  "authorization_issue_comment": "https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7473992819",
+  "limitations": [
+    "This assessment does not change any run status or credit the frozen observed-attempt minima.",
+    "Connector dispatch counts are not Azure billing records.",
+    "The assessment does not classify the separate c19 statusless metadata PUT."
+  ],
+  "method": "Offline hash-bound reconciliation of preserved stdout, crash proofs, and mutation journals against the unchanged sanitized receipt. The six terminal mutation journals are published byte-for-byte after checking that their fields contain only run/worker IDs, hashed paths, counters/statuses, and elapsed offsets; no URL, payload, SAS, token, or authorization data is present. Original stdout and proof files remain private. No Azure calls were made.",
+  "original_receipt": "azure-crash-accounting-receipts-2026-12-06.json",
+  "original_receipt_classification_preserved": "inconclusive_case_attempt_minimums_not_met",
+  "original_receipt_sha256": "bbaa92064c6744f96246d9fcda9572b4abf3f0317db1056faa1f406311c68f4b",
+  "published_mutation_journals": [
+    {
+      "hash_matches_receipt": true,
+      "path": "evidence/g0-2/azure-crash-raw-journals-2026-12-06/e7a3f8e2-f213-4b81-b286-31271a5e0f07-publish.jsonl",
+      "phase": "publish",
+      "receipt_sha256": "a217e69197497df984ebd1942707cf0451b4c91cb3184066f99ab192721f0e2c",
+      "rows": 28,
+      "run_id": "e7a3f8e2-f213-4b81-b286-31271a5e0f07",
+      "sha256": "a217e69197497df984ebd1942707cf0451b4c91cb3184066f99ab192721f0e2c"
+    },
+    {
+      "hash_matches_receipt": true,
+      "path": "evidence/g0-2/azure-crash-raw-journals-2026-12-06/e7a3f8e2-f213-4b81-b286-31271a5e0f07-recover.jsonl",
+      "phase": "recover",
+      "receipt_sha256": "75831e2202fa0d4ad3d8a9696507b730888167001aa2c01f0c7324293ce85498",
+      "rows": 33,
+      "run_id": "e7a3f8e2-f213-4b81-b286-31271a5e0f07",
+      "sha256": "75831e2202fa0d4ad3d8a9696507b730888167001aa2c01f0c7324293ce85498"
+    },
+    {
+      "hash_matches_receipt": true,
+      "path": "evidence/g0-2/azure-crash-raw-journals-2026-12-06/17714571-cb9f-413b-936c-9e5371df6c11-publish.jsonl",
+      "phase": "publish",
+      "receipt_sha256": "16cd588b2a5ad0d72fdbb0f390b8ab4e8609921dabe56e74c59353b9e49d5c7e",
+      "rows": 54,
+      "run_id": "17714571-cb9f-413b-936c-9e5371df6c11",
+      "sha256": "16cd588b2a5ad0d72fdbb0f390b8ab4e8609921dabe56e74c59353b9e49d5c7e"
+    },
+    {
+      "hash_matches_receipt": true,
+      "path": "evidence/g0-2/azure-crash-raw-journals-2026-12-06/17714571-cb9f-413b-936c-9e5371df6c11-recover.jsonl",
+      "phase": "recover",
+      "receipt_sha256": "f5dd7b8aa025f1e8ace3e408ae0e6e38d1640390e00e494d676f2509c3fff1cd",
+      "rows": 73,
+      "run_id": "17714571-cb9f-413b-936c-9e5371df6c11",
+      "sha256": "f5dd7b8aa025f1e8ace3e408ae0e6e38d1640390e00e494d676f2509c3fff1cd"
+    },
+    {
+      "hash_matches_receipt": true,
+      "path": "evidence/g0-2/azure-crash-raw-journals-2026-12-06/b4c1b985-cca5-4d46-be1d-cf9478f08291-publish.jsonl",
+      "phase": "publish",
+      "receipt_sha256": "559b435a319e6ab9de29d53fbc73a94aa7729a3a82fb09f0024f715be64530a9",
+      "rows": 58,
+      "run_id": "b4c1b985-cca5-4d46-be1d-cf9478f08291",
+      "sha256": "559b435a319e6ab9de29d53fbc73a94aa7729a3a82fb09f0024f715be64530a9"
+    },
+    {
+      "hash_matches_receipt": true,
+      "path": "evidence/g0-2/azure-crash-raw-journals-2026-12-06/b4c1b985-cca5-4d46-be1d-cf9478f08291-recover.jsonl",
+      "phase": "recover",
+      "receipt_sha256": "9122856d6f387a7e8dc3201709f034df65370b54fc3aee5ca36c899dda75c7cc",
+      "rows": 77,
+      "run_id": "b4c1b985-cca5-4d46-be1d-cf9478f08291",
+      "sha256": "9122856d6f387a7e8dc3201709f034df65370b54fc3aee5ca36c899dda75c7cc"
+    }
+  ],
+  "qualification_credit_awarded": false,
+  "runs": [
+    {
+      "case": "pure",
+      "crash_proof": {
+        "hash_matches_receipt": true,
+        "proof_hash_matches_receipt": true,
+        "publisher_journal_sha256_matches": true,
+        "ready_hash_matches_stdout": true,
+        "ready_marker_sha256": "3dfa3fb239f56c778a1e9b33eb31328349edd155a95806dac4378904e88527e5",
+        "receipt_sha256": "3aaa3e1b7770ca1cddb4b778c31bb327b6885bd2aea0055199356c66ecad7c58",
+        "run_id_matches": true,
+        "sha256": "3aaa3e1b7770ca1cddb4b778c31bb327b6885bd2aea0055199356c66ecad7c58",
+        "terminated_by_sigkill_9": true
+      },
+      "frozen_minimums": {
+        "publisher": {
+          "attempt_minimum_met": false,
+          "observed_attempts": 58,
+          "observed_request_body_bytes": 1330,
+          "request_body_minimum_met": true,
+          "required_attempts": 60,
+          "required_request_body_bytes": 1330
+        },
+        "recovery": {
+          "attempt_minimum_met": false,
+          "observed_attempts": 147,
+          "observed_request_body_bytes": 3668,
+          "request_body_minimum_met": true,
+          "required_attempts": 156,
+          "required_request_body_bytes": 3668
+        }
+      },
+      "original_qualification_status": "inconclusive_case_attempt_minimums_not_met",
+      "publisher": {
+        "all_dispatches_put": true,
+        "all_put_status_201": true,
+        "dispatch_outcome_ids_match": true,
+        "dispatches": 13,
+        "http_class_totals": {
+          "attempts": 58,
+          "status_2xx": 19,
+          "status_4xx": 39,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        },
+        "http_totals_match_receipt": true,
+        "journal_counts_match_receipt": true,
+        "journal_hash_matches_receipt": true,
+        "journal_sha256": "a217e69197497df984ebd1942707cf0451b4c91cb3184066f99ab192721f0e2c",
+        "no_5xx_transport_or_body_errors": true,
+        "outcome_statuses": {
+          "201": 13
+        },
+        "outcomes": 13,
+        "per_class_snapshots": [
+          {
+            "attempts": 32,
+            "class": "get",
+            "status_2xx": 1,
+            "status_4xx": 31,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 9,
+            "class": "head",
+            "status_2xx": 1,
+            "status_4xx": 8,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 4,
+            "class": "list",
+            "status_2xx": 4,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 13,
+            "class": "put",
+            "status_2xx": 13,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "delete",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "copy",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "block",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "blocklist",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "other",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          }
+        ],
+        "ready_precedes_sigkill": true,
+        "receipt_journal_sha256": "a217e69197497df984ebd1942707cf0451b4c91cb3184066f99ab192721f0e2c",
+        "receipt_stdout_sha256": "f34c06ad0b29c8e2051f8f3eda094c4edda025ad6f413dbddae7ed3b8ad8f0ef",
+        "snapshot": {
+          "class_count": 9,
+          "in_flight_zero": true,
+          "journal_report_matches_stdout": true,
+          "outcome_complete": true,
+          "quiescence_pass": true,
+          "sealed": true
+        },
+        "stdout_hash_matches_receipt": true,
+        "stdout_sha256": "f34c06ad0b29c8e2051f8f3eda094c4edda025ad6f413dbddae7ed3b8ad8f0ef"
+      },
+      "recovery": {
+        "all_dispatches_put": true,
+        "all_status_201": true,
+        "dispatch_outcome_ids_match": true,
+        "dispatches": 16,
+        "journal_counts_match_receipt": true,
+        "journal_hash_matches_receipt": true,
+        "journal_sha256": "75831e2202fa0d4ad3d8a9696507b730888167001aa2c01f0c7324293ce85498",
+        "no_5xx_transport_or_body_errors": true,
+        "outcome_statuses": {
+          "201": 16
+        },
+        "outcomes": 16,
+        "receipt_journal_sha256": "75831e2202fa0d4ad3d8a9696507b730888167001aa2c01f0c7324293ce85498",
+        "receipt_stdout_sha256": "7d3ab869e16b2462593c8561eae4bffd8b3d409ad86714619b7a5a534718be31",
+        "returncode": 0,
+        "state_assertion": "PURE-W1G-RECOVERED visible=3 progressed=4 retained=4",
+        "stdout_hash_matches_receipt": true,
+        "stdout_sha256": "7d3ab869e16b2462593c8561eae4bffd8b3d409ad86714619b7a5a534718be31"
+      },
+      "run_id": "e7a3f8e2-f213-4b81-b286-31271a5e0f07",
+      "source_commit": "323ec4ea0b1fad00146e2e196be55cde14bde2ed"
+    },
+    {
+      "case": "after-cas",
+      "crash_proof": {
+        "hash_matches_receipt": true,
+        "proof_hash_matches_receipt": true,
+        "publisher_journal_sha256_matches": true,
+        "ready_hash_matches_stdout": true,
+        "ready_marker_sha256": "3dfa3fb239f56c778a1e9b33eb31328349edd155a95806dac4378904e88527e5",
+        "receipt_sha256": "696b8e01e81060b52ec36e2a83748e114be051910ae1b9235ddee627e034365b",
+        "run_id_matches": true,
+        "sha256": "696b8e01e81060b52ec36e2a83748e114be051910ae1b9235ddee627e034365b",
+        "terminated_by_sigkill_9": true
+      },
+      "frozen_minimums": {
+        "publisher": {
+          "attempt_minimum_met": false,
+          "observed_attempts": 182,
+          "observed_request_body_bytes": 3349,
+          "request_body_minimum_met": true,
+          "required_attempts": 216,
+          "required_request_body_bytes": 3349
+        },
+        "recovery": {
+          "attempt_minimum_met": false,
+          "observed_attempts": 302,
+          "observed_request_body_bytes": 14840,
+          "request_body_minimum_met": true,
+          "required_attempts": 320,
+          "required_request_body_bytes": 14840
+        }
+      },
+      "original_qualification_status": "inconclusive_case_attempt_minimums_not_met",
+      "publisher": {
+        "all_dispatches_put": true,
+        "all_put_status_201": true,
+        "dispatch_outcome_ids_match": true,
+        "dispatches": 26,
+        "http_class_totals": {
+          "attempts": 182,
+          "status_2xx": 56,
+          "status_4xx": 126,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        },
+        "http_totals_match_receipt": true,
+        "journal_counts_match_receipt": true,
+        "journal_hash_matches_receipt": true,
+        "journal_sha256": "16cd588b2a5ad0d72fdbb0f390b8ab4e8609921dabe56e74c59353b9e49d5c7e",
+        "no_5xx_transport_or_body_errors": true,
+        "outcome_statuses": {
+          "201": 26
+        },
+        "outcomes": 26,
+        "per_class_snapshots": [
+          {
+            "attempts": 124,
+            "class": "get",
+            "status_2xx": 14,
+            "status_4xx": 110,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 18,
+            "class": "head",
+            "status_2xx": 2,
+            "status_4xx": 16,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 14,
+            "class": "list",
+            "status_2xx": 14,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 26,
+            "class": "put",
+            "status_2xx": 26,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "delete",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "copy",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "block",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "blocklist",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "other",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          }
+        ],
+        "ready_precedes_sigkill": true,
+        "receipt_journal_sha256": "16cd588b2a5ad0d72fdbb0f390b8ab4e8609921dabe56e74c59353b9e49d5c7e",
+        "receipt_stdout_sha256": "d4d9c896befe6e289b2670afd2b0d73e7f9136b1e985bbf368ad73e276599bf7",
+        "snapshot": {
+          "class_count": 9,
+          "in_flight_zero": true,
+          "journal_report_matches_stdout": true,
+          "outcome_complete": true,
+          "quiescence_pass": true,
+          "sealed": true
+        },
+        "stdout_hash_matches_receipt": true,
+        "stdout_sha256": "d4d9c896befe6e289b2670afd2b0d73e7f9136b1e985bbf368ad73e276599bf7"
+      },
+      "recovery": {
+        "all_dispatches_put": true,
+        "all_status_201": true,
+        "dispatch_outcome_ids_match": true,
+        "dispatches": 36,
+        "journal_counts_match_receipt": true,
+        "journal_hash_matches_receipt": true,
+        "journal_sha256": "f5dd7b8aa025f1e8ace3e408ae0e6e38d1640390e00e494d676f2509c3fff1cd",
+        "no_5xx_transport_or_body_errors": true,
+        "outcome_statuses": {
+          "201": 36
+        },
+        "outcomes": 36,
+        "receipt_journal_sha256": "f5dd7b8aa025f1e8ace3e408ae0e6e38d1640390e00e494d676f2509c3fff1cd",
+        "receipt_stdout_sha256": "b1648155eb4fa5ecdba5b525107ab936bb6f6cbe95c92904a43789df2f98a981",
+        "returncode": 0,
+        "state_assertion": "HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4",
+        "stdout_hash_matches_receipt": true,
+        "stdout_sha256": "b1648155eb4fa5ecdba5b525107ab936bb6f6cbe95c92904a43789df2f98a981"
+      },
+      "run_id": "17714571-cb9f-413b-936c-9e5371df6c11",
+      "source_commit": "323ec4ea0b1fad00146e2e196be55cde14bde2ed"
+    },
+    {
+      "case": "mid-apply",
+      "crash_proof": {
+        "hash_matches_receipt": true,
+        "proof_hash_matches_receipt": true,
+        "publisher_journal_sha256_matches": true,
+        "ready_hash_matches_stdout": true,
+        "ready_marker_sha256": "3dfa3fb239f56c778a1e9b33eb31328349edd155a95806dac4378904e88527e5",
+        "receipt_sha256": "1095b12317bac5d7d9d5e07a49188e34b8c7f98bd88f050826b1c65d8e6d19a7",
+        "run_id_matches": true,
+        "sha256": "1095b12317bac5d7d9d5e07a49188e34b8c7f98bd88f050826b1c65d8e6d19a7",
+        "terminated_by_sigkill_9": true
+      },
+      "frozen_minimums": {
+        "publisher": {
+          "attempt_minimum_met": false,
+          "observed_attempts": 187,
+          "observed_request_body_bytes": 3818,
+          "request_body_minimum_met": true,
+          "required_attempts": 220,
+          "required_request_body_bytes": 3818
+        },
+        "recovery": {
+          "attempt_minimum_met": false,
+          "observed_attempts": 314,
+          "observed_request_body_bytes": 16318,
+          "request_body_minimum_met": true,
+          "required_attempts": 332,
+          "required_request_body_bytes": 16318
+        }
+      },
+      "original_qualification_status": "inconclusive_case_attempt_minimums_not_met",
+      "publisher": {
+        "all_dispatches_put": true,
+        "all_put_status_201": true,
+        "dispatch_outcome_ids_match": true,
+        "dispatches": 28,
+        "http_class_totals": {
+          "attempts": 187,
+          "status_2xx": 58,
+          "status_4xx": 129,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        },
+        "http_totals_match_receipt": true,
+        "journal_counts_match_receipt": true,
+        "journal_hash_matches_receipt": true,
+        "journal_sha256": "559b435a319e6ab9de29d53fbc73a94aa7729a3a82fb09f0024f715be64530a9",
+        "no_5xx_transport_or_body_errors": true,
+        "outcome_statuses": {
+          "201": 28
+        },
+        "outcomes": 28,
+        "per_class_snapshots": [
+          {
+            "attempts": 127,
+            "class": "get",
+            "status_2xx": 14,
+            "status_4xx": 113,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 18,
+            "class": "head",
+            "status_2xx": 2,
+            "status_4xx": 16,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 14,
+            "class": "list",
+            "status_2xx": 14,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 28,
+            "class": "put",
+            "status_2xx": 28,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "delete",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "copy",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "block",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "blocklist",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          {
+            "attempts": 0,
+            "class": "other",
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          }
+        ],
+        "ready_precedes_sigkill": true,
+        "receipt_journal_sha256": "559b435a319e6ab9de29d53fbc73a94aa7729a3a82fb09f0024f715be64530a9",
+        "receipt_stdout_sha256": "57d594671e75995141a9aa787024750b6cd66f0c8f6094b72116eac4cf3dde5d",
+        "snapshot": {
+          "class_count": 9,
+          "in_flight_zero": true,
+          "journal_report_matches_stdout": true,
+          "outcome_complete": true,
+          "quiescence_pass": true,
+          "sealed": true
+        },
+        "stdout_hash_matches_receipt": true,
+        "stdout_sha256": "57d594671e75995141a9aa787024750b6cd66f0c8f6094b72116eac4cf3dde5d"
+      },
+      "recovery": {
+        "all_dispatches_put": true,
+        "all_status_201": true,
+        "dispatch_outcome_ids_match": true,
+        "dispatches": 38,
+        "journal_counts_match_receipt": true,
+        "journal_hash_matches_receipt": true,
+        "journal_sha256": "9122856d6f387a7e8dc3201709f034df65370b54fc3aee5ca36c899dda75c7cc",
+        "no_5xx_transport_or_body_errors": true,
+        "outcome_statuses": {
+          "201": 38
+        },
+        "outcomes": 38,
+        "receipt_journal_sha256": "9122856d6f387a7e8dc3201709f034df65370b54fc3aee5ca36c899dda75c7cc",
+        "receipt_stdout_sha256": "415058cdbb254365f6b4d7467b516639e6c575f25f80901ec33b420c436ec184",
+        "returncode": 0,
+        "state_assertion": "HYBRID-W1G-RECOVERED visible=3 progressed=4 retained=4",
+        "stdout_hash_matches_receipt": true,
+        "stdout_sha256": "415058cdbb254365f6b4d7467b516639e6c575f25f80901ec33b420c436ec184"
+      },
+      "run_id": "b4c1b985-cca5-4d46-be1d-cf9478f08291",
+      "source_commit": "323ec4ea0b1fad00146e2e196be55cde14bde2ed"
+    }
+  ],
+  "schema": "rockstream-azure-crash-semantic-audit-v1",
+  "semantic_audit_passed": true
+}

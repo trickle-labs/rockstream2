@@ -1130,11 +1130,17 @@ attempt minima while meeting their request-byte minima, so they remain
 inconclusive with no crash credit. The thresholds and outcomes are preserved;
 no case is rerun to clear them.
 
-Here, snapshot outcome=complete means collection completed after sealing and
-quiescence, with no incomplete/error response bodies or Blob Batch validation
-errors. It does not assert that attempt counts equal classified outcome counts,
-or that counters form a transactional snapshot. The frozen protocol preserves
-counter mismatches as observed evidence. Likewise, the history-run
+In the historical receipts produced before this change, snapshot
+`outcome=complete` meant collection completed after sealing and quiescence,
+with no incomplete/error response bodies or Blob Batch validation errors; it
+did not itself assert that attempts equaled classified outcome counts or that
+counters formed a transactional snapshot. The frozen protocol preserved any
+counter mismatch as evidence. This candidate additionally requires each
+request class's attempt count to equal its checked sum of 2xx, 4xx, 5xx, other
+status and transport outcomes before reporting `outcome=complete`. The
+separate offline audit of the three 2026-12-06 crash receipts confirms that
+their saved publisher counters do reconcile; it does not retroactively apply
+the new guard or award credit. Likewise, the history-run
 worker-observed-totals complete flag is only a cap check, not complete
 request-outcome accounting.
 
@@ -1680,3 +1686,60 @@ During the 30-second writable-idle sample, pure history made 96 requests and sta
 At the frozen transaction rate, worker requests/Batch parts proxy to USD $0.022368. The coordinator counted 160 Azure CLI data-command invocations; two independent post-run exact-prefix listings bring the known command count to 162 and the coarse proxy to USD $0.0018873. Gross egress estimated from observed response bytes is USD $0.00017723; the full frozen 384 MiB downstream allowance estimates to about USD $0.04 gross. The 63,783 known retained bytes estimate to USD $0.00000272 per 30-day month of storage at the captured Hot GZRS rate, excluding 12 unknown-size rows. Geo-replication transfer is a one-time write estimate, not a monthly storage charge: the request-body proxy is USD $0.00000162, while a separate retained-byte proxy is USD $0.00000128 and overlaps it, so the two transfer estimates are not additive. Actual billing was not queried. Campaign estimate moved from USD $18.50 to USD $19.25 including the USD $0.75 run reserve, below the USD $20 reforecast marker and USD $25 estimated limit. These figures are estimates/proxies, not a billing cap. The [sanitized receipt](azure-retention-response-cap-confirmation-2026-12-07.json) preserves per-class counters, phase journals, body diagnostics, inventory, cleanup and cost evidence.
 
 For the retention comparison, pure history is the simpler passing arm and showed fewer provider transactions, fewer request bytes, fewer known retained bytes and lower writable-idle request activity. This is not an overall G2 layout selection: the six frozen crash phases still miss their observed-attempt credit minima and receive no crash credit. The quota-admission floors and observed-attempt credit minima are distinct; the 512-attempt grants passed admission, while actual attempt counts remained below the frozen credit thresholds. The previously recorded crashes remain unchanged and are not rerun. The accepted-then-dropped/never-dispatched/eight-round metadata pass remains `9ed21721-3f38-40a7-8d46-461793d831bd`; c19's original statusless third-round root PUT remains unresolved, with no Azure commit result inferred. No single layout currently qualifies against the full #139 criteria, so the overall layout remains unselected and issue #139 remains open.
+
+### Offline semantic audit of preserved crash accounting (2026-12-07)
+
+The maintainer-authorized, separately identified audit in issue comment
+[#7473992819](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7473992819)
+reconciled the private stdout and mutation journals for
+`e7a3f8e2-f213-4b81-b286-31271a5e0f07`,
+`17714571-cb9f-413b-936c-9e5371df6c11`, and
+`b4c1b985-cca5-4d46-be1d-cf9478f08291` against the unchanged sanitized crash
+receipt. The hash-bound [audit sidecar](azure-crash-semantic-audit-2026-12-07.json)
+contains hashes, per-class counters and status assertions. The six terminal
+mutation journals are also preserved byte-for-byte in
+`azure-crash-raw-journals-2026-12-06/`; their schema contains hashed paths and
+request metadata but no URLs, payloads, credentials or SAS material. Original
+stdout and proof files remain private and are bound by their hashes. No Azure
+requests or writes were made for this review.
+
+For each publisher, the complete nine-class snapshot in stdout exactly
+matches its journaled snapshot, reports `sealed=true`, `in_flight=0` and
+quiescence pass, and precedes `READY`. The snapshot counters reconcile to the
+receipt. All 13, 26 and 28 publisher mutation dispatches have one terminal
+outcome, each an HTTP 201; the crash proof binds the publisher journal and
+READY marker and records SIGKILL (signal 9). The recovery journals likewise
+have paired terminal outcomes (16, 36 and 38), all HTTP 201, and the saved
+stdout hashes match the receipts. Each recovery asserted
+`visible=3 progressed=4 retained=4`. This closes the earlier uncertainty
+about whether the saved publisher receipt omitted terminal PUT outcomes and
+supports complete connector-level accounting for these runs.
+
+It does not change the qualification result. The six frozen observed-attempt
+minima remain missed (pure publish/recovery 58/60 and 147/156; after-CAS
+182/216 and 302/320; mid-apply 187/220 and 314/332). All original run records
+and `inconclusive_case_attempt_minimums_not_met` classifications remain
+unchanged, and no crash credit is granted. The case-specific Rust floors are
+minimum grant-admission budgets: tests reject one-below and accept exact
+per-case values, but do not predict or certify observed HTTP attempt counts.
+An independent code review found no deterministic derivation of the frozen
+observed counts from the semantic workload, so this audit does not treat a
+counter reconciliation as permission to lower those thresholds or rerun the
+same crash cases.
+
+| Case | Minimum admitted publisher grant (attempts / body bytes) | Minimum admitted recovery grant (attempts / body bytes) | Actual grant per phase |
+| --- | ---: | ---: | ---: |
+| Pure exact-parent | 60 / 1,330 | 156 / 3,668 | 512 attempts / 524,288 bytes |
+| Hybrid after-CAS | 216 / 3,349 | 320 / 14,840 | 512 attempts / 524,288 bytes |
+| Hybrid mid-apply | 220 / 3,818 | 332 / 16,318 | 512 attempts / 524,288 bytes |
+
+The current candidate also fails closed if a future publisher snapshot's
+attempt count does not equal the checked sum of status and transport outcomes
+for every request class. Its focused regression covers missing, duplicate and
+overflowed classifications. This code change is not retroactive evidence for
+the Azure runs above. The c19 third-freshness root PUT remains inconclusive:
+the receipt has one dispatched PUT without provider status, and the original
+transport class, exact dispatch timing, raw mutation journal and delegated-SAS
+expiry are unavailable. Neither deadline nor certificate lifetime establishes
+whether Azure committed it. The separate accepted-then-dropped run remains its
+own passing control and does not classify c19.
