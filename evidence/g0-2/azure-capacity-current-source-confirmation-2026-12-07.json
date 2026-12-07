@@ -338,6 +338,14 @@
   "schema_version": 1,
   "workload": {
     "cell_marker_attempt_difference_from_worker_total": 1,
+    "cell_marker_request_body_byte_difference_from_worker_total": 1,
+    "pre_cell_setup_probe": {
+      "method": "PUT",
+      "outcome_status": 201,
+      "path_sha256": "0b50ce781a74761c240004ac24312cd7e148730df404c700adefbb0bb725f602",
+      "request_body_bytes": 1,
+      "outside_cell_markers": true
+    },
     "cells": [
       {
         "control_get_successes": 41,
