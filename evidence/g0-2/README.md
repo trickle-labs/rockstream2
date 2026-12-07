@@ -63,3 +63,9 @@ including the complete 67,703-byte pure-history LIST body and a later
 independent Entra exact-prefix recheck that found zero current blobs. It does
 not change the earlier failed or inconclusive outcomes or qualify the overall
 layout while crash credit is outstanding.
+
+The preceding paragraph records the historical credit decision under the original criteria. The [2026-12-07 revised-method reassessment](azure-revised-methodology-assessment-2026-12-07.md)
+adds an offline evaluation under the correctness/workload/upper-bound method.
+It preserves every historical receipt and classification, selects pure
+SlateDB history for the narrow initial storage profile, and distinguishes that
+layout decision from full G2 public-path and P2.5 resource qualification.
