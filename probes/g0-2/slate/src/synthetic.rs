@@ -1128,31 +1128,61 @@ pub(crate) async fn open_bounded_writable_layout(
     store: Arc<dyn ObjectStore>,
     name: &str,
     hybrid: bool,
+    metrics: &HttpMetrics,
 ) -> Result<Db, Box<dyn Error>> {
-    let (root, _) = load_retention_root(&store, name).await?;
-    if hybrid {
-        root.validate_hybrid()?;
-    } else {
-        root.validate_history()?;
-    }
-    let db = open_profile_db(format!("{name}/index"), store, true).await?;
+    let layout = if hybrid { "hybrid" } else { "history" };
+    let diagnostic_layout = format!("writer-{layout}");
+    let started = Instant::now();
+    let (root, _) = retention_reopen_stage(metrics, started, &diagnostic_layout, "root-load", async {
+        Ok::<_, Box<dyn Error>>(load_retention_root(&store, name).await?)
+    })
+    .await?;
+    retention_reopen_stage(metrics, started, &diagnostic_layout, "root-validate", async {
+        if hybrid {
+            root.validate_hybrid()?;
+        } else {
+            root.validate_history()?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
+    let db = retention_reopen_stage(metrics, started, &diagnostic_layout, "writable-open", async {
+        Ok::<_, Box<dyn Error>>(open_profile_db(format!("{name}/index"), store, true).await?)
+    })
+    .await?;
     let options = ReadOptions::new()
         .with_cache_blocks(false)
         .with_max_concurrent_sources(1);
     if hybrid {
-        if db.get_with_options("value", &options).await?.as_deref() != Some(b"32".as_slice()) {
-            return Err("hybrid idle writer lost the latest committed cut".into());
+        for (stage, key) in [
+            ("hybrid-cut-value", "value"),
+            ("hybrid-cut-applied", "_meta/applied_cut"),
+        ] {
+            retention_reopen_stage(metrics, started, &diagnostic_layout, stage, async {
+                if db.get_with_options(key, &options).await?.as_deref()
+                    != Some(b"32".as_slice())
+                {
+                    return Err("hybrid idle writer lost the latest committed cut".into());
+                }
+                Ok::<_, Box<dyn Error>>(())
+            })
+            .await?;
         }
     } else {
         for cut in [24_u32, 29, 30, 31, 32] {
-            if db
-                .get_with_options(format!("cut/{cut}"), &options)
-                .await?
-                .as_deref()
-                != Some(cut.to_string().as_bytes())
-            {
-                return Err("history idle writer lost a retained cut".into());
-            }
+            let stage = format!("history-cut-{cut}");
+            retention_reopen_stage(metrics, started, &diagnostic_layout, &stage, async {
+                if db
+                    .get_with_options(format!("cut/{cut}"), &options)
+                    .await?
+                    .as_deref()
+                    != Some(cut.to_string().as_bytes())
+                {
+                    return Err("history idle writer lost a retained cut".into());
+                }
+                Ok::<_, Box<dyn Error>>(())
+            })
+            .await?;
         }
     }
     Ok(db)
@@ -2289,6 +2319,17 @@ mod tests {
         reopen_bounded_layout(store.clone(), history_name, false, &HttpMetrics::default())
             .await
             .unwrap();
+        open_bounded_writable_layout(
+            store.clone(),
+            history_name,
+            false,
+            &HttpMetrics::default(),
+        )
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
         let (history_objects, history_bytes) =
             measure_bounded_retained_bytes(store.clone(), history_name)
                 .await
@@ -2328,6 +2369,21 @@ mod tests {
         reopen_bounded_layout(store.clone(), hybrid_name, true, &HttpMetrics::default())
             .await
             .unwrap();
+        open_bounded_writable_layout(
+            store.clone(),
+            hybrid_name,
+            true,
+            &HttpMetrics::default(),
+        )
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+        let hybrid_admin = slatedb::admin::AdminBuilder::new(format!("{hybrid_name}/index"), store.clone())
+            .build();
+        let checkpoints_after_writer_reopen = hybrid_admin.list_checkpoints(None).await.unwrap();
+        assert_eq!(checkpoints_after_writer_reopen.len(), 2);
         let (hybrid_objects, hybrid_bytes) =
             measure_bounded_retained_bytes(store.clone(), hybrid_name)
                 .await

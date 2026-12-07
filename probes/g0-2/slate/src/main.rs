@@ -795,7 +795,13 @@ async fn run_synthetic_worker(
             after_reopen,
         )?;
         let before_writer_open = metrics.class_snapshot();
-        let writer = synthetic::open_bounded_writable_layout(store.clone(), name, hybrid).await?;
+        let writer = synthetic::open_bounded_writable_layout(
+            store.clone(),
+            name,
+            hybrid,
+            metrics,
+        )
+        .await?;
         let after_writer_open = metrics.class_snapshot();
         let (current_objects_before_idle, current_bytes_before_idle) =
             synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
