@@ -938,6 +938,7 @@ async fn persisted_plan_descriptor_matches_cold_recovery_and_rejects_incompatibl
         scope(),
         fence(1),
         durable_limits,
+        None,
     )
     .await
     .unwrap();
@@ -1059,6 +1060,7 @@ async fn seed_descriptorless_root(
         scope,
         fence,
         durable_limits,
+        None,
     )
     .await
     .unwrap();

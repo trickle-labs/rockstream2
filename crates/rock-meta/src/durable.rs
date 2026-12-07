@@ -67,6 +67,24 @@ pub struct RelationSchema {
     pub image: Schema,
 }
 
+pub fn relation_schemas_match(actual: &[RelationSchema], expected: &[RelationSchema]) -> bool {
+    actual.len() == expected.len() && actual.iter().all(|schema| expected.contains(schema))
+}
+
+fn validate_accepted_schemas(
+    accepted: &[AcceptedInput],
+    expected: Option<&[RelationSchema]>,
+) -> Result<(), DurableError> {
+    if expected.is_some_and(|expected| {
+        accepted
+            .iter()
+            .any(|input| !relation_schemas_match(&input.input.schemas, expected))
+    }) {
+        return Err(DurableError::IncompatiblePlan);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InputTransaction {
     pub identity: InputIdentity,
@@ -353,7 +371,7 @@ impl DurableAdmission {
         fence: Fence,
         limits: DurableLimits,
     ) -> Result<Self, DurableError> {
-        Self::open_with_replay(store, root_path, scope, fence, limits)
+        Self::open_with_replay(store, root_path, scope, fence, limits, None)
             .await
             .map(|(instance, _)| instance)
     }
@@ -366,6 +384,7 @@ impl DurableAdmission {
         scope: Scope,
         fence: Fence,
         limits: DurableLimits,
+        expected_schemas: Option<&[RelationSchema]>,
     ) -> Result<(Self, Vec<AcceptedInput>), DurableError> {
         validate_limits(limits)?;
         match Self::load(&store, &root_path, scope, limits).await {
@@ -375,6 +394,7 @@ impl DurableAdmission {
                 {
                     return Err(DurableError::Fenced);
                 }
+                validate_accepted_schemas(&accepted, expected_schemas)?;
                 let mut instance = Self {
                     store,
                     root_path,
@@ -420,6 +440,7 @@ impl DurableAdmission {
                     Err(DurableError::Storage(object_store::Error::AlreadyExists { .. }))
                     | Err(DurableError::Storage(object_store::Error::Precondition { .. })) => {
                         let accepted = instance.refresh_with_replay().await?;
+                        validate_accepted_schemas(&accepted, expected_schemas)?;
                         if fence.owner_generation <= instance.manifest.fence.owner_generation
                             || !fence_at_least(fence, instance.manifest.fence)
                         {
@@ -432,14 +453,16 @@ impl DurableAdmission {
                     }
                     Err(error) => {
                         // A failed create response may follow a successful root creation.
-                        if let Ok(accepted) = instance.refresh_with_replay().await
-                            && fence.owner_generation > instance.manifest.fence.owner_generation
-                            && fence_at_least(fence, instance.manifest.fence)
-                        {
-                            if instance.manifest.fence != fence {
-                                instance.advance_fence(fence).await?;
+                        if let Ok(accepted) = instance.refresh_with_replay().await {
+                            validate_accepted_schemas(&accepted, expected_schemas)?;
+                            if fence.owner_generation > instance.manifest.fence.owner_generation
+                                && fence_at_least(fence, instance.manifest.fence)
+                            {
+                                if instance.manifest.fence != fence {
+                                    instance.advance_fence(fence).await?;
+                                }
+                                return Ok((instance, accepted));
                             }
-                            return Ok((instance, accepted));
                         }
                         Err(error)
                     }
@@ -3355,6 +3378,7 @@ mod codec_tests {
                 ..fence()
             },
             limits,
+            None,
         )
         .await
         .unwrap();
@@ -3380,6 +3404,7 @@ mod codec_tests {
                 ..fence()
             },
             limits,
+            None,
         )
         .await
         .unwrap();
@@ -3713,6 +3738,7 @@ mod codec_tests {
                     ..fence()
                 },
                 limits,
+                None,
             )
             .await
             .unwrap();

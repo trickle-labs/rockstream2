@@ -9,7 +9,7 @@ use rock_meta::{
     DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence, InputIdentity,
     InputTransaction, Outcome, PayloadDigest, Publication, RelationSchema, ResultRecord,
     ResultSnapshot, Scope, decode_result_record, encode_result_delta, encode_result_snapshot,
-    publication_id, snapshot_key,
+    publication_id, relation_schemas_match, snapshot_key,
 };
 use sha2::{Digest, Sha256};
 use slatedb::{CloseReason, Db, Error as SlateError, ErrorKind, Settings, WriteBatch};
@@ -164,11 +164,13 @@ impl<'plan> DurableJoinCount<'plan> {
             scope,
             fence,
             durable_limits,
+            Some(&input_schemas),
         )
-        .await?;
-        for replay in &accepted {
-            validate_input_schemas(&replay.input, &input_schemas, sources)?;
-        }
+        .await
+        .map_err(|error| match error {
+            DurableError::IncompatiblePlan => RuntimeError::IncompatiblePlan,
+            error => RuntimeError::Metadata(Box::new(error)),
+        })?;
         admission
             .bind_plan_descriptor(
                 plan_descriptor,
@@ -1066,7 +1068,9 @@ fn source_changes(
     sources: (RelationId, RelationId),
     max_input_rows: usize,
 ) -> Result<(WeightedRows, WeightedRows), RuntimeError> {
-    validate_input_schemas(input, input_schemas, sources)?;
+    if sources.0 == sources.1 || !relation_schemas_match(&input.schemas, input_schemas) {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
     let mut left_count = 0usize;
     let mut right_count = 0usize;
     for change in &input.changes {
@@ -1116,23 +1120,6 @@ fn source_changes(
         }
     }
     Ok((left, right))
-}
-
-fn validate_input_schemas(
-    input: &InputTransaction,
-    input_schemas: &[RelationSchema; 2],
-    sources: (RelationId, RelationId),
-) -> Result<(), RuntimeError> {
-    if sources.0 == sources.1
-        || input.schemas.len() != input_schemas.len()
-        || input
-            .schemas
-            .iter()
-            .any(|schema| !input_schemas.contains(schema))
-    {
-        return Err(RuntimeError::IncompatiblePlan);
-    }
-    Ok(())
 }
 
 struct PlanHasher {
