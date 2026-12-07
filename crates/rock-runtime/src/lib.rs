@@ -166,6 +166,9 @@ impl<'plan> DurableJoinCount<'plan> {
             durable_limits,
         )
         .await?;
+        for replay in &accepted {
+            validate_input_schemas(&replay.input, &input_schemas, sources)?;
+        }
         admission
             .bind_plan_descriptor(
                 plan_descriptor,
@@ -1063,15 +1066,7 @@ fn source_changes(
     sources: (RelationId, RelationId),
     max_input_rows: usize,
 ) -> Result<(WeightedRows, WeightedRows), RuntimeError> {
-    if sources.0 == sources.1
-        || input.schemas.len() != input_schemas.len()
-        || input
-            .schemas
-            .iter()
-            .any(|schema| !input_schemas.contains(schema))
-    {
-        return Err(RuntimeError::IncompatiblePlan);
-    }
+    validate_input_schemas(input, input_schemas, sources)?;
     let mut left_count = 0usize;
     let mut right_count = 0usize;
     for change in &input.changes {
@@ -1121,6 +1116,23 @@ fn source_changes(
         }
     }
     Ok((left, right))
+}
+
+fn validate_input_schemas(
+    input: &InputTransaction,
+    input_schemas: &[RelationSchema; 2],
+    sources: (RelationId, RelationId),
+) -> Result<(), RuntimeError> {
+    if sources.0 == sources.1
+        || input.schemas.len() != input_schemas.len()
+        || input
+            .schemas
+            .iter()
+            .any(|schema| !input_schemas.contains(schema))
+    {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
+    Ok(())
 }
 
 struct PlanHasher {

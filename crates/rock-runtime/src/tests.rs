@@ -980,6 +980,156 @@ async fn persisted_plan_descriptor_matches_cold_recovery_and_rejects_incompatibl
     ));
 }
 
+#[tokio::test]
+async fn wrong_legacy_catalog_does_not_bind_descriptor_before_replay() {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let root_path = object_store::path::Path::from("metadata/root");
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let cut = fixture(fence(1), &schemas).remove(0);
+    seed_descriptorless_root(store.clone(), &plan, cut.input.clone()).await;
+
+    let mut wrong_schemas = schemas.clone();
+    wrong_schemas[0].version += 1;
+    wrong_schemas[0].key =
+        Schema::new(vec![field(2, "region", LogicalType::BinaryUtf8V1)]).unwrap();
+    assert!(matches!(
+        DurableJoinCount::open(
+            store.clone(),
+            root_path.clone(),
+            scope(),
+            fence(2),
+            durable_limits,
+            limits,
+            wrong_schemas,
+            &plan,
+        )
+        .await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+    assert_eq!(
+        DurableAdmission::read_plan_descriptor(
+            store.clone(),
+            root_path.clone(),
+            scope(),
+            durable_limits,
+        )
+        .await
+        .unwrap(),
+        None
+    );
+
+    let recovered = DurableJoinCount::open(
+        store.clone(),
+        root_path,
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().published_upper, Epoch(1));
+    let expected_descriptor =
+        plan_descriptor(&plan, &schemas, limits.max_plan_descriptor_bytes).unwrap();
+    assert_eq!(
+        recovered.admission.plan_descriptor(),
+        Some(expected_descriptor.as_slice())
+    );
+    assert_eq!(
+        observed(&recovered.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
+        expected(&cut.customers, &cut.orders)
+    );
+}
+
+async fn seed_descriptorless_root(
+    store: Arc<dyn ObjectStore>,
+    plan: &Plan,
+    input: InputTransaction,
+) {
+    let (durable_limits, limits) = runtime_limits();
+    let root_path = object_store::path::Path::from("metadata/root");
+    let scope = scope();
+    let fence = fence(1);
+    let (mut admission, replay) = DurableAdmission::open_with_replay(
+        store.clone(),
+        root_path.clone(),
+        scope,
+        fence,
+        durable_limits,
+    )
+    .await
+    .unwrap();
+    assert!(replay.is_empty());
+    admission
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let (db, slate_epoch) = open_fenced_db(
+        slate_db_path(scope, &root_path),
+        store,
+        admission.slate_epoch(),
+        durable_limits.max_attempts,
+        limits.max_snapshot_bytes,
+    )
+    .await
+    .unwrap();
+    admission
+        .record_slate_epoch(fence.owner_generation, slate_epoch)
+        .await
+        .unwrap();
+
+    let bytes = encode_result_snapshot(plan.schema(), &[], limits.max_snapshot_bytes).unwrap();
+    let plan_fingerprint = plan_digest(plan, limits.max_plan_descriptor_bytes).unwrap();
+    let schema_digest = Sha256::digest(&bytes).into();
+    let snapshot_digest = Sha256::digest(&bytes).into();
+    let publication = Publication {
+        id: publication_id(
+            scope,
+            fence.owner_generation,
+            Epoch(0),
+            None,
+            plan_fingerprint,
+            schema_digest,
+            snapshot_digest,
+        ),
+        parent: None,
+        upper: Epoch(0),
+        owner_generation: fence.owner_generation,
+        staging_owner_generation: fence.owner_generation,
+        plan_revision: 1,
+        plan_digest: plan_fingerprint,
+        schema_revision: 1,
+        schema_digest,
+        snapshot_key: snapshot_key(
+            scope,
+            fence.owner_generation,
+            Epoch(0),
+            plan_fingerprint,
+            schema_digest,
+            snapshot_digest,
+        ),
+        snapshot_bytes: bytes.len(),
+        snapshot_digest,
+    };
+    let (reserved_key, _) = admission.reserve_publication(&publication).await.unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put(reserved_key.as_str(), bytes.as_slice());
+    db.write(batch)
+        .await
+        .unwrap()
+        .await_durable()
+        .await
+        .unwrap();
+    admission.publish_cut(&db, None, publication).await.unwrap();
+    assert_eq!(
+        admission.accept(input).await.unwrap(),
+        Outcome::Accepted { position: Epoch(0) }
+    );
+}
+
 #[cfg(unix)]
 fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
     let mut child = ChildGuard(
