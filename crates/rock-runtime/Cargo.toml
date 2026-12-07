@@ -16,6 +16,7 @@ slatedb = { version = "=0.18.1", default-features = false }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
+allocation-counter = "=0.8.1"
 async-trait = "0.1"
 futures-util = "0.3"
 object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }

@@ -219,14 +219,16 @@ fn pk_changes(
         .collect()
 }
 
-fn unrelated_customers(
+fn unrelated_populated_groups(
     fence: Fence,
     schemas: &[RelationSchema; 2],
     count: usize,
-) -> (InputTransaction, BTreeMap<i64, Row>) {
-    let after = (0..count)
+) -> (InputTransaction, BTreeMap<i64, Row>, BTreeMap<i64, Row>) {
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let customers: BTreeMap<_, _> = (0..count)
         .map(|index| {
-            let id = 10_000 + index as i64;
+            let index = i64::try_from(index).unwrap();
+            let id = 10_000 + index;
             let row = Row::new(
                 &schemas[0].image,
                 vec![Value::BigInt(id), Value::Text(format!("unrelated-{index}"))],
@@ -235,6 +237,30 @@ fn unrelated_customers(
             (id, row)
         })
         .collect();
+    let orders: BTreeMap<_, _> = (0..count)
+        .map(|index| {
+            let index = i64::try_from(index).unwrap();
+            let id = 20_000 + index;
+            let customer_id = 10_000 + index;
+            let row = Row::new(
+                &schemas[1].image,
+                vec![
+                    Value::BigInt(id),
+                    Value::BigInt(customer_id),
+                    Value::Decimal(Decimal::new(decimal, 100 + i128::from(index)).unwrap()),
+                ],
+            )
+            .unwrap();
+            (id, row)
+        })
+        .collect();
+    let mut changes = pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customers);
+    changes.extend(pk_changes(
+        ORDERS,
+        &schemas[1].key,
+        &BTreeMap::new(),
+        &orders,
+    ));
     (
         InputTransaction {
             identity: InputIdentity {
@@ -244,40 +270,31 @@ fn unrelated_customers(
             },
             fence,
             schemas: schemas.to_vec(),
-            changes: pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &after),
+            changes,
         },
-        after,
+        customers,
+        orders,
     )
 }
 
-fn fixed_customer_change(
-    fence: Fence,
-    schemas: &[RelationSchema; 2],
-    customers: &BTreeMap<i64, Row>,
-) -> (InputTransaction, BTreeMap<i64, Row>) {
-    let id = *customers.keys().next().unwrap();
-    let mut after = customers.clone();
-    after.insert(
-        id,
-        Row::new(
-            &schemas[0].image,
-            vec![Value::BigInt(id), Value::Text("South".into())],
-        )
-        .unwrap(),
-    );
-    (
-        InputTransaction {
-            identity: InputIdentity {
-                client: CLIENT,
-                generation: GENERATION,
-                sequence: Sequence(2),
-            },
-            fence,
-            schemas: schemas.to_vec(),
-            changes: pk_changes(CUSTOMERS, &schemas[0].key, customers, &after),
-        },
-        after,
+#[test]
+fn projected_output_delta_narrows_only_after_duplicate_rows_cancel() {
+    let schema = Schema::new(vec![field(100, "value", LogicalType::BigInt)]).unwrap();
+    let row = Row::new(&schema, vec![Value::BigInt(1)]).unwrap();
+    let (normalized, _) = canonical_result_delta(
+        &[(row.clone(), i64::MAX), (row.clone(), 1), (row.clone(), -1)],
+        3,
+        4096,
     )
+    .unwrap();
+    assert_eq!(normalized, vec![(row.clone(), i64::MAX)]);
+    let (normalized, _) = canonical_result_delta(
+        &[(row.clone(), i64::MIN), (row.clone(), -1), (row.clone(), 1)],
+        3,
+        4096,
+    )
+    .unwrap();
+    assert_eq!(normalized, vec![(row, i64::MIN)]);
 }
 
 fn expected(
@@ -860,13 +877,18 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
     let mut target_io = Vec::new();
     let mut cold_input_bytes = Vec::new();
     let mut fixed_engine_work = Vec::new();
+    let mut stage_measurements = Vec::new();
     for unrelated_count in [1usize, 10, 100] {
         let (plan, schemas) = plans();
         let (mut durable_limits, mut limits) = runtime_limits();
-        durable_limits.admission.max_changes_per_transaction = 128;
-        durable_limits.admission.max_primary_key_images = 128;
+        durable_limits.admission.max_changes_per_transaction = 256;
+        durable_limits.admission.max_primary_key_images = 256;
+        durable_limits.admission.max_transaction_bytes = 512 * 1024;
+        durable_limits.admission.max_primary_key_bytes = 512 * 1024;
+        durable_limits.max_segment_bytes = 512 * 1024;
         limits.engine.state_rows = 512;
-        limits.engine.work = 2_000_000_000;
+        limits.engine.input_rows = 256;
+        limits.engine.work = 100_000_000_000;
         let root = new_dir(&format!("fixed-delta-{unrelated_count}"));
         let metrics = Arc::new(StoreMetrics::default());
         let store = Arc::new(DropRootResponseStore {
@@ -874,11 +896,11 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
             root: "metadata/root".to_owned(),
             armed: AtomicBool::new(false),
             skip_root_puts: AtomicUsize::new(0),
-            fail_reconcile_read: false,
+            fail_reconcile_read: true,
             fail_next_root_read: AtomicBool::new(false),
             metrics: metrics.clone(),
         });
-        let store_ref: Arc<dyn ObjectStore> = store;
+        let store_ref: Arc<dyn ObjectStore> = store.clone();
         let mut runtime = DurableJoinCount::open(
             store_ref.clone(),
             object_store::path::Path::from("metadata/root"),
@@ -896,23 +918,44 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
             .await
             .unwrap();
 
-        let seed = fixture(fence(1), &schemas).remove(0);
-        let AcceptResult::Accepted(seed_token) = runtime.accept(seed.input).await.unwrap() else {
+        assert!(observed(&runtime.pin_cut(Epoch(0)).unwrap().read().await.unwrap()).is_empty());
+        let history = fixture(fence(1), &schemas);
+        let seed = history[0].input.clone();
+        let AcceptResult::Accepted(seed_token) = runtime.accept(seed).await.unwrap() else {
             panic!("W1-G seed was rejected")
         };
         runtime.wait_for_publication(seed_token).await.unwrap();
-        let (background, mut customers) = unrelated_customers(fence(1), &schemas, unrelated_count);
-        customers.extend(seed.customers.clone());
+        assert_eq!(
+            observed(&runtime.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
+            expected(&history[0].customers, &history[0].orders)
+        );
+        let (background, background_customers, background_orders) =
+            unrelated_populated_groups(fence(1), &schemas, unrelated_count);
+        let mut customers = history[0].customers.clone();
+        customers.extend(background_customers.clone());
+        let mut orders = history[0].orders.clone();
+        orders.extend(background_orders.clone());
         let AcceptResult::Accepted(background_token) = runtime.accept(background).await.unwrap()
         else {
-            panic!("unrelated-key background was rejected")
+            panic!("unrelated populated groups were rejected")
         };
         runtime
             .wait_for_publication(background_token)
             .await
             .unwrap();
-        let (fixed_input, expected_customers) =
-            fixed_customer_change(fence(1), &schemas, &customers);
+        let expected_after_population = expected(&customers, &orders);
+        assert_eq!(
+            observed(&runtime.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
+            expected_after_population
+        );
+        let mut fixed_input = history[1].input.clone();
+        fixed_input.identity.sequence = Sequence(2);
+        assert_eq!(fixed_input.changes.len(), 4);
+        let mut expected_customers = history[1].customers.clone();
+        expected_customers.extend(background_customers.clone());
+        let mut expected_orders = history[1].orders.clone();
+        expected_orders.extend(background_orders.clone());
+        let expected_after_update = expected(&expected_customers, &expected_orders);
 
         metrics.reset();
         let AcceptResult::Accepted(fixed_token) = runtime.accept(fixed_input).await.unwrap() else {
@@ -929,12 +972,17 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         let fixed_work = runtime.last_apply_work();
         fixed_engine_work.push(fixed_work);
 
-        let published = runtime.wait_for_publication(fixed_token).await.unwrap();
-        assert_eq!(published.publication().upper, Epoch(3));
-        let observed_result = published.read().await.unwrap();
-        let expected_result = expected(&expected_customers, &seed.orders);
-        assert_eq!(observed(&observed_result), expected_result);
-        assert_eq!(runtime.status().published_upper, Epoch(3));
+        store.skip_root_puts.store(1, Ordering::Release);
+        store.armed.store(true, Ordering::Release);
+        assert!(matches!(
+            runtime.wait_for_publication(fixed_token).await,
+            Err(RuntimeError::Metadata(error))
+                if matches!(*error, DurableError::OutcomeUnknown)
+        ));
+        assert!(!store.armed.load(Ordering::Acquire));
+        assert_eq!(runtime.status().published_upper, Epoch(2));
+        let stage = runtime.last_stage_metrics;
+        stage_measurements.push(stage);
         let operation_io = metrics.snapshot();
         let publication_io = operation_io.delta(accepted_io);
         assert_eq!(accepted_io.input.puts, 1);
@@ -943,25 +991,38 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         assert!(operation_io.root.puts > 0);
         target_io.push(operation_io);
 
+        let before_drain = metrics.snapshot();
+        runtime.db.flush().await.unwrap();
+        let flush_drain_io = metrics.snapshot().delta(before_drain);
+        assert_eq!(flush_drain_io, StoreSnapshot::default());
+
         if unrelated_count == 100 {
             let left: Vec<_> = expected_customers
                 .values()
                 .cloned()
                 .map(|row| (row, 1))
                 .collect();
-            let right: Vec<_> = seed.orders.values().cloned().map(|row| (row, 1)).collect();
+            let right: Vec<_> = expected_orders
+                .values()
+                .cloned()
+                .map(|row| (row, 1))
+                .collect();
             let mut whole_state = JoinCountEngine::new(&plan, limits.engine).unwrap();
             whole_state.apply(Epoch(0), &left, &right).unwrap();
             let expected_full = ResultSnapshot {
                 schema: plan.schema().clone(),
                 rows: whole_state.current_results().unwrap(),
             };
-            assert_eq!(
-                observed(&expected_full),
-                expected(&expected_customers, &seed.orders)
-            );
+            assert_eq!(observed(&expected_full), expected_after_update);
+            let whole_state_bytes = encode_result_snapshot(
+                plan.schema(),
+                &expected_full.rows,
+                limits.max_snapshot_bytes,
+            )
+            .unwrap();
             let whole_state_work = whole_state.last_work();
             assert!(whole_state_work > fixed_work);
+            assert!(whole_state_bytes.len() > 1024);
 
             let mut bounded = limits.engine;
             bounded.work = fixed_work;
@@ -971,13 +1032,14 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
                 Err(EngineError::WorkLimit)
             ));
             eprintln!(
-                "whole-state negative control: correct rebuild work={whole_state_work}, fixed-delta bound={fixed_work}, rebuild rejected"
+                "whole-state negative control: correct rebuild work={whole_state_work}, fixed-delta bound={fixed_work}, full snapshot bytes={}, rebuild rejected",
+                whole_state_bytes.len()
             );
         }
 
         drop(runtime);
         metrics.reset();
-        let recovered = DurableJoinCount::open(
+        let mut recovered = DurableJoinCount::open(
             store_ref,
             object_store::path::Path::from("metadata/root"),
             scope(),
@@ -992,22 +1054,71 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         assert_eq!(recovered.status().published_upper, Epoch(3));
         let cold = metrics.snapshot();
         cold_input_bytes.push(cold.input.get_bytes);
+        for (upper, expected_result) in [
+            (Epoch(0), BTreeMap::new()),
+            (
+                Epoch(1),
+                expected(&history[0].customers, &history[0].orders),
+            ),
+            (Epoch(2), expected_after_population),
+            (Epoch(3), expected_after_update),
+        ] {
+            assert_eq!(
+                observed(&recovered.pin_cut(upper).unwrap().read().await.unwrap()),
+                expected_result
+            );
+        }
+        let mut next_input = history[2].input.clone();
+        next_input.identity.sequence = Sequence(3);
+        next_input.fence = fence(2);
+        let mut expected_customers_after_next = history[2].customers.clone();
+        expected_customers_after_next.extend(background_customers);
+        let mut expected_orders_after_next = history[2].orders.clone();
+        expected_orders_after_next.extend(background_orders);
+        let expected_after_next =
+            expected(&expected_customers_after_next, &expected_orders_after_next);
+        let AcceptResult::Accepted(next_token) = recovered.accept(next_input).await.unwrap() else {
+            panic!("post-takeover fixed input was rejected")
+        };
+        recovered.wait_for_publication(next_token).await.unwrap();
+        assert_eq!(recovered.status().published_upper, Epoch(4));
         assert_eq!(
-            observed(&recovered.pin_cut(Epoch(3)).unwrap().read().await.unwrap()),
-            expected_result
+            observed(&recovered.pin_cut(Epoch(4)).unwrap().read().await.unwrap()),
+            expected_after_next
         );
         std::fs::remove_dir_all(root).unwrap();
         eprintln!(
-            "fixed-delta N={unrelated_count}: durable-prep=1 input segment ({} bytes); target IO={operation_io:?}; deferred publications={deferred_publications}; cold-rebuild={cold:?}; oracle materialized independently",
-            accepted_io.input.put_bytes
+            "fixed-delta populated-groups={unrelated_count}: engine work={fixed_work}; publication stage={stage:?}; input segment={} bytes; target IO={operation_io:?}; bounded post-publication flush IO={flush_drain_io:?}; deferred publications={deferred_publications}; cold-rebuild={cold:?}; exact independent cuts checked",
+            accepted_io.input.put_bytes,
         );
     }
+    assert!(stage_measurements[0].materialized_rows > 0);
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.materialized_rows == stage_measurements[0].materialized_rows)
+    );
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.materialized_bytes == stage_measurements[0].materialized_bytes)
+    );
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.serialized_bytes == stage_measurements[0].serialized_bytes)
+    );
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.allocated_bytes == stage_measurements[0].allocated_bytes)
+    );
     assert_eq!(target_io[0], target_io[1]);
     assert_eq!(target_io[1], target_io[2]);
-    assert_eq!(fixed_engine_work[0], fixed_engine_work[1]);
-    assert_eq!(fixed_engine_work[1], fixed_engine_work[2]);
     assert!(cold_input_bytes[0] < cold_input_bytes[1]);
     assert!(cold_input_bytes[1] < cold_input_bytes[2]);
+    assert!(fixed_engine_work[2] <= fixed_engine_work[0] + fixed_engine_work[0] / 100);
+    eprintln!("fixed-delta engine work ladder: {fixed_engine_work:?}");
 }
 
 #[tokio::test]

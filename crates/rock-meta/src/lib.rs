@@ -8,8 +8,10 @@ mod durable;
 
 pub use durable::{
     AcceptedInput, DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence,
-    InputIdentity, InputTransaction, Publication, PublicationId, RelationSchema, ResultSnapshot,
-    Scope, decode_result_snapshot, encode_result_snapshot, publication_id, snapshot_key,
+    InputIdentity, InputTransaction, Publication, PublicationId, RelationSchema, ResultDelta,
+    ResultRecord, ResultSnapshot, Scope, decode_result_delta, decode_result_record,
+    decode_result_snapshot, encode_result_delta, encode_result_snapshot, publication_id,
+    snapshot_key,
 };
 
 use rock_core::{Epoch, RelationId, Row};

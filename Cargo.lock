@@ -1417,6 +1417,7 @@ dependencies = [
 name = "rock-runtime"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "async-trait",
  "futures-util",
  "object_store",
