@@ -135,8 +135,17 @@ async fn read_cut(
         .split_once(':')
         .ok_or("invalid history root")?;
     let upper: usize = upper.parse()?;
+    if upper == 0 {
+        if !attempts.is_empty() {
+            return Err("invalid history root".into());
+        }
+        if cut == 0 {
+            return Ok(Rows::new());
+        }
+        return Err(UnretainedHistoryCut.into());
+    }
     let attempts: Vec<_> = attempts.split(',').collect();
-    if upper == 0 || upper > 4 || attempts.len() != upper {
+    if upper > 4 || attempts.len() != upper {
         return Err("invalid history root".into());
     }
     if cut == 0 || cut > upper {
@@ -332,6 +341,31 @@ async fn read_hybrid_cut(
 }
 
 #[tokio::test]
+async fn initial_empty_cut_is_visible_only_from_the_empty_root() -> Result<(), Box<dyn Error>> {
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let version = publish_pure_history(store.as_ref(), &[], None).await?;
+    let db = Db::open("pure-history/index", store.clone()).await?;
+
+    assert!(read_cut(&db, &store, 0).await?.is_empty());
+
+    let expected = fixture()?;
+    stage(&db, PURE_ATTEMPTS[0], &expected[&1]).await?;
+    publish_pure_history(
+        store.as_ref(),
+        &PURE_ATTEMPTS[..1],
+        Some(version),
+    )
+    .await?;
+    assert_eq!(read_cut(&db, &store, 1).await?, expected[&1]);
+    assert!(read_cut(&db, &store, 0)
+        .await
+        .unwrap_err()
+        .is::<UnretainedHistoryCut>());
+    db.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn unpublished_cut_is_distinct_from_root_failures() -> Result<(), Box<dyn Error>> {
     let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let db = Db::open("pure-history/index", store.clone()).await?;
@@ -343,6 +377,12 @@ async fn unpublished_cut_is_distinct_from_root_failures() -> Result<(), Box<dyn 
     let path = Path::from("pure-history/root");
     store.put(&path, "2:attempt-1".into()).await?;
     assert!(!read_cut(&db, &store, 3)
+        .await
+        .unwrap_err()
+        .is::<UnretainedHistoryCut>());
+
+    store.put(&path, "0:poison".into()).await?;
+    assert!(!read_cut(&db, &store, 0)
         .await
         .unwrap_err()
         .is::<UnretainedHistoryCut>());
