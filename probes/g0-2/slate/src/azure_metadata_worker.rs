@@ -157,7 +157,8 @@ struct CrashQuotaFloor {
     body_bytes: u64,
 }
 
-// Values are derived from the preserved SlateDB 0.18.1 receipts in
+// These are minimum grant-admission budgets, not target or observed attempt
+// counts. They are derived from the preserved SlateDB 0.18.1 receipts in
 // evidence/g0-2/azure-crash-receipts-2026-12-05.json. The pure publisher
 // snapshot includes two attempts without classified outcomes; they are counted
 // as dispatched attempts without inferring their result.

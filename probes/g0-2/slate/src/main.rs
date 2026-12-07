@@ -64,7 +64,14 @@ fn crash_snapshot_complete(
     quiescence_passed
         && in_flight == 0
         && snapshots.iter().all(|row| {
-            row.response_body_errors == 0
+            let classified_attempts = row
+                .responses_2xx
+                .checked_add(row.responses_4xx)
+                .and_then(|count| count.checked_add(row.responses_5xx))
+                .and_then(|count| count.checked_add(row.responses_other))
+                .and_then(|count| count.checked_add(row.transport_errors));
+            classified_attempts == Some(row.attempts)
+                && row.response_body_errors == 0
                 && row.response_body_incomplete == 0
                 && row.blob_batch_response_validation_errors == 0
         })
@@ -1673,7 +1680,7 @@ mod tests {
     }
 
     #[test]
-    fn crash_snapshot_preserves_unclassified_attempts() {
+    fn crash_snapshot_rejects_unclassified_attempts() {
         let mut snapshots =
             [super::http_metrics::ClassSnapshot::default(); super::http_metrics::CLASS_NAMES.len()];
         assert!(super::crash_snapshot_complete(true, 0, &snapshots));
@@ -1682,12 +1689,23 @@ mod tests {
             "CRASH-PUBLISH-SNAPSHOT outcome=complete scope=connector_dispatch sealed=true in_flight=0 quiescence=pass classes=9\n"
         ));
         snapshots[0].attempts = 1;
-        assert!(super::crash_snapshot_complete(true, 0, &snapshots));
-        let report = super::format_crash_publish_snapshot(true, true, 0, snapshots);
+        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
+        let report = super::format_crash_publish_snapshot(false, true, 0, snapshots);
+        assert!(report.starts_with(
+            "CRASH-PUBLISH-SNAPSHOT outcome=incomplete scope=connector_dispatch sealed=true in_flight=0 quiescence=pass classes=9\n"
+        ));
         assert!(report.contains("HTTP_CLASS class=get attempts=1"));
         assert!(report.contains("status_2xx=0"));
         snapshots[0].responses_2xx = 1;
         assert!(super::crash_snapshot_complete(true, 0, &snapshots));
+        snapshots[0].transport_errors = 1;
+        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
+        snapshots[0].transport_errors = 0;
+        snapshots[0].responses_2xx = 0;
+        snapshots[0].transport_errors = 1;
+        assert!(super::crash_snapshot_complete(true, 0, &snapshots));
+        snapshots[0].transport_errors = 0;
+        snapshots[0].responses_2xx = 1;
         snapshots[0].response_body_errors = 1;
         assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
         snapshots[0].response_body_errors = 0;
@@ -1697,6 +1715,11 @@ mod tests {
         snapshots[8].blob_batch_response_validation_errors = 1;
         assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
         assert!(!super::crash_snapshot_complete(false, 0, &snapshots));
+        snapshots[8].blob_batch_response_validation_errors = 0;
+        snapshots[0].responses_2xx = u64::MAX;
+        snapshots[0].responses_4xx = 1;
+        snapshots[0].attempts = u64::MAX;
+        assert!(!super::crash_snapshot_complete(true, 0, &snapshots));
     }
 
     #[test]
