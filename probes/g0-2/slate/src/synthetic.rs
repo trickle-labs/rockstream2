@@ -9,6 +9,7 @@ use slatedb::{Db, DbReader, DbReaderMode, WriteBatch};
 use std::{
     error::Error,
     fmt::Write as _,
+    future::Future,
     io::{self, Write},
     sync::{atomic::Ordering, Arc},
     time::{Duration, Instant},
@@ -762,7 +763,10 @@ pub(crate) async fn measure_bounded_retained_bytes(
     let mut count = 0_u64;
     let mut bytes = 0_u64;
     while let Some(object) = objects.next().await {
-        let object = object?;
+        let object = match object {
+            Ok(object) => object,
+            Err(_) => return Err(retained_inventory_list_item_error()),
+        };
         count = count
             .checked_add(1)
             .ok_or("retained object count overflow")?;
@@ -777,133 +781,354 @@ pub(crate) async fn measure_bounded_retained_bytes(
     Ok((count, bytes))
 }
 
+fn retained_inventory_list_item_error() -> Box<dyn Error> {
+    println!("RETENTION-INVENTORY-ERROR category=list_item");
+    Box::new(io::Error::other("retained inventory list item error"))
+}
+
+#[derive(Clone, Copy, Default)]
+struct ReopenHttpCounts {
+    attempts: u128,
+    status_2xx: u128,
+    status_4xx: u128,
+    status_5xx: u128,
+    transport_errors: u128,
+    request_bytes: u128,
+    response_bytes: u128,
+    body_errors: u128,
+    body_incomplete: u128,
+    batch_requests: u128,
+    batch_parts: u128,
+}
+
+fn reopen_http_counts(snapshots: &HttpSnapshot) -> ReopenHttpCounts {
+    snapshots
+        .iter()
+        .fold(ReopenHttpCounts::default(), |mut total, row| {
+            total.attempts += u128::from(row.attempts);
+            total.status_2xx += u128::from(row.responses_2xx);
+            total.status_4xx += u128::from(row.responses_4xx);
+            total.status_5xx += u128::from(row.responses_5xx);
+            total.transport_errors += u128::from(row.transport_errors);
+            total.request_bytes += u128::from(row.request_bytes);
+            total.response_bytes += u128::from(row.response_consumed_bytes);
+            total.body_errors += u128::from(row.response_body_errors);
+            total.body_incomplete += u128::from(row.response_body_incomplete);
+            total.batch_requests += u128::from(row.blob_batch_requests);
+            total.batch_parts += u128::from(row.blob_batch_delete_parts);
+            total
+        })
+}
+
+fn format_reopen_stage(
+    layout: &str,
+    stage: &str,
+    outcome: &str,
+    elapsed_us: u128,
+    before: ReopenHttpCounts,
+    after: ReopenHttpCounts,
+) -> String {
+    format!(
+        "RETENTION-REOPEN-STAGE layout={layout} id={stage} outcome={outcome} elapsed_us={elapsed_us} attempts_before={} attempts_after={} status_2xx={} status_4xx={} status_5xx={} transport_errors={} request_bytes={} response_bytes={} response_body_errors={} response_body_incomplete={} batch_requests={} batch_parts={}\n",
+        before.attempts,
+        after.attempts,
+        after.status_2xx - before.status_2xx,
+        after.status_4xx - before.status_4xx,
+        after.status_5xx - before.status_5xx,
+        after.transport_errors - before.transport_errors,
+        after.request_bytes - before.request_bytes,
+        after.response_bytes - before.response_bytes,
+        after.body_errors - before.body_errors,
+        after.body_incomplete - before.body_incomplete,
+        after.batch_requests - before.batch_requests,
+        after.batch_parts - before.batch_parts,
+    )
+}
+
+fn emit_reopen_stage(
+    layout: &str,
+    stage: &str,
+    outcome: &str,
+    elapsed_us: u128,
+    before: ReopenHttpCounts,
+    after: ReopenHttpCounts,
+) {
+    let marker = format_reopen_stage(layout, stage, outcome, elapsed_us, before, after);
+    let mut output = io::stdout().lock();
+    let _ = output.write_all(marker.as_bytes());
+    let _ = output.flush();
+}
+
+pub(crate) async fn retention_reopen_stage<T, E, F>(
+    metrics: &HttpMetrics,
+    started: Instant,
+    layout: &str,
+    stage: &str,
+    future: F,
+) -> Result<T, E>
+where
+    F: Future<Output = Result<T, E>>,
+{
+    let before = reopen_http_counts(&metrics.class_snapshot());
+    emit_reopen_stage(
+        layout,
+        stage,
+        "start",
+        started.elapsed().as_micros(),
+        before,
+        before,
+    );
+    let result = future.await;
+    let after = reopen_http_counts(&metrics.class_snapshot());
+    emit_reopen_stage(
+        layout,
+        stage,
+        if result.is_ok() { "pass" } else { "error" },
+        started.elapsed().as_micros(),
+        before,
+        after,
+    );
+    result
+}
+
 pub(crate) async fn reopen_bounded_layout(
     store: Arc<dyn ObjectStore>,
     name: &str,
     hybrid: bool,
+    metrics: &HttpMetrics,
 ) -> Result<(u128, u128, u128, u64, u64), Box<dyn Error>> {
-    let root = store
-        .get(&Path::from(format!("{name}/root")))
-        .await?
-        .bytes()
-        .await?;
-    let root = RetentionRoot::parse(std::str::from_utf8(&root)?)?;
+    let layout = if hybrid { "hybrid" } else { "history" };
+    let started = Instant::now();
+    let root_response = retention_reopen_stage(metrics, started, layout, "root-get", async {
+        Ok::<_, Box<dyn Error>>(store.get(&Path::from(format!("{name}/root"))).await?)
+    })
+    .await?;
+    let root_bytes = retention_reopen_stage(metrics, started, layout, "root-body", async {
+        Ok::<_, Box<dyn Error>>(root_response.bytes().await?)
+    })
+    .await?;
+    let root = retention_reopen_stage(metrics, started, layout, "root-parse", async {
+        Ok::<_, Box<dyn Error>>(RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?)
+    })
+    .await?;
     if hybrid {
-        root.validate_hybrid()?;
+        retention_reopen_stage(metrics, started, layout, "root-validate", async {
+            root.validate_hybrid()?;
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
         let admin =
             slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
-        let checkpoints = admin.list_checkpoints(None).await?;
-        if [root.checkpoint24, root.checkpoint32]
-            .into_iter()
-            .flatten()
-            .any(|id| !checkpoints.iter().any(|checkpoint| checkpoint.id == id))
-        {
-            return Err("registered checkpoint missing before writable reopen".into());
-        }
+        retention_reopen_stage(metrics, started, layout, "checkpoint-precheck", async {
+            let checkpoints = admin.list_checkpoints(None).await?;
+            if [root.checkpoint24, root.checkpoint32]
+                .into_iter()
+                .flatten()
+                .any(|id| !checkpoints.iter().any(|checkpoint| checkpoint.id == id))
+            {
+                return Err("registered checkpoint missing before writable reopen".into());
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
     } else {
-        root.validate_history()?;
+        retention_reopen_stage(metrics, started, layout, "root-validate", async {
+            root.validate_history()?;
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
     }
 
     let open_started = Instant::now();
-    let db = open_profile_db(format!("{name}/index"), store.clone(), true).await?;
+    let db = retention_reopen_stage(metrics, started, layout, "writable-open", async {
+        Ok::<_, Box<dyn Error>>(
+            open_profile_db(format!("{name}/index"), store.clone(), true).await?,
+        )
+    })
+    .await?;
     let open_us = open_started.elapsed().as_micros();
     let options = ReadOptions::new()
         .with_cache_blocks(false)
         .with_max_concurrent_sources(1);
     if hybrid {
         for key in ["value", "_meta/applied_cut"] {
-            if db.get_with_options(key, &options).await?.as_deref() != Some(b"32".as_slice()) {
-                return Err("hybrid writable reopen did not recover the committed cut".into());
-            }
+            retention_reopen_stage(metrics, started, layout, "hybrid-committed-cut", async {
+                if db.get_with_options(key, &options).await?.as_deref() != Some(b"32".as_slice()) {
+                    return Err("hybrid writable reopen did not recover the committed cut".into());
+                }
+                Ok::<_, Box<dyn Error>>(())
+            })
+            .await?;
         }
     } else {
         for cut in [24_u32, 29, 30, 31, 32] {
-            if db
-                .get_with_options(format!("cut/{cut}"), &options)
-                .await?
-                .as_deref()
-                != Some(cut.to_string().as_bytes())
-            {
-                return Err("history writable reopen lost a retained cut".into());
+            let stage = format!("history-cut-{cut}");
+            retention_reopen_stage(metrics, started, layout, &stage, async {
+                if db
+                    .get_with_options(format!("cut/{cut}"), &options)
+                    .await?
+                    .as_deref()
+                    != Some(cut.to_string().as_bytes())
+                {
+                    return Err("history writable reopen lost a retained cut".into());
+                }
+                Ok::<_, Box<dyn Error>>(())
+            })
+            .await?;
+        }
+        retention_reopen_stage(metrics, started, layout, "history-cut-28", async {
+            if db.get_with_options("cut/28", &options).await?.is_some() {
+                return Err("history writable reopen exposed an unretained cut".into());
             }
-        }
-        if db.get_with_options("cut/28", &options).await?.is_some() {
-            return Err("history writable reopen exposed an unretained cut".into());
-        }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
     }
 
     let write_started = Instant::now();
     let mut batch = WriteBatch::new();
     batch.put("_meta/qualification_reopen", b"32");
-    db.write(batch).await?.await_durable().await?;
+    let write = retention_reopen_stage(metrics, started, layout, "durable-marker-write", async {
+        Ok::<_, Box<dyn Error>>(db.write(batch).await?)
+    })
+    .await?;
+    retention_reopen_stage(metrics, started, layout, "durable-marker-wait", async {
+        write.await_durable().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
     let write_us = write_started.elapsed().as_micros();
-    db.close().await?;
+    retention_reopen_stage(metrics, started, layout, "first-close", async {
+        db.close().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
 
     let reopen_started = Instant::now();
-    let reopened = open_profile_db(format!("{name}/index"), store.clone(), true).await?;
-    if reopened
-        .get_with_options("_meta/qualification_reopen", &options)
-        .await?
-        .as_deref()
-        != Some(b"32".as_slice())
-    {
-        return Err("writable reopen marker was not durable".into());
-    }
+    let reopened = retention_reopen_stage(metrics, started, layout, "second-open", async {
+        Ok::<_, Box<dyn Error>>(
+            open_profile_db(format!("{name}/index"), store.clone(), true).await?,
+        )
+    })
+    .await?;
+    retention_reopen_stage(metrics, started, layout, "durable-marker-read", async {
+        if reopened
+            .get_with_options("_meta/qualification_reopen", &options)
+            .await?
+            .as_deref()
+            != Some(b"32".as_slice())
+        {
+            return Err("writable reopen marker was not durable".into());
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
     let reopen_us = reopen_started.elapsed().as_micros();
-    reopened.close().await?;
+    retention_reopen_stage(metrics, started, layout, "second-close", async {
+        reopened.close().await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
 
     let admin = slatedb::admin::AdminBuilder::new(format!("{name}/index"), store.clone()).build();
     if hybrid {
-        let root_bytes = store
-            .get(&Path::from(format!("{name}/root")))
-            .await?
-            .bytes()
+        let root_response =
+            retention_reopen_stage(metrics, started, layout, "retire-root-get", async {
+                Ok::<_, Box<dyn Error>>(store.get(&Path::from(format!("{name}/root"))).await?)
+            })
             .await?;
-        let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
-        root.validate_hybrid()?;
-        let retained = [root.checkpoint24, root.checkpoint32]
-            .into_iter()
-            .flatten()
-            .collect::<std::collections::HashSet<_>>();
-        for checkpoint in admin.list_checkpoints(None).await? {
-            if !retained.contains(&checkpoint.id) {
-                admin.delete_checkpoint(checkpoint.id).await?;
+        let root_bytes =
+            retention_reopen_stage(metrics, started, layout, "retire-root-body", async {
+                Ok::<_, Box<dyn Error>>(root_response.bytes().await?)
+            })
+            .await?;
+        let retained =
+            retention_reopen_stage(metrics, started, layout, "retire-root-validation", async {
+                let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
+                root.validate_hybrid()?;
+                Ok::<_, Box<dyn Error>>(
+                    [root.checkpoint24, root.checkpoint32]
+                        .into_iter()
+                        .flatten()
+                        .collect::<std::collections::HashSet<_>>(),
+                )
+            })
+            .await?;
+        let checkpoints =
+            retention_reopen_stage(metrics, started, layout, "checkpoint-list", async {
+                Ok::<_, Box<dyn Error>>(admin.list_checkpoints(None).await?)
+            })
+            .await?;
+        retention_reopen_stage(metrics, started, layout, "checkpoint-delete-loop", async {
+            for checkpoint in &checkpoints {
+                if !retained.contains(&checkpoint.id) {
+                    admin.delete_checkpoint(checkpoint.id).await?;
+                }
             }
-        }
-        let checkpoints = admin.list_checkpoints(None).await?;
-        if checkpoints.len() != retained.len()
-            || checkpoints
-                .iter()
-                .any(|checkpoint| !retained.contains(&checkpoint.id))
-        {
-            return Err("hybrid checkpoint inventory differs from the retention root".into());
-        }
-    }
-    admin
-        .run_gc_once(slatedb::config::GarbageCollectorOptions::default())
+            Ok::<_, Box<dyn Error>>(())
+        })
         .await?;
-    if hybrid {
-        let root_bytes = store
-            .get(&Path::from(format!("{name}/root")))
-            .await?
-            .bytes()
-            .await?;
-        let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
-        root.validate_hybrid()?;
-        let retained = [root.checkpoint24, root.checkpoint32]
-            .into_iter()
-            .flatten()
-            .collect::<std::collections::HashSet<_>>();
-        let checkpoints = admin.list_checkpoints(None).await?;
-        if checkpoints.len() != retained.len()
-            || checkpoints
-                .iter()
-                .any(|checkpoint| !retained.contains(&checkpoint.id))
-        {
-            return Err("checkpoint inventory changed during bounded GC".into());
-        }
+        retention_reopen_stage(metrics, started, layout, "checkpoint-verify", async {
+            let checkpoints = admin.list_checkpoints(None).await?;
+            if checkpoints.len() != retained.len()
+                || checkpoints
+                    .iter()
+                    .any(|checkpoint| !retained.contains(&checkpoint.id))
+            {
+                return Err("hybrid checkpoint inventory differs from the retention root".into());
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
     }
-    let (current_objects, current_bytes) = measure_bounded_retained_bytes(store, name).await?;
+    retention_reopen_stage(metrics, started, layout, "gc-once", async {
+        admin
+            .run_gc_once(slatedb::config::GarbageCollectorOptions::default())
+            .await?;
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
+    if hybrid {
+        let root_response =
+            retention_reopen_stage(metrics, started, layout, "post-gc-root-get", async {
+                Ok::<_, Box<dyn Error>>(store.get(&Path::from(format!("{name}/root"))).await?)
+            })
+            .await?;
+        let root_bytes =
+            retention_reopen_stage(metrics, started, layout, "post-gc-root-body", async {
+                Ok::<_, Box<dyn Error>>(root_response.bytes().await?)
+            })
+            .await?;
+        let retained =
+            retention_reopen_stage(metrics, started, layout, "post-gc-root-validation", async {
+                let root = RetentionRoot::parse(std::str::from_utf8(&root_bytes)?)?;
+                root.validate_hybrid()?;
+                Ok::<_, Box<dyn Error>>(
+                    [root.checkpoint24, root.checkpoint32]
+                        .into_iter()
+                        .flatten()
+                        .collect::<std::collections::HashSet<_>>(),
+                )
+            })
+            .await?;
+        retention_reopen_stage(metrics, started, layout, "post-gc-checkpoint-list", async {
+            let checkpoints = admin.list_checkpoints(None).await?;
+            if checkpoints.len() != retained.len()
+                || checkpoints
+                    .iter()
+                    .any(|checkpoint| !retained.contains(&checkpoint.id))
+            {
+                return Err("checkpoint inventory changed during bounded GC".into());
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
+    }
+    let (current_objects, current_bytes) =
+        retention_reopen_stage(metrics, started, layout, "retained-inventory", async {
+            Ok::<_, Box<dyn Error>>(measure_bounded_retained_bytes(store, name).await?)
+        })
+        .await?;
     Ok((open_us, write_us, reopen_us, current_objects, current_bytes))
 }
 
@@ -911,31 +1136,59 @@ pub(crate) async fn open_bounded_writable_layout(
     store: Arc<dyn ObjectStore>,
     name: &str,
     hybrid: bool,
+    metrics: &HttpMetrics,
+    started: Instant,
 ) -> Result<Db, Box<dyn Error>> {
-    let (root, _) = load_retention_root(&store, name).await?;
-    if hybrid {
-        root.validate_hybrid()?;
-    } else {
-        root.validate_history()?;
-    }
-    let db = open_profile_db(format!("{name}/index"), store, true).await?;
+    let layout = if hybrid { "hybrid" } else { "history" };
+    let diagnostic_layout = format!("writer-{layout}");
+    let (root, _) = retention_reopen_stage(metrics, started, &diagnostic_layout, "root-load", async {
+        Ok::<_, Box<dyn Error>>(load_retention_root(&store, name).await?)
+    })
+    .await?;
+    retention_reopen_stage(metrics, started, &diagnostic_layout, "root-validate", async {
+        if hybrid {
+            root.validate_hybrid()?;
+        } else {
+            root.validate_history()?;
+        }
+        Ok::<_, Box<dyn Error>>(())
+    })
+    .await?;
+    let db = retention_reopen_stage(metrics, started, &diagnostic_layout, "writable-open", async {
+        Ok::<_, Box<dyn Error>>(open_profile_db(format!("{name}/index"), store, true).await?)
+    })
+    .await?;
     let options = ReadOptions::new()
         .with_cache_blocks(false)
         .with_max_concurrent_sources(1);
     if hybrid {
-        if db.get_with_options("value", &options).await?.as_deref() != Some(b"32".as_slice()) {
-            return Err("hybrid idle writer lost the latest committed cut".into());
-        }
-    } else {
-        for cut in [24_u32, 29, 30, 31, 32] {
+        retention_reopen_stage(metrics, started, &diagnostic_layout, "hybrid-cut-value", async {
             if db
-                .get_with_options(format!("cut/{cut}"), &options)
+                .get_with_options("value", &options)
                 .await?
                 .as_deref()
-                != Some(cut.to_string().as_bytes())
+                != Some(b"32".as_slice())
             {
-                return Err("history idle writer lost a retained cut".into());
+                return Err("hybrid idle writer lost the latest committed cut".into());
             }
+            Ok::<_, Box<dyn Error>>(())
+        })
+        .await?;
+    } else {
+        for cut in [24_u32, 29, 30, 31, 32] {
+            let stage = format!("history-cut-{cut}");
+            retention_reopen_stage(metrics, started, &diagnostic_layout, &stage, async {
+                if db
+                    .get_with_options(format!("cut/{cut}"), &options)
+                    .await?
+                    .as_deref()
+                    != Some(cut.to_string().as_bytes())
+                {
+                    return Err("history idle writer lost a retained cut".into());
+                }
+                Ok::<_, Box<dyn Error>>(())
+            })
+            .await?;
         }
     }
     Ok(db)
@@ -1806,6 +2059,7 @@ mod tests {
         lose_delete_response: std::sync::atomic::AtomicBool,
         lose_restore_response: std::sync::atomic::AtomicBool,
         fail_restore_before_commit: std::sync::atomic::AtomicBool,
+        fail_list: std::sync::atomic::AtomicBool,
     }
 
     impl std::fmt::Display for LostMutationResponseStore {
@@ -1881,7 +2135,16 @@ mod tests {
         }
 
         fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, os::Result<os::ObjectMeta>> {
-            self.inner.list(prefix)
+            if self
+                .fail_list
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                Box::pin(futures_util::stream::once(async {
+                    Err(dropped_response("list item error"))
+                }))
+            } else {
+                self.inner.list(prefix)
+            }
         }
 
         async fn list_with_delimiter(&self, prefix: Option<&Path>) -> os::Result<os::ListResult> {
@@ -1911,7 +2174,23 @@ mod tests {
             fail_restore_before_commit: std::sync::atomic::AtomicBool::new(
                 fail_restore_before_commit,
             ),
+            fail_list: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    #[tokio::test]
+    async fn retained_inventory_list_error_has_a_safe_category() {
+        let store: Arc<dyn ObjectStore> = Arc::new(LostMutationResponseStore {
+            inner: Arc::new(InMemory::new()),
+            lose_delete_response: std::sync::atomic::AtomicBool::new(false),
+            lose_restore_response: std::sync::atomic::AtomicBool::new(false),
+            fail_restore_before_commit: std::sync::atomic::AtomicBool::new(false),
+            fail_list: std::sync::atomic::AtomicBool::new(true),
+        });
+        let error = measure_bounded_retained_bytes(store, "run")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "retained inventory list item error");
     }
 
     #[tokio::test]
@@ -2069,9 +2348,21 @@ mod tests {
         write_bounded_history(store.clone(), history_name)
             .await
             .unwrap();
-        reopen_bounded_layout(store.clone(), history_name, false)
+        reopen_bounded_layout(store.clone(), history_name, false, &HttpMetrics::default())
             .await
             .unwrap();
+        open_bounded_writable_layout(
+            store.clone(),
+            history_name,
+            false,
+            &HttpMetrics::default(),
+            Instant::now(),
+        )
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
         let (history_objects, history_bytes) =
             measure_bounded_retained_bytes(store.clone(), history_name)
                 .await
@@ -2108,9 +2399,25 @@ mod tests {
         write_bounded_hybrid(store.clone(), hybrid_name)
             .await
             .unwrap();
-        reopen_bounded_layout(store.clone(), hybrid_name, true)
+        reopen_bounded_layout(store.clone(), hybrid_name, true, &HttpMetrics::default())
             .await
             .unwrap();
+        open_bounded_writable_layout(
+            store.clone(),
+            hybrid_name,
+            true,
+            &HttpMetrics::default(),
+            Instant::now(),
+        )
+        .await
+        .unwrap()
+        .close()
+        .await
+        .unwrap();
+        let hybrid_admin = slatedb::admin::AdminBuilder::new(format!("{hybrid_name}/index"), store.clone())
+            .build();
+        let checkpoints_after_writer_reopen = hybrid_admin.list_checkpoints(None).await.unwrap();
+        assert_eq!(checkpoints_after_writer_reopen.len(), 2);
         let (hybrid_objects, hybrid_bytes) =
             measure_bounded_retained_bytes(store.clone(), hybrid_name)
                 .await
@@ -2177,6 +2484,61 @@ mod tests {
             .unwrap();
         assert_eq!(restored.read_cut(30).await.unwrap(), 30);
         restored.close().await.unwrap();
+    }
+
+    #[test]
+    fn reopen_stage_marker_reports_aggregate_http_deltas_without_paths() {
+        let mut before = [http_metrics::ClassSnapshot::default(); http_metrics::CLASS_NAMES.len()];
+        before[0].attempts = 7;
+        before[0].responses_2xx = 6;
+        let mut after = before;
+        after[0].attempts = 9;
+        after[0].responses_2xx = 7;
+        after[0].responses_4xx = 1;
+        after[0].transport_errors = 1;
+        after[0].request_bytes = 23;
+        after[0].response_consumed_bytes = 41;
+        let line = format_reopen_stage(
+            "history",
+            "history-cut-24",
+            "error",
+            123,
+            reopen_http_counts(&before),
+            reopen_http_counts(&after),
+        );
+        assert!(line.contains(
+            "layout=history id=history-cut-24 outcome=error elapsed_us=123 attempts_before=7 attempts_after=9"
+        ));
+        assert!(line.contains("status_2xx=1 status_4xx=1 status_5xx=0 transport_errors=1"));
+        assert!(line.contains("request_bytes=23 response_bytes=41"));
+        assert!(!line.contains("cut/24"));
+    }
+
+    #[tokio::test]
+    async fn bounded_history_reopen_fails_at_a_missing_required_cut() {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let name = "bounded-history-missing-cut-test";
+        write_bounded_history(store.clone(), name).await.unwrap();
+        let db = open_profile_db(format!("{name}/index"), store.clone(), true)
+            .await
+            .unwrap();
+        let mut batch = WriteBatch::new();
+        batch.delete("cut/24");
+        db.write(batch)
+            .await
+            .unwrap()
+            .await_durable()
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+
+        let error = reopen_bounded_layout(store, name, false, &HttpMetrics::default())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "history writable reopen lost a retained cut"
+        );
     }
 
     #[tokio::test]

@@ -41,7 +41,25 @@ preserves the real provider, metadata, capacity, layout, crash and cleanup
 experiments. It includes failed and inconclusive results and does not represent
 the earlier bounded restart smoke as crash conformance or a final layout choice.
 The [sanitized publisher-wide crash accounting receipts](azure-crash-accounting-receipts-2026-12-06.json)
-retain all six per-phase snapshots and the post-run minimum-quota audit.
+retain all six per-phase snapshots and the post-run attempt-credit audit.
+The Rust quota-admission floors are separate from the frozen observed-attempt
+credit minima: each grant used the 512-attempt cap and met admission, but all
+six observed phases remain below their credit minima with no crash credit.
 The [retention history follow-up receipt](azure-retention-history-followup-2026-12-06.json)
 preserves the failed pure-history attempt, both exact-prefix cleanup checks,
 resource and cost observations, and the remaining unknowns.
+The [2026-12-07 retention-stage diagnostic receipt](azure-retention-stage-diagnostic-2026-12-07.json)
+preserves the original `481e1152` failure, the request-level `2237d623`
+diagnostic, exact-prefix cleanup verification and the response-cap diagnosis.
+
+The [2026-12-07 128 KiB response-cap confirmation receipt](azure-retention-cap-confirmation-2026-12-07.json)
+preserves the writer-phase transport failure, additive batch reconciliation,
+scoped cleanup verification, retained-version inventory and cost estimates. It
+does not qualify a reader or storage layout.
+
+The [separate 2026-12-07 128 KiB retention confirmation](azure-retention-response-cap-confirmation-2026-12-07.json)
+records the passing writer, hybrid reader and pure-history reader phases,
+including the complete 67,703-byte pure-history LIST body and a later
+independent Entra exact-prefix recheck that found zero current blobs. It does
+not change the earlier failed or inconclusive outcomes or qualify the overall
+layout while crash credit is outstanding.

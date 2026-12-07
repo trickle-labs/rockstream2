@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "run_id": "15586b4c-766d-4ee1-9191-318579ecd3d6",
+  "prefix": "rockstream-g02-15586b4c-766d-4ee1-9191-318579ecd3d6/",
+  "status": "failed_or_inconclusive_worker",
+  "freeze": "https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7457833432",
+  "source": {
+    "commit": "9598c3d01b4b0690e4f1b12a9c14a05ffa31de86",
+    "manifest_sha256": "4dad13f44ab67eb33d2d3c98f12bdc1d52403708c6342f3edea0396b155303c2",
+    "worker_sha256": "66e4d294e5b53931fb8362ad888a775328776f5977987f82f96a58759dcd99df",
+    "coordinator_sha256": "3ec07d5edb60e485c6e0afb2c6a62e200af1f398066f1dcd81c6de9617dd0792",
+    "helper_sha256": "a62e5ce9235faad6528ee8324a5f6d8ba32a7f053e3e913368034fa22185fcf6",
+    "slatedb": "0.18.1"
+  },
+  "times_utc": {
+    "started": "2026-12-06T13:02:56.921748+00:00",
+    "finished": "2026-12-06T13:05:53.788743+00:00"
+  },
+  "authority": {
+    "account": "grovetest3",
+    "container": "rockstream-g2-qualification",
+    "preflight_verified": true,
+    "credential_type": "container-scoped HTTPS user-delegation SAS",
+    "sas_file_removed": true
+  },
+  "workload": {
+    "profile": "bounded-retention-v1",
+    "sequence": ["writer", "pure-history-reader"],
+    "hybrid_reader_started": false,
+    "phase_limits": {
+      "attempts": 1024,
+      "batch_delete_parts": 1024,
+      "request_body_bytes": 131072,
+      "response_bytes_per_attempt": 65536,
+      "worker_deadline_seconds": 110,
+      "settle_grace_seconds": 30,
+      "reap_seconds": 5
+    }
+  },
+  "phases": [
+    {
+      "role": "writer",
+      "status": "passed",
+      "elapsed_seconds": 77.073,
+      "sampled_max_rss_kib": 23712,
+      "http_attempts": 885,
+      "blob_batch_parts": 25,
+      "request_body_bytes": 50034,
+      "response_body_consumed_bytes": 609565,
+      "status_2xx": 436,
+      "status_4xx": 449,
+      "status_5xx": 0,
+      "transport_errors": 0,
+      "response_body_errors": 0,
+      "response_body_incomplete": 0,
+      "mutation_journal": {"dispatches": 217, "terminal_outcomes": 217}
+    },
+    {
+      "role": "pure-history-reader",
+      "status": "failed",
+      "error_category": "reader_correctness_marker",
+      "elapsed_seconds": 0.249,
+      "sampled_max_rss_kib": 3360,
+      "http_attempts": 1,
+      "status_2xx": 0,
+      "status_4xx": 1,
+      "status_5xx": 0,
+      "transport_errors": 0,
+      "request_body_bytes": 0,
+      "response_body_consumed_bytes": 0,
+      "response_length_unknown": 1,
+      "provider_error": {
+        "status": 404,
+        "azure_error_code": "BlobNotFound",
+        "path_sha256": "a2412b7aae5441e9e7f814efdc8f1b1230a92b43beaf491b2ca7802b18b96068"
+      },
+      "stdout_sha256": "c140b6432943d57dd3b4e8ed4f63214f2816b066dae4abca6f414f96362855b6",
+      "stdout_bytes": 4394,
+      "reopen_marker_observed": false,
+      "mutation_dispatches": 0
+    }
+  ],
+  "diagnosis": {
+    "original_failed_status_preserved": true,
+    "mapped_request": "unintended history/root alias from the display label being used as a storage namespace",
+    "diagnosis_comment": "https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7458632504",
+    "later_correction": "commit c2b8e16bbaabd6ce2bf137e2e8f13af812d34f09 separates layout labels from the synthetic-history/synthetic-delta store namespaces and adds an in-memory caller regression; this explains the failed request but does not upgrade this run",
+    "layout_credit": false
+  },
+  "cleanup": {
+    "initial_current_objects": 0,
+    "current_objects_conditionally_deleted": 100,
+    "post_delete_current_objects": 0,
+    "verified": true,
+    "versions_or_delete_markers_deleted": false,
+    "azure_cli_data_action_commands": 104
+  },
+  "retained_versions": {
+    "inventory_file_sha256": "38d193425e712864761acbb3a8bea7df5716cfa4348a934b0da20348cd84cda5",
+    "result_file_sha256": "b27f4d27f2b1fc4e0b82c202499b45bcbfee65321b17bf35694cdb8d0fcc41cb",
+    "worker_stdout_sha256": "094e3a93874affcdb69bcd065358d0d0a3967fef6fc124afe4139a45ef4b374f",
+    "reader_stdout_sha256": "c140b6432943d57dd3b4e8ed4f63214f2816b066dae4abca6f414f96362855b6",
+    "rows": 192,
+    "version_listing_complete": true,
+    "version_ids_missing": 0,
+    "known_size_bytes": 33468,
+    "unknown_size_rows": 6,
+    "deleted_state_unknown_rows": 192,
+    "delete_markers": 0,
+    "coordinator_count_field": null,
+    "coordinator_postprocess_error": "KeyError('writable_idle')"
+  },
+  "cost_estimates": {
+    "worker_transaction_upper_bound": 911,
+    "worker_transaction_usd_at_0_1165_per_10000": 0.01061315,
+    "cli_proxy_commands": 104,
+    "cli_proxy_usd_at_one_request_per_command": 0.0012116,
+    "combined_request_proxy_usd": 0.01182475,
+    "known_retained_bytes_full_month_storage_usd": 0.0000014257368,
+    "known_retained_bytes_replication_usd": 0.00000066936,
+    "unknown_sizes_excluded": 6,
+    "actual_billing_observed": false
+  },
+  "campaign_estimate_usd": {
+    "before": 9.5,
+    "run_reserve": 0.75,
+    "after": 10.25,
+    "reforecast_marker": 20.0,
+    "estimated_limit": 25.0
+  },
+  "unobserved": ["actual billing", "CPU", "temporary disk", "unknown version sizes"]
+}

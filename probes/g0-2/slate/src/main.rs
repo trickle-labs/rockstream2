@@ -784,7 +784,7 @@ async fn run_synthetic_worker(
             reopen_second_open_us,
             current_objects,
             current_bytes,
-        ) = synthetic::reopen_bounded_layout(store.clone(), name, hybrid).await?;
+        ) = synthetic::reopen_bounded_layout(store.clone(), name, hybrid, metrics).await?;
         let after_reopen = metrics.class_snapshot();
         writeln!(report, "RETENTION-REOPEN layout={layout} outcome=pass open_us={reopen_open_us} durable_write_us={reopen_write_us} second_open_us={reopen_second_open_us} current_objects={current_objects} current_object_bytes={current_bytes}")?;
         report_retention_http(
@@ -795,20 +795,71 @@ async fn run_synthetic_worker(
             after_reopen,
         )?;
         let before_writer_open = metrics.class_snapshot();
-        let writer = synthetic::open_bounded_writable_layout(store.clone(), name, hybrid).await?;
+        let writer_stage_layout = format!("writer-{layout}");
+        let writer_stage_started = std::time::Instant::now();
+        let writer = synthetic::open_bounded_writable_layout(
+            store.clone(),
+            name,
+            hybrid,
+            metrics,
+            writer_stage_started,
+        )
+        .await?;
         let after_writer_open = metrics.class_snapshot();
         let (current_objects_before_idle, current_bytes_before_idle) =
-            synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
+            synthetic::retention_reopen_stage(
+                metrics,
+                writer_stage_started,
+                &writer_stage_layout,
+                "pre-idle-inventory",
+                async {
+                    Ok::<_, Box<dyn Error>>(
+                        synthetic::measure_bounded_retained_bytes(store.clone(), name).await?,
+                    )
+                },
+            )
+            .await?;
         let after_before_idle_inventory = metrics.class_snapshot();
         let before_writer_idle = after_before_idle_inventory;
         let writer_idle_start = std::time::Instant::now();
-        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        synthetic::retention_reopen_stage(
+            metrics,
+            writer_stage_started,
+            &writer_stage_layout,
+            "writable-idle",
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                Ok::<_, Box<dyn Error>>(())
+            },
+        )
+        .await?;
         let writer_idle_us = writer_idle_start.elapsed().as_micros();
         let after_writer_idle = metrics.class_snapshot();
         let (current_objects_after_idle, current_bytes_after_idle) =
-            synthetic::measure_bounded_retained_bytes(store.clone(), name).await?;
+            synthetic::retention_reopen_stage(
+                metrics,
+                writer_stage_started,
+                &writer_stage_layout,
+                "post-idle-inventory",
+                async {
+                    Ok::<_, Box<dyn Error>>(
+                        synthetic::measure_bounded_retained_bytes(store.clone(), name).await?,
+                    )
+                },
+            )
+            .await?;
         let after_after_idle_inventory = metrics.class_snapshot();
-        writer.close().await?;
+        synthetic::retention_reopen_stage(
+            metrics,
+            writer_stage_started,
+            &writer_stage_layout,
+            "writable-close",
+            async {
+                writer.close().await?;
+                Ok::<_, Box<dyn Error>>(())
+            },
+        )
+        .await?;
         let after_writer_close = metrics.class_snapshot();
         writeln!(report, "RETENTION-WRITER-IDLE layout={layout} outcome=pass manifest_poll_interval_ms=1000 elapsed_us={writer_idle_us} current_objects_before={current_objects_before_idle} current_objects_after={current_objects_after_idle} current_object_bytes_before={current_bytes_before_idle} current_object_bytes_after={current_bytes_after_idle}")?;
         report_retention_http(
@@ -1610,9 +1661,14 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
-            super::synthetic::reopen_bounded_layout(store.clone(), namespace, hybrid)
-                .await
-                .unwrap();
+            super::synthetic::reopen_bounded_layout(
+                store.clone(),
+                namespace,
+                hybrid,
+                &super::http_metrics::HttpMetrics::default(),
+            )
+            .await
+            .unwrap();
         }
     }
 

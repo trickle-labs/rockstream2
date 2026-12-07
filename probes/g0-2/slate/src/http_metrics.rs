@@ -18,7 +18,7 @@ use std::sync::{
 };
 use std::{pin::Pin, task::Context, task::Poll, time::Instant};
 
-const MAX_PROVIDER_ERRORS: usize = 1024;
+const MAX_GET_DIAGNOSTICS: usize = 1024;
 
 #[derive(Debug, Default)]
 pub struct HttpMetrics {
@@ -34,13 +34,17 @@ pub struct HttpMetrics {
     sealed: AtomicBool,
     first_http_started: OnceLock<Instant>,
     provider_errors_dropped: AtomicU64,
+    body_diagnostics_dropped: AtomicU64,
     classes: [ClassCounters; CLASS_NAMES.len()],
     layout: Option<LayoutCounters>,
     provider_errors: Mutex<Vec<String>>,
+    body_diagnostics: Mutex<Vec<String>>,
 }
 
+#[derive(Clone)]
 struct ProviderErrorTarget {
     path_sha256: String,
+    prefix_selector_sha256: String,
     version_selector_sha256: String,
     snapshot_selector_sha256: String,
 }
@@ -65,9 +69,45 @@ fn selector_sha256(request: &HttpRequest, name: &str) -> String {
 fn provider_error_target(request: &HttpRequest) -> Option<ProviderErrorTarget> {
     (request.method().as_str() == "GET").then(|| ProviderErrorTarget {
         path_sha256: format!("{:x}", Sha256::digest(request.uri().path().as_bytes())),
+        prefix_selector_sha256: selector_sha256(request, "prefix"),
         version_selector_sha256: selector_sha256(request, "versionid"),
         snapshot_selector_sha256: selector_sha256(request, "snapshot"),
     })
+}
+
+fn response_body_diagnostic(
+    target: Option<&ProviderErrorTarget>,
+    class: &str,
+    attempt: u64,
+    since_first_http_us: u128,
+    response_headers_elapsed_us: u128,
+    status: u16,
+    advertised_bytes: Option<u64>,
+    consumed_bytes: u64,
+    terminal: &str,
+) -> Option<String> {
+    let target = target?;
+    let request_id_sha256 = format!(
+        "{:x}",
+        Sha256::digest(
+            format!(
+                "GET\n{attempt}\n{}\n{}\n{}\n{}",
+                target.path_sha256,
+                target.prefix_selector_sha256,
+                target.version_selector_sha256,
+                target.snapshot_selector_sha256,
+            )
+            .as_bytes()
+        )
+    );
+    Some(format!(
+        "HTTP_RESPONSE_BODY method=GET class={class} attempt={attempt} transport_request_id_sha256={request_id_sha256} since_first_http_us={since_first_http_us} response_headers_elapsed_us={response_headers_elapsed_us} path_sha256={} prefix_selector_sha256={} version_selector_sha256={} snapshot_selector_sha256={} status={status} advertised_bytes={} consumed_bytes={consumed_bytes} terminal={terminal}",
+        target.path_sha256,
+        target.prefix_selector_sha256,
+        target.version_selector_sha256,
+        target.snapshot_selector_sha256,
+        advertised_bytes.map_or_else(|| "unknown".to_owned(), |bytes| bytes.to_string()),
+    ))
 }
 
 fn provider_error(
@@ -432,13 +472,25 @@ impl HttpMetrics {
 
     fn record_provider_error(&self, error: String) {
         if let Ok(mut errors) = self.provider_errors.lock() {
-            if errors.len() < MAX_PROVIDER_ERRORS {
+            if errors.len() < MAX_GET_DIAGNOSTICS {
                 errors.push(error);
             } else {
                 add(&self.provider_errors_dropped, 1);
             }
         } else {
             add(&self.provider_errors_dropped, 1);
+        }
+    }
+
+    fn record_response_body_diagnostic(&self, diagnostic: String) {
+        if let Ok(mut diagnostics) = self.body_diagnostics.lock() {
+            if diagnostics.len() < MAX_GET_DIAGNOSTICS {
+                diagnostics.push(diagnostic);
+            } else {
+                add(&self.body_diagnostics_dropped, 1);
+            }
+        } else {
+            add(&self.body_diagnostics_dropped, 1);
         }
     }
 
@@ -537,6 +589,15 @@ impl HttpMetrics {
         println!(
             "HTTP_PROVIDER_ERROR_DROPPED count={}",
             self.provider_errors_dropped.load(Ordering::Relaxed)
+        );
+        if let Ok(diagnostics) = self.body_diagnostics.lock() {
+            for diagnostic in diagnostics.iter() {
+                println!("{diagnostic}");
+            }
+        }
+        println!(
+            "HTTP_RESPONSE_BODY_DIAGNOSTIC_DROPPED count={}",
+            self.body_diagnostics_dropped.load(Ordering::Relaxed)
         );
     }
 }
@@ -723,11 +784,29 @@ struct CountedResponseBody {
     advertised_bytes: Option<u64>,
     consumed_bytes: u64,
     complete: bool,
+    attempt: u64,
+    since_first_http_us: u128,
+    response_headers_elapsed_us: u128,
+    status: u16,
+    request_target: Option<ProviderErrorTarget>,
 }
 
 impl CountedResponseBody {
-    fn finish(&mut self) {
+    fn finish(&mut self, terminal: &str) {
         self.complete = true;
+        if let Some(diagnostic) = response_body_diagnostic(
+            self.request_target.as_ref(),
+            CLASS_NAMES[self.class_index],
+            self.attempt,
+            self.since_first_http_us,
+            self.response_headers_elapsed_us,
+            self.status,
+            self.advertised_bytes,
+            self.consumed_bytes,
+            terminal,
+        ) {
+            self.metrics.record_response_body_diagnostic(diagnostic);
+        }
         self.guard = None;
     }
 
@@ -743,6 +822,19 @@ impl Drop for CountedResponseBody {
         if !self.complete {
             for class in self.metrics.counters(self.class_index, self.scope) {
                 add(&class.response_body_incomplete, 1);
+            }
+            if let Some(diagnostic) = response_body_diagnostic(
+                self.request_target.as_ref(),
+                CLASS_NAMES[self.class_index],
+                self.attempt,
+                self.since_first_http_us,
+                self.response_headers_elapsed_us,
+                self.status,
+                self.advertised_bytes,
+                self.consumed_bytes,
+                "early_drop",
+            ) {
+                self.metrics.record_response_body_diagnostic(diagnostic);
             }
         }
     }
@@ -779,23 +871,23 @@ impl Body for CountedResponseBody {
                 if advertised_complete
                     || (this.advertised_bytes.is_none() && this.inner.is_end_stream())
                 {
-                    this.finish();
+                    this.finish("complete");
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(error))) => {
                 this.record_body_error();
-                this.finish();
+                this.finish("read_error");
                 Poll::Ready(Some(Err(error)))
             }
             Poll::Ready(None) => {
-                if this
+                let body_error = this
                     .advertised_bytes
-                    .is_some_and(|expected| expected != this.consumed_bytes)
-                {
+                    .is_some_and(|expected| expected != this.consumed_bytes);
+                if body_error {
                     this.record_body_error();
                 }
-                this.finish();
+                this.finish(if body_error { "read_error" } else { "complete" });
                 Poll::Ready(None)
             }
             Poll::Pending => Poll::Pending,
@@ -956,6 +1048,11 @@ impl HttpService for CountingService {
                     advertised_bytes,
                     consumed_bytes: 0,
                     complete: false,
+                    attempt,
+                    since_first_http_us,
+                    response_headers_elapsed_us,
+                    status: status.as_u16(),
+                    request_target: provider_error_target.clone(),
                 }),
             )
         })
@@ -1037,18 +1134,18 @@ mod tests {
         );
 
         let metrics = HttpMetrics::default();
-        for _ in 0..MAX_PROVIDER_ERRORS {
+        for _ in 0..MAX_GET_DIAGNOSTICS {
             metrics.record_provider_error("safe diagnostic".to_owned());
         }
         assert_eq!(
             metrics.provider_errors.lock().unwrap().len(),
-            MAX_PROVIDER_ERRORS
+            MAX_GET_DIAGNOSTICS
         );
         assert_eq!(metrics.provider_errors_dropped.load(Ordering::Relaxed), 0);
         metrics.record_provider_error("safe diagnostic".to_owned());
         assert_eq!(
             metrics.provider_errors.lock().unwrap().len(),
-            MAX_PROVIDER_ERRORS
+            MAX_GET_DIAGNOSTICS
         );
         assert_eq!(metrics.provider_errors_dropped.load(Ordering::Relaxed), 1);
     }
@@ -1502,6 +1599,10 @@ mod tests {
         assert_eq!(snapshot.response_consumed_bytes, 4);
         assert_eq!(snapshot.response_advertised_bytes, 8);
         assert_eq!(snapshot.response_body_incomplete, 1);
+        let diagnostics = metrics.body_diagnostics.lock().unwrap();
+        assert_eq!(diagnostics.len(), 2);
+        assert!(diagnostics[0].ends_with("terminal=complete"));
+        assert!(diagnostics[1].ends_with("terminal=early_drop"));
         assert!(metrics
             .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
             .await
@@ -1686,17 +1787,31 @@ mod tests {
             metrics: metrics.clone(),
         };
         let response = service
-            .call(request("GET", "https://example.invalid/key"))
+            .call(request(
+                "GET",
+                "https://example.invalid/container/private-path/diagnostic?comp=list&prefix=private%2Fdiagnostic&sig=do-not-log",
+            ))
             .await
             .unwrap();
         let mut body = response.into_body();
         let first = body.frame().await.unwrap().unwrap();
         assert_eq!(first.data_ref().unwrap().as_ref(), b"abc");
         drop(body);
-        let snapshot = metrics.class_snapshot()[0];
+        let snapshot = metrics.class_snapshot()[2];
         assert_eq!(snapshot.response_consumed_bytes, 3);
         assert_eq!(snapshot.response_body_errors, 0);
         assert_eq!(snapshot.response_body_incomplete, 1);
+        let diagnostics = metrics.body_diagnostics.lock().unwrap();
+        assert_eq!(diagnostics.len(), 1);
+        assert!(diagnostics[0].starts_with(
+            "HTTP_RESPONSE_BODY method=GET class=list attempt=1 transport_request_id_sha256="
+        ));
+        assert!(diagnostics[0].contains(
+            "status=200 advertised_bytes=unknown consumed_bytes=3 terminal=early_drop"
+        ));
+        for sensitive in ["private-path", "diagnostic", "private", "do-not-log"] {
+            assert!(!diagnostics[0].contains(sensitive));
+        }
         assert!(metrics
             .seal_and_wait_for_quiescence(std::time::Duration::from_millis(500))
             .await
@@ -1739,6 +1854,7 @@ mod tests {
         assert_eq!(snapshot.response_body_incomplete, 0);
         assert_eq!(snapshot.transport_errors, 0);
         assert_eq!(snapshot.responses_2xx, 1);
+        assert!(metrics.body_diagnostics.lock().unwrap()[0].ends_with("terminal=read_error"));
     }
 
     #[tokio::test]
