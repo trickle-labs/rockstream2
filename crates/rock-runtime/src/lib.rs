@@ -825,8 +825,28 @@ fn apply_result_delta(
         let next_row_bytes = row_bytes
             .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
             .ok_or(RuntimeError::ResourceLimit)?;
-        rows.try_reserve_exact(1)
-            .map_err(|_| RuntimeError::ResourceLimit)?;
+        if rows.len() == rows.capacity() {
+            let next_len = rows
+                .len()
+                .checked_add(1)
+                .ok_or(RuntimeError::ResourceLimit)?;
+            let max_capacity = max_rows.min(
+                max_bytes
+                    .checked_sub(next_row_bytes)
+                    .ok_or(RuntimeError::ResourceLimit)?
+                    / size_of::<(Row, i64)>(),
+            );
+            let target = rows
+                .capacity()
+                .saturating_mul(2)
+                .max(next_len)
+                .min(max_capacity);
+            if target < next_len {
+                return Err(RuntimeError::ResourceLimit);
+            }
+            rows.try_reserve_exact(target - rows.len())
+                .map_err(|_| RuntimeError::ResourceLimit)?;
+        }
         let vector_bytes = rows
             .capacity()
             .checked_mul(size_of::<(Row, i64)>())
