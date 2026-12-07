@@ -77,10 +77,13 @@
     "estimated_limit_usd": 25.0,
     "frozen_aggregate_response_allowance_gross_egress_estimate_usd": 0.04,
   "independent_cleanup_list_command_count": 2,
-    "known_retained_storage_plus_geo_replication_per_30_day_month_usd": 3.9928158e-06,
+    "known_retained_data_geo_replication_transfer_usd_estimate": 1.27566e-06,
+    "known_retained_data_transfer_note": "One-time proxy on known retained bytes; overlaps request-body geo-replication estimate and is not additive.",
+    "known_retained_storage_per_30_day_month_usd": 2.7171558e-06,
     "observed_response_bytes_gross_egress_estimate_usd": 0.000177226482,
     "reforecast_marker_usd": 20.0,
     "request_body_geo_replication_usd_estimate": 1.62024e-06,
+    "retained_size_unknown_rows_excluded_from_storage_and_transfer_estimates": 12,
     "run_reserve_usd": 0.75,
     "unknown_retained_sizes_excluded": 12,
     "worker_http_attempts_plus_batch_parts": 1920,
@@ -111,6 +114,7 @@
     "worker_deadline_seconds": 150
   },
   "layout_assessment": {
+    "economic_selection": "not_established; one-sample idle request-cost extrapolations omit provisioned compute, and no per-layout monthly cost limit was frozen",
     "hybrid_known_retained_bytes": 38686,
     "hybrid_retention_markers": "passed",
     "hybrid_writer_idle_observation": {
@@ -121,7 +125,7 @@
       "objects_before": 66,
       "seconds": 30.004531
     },
-    "interpretation": "Both layouts passed this current-source retention comparison. Pure history used fewer observed provider transactions and declared request bytes, retained fewer known bytes, and had lower sampled writable-idle request activity. It is the simpler retention candidate. The full #139 selection remains open because all six frozen crash observed-attempt credit minima remain unmet; this run does not provide crash credit or select the overall production layout.",
+    "interpretation": "Both layouts passed this current-source retention comparison. Pure history used fewer observed provider transactions and declared request bytes, retained fewer known bytes, and had lower sampled writable-idle request activity. It is the simpler retention candidate. One-sample idle request-cost estimates do not establish an economic winner because they omit provisioned compute and no per-layout monthly cost limit was frozen. The full #139 selection remains open because all six frozen crash observed-attempt credit minima remain unmet; this run does not provide crash credit or select the overall production layout.",
     "pure_history_known_retained_bytes": 25097,
     "pure_history_retention_markers": "passed",
     "pure_history_writer_idle_observation": {
