@@ -59,7 +59,7 @@ does not qualify a reader or storage layout.
 
 The [separate 2026-12-07 128 KiB retention confirmation](azure-retention-response-cap-confirmation-2026-12-07.json)
 records the passing writer, hybrid reader and pure-history reader phases,
-including the complete 67,703-byte pure-history LIST body and independent
-zero-current cleanup verification. It does not change the earlier failed or
-inconclusive outcomes or qualify the overall layout while crash credit is
-outstanding.
+including the complete 67,703-byte pure-history LIST body and a later
+independent Entra exact-prefix recheck that found zero current blobs. It does
+not change the earlier failed or inconclusive outcomes or qualify the overall
+layout while crash credit is outstanding.
