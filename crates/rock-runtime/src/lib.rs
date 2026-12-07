@@ -267,6 +267,7 @@ impl<'plan> DurableJoinCount<'plan> {
         {
             return Err(RuntimeError::IncompatiblePlan);
         }
+        drop(engine);
         Ok((plan, input_schemas))
     }
 
