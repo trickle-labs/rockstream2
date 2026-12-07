@@ -1,0 +1,1384 @@
+{
+  "authority_verified": {
+    "account_id": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourceGroups/grove/providers/Microsoft.Storage/storageAccounts/grovetest3",
+    "active_principal": {
+      "application_id": "4af1bd2c-2e3b-49c3-bd15-5e3679f95021",
+      "type": "servicePrincipal"
+    },
+    "blob_endpoint": "https://grovetest3.blob.core.windows.net/",
+    "effective_roles": [
+      {
+        "role": "Reader",
+        "scope": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourcegroups/grove/providers/microsoft.storage/storageaccounts/grovetest3"
+      },
+      {
+        "role": "Storage Blob Data Contributor",
+        "scope": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourcegroups/grove/providers/microsoft.storage/storageaccounts/grovetest3/blobservices/default/containers/rockstream-g2-qualification"
+      },
+      {
+        "role": "Storage Blob Delegator",
+        "scope": "/subscriptions/f8630753-f67d-4346-85ea-086f6f825ba4/resourcegroups/grove/providers/microsoft.storage/storageaccounts/grovetest3"
+      }
+    ],
+    "https_only": true,
+    "kind": "StorageV2",
+    "region": "northeurope",
+    "retention": {
+      "blob_soft_delete_days": 7,
+      "blob_soft_delete_enabled": true,
+      "change_feed_enabled": true,
+      "container_soft_delete_days": 7,
+      "container_soft_delete_enabled": true,
+      "restore_days": 6,
+      "restore_enabled": true,
+      "versioning_enabled": true
+    },
+    "sku": "Standard_GZRS",
+    "subscription_id": "f8630753-f67d-4346-85ea-086f6f825ba4",
+    "tenant_id": "1ad9c2fd-8502-4923-ad04-74783e68b311",
+    "tier": "Hot"
+  },
+  "campaign_interpretation": "This confirmation does not change the outcome or evidence hash of any earlier run. It supports the 128 KiB per-response cap for both layout readers and records a passing retention comparison.",
+  "cleanup": {
+    "conditional_etag_deletes_succeeded": 152,
+    "coordinator_cleanup_errors": [],
+    "coordinator_listed_current": 152,
+    "coordinator_verified_zero": true,
+    "independent_entra_current_listing": {
+      "current_objects": 0,
+      "exact_prefix_only": true,
+      "evidence_sha256": "1ebcff874d38c0a36eb774500ae268980c3737564a3ee509e53d09243f144c57",
+      "separate_cli_invocation": true,
+      "verification_utc": "2026-12-07T03:21:05Z",
+      "verification_window": "post-run current-state recheck; not a contemporaneous cleanup timestamp"
+    },
+    "retained_version_inventory": {
+      "complete": true,
+      "inventory_sha256": "3bb90891412534b90a9b31b7e89448a0fa4911e0e9e615c39e36422bd957348f",
+      "known_size_bytes": 63783,
+      "known_size_rows": 233,
+      "missing_version_ids": 0,
+      "rows": 245,
+      "rows_flagged_deleted_true": 0,
+      "unique_object_names": 177,
+      "unknown_deleted_state_rows": 245,
+      "unknown_size_rows": 12,
+      "versions_or_delete_markers_deleted": false
+    }
+  },
+  "cost_estimates": {
+    "actual_billing_observed": false,
+    "billing_note": "All figures are estimates/proxies, not a hard billing cap or invoice observation.",
+    "campaign_estimate_after_run_usd": 19.25,
+    "campaign_estimate_before_run_usd": 18.5,
+    "cli_proxy_limitation": "One transaction per known command is a coarse proxy; pagination and internal requests were not observed.",
+  "cli_proxy_usd_all_commands": 0.0018873,
+    "coordinator_cli_command_count": 160,
+    "estimated_limit_usd": 25.0,
+    "frozen_aggregate_response_allowance_gross_egress_estimate_usd": 0.04,
+  "independent_cleanup_list_command_count": 2,
+    "known_retained_storage_plus_geo_replication_per_30_day_month_usd": 3.9928158e-06,
+    "observed_response_bytes_gross_egress_estimate_usd": 0.000177226482,
+    "reforecast_marker_usd": 20.0,
+    "request_body_geo_replication_usd_estimate": 1.62024e-06,
+    "run_reserve_usd": 0.75,
+    "unknown_retained_sizes_excluded": 12,
+    "worker_http_attempts_plus_batch_parts": 1920,
+    "worker_transaction_proxy_usd": 0.022368
+  },
+  "credentials": {
+    "account_keys_accessed": false,
+    "authentication": "dedicated certificate-authenticated service principal using its existing Azure CLI profile",
+    "credential_material_published": false,
+    "worker_credential": "HTTPS container-scoped user delegation SAS, permissions rcwdl"
+  },
+  "date_utc": "2026-12-07",
+  "exact_prefix": "rockstream-g02-9fc238e9-4799-4b94-868f-bdd46a354213/",
+  "frozen_limits": {
+    "aggregate_attempts": 3072,
+    "aggregate_batch_parts": 3072,
+    "aggregate_request_body_bytes": 393216,
+    "current_or_version_listing_rows": 1000,
+    "derived_response_allowance_bytes": 402653184,
+    "per_phase_attempts": 1024,
+    "per_phase_batch_parts": 1024,
+    "per_phase_request_body_bytes": 131072,
+    "reap_seconds": 5,
+    "response_body_bytes_per_attempt": 131072,
+    "response_limit_note": "Downstream body consumption bound, not a strict wire-byte, transport-allocation, or RSS cap; crossing frames and already admitted concurrent responses may be observed.",
+    "rss_sampling_interval_ms": 250,
+    "settle_grace_seconds": 30,
+    "worker_deadline_seconds": 150
+  },
+  "layout_assessment": {
+    "hybrid_known_retained_bytes": 38686,
+    "hybrid_retention_markers": "passed",
+    "hybrid_writer_idle_observation": {
+      "attempts": 163,
+      "bytes_after": 36599,
+      "bytes_before": 32389,
+      "objects_after": 72,
+      "objects_before": 66,
+      "seconds": 30.004531
+    },
+    "interpretation": "Both layouts passed this current-source retention comparison. Pure history used fewer observed provider transactions and declared request bytes, retained fewer known bytes, and had lower sampled writable-idle request activity. It is the simpler retention candidate. The full #139 selection remains open because all six frozen crash observed-attempt credit minima remain unmet; this run does not provide crash credit or select the overall production layout.",
+    "pure_history_known_retained_bytes": 25097,
+    "pure_history_retention_markers": "passed",
+    "pure_history_writer_idle_observation": {
+      "attempts": 96,
+      "bytes_after": 24120,
+      "bytes_before": 24120,
+      "objects_after": 78,
+      "objects_before": 78,
+      "seconds": 30.001562
+    }
+  },
+  "outcome": {
+    "all_three_phase_markers_passed": true,
+    "all_three_workers_settled": true,
+    "any_transport_errors": 0,
+    "coordinator_status": "passed",
+    "incomplete_response_bodies": 0,
+    "layout_worker_totals": {
+      "history": {
+        "complete": true,
+        "put_request_body_declared_bytes": 25097,
+        "totals": {
+          "attempts": 904,
+          "blob_batch_delete_parts": 0,
+          "blob_batch_requests": 0,
+          "blob_batch_response_2xx_parts_validated": 0,
+          "blob_batch_response_parts_validated": 0,
+          "blob_batch_response_validation_errors": 0,
+          "request_body_declared_bytes": 25097,
+          "response_body_consumed_bytes": 1039075,
+          "response_body_errors": 0,
+          "response_body_incomplete": 0,
+          "response_content_length_advertised_bytes": 65437,
+          "response_length_unknown": 593,
+          "status_2xx": 367,
+          "status_4xx": 537,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        }
+      },
+      "hybrid": {
+        "complete": true,
+        "put_request_body_declared_bytes": 38686,
+        "totals": {
+          "attempts": 990,
+          "blob_batch_delete_parts": 26,
+          "blob_batch_requests": 26,
+          "blob_batch_response_2xx_parts_validated": 26,
+          "blob_batch_response_parts_validated": 26,
+          "blob_batch_response_validation_errors": 0,
+          "request_body_declared_bytes": 55915,
+          "response_body_consumed_bytes": 998011,
+          "response_body_errors": 0,
+          "response_body_incomplete": 0,
+          "response_content_length_advertised_bytes": 92152,
+          "response_length_unknown": 611,
+          "status_2xx": 471,
+          "status_4xx": 519,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        }
+      }
+    },
+    "phases": {
+      "delta": {
+        "correctness_and_idle_markers": {
+          "RETENTION-FAULT": {
+            "delete_response": "ok_absent",
+            "layout": "hybrid",
+            "outcome": "pass",
+            "restore_response": "ok_present"
+          },
+          "RETENTION-IDLE": {
+            "elapsed_us": "30002009",
+            "layout": "hybrid"
+          },
+          "RETENTION-READ": {
+            "cuts": "24,29,30,31,32",
+            "layout": "hybrid",
+            "open_us": "3537611",
+            "outcome": "pass",
+            "read_us": "5477739",
+            "unretained": "28"
+          },
+          "RETENTION-SCAN": {
+            "cuts": "24,29,30,31,32",
+            "elapsed_us": "2107711",
+            "layout": "hybrid",
+            "outcome": "pass"
+          },
+          "RETENTION-WRITER-IDLE": {
+            "current_object_bytes_after": "36599",
+            "current_object_bytes_before": "32389",
+            "current_objects_after": "72",
+            "current_objects_before": "66",
+            "elapsed_us": "30004531",
+            "layout": "hybrid",
+            "manifest_poll_interval_ms": "1000",
+            "outcome": "pass"
+          }
+        },
+        "current_inventory": {
+          "after_count": 131,
+          "before_count": 100
+        },
+        "elapsed_seconds": 97.582,
+        "forced_termination": false,
+        "inventory_stage_traces": {
+          "reopen_stage_trace": {
+            "stages": [
+              {
+                "attempts_after": 189,
+                "attempts_before": 188,
+                "id": "retained-inventory",
+                "outcome": "pass",
+                "response_bytes": 52007
+              }
+            ],
+            "terminal_error": null
+          },
+          "writer_reopen_stage_trace": {
+            "stages": [
+              {
+                "attempts_after": 245,
+                "attempts_before": 239,
+                "id": "pre-idle-inventory",
+                "outcome": "pass",
+                "response_bytes": 57217
+              },
+              {
+                "attempts_after": 411,
+                "attempts_before": 408,
+                "id": "post-idle-inventory",
+                "outcome": "pass",
+                "response_bytes": 62440
+              }
+            ],
+            "terminal_error": null
+          }
+        },
+        "markers_passed": true,
+        "max_sampled_rss_kib": 24352,
+        "mutation_journal": {
+          "bytes": 13406,
+          "complete": true,
+          "dispatches": 33,
+          "outcomes": 33,
+          "sdk_completed_batch_posts": 1,
+          "sha256": "d104c3f3c990b9e7cba3bcbcc7ca6db605e34530c87f4732baa7cd40660fcebf",
+          "status_counts": {
+            "201": 32,
+            "202": 1
+          },
+          "unresolved_mutation_outcomes": []
+        },
+        "per_class_http_counters": {
+          "block": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "blocklist": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "copy": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "delete": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "get": {
+            "attempts": 444,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 64174,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 64174,
+            "response_length_unknown": 279,
+            "status_2xx": 165,
+            "status_4xx": 279,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "head": {
+            "attempts": 28,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 23,
+            "status_2xx": 5,
+            "status_4xx": 23,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "list": {
+            "attempts": 37,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 690994,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 37,
+            "status_2xx": 37,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "other": {
+            "attempts": 1,
+            "blob_batch_delete_parts": 1,
+            "blob_batch_requests": 1,
+            "blob_batch_response_2xx_parts_validated": 1,
+            "blob_batch_response_parts_validated": 1,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 663,
+            "response_body_consumed_bytes": 329,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 1,
+            "status_2xx": 1,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "put": {
+            "attempts": 32,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 20763,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 32,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          }
+        },
+        "provider_error_diagnostics": {
+          "dropped": 0,
+          "records": 279,
+          "status_counts": {
+            "404": 279
+          }
+        },
+        "response_body_diagnostics": {
+          "dropped": 0,
+          "largest_list_body": {
+            "advertised_bytes": "unknown",
+            "consumed_bytes": "62440",
+            "status": "200",
+            "terminal": "complete"
+          },
+          "list_records": 37,
+          "list_terminals": {
+            "complete": 37
+          },
+          "records": 202
+        },
+        "returncode": 0,
+        "sdk_batch_completion": {
+          "completed": true,
+          "evidence": "pinned_hybrid_missing_delta_control_restored_exact_value_after_validated_2xx",
+          "parts": 1,
+          "requests": 1,
+          "successful_response_parts": 1,
+          "validated_response_parts": 1
+        },
+        "settled": true,
+        "stdout_sha256": "db8a44ecf335dbd68a8b1a1fbc775c7d3af7c8e52b3b2637e7d28555451f2bc1",
+        "worker_http_totals": {
+          "attempts": 542,
+          "blob_batch_delete_parts": 1,
+          "blob_batch_requests": 1,
+          "blob_batch_response_2xx_parts_validated": 1,
+          "blob_batch_response_parts_validated": 1,
+          "blob_batch_response_validation_errors": 0,
+          "estimated_transaction_upper_bound": 543,
+          "request_body_declared_bytes": 21426,
+          "response_body_consumed_bytes": 755497,
+          "response_body_errors": 0,
+          "response_body_incomplete": 0,
+          "response_content_length_advertised_bytes": 64174,
+          "response_length_unknown": 340,
+          "status_2xx": 240,
+          "status_4xx": 302,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        }
+      },
+      "history": {
+        "correctness_and_idle_markers": {
+          "RETENTION-IDLE": {
+            "elapsed_us": "30003156",
+            "layout": "history"
+          },
+          "RETENTION-READ": {
+            "cuts": "24,29,30,31,32",
+            "layout": "history",
+            "open_us": "1213522",
+            "outcome": "pass",
+            "read_us": "3138387",
+            "unretained": "28"
+          },
+          "RETENTION-SCAN": {
+            "cuts": "24,29,30,31,32",
+            "elapsed_us": "389408",
+            "layout": "history",
+            "outcome": "pass"
+          },
+          "RETENTION-WRITER-IDLE": {
+            "current_object_bytes_after": "24120",
+            "current_object_bytes_before": "24120",
+            "current_objects_after": "78",
+            "current_objects_before": "78",
+            "elapsed_us": "30001562",
+            "layout": "history",
+            "manifest_poll_interval_ms": "1000",
+            "outcome": "pass"
+          }
+        },
+        "current_inventory": {
+          "after_count": 152,
+          "before_count": 131
+        },
+        "elapsed_seconds": 86.127,
+        "forced_termination": false,
+        "inventory_stage_traces": {
+          "reopen_stage_trace": {
+            "stages": [
+              {
+                "attempts_after": 186,
+                "attempts_before": 185,
+                "id": "retained-inventory",
+                "outcome": "pass",
+                "response_bytes": 63360
+              }
+            ],
+            "terminal_error": null
+          },
+          "writer_reopen_stage_trace": {
+            "stages": [
+              {
+                "attempts_after": 280,
+                "attempts_before": 275,
+                "id": "pre-idle-inventory",
+                "outcome": "pass",
+                "response_bytes": 79385
+              },
+              {
+                "attempts_after": 378,
+                "attempts_before": 376,
+                "id": "post-idle-inventory",
+                "outcome": "pass",
+                "response_bytes": 67703
+              }
+            ],
+            "terminal_error": null
+          }
+        },
+        "markers_passed": true,
+        "max_sampled_rss_kib": 23616,
+        "mutation_journal": {
+          "bytes": 8550,
+          "complete": true,
+          "dispatches": 21,
+          "outcomes": 21,
+          "sdk_completed_batch_posts": 0,
+          "sha256": "a06236594c2f0c7259e334a0368ac34b484a64f04cf746d57855b6731ac116d8",
+          "status_counts": {
+            "201": 21
+          },
+          "unresolved_mutation_outcomes": []
+        },
+        "per_class_http_counters": {
+          "block": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "blocklist": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "copy": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "delete": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "get": {
+            "attempts": 347,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 34194,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 34194,
+            "response_length_unknown": 255,
+            "status_2xx": 92,
+            "status_4xx": 255,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "head": {
+            "attempts": 83,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 58,
+            "status_2xx": 25,
+            "status_4xx": 58,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "list": {
+            "attempts": 29,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 647781,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 29,
+            "status_2xx": 29,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "other": {
+            "attempts": 0,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 0,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 0,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          },
+          "put": {
+            "attempts": 21,
+            "blob_batch_delete_parts": 0,
+            "blob_batch_requests": 0,
+            "blob_batch_response_2xx_parts_validated": 0,
+            "blob_batch_response_parts_validated": 0,
+            "blob_batch_response_validation_errors": 0,
+            "request_body_declared_bytes": 9552,
+            "response_body_consumed_bytes": 0,
+            "response_body_errors": 0,
+            "response_body_incomplete": 0,
+            "response_content_length_advertised_bytes": 0,
+            "response_length_unknown": 0,
+            "status_2xx": 21,
+            "status_4xx": 0,
+            "status_5xx": 0,
+            "status_other": 0,
+            "transport_errors": 0
+          }
+        },
+        "provider_error_diagnostics": {
+          "dropped": 0,
+          "records": 255,
+          "status_counts": {
+            "404": 255
+          }
+        },
+        "response_body_diagnostics": {
+          "dropped": 0,
+          "largest_list_body": {
+            "advertised_bytes": "unknown",
+            "consumed_bytes": "67703",
+            "status": "200",
+            "terminal": "complete"
+          },
+          "list_records": 29,
+          "list_terminals": {
+            "complete": 29
+          },
+          "records": 121
+        },
+        "returncode": 0,
+        "sdk_batch_completion": null,
+        "settled": true,
+        "stdout_sha256": "f6158c826438405204c5950cf415c37bef7e3f11514c73416dcace9dc7896898",
+        "worker_http_totals": {
+          "attempts": 480,
+          "blob_batch_delete_parts": 0,
+          "blob_batch_requests": 0,
+          "blob_batch_response_2xx_parts_validated": 0,
+          "blob_batch_response_parts_validated": 0,
+          "blob_batch_response_validation_errors": 0,
+          "estimated_transaction_upper_bound": 480,
+          "request_body_declared_bytes": 9552,
+          "response_body_consumed_bytes": 681975,
+          "response_body_errors": 0,
+          "response_body_incomplete": 0,
+          "response_content_length_advertised_bytes": 34194,
+          "response_length_unknown": 342,
+          "status_2xx": 167,
+          "status_4xx": 313,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        }
+      },
+      "write": {
+        "correctness_and_idle_markers": {
+          "RETENTION-WRITE": {
+            "current_object_bytes": "15490",
+            "current_objects": "58",
+            "elapsed_us": "35437818",
+            "latest": "32",
+            "layout": "history",
+            "pinned": "24",
+            "recent": "29,30,31,32"
+          }
+        },
+        "elapsed_seconds": 73.445,
+        "forced_termination": false,
+        "markers_passed": true,
+        "max_sampled_rss_kib": 23712,
+        "mutation_journal": {
+          "bytes": 87545,
+          "complete": true,
+          "dispatches": 217,
+          "outcomes": 217,
+          "sdk_completed_batch_posts": 25,
+          "sha256": "7686e7cb19b815af35b67f5e51641fbf91ac54608f625eb8b6a5fa9af81a614f",
+          "status_counts": {
+            "201": 192,
+            "202": 25
+          },
+          "unresolved_mutation_outcomes": []
+        },
+        "per_class_http_counters": {
+          "history": {
+            "block": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "blocklist": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "copy": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "delete": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "get": {
+              "attempts": 279,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 31243,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 31243,
+              "response_length_unknown": 201,
+              "status_2xx": 78,
+              "status_4xx": 201,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "head": {
+              "attempts": 28,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 23,
+              "status_2xx": 5,
+              "status_4xx": 23,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "list": {
+              "attempts": 27,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 325857,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 27,
+              "status_2xx": 27,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "other": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "put": {
+              "attempts": 90,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 15545,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 90,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            }
+          },
+          "hybrid": {
+            "block": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "blocklist": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "copy": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "delete": {
+              "attempts": 0,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 0,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "get": {
+              "attempts": 264,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 27978,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 27978,
+              "response_length_unknown": 194,
+              "status_2xx": 70,
+              "status_4xx": 194,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "head": {
+              "attempts": 28,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 23,
+              "status_2xx": 5,
+              "status_4xx": 23,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "list": {
+              "attempts": 29,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 0,
+              "response_body_consumed_bytes": 206311,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 29,
+              "status_2xx": 29,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "other": {
+              "attempts": 25,
+              "blob_batch_delete_parts": 25,
+              "blob_batch_requests": 25,
+              "blob_batch_response_2xx_parts_validated": 25,
+              "blob_batch_response_parts_validated": 25,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 16566,
+              "response_body_consumed_bytes": 8225,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 25,
+              "status_2xx": 25,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            },
+            "put": {
+              "attempts": 102,
+              "blob_batch_delete_parts": 0,
+              "blob_batch_requests": 0,
+              "blob_batch_response_2xx_parts_validated": 0,
+              "blob_batch_response_parts_validated": 0,
+              "blob_batch_response_validation_errors": 0,
+              "request_body_declared_bytes": 17923,
+              "response_body_consumed_bytes": 0,
+              "response_body_errors": 0,
+              "response_body_incomplete": 0,
+              "response_content_length_advertised_bytes": 0,
+              "response_length_unknown": 0,
+              "status_2xx": 102,
+              "status_4xx": 0,
+              "status_5xx": 0,
+              "status_other": 0,
+              "transport_errors": 0
+            }
+          }
+        },
+        "provider_error_diagnostics": {
+          "dropped": 0,
+          "records": 395,
+          "status_counts": {
+            "404": 395
+          }
+        },
+        "response_body_diagnostics": {
+          "dropped": 0,
+          "largest_list_body": {
+            "advertised_bytes": "unknown",
+            "consumed_bytes": "50337",
+            "status": "200",
+            "terminal": "complete"
+          },
+          "list_records": 56,
+          "list_terminals": {
+            "complete": 56
+          },
+          "records": 204
+        },
+        "returncode": 0,
+        "sdk_batch_completion": {
+          "completed": true,
+          "evidence": "pinned_ObjectStore_delete_returned_Ok_before_writer_marker",
+          "parts": 25,
+          "requests": 25,
+          "successful_response_parts": 25,
+          "validated_response_parts": 25
+        },
+        "settled": true,
+        "stdout_sha256": "f0c168b26e1ba38cef523e662ef0427c4a53dd87d24817c83134f1e9fb83dcf1",
+        "worker_http_totals": {
+          "attempts": 872,
+          "blob_batch_delete_parts": 25,
+          "blob_batch_requests": 25,
+          "blob_batch_response_2xx_parts_validated": 25,
+          "blob_batch_response_parts_validated": 25,
+          "blob_batch_response_validation_errors": 0,
+          "estimated_transaction_upper_bound": 897,
+          "request_body_declared_bytes": 50034,
+          "response_body_consumed_bytes": 599614,
+          "response_body_errors": 0,
+          "response_body_incomplete": 0,
+          "response_content_length_advertised_bytes": 59221,
+          "response_length_unknown": 522,
+          "status_2xx": 431,
+          "status_4xx": 441,
+          "status_5xx": 0,
+          "status_other": 0,
+          "transport_errors": 0
+        }
+      }
+    },
+    "response_body_errors": 0,
+    "status_5xx": 0,
+    "worker_observed_totals": {
+      "attempts": 1894,
+      "blob_batch_delete_parts": 26,
+      "complete": true,
+      "estimated_transaction_upper_bound": 1920,
+      "request_body_declared_bytes": 81012,
+      "response_body_consumed_bytes": 2037086
+    }
+  },
+  "preserved_prior_results": {
+    "run_2237": {
+      "cap_bytes": 65536,
+      "cause_link": "strongly supported, not direct",
+      "original_result_sha256": "743ccd5032d1551ba24df3df503cd24ff131b9e4e2b867ec5393b12a4b8303f6",
+      "preserved_response_observation": 67703,
+      "status": "failed_or_inconclusive_worker"
+    },
+    "run_c32": {
+      "original_result_sha256": "45af18be1b01db9c5384707898695dd4d3d89b78ac656706e612e64a80849520",
+      "preserved_writer_transport_error": true,
+      "status": "inconclusive_unresolved_mutation_outcome"
+    }
+  },
+  "profile": {
+    "checkpoints": [
+      8,
+      16,
+      24
+    ],
+    "latest_cut": 32,
+    "name": "bounded-retention-v1",
+    "pinned_cut": 24,
+    "recent_cuts": [
+      29,
+      30,
+      31,
+      32
+    ],
+    "retained_point_and_scan_cuts": [
+      24,
+      29,
+      30,
+      31,
+      32
+    ],
+    "unretained_cut_rejected": 28,
+    "updates": 32
+  },
+  "purpose": "Separately identified confirmation after the preserved 2237 64 KiB inventory failure and c32 writer-only transport failure. Neither prior run is changed.",
+  "resource_observations": {
+    "cpu_measured": false,
+    "idle_instance_cost_estimates": {
+      "history": {
+        "reader_idle": {
+          "method": "linear extrapolation from one idle sample; no Azure compute provisioned",
+          "observed_attempts": 39,
+          "observed_blob_batch_delete_parts": 0,
+          "observed_request_body_bytes": 0,
+          "observed_response_body_bytes": 0,
+          "observed_seconds": 30.003156,
+          "projected_attempts_per_30_day_month": 3369246,
+          "projected_blob_batch_delete_parts_per_30_day_month": 0,
+          "projected_transaction_cost_upper_usd_at_highest_rate": 39.251716,
+          "status": "estimated"
+        },
+        "writable_idle": {
+          "method": "linear extrapolation from one idle sample; no Azure compute provisioned",
+          "observed_attempts": 96,
+          "observed_blob_batch_delete_parts": 0,
+          "observed_request_body_bytes": 0,
+          "observed_response_body_bytes": 0,
+          "observed_seconds": 30.001562,
+          "projected_attempts_per_30_day_month": 8293968,
+          "projected_blob_batch_delete_parts_per_30_day_month": 0,
+          "projected_transaction_cost_upper_usd_at_highest_rate": 96.624727,
+          "status": "estimated"
+        }
+      },
+      "hybrid": {
+        "reader_idle": {
+          "method": "linear extrapolation from one idle sample; no Azure compute provisioned",
+          "observed_attempts": 0,
+          "observed_blob_batch_delete_parts": 0,
+          "observed_request_body_bytes": 0,
+          "observed_response_body_bytes": 0,
+          "observed_seconds": 30.002009,
+          "projected_attempts_per_30_day_month": 0,
+          "projected_blob_batch_delete_parts_per_30_day_month": 0,
+          "projected_transaction_cost_upper_usd_at_highest_rate": 0.0,
+          "status": "estimated"
+        },
+        "writable_idle": {
+          "method": "linear extrapolation from one idle sample; no Azure compute provisioned",
+          "observed_attempts": 163,
+          "observed_blob_batch_delete_parts": 0,
+          "observed_request_body_bytes": 4210,
+          "observed_response_body_bytes": 47537,
+          "observed_seconds": 30.004531,
+          "projected_attempts_per_30_day_month": 14081073,
+          "projected_blob_batch_delete_parts_per_30_day_month": 0,
+          "projected_transaction_cost_upper_usd_at_highest_rate": 164.0445,
+          "status": "estimated"
+        }
+      }
+    },
+    "maximum_sampled_rss_kib": 24352,
+    "sample_interval_ms": 250,
+    "temporary_disk_measured": false,
+    "worker_elapsed_seconds_by_phase": {
+      "delta": 97.582,
+      "history": 86.127,
+      "write": 73.445
+    }
+  },
+  "response_cap_finding": {
+    "history_writer_inventory_stage_bytes": {
+      "post_idle": 67703,
+      "pre_idle": 79385
+    },
+    "interpretation": "A 67,703-byte list body completed under the 128 KiB limit and is larger than the prior 64 KiB limit. This verifies the cap mechanism can accommodate that response size. It strongly supports the response-cap explanation for run 2237, but does not establish a direct request-to-generic-error link in that preserved run.",
+    "largest_individual_pure_history_list_body": {
+      "advertised_length": "unknown",
+      "consumed_bytes": 67703,
+      "status": "200",
+      "terminal": "complete"
+    },
+    "pure_history_reader_retained_inventory_stage_bytes": 63360
+  },
+  "run_id": "9fc238e9-4799-4b94-868f-bdd46a354213",
+  "schema_version": 1,
+  "source": {
+    "commit": "dce1190af8a795b838e2f16d2b039b2fcaf99dc6",
+    "coordinator_sha256": "85fa3979f05b73f0b33a3ec7b98b091b2efd0d6fcf677495ddd5a14c1eac760e",
+    "helper_sha256": "a62e5ce9235faad6528ee8324a5f6d8ba32a7f053e3e913368034fa22185fcf6",
+    "original_result_sha256": "299e20f323a9c8b2a6d26c3052e2fb70aa9f68d4fc9009fb998858209202d6f2",
+    "release_worker_sha256": "c5c11a60f9f70b2e6778476c31d273364bd449e0bb92fb90be9d63a159d55c56",
+    "rust_source_manifest_sha256": "a9378b269e00dd51608f78c16418108513fc16f8294c1b4887b959a3a9a0b016",
+    "slatedb": "0.18.1"
+  },
+  "title": "Azure bounded-retention 128 KiB response-cap confirmation"
+}

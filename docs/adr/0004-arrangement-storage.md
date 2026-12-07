@@ -1,6 +1,6 @@
 # ADR 0004: immutable delta traces with per-domain SlateDB working indexes and bounded overlays
 
-**Status:** Proposed storage candidate; no layout qualified at G2 as of 2026-12-06. **Date:** 2026-11-26. **Owners:** storage and engine roles. G0.2 is restaged by [ADR 0015](0015-azure-first-object-storage.md).
+**Status:** Proposed storage candidate; no layout qualified at G2 as of 2026-12-07. **Date:** 2026-11-26. **Owners:** storage and engine roles. G0.2 is restaged by [ADR 0015](0015-azure-first-object-storage.md).
 
 ## Decision
 
@@ -34,6 +34,6 @@ The comparison must include equivalent publication/retry/recovery work, not uneq
 
 **G0.2** checks a bounded pinned-SlateDB read/write/restart path on Silo and Azure. G2 selects and qualifies the storage design. Direct-DML PK-index recovery is in P2.1; arbitrary-cut and live-reader deletion evidence belongs to G3b-I and G4.0 respectively.
 
-## G2 evidence status (2026-12-06)
+## G2 evidence status (2026-12-07)
 
-No single layout qualified against the frozen #139 criteria. The SlateDB 0.18.1 pure-history reader failed its retained-boundary check, the hybrid retained-reader result is an incomplete cross-run observation, and all six crash publish/recovery phases missed their frozen attempt minima. Keep the hybrid as a candidate and pure history as the simpler comparison baseline; neither is selected. Preserve the failed and inconclusive runs in the [Azure qualification record](../../evidence/g0-2/azure-qualification-2026-12-05.md#layout-decision). This status records the observed outcome without changing the acceptance criteria.
+The separately frozen 128 KiB confirmation passed the current-source bounded-retention writer and both the hybrid and pure-history reader checks. Pure history consumed a complete 67,703-byte LIST body and passed its retained point and scan checks; this supports the response-cap explanation for 2237 without directly linking that earlier body to its generic list error. Within the retention comparison, pure history used fewer provider transactions and request bytes and retained fewer known bytes. One 30-second idle sample extrapolates to about USD $96.62 per 30-day month for pure-history writable polling and USD $164.04 for hybrid writable polling at the frozen highest transaction rate; the corresponding reader-idle estimates are USD $39.25 and USD $0. These are single-sample request-cost estimates, not billing observations; no per-layout monthly cost limit was frozen, and provisioned compute was not included, so they do not establish an economic winner. The overall #139 layout decision remains open because all six frozen crash observed-attempt credit minima remain unmet; neither layout qualifies against the full criteria. Preserve every run status in the [Azure qualification record](../../evidence/g0-2/azure-qualification-2026-12-05.md#2026-12-07-128-kib-response-cap-confirmation-passed-both-retention-readers).

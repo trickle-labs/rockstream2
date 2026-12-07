@@ -757,12 +757,13 @@ its recorded SHA-256. The build itself was not reproduced.
 Against the frozen minimums, pure publish/recovery were 58/60 and 147/156
 attempts; after-CAS were 182/216 and 302/320; mid-apply were 187/220 and
 314/332. Every phase met its frozen request-body byte minimum, but every phase
-missed its attempt minimum. Worker admission enforced the case-specific phase
-quota floors, but this coordinator version did not compare observed attempts
-with the frozen post-run floors before recording raw `passed`; that status is
-retained as an execution result only. The corrected private coordinator now
-checks per-case attempts and request bytes and its
-self-test accepts exact floors and rejects one-below floors for every phase.
+missed its observed-attempt credit minimum. Rust worker admission separately
+enforced each case-specific minimum grant quota; all six phases received the
+frozen 512-attempt allowance, above those admission floors. The coordinator
+now distinguishes admission from observed usage: raw `passed` is preserved
+as the execution result, while qualification remains inconclusive with no
+crash credit because the separately frozen observed-attempt minima were not
+met. Its tests reject one-below and accept exact grant-admission floors.
 The audit is recorded in issue comment
 [#7453814521](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7453814521).
 These three run IDs remain immutable under that no-retry freeze. Any later
@@ -1422,3 +1423,254 @@ reviewed and checks passed for exact source commit
 [audit](https://github.com/trickle-labs/rockstream2/actions/runs/47704700144)); broader #139 stays open pending a
 correctness-level resolution of the pure-history reads and crash-phase
 minimums. No result supports changing the frozen acceptance criteria.
+
+### 2026-12-07 response-cap diagnosis and updated disposition
+
+The separately frozen run `481e1152-e2ad-4c7d-b672-37304c30bc6e` used source
+`0cf74b67a9c02096a33f8253709957c2cf9e9e6b`. Its writer and hybrid reader
+passed, including the hybrid idle observations. The pure-history worker
+failed at `pre-idle-inventory` before the outer pure-history point/scan/idle
+checks. The stage recorded four attempts, two 2xx and two 4xx, one incomplete
+LIST body, 79,385 connector-observed response bytes, and no body errors, 5xx,
+or transport errors. Its mutation journal was complete (20/20 PUT outcomes,
+all 201); the worker was not force-killed. The response body was not correlated
+to a specific request in this run. Its original result SHA-256 is
+`a7f348ecfe0dc333c9e27b2eb12ebd53f3c460006465dbe38c7f2c18a6b20b09`.
+
+Run `2237d623-2f64-4707-914b-73303cb56c59` was a separate, one-time
+request-level diagnostic on source
+`dce1190af8a795b838e2f16d2b039b2fcaf99dc6`, SlateDB 0.18.1 source manifest
+`a9378b269e00dd51608f78c16418108513fc16f8294c1b4887b959a3a9a0b016`, release
+binary `c5c11a60f9f70b2e6778476c31d273364bd449e0bb92fb90be9d63a159d55c56`,
+and coordinator `cf65a7e05466a5af4f0bc9f51b982da56b94b4243e402bd1a894ad7dcda1d987`.
+Its original result SHA-256 is
+`743ccd5032d1551ba24df3df503cd24ff131b9e4e2b867ec5393b12a4b8303f6`; the
+sanitized, additive [receipt](azure-retention-stage-diagnostic-2026-12-07.json)
+preserves both runs and their original outcome hashes.
+
+The 2237 writer and hybrid reader passed; their mutation journals were
+complete at 217/217 and 33/33, with statuses 192 PUT 201 plus 25 validated
+Batch 202, and 32 PUT 201 plus one validated Batch 202 respectively. The
+pure-history worker again failed before its outer historical point/scan/idle
+checks. Its pre-idle inventory stage overlapped one HTTP 200 LIST response
+whose advertised length was unknown and whose inner connector body counted
+67,703 bytes. This exceeds the frozen 65,536-byte response allowance. The
+response-body terminal was `early_drop`; there was one `list_item` error in
+the same stage, with no body read error, 5xx or transport error. The stage
+association is strong but not a direct request-to-SDK-error link: its local
+attempt fingerprint is synthetic, not an Azure request ID, and background
+requests may overlap stage intervals. The history mutation journal was
+complete (20/20 PUT outcomes, all 201) and had no unresolved mutation.
+
+The source explains the observed failure. The `CappedService` wraps
+`CountedResponseBody` in `http_body_util::Limited`. Once the per-response
+allowance is exceeded, `Limited` returns its own length-limit error outside
+the inner counter and drops that body, which records `early_drop`. The 67,703
+bytes are lower-layer frames observed before rejection, not the complete
+response length or proof that all those bytes reached SlateDB. Pinned Azure
+`object_store 0.14.2` reads a LIST response with `body.bytes()` and maps
+body-read errors into its list result. The response-cap error is therefore a
+strong explanation for the pre-idle `list_item` error, but the attempt-to-stage
+overlap does not directly link that response to that SDK error; no Azure
+request ID or original SDK error was retained. The evidence does not show
+Azure truncated the body or returned a provider transport error. This
+diagnosis does not turn either history failure into a pass.
+
+Run 2237's connector observed 1,699 HTTP attempts, plus 26 validated Batch
+parts (1,725 upper-bound provider transactions), 79,986 declared request
+bytes and 1,936,374 response bytes. Status totals were 784 2xx and 913 4xx;
+two attempts remained unclassified, with zero 5xx or transport errors and one
+incomplete response body. These are connector observations, not billing
+records. Peak sampled RSS was 24,464 KiB at 250-ms intervals; CPU and
+temporary-disk use were not measured. The 30.001788-second hybrid writable
+idle sample recorded 163 attempts, 4,210 request bytes and 47,912 response
+bytes while current objects grew from 66 / 32,389 bytes to 72 / 36,599 bytes.
+The 30.000751-second hybrid reader-idle sample recorded zero attempts. Pure
+history idle was not reached.
+
+Preflight again verified the dedicated service principal, the existing
+container-scoped Blob Data Contributor role and account-scoped Blob Delegator
+and Reader roles, StorageV2 / North Europe / Hot / Standard_GZRS /
+HTTPS-only configuration, seven-day blob/container soft delete, six-day
+restore, versioning and change feed. No account, role or retention setting
+was changed. The run started with zero current objects under its unique
+prefix. Cleanup conditionally deleted the 151 current objects created there;
+the coordinator verified zero remaining and a separate Entra listing at
+`2026-12-07T01:27:10Z` returned zero. The version inventory had 244 rows,
+62,861 known bytes and 12 unknown sizes; deleted state is unknown for all
+rows. No version or delete marker was deleted.
+
+The worker transaction proxy was $0.02009625. The coordinator's 159 CLI
+commands proxy to $0.00185235; the additional independent listing adds one
+more command proxy ($0.00001165). Known retained storage plus geo-replication
+estimates to $0.0000039351 per 30-day month; 12 unknown-size rows are excluded.
+The campaign estimate moved from $17.00 to $17.75 including the $0.75 run
+reserve, below the $20 reforecast marker and $25 estimated limit. Actual
+billing and response-egress charges were not observed. These remain estimates,
+not a hard cap.
+
+The c19 third-freshness root PUT remains unresolved: its receipt has one
+dispatched PUT without provider status, but no original raw journal, exact
+dispatch time, transport error class or delegated-SAS expiry. The 10-second
+round deadline, 30-second one-shot client timeout and seven-day certificate
+lifetime cannot determine cancellation versus transport timeout, or the
+worker SAS validity at dispatch. Later root/version observations do not prove
+whether the write committed. The separate `9ed21721-3f38-40a7-8d46-461793d831bd`
+run passed the accepted-then-dropped control (one Azure 201 before suppression),
+never-dispatched control (zero wire attempts), and all eight freshness rounds;
+it does not classify c19 and is not repeated.
+
+Publisher-wide request/response snapshots remain complete across SIGKILL and
+are durably recorded before READY; case-specific grant admission rejects
+one-below floors and accepts exact floors. The six frozen crash publish and
+recovery phases still miss observed-attempt minima, so none earns crash
+qualification credit. No further crash run is justified without an
+independent contract basis for those minima; they are not lowered or filled
+with extra traffic.
+
+The hybrid retention arm passed its observed markers in the 481 and 2237
+runs. Pure history failed before its outer retained-read/scan checks in both;
+run 2237's 67,703-byte LIST observation exceeds the 65,536-byte response
+allowance and supports cap rejection, but its link to the generic list failure
+is not direct. The 128 KiB run c32 stopped in the writer phase after one
+statusless GET transport error, before either reader ran, so it does not test
+the larger allowance on pure-history inventory. The crash criteria also remain
+unmet. No single layout qualifies against the full frozen G2 acceptance
+criteria, so no layout is selected. Pure history remains the simpler
+comparison candidate; hybrid remains a candidate. Do not treat c32 as a cap
+confirmation or rerun into green; any later confirmation needs a separate
+evidence-based freeze and must remain within the campaign budget. All prior
+statuses remain intact.
+
+
+### 2026-12-07 128 KiB response-cap confirmation stopped in writer phase
+
+Run `c32af5f4-2657-4a7b-b188-ade257c0f5b1` was separately frozen after run
+2237. It used the same pinned SlateDB 0.18.1 source (`dce1190af8a795b838e2f16d2b039b2fcaf99dc6`), source manifest
+`a9378b269e00dd51608f78c16418108513fc16f8294c1b4887b959a3a9a0b016`, release
+worker `c5c11a60f9f70b2e6778476c31d273364bd449e0bb92fb90be9d63a159d55c56`, and
+a separately pinned coordinator with the per-response downstream allowance
+raised from 64 to 128 KiB. Its coordinator SHA-256 is
+`c31b3ce4a294fd1175c25c77969db5ea856da86527673869a05edf3e803885a9`; the
+original coordinator and pin were preserved. The workload, attempt and request
+body quotas, correctness criteria, cleanup boundary and $0.75 reserve were
+unchanged. The response allowance was a downstream frame-consumption limit,
+not a hard wire-byte, transport-allocation or RSS bound.
+
+The run started with zero current objects under its exact prefix, and its
+read-only preflight verified the dedicated principal, existing role scopes,
+StorageV2 / North Europe / Hot / Standard_GZRS / HTTPS-only account, versioning,
+change feed, seven-day blob/container soft delete and six-day restore. The
+worker settled with return code 0 after 75.159 seconds, before its 150-second
+deadline; peak sampled RSS was 23,936 KiB at 250-ms sampling. It emitted both
+layout writer markers and the writer profile marker. However, the history
+writer HTTP counters contained one GET transport error with no provider status.
+The strict coordinator parser rejected that phase and omitted the history
+per-layout HTTP snapshot, classifying it `writer_measurement_missing`. The
+worker emitted 881 HTTP attempts, 25 Batch requests/parts, 50,034 declared
+request bytes, 610,239 lower-layer polled response bytes, 437 2xx, 443 4xx and
+one transport error. It recorded no 5xx, other status, body-read errors,
+incomplete response bodies or dropped diagnostics. The 397 captured provider
+error records were `BlobNotFound`; the response diagnostic set had 210 complete
+records, including 57 complete LIST bodies, with a largest polled LIST body of
+50,337 bytes. Those LIST measurements belong to the writer phase only. Neither
+the hybrid nor pure-history reader launched, so this run did not exercise the
+128 KiB limit on the pure-history retained inventory and earns no reader or
+layout credit. The failed GET had no request identity/status/error class that
+establishes its cause; the worker completed well before its grant/deadline
+expiry, which does not prove whether the transport error was a transient
+connection problem or another condition.
+
+The original coordinator result remains byte-for-byte unchanged at SHA-256
+`45af18be1b01db9c5384707898695dd4d3d89b78ac656706e612e64a80849520` and keeps
+its `inconclusive_unresolved_mutation_outcome` classification. The terminal
+journal has 217 dispatch/outcome pairs: 192 PUTs with terminal 201 outcomes
+and 25 POSTs with outer 202/ambiguous outcomes. A separate offline
+reconciliation used the raw per-layout HTTP records and the existing
+batch-completion predicate: history had zero batch calls; hybrid had exactly
+25 calls/parts, 25 validated successful 2xx parts, and no validation or body
+errors. The journal predicate then matched all 25 POSTs by batch-root path
+hash and count, resolving all mutations for cleanup. This association is
+count/path based, not a request-ID join. Independent review approved the
+additive reconciliation. It does not turn the writer phase into a pass or
+change the original result.
+
+Cleanup was initially withheld by the coordinator while the POST outcomes
+were unresolved. After review, a fresh Entra listing of the exact run prefix
+found 100 current objects; 100 conditional deletes used those rows' ETags and
+stayed within that prefix. The first local addendum writer raised an
+`AttributeError` after the delete loop, so per-command return-code totals were
+not persisted; the original run result was not modified. A separate Entra
+current-object and version listing then found zero current objects and 192
+retained version rows across 125 unique object names. Of those rows, 186 had
+known sizes totaling 33,468 bytes and six sizes were unknown; version IDs were
+present on every row, while current/deleted state was unknown on all 192. No
+version-specific or delete-marker-specific deletion was attempted. The
+sanitized [run receipt](azure-retention-cap-confirmation-2026-12-07.json)
+preserves the original result hash, additive reconciliation, cleanup limitation,
+independent zero-current result and version inventory hash.
+
+For the writer phase, 881 HTTP attempts plus 25 Batch parts give an upper-bound
+transaction proxy of USD $0.0105549 at USD $0.1165 per 10,000 operations. The
+107 known storage CLI list/delete/version-list commands add a coarse
+one-transaction-per-command proxy of USD $0.00124655; pagination and internal
+requests are not observed. The 610,239 connector-observed response bytes would
+be about USD $0.000053 at the published gross North Europe internet-egress rate
+of USD $0.087/GB, ignoring the monthly free allowance. For the 881 dispatched
+attempts, the derived 128 KiB downstream allowance is 110.125 MiB and about
+USD $0.0101 at that gross rate; it is not a strict wire-transfer cap because a
+full crossing frame and already-admitted requests can complete. The separately
+frozen three-phase maximum remains 384 MiB (about USD $0.04 gross). Known
+retained storage plus geo-replication estimates to USD $0.0000020951 per
+30-day month; six unknown-size rows are excluded. Request-body replication is
+estimated at USD $0.00000100068. Actual billing and egress were not observed;
+CPU and temporary disk were not measured. The campaign estimate remains USD
+$17.75 before this run plus the USD $0.75 reserve, or USD $18.50, below the
+USD $20 reforecast marker and USD $25 estimate limit. These values are
+estimates, not a hard billing cap.
+
+The separate `9ed21721-3f38-40a7-8d46-461793d831bd` run remains the pass for
+the accepted-then-dropped control, never-dispatched control and all eight
+freshness rounds. It does not classify c19's statusless third-round root PUT.
+The original c19 dispatch receipt still lacks its raw mutation journal, exact
+dispatch/outcome time, transport class and delegated-SAS expiry; deadlines and
+the seven-day certificate validity cannot establish whether Azure committed
+the write. Grant admission and durable publisher accounting are fixed, but all
+six frozen crash publish/recovery phases remain below their observed-attempt
+floors. Neither layout meets the complete frozen criteria, and this writer-only
+run cannot select one. Preserve every failed and inconclusive run; do not
+repeat or increase the cap without a new evidence-based freeze.
+
+
+### 2026-12-07 128 KiB response-cap confirmation passed both retention readers
+
+This separately frozen confirmation follows run 2237's failed pure-history inventory and c32's writer-only transport failure. It does not change either result. The pre-write freeze is [issue comment 7470292464](https://github.com/trickle-labs/rockstream2/issues/139#issuecomment-7470292464).
+
+Run `9fc238e9-4799-4b94-868f-bdd46a354213` used exact prefix `rockstream-g02-9fc238e9-4799-4b94-868f-bdd46a354213/`, source commit `dce1190af8a795b838e2f16d2b039b2fcaf99dc6`, SlateDB 0.18.1, source manifest `a9378b269e00dd51608f78c16418108513fc16f8294c1b4887b959a3a9a0b016`, release worker `c5c11a60f9f70b2e6778476c31d273364bd449e0bb92fb90be9d63a159d55c56`, and coordinator `85fa3979f05b73f0b33a3ec7b98b091b2efd0d6fcf677495ddd5a14c1eac760e`. It started with zero current objects under that prefix. Preflight reverified the designated service principal and subscription, the three intended role assignments, StorageV2 / North Europe / Hot / Standard_GZRS / HTTPS-only, versioning, change feed, seven-day blob/container soft delete and six-day restore. The workers used only container-scoped HTTPS user-delegation SAS. No account keys or unrelated prefixes were accessed, and no account, role, container or infrastructure settings were changed.
+
+The existing `bounded-retention-v1` workload completed in order: one writer, one fresh hybrid reader and one pure-history reader over 32 updates, checkpoints 8/16/24, latest cut 32, pinned cut 24 and retained cuts 29–32. All three workers settled with return code 0, no forced termination, and below the 150-second deadline. The writer recorded both layout markers. The hybrid and history readers passed point and scan reads at cuts 24/29/30/31/32, rejected cut 28, reopened and wrote the durable marker, and completed the 30-second idle observations. The hybrid missing-delta delete/restore control passed. No statusless transport error occurred in this run.
+
+| Phase | HTTP attempts (2xx / 4xx / 5xx / transport) | Batch parts validated | Declared request bytes | Consumed response bytes | Elapsed / sampled max RSS | Mutation journal |
+| --- | ---: | ---: | ---: | ---: | --- | --- |
+| Writer | 872 (431 / 441 / 0 / 0) | 25 / 25 | 50,034 | 599,614 | 73.445 s / 23,712 KiB | 217 dispatches, 217 outcomes, terminal |
+| Hybrid delta reader | 542 (240 / 302 / 0 / 0) | 1 / 1 | 21,426 | 755,497 | 97.582 s / 24,352 KiB | 33 dispatches, 33 outcomes, terminal |
+| Pure-history reader | 480 (167 / 313 / 0 / 0) | 0 / 0 | 9,552 | 681,975 | 86.127 s / 23,616 KiB | 21 dispatches, 21 outcomes, terminal |
+
+Aggregate worker accounting was 1,894 HTTP attempts plus 26 Batch parts, 81,012 declared request bytes and 2,037,086 consumed response bytes. All attempt outcomes were classified; there were no 5xx statuses, transport errors, response-body errors, incomplete bodies, Batch validation errors, unresolved mutation outcomes or dropped diagnostics. The three workers recorded 204, 202 and 121 response-body diagnostics respectively, all with zero drops. Stage counter deltas can overlap background requests; worker-wide snapshots are the accounting authority and per-stage attempt attribution is approximate. Maximum sampled RSS was 24,352 KiB at 250-ms sampling; CPU and temporary disk were not measured.
+
+Pure-history inventory contained an unknown-length 67,703-byte HTTP 200 LIST body with terminal `complete` under the 128 KiB allowance. Its writer's inventory stages consumed 79,385 bytes before idle and 67,703 bytes after idle; the pure-history reader's retained-inventory stage consumed 63,360 bytes. The 67,703-byte body is larger than the earlier 64 KiB limit, where run 2237 observed the same byte count with `early_drop`. This confirms that the response cap admits a list body of that size at 128 KiB and strongly supports the cap-rejection explanation for 2237. The earlier `list_item` error still has no direct request-ID/error-chain link, so the cause of that particular SDK error remains unproven. c32 remains its separate inconclusive writer-phase result.
+
+Both layouts passed this retention comparison. Their combined writer plus reader measurements were:
+
+| Layout | HTTP attempts + Batch parts | Declared request bytes | Consumed response bytes | Known retained bytes | Unknown-size version rows |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Pure history | 904 + 0 | 25,097 | 1,039,075 | 25,097 | 6 |
+| Hybrid | 990 + 26 | 55,915 | 998,011 | 38,686 | 6 |
+
+The 245-row retained-version inventory had 177 unique names, 233 known-size rows totaling 63,783 bytes, and 12 unknown sizes. Version IDs were present for all rows, but current/deleted state was unknown for all 245; no version or delete-marker deletion was attempted. By layout, pure history had 111 version rows and hybrid 134. The coordinator conditionally deleted 152 current objects under this exact prefix and verified zero. A separate Entra-authenticated CLI recheck of only this prefix at `2026-12-07T03:21:05Z` also returned zero current blobs. This is a later current-state check, not a timestamp for the original cleanup; its sanitized private invocation record SHA-256 is `1ebcff874d38c0a36eb774500ae268980c3737564a3ee509e53d09243f144c57`.
+
+During the 30-second writable-idle sample, pure history made 96 requests and stayed at 78 objects / 24,120 bytes; hybrid made 163 requests and grew from 66 objects / 32,389 bytes to 72 / 36,599 bytes. The separate reader-idle samples observed 39 history requests and zero hybrid requests. A one-sample, 30-day linear extrapolation at the frozen highest transaction rate estimates USD $96.62/month for history writable polling, $164.04/month for hybrid writable polling, $39.25/month for history reader polling and $0/month for hybrid reader polling. These are request-cost proxies, not billing observations; they omit provisioned compute and were not compared against a frozen per-layout monthly cost limit. They do not establish an economic winner.
+
+At the frozen transaction rate, worker requests/Batch parts proxy to USD $0.022368. The coordinator counted 160 Azure CLI data-command invocations; two independent post-run exact-prefix listings bring the known command count to 162 and the coarse proxy to USD $0.0018873. Gross egress estimated from observed response bytes is USD $0.00017723; the full frozen 384 MiB downstream allowance estimates to about USD $0.04 gross. Known retained storage plus geo-replication is estimated at USD $0.00000399 per 30-day month, excluding 12 unknown-size rows; request-body replication is estimated at USD $0.00000162. Actual billing was not queried. Campaign estimate moved from USD $18.50 to USD $19.25 including the USD $0.75 run reserve, below the USD $20 reforecast marker and USD $25 estimated limit. These figures are estimates/proxies, not a billing cap. The [sanitized receipt](azure-retention-response-cap-confirmation-2026-12-07.json) preserves per-class counters, phase journals, body diagnostics, inventory, cleanup and cost evidence.
+
+For the retention comparison, pure history is the simpler passing arm and showed fewer provider transactions, fewer request bytes, fewer known retained bytes and lower writable-idle request activity. This is not an overall G2 layout selection: the six frozen crash phases still miss their observed-attempt credit minima and receive no crash credit. The quota-admission floors and observed-attempt credit minima are distinct; the 512-attempt grants passed admission, while actual attempt counts remained below the frozen credit thresholds. The previously recorded crashes remain unchanged and are not rerun. The accepted-then-dropped/never-dispatched/eight-round metadata pass remains `9ed21721-3f38-40a7-8d46-461793d831bd`; c19's original statusless third-round root PUT remains unresolved, with no Azure commit result inferred. No single layout currently qualifies against the full #139 criteria, so the overall layout remains unselected and issue #139 remains open.

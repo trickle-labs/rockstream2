@@ -1,0 +1,177 @@
+{
+  "title": "Sanitized receipt for the separately frozen 128 KiB retention confirmation",
+  "run_id": "c32af5f4-2657-4a7b-b188-ade257c0f5b1",
+  "exact_prefix": "rockstream-g02-c32af5f4-2657-4a7b-b188-ade257c0f5b1/",
+  "profile": "bounded-retention-v1",
+  "source_commit": "dce1190af8a795b838e2f16d2b039b2fcaf99dc6",
+  "slate_db": "0.18.1",
+  "source_manifest_sha256": "a9378b269e00dd51608f78c16418108513fc16f8294c1b4887b959a3a9a0b016",
+  "worker_sha256": "c5c11a60f9f70b2e6778476c31d273364bd449e0bb92fb90be9d63a159d55c56",
+  "coordinator_sha256": "c31b3ce4a294fd1175c25c77969db5ea856da86527673869a05edf3e803885a9",
+  "helper_sha256": "a62e5ce9235faad6528ee8324a5f6d8ba32a7f053e3e913368034fa22185fcf6",
+  "original_result_sha256": "45af18be1b01db9c5384707898695dd4d3d89b78ac656706e612e64a80849520",
+  "original_writer_stdout_sha256": "dad17d31fbe1718caf202935f3ee1990971f2008986c3b89b8a43b7ab022d577",
+  "original_writer_journal_sha256": "303064864e6fefafb2f4fcbed44f2a522db60ca292ed15309ea50e2cef995777",
+  "status": {
+    "original_coordinator_status": "inconclusive_unresolved_mutation_outcome",
+    "additive_run_classification": "inconclusive_writer_phase_transport_error_no_readers",
+    "original_result_file_changed": false,
+    "original_result_status_promoted": false,
+    "writer_profile_marker_emitted": true,
+    "writer_layout_markers_emitted": [
+      "history",
+      "hybrid"
+    ],
+    "coordinator_phase_marker_pass": false,
+    "coordinator_error_category": "writer_measurement_missing",
+    "explanation": "One history GET transport error made the strict per-layout parser omit history HTTP metrics. The worker settled with return code 0 after 75.159 seconds; the writer emitted both layout markers, but the run was not accepted. Neither reader phase launched, so this run did not exercise the 128 KiB cap on pure-history inventory or qualify either layout.",
+    "transport_error": {
+      "count": 1,
+      "class": "GET in history writer metrics",
+      "provider_status": null,
+      "request_identity": "No per-attempt transport identity was retained",
+      "cause": "Unknown; the evidence does not distinguish a transient connection failure, client timeout, or another transport condition."
+    }
+  },
+  "authority": {
+    "verified_before_run": true,
+    "principal_type": "servicePrincipal",
+    "account": "grovetest3",
+    "container": "rockstream-g2-qualification",
+    "region": "North Europe",
+    "account_kind": "StorageV2",
+    "tier": "Hot",
+    "redundancy": "Standard_GZRS",
+    "https_only": true,
+    "roles": [
+      "Storage Blob Data Contributor at dedicated-container scope",
+      "Storage Blob Delegator at storage-account scope",
+      "Reader at storage-account scope"
+    ],
+    "versioning_enabled": true,
+    "change_feed_enabled": true,
+    "blob_soft_delete_days": 7,
+    "container_soft_delete_days": 7,
+    "restore_days": 6,
+    "storage_account_keys_used": false,
+    "settings_or_roles_changed": false
+  },
+  "worker_observations": {
+    "elapsed_seconds": 75.159,
+    "worker_deadline_seconds": 150,
+    "max_sampled_rss_kib": 23936,
+    "rss_sample_interval_ms": 250,
+    "cpu_measured": false,
+    "temporary_disk_measured": false,
+    "http_attempts": 881,
+    "batch_requests": 25,
+    "batch_parts": 25,
+    "transaction_upper_bound": 906,
+    "declared_request_body_bytes": 50034,
+    "lower_layer_response_body_bytes_polled": 610239,
+    "status_2xx": 437,
+    "status_4xx": 443,
+    "status_5xx": 0,
+    "status_other": 0,
+    "transport_errors": 1,
+    "response_body_errors": 0,
+    "incomplete_response_bodies": 0,
+    "provider_errors": {
+      "BlobNotFound": 397,
+      "dropped": 0
+    },
+    "response_body_diagnostics": {
+      "records": 210,
+      "dropped": 0,
+      "terminal_states": {
+        "complete": 210
+      },
+      "list_responses": 57,
+      "largest_list_body_bytes_polled": 50337
+    },
+    "note": "These are connector observations, not billing records. The single failed GET had no provider status; do not infer its cause."
+  },
+  "mutation_reconciliation": {
+    "original_journal_dispatches": 217,
+    "original_journal_outcomes": 217,
+    "original_put_201_terminal_outcomes": 192,
+    "original_post_202_ambiguous_outcomes": 25,
+    "additive_batch_completion_proof": {
+      "requests": 25,
+      "parts": 25,
+      "validated_response_parts": 25,
+      "successful_2xx_response_parts": 25,
+      "response_validation_errors": 0,
+      "response_body_errors": 0,
+      "response_body_incomplete": 0,
+      "journal_unresolved_after_addendum": 0,
+      "evidence": "Exact history zero-batch counters plus the existing writer batch-completion predicate; all 25 POSTs share the validated run batch-root path hash. This is count/path association, not a per-request ID join."
+    },
+    "independent_review_approved_additive_reconciliation": true
+  },
+  "cleanup": {
+    "initial_exact_prefix_current_objects": 0,
+    "fresh_exact_prefix_current_objects_before_cleanup": 100,
+    "conditional_etag_delete_commands_attempted": 100,
+    "per_command_return_code_tally_preserved": false,
+    "recorder_error": "The first additive cleanup receipt writer raised AttributeError after the conditional-delete loop. It did not modify the original result file. Per-command return-code totals were not preserved.",
+    "independent_entra_relist_date_utc": "2026-12-07",
+    "independent_entra_relist_current_objects": 0,
+    "scope_verified": "The fresh cleanup listing and every conditional delete were restricted to this exact run prefix; the independent listing also queried only this prefix.",
+    "version_specific_or_delete_marker_deletion_attempted": false,
+    "version_inventory_after_cleanup": {
+      "listing_complete": true,
+      "rows": 192,
+      "unique_object_names": 125,
+      "known_size_rows": 186,
+      "known_size_bytes": 33468,
+      "unknown_size_rows": 6,
+      "rows_with_unknown_deleted_state": 192,
+      "rows_flagged_deleted_true": 0,
+      "missing_version_ids": 0,
+      "sanitized_inventory_sha256": "66eeb51702e741b52cb3dc349520635e9cbf0e8b6a78aa1e6874cdb106e86eb5",
+      "layouts": {
+        "history": {
+          "rows": 90,
+          "known_size_rows": 87,
+          "known_size_bytes": 15545,
+          "unknown_size_rows": 3
+        },
+        "hybrid": {
+          "rows": 102,
+          "known_size_rows": 99,
+          "known_size_bytes": 17923,
+          "unknown_size_rows": 3
+        }
+      }
+    },
+    "interpretation": "The independent listing establishes zero current objects. Deleted/current state is unknown for retained version rows; no claim is made that delete markers were absent."
+  },
+  "cost_estimates": {
+    "actual_billing_observed": false,
+    "actual_response_egress_observed": false,
+    "worker_transaction_proxy_usd": 0.0105549,
+    "azure_data_cli_command_proxy": {
+      "command_count": 107,
+      "usd_at_one_transaction_per_command": 0.00124655,
+      "limitation": "Counts known storage list/delete/version-list command invocations; it is a proxy, not a billing observation. Internal requests or pagination are not separately observed."
+    },
+    "observed_response_transfer_gross_estimate_usd_at_0_087_per_decimal_gb": 0.000053090793,
+    "one_launched_phase_downstream_response_allowance_bytes": 115474432,
+    "one_launched_phase_downstream_response_allowance_mib": 110.125,
+    "one_launched_phase_gross_egress_estimate_usd": 0.010046275584,
+    "all_three_phase_frozen_response_allowance_bytes": 402653184,
+    "all_three_phase_gross_egress_estimate_usd_rounded": 0.04,
+    "known_retained_bytes_full_30_day_storage_estimate_usd": 0.0000014257368,
+    "known_retained_bytes_geo_replication_estimate_usd": 6.6936e-7,
+    "request_body_geo_replication_estimate_usd": 0.00000100068,
+    "unknown_size_rows_excluded": 6,
+    "campaign_estimate_before_usd": 17.75,
+    "run_reserve_usd": 0.75,
+    "campaign_estimate_after_usd": 18.5,
+    "campaign_reforecast_marker_usd": 20,
+    "campaign_estimated_limit_usd": 25,
+    "response_allowance_limit": "Limited accounts a polled frame before rejecting it; in-flight responses can finish. These are downstream allowances, not strict wire-byte, transport-allocation, or RSS bounds.",
+    "source": "https://azure.microsoft.com/en-us/pricing/details/bandwidth/"
+  }
+}
