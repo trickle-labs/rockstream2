@@ -40,11 +40,13 @@ Use the earliest durable end-to-end increment to test a representative shape fro
 
 If the baseline cannot meet the frozen envelope, investigate the measured bottleneck and choose a bounded improvement, explicitly revise the workload/profile, or stop that experiment. Missing access, inconclusive data or a failed safety case remains visible. Scope changes require a new declared comparison; do not relax correctness, freshness or durability inside the old result.
 
+A qualified baseline is not an upper bound on ambition. Storage engines, execution libraries and physical representations are implementation choices. An unmet workload contract or a material measured improvement over a safe baseline can justify specialization; the baseline need not fail its minimum acceptance criteria first. Freeze the workload, benefit threshold, applicable invariants, service envelope and finite comparison budget, then account for the full lifetime implementation, verification, recovery and operating cost. Prefer upstream mechanisms when they meet the objective, without making library reuse itself an objective. Do not add a speculative mechanism, second authority protocol or additional gate.
+
 ### 4. Prove the differentiators one at a time
 
 After the applicable baseline gates, choose the smallest mechanism that improves a selected workload: same-cadence sharing in one explicit publication group or one finite eligible factorization rule. Prove exact independent-oracle parity and lower complete lifetime cost, including build, retention, recovery and failure behavior. Retain the first-order reference and explicit rejection/fallback for ineligible shapes; no generalized optimizer is needed to prove the first gain.
 
-Independent schedules/history, online isolation, pipelining, serving pools, distribution and advanced SQL remain real goals with the dependencies in ADR 0013. Add them for a named workload requirement or demonstrated limit and qualify the combinations actually offered. Preserve one production runtime and layout; retain reference oracles, but retire failed prototypes and unused production paths. A workload that outgrows the single-node availability or capacity envelope waits for its qualified distributed profile.
+Independent schedules/history, online isolation, pipelining, serving pools, distribution and advanced SQL remain real goals with the dependencies in ADR 0013. Add them for a named workload requirement or demonstrated limit and qualify the combinations actually offered. Preserve one coherent production runtime and storage architecture, which may combine complementary qualified representations under the same logical contracts; retain reference oracles, but retire failed prototypes and superseded or unused production paths. A workload that outgrows the single-node availability or capacity envelope waits for its qualified distributed profile.
 
 ## Consequences and alternatives
 
