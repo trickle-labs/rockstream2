@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path as FsPath, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -32,6 +32,17 @@ const ORDERS: RelationId = RelationId(2);
 const CLIENT: ClientId = ClientId(44);
 const GENERATION: ClientGeneration = ClientGeneration(1);
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
 
 struct FixtureCut {
     input: InputTransaction,
@@ -700,16 +711,18 @@ async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
 
 #[cfg(unix)]
 fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .arg("--exact")
-        .arg("tests::sigkill_child")
-        .arg("--nocapture")
-        .env("ROCKSTREAM_ISSUE448_CHILD", mode)
-        .env("ROCKSTREAM_ISSUE448_ROOT", root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut child = ChildGuard(
+        Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::sigkill_child")
+            .arg("--nocapture")
+            .env("ROCKSTREAM_ISSUE448_CHILD", mode)
+            .env("ROCKSTREAM_ISSUE448_ROOT", root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let ready_path = root.join("ready");
     let mut ready = false;
     for _ in 0..3000 {
@@ -717,26 +730,24 @@ fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
             ready = true;
             break;
         }
-        if child.try_wait().unwrap().is_some() {
+        if child.0.try_wait().unwrap().is_some() {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     if !ready {
-        let _ = child.kill();
-        let _ = child.wait();
         panic!("child did not reach crash boundary: {mode}");
     }
     let boundary = std::fs::read_to_string(ready_path).unwrap();
     assert!(
         Command::new("kill")
             .arg("-KILL")
-            .arg(child.id().to_string())
+            .arg(child.0.id().to_string())
             .status()
             .unwrap()
             .success()
     );
-    let status = child.wait().unwrap();
+    let status = child.0.wait().unwrap();
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(status.signal(), Some(9));
     boundary
