@@ -17,7 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::{Path as FsPath, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -32,6 +32,17 @@ const ORDERS: RelationId = RelationId(2);
 const CLIENT: ClientId = ClientId(44);
 const GENERATION: ClientGeneration = ClientGeneration(1);
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct ChildGuard(Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = self.0.kill();
+        }
+        let _ = self.0.wait();
+    }
+}
 
 struct FixtureCut {
     input: InputTransaction,
@@ -406,6 +417,19 @@ fn runtime_limits() -> (DurableLimits, RuntimeLimits) {
             max_plan_descriptor_bytes: 128 * 1024,
         },
     )
+}
+
+fn scaled_runtime_limits() -> (DurableLimits, RuntimeLimits) {
+    let (mut durable, mut runtime) = runtime_limits();
+    durable.admission.max_changes_per_transaction = 256;
+    durable.admission.max_primary_key_images = 256;
+    durable.admission.max_transaction_bytes = 512 * 1024;
+    durable.admission.max_primary_key_bytes = 512 * 1024;
+    durable.max_segment_bytes = 512 * 1024;
+    runtime.engine.state_rows = 512;
+    runtime.engine.input_rows = 256;
+    runtime.engine.work = 100_000_000_000;
+    (durable, runtime)
 }
 
 fn fence(owner_generation: u64) -> Fence {
@@ -804,6 +828,50 @@ async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
 }
 
 #[cfg(unix)]
+fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
+    let mut child = ChildGuard(
+        Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("tests::sigkill_child")
+            .arg("--nocapture")
+            .env("ROCKSTREAM_ISSUE448_CHILD", mode)
+            .env("ROCKSTREAM_ISSUE448_ROOT", root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let ready_path = root.join("ready");
+    let mut ready = false;
+    for _ in 0..3000 {
+        if ready_path.exists() {
+            ready = true;
+            break;
+        }
+        if child.0.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if !ready {
+        panic!("child did not reach crash boundary: {mode}");
+    }
+    let boundary = std::fs::read_to_string(ready_path).unwrap();
+    assert!(
+        Command::new("kill")
+            .arg("-KILL")
+            .arg(child.0.id().to_string())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let status = child.0.wait().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(9));
+    boundary
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
     for mode in [
@@ -815,41 +883,7 @@ async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
         "writer-acquired",
     ] {
         let root = new_dir(mode);
-        let executable = std::env::current_exe().unwrap();
-        let mut child = Command::new(executable)
-            .arg("--exact")
-            .arg("tests::sigkill_child")
-            .arg("--nocapture")
-            .env("ROCKSTREAM_ISSUE448_CHILD", mode)
-            .env("ROCKSTREAM_ISSUE448_ROOT", &root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let ready_path = root.join("ready");
-        let mut ready = false;
-        for _ in 0..3000 {
-            if ready_path.exists() {
-                ready = true;
-                break;
-            }
-            if child.try_wait().unwrap().is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(ready, "child did not reach crash boundary: {mode}");
-        assert!(
-            Command::new("kill")
-                .arg("-KILL")
-                .arg(child.id().to_string())
-                .status()
-                .unwrap()
-                .success()
-        );
-        let status = child.wait().unwrap();
-        use std::os::unix::process::ExitStatusExt;
-        assert_eq!(status.signal(), Some(9));
+        sigkill_child_at(&root, mode);
 
         let (plan, schemas) = plans();
         let store = local_store(&root);
@@ -878,6 +912,109 @@ async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
         );
         assert_eq!(runtime.status().published_upper, Epoch(1));
         drop(runtime);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_after_scaled_publish_cas_response_loss_recovers_and_advances() {
+    for unrelated_count in [1usize, 10, 100] {
+        let mode = format!("scaled-publish-inflight-{unrelated_count}");
+        let root = new_dir(&mode);
+        assert_eq!(sigkill_child_at(&root, &mode), "metadata/root");
+        let accepted_token = std::fs::read_to_string(root.join("accepted-token")).unwrap();
+
+        let (plan, schemas) = plans();
+        let (durable_limits, limits) = scaled_runtime_limits();
+        let store: Arc<dyn ObjectStore> = local_store(&root);
+        let mut recovered = DurableJoinCount::open(
+            store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(2),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &plan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.status().accepted_upper, Epoch(3));
+        assert_eq!(recovered.status().computed_upper, Epoch(3));
+        assert_eq!(recovered.status().published_upper, Epoch(3));
+
+        let history = fixture(fence(1), &schemas);
+        let (_, background_customers, background_orders) =
+            unrelated_populated_groups(fence(1), &schemas, unrelated_count);
+        let mut populated_customers = history[0].customers.clone();
+        populated_customers.extend(background_customers.clone());
+        let mut populated_orders = history[0].orders.clone();
+        populated_orders.extend(background_orders.clone());
+        let mut updated_customers = history[1].customers.clone();
+        updated_customers.extend(background_customers.clone());
+        let mut updated_orders = history[1].orders.clone();
+        updated_orders.extend(background_orders.clone());
+        for (upper, expected_cut) in [
+            (Epoch(0), BTreeMap::new()),
+            (
+                Epoch(1),
+                expected(&history[0].customers, &history[0].orders),
+            ),
+            (Epoch(2), expected(&populated_customers, &populated_orders)),
+            (Epoch(3), expected(&updated_customers, &updated_orders)),
+        ] {
+            assert_eq!(
+                observed(&recovered.pin_cut(upper).unwrap().read().await.unwrap()),
+                expected_cut,
+                "recovered cut {upper:?} at {unrelated_count}x"
+            );
+        }
+
+        let mut fixed_input = history[1].input.clone();
+        fixed_input.identity.sequence = Sequence(2);
+        let AcceptResult::Accepted(replayed) = recovered.accept(fixed_input).await.unwrap() else {
+            panic!("durably accepted retry did not return its stable token")
+        };
+        assert_eq!(format!("{replayed:?}"), accepted_token);
+        let resolved = recovered.wait_for_publication(replayed).await.unwrap();
+        assert_eq!(
+            observed(&resolved.read().await.unwrap()),
+            expected(&updated_customers, &updated_orders)
+        );
+
+        assert!(matches!(
+            DurableJoinCount::open(
+                store.clone(),
+                object_store::path::Path::from("metadata/root"),
+                scope(),
+                fence(1),
+                durable_limits,
+                limits,
+                schemas.clone(),
+                &plan,
+            )
+            .await,
+            Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Fenced)
+        ));
+
+        let mut next_input = history[2].input.clone();
+        next_input.identity.sequence = Sequence(3);
+        next_input.fence = fence(2);
+        let mut final_customers = history[2].customers.clone();
+        final_customers.extend(background_customers);
+        let mut final_orders = history[2].orders.clone();
+        final_orders.extend(background_orders);
+        let AcceptResult::Accepted(next) = recovered.accept(next_input).await.unwrap() else {
+            panic!("owner takeover could not advance the root")
+        };
+        recovered.wait_for_publication(next).await.unwrap();
+        assert_eq!(recovered.status().published_upper, Epoch(4));
+        assert_eq!(
+            observed(&recovered.pin_cut(Epoch(4)).unwrap().read().await.unwrap()),
+            expected(&final_customers, &final_orders)
+        );
+        drop(recovered);
         std::fs::remove_dir_all(root).unwrap();
     }
 }
@@ -998,15 +1135,7 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
     let mut stage_measurements = Vec::new();
     for unrelated_count in [1usize, 10, 100] {
         let (plan, schemas) = plans();
-        let (mut durable_limits, mut limits) = runtime_limits();
-        durable_limits.admission.max_changes_per_transaction = 256;
-        durable_limits.admission.max_primary_key_images = 256;
-        durable_limits.admission.max_transaction_bytes = 512 * 1024;
-        durable_limits.admission.max_primary_key_bytes = 512 * 1024;
-        durable_limits.max_segment_bytes = 512 * 1024;
-        limits.engine.state_rows = 512;
-        limits.engine.input_rows = 256;
-        limits.engine.work = 100_000_000_000;
+        let (durable_limits, limits) = scaled_runtime_limits();
         let root = new_dir(&format!("fixed-delta-{unrelated_count}"));
         let metrics = Arc::new(StoreMetrics::default());
         let store = Arc::new(DropRootResponseStore {
@@ -1246,6 +1375,49 @@ async fn sigkill_child() {
     };
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
+    if let Some(count) = mode.strip_prefix("scaled-publish-inflight-") {
+        let unrelated_count = count.parse::<usize>().unwrap();
+        let (durable_limits, limits) = scaled_runtime_limits();
+        let (store, block_root_put, _, skip_root_puts) =
+            local_store_with_boundaries(&root, Some(root.join("ready")));
+        let mut runtime = DurableJoinCount::open(
+            store,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &plan,
+        )
+        .await
+        .unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let history = fixture(fence(1), &schemas);
+        let AcceptResult::Accepted(seed) = runtime.accept(history[0].input.clone()).await.unwrap()
+        else {
+            panic!("W1-G seed was rejected")
+        };
+        runtime.wait_for_publication(seed).await.unwrap();
+        let (background, _, _) = unrelated_populated_groups(fence(1), &schemas, unrelated_count);
+        let AcceptResult::Accepted(populate) = runtime.accept(background).await.unwrap() else {
+            panic!("unrelated populated groups were rejected")
+        };
+        runtime.wait_for_publication(populate).await.unwrap();
+        let mut fixed_input = history[1].input.clone();
+        fixed_input.identity.sequence = Sequence(2);
+        let AcceptResult::Accepted(fixed) = runtime.accept(fixed_input).await.unwrap() else {
+            panic!("fixed-delta input was rejected")
+        };
+        std::fs::write(root.join("accepted-token"), format!("{fixed:?}")).unwrap();
+        skip_root_puts.store(1, Ordering::Release);
+        block_root_put.store(true, Ordering::Release);
+        runtime.wait_for_publication(fixed).await.unwrap();
+        panic!("child returned after the successful root CAS boundary")
+    }
     if mode == "writer-acquired" {
         let store = local_store(&root);
         drop(open_runtime(store.clone(), 1, &plan, schemas.clone()).await);
