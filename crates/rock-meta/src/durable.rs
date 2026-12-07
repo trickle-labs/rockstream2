@@ -311,7 +311,7 @@ impl DurableAdmission {
         if root_result.meta.e_tag.is_none() && root_result.meta.version.is_none() {
             return Err(DurableError::Corrupt);
         }
-        let root_bytes = root_result.bytes().await?;
+        let root_bytes = root_result.bytes().await.map_err(DurableError::Storage)?;
         let root = decode_root(&root_bytes, root_limit(limits))?;
         if root.scope != scope
             || root.manifest_path != manifest_path(&root_path, root.revision, root.manifest_digest)
@@ -323,13 +323,19 @@ impl DurableAdmission {
             });
         }
         let manifest_path = Path::from(root.manifest_path);
-        let manifest_result = store.get(&manifest_path).await?;
+        let manifest_result = store
+            .get(&manifest_path)
+            .await
+            .map_err(DurableError::Storage)?;
         if usize::try_from(manifest_result.meta.size)
             .map_or(true, |size| size > limits.max_manifest_bytes)
         {
             return Err(DurableError::ResourceLimit);
         }
-        let manifest_bytes = manifest_result.bytes().await?;
+        let manifest_bytes = manifest_result
+            .bytes()
+            .await
+            .map_err(DurableError::Storage)?;
         if checksum(&manifest_bytes)? != root.manifest_digest {
             return Err(DurableError::Corrupt);
         }
