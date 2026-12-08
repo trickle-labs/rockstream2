@@ -1,5 +1,5 @@
 use super::*;
-use futures_util::stream::BoxStream;
+use futures_util::{TryStreamExt, stream::BoxStream};
 use object_store::{
     GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMode, PutMultipartOptions,
     PutOptions, PutPayload, PutResult, UpdateVersion, local::LocalFileSystem, memory::InMemory,
@@ -2500,6 +2500,169 @@ async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sigkill_viewless_acceptance_recovers_pk_state_and_retry() {
+    let root = new_dir("zero-view-accepted");
+    assert_eq!(
+        sigkill_child_at(&root, "zero-view-accepted"),
+        "zero-view-accepted"
+    );
+
+    let (durable_limits, _) = runtime_limits();
+    let (_, schemas) = plans();
+    let cuts = fixture(fence(1), &schemas);
+    let store: Arc<dyn ObjectStore> = local_store(&root);
+    let root_path = object_store::path::Path::from("metadata/root");
+    let (mut admission, replay) = DurableAdmission::open_with_replay(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(2),
+        durable_limits,
+        Some(&schemas),
+    )
+    .await
+    .unwrap();
+    assert!(
+        DurableAdmission::read_group_plan_descriptors(
+            store.clone(),
+            root_path.clone(),
+            scope(),
+            durable_limits,
+        )
+        .await
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(replay.len(), 1);
+    assert_eq!(replay[0].position, Epoch(0));
+    assert_eq!(replay[0].input, cuts[0].input);
+    assert_eq!(admission.input_head(), Epoch(1));
+    assert_eq!(admission.fence(), fence(2));
+
+    let assert_image = |admission: &DurableAdmission, cut: &FixtureCut| {
+        for change in &cut.input.changes {
+            assert_eq!(admission.image(&change.key), change.after.as_ref());
+        }
+        for (relation, key_schema, rows) in [
+            (CUSTOMERS, &schemas[0].key, &cut.customers),
+            (ORDERS, &schemas[1].key, &cut.orders),
+        ] {
+            for (&id, row) in rows {
+                let key = PrimaryKey::new(
+                    relation,
+                    Row::new(key_schema, vec![Value::BigInt(id)]).unwrap(),
+                );
+                assert_eq!(admission.image(&key), Some(row));
+            }
+        }
+    };
+    assert_image(&admission, &cuts[0]);
+
+    let retried = admission
+        .accept_with_receipt(cuts[0].input.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        format!("{retried:?}"),
+        std::fs::read_to_string(root.join("accepted-receipt")).unwrap()
+    );
+    assert_eq!(admission.input_head(), Epoch(1));
+
+    let stale = DurableAdmission::open_with_replay(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+        Some(&schemas),
+    )
+    .await;
+    assert!(matches!(stale, Err(DurableError::Fenced)));
+
+    let mut conflicting = cuts[0].input.clone();
+    conflicting.schemas[0].version += 1;
+    assert!(matches!(
+        admission.accept(conflicting).await,
+        Err(DurableError::Admission(rock_meta::Error::IdentityConflict))
+    ));
+    assert_eq!(admission.input_head(), Epoch(1));
+
+    let mut next = cuts[1].input.clone();
+    next.fence = fence(2);
+    let next_receipt = admission.accept_with_receipt(next.clone()).await.unwrap();
+    assert_eq!(
+        next_receipt.outcome,
+        Outcome::Accepted { position: Epoch(1) }
+    );
+    assert_eq!(admission.input_head(), Epoch(2));
+    assert_image(&admission, &cuts[1]);
+    assert_eq!(
+        admission.accept_with_receipt(next).await.unwrap(),
+        next_receipt
+    );
+    assert_eq!(admission.input_head(), Epoch(2));
+
+    drop(admission);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn viewless_recovery_rejects_missing_or_corrupt_accepted_segment() {
+    for corrupt in [false, true] {
+        let label = if corrupt {
+            "zero-view-corrupt-segment"
+        } else {
+            "zero-view-missing-segment"
+        };
+        let root = new_dir(label);
+        assert_eq!(
+            sigkill_child_at(&root, "zero-view-accepted"),
+            "zero-view-accepted"
+        );
+        let store = local_store(&root);
+        let prefix = object_store::path::Path::from("metadata/root/attempts");
+        let segments = store
+            .list(Some(&prefix))
+            .try_collect::<Vec<_>>()
+            .await
+            .unwrap();
+        assert_eq!(segments.len(), 1);
+        if corrupt {
+            store
+                .put(&segments[0].location, vec![0].into())
+                .await
+                .unwrap();
+        } else {
+            store.delete(&segments[0].location).await.unwrap();
+        }
+
+        let (durable_limits, _) = runtime_limits();
+        let (_, schemas) = plans();
+        let error = match DurableAdmission::open_with_replay(
+            store,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(2),
+            durable_limits,
+            Some(&schemas),
+        )
+        .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("damaged accepted input recovered as an empty log"),
+        };
+        if corrupt {
+            assert!(matches!(error, DurableError::Corrupt));
+        } else {
+            assert!(matches!(error, DurableError::Storage(_)));
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sigkill_after_scaled_publish_cas_response_loss_recovers_and_advances() {
     for unrelated_count in [1usize, 10, 100] {
         let mode = format!("scaled-publish-inflight-{unrelated_count}");
@@ -2978,6 +3141,31 @@ async fn sigkill_child() {
     };
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
+    if mode == "zero-view-accepted" {
+        let (durable_limits, _) = runtime_limits();
+        let mut admission = DurableAdmission::open(
+            local_store(&root),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+        )
+        .await
+        .unwrap();
+        admission
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let first = fixture(fence(1), &schemas).remove(0);
+        let receipt = admission.accept_with_receipt(first.input).await.unwrap();
+        assert_eq!(receipt.outcome, Outcome::Accepted { position: Epoch(0) });
+        std::fs::write(root.join("accepted-receipt"), format!("{receipt:?}")).unwrap();
+        std::fs::write(root.join("ready.tmp"), mode).unwrap();
+        std::fs::rename(root.join("ready.tmp"), root.join("ready")).unwrap();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    }
     if mode == "pinned-result-held" {
         let mut runtime = open_runtime(local_store(&root), 1, &plan, schemas.clone()).await;
         runtime
