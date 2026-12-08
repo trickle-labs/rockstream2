@@ -1,20 +1,22 @@
 //! First bounded durable single-process execution path.
 
 use object_store::{ObjectStore, path::Path};
-use rock_algebra::Plan;
-use rock_core::{Epoch, RelationId, Row, Schema};
+use rock_algebra::{Plan, PlanError};
+use rock_core::decimal::DecimalType;
+use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema};
 use rock_engine::{Error as EngineError, JoinCountEngine, Limits as EngineLimits};
 use rock_meta::{
     DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence, InputIdentity,
     InputTransaction, Outcome, PayloadDigest, Publication, RelationSchema, ResultRecord,
     ResultSnapshot, Scope, decode_result_record, encode_result_delta, encode_result_snapshot,
-    publication_id, snapshot_key,
+    publication_id, relation_schemas_match, snapshot_key,
 };
 use sha2::{Digest, Sha256};
 use slatedb::{CloseReason, Db, Error as SlateError, ErrorKind, Settings, WriteBatch};
 use std::{cmp::Ordering, fmt::Write as _, mem::size_of, sync::Arc};
 
 const PLAN_DESCRIPTOR_VERSION: &[u8] = b"rockstream-plan-descriptor-v1\0";
+const RUNTIME_PLAN_DESCRIPTOR_VERSION: &[u8] = b"rockstream-runtime-plan-v1\0";
 
 #[derive(Clone, Copy, Debug)]
 pub struct RuntimeLimits {
@@ -136,34 +138,9 @@ impl<'plan> DurableJoinCount<'plan> {
         {
             return Err(RuntimeError::ResourceLimit);
         }
-        let slate_path = slate_db_path(scope, &root_path);
-        let (mut admission, accepted) = DurableAdmission::open_with_replay(
-            store.clone(),
-            root_path,
-            scope,
-            fence,
-            durable_limits,
-        )
-        .await?;
-        let (db, slate_epoch) = open_fenced_db(
-            slate_path,
-            store,
-            admission.slate_epoch(),
-            durable_limits.max_attempts,
-            limits.max_snapshot_bytes,
-        )
-        .await?;
-        admission
-            .record_slate_epoch(fence.owner_generation, slate_epoch)
-            .await?;
-
-        let plan_digest = plan_digest(plan, limits.max_plan_descriptor_bytes)?;
-        let schema = plan.schema().clone();
-        let empty = encode_result_snapshot(&schema, &[], limits.max_snapshot_bytes)?;
-        let schema_digest: [u8; 32] = Sha256::digest(empty).into();
+        input_schemas.sort_by_key(|schema| schema.relation);
         let engine = JoinCountEngine::new(plan, limits.engine)?;
         let sources = engine.sources();
-        input_schemas.sort_by_key(|schema| schema.relation);
         let source_schemas = engine.source_schemas();
         if sources.0 == sources.1
             || input_schemas[0].relation == input_schemas[1].relation
@@ -177,6 +154,50 @@ impl<'plan> DurableJoinCount<'plan> {
         {
             return Err(RuntimeError::IncompatiblePlan);
         }
+        let plan_descriptor =
+            plan_descriptor(plan, &input_schemas, limits.max_plan_descriptor_bytes)?;
+        let plan_digest = plan_digest(plan, limits.max_plan_descriptor_bytes)?;
+        let slate_path = slate_db_path(scope, &root_path);
+        let (mut admission, accepted) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root_path,
+            scope,
+            fence,
+            durable_limits,
+            Some(&input_schemas),
+        )
+        .await
+        .map_err(|error| match error {
+            DurableError::IncompatiblePlan => RuntimeError::IncompatiblePlan,
+            error => RuntimeError::Metadata(Box::new(error)),
+        })?;
+        admission
+            .bind_plan_descriptor(
+                plan_descriptor,
+                limits.max_plan_descriptor_bytes,
+                1,
+                plan_digest,
+            )
+            .await
+            .map_err(|error| match error {
+                DurableError::IncompatiblePlan => RuntimeError::IncompatiblePlan,
+                error => RuntimeError::Metadata(Box::new(error)),
+            })?;
+        let (db, slate_epoch) = open_fenced_db(
+            slate_path,
+            store,
+            admission.slate_epoch(),
+            durable_limits.max_attempts,
+            limits.max_snapshot_bytes,
+        )
+        .await?;
+        admission
+            .record_slate_epoch(fence.owner_generation, slate_epoch)
+            .await?;
+
+        let schema = plan.schema().clone();
+        let empty = encode_result_snapshot(&schema, &[], limits.max_snapshot_bytes)?;
+        let schema_digest: [u8; 32] = Sha256::digest(empty).into();
         let mut runtime = Self {
             admission,
             db: Arc::new(db),
@@ -195,6 +216,64 @@ impl<'plan> DurableJoinCount<'plan> {
         };
         runtime.recover(accepted).await?;
         Ok(runtime)
+    }
+
+    /// Rebuild the validated plan and input catalog from durable metadata without claiming ownership.
+    pub async fn reconstruct_plan(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        durable_limits: DurableLimits,
+        limits: RuntimeLimits,
+    ) -> Result<(Plan, [RelationSchema; 2]), RuntimeError> {
+        if limits.max_plan_descriptor_bytes == 0 {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        let descriptor =
+            DurableAdmission::read_plan_descriptor(store, root_path, scope, durable_limits)
+                .await?
+                .ok_or(RuntimeError::IncompatiblePlan)?;
+        let (plan, catalog) =
+            decode_plan_descriptor(&descriptor, limits.max_plan_descriptor_bytes)?;
+        let engine = JoinCountEngine::new(&plan, limits.engine)?;
+        let source_schemas = engine.source_schemas();
+        let mut input_schemas = Vec::new();
+        input_schemas
+            .try_reserve_exact(2)
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        for entry in catalog {
+            let image = if entry.relation == source_schemas.0.0 {
+                source_schemas.0.1
+            } else if entry.relation == source_schemas.1.0 {
+                source_schemas.1.1
+            } else {
+                return Err(RuntimeError::IncompatiblePlan);
+            };
+            input_schemas.push(RelationSchema {
+                relation: entry.relation,
+                version: entry.version,
+                key: entry.key,
+                image: image.clone(),
+            });
+        }
+        input_schemas.sort_by_key(|schema| schema.relation);
+        let input_schemas: [RelationSchema; 2] = input_schemas
+            .try_into()
+            .map_err(|_| RuntimeError::IncompatiblePlan)?;
+        if engine.sources().0 == engine.sources().1
+            || input_schemas[0].relation == input_schemas[1].relation
+            || input_schemas.iter().any(|input| input.version == 0)
+            || !input_schemas.iter().any(|input| {
+                input.relation == source_schemas.0.0 && input.image == *source_schemas.0.1
+            })
+            || !input_schemas.iter().any(|input| {
+                input.relation == source_schemas.1.0 && input.image == *source_schemas.1.1
+            })
+        {
+            return Err(RuntimeError::IncompatiblePlan);
+        }
+        drop(engine);
+        Ok((plan, input_schemas))
     }
 
     pub fn status(&self) -> RuntimeStatus {
@@ -989,13 +1068,7 @@ fn source_changes(
     sources: (RelationId, RelationId),
     max_input_rows: usize,
 ) -> Result<(WeightedRows, WeightedRows), RuntimeError> {
-    if sources.0 == sources.1
-        || input.schemas.len() != input_schemas.len()
-        || input
-            .schemas
-            .iter()
-            .any(|schema| !input_schemas.contains(schema))
-    {
+    if sources.0 == sources.1 || !relation_schemas_match(&input.schemas, input_schemas) {
         return Err(RuntimeError::IncompatiblePlan);
     }
     let mut left_count = 0usize;
@@ -1067,6 +1140,48 @@ impl std::fmt::Write for PlanHasher {
     }
 }
 
+struct PlanDescriptorWriter {
+    bytes: Vec<u8>,
+    limit: usize,
+}
+
+impl PlanDescriptorWriter {
+    fn raw(&mut self, value: &[u8]) -> Result<(), RuntimeError> {
+        let next = self
+            .bytes
+            .len()
+            .checked_add(value.len())
+            .filter(|next| *next <= self.limit)
+            .ok_or(RuntimeError::ResourceLimit)?;
+        if next > self.bytes.capacity() {
+            let target = self
+                .bytes
+                .capacity()
+                .saturating_mul(2)
+                .max(next)
+                .min(self.limit);
+            self.bytes
+                .try_reserve_exact(target - self.bytes.len())
+                .map_err(|_| RuntimeError::ResourceLimit)?;
+        }
+        self.bytes.extend_from_slice(value);
+        Ok(())
+    }
+    fn u8(&mut self, value: u8) -> Result<(), RuntimeError> {
+        self.raw(&[value])
+    }
+    fn u32(&mut self, value: u32) -> Result<(), RuntimeError> {
+        self.raw(&value.to_le_bytes())
+    }
+    fn u64(&mut self, value: u64) -> Result<(), RuntimeError> {
+        self.raw(&value.to_le_bytes())
+    }
+    fn string(&mut self, value: &str) -> Result<(), RuntimeError> {
+        self.u32(u32::try_from(value.len()).map_err(|_| RuntimeError::ResourceLimit)?)?;
+        self.raw(value.as_bytes())
+    }
+}
+
 fn plan_digest(plan: &Plan, limit: usize) -> Result<[u8; 32], RuntimeError> {
     let mut writer = PlanHasher {
         hasher: Sha256::new(),
@@ -1078,6 +1193,215 @@ fn plan_digest(plan: &Plan, limit: usize) -> Result<[u8; 32], RuntimeError> {
         .map_err(|_| RuntimeError::ResourceLimit)?;
     write!(&mut writer, "{plan:#?}").map_err(|_| RuntimeError::ResourceLimit)?;
     Ok(writer.hasher.finalize().into())
+}
+
+fn plan_descriptor(
+    plan: &Plan,
+    input_schemas: &[RelationSchema; 2],
+    limit: usize,
+) -> Result<Vec<u8>, RuntimeError> {
+    let mut writer = PlanDescriptorWriter {
+        bytes: Vec::new(),
+        limit,
+    };
+    writer.raw(RUNTIME_PLAN_DESCRIPTOR_VERSION)?;
+    writer.u8(2)?;
+    for schema in input_schemas {
+        writer.u64(schema.relation.0)?;
+        writer.u64(schema.version)?;
+        encode_schema(&mut writer, &schema.key)?;
+    }
+    let remaining = limit
+        .checked_sub(writer.bytes.len())
+        .and_then(|bytes| bytes.checked_sub(std::mem::size_of::<u32>()))
+        .ok_or(RuntimeError::ResourceLimit)?;
+    // shortcut: holds the plan and wrapper buffers simultaneously (at most 2× limit); stream if open-time memory needs reduction.
+    let plan_bytes = plan.encode_descriptor(remaining).map_err(map_plan_error)?;
+    writer.u32(u32::try_from(plan_bytes.len()).map_err(|_| RuntimeError::ResourceLimit)?)?;
+    writer.raw(&plan_bytes)?;
+    Ok(writer.bytes)
+}
+
+fn decode_plan_descriptor(
+    bytes: &[u8],
+    limit: usize,
+) -> Result<(Plan, [CatalogDescriptor; 2]), RuntimeError> {
+    if bytes.len() > limit {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    let mut input = RuntimeDescriptorDecoder { bytes, position: 0 };
+    if input.raw(RUNTIME_PLAN_DESCRIPTOR_VERSION.len())? != RUNTIME_PLAN_DESCRIPTOR_VERSION
+        || input.u8()? != 2
+    {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
+    let mut schemas = Vec::new();
+    schemas
+        .try_reserve_exact(2)
+        .map_err(|_| RuntimeError::ResourceLimit)?;
+    for _ in 0..2 {
+        schemas.push(CatalogDescriptor {
+            relation: RelationId(input.u64()?),
+            version: input.u64()?,
+            key: decode_schema(&mut input)?,
+        });
+    }
+    if schemas[0].version == 0
+        || schemas[1].version == 0
+        || schemas[0].relation == schemas[1].relation
+    {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
+    schemas.sort_by_key(|schema| schema.relation);
+    let plan_len = usize::try_from(input.u32()?).map_err(|_| RuntimeError::ResourceLimit)?;
+    let plan = Plan::decode_descriptor(input.raw(plan_len)?, limit).map_err(map_plan_error)?;
+    input.finish()?;
+    Ok((plan, schemas.try_into().map_err(|_| RuntimeError::Corrupt)?))
+}
+
+struct CatalogDescriptor {
+    relation: RelationId,
+    version: u64,
+    key: Schema,
+}
+
+fn map_plan_error(error: PlanError) -> RuntimeError {
+    match error {
+        PlanError::ResourceLimit => RuntimeError::ResourceLimit,
+        _ => RuntimeError::IncompatiblePlan,
+    }
+}
+
+fn encode_schema(out: &mut PlanDescriptorWriter, schema: &Schema) -> Result<(), RuntimeError> {
+    if schema.fields().len() > 4096 {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    out.u32(u32::try_from(schema.fields().len()).map_err(|_| RuntimeError::ResourceLimit)?)?;
+    for field in schema.fields() {
+        out.u64(field.id.0)?;
+        out.string(&field.name)?;
+        encode_type(out, field.data_type)?;
+        out.u8(u8::from(field.nullable))?;
+    }
+    Ok(())
+}
+
+fn decode_schema(input: &mut RuntimeDescriptorDecoder<'_>) -> Result<Schema, RuntimeError> {
+    let count = input.count()?;
+    let mut fields = Vec::new();
+    fields
+        .try_reserve_exact(count)
+        .map_err(|_| RuntimeError::ResourceLimit)?;
+    for _ in 0..count {
+        fields.push(Field {
+            id: FieldId(input.u64()?),
+            name: input.string()?,
+            data_type: decode_type(input)?,
+            nullable: input.bool()?,
+        });
+    }
+    Schema::new(fields).map_err(|_| RuntimeError::IncompatiblePlan)
+}
+
+fn encode_type(out: &mut PlanDescriptorWriter, value: LogicalType) -> Result<(), RuntimeError> {
+    match value {
+        LogicalType::Boolean => out.u8(0),
+        LogicalType::SmallInt => out.u8(1),
+        LogicalType::Integer => out.u8(2),
+        LogicalType::BigInt => out.u8(3),
+        LogicalType::Numeric => out.u8(4),
+        LogicalType::Decimal(value) => {
+            out.u8(5)?;
+            out.u8(value.precision())?;
+            out.raw(&value.scale().to_le_bytes())
+        }
+        LogicalType::BinaryUtf8V1 => out.u8(6),
+    }
+}
+
+fn decode_type(input: &mut RuntimeDescriptorDecoder<'_>) -> Result<LogicalType, RuntimeError> {
+    Ok(match input.u8()? {
+        0 => LogicalType::Boolean,
+        1 => LogicalType::SmallInt,
+        2 => LogicalType::Integer,
+        3 => LogicalType::BigInt,
+        4 => LogicalType::Numeric,
+        5 => LogicalType::Decimal(
+            DecimalType::new(input.u8()?, input.i16()?)
+                .map_err(|_| RuntimeError::IncompatiblePlan)?,
+        ),
+        6 => LogicalType::BinaryUtf8V1,
+        _ => return Err(RuntimeError::IncompatiblePlan),
+    })
+}
+
+struct RuntimeDescriptorDecoder<'a> {
+    bytes: &'a [u8],
+    position: usize,
+}
+
+impl<'a> RuntimeDescriptorDecoder<'a> {
+    fn raw(&mut self, length: usize) -> Result<&'a [u8], RuntimeError> {
+        let end = self
+            .position
+            .checked_add(length)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let bytes = self
+            .bytes
+            .get(self.position..end)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        self.position = end;
+        Ok(bytes)
+    }
+    fn u8(&mut self) -> Result<u8, RuntimeError> {
+        Ok(self.raw(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, RuntimeError> {
+        Ok(u32::from_le_bytes(
+            self.raw(4)?.try_into().expect("fixed length"),
+        ))
+    }
+    fn u64(&mut self) -> Result<u64, RuntimeError> {
+        Ok(u64::from_le_bytes(
+            self.raw(8)?.try_into().expect("fixed length"),
+        ))
+    }
+    fn i16(&mut self) -> Result<i16, RuntimeError> {
+        Ok(i16::from_le_bytes(
+            self.raw(2)?.try_into().expect("fixed length"),
+        ))
+    }
+    fn count(&mut self) -> Result<usize, RuntimeError> {
+        let count = usize::try_from(self.u32()?).map_err(|_| RuntimeError::ResourceLimit)?;
+        if count > 4096 {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        Ok(count)
+    }
+    fn string(&mut self) -> Result<String, RuntimeError> {
+        let length = usize::try_from(self.u32()?).map_err(|_| RuntimeError::ResourceLimit)?;
+        let value =
+            std::str::from_utf8(self.raw(length)?).map_err(|_| RuntimeError::IncompatiblePlan)?;
+        let mut copy = String::new();
+        copy.try_reserve_exact(value.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        copy.push_str(value);
+        Ok(copy)
+    }
+    fn bool(&mut self) -> Result<bool, RuntimeError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(RuntimeError::IncompatiblePlan),
+        }
+    }
+    fn finish(&self) -> Result<(), RuntimeError> {
+        if self.position == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(RuntimeError::IncompatiblePlan)
+        }
+    }
 }
 
 fn slate_db_path(scope: Scope, root_path: &Path) -> String {

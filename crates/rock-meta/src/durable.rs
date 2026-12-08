@@ -14,7 +14,9 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const FORMAT_VERSION: u16 = 1;
 const MANIFEST_FORMAT_WITH_PUBLICATIONS: u16 = 2;
-const MANIFEST_FORMAT_VERSION: u16 = 3;
+const MANIFEST_FORMAT_WITH_PENDING_PUBLICATION: u16 = 3;
+const MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR: u16 = 4;
+const MANIFEST_FORMAT_VERSION: u16 = 4;
 const CHECKSUM_BYTES: usize = 32;
 const ROOT_MAGIC: &[u8; 4] = b"RSRT";
 const MANIFEST_MAGIC: &[u8; 4] = b"RSMF";
@@ -63,6 +65,24 @@ pub struct RelationSchema {
     pub version: u64,
     pub key: Schema,
     pub image: Schema,
+}
+
+pub fn relation_schemas_match(actual: &[RelationSchema], expected: &[RelationSchema]) -> bool {
+    actual.len() == expected.len() && actual.iter().all(|schema| expected.contains(schema))
+}
+
+fn validate_accepted_schemas(
+    accepted: &[AcceptedInput],
+    expected: Option<&[RelationSchema]>,
+) -> Result<(), DurableError> {
+    if expected.is_some_and(|expected| {
+        accepted
+            .iter()
+            .any(|input| !relation_schemas_match(&input.input.schemas, expected))
+    }) {
+        return Err(DurableError::IncompatiblePlan);
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +158,7 @@ pub struct DurableLimits {
 pub enum DurableError {
     Admission(AdmissionError),
     ResourceLimit,
+    IncompatiblePlan,
     WrongScope,
     Fenced,
     Conflict,
@@ -259,6 +280,7 @@ struct Manifest {
     revision: u64,
     input_head: Epoch,
     slate_epoch: u64,
+    plan_descriptor: Option<Vec<u8>>,
     pending_publication: Option<Publication>,
     clients: BTreeMap<ClientId, Client>,
     segments: Vec<SegmentRef>,
@@ -288,6 +310,60 @@ pub struct DurableAdmission {
 }
 
 impl DurableAdmission {
+    /// Read a plan descriptor without advancing the owner fence or replaying input segments.
+    pub async fn read_plan_descriptor(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        limits: DurableLimits,
+    ) -> Result<Option<Vec<u8>>, DurableError> {
+        validate_limits(limits)?;
+        let root_result = match store.get(&root_path).await {
+            Ok(value) => value,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(DurableError::Storage(error)),
+        };
+        if usize::try_from(root_result.meta.size).map_or(true, |size| size > root_limit(limits)) {
+            return Err(DurableError::ResourceLimit);
+        }
+        if root_result.meta.e_tag.is_none() && root_result.meta.version.is_none() {
+            return Err(DurableError::Corrupt);
+        }
+        let root_bytes = root_result.bytes().await.map_err(DurableError::Storage)?;
+        let root = decode_root(&root_bytes, root_limit(limits))?;
+        if root.scope != scope
+            || root.manifest_path != manifest_path(&root_path, root.revision, root.manifest_digest)
+        {
+            return Err(if root.scope != scope {
+                DurableError::WrongScope
+            } else {
+                DurableError::Corrupt
+            });
+        }
+        let manifest_path = Path::from(root.manifest_path);
+        let manifest_result = store
+            .get(&manifest_path)
+            .await
+            .map_err(DurableError::Storage)?;
+        if usize::try_from(manifest_result.meta.size)
+            .map_or(true, |size| size > limits.max_manifest_bytes)
+        {
+            return Err(DurableError::ResourceLimit);
+        }
+        let manifest_bytes = manifest_result
+            .bytes()
+            .await
+            .map_err(DurableError::Storage)?;
+        if checksum(&manifest_bytes)? != root.manifest_digest {
+            return Err(DurableError::Corrupt);
+        }
+        let manifest = decode_manifest(&manifest_bytes, limits)?;
+        if manifest.scope != scope || manifest.revision != root.revision {
+            return Err(DurableError::Corrupt);
+        }
+        Ok(manifest.plan_descriptor)
+    }
+
     pub async fn open(
         store: Arc<dyn ObjectStore>,
         root_path: Path,
@@ -295,7 +371,7 @@ impl DurableAdmission {
         fence: Fence,
         limits: DurableLimits,
     ) -> Result<Self, DurableError> {
-        Self::open_with_replay(store, root_path, scope, fence, limits)
+        Self::open_with_replay(store, root_path, scope, fence, limits, None)
             .await
             .map(|(instance, _)| instance)
     }
@@ -308,6 +384,7 @@ impl DurableAdmission {
         scope: Scope,
         fence: Fence,
         limits: DurableLimits,
+        expected_schemas: Option<&[RelationSchema]>,
     ) -> Result<(Self, Vec<AcceptedInput>), DurableError> {
         validate_limits(limits)?;
         match Self::load(&store, &root_path, scope, limits).await {
@@ -317,6 +394,7 @@ impl DurableAdmission {
                 {
                     return Err(DurableError::Fenced);
                 }
+                validate_accepted_schemas(&accepted, expected_schemas)?;
                 let mut instance = Self {
                     store,
                     root_path,
@@ -344,6 +422,7 @@ impl DurableAdmission {
                         revision: 0,
                         input_head: Epoch(0),
                         slate_epoch: 0,
+                        plan_descriptor: None,
                         pending_publication: None,
                         clients: BTreeMap::new(),
                         segments: Vec::new(),
@@ -361,6 +440,7 @@ impl DurableAdmission {
                     Err(DurableError::Storage(object_store::Error::AlreadyExists { .. }))
                     | Err(DurableError::Storage(object_store::Error::Precondition { .. })) => {
                         let accepted = instance.refresh_with_replay().await?;
+                        validate_accepted_schemas(&accepted, expected_schemas)?;
                         if fence.owner_generation <= instance.manifest.fence.owner_generation
                             || !fence_at_least(fence, instance.manifest.fence)
                         {
@@ -373,14 +453,16 @@ impl DurableAdmission {
                     }
                     Err(error) => {
                         // A failed create response may follow a successful root creation.
-                        if let Ok(accepted) = instance.refresh_with_replay().await
-                            && fence.owner_generation > instance.manifest.fence.owner_generation
-                            && fence_at_least(fence, instance.manifest.fence)
-                        {
-                            if instance.manifest.fence != fence {
-                                instance.advance_fence(fence).await?;
+                        if let Ok(accepted) = instance.refresh_with_replay().await {
+                            validate_accepted_schemas(&accepted, expected_schemas)?;
+                            if fence.owner_generation > instance.manifest.fence.owner_generation
+                                && fence_at_least(fence, instance.manifest.fence)
+                            {
+                                if instance.manifest.fence != fence {
+                                    instance.advance_fence(fence).await?;
+                                }
+                                return Ok((instance, accepted));
                             }
-                            return Ok((instance, accepted));
                         }
                         Err(error)
                     }
@@ -389,6 +471,52 @@ impl DurableAdmission {
             Err(LoadError::Storage(error)) => Err(DurableError::Storage(error)),
             Err(LoadError::Invalid(error)) => Err(error),
         }
+    }
+
+    /// Bind this root to one bounded plan descriptor under the publication CAS.
+    pub async fn bind_plan_descriptor(
+        &mut self,
+        descriptor: Vec<u8>,
+        descriptor_limit: usize,
+        plan_revision: u64,
+        plan_digest: [u8; 32],
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        if descriptor.len() > descriptor_limit {
+            return Err(DurableError::ResourceLimit);
+        }
+        if descriptor.is_empty() || plan_revision == 0 {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        if self
+            .manifest
+            .publications
+            .iter()
+            .chain(self.manifest.pending_publication.iter())
+            .any(|publication| {
+                publication.plan_revision != plan_revision || publication.plan_digest != plan_digest
+            })
+        {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        if let Some(persisted) = &self.manifest.plan_descriptor {
+            return if persisted.as_slice() == descriptor.as_slice() {
+                Ok(())
+            } else {
+                Err(DurableError::IncompatiblePlan)
+            };
+        }
+        if !self.manifest.segments.is_empty() && self.manifest.publications.is_empty() {
+            return Err(DurableError::IncompatiblePlan);
+        }
+
+        let mut next = self.manifest.clone();
+        next.plan_descriptor = Some(descriptor);
+        self.persist_metadata(next).await
+    }
+
+    pub fn plan_descriptor(&self) -> Option<&[u8]> {
+        self.manifest.plan_descriptor.as_deref()
     }
 
     pub fn input_head(&self) -> Epoch {
@@ -1915,6 +2043,14 @@ impl<'a> Decoder<'a> {
         }
         self.raw(length)
     }
+    fn owned_bytes(&mut self, max: usize) -> Result<Vec<u8>, DurableError> {
+        let bytes = self.bytes(max)?;
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len())
+            .map_err(|_| DurableError::ResourceLimit)?;
+        copy.extend_from_slice(bytes);
+        Ok(copy)
+    }
     fn string(&mut self, max: usize) -> Result<String, DurableError> {
         let bytes = self.bytes(max)?;
         let mut copy = Vec::new();
@@ -2070,6 +2206,13 @@ fn encode_manifest(manifest: &Manifest, limit: usize) -> Result<Vec<u8>, Durable
         }
         None => encoder.u8(0)?,
     }
+    match &manifest.plan_descriptor {
+        Some(descriptor) => {
+            encoder.u8(1)?;
+            encoder.bytes(descriptor)?;
+        }
+        None => encoder.u8(0)?,
+    }
     encoder.sealed()
 }
 
@@ -2081,6 +2224,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
         &[
             FORMAT_VERSION,
             MANIFEST_FORMAT_WITH_PUBLICATIONS,
+            MANIFEST_FORMAT_WITH_PENDING_PUBLICATION,
             MANIFEST_FORMAT_VERSION,
         ],
     )?;
@@ -2202,10 +2346,19 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             publications.push(decode_publication(&mut decoder, limits, manifest_format)?);
         }
     }
-    let pending_publication = if manifest_format >= MANIFEST_FORMAT_VERSION {
+    let pending_publication = if manifest_format >= MANIFEST_FORMAT_WITH_PENDING_PUBLICATION {
         match decoder.u8()? {
             0 => None,
             1 => Some(decode_publication(&mut decoder, limits, manifest_format)?),
+            _ => return Err(DurableError::Corrupt),
+        }
+    } else {
+        None
+    };
+    let plan_descriptor = if manifest_format >= MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR {
+        match decoder.u8()? {
+            0 => None,
+            1 => Some(decoder.owned_bytes(limits.max_manifest_bytes)?),
             _ => return Err(DurableError::Corrupt),
         }
     } else {
@@ -2218,6 +2371,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
         revision,
         input_head,
         slate_epoch,
+        plan_descriptor,
         pending_publication,
         clients,
         segments,
@@ -2275,7 +2429,7 @@ fn decode_publication(
     };
     let upper = Epoch(decoder.u64()?);
     let owner_generation = decoder.u64()?;
-    let staging_owner_generation = if format_version >= MANIFEST_FORMAT_VERSION {
+    let staging_owner_generation = if format_version >= MANIFEST_FORMAT_WITH_PENDING_PUBLICATION {
         decoder.u64()?
     } else {
         owner_generation
@@ -2968,6 +3122,101 @@ mod codec_tests {
         }
     }
 
+    #[test]
+    fn manifests_v1_and_v2_decode_without_publication_descriptors() {
+        for format in [FORMAT_VERSION, MANIFEST_FORMAT_WITH_PUBLICATIONS] {
+            let mut encoder = Encoder::new(32_768);
+            encoder.raw(MANIFEST_MAGIC).unwrap();
+            encoder.u16(format).unwrap();
+            encode_scope(&mut encoder, scope()).unwrap();
+            encode_fence(&mut encoder, fence()).unwrap();
+            encoder.u64(0).unwrap();
+            encoder.u64(0).unwrap();
+            if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+                encoder.u64(0).unwrap();
+            }
+            encoder.u32(0).unwrap();
+            encoder.u32(0).unwrap();
+            if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+                encoder.u32(0).unwrap();
+            }
+            let decoded = decode_manifest(&encoder.sealed().unwrap(), durable_limits()).unwrap();
+            assert_eq!(decoded.plan_descriptor, None);
+            assert!(decoded.publications.is_empty());
+            assert_eq!(decoded.slate_epoch, 0);
+        }
+    }
+
+    #[test]
+    fn manifest_v2_preserves_publication_chain_without_staging_owner_field() {
+        let first = publication(fence().owner_generation, None, 0, 1);
+        let second = publication(fence().owner_generation, Some(first.id), 1, 2);
+        let mut encoder = Encoder::new(32_768);
+        encoder.raw(MANIFEST_MAGIC).unwrap();
+        encoder.u16(MANIFEST_FORMAT_WITH_PUBLICATIONS).unwrap();
+        encode_scope(&mut encoder, scope()).unwrap();
+        encode_fence(&mut encoder, fence()).unwrap();
+        encoder.u64(0).unwrap();
+        encoder.u64(2).unwrap();
+        encoder.u64(2).unwrap();
+        encoder.u32(0).unwrap();
+        encoder.u32(0).unwrap();
+        encoder.u32(2).unwrap();
+        encode_publication_v2(&mut encoder, &first);
+        encode_publication_v2(&mut encoder, &second);
+
+        let decoded = decode_manifest(&encoder.sealed().unwrap(), durable_limits()).unwrap();
+        assert_eq!(decoded.publications, vec![first.clone(), second.clone()]);
+        assert_eq!(decoded.publications[0].id, first.id);
+        assert_eq!(decoded.publications[1].id, second.id);
+        assert!(decoded.plan_descriptor.is_none());
+    }
+
+    #[test]
+    fn manifest_v3_upgrade_preserves_publication_identity() {
+        let first = publication(fence().owner_generation, None, 0, 1);
+        let second = publication(fence().owner_generation, Some(first.id), 1, 2);
+        let manifest = Manifest {
+            scope: scope(),
+            fence: fence(),
+            revision: 0,
+            input_head: Epoch(2),
+            slate_epoch: 2,
+            plan_descriptor: None,
+            pending_publication: None,
+            clients: BTreeMap::new(),
+            segments: Vec::new(),
+            publications: vec![first.clone(), second.clone()],
+        };
+        let encoded = encode_manifest(&manifest, 32_768).unwrap();
+        let mut legacy = encoded[..encoded.len() - CHECKSUM_BYTES].to_vec();
+        assert_eq!(legacy.pop(), Some(0));
+        legacy[4..6].copy_from_slice(&MANIFEST_FORMAT_WITH_PENDING_PUBLICATION.to_le_bytes());
+        let digest: [u8; 32] = Sha256::digest(&legacy).into();
+        legacy.extend_from_slice(&digest);
+
+        let decoded = decode_manifest(&legacy, durable_limits()).unwrap();
+        assert_eq!(decoded.plan_descriptor, None);
+        assert_eq!(decoded.slate_epoch, 2);
+        assert_eq!(decoded.pending_publication, None);
+        assert_eq!(decoded.publications, vec![first.clone(), second.clone()]);
+
+        let mut upgraded = decoded;
+        upgraded.plan_descriptor = Some(b"versioned-plan-descriptor".to_vec());
+        let upgraded = decode_manifest(
+            &encode_manifest(&upgraded, 32_768).unwrap(),
+            durable_limits(),
+        )
+        .unwrap();
+        assert_eq!(upgraded.publications, vec![first.clone(), second.clone()]);
+        assert_eq!(upgraded.publications[0].id, first.id);
+        assert_eq!(upgraded.publications[1].id, second.id);
+        assert_eq!(
+            upgraded.plan_descriptor.as_deref(),
+            Some(b"versioned-plan-descriptor".as_slice())
+        );
+    }
+
     fn snapshot_bytes(value: u8) -> Vec<u8> {
         let schema = schema().image;
         encode_result_snapshot(&schema, &[(row(2, i64::from(value)), 1)], 4096).unwrap()
@@ -3016,6 +3265,28 @@ mod codec_tests {
             snapshot_bytes: bytes.len(),
             snapshot_digest,
         }
+    }
+
+    fn encode_publication_v2(encoder: &mut Encoder, publication: &Publication) {
+        encoder.raw(&publication.id.0).unwrap();
+        match publication.parent {
+            Some(parent) => {
+                encoder.u8(1).unwrap();
+                encoder.raw(&parent.0).unwrap();
+            }
+            None => encoder.u8(0).unwrap(),
+        }
+        encoder.u64(publication.upper.0).unwrap();
+        encoder.u64(publication.owner_generation).unwrap();
+        encoder.u64(publication.plan_revision).unwrap();
+        encoder.raw(&publication.plan_digest).unwrap();
+        encoder.u64(publication.schema_revision).unwrap();
+        encoder.raw(&publication.schema_digest).unwrap();
+        encoder.string(&publication.snapshot_key).unwrap();
+        encoder
+            .u64(u64::try_from(publication.snapshot_bytes).unwrap())
+            .unwrap();
+        encoder.raw(&publication.snapshot_digest).unwrap();
     }
 
     fn restage_for_owner(
@@ -3107,6 +3378,7 @@ mod codec_tests {
                 ..fence()
             },
             limits,
+            None,
         )
         .await
         .unwrap();
@@ -3132,6 +3404,7 @@ mod codec_tests {
                 ..fence()
             },
             limits,
+            None,
         )
         .await
         .unwrap();
@@ -3465,6 +3738,7 @@ mod codec_tests {
                     ..fence()
                 },
                 limits,
+                None,
             )
             .await
             .unwrap();
