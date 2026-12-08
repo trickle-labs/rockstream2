@@ -2540,20 +2540,25 @@ async fn sigkill_viewless_acceptance_recovers_pk_state_and_retry() {
     assert_eq!(admission.input_head(), Epoch(1));
     assert_eq!(admission.fence(), fence(2));
 
+    let customer_ids: BTreeSet<_> = cuts
+        .iter()
+        .flat_map(|cut| cut.customers.keys().copied())
+        .collect();
+    let order_ids: BTreeSet<_> = cuts
+        .iter()
+        .flat_map(|cut| cut.orders.keys().copied())
+        .collect();
     let assert_image = |admission: &DurableAdmission, cut: &FixtureCut| {
-        for change in &cut.input.changes {
-            assert_eq!(admission.image(&change.key), change.after.as_ref());
-        }
-        for (relation, key_schema, rows) in [
-            (CUSTOMERS, &schemas[0].key, &cut.customers),
-            (ORDERS, &schemas[1].key, &cut.orders),
+        for (relation, key_schema, ids, rows) in [
+            (CUSTOMERS, &schemas[0].key, &customer_ids, &cut.customers),
+            (ORDERS, &schemas[1].key, &order_ids, &cut.orders),
         ] {
-            for (&id, row) in rows {
+            for &id in ids {
                 let key = PrimaryKey::new(
                     relation,
                     Row::new(key_schema, vec![Value::BigInt(id)]).unwrap(),
                 );
-                assert_eq!(admission.image(&key), Some(row));
+                assert_eq!(admission.image(&key), rows.get(&id));
             }
         }
     };
