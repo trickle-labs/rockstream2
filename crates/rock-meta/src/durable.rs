@@ -5303,7 +5303,10 @@ mod codec_tests {
         .unwrap();
         let v2_group = v2.publication_groups.get(&default).unwrap();
         assert_eq!(v2_group.slate_epoch, 7);
-        assert_eq!(v2_group.publications, [prior.clone()]);
+        assert_eq!(
+            v2_group.publications.as_slice(),
+            std::slice::from_ref(&prior)
+        );
         assert_eq!(v2_group.publications[0].id, prior.id);
         assert_eq!(
             v2_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].plan_digest,
@@ -5372,7 +5375,10 @@ mod codec_tests {
             v5.plan_descriptor.as_deref(),
             Some(b"root-plan-v4".as_slice())
         );
-        assert_eq!(v5_group.publications, [prior.clone()]);
+        assert_eq!(
+            v5_group.publications.as_slice(),
+            std::slice::from_ref(&prior)
+        );
         assert_eq!(
             v5_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].input_schema_digest,
             None
@@ -5479,7 +5485,10 @@ mod codec_tests {
             .await
             .unwrap();
         assert_eq!(state.input_head(), Epoch(1));
-        assert_eq!(state.group_publications(group), &[proposal.clone()]);
+        assert_eq!(
+            state.group_publications(group),
+            std::slice::from_ref(&proposal)
+        );
 
         let v6_bytes = encode_manifest_with_version(
             &state.manifest,
@@ -5585,7 +5594,7 @@ mod codec_tests {
         .await
         .unwrap();
         state
-            .register_publication_group(group_a, 9, &[descriptor_a.clone()])
+            .register_publication_group(group_a, 9, std::slice::from_ref(&descriptor_a))
             .await
             .unwrap();
         state
@@ -5602,7 +5611,7 @@ mod codec_tests {
         assert_ne!(same_snapshot_b.id, a.id);
         assert_ne!(same_snapshot_b.snapshot_key, a.snapshot_key);
         state
-            .register_publication_group(group_b, 9, &[descriptor_b.clone()])
+            .register_publication_group(group_b, 9, std::slice::from_ref(&descriptor_b))
             .await
             .unwrap();
         assert_eq!(
@@ -5632,7 +5641,7 @@ mod codec_tests {
             Some(plan_descriptor.clone())
         );
         state
-            .register_publication_group(group_b, 9, &[descriptor_b.clone()])
+            .register_publication_group(group_b, 9, std::slice::from_ref(&descriptor_b))
             .await
             .unwrap();
         assert!(matches!(
@@ -5726,7 +5735,7 @@ mod codec_tests {
         assert_eq!(state.group_published_upper(group_a), None);
         assert_eq!(state.group_published_upper(group_b), Some(Epoch(0)));
         assert!(state.group_publications(group_a).is_empty());
-        assert_eq!(state.group_publications(group_b), &[b.clone()]);
+        assert_eq!(state.group_publications(group_b), std::slice::from_ref(&b));
 
         stage(&db_a, &a, 1).await;
         state.publish_cut(&db_a, None, a.clone()).await.unwrap();
@@ -6272,12 +6281,12 @@ mod codec_tests {
             scope(),
             fence(),
             limits,
-            &[request.clone()],
+            std::slice::from_ref(&request),
         )
         .await
         .unwrap();
         state
-            .register_publication_group(group, 9, &[member.clone()])
+            .register_publication_group(group, 9, std::slice::from_ref(&member))
             .await
             .unwrap();
         let incompatible = PublicationGroupRequest {

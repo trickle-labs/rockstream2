@@ -12,7 +12,7 @@ use rock_meta::{
     ResultGroupRecord, ResultRecord, ResultSnapshot, Scope, ViewId, decode_result_record,
     encode_result_record, encode_result_snapshot, input_schema_digest,
     publication_group_plan_digest, publication_group_schema_digest, publication_id_for_group,
-    snapshot_key_for_group,
+    relation_schemas_match, snapshot_key_for_group,
 };
 use sha2::{Digest, Sha256};
 use slatedb::{CloseReason, Db, Error as SlateError, ErrorKind, Settings, WriteBatch};
@@ -387,7 +387,9 @@ impl<'plan> DurableJoinCount<'plan> {
             let (db, slate_epoch) = open_fenced_db(
                 path,
                 store.clone(),
-                admission.group_slate_epoch(group_id)?,
+                admission
+                    .group_slate_epoch(group_id)
+                    .ok_or(RuntimeError::Corrupt)?,
                 durable_limits.max_attempts,
                 limits.max_snapshot_bytes,
             )

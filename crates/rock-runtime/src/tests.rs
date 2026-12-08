@@ -11,6 +11,7 @@ use rock_core::{
 use rock_meta::{
     ClientGeneration, ClientId, DurableLimits, Fence, InputIdentity, InputTransaction, Limits,
     Outcome, PkChange, PrimaryKey, QuarantineCode, RelationSchema, Scope, Sequence, ViewId,
+    publication_id, snapshot_key,
 };
 use rock_sql::{Relation, bind_join};
 use std::{
@@ -523,12 +524,12 @@ fn quarantine_views(
     ]
 }
 
-fn coupled_quarantine_views(
-    count_plan: &rock_algebra::Plan,
-    sum_plan: &rock_algebra::Plan,
+fn coupled_quarantine_views<'plan>(
+    count_plan: &'plan rock_algebra::Plan,
+    sum_plan: &'plan rock_algebra::Plan,
     bad_limits: EngineLimits,
     good_limits: EngineLimits,
-) -> [DurableViewPlan<'_>; 3] {
+) -> [DurableViewPlan<'plan>; 3] {
     [
         DurableViewPlan {
             group_id: COUPLED_QUARANTINE_GROUP,
@@ -1588,7 +1589,7 @@ async fn covered_quarantine_wait_uses_published_upper_before_failure_epoch() {
         .unwrap();
     assert_eq!(covered.publication().upper, Epoch(43));
     assert!(observed(&covered.read().await.unwrap()).is_empty());
-    for token in uncovered {
+    for &token in &uncovered {
         let Err(RuntimeError::ViewQuarantined {
             published_upper,
             quarantine,
