@@ -993,7 +993,11 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
             group_id: view.group_id,
             view_id: view.view_id,
             plan: &view.plan,
-            engine_limits: constrained.engine,
+            engine_limits: if view.group_id == bad_group {
+                constrained.engine
+            } else {
+                runtime_limits().1.engine
+            },
             catalog_binding: view.catalog_binding.clone(),
         })
         .collect::<Vec<_>>();
@@ -1236,8 +1240,8 @@ async fn named_default_open_persists_plan_and_catalog_in_one_group_commit() {
     )
     .await
     .unwrap();
-    // Owner advance, atomic group registration, and SlateDB epoch recording.
-    assert_eq!(runtime.admission.revision(), before_open + 3);
+    // Owner advance, group registration, epoch recording, and empty-cut publication.
+    assert_eq!(runtime.admission.revision(), before_open + 5);
     let catalog = DurableAdmission::read_catalog(store, root_path, scope(), durable_limits)
         .await
         .unwrap();
@@ -2637,11 +2641,17 @@ async fn lost_catalog_create_and_drop_responses_resolve_from_the_root() {
         .await
         .unwrap();
     assert!(catalog.schemas[0].dropped);
+    runtime
+        .create_catalog_schema(schema_id, "analytics")
+        .await
+        .unwrap();
+    assert_eq!(runtime.admission.revision(), revision + 1);
     assert!(matches!(
         runtime
-            .create_catalog_schema(schema_id, "analytics")
+            .admission
+            .create_catalog_schema(rock_meta::SchemaId([83; 16]), "analytics", 1, 1)
             .await,
-        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Conflict)
+        Err(DurableError::Conflict)
     ));
     assert_eq!(runtime.admission.revision(), revision + 1);
     drop(runtime);
