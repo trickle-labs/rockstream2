@@ -3427,14 +3427,68 @@ fn profile_fields(profile: LinuxMemoryProfile) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_cgroup_memory_limit_at(root: &FsPath, membership: &str) -> Option<String> {
+    let mut paths = Vec::new();
+    for line in membership.lines() {
+        let Some((hierarchy, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let Some((controllers, group)) = rest.split_once(':') else {
+            continue;
+        };
+        let group = group.trim_start_matches('/');
+        if hierarchy == "0" && controllers.is_empty() {
+            paths.push(root.join(group).join("memory.max"));
+        }
+        if controllers
+            .split(',')
+            .any(|controller| controller == "memory")
+        {
+            paths.push(
+                root.join("memory")
+                    .join(group)
+                    .join("memory.limit_in_bytes"),
+            );
+        }
+    }
+    paths.extend([
+        root.join("memory.max"),
+        root.join("memory/memory.limit_in_bytes"),
+    ]);
+    paths.into_iter().find_map(|path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|limit| limit.trim().to_owned())
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn linux_cgroup_memory_limit() -> String {
-    [
-        "/sys/fs/cgroup/memory.max",
-        "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-    ]
-    .into_iter()
-    .find_map(|path| std::fs::read_to_string(path).ok())
-    .map_or_else(|| "unavailable".to_owned(), |limit| limit.trim().to_owned())
+    let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    linux_cgroup_memory_limit_at(FsPath::new("/sys/fs/cgroup"), &membership)
+        .unwrap_or_else(|| "unavailable".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p25_cgroup_limit_probe_follows_nested_v1_and_v2_membership() {
+    let root = new_dir("p25-cgroup-membership");
+    let v2 = root.join("slice/worker");
+    std::fs::create_dir_all(&v2).unwrap();
+    std::fs::write(v2.join("memory.max"), "1048576\n").unwrap();
+    assert_eq!(
+        linux_cgroup_memory_limit_at(&root, "0::/slice/worker"),
+        Some("1048576".to_owned())
+    );
+
+    let v1 = root.join("memory/slice/worker");
+    std::fs::create_dir_all(&v1).unwrap();
+    std::fs::write(v1.join("memory.limit_in_bytes"), "2097152\n").unwrap();
+    assert_eq!(
+        linux_cgroup_memory_limit_at(&root, "5:cpu,memory:/slice/worker"),
+        Some("2097152".to_owned())
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
