@@ -326,6 +326,7 @@ pub const fn default_publication_group(scope: Scope) -> PublicationGroupId {
 
 /// Legacy publications keep their original identity; new groups bind the
 /// group ID into both the publication identity and staged snapshot key.
+#[allow(clippy::too_many_arguments)]
 pub fn publication_id_for_group(
     scope: Scope,
     group: PublicationGroupId,
@@ -1351,6 +1352,7 @@ impl DurableAdmission {
 
     /// Persist the group's first accepted-input failure at its current head.
     /// A lost response succeeds only if reread finds this exact durable state.
+    #[allow(clippy::too_many_arguments)]
     pub async fn quarantine_group(
         &mut self,
         id: PublicationGroupId,
@@ -2964,7 +2966,7 @@ async fn verify_staged_publication(
                     return Err(DurableError::Corrupt);
                 }
                 let schema = result_record_schema(record)?;
-                let empty = encode_result_snapshot(&schema, &[], limits.max_segment_bytes)?;
+                let empty = encode_result_snapshot(schema, &[], limits.max_segment_bytes)?;
                 let schema_digest: [u8; 32] = Sha256::digest(empty).into();
                 if member.schema_digest != Some(schema_digest) {
                     return Err(DurableError::Corrupt);
@@ -2988,7 +2990,7 @@ async fn verify_staged_publication(
                 return Err(DurableError::Corrupt);
             }
             let schema = result_record_schema(&record)?;
-            let empty = encode_result_snapshot(&schema, &[], limits.max_segment_bytes)?;
+            let empty = encode_result_snapshot(schema, &[], limits.max_segment_bytes)?;
             if <[u8; 32]>::from(Sha256::digest(empty)) != publication.schema_digest {
                 return Err(DurableError::Corrupt);
             }
@@ -3712,8 +3714,8 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
     let fence = decode_fence(&mut decoder)?;
     let revision = decoder.u64()?;
     let input_head = Epoch(decoder.u64()?);
-    let legacy_slate_epoch = if manifest_format >= MANIFEST_FORMAT_WITH_PUBLICATIONS
-        && manifest_format < MANIFEST_FORMAT_WITH_GROUPS
+    let legacy_slate_epoch = if (MANIFEST_FORMAT_WITH_PUBLICATIONS..MANIFEST_FORMAT_WITH_GROUPS)
+        .contains(&manifest_format)
     {
         decoder.u64()?
     } else {
@@ -5865,7 +5867,7 @@ mod codec_tests {
             ));
             next_input.identity.sequence = Sequence(sequence);
             assert_eq!(
-                state.accept(next_input).await.unwrap(),
+                state.accept(next_input.clone()).await.unwrap(),
                 Outcome::Accepted {
                     position: Epoch(sequence - 15),
                 }
@@ -6161,15 +6163,11 @@ mod codec_tests {
             ));
             next_input.identity.sequence = Sequence(sequence);
             state.accept(next_input).await.unwrap();
-            assert_eq!(
-                state
-                    .group_status(group)
-                    .unwrap()
-                    .quarantine
-                    .unwrap()
-                    .replay_state,
-                expected_state
-            );
+            let Some(PublicationGroupStatus::Quarantined(quarantine)) = state.group_status(group)
+            else {
+                panic!("accepted quarantine should remain durable")
+            };
+            assert_eq!(quarantine.replay_state, expected_state);
         }
         assert_eq!(state.input_head(), Epoch(10));
         assert_eq!(state.group_replay_floor(group).unwrap(), None);
