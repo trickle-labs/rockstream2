@@ -1,60 +1,48 @@
-name: Fast checks
+# Disposable verification only; never merge this branch.
+name: 'One-off PR 474 documentation verification'
 on:
   pull_request:
-  push:
-    branches: [main]
-# Cancel superseded first-attempt PR runs; preserve main and explicit reruns.
-# Arrival order is not commit order: current required evidence must still pass.
-concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+    types: [opened]
+    branches: [ci/retire-dead-probe-selector]
 permissions:
   contents: read
 jobs:
-  fast:
+  docs:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-    services:
-      postgres:
-        image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-    env:
-      PGHOST: 127.0.0.1
-      PGPORT: 5432
-      PGUSER: postgres
-      PGPASSWORD: postgres
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
+      - name: Check out exact PR 474 integration candidate
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        timeout-minutes: 2
         with:
+          ref: 7b1b08b988f1f6c7f6061a8766e84cacca2cdef2
           persist-credentials: false
-      - name: Install pinned Rust toolchain
-        id: install
-        timeout-minutes: 5
-        run: rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
-      - name: Verify PostgreSQL server version
-        id: pg_version
-        timeout-minutes: 1
+          fetch-depth: 1
+      - name: Verify checkout identity and install pinned Lychee
+        timeout-minutes: 3
+        shell: bash
         run: |
-          psql -X -A -t -d postgres -c 'SHOW server_version'
-          test "$(psql -X -A -t -d postgres -c 'SHOW server_version_num')" = 180007
-      - name: Run fast checks
-        id: fast_checks
-        timeout-minutes: 5
-        run: scripts/check-fast.sh
-      - name: Test the standalone storage probe
-        id: probe
-        timeout-minutes: 20
-        run: cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml
-      - name: Run the local Silo smoke test
-        id: silo
-        timeout-minutes: 20
-        run: scripts/check-silo.sh
+          set -euo pipefail
+          git log -1 --format='%H %T'
+          test "$(git rev-parse HEAD)" = "7b1b08b988f1f6c7f6061a8766e84cacca2cdef2"
+          test "$(git rev-parse HEAD^{tree})" = "a0541366763d213e89cc7d183f63029f46cfa012"
+          archive=lychee-x86_64-unknown-linux-musl.tar.gz
+          sha=73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5
+          dir="$(mktemp -d "$RUNNER_TEMP/rock474-lychee.XXXXXXXX")"
+          curl --fail --location --silent --show-error --max-time 90 --max-filesize 50000000 -o "$dir/$archive" "https://github.com/lycheeverse/lychee/releases/download/lychee-v0.24.2/$archive"
+          printf '%s  %s\n' "$sha" "$dir/$archive" | sha256sum --check
+          tar -xzf "$dir/$archive" -C "$dir"
+          binary="$dir/${archive%.tar.gz}/lychee"
+          test -x "$binary"
+          printf '%s  %s\n' '5c44b077feb43359fb7ad0fd60452e33e1ed8a7bfdbfe6fdad029a020252943b' "$binary" | sha256sum --check
+          echo "$(dirname "$binary")" >> "$GITHUB_PATH"
+      - name: Run existing pinned documentation checks
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "7b1b08b988f1f6c7f6061a8766e84cacca2cdef2"
+          lychee --version
+          python3 -B -m unittest discover -s tests -p 'docs_links_test.py'
+          python3 -B scripts/check_doc_links.py
+          git diff --exit-code
