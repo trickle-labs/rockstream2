@@ -106,9 +106,11 @@ and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/
 
 The hosted `fast` aggregate runs the full fast baseline, the standalone storage
 probe tests and the local Silo smoke unconditionally on every PR and `main`
-push. A companion `workflow-contract` job runs independently of `fast`'s
-outcome, requires it to succeed, and rejects drift in the required workflow
-layout. This replaces the former separate `fast` and `g0-2-probe` job statuses;
+push. Its final `if: always()` step directly runs
+`tests/test_fast_workflow.py` and rejects drift in the required workflow
+layout, including zero-test or missing-test-file cases. A skipped or canceled
+Fast job remains invalid integration evidence under the development workflow.
+This replaces the former separate `fast` and `g0-2-probe` job statuses;
 qualification requirements are unchanged.
 
 CI pins the official PostgreSQL 18.7 multi-platform image index to

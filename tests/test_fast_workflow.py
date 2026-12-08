@@ -13,14 +13,10 @@ class FastWorkflow(unittest.TestCase):
         # change needs review; comments and blank lines do not.
         self.workflow = '\n'.join(line for line in WORKFLOW.read_text(encoding='utf-8').splitlines()
                                   if line.strip() and not line.lstrip().startswith('#')) + '\n'
-        fast, separator, contract = self.workflow.partition('\n  workflow-contract:\n')
-        self.assertTrue(separator)
-        fast += '\n'
-        self.header, separator, body = fast.partition('    steps:\n')
+        self.header, separator, body = self.workflow.partition('    steps:\n')
         self.assertTrue(separator)
         self.steps = re.split(r'(?m)(?=^      - )', body)
         self.assertEqual(self.steps.pop(0), '')
-        self.contract = '  workflow-contract:\n' + contract
 
     def test_trigger_concurrency_and_job_contract(self):
         self.assertEqual(self.header, '''name: Fast checks
@@ -54,24 +50,6 @@ jobs:
       PGPORT: 5432
       PGUSER: postgres
       PGPASSWORD: postgres
-''')
-        self.assertEqual(self.contract, '''  workflow-contract:
-    needs: fast
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
-      - name: Verify the Fast workflow contract
-        timeout-minutes: 1
-        env:
-          FAST_RESULT: ${{ needs.fast.result }}
-        run: |
-          test "$FAST_RESULT" = success
-          python3 -B -m unittest discover -s tests -p 'test_fast_workflow.py'
 ''')
 
     def test_required_steps_and_pins_run_unconditionally(self):
@@ -108,14 +86,25 @@ jobs:
         timeout-minutes: 20
         run: scripts/check-silo.sh
 ''',
+            '''      - name: Verify the Fast workflow contract
+        if: always()
+        timeout-minutes: 1
+        run: python3 -B tests/test_fast_workflow.py
+''',
         ]
         g2_measurement = '''      - name: Report durable fixed-delta measurements
         timeout-minutes: 5
         run: cargo test --locked --offline -p rock-runtime durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle -- --nocapture
 '''
-        with_g2_measurement = required[:4] + [g2_measurement] + required[4:]
-        self.assertIn(self.steps, (required, with_g2_measurement))
+        grouped_quarantine = ROOT / 'crates/rock-meta/src/durable.rs'
+        if 'max_publication_groups' in grouped_quarantine.read_text(encoding='utf-8'):
+            required = required[:4] + [g2_measurement] + required[4:]
+        self.assertEqual(self.steps, required)
 
 
 if __name__ == '__main__':
-    unittest.main()
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(FastWorkflow)
+    if suite.countTestCases() != 2:
+        raise SystemExit('expected exactly 2 Fast workflow regression tests')
+    result = unittest.TextTestRunner().run(suite)
+    raise SystemExit(not result.wasSuccessful())

@@ -58,20 +58,7 @@ jobs:
         id: silo
         timeout-minutes: 20
         run: scripts/check-silo.sh
-  workflow-contract:
-    needs: fast
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        timeout-minutes: 5
-        with:
-          persist-credentials: false
       - name: Verify the Fast workflow contract
+        if: always()
         timeout-minutes: 1
-        env:
-          FAST_RESULT: ${{ needs.fast.result }}
-        run: |
-          test "$FAST_RESULT" = success
-          python3 -B -m unittest discover -s tests -p 'test_fast_workflow.py'
+        run: python3 -B tests/test_fast_workflow.py
