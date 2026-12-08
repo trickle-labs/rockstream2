@@ -1,8 +1,9 @@
 use super::*;
 use futures_util::{TryStreamExt, stream::BoxStream};
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, PutMode, PutMultipartOptions,
-    PutOptions, PutPayload, PutResult, UpdateVersion, local::LocalFileSystem, memory::InMemory,
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt, PutMode,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion, local::LocalFileSystem,
+    memory::InMemory,
 };
 use rock_core::{
     Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
