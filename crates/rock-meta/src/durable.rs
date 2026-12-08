@@ -2309,15 +2309,16 @@ fn validate_requested_groups(
     {
         return Err(DurableError::IncompatiblePlan);
     }
-    if manifest
-        .publication_groups
-        .iter()
-        .any(|(id, group)| match group.status {
-            PublicationGroupStatus::Dropped { .. } => requested_ids.contains(id),
-            PublicationGroupStatus::Active | PublicationGroupStatus::Quarantined(_) => {
-                group.descriptor.is_some() && !requested_ids.contains(id)
-            }
-        })
+    if !requested_ids.is_empty()
+        && manifest
+            .publication_groups
+            .iter()
+            .any(|(id, group)| match group.status {
+                PublicationGroupStatus::Dropped { .. } => requested_ids.contains(id),
+                PublicationGroupStatus::Active | PublicationGroupStatus::Quarantined(_) => {
+                    group.descriptor.is_some() && !requested_ids.contains(id)
+                }
+            })
     {
         return Err(DurableError::IncompatiblePlan);
     }
@@ -6694,7 +6695,7 @@ mod codec_tests {
         ));
         assert_eq!(state.fence().owner_generation, 9);
         state
-            .drop_publication_group(group, 9, 1, None)
+            .drop_publication_group(group, 9, fence().catalog_revision, None)
             .await
             .unwrap();
         let dropped_revision = state.manifest.revision;
