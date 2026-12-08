@@ -10,7 +10,8 @@ use rock_core::{
 };
 use rock_meta::{
     ClientGeneration, ClientId, DurableLimits, Fence, InputIdentity, InputTransaction, Limits,
-    PkChange, PrimaryKey, RelationSchema, Scope, Sequence,
+    Outcome, PkChange, PrimaryKey, QuarantineCode, RelationSchema, Scope, Sequence, ViewId,
+    publication_id, snapshot_key,
 };
 use rock_sql::{Relation, bind_join};
 use std::{
@@ -26,6 +27,7 @@ use std::{
 };
 
 const SQL: &str = include_str!("../../../fixtures/w1g/query.sql");
+const COUNT_SQL: &str = "SELECT c.region, COUNT(*) AS order_count\nFROM customers c JOIN orders o ON c.customer_id = o.customer_id\nGROUP BY c.region;";
 const TRANSACTIONS: &str = include_str!("../../../fixtures/w1g/transactions.csv");
 const CUSTOMERS: RelationId = RelationId(1);
 const ORDERS: RelationId = RelationId(2);
@@ -104,6 +106,25 @@ fn plans() -> (rock_algebra::Plan, [RelationSchema; 2]) {
             },
         ],
     )
+}
+
+fn count_plan(schemas: &[RelationSchema; 2]) -> rock_algebra::Plan {
+    bind_join(
+        COUNT_SQL,
+        &[
+            Relation {
+                id: CUSTOMERS,
+                name: "customers",
+                schema: &schemas[0].image,
+            },
+            Relation {
+                id: ORDERS,
+                name: "orders",
+                schema: &schemas[1].image,
+            },
+        ],
+    )
+    .unwrap()
 }
 
 fn fixture(fence: Fence, schemas: &[RelationSchema; 2]) -> Vec<FixtureCut> {
@@ -357,6 +378,30 @@ fn expected(
         .collect()
 }
 
+fn expected_counts(
+    customers: &BTreeMap<i64, Row>,
+    orders: &BTreeMap<i64, Row>,
+) -> BTreeMap<String, i64> {
+    expected(customers, orders)
+        .into_iter()
+        .map(|(region, (count, _))| (region, count))
+        .collect()
+}
+
+fn observed_counts(snapshot: &ResultSnapshot) -> BTreeMap<String, i64> {
+    snapshot
+        .rows
+        .iter()
+        .map(|(row, weight)| {
+            assert_eq!(*weight, 1);
+            let [Value::Text(region), Value::BigInt(count)] = row.values() else {
+                panic!("unexpected count-only view row")
+            };
+            (region.clone(), *count)
+        })
+        .collect()
+}
+
 fn observed(snapshot: &ResultSnapshot) -> BTreeMap<String, (i64, String)> {
     snapshot
         .rows
@@ -404,6 +449,9 @@ fn runtime_limits() -> (DurableLimits, RuntimeLimits) {
             max_segment_bytes: 64 * 1024,
             max_input_segments: 4,
             max_attempts: 4,
+            max_publication_groups: 8,
+            max_group_members: 8,
+            max_quarantine_retained_segments: 4,
         },
         RuntimeLimits {
             engine: EngineLimits {
@@ -448,6 +496,60 @@ fn scope() -> Scope {
         domain: [4; 16],
         stream: [5; 16],
     }
+}
+
+const BAD_QUARANTINE_GROUP: PublicationGroupId = PublicationGroupId([1; 16]);
+const COUPLED_QUARANTINE_GROUP: PublicationGroupId = PublicationGroupId([2; 16]);
+const COUPLED_GOOD_VIEW: ViewId = ViewId([1; 16]);
+const COUPLED_BAD_VIEW: ViewId = ViewId([2; 16]);
+
+fn quarantine_views(
+    plan: &rock_algebra::Plan,
+    bad_limits: EngineLimits,
+    good_limits: EngineLimits,
+) -> [DurableViewPlan<'_>; 2] {
+    [
+        DurableViewPlan {
+            group_id: BAD_QUARANTINE_GROUP,
+            view_id: ViewId(BAD_QUARANTINE_GROUP.0),
+            plan,
+            engine_limits: bad_limits,
+        },
+        DurableViewPlan {
+            group_id: PublicationGroupId(scope().stream),
+            view_id: ViewId(scope().stream),
+            plan,
+            engine_limits: good_limits,
+        },
+    ]
+}
+
+fn coupled_quarantine_views<'plan>(
+    count_plan: &'plan rock_algebra::Plan,
+    sum_plan: &'plan rock_algebra::Plan,
+    bad_limits: EngineLimits,
+    good_limits: EngineLimits,
+) -> [DurableViewPlan<'plan>; 3] {
+    [
+        DurableViewPlan {
+            group_id: COUPLED_QUARANTINE_GROUP,
+            view_id: COUPLED_GOOD_VIEW,
+            plan: count_plan,
+            engine_limits: good_limits,
+        },
+        DurableViewPlan {
+            group_id: COUPLED_QUARANTINE_GROUP,
+            view_id: COUPLED_BAD_VIEW,
+            plan: sum_plan,
+            engine_limits: bad_limits,
+        },
+        DurableViewPlan {
+            group_id: PublicationGroupId(scope().stream),
+            view_id: ViewId(scope().stream),
+            plan: count_plan,
+            engine_limits: good_limits,
+        },
+    ]
 }
 
 fn new_dir(label: &str) -> PathBuf {
@@ -768,13 +870,17 @@ async fn full_w1g_history_is_published_pinned_and_matches_independent_oracle() {
 }
 
 #[tokio::test]
-async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
+async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     let (plan, schemas) = plans();
-    let root = new_dir("accepted-resource-repair");
+    let root = new_dir("durable-quarantine-sibling");
     let store = local_store(&root);
-    let (durable_limits, mut constrained) = runtime_limits();
+    let (mut durable_limits, mut constrained) = runtime_limits();
+    durable_limits.max_input_segments = 5;
     constrained.engine.state_rows = 1;
-    let mut runtime = DurableJoinCount::open(
+    let bad_group = BAD_QUARANTINE_GROUP;
+    let good_group = PublicationGroupId(scope().stream);
+    let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
+    let mut runtime = DurableJoinCount::open_views(
         store.clone(),
         object_store::path::Path::from("metadata/root"),
         scope(),
@@ -782,7 +888,7 @@ async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
         durable_limits,
         constrained,
         schemas.clone(),
-        &plan,
+        &views,
     )
     .await
     .unwrap();
@@ -791,36 +897,1099 @@ async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
         .await
         .unwrap();
     let cut = fixture(fence(1), &schemas).remove(0);
-    let Err(RuntimeError::AcceptedButUncomputed(error)) = runtime.accept(cut.input.clone()).await
-    else {
-        panic!("resource-ineligible input was not explicitly left accepted but uncomputed")
+    let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+        panic!("W1-G input was rejected")
     };
-    let (token, engine_error) = *error;
     assert_eq!(token.position, Epoch(0));
-    assert!(matches!(engine_error, EngineError::StateLimit));
+    let quarantine = runtime.status_for(bad_group).unwrap().quarantine.unwrap();
+    assert_eq!(quarantine.failed_epoch, Epoch(0));
+    assert_eq!(quarantine.code, QuarantineCode::ResourceLimit);
+    assert!(matches!(
+        runtime.wait_for_group_publication(bad_group, token).await,
+        Err(RuntimeError::ViewQuarantined {
+            published_upper: Epoch(0),
+            ..
+        })
+    ));
+    let good = runtime
+        .wait_for_group_publication(good_group, token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed(&good.read().await.unwrap()),
+        expected(&cut.customers, &cut.orders)
+    );
     assert_eq!(runtime.status().accepted_upper, Epoch(1));
-    assert_eq!(runtime.status().computed_upper, Epoch(0));
-    assert_eq!(runtime.status().published_upper, Epoch(0));
     drop(runtime);
 
-    let (_, repaired_limits) = runtime_limits();
-    let recovered = DurableJoinCount::open(
+    let mut recovered = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        constrained,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    assert_eq!(
+        recovered.status_for(bad_group).unwrap().computed_upper,
+        Epoch(0)
+    );
+    assert_eq!(
+        recovered.status_for(bad_group).unwrap().published_upper,
+        Epoch(0)
+    );
+    assert_eq!(
+        recovered.status_for(bad_group).unwrap().quarantine.unwrap(),
+        quarantine
+    );
+    assert_eq!(
+        observed(
+            &recovered
+                .pin_group_cut(good_group, Epoch(1))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&cut.customers, &cut.orders)
+    );
+
+    let duplicate = recovered.accept(cut.input.clone()).await.unwrap();
+    assert_eq!(duplicate, AcceptResult::Accepted(token));
+    assert_eq!(
+        recovered.status_for(bad_group).unwrap().quarantine,
+        Some(quarantine)
+    );
+
+    let mut next_cut = fixture(fence(1), &schemas).remove(1);
+    next_cut.input.fence = fence(2);
+    let AcceptResult::Accepted(next_token) = recovered.accept(next_cut.input).await.unwrap() else {
+        panic!("healthy sibling rejected a later transaction")
+    };
+    let next = recovered
+        .wait_for_group_publication(good_group, next_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed(&next.read().await.unwrap()),
+        expected(&next_cut.customers, &next_cut.orders)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_only_group_opens_publishes_and_reconstructs_without_legacy_group() {
+    let (sum_plan, schemas) = plans();
+    let count_plan = count_plan(&schemas);
+    let root = new_dir("explicit-only-group");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let views = coupled_quarantine_views(&count_plan, &sum_plan, limits.engine, limits.engine);
+    let explicit = &views[..2];
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        explicit,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+    let count = runtime
+        .wait_for_view_publication(COUPLED_QUARANTINE_GROUP, COUPLED_GOOD_VIEW, token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed_counts(&count.read().await.unwrap()),
+        expected_counts(&cut.customers, &cut.orders)
+    );
+    assert_eq!(
+        runtime
+            .pin_view_cut(COUPLED_QUARANTINE_GROUP, COUPLED_BAD_VIEW, Epoch(1))
+            .unwrap()
+            .publication()
+            .upper,
+        Epoch(1)
+    );
+    drop(runtime);
+
+    let (reconstructed, reconstructed_schemas) = DurableJoinCount::reconstruct_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        durable_limits,
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconstructed.len(), 2);
+    assert_eq!(reconstructed_schemas, schemas);
+    let recovered = DurableJoinCount::open_views(
         store,
         object_store::path::Path::from("metadata/root"),
         scope(),
         fence(2),
         durable_limits,
-        repaired_limits,
-        schemas.clone(),
-        &plan,
+        limits,
+        schemas,
+        explicit,
     )
     .await
     .unwrap();
-    assert_eq!(recovered.status().accepted_upper, Epoch(1));
-    assert_eq!(recovered.status().computed_upper, Epoch(1));
+    assert_eq!(
+        recovered
+            .status_for(COUPLED_QUARANTINE_GROUP)
+            .unwrap()
+            .published_upper,
+        Epoch(1)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_only_reopen_rejects_an_omitted_configured_legacy_group() {
+    let (sum_plan, schemas) = plans();
+    let count_plan = count_plan(&schemas);
+    let root = new_dir("omitted-legacy-group");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let views = coupled_quarantine_views(&count_plan, &sum_plan, limits.engine, limits.engine);
+    drop(
+        DurableJoinCount::open(
+            store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &sum_plan,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(matches!(
+        DurableJoinCount::open_views(
+            store,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(2),
+            durable_limits,
+            limits,
+            schemas,
+            &views[..2],
+        )
+        .await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn coupled_member_failure_keeps_nonempty_group_cut_and_sibling_recovers() {
+    let (sum_plan, schemas) = plans();
+    let count_plan = count_plan(&schemas);
+    let root = new_dir("durable-coupled-quarantine");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let mut bad_limits = limits.engine;
+    bad_limits.output_rows = 2;
+    let views = coupled_quarantine_views(&count_plan, &sum_plan, bad_limits, limits.engine);
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let cuts = fixture(fence(1), &schemas);
+    let first = &cuts[0];
+    let AcceptResult::Accepted(first_token) = runtime.accept(first.input.clone()).await.unwrap()
+    else {
+        panic!("accepted W1-G input was rejected")
+    };
+    let first_count = runtime
+        .wait_for_view_publication(COUPLED_QUARANTINE_GROUP, COUPLED_GOOD_VIEW, first_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed_counts(&first_count.read().await.unwrap()),
+        expected_counts(&first.customers, &first.orders)
+    );
+    assert_eq!(
+        observed(
+            &runtime
+                .pin_view_cut(COUPLED_QUARANTINE_GROUP, COUPLED_BAD_VIEW, Epoch(1))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&first.customers, &first.orders)
+    );
+    let first_sibling = runtime
+        .wait_for_view_publication(
+            PublicationGroupId(scope().stream),
+            ViewId(scope().stream),
+            first_token,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        observed_counts(&first_sibling.read().await.unwrap()),
+        expected_counts(&first.customers, &first.orders)
+    );
+
+    let second = &cuts[1];
+    let new_customer = Row::new(
+        &schemas[0].image,
+        vec![Value::BigInt(3), Value::Text("East".into())],
+    )
+    .unwrap();
+    let customer_add = BTreeMap::from([(3, new_customer)]);
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let order_add = BTreeMap::from([
+        (
+            201,
+            Row::new(
+                &schemas[1].image,
+                vec![
+                    Value::BigInt(201),
+                    Value::BigInt(3),
+                    Value::Decimal(Decimal::new(decimal, 100).unwrap()),
+                ],
+            )
+            .unwrap(),
+        ),
+        (
+            202,
+            Row::new(
+                &schemas[1].image,
+                vec![
+                    Value::BigInt(202),
+                    Value::BigInt(3),
+                    Value::Decimal(Decimal::new(decimal, 200).unwrap()),
+                ],
+            )
+            .unwrap(),
+        ),
+    ]);
+    let mut next_input = second.input.clone();
+    next_input.changes.extend(pk_changes(
+        CUSTOMERS,
+        &schemas[0].key,
+        &BTreeMap::new(),
+        &customer_add,
+    ));
+    next_input.changes.extend(pk_changes(
+        ORDERS,
+        &schemas[1].key,
+        &BTreeMap::new(),
+        &order_add,
+    ));
+    let mut next_customers = second.customers.clone();
+    next_customers.extend(customer_add);
+    let mut next_orders = second.orders.clone();
+    next_orders.extend(order_add);
+    let AcceptResult::Accepted(token) = runtime.accept(next_input).await.unwrap() else {
+        panic!("accepted grouped input was rejected")
+    };
+    let quarantine = runtime
+        .status_for(COUPLED_QUARANTINE_GROUP)
+        .unwrap()
+        .quarantine
+        .unwrap();
+    assert_eq!(quarantine.failed_epoch, Epoch(1));
+    assert_eq!(quarantine.code, QuarantineCode::ResourceLimit);
+    assert_eq!(
+        runtime
+            .status_for(COUPLED_QUARANTINE_GROUP)
+            .unwrap()
+            .published_upper,
+        Epoch(1)
+    );
+    assert!(matches!(
+        runtime
+            .wait_for_view_publication(COUPLED_QUARANTINE_GROUP, COUPLED_GOOD_VIEW, token)
+            .await,
+        Err(RuntimeError::ViewQuarantined {
+            published_upper: Epoch(1),
+            ..
+        })
+    ));
+
+    assert_eq!(
+        observed_counts(
+            &runtime
+                .pin_view_cut(COUPLED_QUARANTINE_GROUP, COUPLED_GOOD_VIEW, Epoch(1))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected_counts(&first.customers, &first.orders)
+    );
+    assert_eq!(
+        observed(
+            &runtime
+                .pin_view_cut(COUPLED_QUARANTINE_GROUP, COUPLED_BAD_VIEW, Epoch(1))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&first.customers, &first.orders)
+    );
+    let sibling = runtime
+        .wait_for_view_publication(
+            PublicationGroupId(scope().stream),
+            ViewId(scope().stream),
+            token,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        observed_counts(&sibling.read().await.unwrap()),
+        expected_counts(&next_customers, &next_orders)
+    );
+    drop(runtime);
+
+    let recovered = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered
+            .status_for(COUPLED_QUARANTINE_GROUP)
+            .unwrap()
+            .quarantine,
+        Some(quarantine)
+    );
+    assert_eq!(
+        recovered
+            .status_for(COUPLED_QUARANTINE_GROUP)
+            .unwrap()
+            .published_upper,
+        Epoch(1)
+    );
+    assert_eq!(
+        observed_counts(
+            &recovered
+                .pin_view_cut(COUPLED_QUARANTINE_GROUP, COUPLED_GOOD_VIEW, Epoch(1))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected_counts(&first.customers, &first.orders)
+    );
+    assert_eq!(
+        observed(
+            &recovered
+                .pin_view_cut(COUPLED_QUARANTINE_GROUP, COUPLED_BAD_VIEW, Epoch(1))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&first.customers, &first.orders)
+    );
+    assert_eq!(
+        observed_counts(
+            &recovered
+                .pin_view_cut(
+                    PublicationGroupId(scope().stream),
+                    ViewId(scope().stream),
+                    Epoch(2),
+                )
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected_counts(&next_customers, &next_orders)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn quarantine_replay_quota_expires_on_accepted_segment_boundary() {
+    let (plan, schemas) = plans();
+    let root = new_dir("quarantine-replay-quota");
+    let store = local_store(&root);
+    let (mut durable_limits, mut constrained) = runtime_limits();
+    durable_limits.max_quarantine_retained_segments = 2;
+    constrained.engine.state_rows = 1;
+    let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
+    let bad_group = BAD_QUARANTINE_GROUP;
+    let good_group = PublicationGroupId(scope().stream);
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        constrained,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let first = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(failed_token) = runtime.accept(first.input).await.unwrap() else {
+        panic!("accepted W1-G input was rejected")
+    };
+    let initial = runtime.status_for(bad_group).unwrap().quarantine.unwrap();
+    assert_eq!(initial.failed_epoch, Epoch(0));
+    assert_eq!(initial.retained_until, Epoch(2));
+    assert_eq!(
+        initial.replay_state,
+        rock_meta::ReplayState::IncrementalRetained
+    );
+    assert_eq!(
+        runtime.admission.group_replay_floor(bad_group).unwrap(),
+        Some(Epoch(0))
+    );
+    runtime
+        .wait_for_group_publication(good_group, failed_token)
+        .await
+        .unwrap();
+
+    let empty_input = |sequence| InputTransaction {
+        identity: InputIdentity {
+            client: CLIENT,
+            generation: GENERATION,
+            sequence: Sequence(sequence),
+        },
+        fence: fence(1),
+        schemas: schemas.to_vec(),
+        changes: Vec::new(),
+    };
+    let AcceptResult::Accepted(at_quota) = runtime.accept(empty_input(1)).await.unwrap() else {
+        panic!("input at the replay quota boundary was rejected")
+    };
+    runtime
+        .wait_for_group_publication(good_group, at_quota)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime
+            .status_for(bad_group)
+            .unwrap()
+            .quarantine
+            .unwrap()
+            .replay_state,
+        rock_meta::ReplayState::BackfillRequired
+    );
+    assert_eq!(
+        runtime.admission.group_replay_floor(bad_group).unwrap(),
+        None
+    );
+
+    let AcceptResult::Accepted(past_quota) = runtime.accept(empty_input(2)).await.unwrap() else {
+        panic!("input beyond the replay quota was rejected")
+    };
+    runtime
+        .wait_for_group_publication(good_group, past_quota)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime
+            .status_for(bad_group)
+            .unwrap()
+            .quarantine
+            .unwrap()
+            .replay_state,
+        rock_meta::ReplayState::BackfillRequired
+    );
+    assert_eq!(
+        runtime.admission.group_replay_floor(bad_group).unwrap(),
+        None
+    );
+    assert_eq!(
+        runtime.status_for(good_group).unwrap().published_upper,
+        Epoch(3)
+    );
+    assert!(matches!(
+        runtime
+            .wait_for_group_publication(bad_group, failed_token)
+            .await,
+        Err(RuntimeError::ViewQuarantined {
+            published_upper: Epoch(0),
+            ..
+        })
+    ));
+    drop(runtime);
+
+    let recovered = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        constrained,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered
+            .status_for(bad_group)
+            .unwrap()
+            .quarantine
+            .unwrap()
+            .replay_state,
+        rock_meta::ReplayState::BackfillRequired
+    );
+    assert_eq!(
+        recovered.admission.group_replay_floor(bad_group).unwrap(),
+        None
+    );
+    assert_eq!(
+        recovered.status_for(bad_group).unwrap().published_upper,
+        Epoch(0)
+    );
+    assert_eq!(
+        recovered.status_for(good_group).unwrap().published_upper,
+        Epoch(3)
+    );
+    assert!(
+        observed(
+            &recovered
+                .pin_group_cut(bad_group, Epoch(0))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        )
+        .is_empty()
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn publication_group_plans_reconstruct_from_descriptors() {
+    let (plan, schemas) = plans();
+    let root = new_dir("group-plan-reconstruction");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let initial = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    drop(initial);
+
+    let (reconstructed, reconstructed_schemas) = DurableJoinCount::reconstruct_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        durable_limits,
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconstructed_schemas, schemas);
+    assert_eq!(reconstructed.len(), 2);
+    assert_eq!(
+        reconstructed
+            .iter()
+            .map(|view| (view.group_id, view.view_id))
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([
+            (BAD_QUARANTINE_GROUP, ViewId(BAD_QUARANTINE_GROUP.0)),
+            (PublicationGroupId(scope().stream), ViewId(scope().stream),),
+        ])
+    );
+    assert!(reconstructed.iter().all(|view| view.plan == plan));
+    let reconstructed_views: Vec<_> = reconstructed
+        .iter()
+        .map(|view| DurableViewPlan {
+            group_id: view.group_id,
+            view_id: view.view_id,
+            plan: &view.plan,
+            engine_limits: limits.engine,
+        })
+        .collect();
+    let reopened = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        reconstructed_schemas,
+        &reconstructed_views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reopened.status().published_upper, Epoch(0));
+    for view in reconstructed_views {
+        assert_eq!(
+            reopened.status_for(view.group_id).unwrap().published_upper,
+            Epoch(0)
+        );
+    }
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn covered_quarantine_wait_uses_published_upper_before_failure_epoch() {
+    let (plan, schemas) = plans();
+    let root = new_dir("quarantine-wait-boundary");
+    let store = local_store(&root);
+    let (mut durable_limits, mut limits) = runtime_limits();
+    durable_limits.max_input_segments = 64;
+    durable_limits.max_manifest_bytes = 256 * 1024;
+    durable_limits.admission.max_outcomes = 64;
+    limits.engine.state_rows = 1;
+    let bad_group = BAD_QUARANTINE_GROUP;
+    let good_group = PublicationGroupId(scope().stream);
+    let views = quarantine_views(&plan, limits.engine, runtime_limits().1.engine);
+    let input = |sequence| InputTransaction {
+        identity: InputIdentity {
+            client: CLIENT,
+            generation: GENERATION,
+            sequence: Sequence(sequence),
+        },
+        fence: fence(1),
+        schemas: schemas.to_vec(),
+        changes: Vec::new(),
+    };
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let mut covered = None;
+    for sequence in 0..43u64 {
+        let AcceptResult::Accepted(token) = runtime.accept(input(sequence)).await.unwrap() else {
+            panic!("empty transaction was rejected")
+        };
+        runtime
+            .wait_for_group_publication(bad_group, token)
+            .await
+            .unwrap();
+        runtime
+            .wait_for_group_publication(good_group, token)
+            .await
+            .unwrap();
+        if sequence == 42 {
+            covered = Some(token);
+        }
+    }
+    assert_eq!(
+        runtime.status_for(bad_group).unwrap().published_upper,
+        Epoch(43)
+    );
+
+    let mut uncovered = Vec::new();
+    for sequence in 43..46u64 {
+        let receipt = runtime
+            .admission
+            .accept_with_receipt(input(sequence))
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt.outcome,
+            Outcome::Accepted {
+                position: Epoch(sequence)
+            }
+        );
+        uncovered.push(WriteToken {
+            scope: scope(),
+            identity: receipt.identity,
+            position: Epoch(sequence),
+            digest: receipt.digest,
+        });
+    }
+    let parent = runtime
+        .admission
+        .group_publications(bad_group)
+        .last()
+        .map(|publication| publication.id);
+    runtime
+        .admission
+        .quarantine_group(
+            bad_group,
+            fence(1).owner_generation,
+            parent,
+            1,
+            Epoch(45),
+            QuarantineCode::ResourceLimit,
+            [9; 32],
+        )
+        .await
+        .unwrap();
+    drop(runtime);
+
+    let mut recovered = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(46));
+    assert_eq!(
+        recovered.status_for(bad_group).unwrap().published_upper,
+        Epoch(43)
+    );
+    assert_eq!(
+        recovered.status_for(good_group).unwrap().published_upper,
+        Epoch(46)
+    );
+
+    let covered = recovered
+        .wait_for_group_publication(bad_group, covered.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(covered.publication().upper, Epoch(43));
+    assert!(observed(&covered.read().await.unwrap()).is_empty());
+    for &token in &uncovered {
+        let Err(RuntimeError::ViewQuarantined {
+            published_upper,
+            quarantine,
+        }) = recovered.wait_for_group_publication(bad_group, token).await
+        else {
+            panic!("wait beyond the quarantined head did not fail immediately")
+        };
+        assert_eq!(published_upper, Epoch(43));
+        assert_eq!(quarantine.failed_epoch, Epoch(45));
+    }
+    let sibling = recovered
+        .wait_for_group_publication(good_group, *uncovered.last().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(sibling.publication().upper, Epoch(46));
+    assert!(observed(&sibling.read().await.unwrap()).is_empty());
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn publication_serialization_resource_failure_quarantines_group_durably() {
+    let (plan, schemas) = plans();
+    let root = new_dir("publication-stage-quarantine");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    runtime.limits.max_snapshot_bytes = 1;
+    let genesis_error = runtime
+        .stage_and_publish(BAD_QUARANTINE_GROUP, Epoch(0))
+        .await
+        .unwrap_err();
+    assert!(is_publication_resource_limit(&genesis_error));
+    assert!(
+        runtime
+            .status_for(BAD_QUARANTINE_GROUP)
+            .unwrap()
+            .quarantine
+            .is_none()
+    );
+    runtime.limits.max_snapshot_bytes = limits.max_snapshot_bytes;
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+    let sibling = runtime
+        .wait_for_group_publication(PublicationGroupId(scope().stream), token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed(&sibling.read().await.unwrap()),
+        expected(&cut.customers, &cut.orders)
+    );
+    runtime.limits.max_snapshot_bytes = 1;
+    let Err(RuntimeError::ViewQuarantined {
+        published_upper: Epoch(0),
+        quarantine,
+    }) = runtime
+        .wait_for_group_publication(BAD_QUARANTINE_GROUP, token)
+        .await
+    else {
+        panic!("publication-stage resource failure did not quarantine")
+    };
+    assert_eq!(quarantine.failed_epoch, Epoch(0));
+    assert_eq!(quarantine.code, QuarantineCode::ResourceLimit);
+    assert_eq!(
+        runtime.status_for(BAD_QUARANTINE_GROUP).unwrap().quarantine,
+        Some(quarantine)
+    );
+    drop(runtime);
+
+    let recovered = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered
+            .status_for(BAD_QUARANTINE_GROUP)
+            .unwrap()
+            .quarantine,
+        Some(quarantine)
+    );
+    assert_eq!(
+        recovered
+            .status_for(PublicationGroupId(scope().stream))
+            .unwrap()
+            .published_upper,
+        Epoch(1)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wrapped_metadata_resource_limit_is_publication_resource_exhaustion() {
+    assert!(is_publication_resource_limit(&RuntimeError::ResourceLimit));
+    assert!(is_publication_resource_limit(&RuntimeError::Metadata(
+        Box::new(rock_meta::DurableError::ResourceLimit)
+    )));
+    assert!(!is_publication_resource_limit(&RuntimeError::Metadata(
+        Box::new(rock_meta::DurableError::OutcomeUnknown)
+    )));
+}
+
+#[tokio::test]
+async fn lost_quarantine_response_resolves_after_sibling_publication() {
+    let (plan, schemas) = plans();
+    let root = new_dir("quarantine-response-loss");
+    let (durable_limits, mut constrained) = runtime_limits();
+    constrained.engine.state_rows = 1;
+    let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
+    let store = Arc::new(DropRootResponseStore {
+        inner: Arc::new(InMemory::new()),
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: true,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let store_ref: Arc<dyn ObjectStore> = store.clone();
+    let mut runtime = DurableJoinCount::open_views(
+        store_ref.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        constrained,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let cut = fixture(fence(1), &schemas).remove(0);
+    store.skip_root_puts.store(1, Ordering::Release);
+    store.armed.store(true, Ordering::Release);
+    assert!(matches!(
+        runtime.accept(cut.input.clone()).await,
+        Err(RuntimeError::AcceptedButUncomputed(error))
+            if matches!(error.1, EngineError::StateLimit)
+    ));
+    assert!(!store.armed.load(Ordering::Acquire));
+    drop(runtime);
+
+    let mut recovered = DurableJoinCount::open_views(
+        store_ref,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        constrained,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    let AcceptResult::Accepted(token) = recovered.accept(cut.input).await.unwrap() else {
+        panic!("accepted identity replay was rejected")
+    };
+    assert_eq!(token.position, Epoch(0));
+    assert_eq!(recovered.status().published_upper, Epoch(1));
+    let bad_parent = recovered
+        .admission
+        .group_publications(BAD_QUARANTINE_GROUP)
+        .last()
+        .map(|publication| publication.id);
+    recovered
+        .admission
+        .quarantine_group(
+            BAD_QUARANTINE_GROUP,
+            2,
+            bad_parent,
+            1,
+            Epoch(0),
+            QuarantineCode::ResourceLimit,
+            quarantine_digest(&EngineError::StateLimit),
+        )
+        .await
+        .unwrap();
+    assert!(
+        recovered
+            .status_for(BAD_QUARANTINE_GROUP)
+            .unwrap()
+            .quarantine
+            .is_some()
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sigkill_after_group_quarantine_recovers_without_poison_replay() {
+    let root = new_dir("group-quarantine-sigkill");
+    assert_eq!(
+        sigkill_child_at(&root, "group-quarantined"),
+        "group-quarantined"
+    );
+
+    let (plan, schemas) = plans();
+    let (mut durable_limits, mut constrained) = runtime_limits();
+    durable_limits.max_input_segments = 5;
+    constrained.engine.state_rows = 1;
+    let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
+    let mut recovered = DurableJoinCount::open_views(
+        local_store(&root),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        constrained,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(token) = recovered.accept(cut.input.clone()).await.unwrap() else {
+        panic!("durably accepted input replay was rejected")
+    };
+    assert_eq!(token.position, Epoch(0));
+    assert_eq!(
+        recovered
+            .status_for(BAD_QUARANTINE_GROUP)
+            .unwrap()
+            .quarantine,
+        Some(Quarantine {
+            failed_epoch: Epoch(0),
+            retained_until: Epoch(4),
+            code: QuarantineCode::ResourceLimit,
+            diagnostic_digest: quarantine_digest(&EngineError::StateLimit),
+            replay_state: rock_meta::ReplayState::IncrementalRetained,
+        })
+    );
     assert_eq!(recovered.status().published_upper, Epoch(1));
     assert_eq!(
-        observed(&recovered.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
+        observed(
+            &recovered
+                .pin_group_cut(PublicationGroupId(scope().stream), Epoch(1))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
         expected(&cut.customers, &cut.orders)
     );
     drop(recovered);
@@ -1655,6 +2824,7 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         );
     }
     assert!(stage_measurements[0].materialized_rows > 0);
+    assert!(stage_measurements[0].allocation_count > 0);
     assert!(
         stage_measurements
             .iter()
@@ -1675,6 +2845,16 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
             .iter()
             .all(|stage| stage.allocated_bytes == stage_measurements[0].allocated_bytes)
     );
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.allocation_count == stage_measurements[0].allocation_count)
+    );
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.peak_allocation_bytes == stage_measurements[0].peak_allocation_bytes)
+    );
     assert_eq!(target_io[0], target_io[1]);
     assert_eq!(target_io[1], target_io[2]);
     assert!(cold_input_bytes[0] < cold_input_bytes[1]);
@@ -1690,6 +2870,41 @@ async fn sigkill_child() {
     };
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
+    if mode == "group-quarantined" {
+        let (mut durable_limits, mut constrained) = runtime_limits();
+        durable_limits.max_input_segments = 5;
+        constrained.engine.state_rows = 1;
+        let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
+        let (store, _, _, _) = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let mut runtime = DurableJoinCount::open_views(
+            store,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            constrained,
+            schemas.clone(),
+            &views,
+        )
+        .await
+        .unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let cut = fixture(fence(1), &schemas).remove(0);
+        let AcceptResult::Accepted(token) = runtime.accept(cut.input).await.unwrap() else {
+            panic!("W1-G input was rejected")
+        };
+        runtime
+            .wait_for_group_publication(PublicationGroupId(scope().stream), token)
+            .await
+            .unwrap();
+        std::fs::write(root.join("ready"), "group-quarantined").unwrap();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+        }
+    }
     if let Some(count) = mode.strip_prefix("scaled-publish-inflight-") {
         let unrelated_count = count.parse::<usize>().unwrap();
         let (durable_limits, limits) = scaled_runtime_limits();
@@ -1761,7 +2976,10 @@ async fn sigkill_child() {
         panic!("W1-G input was rejected")
     };
     if mode == "staged" {
-        runtime.stage_snapshot(Epoch(1)).await.unwrap();
+        runtime
+            .stage_snapshot(PublicationGroupId(scope().stream), Epoch(1))
+            .await
+            .unwrap();
         assert!(matches!(
             runtime.pin_cut(Epoch(1)),
             Err(RuntimeError::WrongToken)
