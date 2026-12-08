@@ -6453,10 +6453,10 @@ mod codec_tests {
         drop(legacy);
 
         let default = default_publication_group(scope());
-        let publication = publication(9, None, 0, 1);
+        let initial_publication = publication(9, None, 0, 1);
         let member = view_descriptor(
             default,
-            &publication,
+            &initial_publication,
             binding_digest(),
             &plan_descriptor_bytes(),
         );
