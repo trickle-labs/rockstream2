@@ -1324,7 +1324,7 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
         store_ref,
         root_path,
         scope(),
-        fence(2),
+        fence(3),
         durable_limits,
         limits,
         schemas,
