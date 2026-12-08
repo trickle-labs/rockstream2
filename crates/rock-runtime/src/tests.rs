@@ -3248,6 +3248,23 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 bounded overload requires Linux");
     }
+    if mode == "p25-recover" {
+        #[cfg(target_os = "linux")]
+        {
+            let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let epoch_index = std::env::var("ROCKSTREAM_P25_EPOCH_INDEX")
+                .unwrap()
+                .parse()
+                .unwrap();
+            p25_recover_child(root, owner_generation, epoch_index).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 constrained recovery requires Linux");
+    }
     if mode == "p25-hot-key-fanout" {
         #[cfg(target_os = "linux")]
         {
@@ -4017,12 +4034,117 @@ async fn p25_overload_child(root: PathBuf, owner_generation: u64) {
 }
 
 #[cfg(target_os = "linux")]
+async fn p25_recover_child(root: PathBuf, owner_generation: u64, epoch_index: usize) {
+    let (durable_limits, limits) = runtime_limits();
+    let (plan, schemas) = plans();
+    let mut runtime = DurableJoinCount::open(
+        local_store(&root),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(owner_generation),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    let expected_upper = u64::try_from(epoch_index + 2).unwrap();
+    assert_eq!(runtime.status().accepted_upper, Epoch(expected_upper));
+    assert_eq!(runtime.status().published_upper, Epoch(expected_upper));
+
+    let history = fixture(fence(owner_generation), &schemas);
+    let mut retry = history[epoch_index].input.clone();
+    retry.identity.sequence = Sequence(u64::try_from(epoch_index + 1).unwrap());
+    let AcceptResult::Accepted(token) = runtime.accept(retry).await.unwrap() else {
+        panic!("accepted W1-G retry was rejected in constrained recovery")
+    };
+    assert_eq!(
+        format!("{token:?}"),
+        std::fs::read_to_string(root.join("accepted-token")).unwrap()
+    );
+
+    let (_, background_customers, background_orders) =
+        unrelated_populated_groups(fence(owner_generation), &schemas, 8);
+    let mut expected_cuts = vec![BTreeMap::new()];
+    expected_cuts.push(expected(&history[0].customers, &history[0].orders));
+    let mut customers = history[0].customers.clone();
+    customers.extend(background_customers.clone());
+    let mut orders = history[0].orders.clone();
+    orders.extend(background_orders.clone());
+    expected_cuts.push(expected(&customers, &orders));
+    for cut in history.iter().skip(1).take(epoch_index) {
+        let mut customers = cut.customers.clone();
+        customers.extend(background_customers.clone());
+        let mut orders = cut.orders.clone();
+        orders.extend(background_orders.clone());
+        expected_cuts.push(expected(&customers, &orders));
+    }
+    assert_eq!(
+        expected_cuts.len(),
+        usize::try_from(expected_upper + 1).unwrap()
+    );
+    for (upper, expected_result) in expected_cuts.iter().enumerate() {
+        assert_eq!(
+            observed(
+                &runtime
+                    .pin_cut(Epoch(u64::try_from(upper).unwrap()))
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap()
+            ),
+            *expected_result,
+            "constrained recovery cut {upper}"
+        );
+    }
+    let profile = profile_fields(linux_memory_profile());
+    std::fs::write(root.join("recovery-profile"), &profile).unwrap();
+    eprintln!(
+        "P2.5 constrained recovery: owner_generation={owner_generation} accepted_token={token:?} accepted_upper={expected_upper} exact_cuts={} profile={profile}",
+        expected_cuts.len()
+    );
+    drop(runtime);
+}
+
+#[cfg(target_os = "linux")]
+fn run_p25_recovery_child(
+    root: &FsPath,
+    owner_generation: u64,
+    epoch_index: usize,
+    address_space_limit_bytes: u64,
+    reserve_bytes: u64,
+) {
+    let child = run_p25_child(
+        root,
+        "p25-recover",
+        owner_generation,
+        epoch_index,
+        Some(address_space_limit_bytes),
+    );
+    assert!(
+        child.status.success(),
+        "constrained recovery child failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let profile = std::fs::read_to_string(root.join("recovery-profile")).unwrap();
+    let vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
+    let headroom_bytes = address_space_limit_bytes.saturating_sub(vm_peak_kib * 1024);
+    assert!(
+        headroom_bytes >= reserve_bytes.saturating_sub(1024 * 1024),
+        "constrained recovery consumed the reserve: profile={profile} limit={address_space_limit_bytes}"
+    );
+    eprintln!(
+        "P2.5 recovery envelope: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={headroom_bytes} profile={profile}"
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
 async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
-    let (plan, schemas) = plans();
     let (durable_limits, limits) = runtime_limits();
     let profile_root = new_dir("p25-profile");
     let profile_background = p25_seed_root(&profile_root).await;
@@ -4076,7 +4198,8 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     );
     let overload_profile = std::fs::read_to_string(overload_root.join("overload-profile")).unwrap();
     let overload_vm_peak_kib = parse_profile_field(&overload_profile, "vm_peak_kib");
-    let overload_headroom_bytes = address_space_limit_bytes - overload_vm_peak_kib * 1024;
+    let overload_headroom_bytes =
+        address_space_limit_bytes.saturating_sub(overload_vm_peak_kib * 1024);
     assert!(
         overload_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
         "ordinary overload consumed the recovery reserve: profile={overload_profile} limit={address_space_limit_bytes}"
@@ -4085,100 +4208,26 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         "P2.5 constrained overload: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={overload_headroom_bytes} profile={overload_profile}"
     );
 
-    let mut recovered = DurableJoinCount::open(
-        local_store(&overload_root),
-        object_store::path::Path::from("metadata/root"),
-        scope(),
-        fence(3),
-        durable_limits,
-        limits,
-        schemas.clone(),
-        &plan,
-    )
-    .await
-    .unwrap();
-    assert_eq!(recovered.status().accepted_upper, Epoch(3));
-    assert_eq!(recovered.status().published_upper, Epoch(3));
-    let history = fixture(fence(3), &schemas);
-    let mut retry = history[1].input.clone();
-    retry.identity.sequence = Sequence(2);
-    let AcceptResult::Accepted(retried_token) = recovered.accept(retry).await.unwrap() else {
-        panic!("exact accepted W1-G retry was rejected after bounded overload")
-    };
-    assert_eq!(
-        format!("{retried_token:?}"),
-        std::fs::read_to_string(overload_root.join("accepted-token")).unwrap()
+    run_p25_recovery_child(
+        &overload_root,
+        3,
+        1,
+        address_space_limit_bytes,
+        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
     );
-    let mut expected_at_two_customers = history[0].customers.clone();
-    expected_at_two_customers.extend(overload_background.0.clone());
-    let mut expected_at_two_orders = history[0].orders.clone();
-    expected_at_two_orders.extend(overload_background.1.clone());
-    let mut expected_at_three_customers = history[1].customers.clone();
-    expected_at_three_customers.extend(overload_background.0.clone());
-    let mut expected_at_three_orders = history[1].orders.clone();
-    expected_at_three_orders.extend(overload_background.1.clone());
-    let expected_cuts = [
-        BTreeMap::new(),
-        expected(&history[0].customers, &history[0].orders),
-        expected(&expected_at_two_customers, &expected_at_two_orders),
-        expected(&expected_at_three_customers, &expected_at_three_orders),
-    ];
-    for (upper, expected_result) in expected_cuts.iter().enumerate() {
-        assert_eq!(
-            observed(
-                &recovered
-                    .pin_cut(Epoch(u64::try_from(upper).unwrap()))
-                    .unwrap()
-                    .read()
-                    .await
-                    .unwrap()
-            ),
-            *expected_result,
-            "recovered cut {upper} after bounded overload"
-        );
-    }
-    drop(recovered);
     std::fs::remove_dir_all(&overload_root).unwrap();
 
     let root = new_dir("p25-allocator-failure");
     let background = p25_seed_root(&root).await;
     assert_eq!(profile_background, background);
 
-    let history = fixture(fence(1), &schemas);
-    let empty = BTreeMap::new();
-    let mut expected_after_population_customers = history[0].customers.clone();
-    expected_after_population_customers.extend(background.0.clone());
-    let mut expected_after_population_orders = history[0].orders.clone();
-    expected_after_population_orders.extend(background.1.clone());
-    let mut expected_after_first_failure_customers = history[1].customers.clone();
-    expected_after_first_failure_customers.extend(background.0.clone());
-    let mut expected_after_first_failure_orders = history[1].orders.clone();
-    expected_after_first_failure_orders.extend(background.1.clone());
-    let mut expected_after_second_failure_customers = history[2].customers.clone();
-    expected_after_second_failure_customers.extend(background.0.clone());
-    let mut expected_after_second_failure_orders = history[2].orders.clone();
-    expected_after_second_failure_orders.extend(background.1.clone());
-    let expected_cuts = [
-        empty,
-        expected(&history[0].customers, &history[0].orders),
-        expected(
-            &expected_after_population_customers,
-            &expected_after_population_orders,
-        ),
-        expected(
-            &expected_after_first_failure_customers,
-            &expected_after_first_failure_orders,
-        ),
-        expected(
-            &expected_after_second_failure_customers,
-            &expected_after_second_failure_orders,
-        ),
-    ];
-
-    for (owner_generation, epoch_index, recovered_owner, expected_upper) in
-        [(2, 1, 3, 3), (4, 2, 5, 4)]
-    {
-        for marker in ["ready", "accepted-token", "child-profile"] {
+    for (owner_generation, epoch_index, recovered_owner) in [(2, 1, 3), (4, 2, 5)] {
+        for marker in [
+            "ready",
+            "accepted-token",
+            "child-profile",
+            "recovery-profile",
+        ] {
             let marker = root.join(marker);
             if marker.exists() {
                 std::fs::remove_file(marker).unwrap();
@@ -4215,47 +4264,13 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             String::from_utf8_lossy(&child.stderr).trim()
         );
 
-        let mut recovered = DurableJoinCount::open(
-            local_store(&root),
-            object_store::path::Path::from("metadata/root"),
-            scope(),
-            fence(recovered_owner),
-            durable_limits,
-            limits,
-            schemas.clone(),
-            &plan,
-        )
-        .await
-        .unwrap();
-        assert_eq!(recovered.status().accepted_upper, Epoch(expected_upper));
-        assert_eq!(recovered.status().published_upper, Epoch(expected_upper));
-        let mut retry = history[epoch_index].input.clone();
-        retry.identity.sequence = Sequence(u64::try_from(epoch_index + 1).unwrap());
-        retry.fence = fence(recovered_owner);
-        let AcceptResult::Accepted(token) = recovered.accept(retry).await.unwrap() else {
-            panic!("accepted W1-G retry was rejected after allocator failure")
-        };
-        assert_eq!(format!("{token:?}"), accepted_token);
-        assert_eq!(recovered.status().accepted_upper, Epoch(expected_upper));
-        for (upper, expected_result) in expected_cuts
-            .iter()
-            .enumerate()
-            .take(expected_upper as usize + 1)
-        {
-            assert_eq!(
-                observed(
-                    &recovered
-                        .pin_cut(Epoch(u64::try_from(upper).unwrap()))
-                        .unwrap()
-                        .read()
-                        .await
-                        .unwrap()
-                ),
-                *expected_result,
-                "recovered cut {upper} after allocator failure"
-            );
-        }
-        drop(recovered);
+        run_p25_recovery_child(
+            &root,
+            recovered_owner,
+            epoch_index,
+            address_space_limit_bytes,
+            EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+        );
     }
     std::fs::remove_dir_all(profile_root).unwrap();
     std::fs::remove_dir_all(root).unwrap();
