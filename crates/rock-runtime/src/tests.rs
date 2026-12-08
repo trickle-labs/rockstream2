@@ -3636,6 +3636,12 @@ async fn p25_allocator_failure_during_slate_write_recovers_exact_w1g_cuts() {
     for (owner_generation, epoch_index, recovered_owner, expected_upper) in
         [(2, 1, 3, 3), (4, 2, 5, 4)]
     {
+        for marker in ["ready", "accepted-token", "child-profile"] {
+            let marker = root.join(marker);
+            if marker.exists() {
+                std::fs::remove_file(marker).unwrap();
+            }
+        }
         let child = run_p25_child(
             &root,
             "p25-allocator-write",
@@ -3987,7 +3993,7 @@ impl ObjectStore for LocalConditionalStore {
             }
             let mut pressure = Vec::new();
             loop {
-                pressure.resize(pressure.len() + 8 * 1024 * 1024, 0);
+                pressure.push(Vec::<u8>::with_capacity(8 * 1024 * 1024));
             }
         }
         let skip_root_put = location.as_ref() == "metadata/root"
