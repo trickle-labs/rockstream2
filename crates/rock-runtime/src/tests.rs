@@ -568,30 +568,38 @@ fn new_dir(label: &str) -> PathBuf {
 }
 
 fn local_store(path: &FsPath) -> Arc<dyn ObjectStore> {
-    local_store_with_boundaries(path, None).0
+    local_store_with_boundaries(path, None).store
 }
 
-fn local_store_with_boundaries(
-    path: &FsPath,
-    ready_path: Option<PathBuf>,
-) -> (
-    Arc<dyn ObjectStore>,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
-    Arc<AtomicUsize>,
-) {
+struct LocalStoreBoundaries {
+    store: Arc<dyn ObjectStore>,
+    block_root_put: Arc<AtomicBool>,
+    block_slate_write: Arc<AtomicBool>,
+    allocate_until_failure_on_slate_write: Arc<AtomicBool>,
+    skip_root_puts: Arc<AtomicUsize>,
+}
+
+fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> LocalStoreBoundaries {
     let block_root_put = Arc::new(AtomicBool::new(false));
     let block_slate_write = Arc::new(AtomicBool::new(false));
+    let allocate_until_failure_on_slate_write = Arc::new(AtomicBool::new(false));
     let skip_root_puts = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(LocalConditionalStore {
         inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
         update_lock: tokio::sync::Mutex::new(()),
         block_root_put: block_root_put.clone(),
         block_slate_write: block_slate_write.clone(),
+        allocate_until_failure_on_slate_write: allocate_until_failure_on_slate_write.clone(),
         skip_root_puts: skip_root_puts.clone(),
         ready_path,
     });
-    (store, block_root_put, block_slate_write, skip_root_puts)
+    LocalStoreBoundaries {
+        store,
+        block_root_put,
+        block_slate_write,
+        allocate_until_failure_on_slate_write,
+        skip_root_puts,
+    }
 }
 
 async fn open_runtime<'a>(
@@ -3200,12 +3208,35 @@ async fn sigkill_child() {
         drop(runtime);
         return;
     }
+    if mode == "p25-profile-write" || mode == "p25-allocator-write" {
+        #[cfg(target_os = "linux")]
+        {
+            let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let epoch_index = std::env::var("ROCKSTREAM_P25_EPOCH_INDEX")
+                .unwrap()
+                .parse()
+                .unwrap();
+            p25_write_child(
+                root,
+                owner_generation,
+                epoch_index,
+                mode == "p25-allocator-write",
+            )
+            .await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 allocator fault requires Linux");
+    }
     if mode == "group-quarantined" {
         let (mut durable_limits, mut constrained) = runtime_limits();
         durable_limits.max_input_segments = 5;
         constrained.engine.state_rows = 1;
         let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
-        let (store, _, _, _) = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let store = local_store_with_boundaries(&root, Some(root.join("ready"))).store;
         let mut runtime = DurableJoinCount::open_views(
             store,
             object_store::path::Path::from("metadata/root"),
@@ -3238,8 +3269,10 @@ async fn sigkill_child() {
     if let Some(count) = mode.strip_prefix("scaled-publish-inflight-") {
         let unrelated_count = count.parse::<usize>().unwrap();
         let (durable_limits, limits) = scaled_runtime_limits();
-        let (store, block_root_put, _, skip_root_puts) =
-            local_store_with_boundaries(&root, Some(root.join("ready")));
+        let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let store = boundaries.store.clone();
+        let block_root_put = boundaries.block_root_put.clone();
+        let skip_root_puts = boundaries.skip_root_puts.clone();
         let mut runtime = DurableJoinCount::open(
             store,
             object_store::path::Path::from("metadata/root"),
@@ -3294,8 +3327,11 @@ async fn sigkill_child() {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     }
-    let (store, block_root_put, block_slate_write, skip_root_puts) =
-        local_store_with_boundaries(&root, Some(root.join("ready")));
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let store = boundaries.store.clone();
+    let block_root_put = boundaries.block_root_put.clone();
+    let block_slate_write = boundaries.block_slate_write.clone();
+    let skip_root_puts = boundaries.skip_root_puts.clone();
     let mut runtime = open_runtime(store, 1, &plan, schemas.clone()).await;
     runtime
         .register_generation(CLIENT, GENERATION)
@@ -3329,6 +3365,431 @@ async fn sigkill_child() {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+struct LinuxMemoryProfile {
+    vm_peak_kib: u64,
+    vm_hwm_kib: u64,
+    rss_anon_kib: u64,
+    rss_file_kib: u64,
+}
+
+#[cfg(target_os = "linux")]
+fn linux_memory_profile() -> LinuxMemoryProfile {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let value = |key: &str| {
+        status
+            .lines()
+            .find_map(|line| {
+                let (name, rest) = line.split_once(':')?;
+                (name == key).then(|| rest.split_whitespace().next()?.parse().ok())?
+            })
+            .unwrap_or_else(|| panic!("missing /proc/self/status field {key}"))
+    };
+    LinuxMemoryProfile {
+        vm_peak_kib: value("VmPeak"),
+        vm_hwm_kib: value("VmHWM"),
+        rss_anon_kib: value("RssAnon"),
+        rss_file_kib: value("RssFile"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn profile_fields(profile: LinuxMemoryProfile) -> String {
+    format!(
+        "vm_peak_kib={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={}",
+        profile.vm_peak_kib, profile.vm_hwm_kib, profile.rss_anon_kib, profile.rss_file_kib
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn parse_profile_field(profile: &str, key: &str) -> u64 {
+    profile
+        .split_whitespace()
+        .find_map(|field| {
+            let (name, value) = field.split_once('=')?;
+            (name == key).then(|| value.parse().ok())?
+        })
+        .unwrap_or_else(|| panic!("missing memory profile field {key}: {profile}"))
+}
+
+#[cfg(target_os = "linux")]
+fn run_p25_child(
+    root: &FsPath,
+    mode: &str,
+    owner_generation: u64,
+    epoch_index: usize,
+    address_space_limit_bytes: Option<u64>,
+) -> std::process::Output {
+    let executable = std::env::current_exe().unwrap();
+    let mut command;
+    if let Some(limit) = address_space_limit_bytes {
+        command = Command::new("prlimit");
+        command
+            .arg(format!("--as={limit}"))
+            .arg("--")
+            .arg(executable);
+    } else {
+        command = Command::new(executable);
+    }
+    command
+        .arg("--exact")
+        .arg("tests::sigkill_child")
+        .arg("--nocapture")
+        .env("ROCKSTREAM_ISSUE448_CHILD", mode)
+        .env("ROCKSTREAM_ISSUE448_ROOT", root)
+        .env("ROCKSTREAM_P25_OWNER", owner_generation.to_string())
+        .env("ROCKSTREAM_P25_EPOCH_INDEX", epoch_index.to_string())
+        .output()
+        .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+async fn p25_seed_root(root: &FsPath) -> (BTreeMap<i64, Row>, BTreeMap<i64, Row>) {
+    let (durable_limits, limits) = runtime_limits();
+    let (plan, schemas) = plans();
+    let mut runtime = DurableJoinCount::open(
+        local_store(root),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let history = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(seed) = runtime.accept(history[0].input.clone()).await.unwrap()
+    else {
+        panic!("P2.5 W1-G seed was rejected")
+    };
+    runtime.wait_for_publication(seed).await.unwrap();
+    assert_eq!(
+        observed(&runtime.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
+        expected(&history[0].customers, &history[0].orders)
+    );
+    let (background, customers, orders) = unrelated_populated_groups(fence(1), &schemas, 8);
+    let AcceptResult::Accepted(populate) = runtime.accept(background).await.unwrap() else {
+        panic!("P2.5 background population was rejected")
+    };
+    runtime.wait_for_publication(populate).await.unwrap();
+    let mut expected_customers = history[0].customers.clone();
+    expected_customers.extend(customers.clone());
+    let mut expected_orders = history[0].orders.clone();
+    expected_orders.extend(orders.clone());
+    assert_eq!(
+        observed(&runtime.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
+        expected(&expected_customers, &expected_orders)
+    );
+    drop(runtime);
+    (customers, orders)
+}
+
+#[cfg(target_os = "linux")]
+async fn p25_write_child(
+    root: PathBuf,
+    owner_generation: u64,
+    epoch_index: usize,
+    allocate_until_failure: bool,
+) {
+    let (durable_limits, limits) = runtime_limits();
+    let (plan, schemas) = plans();
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let mut runtime = DurableJoinCount::open(
+        boundaries.store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(owner_generation),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    let mut input = fixture(fence(owner_generation), &schemas)
+        .remove(epoch_index)
+        .input;
+    input.identity.sequence = Sequence(u64::try_from(epoch_index + 1).unwrap());
+    let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
+        panic!("P2.5 accepted W1-G input was rejected")
+    };
+    std::fs::write(root.join("accepted-token"), format!("{token:?}")).unwrap();
+    if allocate_until_failure {
+        let profile = profile_fields(linux_memory_profile());
+        std::fs::write(root.join("child-profile"), &profile).unwrap();
+        boundaries
+            .allocate_until_failure_on_slate_write
+            .store(true, Ordering::Release);
+        runtime.wait_for_publication(token).await.unwrap();
+        panic!("allocator failure did not terminate the constrained process");
+    }
+    runtime.wait_for_publication(token).await.unwrap();
+    std::fs::write(
+        root.join("profile-published"),
+        profile_fields(linux_memory_profile()),
+    )
+    .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_marker(path: &FsPath) {
+    for _ in 0..500 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!(
+        "timed out waiting for persistence boundary marker: {}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn p25_allocator_failure_during_slate_write_recovers_exact_w1g_cuts() {
+    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let profile_root = new_dir("p25-profile");
+    let profile_background = p25_seed_root(&profile_root).await;
+    let profile_child = run_p25_child(&profile_root, "p25-profile-write", 2, 1, None);
+    assert!(
+        profile_child.status.success(),
+        "unconstrained profile child failed: {}",
+        String::from_utf8_lossy(&profile_child.stderr)
+    );
+    let profile = std::fs::read_to_string(profile_root.join("profile-published")).unwrap();
+    let profiled_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
+    let address_space_limit_bytes = (profiled_vm_peak_kib * 1024
+        + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
+        .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
+    let cgroup_memory_limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+        .unwrap_or_else(|_| "unavailable".to_owned());
+    eprintln!(
+        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; profile={profile}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_memory.max={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
+        std::env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned()),
+        cgroup_memory_limit.trim(),
+        32,
+        durable_limits.admission.max_transaction_bytes,
+        durable_limits.max_input_segments,
+        durable_limits.max_segment_bytes,
+        durable_limits.max_manifest_bytes,
+        limits.engine.state_rows,
+        limits.engine.output_rows,
+        limits.engine.bytes,
+        limits.engine.work,
+        limits.max_snapshot_bytes,
+        limits.max_snapshot_bytes * 2,
+        durable_limits.max_attempts,
+        durable_limits.max_publication_groups,
+        durable_limits.max_group_members,
+    );
+    assert!(address_space_limit_bytes > profiled_vm_peak_kib * 1024);
+
+    let root = new_dir("p25-allocator-failure");
+    let background = p25_seed_root(&root).await;
+    assert_eq!(profile_background, background);
+
+    let history = fixture(fence(1), &schemas);
+    let empty = BTreeMap::new();
+    let mut expected_after_population_customers = history[0].customers.clone();
+    expected_after_population_customers.extend(background.0.clone());
+    let mut expected_after_population_orders = history[0].orders.clone();
+    expected_after_population_orders.extend(background.1.clone());
+    let mut expected_after_first_failure_customers = history[1].customers.clone();
+    expected_after_first_failure_customers.extend(background.0.clone());
+    let mut expected_after_first_failure_orders = history[1].orders.clone();
+    expected_after_first_failure_orders.extend(background.1.clone());
+    let mut expected_after_second_failure_customers = history[2].customers.clone();
+    expected_after_second_failure_customers.extend(background.0.clone());
+    let mut expected_after_second_failure_orders = history[2].orders.clone();
+    expected_after_second_failure_orders.extend(background.1.clone());
+    let expected_cuts = [
+        empty,
+        expected(&history[0].customers, &history[0].orders),
+        expected(
+            &expected_after_population_customers,
+            &expected_after_population_orders,
+        ),
+        expected(
+            &expected_after_first_failure_customers,
+            &expected_after_first_failure_orders,
+        ),
+        expected(
+            &expected_after_second_failure_customers,
+            &expected_after_second_failure_orders,
+        ),
+    ];
+
+    for (owner_generation, epoch_index, recovered_owner, expected_upper) in
+        [(2, 1, 3, 3), (4, 2, 5, 4)]
+    {
+        let child = run_p25_child(
+            &root,
+            "p25-allocator-write",
+            owner_generation,
+            epoch_index,
+            Some(address_space_limit_bytes),
+        );
+        let boundary = std::fs::read_to_string(root.join("ready")).unwrap();
+        assert!(
+            boundary.starts_with("allocator-pressure:g2/db/"),
+            "allocator did not fail at the SlateDB object-write response boundary: {boundary}"
+        );
+        assert_eq!(child.status.code(), None);
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&child.status),
+            Some(6),
+            "allocator failure did not abort the constrained process: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&child.stderr).contains("memory allocation of"),
+            "missing allocator failure evidence: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        let accepted_token = std::fs::read_to_string(root.join("accepted-token")).unwrap();
+        let prelude = std::fs::read_to_string(root.join("child-profile")).unwrap();
+        eprintln!(
+            "P2.5 allocator fault: owner_generation={owner_generation} accepted_token={accepted_token} child_profile={prelude} boundary={boundary} exit_signal=SIGABRT stderr={}",
+            String::from_utf8_lossy(&child.stderr).trim()
+        );
+
+        let mut recovered = DurableJoinCount::open(
+            local_store(&root),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(recovered_owner),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &plan,
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered.status().accepted_upper, Epoch(expected_upper));
+        assert_eq!(recovered.status().published_upper, Epoch(expected_upper));
+        let mut retry = history[epoch_index].input.clone();
+        retry.identity.sequence = Sequence(u64::try_from(epoch_index + 1).unwrap());
+        retry.fence = fence(recovered_owner);
+        let AcceptResult::Accepted(token) = recovered.accept(retry).await.unwrap() else {
+            panic!("accepted W1-G retry was rejected after allocator failure")
+        };
+        assert_eq!(format!("{token:?}"), accepted_token);
+        assert_eq!(recovered.status().accepted_upper, Epoch(expected_upper));
+        for (upper, expected_result) in expected_cuts
+            .iter()
+            .enumerate()
+            .take(expected_upper as usize + 1)
+        {
+            assert_eq!(
+                observed(
+                    &recovered
+                        .pin_cut(Epoch(u64::try_from(upper).unwrap()))
+                        .unwrap()
+                        .read()
+                        .await
+                        .unwrap()
+                ),
+                *expected_result,
+                "recovered cut {upper} after allocator failure"
+            );
+        }
+        drop(recovered);
+    }
+    std::fs::remove_dir_all(profile_root).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
+    let root = new_dir("p25-cancel-slate-write");
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let mut runtime = DurableJoinCount::open(
+        boundaries.store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let history = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(seed) = runtime.accept(history[0].input.clone()).await.unwrap()
+    else {
+        panic!("W1-G seed was rejected")
+    };
+    runtime.wait_for_publication(seed).await.unwrap();
+    let AcceptResult::Accepted(token) = runtime.accept(history[1].input.clone()).await.unwrap()
+    else {
+        panic!("W1-G update was rejected")
+    };
+    boundaries.block_slate_write.store(true, Ordering::Release);
+    {
+        let publication = runtime.wait_for_publication(token);
+        tokio::pin!(publication);
+        tokio::select! {
+            result = &mut publication => panic!("blocked SlateDB publication completed: {result:?}"),
+            _ = wait_for_marker(&root.join("ready")) => {}
+        }
+    }
+    assert_eq!(runtime.status().accepted_upper, Epoch(2));
+    assert_eq!(runtime.status().published_upper, Epoch(1));
+    drop(runtime);
+
+    let mut recovered = DurableJoinCount::open(
+        local_store(&root),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &plan,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().published_upper, Epoch(2));
+    let AcceptResult::Accepted(retried) = recovered
+        .accept({
+            let mut input = history[1].input.clone();
+            input.fence = fence(2);
+            input
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("canceled accepted W1-G retry was rejected")
+    };
+    assert_eq!(retried, token);
+    assert_eq!(
+        observed(&recovered.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
+        expected(&history[1].customers, &history[1].orders)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[derive(Debug)]
@@ -3476,6 +3937,7 @@ struct LocalConditionalStore {
     update_lock: tokio::sync::Mutex<()>,
     block_root_put: Arc<AtomicBool>,
     block_slate_write: Arc<AtomicBool>,
+    allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
     ready_path: Option<PathBuf>,
 }
@@ -3513,6 +3975,20 @@ impl ObjectStore for LocalConditionalStore {
             options.mode = PutMode::Overwrite;
         }
         let result = self.inner.put_opts(&physical, payload, options).await?;
+        let is_slate_write = location.as_ref().starts_with("g2/db/");
+        if is_slate_write
+            && self
+                .allocate_until_failure_on_slate_write
+                .swap(false, Ordering::AcqRel)
+        {
+            if let Some(path) = &self.ready_path {
+                std::fs::write(path, format!("allocator-pressure:{}", location.as_ref())).unwrap();
+            }
+            let mut pressure = Vec::new();
+            loop {
+                pressure.resize(pressure.len() + 8 * 1024 * 1024, 0);
+            }
+        }
         let skip_root_put = location.as_ref() == "metadata/root"
             && self
                 .skip_root_puts
@@ -3520,18 +3996,22 @@ impl ObjectStore for LocalConditionalStore {
                     remaining.checked_sub(1)
                 })
                 .is_ok();
-        let blocked = (location.as_ref() == "metadata/root"
+        if location.as_ref() == "metadata/root"
             && !skip_root_put
-            && self.block_root_put.swap(false, Ordering::AcqRel))
-            || (location.as_ref().starts_with("g2/db/")
-                && self.block_slate_write.swap(false, Ordering::AcqRel));
-        if blocked {
+            && self.block_root_put.swap(false, Ordering::AcqRel)
+        {
             if let Some(path) = &self.ready_path {
                 std::fs::write(path, location.as_ref()).unwrap();
             }
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
+        }
+        if is_slate_write && self.block_slate_write.swap(false, Ordering::AcqRel) {
+            if let Some(path) = &self.ready_path {
+                std::fs::write(path, location.as_ref()).unwrap();
+            }
+            std::future::pending::<()>().await;
         }
         Ok(result)
     }
