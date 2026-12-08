@@ -30,11 +30,11 @@ async fn write_and_verify(
     name: &str,
     delta_layout: bool,
     metrics: Option<&HttpMetrics>,
-    disable_cache: bool,
+    owned_lifecycle: bool,
 ) -> Result<(Option<String>, Option<WriteObservation>), Box<dyn Error>> {
     let before = metrics.map(HttpMetrics::class_snapshot);
     let start = Instant::now();
-    let db = open_profile_db(format!("{name}/index"), store.clone(), disable_cache).await?;
+    let db = open_profile_db(format!("{name}/index"), store.clone(), owned_lifecycle).await?;
     let mut root_version = None;
     let mut checkpoint_id = String::new();
     let mut checkpoint_cuts = Vec::new();
@@ -118,7 +118,7 @@ async fn write_and_verify(
     assert_eq!(checkpoint_cuts, expected_checkpoints);
     assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
     let verify_start = Instant::now();
-    let reopened = open_profile_db(format!("{name}/index"), store.clone(), disable_cache).await?;
+    let reopened = open_profile_db(format!("{name}/index"), store.clone(), owned_lifecycle).await?;
     assert_eq!(reopened.get(key).await?.as_deref(), Some(checkpoint_value));
     let root = store
         .get(&Path::from(format!("{name}/root")))
@@ -164,18 +164,28 @@ async fn write_and_verify(
     Ok((registered_checkpoint, observation))
 }
 
+fn synthetic_profile_settings(owned_lifecycle: bool) -> Settings {
+    let mut settings = Settings {
+        manifest_poll_interval: Duration::from_secs(1),
+        ..Settings::default()
+    };
+    // Bounded retention fixtures own checkpoints and GC explicitly; paired
+    // qualification workers retain SlateDB's default background lifecycle.
+    if owned_lifecycle {
+        settings.compactor_options = None;
+        settings.garbage_collector_options = None;
+    }
+    settings
+}
+
 async fn open_profile_db(
     path: String,
     store: Arc<dyn ObjectStore>,
-    disable_cache: bool,
+    owned_lifecycle: bool,
 ) -> Result<Db, Box<dyn Error>> {
-    let builder = Db::builder(path, store).with_settings(Settings {
-        manifest_poll_interval: Duration::from_secs(1),
-        compactor_options: None,
-        garbage_collector_options: None,
-        ..Settings::default()
-    });
-    Ok(if disable_cache {
+    let builder =
+        Db::builder(path, store).with_settings(synthetic_profile_settings(owned_lifecycle));
+    Ok(if owned_lifecycle {
         builder.with_db_cache_disabled().build().await?
     } else {
         builder.build().await?
@@ -2054,6 +2064,17 @@ mod tests {
     use futures_util::stream::{BoxStream, StreamExt};
     use slatedb::object_store as os;
     use slatedb::object_store::memory::InMemory;
+
+    #[test]
+    fn only_owned_lifecycle_profiles_disable_background_maintenance() {
+        let qualification = synthetic_profile_settings(false);
+        assert!(qualification.compactor_options.is_some());
+        assert!(qualification.garbage_collector_options.is_some());
+
+        let bounded_retention = synthetic_profile_settings(true);
+        assert!(bounded_retention.compactor_options.is_none());
+        assert!(bounded_retention.garbage_collector_options.is_none());
+    }
 
     #[derive(Debug)]
     struct LostMutationResponseStore {
