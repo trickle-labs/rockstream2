@@ -3235,6 +3235,19 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 allocator fault requires Linux");
     }
+    if mode == "p25-overload" {
+        #[cfg(target_os = "linux")]
+        {
+            let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
+                .unwrap()
+                .parse()
+                .unwrap();
+            p25_overload_child(root, owner_generation).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 bounded overload requires Linux");
+    }
     if mode == "p25-hot-key-fanout" {
         #[cfg(target_os = "linux")]
         {
@@ -3936,8 +3949,76 @@ async fn wait_for_marker(path: &FsPath) {
 }
 
 #[cfg(target_os = "linux")]
+async fn p25_overload_child(root: PathBuf, owner_generation: u64) {
+    let (durable_limits, limits) = runtime_limits();
+    let (plan, schemas) = plans();
+    let mut runtime = DurableJoinCount::open(
+        local_store(&root),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(owner_generation),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    let history = fixture(fence(owner_generation), &schemas);
+    let (_, customers, orders) = unrelated_populated_groups(fence(owner_generation), &schemas, 8);
+    let mut expected_customers = history[0].customers.clone();
+    expected_customers.extend(customers);
+    let mut expected_orders = history[0].orders.clone();
+    expected_orders.extend(orders);
+    let expected_before = expected(&expected_customers, &expected_orders);
+    let status = runtime.status();
+    assert_eq!(status.accepted_upper, Epoch(2));
+    assert_eq!(status.published_upper, Epoch(2));
+    let pin = runtime.pin_cut(Epoch(2)).unwrap();
+    assert_eq!(observed(&pin.read().await.unwrap()), expected_before);
+
+    let (mut overload, _, _) = unrelated_populated_groups(fence(owner_generation), &schemas, 17);
+    overload.identity.sequence = Sequence(2);
+    assert_eq!(overload.changes.len(), 34);
+    assert!(matches!(
+        runtime.accept(overload).await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::ResourceLimit)
+    ));
+    assert_eq!(runtime.status().accepted_upper, Epoch(2));
+    assert_eq!(runtime.status().published_upper, Epoch(2));
+    assert_eq!(observed(&pin.read().await.unwrap()), expected_before);
+
+    let mut next = history[1].input.clone();
+    next.identity.sequence = Sequence(2);
+    next.fence = fence(owner_generation);
+    let AcceptResult::Accepted(token) = runtime.accept(next).await.unwrap() else {
+        panic!("bounded overload prevented later valid W1-G acceptance")
+    };
+    runtime.wait_for_publication(token).await.unwrap();
+    let mut expected_customers = history[1].customers.clone();
+    let mut expected_orders = history[1].orders.clone();
+    let (_, background_customers, background_orders) =
+        unrelated_populated_groups(fence(owner_generation), &schemas, 8);
+    expected_customers.extend(background_customers);
+    expected_orders.extend(background_orders);
+    assert_eq!(
+        observed(&runtime.pin_cut(Epoch(3)).unwrap().read().await.unwrap()),
+        expected(&expected_customers, &expected_orders)
+    );
+    assert_eq!(observed(&pin.read().await.unwrap()), expected_before);
+    let profile = profile_fields(linux_memory_profile());
+    std::fs::write(root.join("accepted-token"), format!("{token:?}")).unwrap();
+    std::fs::write(root.join("overload-profile"), &profile).unwrap();
+    eprintln!(
+        "P2.5 bounded overload: limit_changes={} attempted_changes=34 rejected=ResourceLimit accepted_upper_after_reject=2 later_valid_cut=3 exact_cut=true profile={profile}",
+        durable_limits.admission.max_changes_per_transaction
+    );
+    drop(runtime);
+}
+
+#[cfg(target_os = "linux")]
 #[tokio::test]
-async fn p25_allocator_failure_during_slate_write_recovers_exact_w1g_cuts() {
+async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -3977,6 +4058,87 @@ async fn p25_allocator_failure_during_slate_write_recovers_exact_w1g_cuts() {
         durable_limits.max_group_members,
     );
     assert!(address_space_limit_bytes > profiled_vm_peak_kib * 1024);
+
+    let overload_root = new_dir("p25-overload");
+    let overload_background = p25_seed_root(&overload_root).await;
+    assert_eq!(profile_background, overload_background);
+    let overload_child = run_p25_child(
+        &overload_root,
+        "p25-overload",
+        2,
+        0,
+        Some(address_space_limit_bytes),
+    );
+    assert!(
+        overload_child.status.success(),
+        "bounded overload child failed: {}",
+        String::from_utf8_lossy(&overload_child.stderr)
+    );
+    let overload_profile = std::fs::read_to_string(overload_root.join("overload-profile")).unwrap();
+    let overload_vm_peak_kib = parse_profile_field(&overload_profile, "vm_peak_kib");
+    let overload_headroom_bytes = address_space_limit_bytes - overload_vm_peak_kib * 1024;
+    assert!(
+        overload_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+        "ordinary overload consumed the recovery reserve: profile={overload_profile} limit={address_space_limit_bytes}"
+    );
+    eprintln!(
+        "P2.5 constrained overload: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={overload_headroom_bytes} profile={overload_profile}"
+    );
+
+    let mut recovered = DurableJoinCount::open(
+        local_store(&overload_root),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(3),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(3));
+    assert_eq!(recovered.status().published_upper, Epoch(3));
+    let history = fixture(fence(3), &schemas);
+    let mut retry = history[1].input.clone();
+    retry.identity.sequence = Sequence(2);
+    let AcceptResult::Accepted(retried_token) = recovered.accept(retry).await.unwrap() else {
+        panic!("exact accepted W1-G retry was rejected after bounded overload")
+    };
+    assert_eq!(
+        format!("{retried_token:?}"),
+        std::fs::read_to_string(overload_root.join("accepted-token")).unwrap()
+    );
+    let mut expected_at_two_customers = history[0].customers.clone();
+    expected_at_two_customers.extend(overload_background.0.clone());
+    let mut expected_at_two_orders = history[0].orders.clone();
+    expected_at_two_orders.extend(overload_background.1.clone());
+    let mut expected_at_three_customers = history[1].customers.clone();
+    expected_at_three_customers.extend(overload_background.0.clone());
+    let mut expected_at_three_orders = history[1].orders.clone();
+    expected_at_three_orders.extend(overload_background.1.clone());
+    let expected_cuts = [
+        BTreeMap::new(),
+        expected(&history[0].customers, &history[0].orders),
+        expected(&expected_at_two_customers, &expected_at_two_orders),
+        expected(&expected_at_three_customers, &expected_at_three_orders),
+    ];
+    for (upper, expected_result) in expected_cuts.iter().enumerate() {
+        assert_eq!(
+            observed(
+                &recovered
+                    .pin_cut(Epoch(u64::try_from(upper).unwrap()))
+                    .unwrap()
+                    .read()
+                    .await
+                    .unwrap()
+            ),
+            *expected_result,
+            "recovered cut {upper} after bounded overload"
+        );
+    }
+    drop(recovered);
+    std::fs::remove_dir_all(&overload_root).unwrap();
 
     let root = new_dir("p25-allocator-failure");
     let background = p25_seed_root(&root).await;
