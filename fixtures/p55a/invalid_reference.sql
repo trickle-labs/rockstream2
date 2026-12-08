@@ -1,0 +1,5 @@
+WITH RECURSIVE t(n) AS (
+    SELECT n FROM t
+    UNION ALL SELECT 1::bigint
+)
+SELECT n FROM t;

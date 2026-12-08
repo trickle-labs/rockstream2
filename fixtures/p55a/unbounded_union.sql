@@ -1,0 +1,2 @@
+WITH RECURSIVE t(n) AS (VALUES (0::bigint) UNION SELECT n + 1 FROM t)
+SELECT max(n) FROM t;

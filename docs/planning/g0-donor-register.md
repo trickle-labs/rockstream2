@@ -9,9 +9,49 @@ pinned revision in the [migration plan](migration.md#donor-assets-and-regression
 | --- | --- | --- |
 | `crates/rockstream-ops/src/factorized.rs` | Do not import for W1-G. Its imports include Arrow, `rockstream_storage::{JoinSide, ShardDb, ShardKeyEncoder, WriteBatch}`, Rockstream IDs/mutations, governor and join helpers; its package manifest also declares other workspace and third-party dependencies. Full transitive closure is not yet resolved. | G0.4 uses a bounded first-order kernel; Runtime/compiler owners, G3b `DONOR-FACTOR-01`: exact insert/retract/update outputs are recorded below. Independent three-way correctness, resource evidence, notices and full closure remain required before any code port. |
 | `crates/rockstream-ops/src/join.rs` and `zset.rs` | Propose adapting the weighted join/Z-set semantics while replacing the storage-coupled implementation; no code transfer has been accepted. | Semantic-kernel owner, G0.4/G1 `DONOR-JOIN-01` and `DONOR-LAW-01`: the exact weighted join and cancellation expectations are recorded below. Full dependency closure/notices remain open before any code port. |
+| Recursive SQL: [`crates/rockstream-sql/src/lower.rs`](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-sql/src/lower.rs), [`crates/rockstream-ops/src/recursion.rs`](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-ops/src/recursion.rs) | Keep as prior art and regression source; do not port the implementation. It is Int64/set-oriented, binds accumulated results instead of the current working frontier, drops exact SQL `UNION` mode in lowering, and is coupled to donor persistence/runtime contracts. | P5.5b/e `#279`: adapt selected semantic cases, not evaluator or durable path. See the exact review below; donor tests were not rerun in P5.5a. |
 | Other donor assets in the [migration table](migration.md#donor-assets-and-regression-transfer) | Retain as proposed dispositions, not imported or certified. | Inventory exact inputs and results, dependency closure, notices and owners before accepting a port. |
 
 This register does not claim donor results, historical tests or G0.1 qualification.
+
+## Recursive SQL donor disposition (P5.5a)
+
+The pinned Apache-2.0 donor at `d3f973a84f4263bedd6505039d7f469d4708c478`
+contains a recursive lowerer and `RecursionOp`; the original “no recursion”
+assumption was incorrect. The lowerer tests
+`lower_with_recursive_transitive_closure_to_recursion_node`,
+`lower_with_recursive_classifies_except_term_as_non_monotone`, and
+`lower_with_recursive_rejects_column_count_mismatch` are useful prior cases.
+The operator tests
+`recursion_semi_naive_matches_batch_transitive_closure`,
+`recursion_converges_and_stops_on_empty_delta`,
+`recursion_max_iterations_cap_fails_epoch_conservatively`,
+`recursion_state_bound_triggers_backpressure`,
+`recursion_non_monotone_recompute_matches_expected`, and
+`distributed_recursion_converges_across_shards` are candidate regression
+ideas. The simulation tests
+`distributed_recursion_sim_faults_surface_registered_codes` and
+`exchange_repartition_during_recursion_preserves_convergence_sim` cover
+distributed failure/repartition cases. These are historical source/test
+inventory only; P5.5a did not execute them.
+
+`RecursionOp` stores rows as `BTreeMap<Vec<i64>, i64>`, extracts Int64 values
+(mapping NULL/non-Int64 extraction to zero), and normalizes seed and step
+relations to sets. Its recursive step receives the accumulated result, not
+only PostgreSQL's current working table; SQL lowering records monotonicity
+but not the exact `UNION`/`UNION ALL` mode. The lowerer permits one recursive
+self-reference. The implementation also owns old `ShardDb`, `WriteBatch`,
+`OperatorId` and `ArrowZSet` state/persistence contracts, so it is not a local
+P5.5b operator to transplant. It has no duplicate-bag, nested lexical shadow,
+demand-limit, bridge-deletion into an ungrounded cycle, `SEARCH`/`CYCLE`, or
+PostgreSQL error-class evidence. Its oracle tests use DataFusion 55.2.0 for
+some SQL comparisons; the independent operator closure helper is set-only.
+The donor dependency stack is Arrow 59.3.2, DataFusion 55.2.0 and sqlparser
+0.62.0, while this repository pins Arrow 60.2.0/sqlparser 0.63.0 and the
+isolated modern candidate used DataFusion 56.0.0. No donor code, test or
+fixture is copied into the P5.5a probe. Preserve the reusable test names and
+Apache-2.0 provenance if a later gate adapts them; review any copied source
+and notices before transfer.
 
 ## Exact weighted join case
 
