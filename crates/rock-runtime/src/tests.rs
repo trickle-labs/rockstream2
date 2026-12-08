@@ -3533,7 +3533,7 @@ fn p25_cgroup_limit_probe_uses_mount_and_ancestor_limits() {
     let v2 = v2_mount.join("worker");
     std::fs::create_dir_all(&v2).unwrap();
     std::fs::write(v2_mount.join("memory.max"), "4194304\n").unwrap();
-    std::fs::write(v2.join("memory.max"), "16777216\n").unwrap();
+    std::fs::write(v2.join("memory.max"), "1048576\n").unwrap();
     assert_eq!(
         linux_cgroup_visible_ancestor_min_at(
             "0::/slice/worker",
@@ -3542,14 +3542,14 @@ fn p25_cgroup_limit_probe_uses_mount_and_ancestor_limits() {
                 v2_mount.display()
             )
         ),
-        Some("4194304".to_owned())
+        Some("1048576".to_owned())
     );
 
     let v1_mount = root.join("cgroup-v1-memory");
     let v1 = v1_mount.join("worker");
     std::fs::create_dir_all(&v1).unwrap();
     std::fs::write(v1_mount.join("memory.limit_in_bytes"), "8388608\n").unwrap();
-    std::fs::write(v1.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+    std::fs::write(v1.join("memory.limit_in_bytes"), "4194304\n").unwrap();
     std::fs::write(v2_mount.join("memory.max"), "1048576\n").unwrap();
     assert_eq!(
         linux_cgroup_visible_ancestor_min_at(
@@ -3558,6 +3558,17 @@ fn p25_cgroup_limit_probe_uses_mount_and_ancestor_limits() {
                 "29 1 0:1 /slice {} rw - cgroup2 cgroup rw\n30 1 0:2 /slice {} rw - cgroup memory rw,memory",
                 v2_mount.display(),
                 v1_mount.display(),
+            )
+        ),
+        Some("4194304".to_owned())
+    );
+    std::fs::write(v1.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
+    assert_eq!(
+        linux_cgroup_visible_ancestor_min_at(
+            "5:cpu,memory:/slice/worker",
+            &format!(
+                "30 1 0:2 /slice {} rw - cgroup memory rw,memory",
+                v1_mount.display()
             )
         ),
         Some("8388608".to_owned())
