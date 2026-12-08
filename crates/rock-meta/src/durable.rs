@@ -6468,7 +6468,6 @@ mod codec_tests {
             .unwrap()
             .descriptor = Some(descriptor);
         legacy.persist_metadata(manifest).await.unwrap();
-        drop(legacy);
 
         let member = view_descriptor(
             default,
@@ -6497,6 +6496,14 @@ mod codec_tests {
             .unwrap();
         assert_eq!(persisted.fence.owner_generation, 9);
         assert!(persisted.plan_descriptor.is_none());
+        let mut manifest = legacy.manifest.clone();
+        manifest
+            .publication_groups
+            .get_mut(&default)
+            .unwrap()
+            .descriptor = None;
+        legacy.persist_metadata(manifest).await.unwrap();
+        drop(legacy);
 
         let (mut owner, replay) = DurableAdmission::open_with_replay(
             store.clone(),
