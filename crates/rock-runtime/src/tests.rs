@@ -1251,7 +1251,8 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
         observed(&recovered_sibling_2.read().await.unwrap()),
         expected(&first_cut.customers, &first_cut.orders)
     );
-    let second_cut = cuts.remove(0);
+    let mut second_cut = cuts.remove(0);
+    second_cut.input.fence = fence(2);
     let AcceptResult::Accepted(second_token) = restarted.accept(second_cut.input).await.unwrap()
     else {
         panic!("post-restart W1-G input was rejected")
