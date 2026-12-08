@@ -159,7 +159,12 @@ currently local only.
 
 Revalidate the current integration revision if the PR head or base changes;
 independently review material changes or reconciliation rather than repeating
-unchanged review work. Main always runs the full fast baseline, standalone
+unchanged review work. A base advance or retarget need not start a new run;
+obtain fresh evidence for the current integration revision (for example, by
+updating the PR branch against main). Rerunning an older run does not test a
+newer integration tree. Reviewers can still request additional risk-specific
+checks; record their successful exact-revision evidence before integration.
+Main always runs the full fast baseline, standalone
 storage probe and local Silo smoke.
 
 With Rust 1.100.1, Python 3, PostgreSQL 18.7 and `psql` installed, start a
