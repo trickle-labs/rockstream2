@@ -1288,7 +1288,7 @@ impl<'plan> DurableJoinCount<'plan> {
         };
         Err(RuntimeError::ViewQuarantined {
             published_upper,
-            quarantine: quarantine.clone(),
+            quarantine,
         })
     }
 
