@@ -175,6 +175,9 @@ pub struct DurableJoinCount<'plan> {
 impl<'plan> DurableJoinCount<'plan> {
     #[allow(clippy::too_many_arguments)]
     /// Opens one view using the default publication group for this scope.
+    ///
+    /// Opens an owner after its supervisor has drained or confirmed termination of any predecessor.
+    /// A higher generation fences writes but does not transfer process-local read pins.
     pub async fn open(
         store: Arc<dyn ObjectStore>,
         root_path: Path,
@@ -206,6 +209,9 @@ impl<'plan> DurableJoinCount<'plan> {
 
     #[allow(clippy::too_many_arguments)]
     /// Opens bounded publication groups over one accepted-input log and root.
+    ///
+    /// Opens an owner after its supervisor has drained or confirmed termination of any predecessor.
+    /// A higher generation fences writes but does not transfer process-local read pins.
     pub async fn open_views(
         store: Arc<dyn ObjectStore>,
         root_path: Path,
