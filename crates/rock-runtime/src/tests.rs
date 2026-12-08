@@ -3831,9 +3831,10 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         let previous_snapshot = if overlap_read {
             let publication = runtime.wait_for_publication(token);
             tokio::pin!(publication);
+            let marker = root.join("ready");
             tokio::select! {
                 _ = &mut publication => panic!("publication completed before its SlateDB write was blocked"),
-                _ = wait_for_marker(&root.join("ready")) => {}
+                _ = wait_for_marker(&marker) => {}
             }
             let snapshot = retained_pins.last().unwrap().read().await.unwrap();
             boundaries.release_slate_write.notify_one();
