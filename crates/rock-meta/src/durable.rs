@@ -2381,11 +2381,14 @@ fn default_plan_is_unbound(manifest: &Manifest, default_group: &PublicationGroup
     !manifest.segments.is_empty()
         && manifest.plan_descriptor.is_none()
         && default_group.publications.is_empty()
-        && default_group
-            .descriptor
-            .as_ref()
-            .and_then(single_descriptor_plan_bytes)
-            .is_none()
+        && default_group.pending_publication.is_none()
+        && default_group.descriptor.as_ref().is_none_or(|descriptor| {
+            descriptor.members.is_empty()
+                || descriptor
+                    .members
+                    .values()
+                    .any(|member| member.plan_digest.is_none() && member.plan_descriptor.is_none())
+        })
 }
 
 fn clone_recovered_members(
@@ -5264,6 +5267,96 @@ mod codec_tests {
         encoder.sealed().unwrap()
     }
 
+    fn v3_manifest_with_history(manifest: &Manifest) -> Vec<u8> {
+        let default_group = manifest
+            .publication_groups
+            .get(&default_publication_group(manifest.scope))
+            .unwrap();
+        let mut encoder = Encoder::new(32_768);
+        encoder.raw(MANIFEST_MAGIC).unwrap();
+        encoder.u16(MANIFEST_FORMAT_WITH_PENDING).unwrap();
+        encode_scope(&mut encoder, manifest.scope).unwrap();
+        encode_fence(&mut encoder, manifest.fence).unwrap();
+        encoder.u64(manifest.revision).unwrap();
+        encoder.u64(manifest.input_head.0).unwrap();
+        encoder.u64(default_group.slate_epoch).unwrap();
+        encoder
+            .u32(u32::try_from(manifest.clients.len()).unwrap())
+            .unwrap();
+        for (id, client) in &manifest.clients {
+            encoder.u128(id.0).unwrap();
+            encoder.u64(client.generation.0).unwrap();
+            encoder.u64(client.replay_floor.0).unwrap();
+            encoder.u8(u8::from(client.closed)).unwrap();
+            encoder
+                .u32(u32::try_from(client.outcomes.len()).unwrap())
+                .unwrap();
+            for (sequence, recorded) in &client.outcomes {
+                encoder.u64(sequence.0).unwrap();
+                encoder.raw(&recorded.digest.0).unwrap();
+                encode_outcome(&mut encoder, recorded.outcome).unwrap();
+            }
+        }
+        encoder
+            .u32(u32::try_from(manifest.segments.len()).unwrap())
+            .unwrap();
+        for segment in &manifest.segments {
+            encoder.string(&segment.path).unwrap();
+            encoder.u64(u64::try_from(segment.size).unwrap()).unwrap();
+            encoder.u64(segment.attempt_revision).unwrap();
+            encoder.u64(segment.position.0).unwrap();
+            encode_identity(&mut encoder, segment.identity).unwrap();
+            encoder.raw(&segment.digest.0).unwrap();
+            encoder.raw(&segment.checksum).unwrap();
+        }
+        encoder
+            .u32(u32::try_from(default_group.publications.len()).unwrap())
+            .unwrap();
+        for publication in &default_group.publications {
+            encode_legacy_publication(&mut encoder, publication, MANIFEST_FORMAT_WITH_PENDING);
+        }
+        match &default_group.pending_publication {
+            Some(publication) => {
+                encoder.u8(1).unwrap();
+                encode_legacy_publication(&mut encoder, publication, MANIFEST_FORMAT_WITH_PENDING);
+            }
+            None => encoder.u8(0).unwrap(),
+        }
+        encoder.sealed().unwrap()
+    }
+
+    async fn rewrite_as_v3_manifest(state: &DurableAdmission) {
+        let mut manifest = state.manifest.clone();
+        manifest.revision = manifest.revision.checked_add(1).unwrap();
+        manifest.plan_descriptor = None;
+        let bytes = v3_manifest_with_history(&manifest);
+        let digest = checksum(&bytes).unwrap();
+        let path = manifest_path(&state.root_path, manifest.revision, digest);
+        state
+            .put_immutable(&Path::from(path.clone()), &bytes)
+            .await
+            .unwrap();
+        let root = encode_root(
+            &Root {
+                scope: manifest.scope,
+                revision: manifest.revision,
+                manifest_path: path,
+                manifest_digest: digest,
+            },
+            root_limit(state.limits),
+        )
+        .unwrap();
+        state
+            .store
+            .put_opts(
+                &state.root_path,
+                root.into(),
+                PutMode::Update(state.root_version.clone()).into(),
+            )
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn old_manifests_migrate_the_single_chain_into_the_default_group() {
         let limits = durable_limits();
@@ -6388,6 +6481,82 @@ mod codec_tests {
             .unwrap();
         assert_eq!(persisted.fence.owner_generation, 9);
         assert!(persisted.plan_descriptor.is_none());
+
+        let (mut owner, replay) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope(),
+            Fence {
+                owner_generation: 10,
+                ..fence()
+            },
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.len(), 1);
+        let pending = publication(10, None, 0, 2);
+        owner.reserve_publication(&pending).await.unwrap();
+        rewrite_as_v3_manifest(&owner).await;
+        drop(owner);
+
+        let pending_member = view_descriptor(
+            default,
+            &pending,
+            binding_digest(),
+            &plan_descriptor_bytes(),
+        );
+        let (mut recovered, replay) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            Fence {
+                owner_generation: 11,
+                ..fence()
+            },
+            limits,
+            &[group_request(default, pending_member.clone())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(recovered.fence().owner_generation, 11);
+        recovered
+            .bind_plan_descriptor(
+                pending_member.plan_descriptor.clone(),
+                8192,
+                pending_member.plan_revision,
+                pending_member.plan_digest,
+            )
+            .await
+            .unwrap();
+        drop(recovered);
+
+        let incompatible = PublicationViewDescriptor {
+            plan_digest: [99; 32],
+            ..pending_member
+        };
+        assert!(matches!(
+            DurableAdmission::open_with_replay_and_groups(
+                store.clone(),
+                root.clone(),
+                scope(),
+                Fence {
+                    owner_generation: 12,
+                    ..fence()
+                },
+                limits,
+                &[group_request(default, incompatible)],
+            )
+            .await,
+            Err(DurableError::IncompatiblePlan)
+        ));
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.fence.owner_generation, 11);
     }
 
     #[test]
