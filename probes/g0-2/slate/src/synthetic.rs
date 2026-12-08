@@ -171,6 +171,8 @@ async fn open_profile_db(
 ) -> Result<Db, Box<dyn Error>> {
     let builder = Db::builder(path, store).with_settings(Settings {
         manifest_poll_interval: Duration::from_secs(1),
+        compactor_options: None,
+        garbage_collector_options: None,
         ..Settings::default()
     });
     Ok(if disable_cache {
