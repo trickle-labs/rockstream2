@@ -104,9 +104,9 @@ and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/
 
 ### Full fast baseline
 
-The hosted `fast` aggregate runs the full fast baseline first, then the
-standalone probe except for the reviewed narrow case described below. This
-replaces the former separate `fast` and `g0-2-probe` job statuses;
+The hosted `fast` aggregate runs the full fast baseline, the standalone storage
+probe tests and the local Silo smoke unconditionally on every PR and `main`
+push. This replaces the former separate `fast` and `g0-2-probe` job statuses;
 qualification requirements are unchanged.
 
 CI pins the official PostgreSQL 18.7 multi-platform image index to
@@ -157,16 +157,10 @@ documentation checks and the hosted aggregate's checks: the full fast baseline,
 the standalone probe tests and the Silo smoke. The documentation checks are
 currently local only.
 
-For a PR whose integration diff only modifies the existing W1-G kernel source,
-CI may skip the standalone storage probe when its reviewed dependency identities
-are unchanged. Unknown changes, dependency drift, invalid label data, a missing
-override label or an unavailable label lookup run it. A reviewer can add
-the `full-probe` label to request the probe. Verify the resulting Actions run
-was created after the label was added, tested the current integration revision,
-reported `Storage probe: run`, and passed both the probe tests and Silo smoke;
-a green status from an earlier or concurrent run is insufficient. Revalidate the current integration and reviewer-requested scope if the head, base
-or label changes; independently review material changes or reconciliation rather
-than repeating unchanged review work. Main always runs the probe.
+Revalidate the current integration revision if the PR head or base changes;
+independently review material changes or reconciliation rather than repeating
+unchanged review work. Main always runs the full fast baseline, standalone
+storage probe and local Silo smoke.
 
 With Rust 1.100.1, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
