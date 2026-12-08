@@ -844,7 +844,18 @@ impl DurableAdmission {
                 Err(DurableError::IncompatiblePlan)
             };
         }
-        if default_plan_is_unbound(&self.manifest, default_group) {
+        let validated_default_plan = self
+            .validated_group_bindings
+            .get(&default_publication_group(self.scope))
+            .is_some_and(|members| {
+                members.len() == 1
+                    && members.values().next().is_some_and(|member| {
+                        member.plan_revision == plan_revision
+                            && member.plan_digest == plan_digest
+                            && member.plan_descriptor == descriptor
+                    })
+            });
+        if default_plan_is_unbound(&self.manifest, default_group) && !validated_default_plan {
             return Err(DurableError::IncompatiblePlan);
         }
         let mut next = self.manifest.clone();
@@ -6731,6 +6742,15 @@ mod codec_tests {
         .await
         .unwrap();
         assert_eq!(accepted.len(), 1);
+        reopened
+            .bind_plan_descriptor(
+                member.plan_descriptor.clone(),
+                8192,
+                member.plan_revision,
+                member.plan_digest,
+            )
+            .await
+            .unwrap();
         reopened
             .register_publication_group(group, 10, &[member])
             .await
