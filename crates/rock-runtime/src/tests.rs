@@ -3745,6 +3745,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
     let (durable_limits, limits) = scaled_runtime_limits();
     let transaction_limit = durable_limits.admission.max_changes_per_transaction;
     let max_input_segments = durable_limits.max_input_segments;
+    let key_image_limit = durable_limits.admission.max_primary_key_images;
     let state_row_limit = limits.engine.state_rows;
     let input_row_limit = limits.engine.input_rows;
     let work_limit = limits.engine.work;
@@ -3824,11 +3825,11 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
     let seed_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-fanout-16"), &seed_profile).unwrap();
     eprintln!(
-        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_slate_response_blocked=false exact_cut=true profile={seed_profile}"
+        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_slate_response_blocked=false exact_cut=true profile={seed_profile}"
     );
     let mut retained_pins = vec![seed_pin];
     let mut expected_cuts = vec![seed_expected];
-    for (rung, target_fanout) in [64usize, 256].into_iter().enumerate() {
+    for (rung, target_fanout) in [64usize, 255].into_iter().enumerate() {
         let previous_orders = orders.clone();
         for index in previous_orders.len()..target_fanout {
             let id = 100_000 + i64::try_from(index).unwrap();
@@ -3855,7 +3856,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             schemas: schemas.to_vec(),
             changes: pk_changes(ORDERS, &schemas[1].key, &previous_orders, &orders),
         };
-        let overlap_read = target_fanout == 256;
+        let overlap_read = target_fanout == 255;
         let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
             panic!("hot-key fanout {target_fanout} was rejected")
         };
@@ -3905,7 +3906,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         )
         .unwrap();
         eprintln!(
-            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_slate_response_blocked={overlap_read} exact_cut=true profile={profile}",
+            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_slate_response_blocked={overlap_read} exact_cut=true profile={profile}",
             orders.len() - previous_orders.len(),
             retained_pins.len()
         );
@@ -4112,7 +4113,7 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "P2.5 hot-key isolated process profile:\n{}",
         String::from_utf8_lossy(&profiled.stderr).trim()
     );
-    assert!(root.join("profile-fanout-256").exists());
+    assert!(root.join("profile-fanout-255").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 
