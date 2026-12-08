@@ -913,7 +913,7 @@ async fn supervisor_waits_for_pinned_predecessor_before_replacement_serves() {
         std::fs::read_to_string(root.join("pinned-response")).unwrap(),
         format!("{:?}", expected(&cuts[0].customers, &cuts[0].orders))
     );
-    let mut successor = tokio::time::timeout(
+    let successor = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         open_runtime(local_store(&root), 2, &plan, schemas.clone()),
     )
@@ -949,7 +949,7 @@ async fn raw_runtime_open_and_read_are_an_overlap_negative_control() {
     let (plan, schemas) = plans();
     let cuts = fixture(fence(1), &schemas);
     // This bypasses the required process-lifetime gate and must remain a negative control.
-    let mut successor = tokio::time::timeout(
+    let successor = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         open_runtime(local_store(&root), 2, &plan, schemas.clone()),
     )
