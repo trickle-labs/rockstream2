@@ -1,14 +1,12 @@
 name: Fast checks
 on:
   pull_request:
-    types: [opened, reopened, synchronize, edited, labeled, unlabeled]
   push:
     branches: [main]
 # Cancel superseded first-attempt PR runs; preserve main and explicit reruns.
-# Keep reviewer-requested full-probe runs separate from ordinary PR runs.
 # Arrival order is not commit order: current required evidence must still pass.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}-full-{1}', github.event.pull_request.number, contains(github.event.pull_request.labels.*.name, 'full-probe')) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 permissions:
   contents: read
@@ -38,7 +36,6 @@ jobs:
         timeout-minutes: 5
         with:
           persist-credentials: false
-          fetch-depth: 0
       - name: Install pinned Rust toolchain
         id: install
         timeout-minutes: 5
@@ -53,45 +50,18 @@ jobs:
         id: fast_checks
         timeout-minutes: 5
         run: scripts/check-fast.sh
-      - name: Select storage probe
-        id: selection
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          FORCE_FULL: ${{ contains(github.event.pull_request.labels.*.name, 'full-probe') }}
-        run: |
-          selection=run
-          if [ "$EVENT_NAME" = pull_request ] && [ "$FORCE_FULL" = false ] &&
-             git show "$BASE_SHA:scripts/select-probe.py" > "$RUNNER_TEMP/select-probe.py" 2>/dev/null; then
-            candidate=$(python3 "$RUNNER_TEMP/select-probe.py" "$BASE_SHA" HEAD) || candidate=run
-            if [ "$candidate" = skip ] &&
-               python3 -c 'import json,sys; p=json.load(open(sys.argv[1], encoding="utf-8")); x=p.get("pull_request", {}).get("labels"); sys.exit(not (isinstance(x,list) and all(isinstance(v,dict) and isinstance(v.get("name"),str) and v["name"] for v in x) and all(v["name"].casefold() != "full-probe" for v in x)))' "$GITHUB_EVENT_PATH" &&
-               label_json=$(curl --fail --silent --show-error --max-time 5 --max-filesize 65536 "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/labels/full-probe") &&
-               printf '%s' "$label_json" | python3 -c 'import json,sys; x=json.load(sys.stdin); sys.exit(not (isinstance(x,dict) and x.get("name") == "full-probe"))'; then
-              selection=skip
-            fi
-          fi
-          case "$selection" in run|skip) ;; *) echo 'Invalid probe selection' >&2; exit 1 ;; esac
-          echo "probe=$selection" >> "$GITHUB_OUTPUT"
-          echo "Storage probe: $selection"
+      - name: Report durable fixed-delta measurements
+        timeout-minutes: 5
+        run: cargo test --locked --offline -p rock-runtime durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle -- --nocapture
       - name: Test the standalone storage probe
         id: probe
-        if: steps.selection.outputs.probe == 'run'
         timeout-minutes: 20
         run: cargo test --locked --manifest-path probes/g0-2/slate/Cargo.toml
       - name: Run the local Silo smoke test
         id: silo
-        if: steps.selection.outputs.probe == 'run'
         timeout-minutes: 20
         run: scripts/check-silo.sh
-      - name: Verify probe evidence
+      - name: Verify the Fast workflow contract
         if: always()
-        env:
-          SELECTION: ${{ steps.selection.outputs.probe }}
-          SELECTION_OUTCOME: ${{ steps.selection.outcome }}
-          INSTALL_OUTCOME: ${{ steps.install.outcome }}
-          PG_VERSION_OUTCOME: ${{ steps.pg_version.outcome }}
-          FAST_OUTCOME: ${{ steps.fast_checks.outcome }}
-          PROBE_OUTCOME: ${{ steps.probe.outcome }}
-          SILO_OUTCOME: ${{ steps.silo.outcome }}
-        run: python3 scripts/check-probe-result.py
+        timeout-minutes: 1
+        run: python3 -B tests/test_fast_workflow.py
