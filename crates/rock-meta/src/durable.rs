@@ -170,7 +170,7 @@ pub enum ReplayState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Quarantine {
     pub failed_epoch: Epoch,
-    /// Configured exclusive head threshold; the hard input cap may require earlier backfill.
+    /// Exclusive input-head boundary; replay expires when the head reaches it.
     pub retained_until: Epoch,
     pub code: QuarantineCode,
     pub diagnostic_digest: [u8; 32],
@@ -235,7 +235,7 @@ pub struct DurableLimits {
     pub max_attempts: usize,
     pub max_publication_groups: usize,
     pub max_group_members: usize,
-    /// Maximum accepted-input segments retained from a quarantined failure before backfill.
+    /// Maximum accepted-input segments retained starting at `failed_epoch` before backfill.
     pub max_quarantine_retained_segments: usize,
 }
 
@@ -1421,13 +1421,12 @@ impl DurableAdmission {
             let needed_slots = retained_until
                 .0
                 .checked_sub(self.manifest.input_head.0)
-                .and_then(|remaining| remaining.checked_add(1))
                 .and_then(|remaining| usize::try_from(remaining).ok());
             let available_slots = self
                 .limits
                 .max_input_segments
                 .saturating_sub(self.manifest.segments.len());
-            let replay_state = if self.manifest.input_head > retained_until
+            let replay_state = if self.manifest.input_head >= retained_until
                 || needed_slots.is_some_and(|needed| available_slots >= needed)
             {
                 ReplayState::IncrementalRetained
@@ -2275,7 +2274,7 @@ fn release_expired_group_floors(manifest: &mut Manifest) {
     for group in manifest.publication_groups.values_mut() {
         if let PublicationGroupStatus::Quarantined(mut quarantine) = group.status
             && quarantine.replay_state == ReplayState::IncrementalRetained
-            && input_head > quarantine.retained_until
+            && input_head >= quarantine.retained_until
         {
             quarantine.replay_state = ReplayState::BackfillRequired;
             group.status = PublicationGroupStatus::Quarantined(quarantine);
@@ -3189,7 +3188,7 @@ fn validate_publication_history(
                 || quarantine.failed_epoch >= manifest.input_head
                 || quarantine.retained_until <= quarantine.failed_epoch
                 || (quarantine.replay_state == ReplayState::IncrementalRetained
-                    && (manifest.input_head > quarantine.retained_until
+                    && (manifest.input_head >= quarantine.retained_until
                         || quarantine
                             .retained_until
                             .0
@@ -6011,7 +6010,7 @@ mod codec_tests {
             );
             assert_eq!(
                 state.group_replay_floor(group).unwrap(),
-                if sequence <= 17 { Some(Epoch(0)) } else { None }
+                if sequence <= 16 { Some(Epoch(0)) } else { None }
             );
             assert_eq!(state.group_replay_floor(sibling).unwrap(), Some(Epoch(0)));
             if sequence == 18 {
@@ -6101,7 +6100,7 @@ mod codec_tests {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let mut limits = durable_limits();
         limits.max_input_segments = 4;
-        limits.max_quarantine_retained_segments = 2;
+        limits.max_quarantine_retained_segments = 3;
         let root = Path::from("g2/quarantine-cap-root");
         let group = default_publication_group(scope());
         let sibling = PublicationGroupId([78; 16]);
@@ -6170,7 +6169,7 @@ mod codec_tests {
             .unwrap();
         let quarantine = Quarantine {
             failed_epoch: Epoch(2),
-            retained_until: Epoch(4),
+            retained_until: Epoch(5),
             code: QuarantineCode::Overflow,
             diagnostic_digest: [34; 32],
             replay_state: ReplayState::BackfillRequired,
@@ -6224,7 +6223,7 @@ mod codec_tests {
     async fn quarantine_keeps_a_partially_consumed_quota_when_remaining_capacity_suffices() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let mut limits = durable_limits();
-        limits.max_input_segments = 10;
+        limits.max_input_segments = 9;
         limits.max_quarantine_retained_segments = 4;
         let root = Path::from("g2/quarantine-partial-quota-root");
         let group = default_publication_group(scope());
@@ -6289,10 +6288,7 @@ mod codec_tests {
         );
         assert_eq!(state.group_replay_floor(group).unwrap(), Some(Epoch(0)));
 
-        for (sequence, expected_state) in [
-            (24, ReplayState::IncrementalRetained),
-            (25, ReplayState::BackfillRequired),
-        ] {
+        for (sequence, expected_state) in [(24, ReplayState::BackfillRequired)] {
             let mut next_input = input(crate::PkChange::new(
                 PrimaryKey::new(RelationId(7), row(1, i64::try_from(sequence).unwrap())),
                 None,
@@ -6306,7 +6302,7 @@ mod codec_tests {
             };
             assert_eq!(quarantine.replay_state, expected_state);
         }
-        assert_eq!(state.input_head(), Epoch(10));
+        assert_eq!(state.input_head(), Epoch(9));
         assert_eq!(state.group_replay_floor(group).unwrap(), None);
     }
 

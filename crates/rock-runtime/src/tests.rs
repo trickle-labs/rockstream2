@@ -1301,11 +1301,11 @@ async fn quarantine_replay_quota_expires_on_accepted_segment_boundary() {
             .quarantine
             .unwrap()
             .replay_state,
-        rock_meta::ReplayState::IncrementalRetained
+        rock_meta::ReplayState::BackfillRequired
     );
     assert_eq!(
         runtime.admission.group_replay_floor(bad_group).unwrap(),
-        Some(Epoch(0))
+        None
     );
 
     let AcceptResult::Accepted(past_quota) = runtime.accept(empty_input(2)).await.unwrap() else {
