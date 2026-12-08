@@ -3751,7 +3751,7 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
         let publication = runtime.wait_for_publication(token);
         tokio::pin!(publication);
         tokio::select! {
-            result = &mut publication => panic!("blocked SlateDB publication completed: {result:?}"),
+            _ = &mut publication => panic!("blocked SlateDB publication completed"),
             _ = wait_for_marker(&root.join("ready")) => {}
         }
     }
