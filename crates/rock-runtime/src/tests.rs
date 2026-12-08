@@ -3427,66 +3427,130 @@ fn profile_fields(profile: LinuxMemoryProfile) -> String {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_cgroup_memory_limit_at(root: &FsPath, membership: &str) -> Option<String> {
-    let mut paths = Vec::new();
-    for line in membership.lines() {
-        let Some((hierarchy, rest)) = line.split_once(':') else {
+fn linux_cgroup_memory_limit_at(membership: &str, mountinfo: &str) -> Option<String> {
+    let memberships: Vec<_> = membership
+        .lines()
+        .filter_map(|line| {
+            let (hierarchy, rest) = line.split_once(':')?;
+            let (controllers, group) = rest.split_once(':')?;
+            let v2 = hierarchy == "0" && controllers.is_empty();
+            (v2 || controllers
+                .split(',')
+                .any(|controller| controller == "memory"))
+            .then_some((v2, FsPath::new(group)))
+        })
+        .collect();
+    for v2 in [false, true] {
+        let Some((_, group)) = memberships.iter().find(|(member_v2, _)| *member_v2 == v2) else {
             continue;
         };
-        let Some((controllers, group)) = rest.split_once(':') else {
-            continue;
-        };
-        let group = group.trim_start_matches('/');
-        if hierarchy == "0" && controllers.is_empty() {
-            paths.push(root.join(group).join("memory.max"));
-        }
-        if controllers
-            .split(',')
-            .any(|controller| controller == "memory")
-        {
-            paths.push(
-                root.join("memory")
-                    .join(group)
-                    .join("memory.limit_in_bytes"),
-            );
+        for line in mountinfo.lines() {
+            let Some((before, after)) = line.split_once(" - ") else {
+                continue;
+            };
+            let before: Vec<_> = before.split_whitespace().collect();
+            let after: Vec<_> = after.split_whitespace().collect();
+            if before.len() < 5 || after.len() < 3 {
+                continue;
+            }
+            let v1_memory = after[0] == "cgroup"
+                && (after[1] == "memory" || after[2].split(',').any(|option| option == "memory"));
+            if (v2 && after[0] != "cgroup2") || (!v2 && !v1_memory) {
+                continue;
+            }
+            let mount_root = FsPath::new(before[3]);
+            let mountpoint = PathBuf::from(before[4]);
+            let relative = if *group == FsPath::new("/") {
+                PathBuf::new()
+            } else if let Ok(relative) = group.strip_prefix(mount_root) {
+                relative.to_path_buf()
+            } else {
+                continue;
+            };
+            let filename = if v2 {
+                "memory.max"
+            } else {
+                "memory.limit_in_bytes"
+            };
+            let mut current = mountpoint.join(relative);
+            let mut finite_limit = None;
+            let mut saw_limit = false;
+            loop {
+                match std::fs::read_to_string(current.join(filename)) {
+                    Ok(contents) => {
+                        saw_limit = true;
+                        let value = contents.trim();
+                        if value != "max" {
+                            let limit = value.parse::<u64>().ok()?;
+                            if !(v1_memory && limit >= (1 << 60)) {
+                                finite_limit = Some(
+                                    finite_limit.map_or(limit, |current: u64| current.min(limit)),
+                                );
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+                if current == mountpoint {
+                    break;
+                }
+                current = current.parent()?.to_path_buf();
+                if !current.starts_with(&mountpoint) {
+                    break;
+                }
+            }
+            if saw_limit {
+                return finite_limit
+                    .map(|limit| limit.to_string())
+                    .or_else(|| Some("unlimited".to_owned()));
+            }
         }
     }
-    paths.extend([
-        root.join("memory.max"),
-        root.join("memory/memory.limit_in_bytes"),
-    ]);
-    paths.into_iter().find_map(|path| {
-        std::fs::read_to_string(path)
-            .ok()
-            .map(|limit| limit.trim().to_owned())
-    })
+    None
 }
 
 #[cfg(target_os = "linux")]
 fn linux_cgroup_memory_limit() -> String {
     let membership = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
-    linux_cgroup_memory_limit_at(FsPath::new("/sys/fs/cgroup"), &membership)
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    linux_cgroup_memory_limit_at(&membership, &mountinfo)
         .unwrap_or_else(|| "unavailable".to_owned())
 }
 
 #[cfg(target_os = "linux")]
 #[test]
-fn p25_cgroup_limit_probe_follows_nested_v1_and_v2_membership() {
+fn p25_cgroup_limit_probe_uses_mount_and_ancestor_limits() {
     let root = new_dir("p25-cgroup-membership");
-    let v2 = root.join("slice/worker");
+    let v2_mount = root.join("cgroup2");
+    let v2 = v2_mount.join("slice/worker");
     std::fs::create_dir_all(&v2).unwrap();
-    std::fs::write(v2.join("memory.max"), "1048576\n").unwrap();
+    std::fs::write(v2_mount.join("memory.max"), "4194304\n").unwrap();
+    std::fs::write(v2_mount.join("slice/memory.max"), "8388608\n").unwrap();
+    std::fs::write(v2.join("memory.max"), "16777216\n").unwrap();
     assert_eq!(
-        linux_cgroup_memory_limit_at(&root, "0::/slice/worker"),
-        Some("1048576".to_owned())
+        linux_cgroup_memory_limit_at(
+            "0::/slice/worker",
+            &format!("29 1 0:1 / {} rw - cgroup2 cgroup rw", v2_mount.display())
+        ),
+        Some("4194304".to_owned())
     );
 
-    let v1 = root.join("memory/slice/worker");
+    let v1_mount = root.join("cgroup-v1-memory");
+    let v1 = v1_mount.join("slice/worker");
     std::fs::create_dir_all(&v1).unwrap();
-    std::fs::write(v1.join("memory.limit_in_bytes"), "2097152\n").unwrap();
+    std::fs::write(v1_mount.join("memory.limit_in_bytes"), "8388608\n").unwrap();
+    std::fs::write(v1_mount.join("slice/memory.limit_in_bytes"), "16777216\n").unwrap();
+    std::fs::write(v1.join("memory.limit_in_bytes"), "9223372036854771712\n").unwrap();
     assert_eq!(
-        linux_cgroup_memory_limit_at(&root, "5:cpu,memory:/slice/worker"),
-        Some("2097152".to_owned())
+        linux_cgroup_memory_limit_at(
+            "5:cpu,memory:/slice/worker",
+            &format!(
+                "30 1 0:2 / {} rw - cgroup memory rw,memory",
+                v1_mount.display()
+            )
+        ),
+        Some("8388608".to_owned())
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -3664,7 +3728,7 @@ async fn p25_allocator_failure_during_slate_write_recovers_exact_w1g_cuts() {
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
     let cgroup_memory_limit = linux_cgroup_memory_limit();
     eprintln!(
-        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; profile={profile}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_memory_limit={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
+        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; profile={profile}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_memory_limit={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
         std::env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned()),
         cgroup_memory_limit.trim(),
         32,
