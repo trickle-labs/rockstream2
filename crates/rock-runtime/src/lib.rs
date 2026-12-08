@@ -548,6 +548,7 @@ impl<'plan> DurableJoinCount<'plan> {
         Ok((plan, input_schemas))
     }
 
+    #[allow(clippy::too_many_arguments)]
     /// Reopen the active plans and names returned by `reconstruct_views`.
     pub async fn open_reconstructed_views(
         store: Arc<dyn ObjectStore>,
