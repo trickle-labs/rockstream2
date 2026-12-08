@@ -10,9 +10,9 @@ use rock_core::{
     decimal::{Decimal, DecimalType},
 };
 use rock_meta::{
-    ClientGeneration, ClientId, DurableLimits, Fence, InputIdentity, InputTransaction, Limits,
-    Outcome, PkChange, PrimaryKey, QuarantineCode, RelationSchema, Scope, Sequence, ViewId,
-    publication_id, snapshot_key,
+    CatalogViewBinding, ClientGeneration, ClientId, DurableLimits, Fence, InputIdentity,
+    InputTransaction, Limits, Outcome, PkChange, PrimaryKey, QuarantineCode, RelationSchema, Scope,
+    Sequence, ViewId, publication_id, snapshot_key,
 };
 use rock_sql::{Relation, bind_join};
 use std::{
@@ -515,12 +515,14 @@ fn quarantine_views(
             view_id: ViewId(BAD_QUARANTINE_GROUP.0),
             plan,
             engine_limits: bad_limits,
+            catalog_binding: None,
         },
         DurableViewPlan {
             group_id: PublicationGroupId(scope().stream),
             view_id: ViewId(scope().stream),
             plan,
             engine_limits: good_limits,
+            catalog_binding: None,
         },
     ]
 }
@@ -537,18 +539,21 @@ fn coupled_quarantine_views<'plan>(
             view_id: COUPLED_GOOD_VIEW,
             plan: count_plan,
             engine_limits: good_limits,
+            catalog_binding: None,
         },
         DurableViewPlan {
             group_id: COUPLED_QUARANTINE_GROUP,
             view_id: COUPLED_BAD_VIEW,
             plan: sum_plan,
             engine_limits: bad_limits,
+            catalog_binding: None,
         },
         DurableViewPlan {
             group_id: PublicationGroupId(scope().stream),
             view_id: ViewId(scope().stream),
             plan: count_plan,
             engine_limits: good_limits,
+            catalog_binding: None,
         },
     ]
 }
@@ -888,12 +893,47 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     constrained.engine.state_rows = 1;
     let bad_group = BAD_QUARANTINE_GROUP;
     let good_group = PublicationGroupId(scope().stream);
-    let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
-    let mut runtime = DurableJoinCount::open_views(
+    let schema_id = rock_meta::SchemaId([91; 16]);
+    let root_path = object_store::path::Path::from("metadata/root");
+    let (mut catalog_owner, _) = DurableAdmission::open_with_replay(
         store.clone(),
-        object_store::path::Path::from("metadata/root"),
+        root_path.clone(),
         scope(),
         fence(1),
+        durable_limits,
+        Some(&schemas),
+    )
+    .await
+    .unwrap();
+    catalog_owner
+        .create_catalog_schema(schema_id, "analytics", 1, 1)
+        .await
+        .unwrap();
+    drop(catalog_owner);
+    let views =
+        quarantine_views(&plan, constrained.engine, runtime_limits().1.engine).map(|view| {
+            DurableViewPlan {
+                group_id: view.group_id,
+                view_id: view.view_id,
+                plan: view.plan,
+                engine_limits: view.engine_limits,
+                catalog_binding: Some(CatalogViewBinding {
+                    schema_id,
+                    schema_name: "analytics".to_owned(),
+                    view_name: if view.group_id == bad_group {
+                        "bad_count".to_owned()
+                    } else {
+                        "good_count".to_owned()
+                    },
+                    view_id: view.view_id,
+                }),
+            }
+        });
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(2),
         durable_limits,
         constrained,
         schemas.clone(),
@@ -905,7 +945,7 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
         .register_generation(CLIENT, GENERATION)
         .await
         .unwrap();
-    let cut = fixture(fence(1), &schemas).remove(0);
+    let cut = fixture(fence(2), &schemas).remove(0);
     let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
         panic!("W1-G input was rejected")
     };
@@ -931,15 +971,41 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     assert_eq!(runtime.status().accepted_upper, Epoch(1));
     drop(runtime);
 
-    let mut recovered = DurableJoinCount::open_views(
+    let (reconstructed, recovered_schemas) = DurableJoinCount::reconstruct_views(
         store.clone(),
-        object_store::path::Path::from("metadata/root"),
+        root_path.clone(),
         scope(),
-        fence(2),
         durable_limits,
         constrained,
-        schemas.clone(),
-        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered_schemas, schemas);
+    assert_eq!(reconstructed.len(), 2);
+    assert!(reconstructed.iter().all(|view| {
+        view.catalog_binding
+            .as_ref()
+            .is_some_and(|binding| binding.schema_id == schema_id)
+    }));
+    let recovered_views = reconstructed
+        .iter()
+        .map(|view| DurableViewPlan {
+            group_id: view.group_id,
+            view_id: view.view_id,
+            plan: &view.plan,
+            engine_limits: constrained.engine,
+            catalog_binding: view.catalog_binding.clone(),
+        })
+        .collect::<Vec<_>>();
+    let mut recovered = DurableJoinCount::open_views(
+        store.clone(),
+        root_path,
+        scope(),
+        fence(3),
+        durable_limits,
+        constrained,
+        recovered_schemas,
+        &recovered_views,
     )
     .await
     .unwrap();
@@ -955,6 +1021,17 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     assert_eq!(
         recovered.status_for(bad_group).unwrap().quarantine.unwrap(),
         quarantine
+    );
+    assert!(
+        observed(
+            &recovered
+                .pin_group_cut(bad_group, Epoch(0))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        )
+        .is_empty()
     );
     assert_eq!(
         observed(
@@ -975,8 +1052,8 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
         Some(quarantine)
     );
 
-    let mut next_cut = fixture(fence(1), &schemas).remove(1);
-    next_cut.input.fence = fence(2);
+    let mut next_cut = fixture(fence(3), &schemas).remove(1);
+    next_cut.input.fence = fence(3);
     let AcceptResult::Accepted(next_token) = recovered.accept(next_cut.input).await.unwrap() else {
         panic!("healthy sibling rejected a later transaction")
     };
@@ -1113,6 +1190,302 @@ async fn explicit_only_reopen_rejects_an_omitted_configured_legacy_group() {
 }
 
 #[tokio::test]
+async fn named_default_open_persists_plan_and_catalog_in_one_group_commit() {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let root_path = object_store::path::Path::from("metadata/named-default-atomic");
+    let schema_id = rock_meta::SchemaId([70; 16]);
+    let mut admission = DurableAdmission::open(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+    )
+    .await
+    .unwrap();
+    admission
+        .create_catalog_schema(schema_id, "analytics", 1, 1)
+        .await
+        .unwrap();
+    let before_open = admission.revision();
+    drop(admission);
+
+    let views = [DurableViewPlan {
+        group_id: PublicationGroupId(scope().stream),
+        view_id: ViewId(scope().stream),
+        plan: &plan,
+        engine_limits: limits.engine,
+        catalog_binding: Some(CatalogViewBinding {
+            schema_id,
+            schema_name: "analytics".to_owned(),
+            view_name: "orders".to_owned(),
+            view_id: ViewId(scope().stream),
+        }),
+    }];
+    let runtime = DurableJoinCount::open_views(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    // Owner advance, atomic group registration, and SlateDB epoch recording.
+    assert_eq!(runtime.admission.revision(), before_open + 3);
+    let catalog = DurableAdmission::read_catalog(store, root_path, scope(), durable_limits)
+        .await
+        .unwrap();
+    assert_eq!(catalog.views.len(), 1);
+    assert_eq!(catalog.views[0].view_id, ViewId(scope().stream));
+    drop(runtime);
+}
+
+#[tokio::test]
+async fn named_catalog_reopens_plans_and_keeps_group_lifecycle_atomic() {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let root = new_dir("named-catalog-reopen");
+    let store = local_store(&root);
+    let root_path = object_store::path::Path::from("metadata/root");
+    let schema_id = rock_meta::SchemaId([71; 16]);
+    let default_group = PublicationGroupId(scope().stream);
+    let default_view = ViewId(scope().stream);
+    let sibling_group = PublicationGroupId([72; 16]);
+    let sibling_view = ViewId([73; 16]);
+    let sibling_view_2 = ViewId([74; 16]);
+    let unnamed = [
+        DurableViewPlan {
+            group_id: default_group,
+            view_id: default_view,
+            plan: &plan,
+            engine_limits: limits.engine,
+            catalog_binding: None,
+        },
+        DurableViewPlan {
+            group_id: sibling_group,
+            view_id: sibling_view,
+            plan: &plan,
+            engine_limits: limits.engine,
+            catalog_binding: None,
+        },
+        DurableViewPlan {
+            group_id: sibling_group,
+            view_id: sibling_view_2,
+            plan: &plan,
+            engine_limits: limits.engine,
+            catalog_binding: None,
+        },
+    ];
+    let mut first_owner = DurableJoinCount::open_views(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &unnamed,
+    )
+    .await
+    .unwrap();
+    first_owner
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    first_owner
+        .create_catalog_schema(schema_id, "analytics")
+        .await
+        .unwrap();
+    first_owner
+        .create_catalog_views(
+            default_group,
+            &[CatalogViewBinding {
+                schema_id,
+                schema_name: "analytics".to_owned(),
+                view_name: "default_count".to_owned(),
+                view_id: default_view,
+            }],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        first_owner
+            .create_catalog_views(
+                sibling_group,
+                &[CatalogViewBinding {
+                    schema_id,
+                    schema_name: "analytics".to_owned(),
+                    view_name: "sibling_count".to_owned(),
+                    view_id: sibling_view,
+                }],
+            )
+            .await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Conflict)
+    ));
+    first_owner
+        .create_catalog_views(
+            sibling_group,
+            &[
+                CatalogViewBinding {
+                    schema_id,
+                    schema_name: "analytics".to_owned(),
+                    view_name: "sibling_count".to_owned(),
+                    view_id: sibling_view,
+                },
+                CatalogViewBinding {
+                    schema_id,
+                    schema_name: "analytics".to_owned(),
+                    view_name: "sibling_count_copy".to_owned(),
+                    view_id: sibling_view_2,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let first = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(first_token) = first_owner.accept(first.input).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+    first_owner
+        .wait_for_view_publication(default_group, default_view, first_token)
+        .await
+        .unwrap();
+    first_owner
+        .wait_for_view_publication(sibling_group, sibling_view, first_token)
+        .await
+        .unwrap();
+    drop(first_owner);
+
+    let (reconstructed, reconstructed_schemas) = DurableJoinCount::reconstruct_views(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        durable_limits,
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconstructed_schemas, schemas);
+    assert_eq!(reconstructed.len(), 3);
+    assert!(reconstructed.iter().all(|view| {
+        view.catalog_binding.as_ref().is_some_and(|binding| {
+            binding.schema_id == schema_id && binding.schema_name == "analytics"
+        })
+    }));
+    let catalog =
+        DurableAdmission::read_catalog(store.clone(), root_path.clone(), scope(), durable_limits)
+            .await
+            .unwrap();
+    assert_eq!(catalog.schemas.len(), 1);
+    assert_eq!(catalog.schemas[0].id, schema_id);
+    assert_eq!(catalog.views.len(), 3);
+    assert!(catalog.views.iter().all(|view| !view.dropped));
+
+    let mut reopened = DurableJoinCount::open_reconstructed_views(
+        store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &reconstructed,
+    )
+    .await
+    .unwrap();
+    let pinned = reopened
+        .pin_view_cut(default_group, default_view, Epoch(1))
+        .unwrap();
+    reopened
+        .drop_publication_group(default_group)
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.pin_view_cut(default_group, default_view, Epoch(1)),
+        Err(RuntimeError::ViewDropped)
+    ));
+    let revision = reopened.admission.revision();
+    reopened
+        .create_catalog_views(
+            default_group,
+            &[CatalogViewBinding {
+                schema_id,
+                schema_name: "analytics".to_owned(),
+                view_name: "default_count".to_owned(),
+                view_id: default_view,
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(reopened.admission.revision(), revision);
+    assert_eq!(
+        observed(&pinned.read().await.unwrap()),
+        expected(
+            &fixture(fence(1), &schemas)[0].customers,
+            &fixture(fence(1), &schemas)[0].orders
+        )
+    );
+
+    let mut second = fixture(fence(2), &schemas).remove(1);
+    second.input.fence = fence(2);
+    let AcceptResult::Accepted(second_token) = reopened.accept(second.input).await.unwrap() else {
+        panic!("sibling progress input was rejected")
+    };
+    let sibling_result = reopened
+        .wait_for_view_publication(sibling_group, sibling_view, second_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed(&sibling_result.read().await.unwrap()),
+        expected(&second.customers, &second.orders)
+    );
+    reopened
+        .drop_publication_group(sibling_group)
+        .await
+        .unwrap();
+    reopened.drop_catalog_schema(schema_id).await.unwrap();
+    let retired_catalog =
+        DurableAdmission::read_catalog(store.clone(), root_path.clone(), scope(), durable_limits)
+            .await
+            .unwrap();
+    assert!(retired_catalog.schemas[0].dropped);
+    assert!(retired_catalog.views.iter().all(|view| view.dropped));
+    let revision = reopened.admission.revision();
+    reopened
+        .create_catalog_schema(schema_id, "analytics")
+        .await
+        .unwrap();
+    assert_eq!(reopened.admission.revision(), revision);
+    assert!(matches!(
+        reopened.create_catalog_schema(rock_meta::SchemaId([75; 16]), "analytics").await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Conflict)
+    ));
+    drop(reopened);
+
+    let retired = DurableJoinCount::open_views(
+        store,
+        root_path,
+        scope(),
+        fence(3),
+        durable_limits,
+        limits,
+        schemas,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(retired.status_for(default_group).unwrap().dropped);
+    drop(retired);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = runtime_limits();
@@ -1128,18 +1501,21 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
             view_id: default_view,
             plan: &plan,
             engine_limits: limits.engine,
+            catalog_binding: None,
         },
         DurableViewPlan {
             group_id: sibling_group,
             view_id: sibling_view,
             plan: &plan,
             engine_limits: limits.engine,
+            catalog_binding: None,
         },
         DurableViewPlan {
             group_id: sibling_group,
             view_id: sibling_view_2,
             plan: &plan,
             engine_limits: limits.engine,
+            catalog_binding: None,
         },
     ];
     let store = Arc::new(DropRootResponseStore {
@@ -1305,6 +1681,7 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
         view_id: default_view,
         plan: &plan,
         engine_limits: limits.engine,
+        catalog_binding: None,
     }];
     assert!(matches!(
         DurableJoinCount::open_views(
@@ -1906,6 +2283,7 @@ async fn publication_group_plans_reconstruct_from_descriptors() {
             view_id: view.view_id,
             plan: &view.plan,
             engine_limits: limits.engine,
+            catalog_binding: view.catalog_binding.clone(),
         })
         .collect();
     let reopened = DurableJoinCount::open_views(
@@ -2188,6 +2566,200 @@ fn wrapped_metadata_resource_limit_is_publication_resource_exhaustion() {
     assert!(!is_publication_resource_limit(&RuntimeError::Metadata(
         Box::new(rock_meta::DurableError::OutcomeUnknown)
     )));
+}
+
+#[tokio::test]
+async fn lost_catalog_create_and_drop_responses_resolve_from_the_root() {
+    let (plan, schemas) = plans();
+    let (durable_limits, _) = runtime_limits();
+    let store = Arc::new(DropRootResponseStore {
+        inner: Arc::new(InMemory::new()),
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: false,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    let schema_id = rock_meta::SchemaId([81; 16]);
+    store.armed.store(true, Ordering::Release);
+    runtime
+        .create_catalog_schema(schema_id, "analytics")
+        .await
+        .unwrap();
+    assert!(!store.armed.load(Ordering::Acquire));
+    let store_ref: Arc<dyn ObjectStore> = store.clone();
+    let root_path = object_store::path::Path::from("metadata/root");
+    let catalog = DurableAdmission::read_catalog(
+        store_ref.clone(),
+        root_path.clone(),
+        scope(),
+        durable_limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(catalog.schemas[0].id, schema_id);
+
+    let revision = runtime.admission.revision();
+    runtime
+        .create_catalog_schema(schema_id, "analytics")
+        .await
+        .unwrap();
+    assert_eq!(runtime.admission.revision(), revision);
+    assert!(matches!(
+        runtime
+            .admission
+            .create_catalog_schema(rock_meta::SchemaId([82; 16]), "analytics", 1, 1)
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        runtime
+            .admission
+            .create_catalog_schema(rock_meta::SchemaId([82; 16]), "reporting", 0, 1)
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    assert!(matches!(
+        runtime
+            .admission
+            .create_catalog_schema(rock_meta::SchemaId([82; 16]), "reporting", 1, 2)
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    assert_eq!(runtime.admission.revision(), revision);
+
+    store.armed.store(true, Ordering::Release);
+    runtime.drop_catalog_schema(schema_id).await.unwrap();
+    assert!(!store.armed.load(Ordering::Acquire));
+    let catalog = DurableAdmission::read_catalog(store_ref, root_path, scope(), durable_limits)
+        .await
+        .unwrap();
+    assert!(catalog.schemas[0].dropped);
+    assert!(matches!(
+        runtime
+            .create_catalog_schema(schema_id, "analytics")
+            .await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Conflict)
+    ));
+    assert_eq!(runtime.admission.revision(), revision + 1);
+    drop(runtime);
+}
+
+#[tokio::test]
+async fn lost_schema_create_retry_resolves_after_a_later_drop() {
+    let (plan, schemas) = plans();
+    let store = Arc::new(DropRootResponseStore {
+        inner: Arc::new(InMemory::new()),
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: true,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let schema_id = rock_meta::SchemaId([83; 16]);
+    let mut original = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    store.armed.store(true, Ordering::Release);
+    assert!(matches!(
+        original.create_catalog_schema(schema_id, "analytics").await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::OutcomeUnknown)
+    ));
+    drop(original);
+
+    let mut current = open_runtime(store, 2, &plan, schemas).await;
+    current.drop_catalog_schema(schema_id).await.unwrap();
+    let revision = current.admission.revision();
+    current
+        .create_catalog_schema(schema_id, "analytics")
+        .await
+        .unwrap();
+    assert_eq!(current.admission.revision(), revision);
+    assert!(matches!(
+        current
+            .create_catalog_schema(rock_meta::SchemaId([84; 16]), "analytics")
+            .await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Conflict)
+    ));
+    drop(current);
+}
+
+#[tokio::test]
+async fn lost_view_create_retry_resolves_after_group_retirement() {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let store = Arc::new(DropRootResponseStore {
+        inner: Arc::new(InMemory::new()),
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: true,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let schema_id = rock_meta::SchemaId([85; 16]);
+    let group_id = PublicationGroupId(scope().stream);
+    let view_id = ViewId(scope().stream);
+    let binding = CatalogViewBinding {
+        schema_id,
+        schema_name: "analytics".to_owned(),
+        view_name: "orders".to_owned(),
+        view_id,
+    };
+    let mut original = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    original
+        .create_catalog_schema(schema_id, "analytics")
+        .await
+        .unwrap();
+    store.armed.store(true, Ordering::Release);
+    assert!(matches!(
+        original
+            .create_catalog_views(group_id, std::slice::from_ref(&binding))
+            .await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::OutcomeUnknown)
+    ));
+    drop(original);
+
+    let (reconstructed, input_schemas) = DurableJoinCount::reconstruct_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        durable_limits,
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconstructed.len(), 1);
+    assert_eq!(reconstructed[0].catalog_binding.as_ref(), Some(&binding));
+    let mut current = DurableJoinCount::open_reconstructed_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        input_schemas,
+        &reconstructed,
+    )
+    .await
+    .unwrap();
+    current.drop_publication_group(group_id).await.unwrap();
+    let revision = current.admission.revision();
+    current
+        .create_catalog_views(group_id, std::slice::from_ref(&binding))
+        .await
+        .unwrap();
+    assert_eq!(current.admission.revision(), revision);
+    let mut renamed = binding;
+    renamed.view_name = "orders_again".to_owned();
+    assert!(matches!(
+        current
+            .create_catalog_views(group_id, &[renamed])
+            .await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::GroupDropped)
+    ));
+    drop(current);
 }
 
 #[tokio::test]

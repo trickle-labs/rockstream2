@@ -6,11 +6,11 @@ use rock_core::decimal::DecimalType;
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema};
 use rock_engine::{Error as EngineError, JoinCountEngine, Limits as EngineLimits};
 use rock_meta::{
-    DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence, GroupStatus,
-    InputIdentity, InputTransaction, Outcome, PayloadDigest, Publication, PublicationGroupId,
-    PublicationGroupRequest, PublicationViewDescriptor, Quarantine, QuarantineCode, RelationSchema,
-    ResultGroupRecord, ResultRecord, ResultSnapshot, Scope, ViewId, decode_result_record,
-    encode_result_record, encode_result_snapshot, input_schema_digest,
+    CatalogViewBinding, DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence,
+    GroupStatus, InputIdentity, InputTransaction, Outcome, PayloadDigest, Publication,
+    PublicationGroupId, PublicationGroupRequest, PublicationViewDescriptor, Quarantine,
+    QuarantineCode, RelationSchema, ResultGroupRecord, ResultRecord, ResultSnapshot, Scope, ViewId,
+    decode_result_record, encode_result_record, encode_result_snapshot, input_schema_digest,
     publication_group_plan_digest, publication_group_schema_digest, publication_id_for_group,
     relation_schemas_match, snapshot_key_for_group,
 };
@@ -63,12 +63,14 @@ pub struct DurableViewPlan<'plan> {
     pub view_id: ViewId,
     pub plan: &'plan Plan,
     pub engine_limits: EngineLimits,
+    pub catalog_binding: Option<CatalogViewBinding>,
 }
 
 pub struct ReconstructedView {
     pub group_id: PublicationGroupId,
     pub view_id: ViewId,
     pub plan: Plan,
+    pub catalog_binding: Option<CatalogViewBinding>,
 }
 
 #[cfg(test)]
@@ -156,6 +158,7 @@ struct PreparedView<'plan> {
     schema: Schema,
     schema_digest: [u8; 32],
     engine_limits: EngineLimits,
+    catalog_binding: Option<CatalogViewBinding>,
 }
 
 pub struct DurableJoinCount<'plan> {
@@ -195,6 +198,7 @@ impl<'plan> DurableJoinCount<'plan> {
             view_id: ViewId(scope.stream),
             plan,
             engine_limits: limits.engine,
+            catalog_binding: None,
         };
         Self::open_views(
             store,
@@ -283,6 +287,17 @@ impl<'plan> DurableJoinCount<'plan> {
             if !view_ids.insert(config.view_id) {
                 return Err(RuntimeError::IncompatiblePlan);
             }
+            if config.catalog_binding.as_ref().is_some_and(|binding| {
+                binding.view_id != config.view_id
+                    || binding.schema_name.is_empty()
+                    || binding.schema_name.len() > 63
+                    || binding.schema_name.contains('\0')
+                    || binding.view_name.is_empty()
+                    || binding.view_name.len() > 63
+                    || binding.view_name.contains('\0')
+            }) {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
             let engine = JoinCountEngine::new(config.plan, config.engine_limits)?;
             let sources = engine.sources();
             let source_schemas = engine.source_schemas();
@@ -318,6 +333,7 @@ impl<'plan> DurableJoinCount<'plan> {
                 schema,
                 schema_digest,
                 engine_limits: config.engine_limits,
+                catalog_binding: config.catalog_binding.clone(),
             };
             let group = prepared.entry(config.group_id).or_default();
             if group.insert(config.view_id, view).is_some() {
@@ -347,6 +363,10 @@ impl<'plan> DurableJoinCount<'plan> {
             member_descriptors
                 .try_reserve_exact(members.len())
                 .map_err(|_| RuntimeError::ResourceLimit)?;
+            let mut catalog_bindings = Vec::new();
+            catalog_bindings
+                .try_reserve_exact(members.len())
+                .map_err(|_| RuntimeError::ResourceLimit)?;
             for (&view_id, view) in members {
                 member_descriptors.push(PublicationViewDescriptor {
                     view_id,
@@ -357,10 +377,14 @@ impl<'plan> DurableJoinCount<'plan> {
                     input_schema_digest: view.input_schema_digest,
                     plan_descriptor: std::mem::take(&mut view.plan_descriptor),
                 });
+                if let Some(binding) = &view.catalog_binding {
+                    catalog_bindings.push(binding.clone());
+                }
             }
             descriptors.push(PublicationGroupRequest {
                 group_id,
                 members: member_descriptors,
+                catalog_bindings,
             });
         }
         let (mut admission, accepted) = DurableAdmission::open_with_replay_and_groups(
@@ -377,10 +401,14 @@ impl<'plan> DurableJoinCount<'plan> {
             error => RuntimeError::Metadata(Box::new(error)),
         })?;
 
-        if let Some(default_descriptor) = descriptors
-            .iter()
-            .find(|request| request.group_id == legacy_group)
-            .and_then(|request| request.members.first())
+        let named_default_group = descriptors.iter().any(|request| {
+            request.group_id == legacy_group && !request.catalog_bindings.is_empty()
+        });
+        if !named_default_group
+            && let Some(default_descriptor) = descriptors
+                .iter()
+                .find(|request| request.group_id == legacy_group)
+                .and_then(|request| request.members.first())
         {
             admission
                 .bind_plan_descriptor(
@@ -520,6 +548,43 @@ impl<'plan> DurableJoinCount<'plan> {
         Ok((plan, input_schemas))
     }
 
+    /// Reopen the active plans and names returned by `reconstruct_views`.
+    pub async fn open_reconstructed_views(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        fence: Fence,
+        durable_limits: DurableLimits,
+        limits: RuntimeLimits,
+        input_schemas: [RelationSchema; 2],
+        reconstructed: &'plan [ReconstructedView],
+    ) -> Result<Self, RuntimeError> {
+        let mut views = Vec::new();
+        views
+            .try_reserve_exact(reconstructed.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        for view in reconstructed {
+            views.push(DurableViewPlan {
+                group_id: view.group_id,
+                view_id: view.view_id,
+                plan: &view.plan,
+                engine_limits: limits.engine,
+                catalog_binding: view.catalog_binding.clone(),
+            });
+        }
+        Self::open_views(
+            store,
+            root_path,
+            scope,
+            fence,
+            durable_limits,
+            limits,
+            input_schemas,
+            &views,
+        )
+        .await
+    }
+
     /// Rebuild all persisted publication-group plans and their shared input catalog without fencing.
     pub async fn reconstruct_views(
         store: Arc<dyn ObjectStore>,
@@ -528,9 +593,35 @@ impl<'plan> DurableJoinCount<'plan> {
         durable_limits: DurableLimits,
         limits: RuntimeLimits,
     ) -> Result<(Vec<ReconstructedView>, [RelationSchema; 2]), RuntimeError> {
-        let descriptors =
-            DurableAdmission::read_group_plan_descriptors(store, root_path, scope, durable_limits)
-                .await?;
+        let (catalog_snapshot, descriptors) =
+            DurableAdmission::read_catalog_and_group_plan_descriptors(
+                store,
+                root_path,
+                scope,
+                durable_limits,
+            )
+            .await?;
+        let mut catalog_bindings = BTreeMap::new();
+        for view in catalog_snapshot
+            .views
+            .into_iter()
+            .filter(|view| !view.dropped)
+        {
+            if catalog_bindings
+                .insert(
+                    (view.group_id, view.view_id),
+                    CatalogViewBinding {
+                        schema_id: view.schema_id,
+                        schema_name: view.schema_name,
+                        view_name: view.name,
+                        view_id: view.view_id,
+                    },
+                )
+                .is_some()
+            {
+                return Err(RuntimeError::Corrupt);
+            }
+        }
         if descriptors.len() > durable_limits.max_publication_groups {
             return Err(RuntimeError::ResourceLimit);
         }
@@ -651,10 +742,12 @@ impl<'plan> DurableJoinCount<'plan> {
                 }
                 group_input_schemas.get_or_insert(reconstructed);
                 if !matches!(descriptor.status, GroupStatus::Dropped { .. }) {
+                    let catalog_binding = catalog_bindings.remove(&(descriptor.group_id, view_id));
                     views.push(ReconstructedView {
                         group_id: descriptor.group_id,
                         view_id,
                         plan,
+                        catalog_binding,
                     });
                 }
             }
@@ -667,12 +760,58 @@ impl<'plan> DurableJoinCount<'plan> {
             }
             input_schemas.get_or_insert(group_schema);
         }
+        if !catalog_bindings.is_empty() {
+            return Err(RuntimeError::IncompatiblePlan);
+        }
         Ok((views, input_schemas.ok_or(RuntimeError::IncompatiblePlan)?))
     }
 
     pub fn status(&self) -> RuntimeStatus {
         self.status_for(self.default_group)
             .expect("default publication group is registered")
+    }
+
+    pub async fn create_catalog_schema(
+        &mut self,
+        id: rock_meta::SchemaId,
+        name: &str,
+    ) -> Result<(), RuntimeError> {
+        self.admission
+            .create_catalog_schema(
+                id,
+                name,
+                self.fence.owner_generation,
+                self.fence.catalog_revision,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn drop_catalog_schema(
+        &mut self,
+        id: rock_meta::SchemaId,
+    ) -> Result<(), RuntimeError> {
+        self.admission
+            .drop_catalog_schema(id, self.fence.owner_generation, self.fence.catalog_revision)
+            .await?;
+        Ok(())
+    }
+
+    /// Persist names for every view in one existing publication group.
+    pub async fn create_catalog_views(
+        &mut self,
+        group_id: PublicationGroupId,
+        bindings: &[CatalogViewBinding],
+    ) -> Result<(), RuntimeError> {
+        self.admission
+            .create_catalog_views(
+                group_id,
+                bindings,
+                self.fence.owner_generation,
+                self.fence.catalog_revision,
+            )
+            .await?;
+        Ok(())
     }
 
     pub fn status_for(&self, group_id: PublicationGroupId) -> Result<RuntimeStatus, RuntimeError> {
