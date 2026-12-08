@@ -2185,7 +2185,9 @@ fn validate_requested_groups(
                 .publication_groups
                 .get(&default_id)
                 .ok_or(DurableError::Corrupt)?;
-            if default_plan_is_unbound(manifest, default_group) {
+            if default_group.descriptor.is_some()
+                && default_plan_is_unbound(manifest, default_group)
+            {
                 return Err(DurableError::IncompatiblePlan);
             }
             if members.len() != 1 && manifest.plan_descriptor.is_some() {
@@ -6423,7 +6425,7 @@ mod codec_tests {
     }
 
     #[tokio::test]
-    async fn grouped_open_rejects_unbound_legacy_input_before_owner_fencing() {
+    async fn grouped_open_rejects_unbound_legacy_group_before_owner_fencing() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let limits = durable_limits();
         let root = Path::from("g2/group-unbound-legacy-input");
@@ -6450,10 +6452,24 @@ mod codec_tests {
             legacy.accept(transaction).await.unwrap(),
             Outcome::Accepted { position: Epoch(0) }
         );
-        drop(legacy);
-
         let default = default_publication_group(scope());
         let initial_publication = publication(9, None, 0, 1);
+        let mut descriptor =
+            descriptor_from_publication(fence().catalog_revision, default, &initial_publication);
+        descriptor
+            .members
+            .get_mut(&ViewId(default.0))
+            .unwrap()
+            .plan_digest = None;
+        let mut manifest = legacy.manifest.clone();
+        manifest
+            .publication_groups
+            .get_mut(&default)
+            .unwrap()
+            .descriptor = Some(descriptor);
+        legacy.persist_metadata(manifest).await.unwrap();
+        drop(legacy);
+
         let member = view_descriptor(
             default,
             &initial_publication,
@@ -6507,6 +6523,32 @@ mod codec_tests {
             binding_digest(),
             &plan_descriptor_bytes(),
         );
+        let incompatible = PublicationViewDescriptor {
+            plan_digest: [99; 32],
+            ..pending_member.clone()
+        };
+        assert!(matches!(
+            DurableAdmission::open_with_replay_and_groups(
+                store.clone(),
+                root.clone(),
+                scope(),
+                Fence {
+                    owner_generation: 11,
+                    ..fence()
+                },
+                limits,
+                &[group_request(default, incompatible)],
+            )
+            .await,
+            Err(DurableError::IncompatiblePlan)
+        ));
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.fence.owner_generation, 10);
+        assert!(persisted.plan_descriptor.is_none());
+
         let (mut recovered, replay) = DurableAdmission::open_with_replay_and_groups(
             store.clone(),
             root.clone(),
@@ -6524,7 +6566,7 @@ mod codec_tests {
         assert_eq!(recovered.fence().owner_generation, 11);
         recovered
             .bind_plan_descriptor(
-                pending_member.plan_descriptor.clone(),
+                pending_member.plan_descriptor,
                 8192,
                 pending_member.plan_revision,
                 pending_member.plan_digest,
@@ -6533,25 +6575,6 @@ mod codec_tests {
             .unwrap();
         drop(recovered);
 
-        let incompatible = PublicationViewDescriptor {
-            plan_digest: [99; 32],
-            ..pending_member
-        };
-        assert!(matches!(
-            DurableAdmission::open_with_replay_and_groups(
-                store.clone(),
-                root.clone(),
-                scope(),
-                Fence {
-                    owner_generation: 12,
-                    ..fence()
-                },
-                limits,
-                &[group_request(default, incompatible)],
-            )
-            .await,
-            Err(DurableError::IncompatiblePlan)
-        ));
         let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
             .await
             .unwrap()
