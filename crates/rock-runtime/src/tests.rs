@@ -575,6 +575,7 @@ struct LocalStoreBoundaries {
     store: Arc<dyn ObjectStore>,
     block_root_put: Arc<AtomicBool>,
     block_slate_write: Arc<AtomicBool>,
+    release_slate_write: Arc<tokio::sync::Notify>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
 }
@@ -582,6 +583,7 @@ struct LocalStoreBoundaries {
 fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> LocalStoreBoundaries {
     let block_root_put = Arc::new(AtomicBool::new(false));
     let block_slate_write = Arc::new(AtomicBool::new(false));
+    let release_slate_write = Arc::new(tokio::sync::Notify::new());
     let allocate_until_failure_on_slate_write = Arc::new(AtomicBool::new(false));
     let skip_root_puts = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(LocalConditionalStore {
@@ -589,6 +591,7 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         update_lock: tokio::sync::Mutex::new(()),
         block_root_put: block_root_put.clone(),
         block_slate_write: block_slate_write.clone(),
+        release_slate_write: release_slate_write.clone(),
         allocate_until_failure_on_slate_write: allocate_until_failure_on_slate_write.clone(),
         skip_root_puts: skip_root_puts.clone(),
         ready_path,
@@ -597,6 +600,7 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         store,
         block_root_put,
         block_slate_write,
+        release_slate_write,
         allocate_until_failure_on_slate_write,
         skip_root_puts,
     }
@@ -3231,6 +3235,15 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 allocator fault requires Linux");
     }
+    if mode == "p25-hot-key-fanout" {
+        #[cfg(target_os = "linux")]
+        {
+            p25_hot_key_fanout_child(root).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 hot-key profile requires Linux");
+    }
     if mode == "group-quarantined" {
         let (mut durable_limits, mut constrained) = runtime_limits();
         durable_limits.max_input_segments = 5;
@@ -3727,6 +3740,151 @@ async fn p25_write_child(
 }
 
 #[cfg(target_os = "linux")]
+async fn p25_hot_key_fanout_child(root: PathBuf) {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = scaled_runtime_limits();
+    let transaction_limit = durable_limits.admission.max_changes_per_transaction;
+    let state_row_limit = limits.engine.state_rows;
+    let input_row_limit = limits.engine.input_rows;
+    let work_limit = limits.engine.work;
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let mut runtime = DurableJoinCount::open(
+        boundaries.store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let customer_id = 90_000;
+    let customers = BTreeMap::from([(
+        customer_id,
+        Row::new(
+            &schemas[0].image,
+            vec![Value::BigInt(customer_id), Value::Text("hot".to_owned())],
+        )
+        .unwrap(),
+    )]);
+    let mut orders = BTreeMap::new();
+    let seed = InputTransaction {
+        identity: InputIdentity {
+            client: CLIENT,
+            generation: GENERATION,
+            sequence: Sequence(1),
+        },
+        fence: fence(1),
+        schemas: schemas.to_vec(),
+        changes: pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customers),
+    };
+    let AcceptResult::Accepted(token) = runtime.accept(seed).await.unwrap() else {
+        panic!("hot-key customer seed was rejected")
+    };
+    runtime.wait_for_publication(token).await.unwrap();
+
+    let mut retained_pins = vec![runtime.pin_cut(Epoch(1)).unwrap()];
+    let mut expected_cuts = vec![expected(&customers, &orders)];
+    let decimal = DecimalType::new(18, 2).unwrap();
+    for (rung, target_fanout) in [16usize, 64, 256].into_iter().enumerate() {
+        let previous_orders = orders.clone();
+        for index in previous_orders.len()..target_fanout {
+            let id = 100_000 + i64::try_from(index).unwrap();
+            orders.insert(
+                id,
+                Row::new(
+                    &schemas[1].image,
+                    vec![
+                        Value::BigInt(id),
+                        Value::BigInt(customer_id),
+                        Value::Decimal(Decimal::new(decimal, 100).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            );
+        }
+        let input = InputTransaction {
+            identity: InputIdentity {
+                client: CLIENT,
+                generation: GENERATION,
+                sequence: Sequence(u64::try_from(rung + 2).unwrap()),
+            },
+            fence: fence(1),
+            schemas: schemas.to_vec(),
+            changes: pk_changes(ORDERS, &schemas[1].key, &previous_orders, &orders),
+        };
+        let overlap_read = target_fanout == 256;
+        if overlap_read {
+            boundaries.block_slate_write.store(true, Ordering::Release);
+        }
+        let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
+            panic!("hot-key fanout {target_fanout} was rejected")
+        };
+        let expected_previous = expected_cuts.last().unwrap();
+        let previous_snapshot = if overlap_read {
+            let publication = runtime.wait_for_publication(token);
+            tokio::pin!(publication);
+            tokio::select! {
+                result = &mut publication => panic!("publication completed before its SlateDB write was blocked: {result:?}"),
+                _ = wait_for_marker(&root.join("ready")) => {}
+            }
+            let snapshot = retained_pins.last().unwrap().read().await.unwrap();
+            boundaries.release_slate_write.notify_one();
+            publication.await.unwrap();
+            snapshot
+        } else {
+            let (snapshot, publication) = tokio::join!(
+                retained_pins.last().unwrap().read(),
+                runtime.wait_for_publication(token)
+            );
+            publication.unwrap();
+            snapshot.unwrap()
+        };
+        assert_eq!(
+            observed(&previous_snapshot),
+            *expected_previous,
+            "retained cut changed during fanout {target_fanout} publication"
+        );
+
+        let cut = Epoch(u64::try_from(rung + 2).unwrap());
+        let pinned = runtime.pin_cut(cut).unwrap();
+        assert_eq!(
+            observed(&pinned.read().await.unwrap()),
+            expected(&customers, &orders),
+            "hot-key fanout result at cut {cut:?}"
+        );
+        expected_cuts.push(expected(&customers, &orders));
+        retained_pins.push(pinned);
+        let profile = profile_fields(linux_memory_profile());
+        std::fs::write(
+            root.join(format!("profile-fanout-{target_fanout}")),
+            &profile,
+        )
+        .unwrap();
+        eprintln!(
+            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_slate_response_blocked={overlap_read} exact_cut=true profile={profile}",
+            orders.len() - previous_orders.len(),
+            retained_pins.len()
+        );
+    }
+    for (index, (pinned, expected_cut)) in retained_pins.iter().zip(&expected_cuts).enumerate() {
+        assert_eq!(
+            observed(&pinned.read().await.unwrap()),
+            *expected_cut,
+            "retained hot-key cut {} after later publications",
+            index + 1
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
 async fn wait_for_marker(path: &FsPath) {
     for _ in 0..500 {
         if path.exists() {
@@ -3901,6 +4059,24 @@ async fn p25_allocator_failure_during_slate_write_recovers_exact_w1g_cuts() {
         drop(recovered);
     }
     std::fs::remove_dir_all(profile_root).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn p25_hot_key_fanout_holds_pins_during_publication() {
+    let root = new_dir("p25-hot-key-profile");
+    let profiled = run_p25_child(&root, "p25-hot-key-fanout", 2, 0, None);
+    assert!(
+        profiled.status.success(),
+        "hot-key profile child failed: {}",
+        String::from_utf8_lossy(&profiled.stderr)
+    );
+    eprintln!(
+        "P2.5 hot-key isolated process profile:\n{}",
+        String::from_utf8_lossy(&profiled.stderr).trim()
+    );
+    assert!(root.join("profile-fanout-256").exists());
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -4129,6 +4305,7 @@ struct LocalConditionalStore {
     update_lock: tokio::sync::Mutex<()>,
     block_root_put: Arc<AtomicBool>,
     block_slate_write: Arc<AtomicBool>,
+    release_slate_write: Arc<tokio::sync::Notify>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
     ready_path: Option<PathBuf>,
@@ -4203,7 +4380,7 @@ impl ObjectStore for LocalConditionalStore {
             if let Some(path) = &self.ready_path {
                 std::fs::write(path, location.as_ref()).unwrap();
             }
-            std::future::pending::<()>().await;
+            self.release_slate_write.notified().await;
         }
         Ok(result)
     }
