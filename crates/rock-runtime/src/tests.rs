@@ -3468,6 +3468,12 @@ fn linux_cgroup_visible_ancestor_min_at(membership: &str, mountinfo: &str) -> Op
             } else {
                 continue;
             };
+            if relative
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
+            {
+                return None;
+            }
             let filename = if v2 {
                 "memory.max"
             } else {
@@ -3555,6 +3561,20 @@ fn p25_cgroup_limit_probe_uses_mount_and_ancestor_limits() {
             )
         ),
         Some("8388608".to_owned())
+    );
+
+    let outside_v2 = root.join("outside-cgroup");
+    std::fs::create_dir_all(&outside_v2).unwrap();
+    std::fs::write(outside_v2.join("memory.max"), "1\n").unwrap();
+    assert_eq!(
+        linux_cgroup_visible_ancestor_min_at(
+            "0::/slice/../outside-cgroup",
+            &format!(
+                "29 1 0:1 /slice {} rw - cgroup2 cgroup rw",
+                v2_mount.display()
+            )
+        ),
+        None
     );
     std::fs::remove_dir_all(root).unwrap();
 }
