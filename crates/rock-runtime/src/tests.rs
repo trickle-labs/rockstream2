@@ -3832,7 +3832,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             let publication = runtime.wait_for_publication(token);
             tokio::pin!(publication);
             tokio::select! {
-                result = &mut publication => panic!("publication completed before its SlateDB write was blocked: {result:?}"),
+                _ = &mut publication => panic!("publication completed before its SlateDB write was blocked"),
                 _ = wait_for_marker(&root.join("ready")) => {}
             }
             let snapshot = retained_pins.last().unwrap().read().await.unwrap();
