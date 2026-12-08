@@ -6,14 +6,23 @@ use rock_core::decimal::DecimalType;
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema};
 use rock_engine::{Error as EngineError, JoinCountEngine, Limits as EngineLimits};
 use rock_meta::{
-    DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence, InputIdentity,
-    InputTransaction, Outcome, PayloadDigest, Publication, RelationSchema, ResultRecord,
-    ResultSnapshot, Scope, decode_result_record, encode_result_delta, encode_result_snapshot,
-    publication_id, relation_schemas_match, snapshot_key,
+    DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence, GroupStatus,
+    InputIdentity, InputTransaction, Outcome, PayloadDigest, Publication, PublicationGroupId,
+    PublicationGroupRequest, PublicationViewDescriptor, Quarantine, QuarantineCode, RelationSchema,
+    ResultGroupRecord, ResultRecord, ResultSnapshot, Scope, ViewId, decode_result_record,
+    encode_result_record, encode_result_snapshot, input_schema_digest,
+    publication_group_plan_digest, publication_group_schema_digest, publication_id_for_group,
+    snapshot_key_for_group,
 };
 use sha2::{Digest, Sha256};
 use slatedb::{CloseReason, Db, Error as SlateError, ErrorKind, Settings, WriteBatch};
-use std::{cmp::Ordering, fmt::Write as _, mem::size_of, sync::Arc};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write as _,
+    mem::size_of,
+    sync::Arc,
+};
 
 const PLAN_DESCRIPTOR_VERSION: &[u8] = b"rockstream-plan-descriptor-v1\0";
 const RUNTIME_PLAN_DESCRIPTOR_VERSION: &[u8] = b"rockstream-runtime-plan-v1\0";
@@ -45,6 +54,20 @@ pub struct RuntimeStatus {
     pub computed_upper: Epoch,
     pub published_upper: Epoch,
     pub owner_generation: u64,
+    pub quarantine: Option<Quarantine>,
+}
+
+pub struct DurableViewPlan<'plan> {
+    pub group_id: PublicationGroupId,
+    pub view_id: ViewId,
+    pub plan: &'plan Plan,
+    pub engine_limits: EngineLimits,
+}
+
+pub struct ReconstructedView {
+    pub group_id: PublicationGroupId,
+    pub view_id: ViewId,
+    pub plan: Plan,
 }
 
 #[cfg(test)]
@@ -68,6 +91,10 @@ pub enum RuntimeError {
     IncompatiblePlan,
     WrongToken,
     Backpressured,
+    ViewQuarantined {
+        published_upper: Epoch,
+        quarantine: Quarantine,
+    },
     AcceptedButUncomputed(Box<(WriteToken, EngineError)>),
 }
 
@@ -100,25 +127,53 @@ impl From<SlateError> for RuntimeError {
     }
 }
 
-pub struct DurableJoinCount<'plan> {
-    admission: DurableAdmission,
-    db: Arc<Db>,
-    scope: Scope,
-    fence: Fence,
+struct RuntimeView<'plan> {
     sources: (RelationId, RelationId),
-    input_schemas: [RelationSchema; 2],
     engine: JoinCountEngine<'plan>,
-    plan_digest: [u8; 32],
     schema: Schema,
     schema_digest: [u8; 32],
+    engine_limits: EngineLimits,
+}
+
+struct RuntimeGroup<'plan> {
+    db: Arc<Db>,
+    views: BTreeMap<ViewId, RuntimeView<'plan>>,
+    plan_digest: [u8; 32],
+    schema_digest: [u8; 32],
+    plan_revision: u64,
+    schema_revision: u64,
+}
+
+struct PreparedView<'plan> {
+    sources: (RelationId, RelationId),
+    engine: JoinCountEngine<'plan>,
+    plan_digest: [u8; 32],
+    plan_descriptor: Vec<u8>,
+    input_schema_digest: [u8; 32],
+    schema: Schema,
+    schema_digest: [u8; 32],
+    engine_limits: EngineLimits,
+}
+
+pub struct DurableJoinCount<'plan> {
+    admission: DurableAdmission,
+    scope: Scope,
+    fence: Fence,
+    input_schemas: [RelationSchema; 2],
+    views: BTreeMap<PublicationGroupId, RuntimeGroup<'plan>>,
+    default_group: PublicationGroupId,
     limits: RuntimeLimits,
+    max_group_members: usize,
     poisoned: bool,
+    #[cfg(test)]
+    db: Arc<Db>,
     #[cfg(test)]
     last_stage_metrics: StageMetrics,
 }
 
 impl<'plan> DurableJoinCount<'plan> {
     #[allow(clippy::too_many_arguments)]
+    /// Opens one view using the default publication group for this scope.
     pub async fn open(
         store: Arc<dyn ObjectStore>,
         root_path: Path,
@@ -126,8 +181,39 @@ impl<'plan> DurableJoinCount<'plan> {
         fence: Fence,
         durable_limits: DurableLimits,
         limits: RuntimeLimits,
-        mut input_schemas: [RelationSchema; 2],
+        input_schemas: [RelationSchema; 2],
         plan: &'plan Plan,
+    ) -> Result<Self, RuntimeError> {
+        let view = DurableViewPlan {
+            group_id: PublicationGroupId(scope.stream),
+            view_id: ViewId(scope.stream),
+            plan,
+            engine_limits: limits.engine,
+        };
+        Self::open_views(
+            store,
+            root_path,
+            scope,
+            fence,
+            durable_limits,
+            limits,
+            input_schemas,
+            &[view],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Opens bounded publication groups over one accepted-input log and root.
+    pub async fn open_views(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        fence: Fence,
+        durable_limits: DurableLimits,
+        limits: RuntimeLimits,
+        mut input_schemas: [RelationSchema; 2],
+        view_plans: &[DurableViewPlan<'plan>],
     ) -> Result<Self, RuntimeError> {
         if limits.max_snapshot_bytes == 0
             || limits.max_snapshot_bytes > durable_limits.max_segment_bytes
@@ -135,90 +221,231 @@ impl<'plan> DurableJoinCount<'plan> {
             || durable_limits.max_attempts == 0
             || u32::try_from(durable_limits.max_attempts.saturating_sub(1)).is_err()
             || fence.owner_generation == 0
+            || view_plans.is_empty()
+            || durable_limits.max_group_members == 0
+            || view_plans.len()
+                > durable_limits
+                    .max_publication_groups
+                    .checked_mul(durable_limits.max_group_members)
+                    .ok_or(RuntimeError::ResourceLimit)?
         {
             return Err(RuntimeError::ResourceLimit);
         }
         input_schemas.sort_by_key(|schema| schema.relation);
-        let engine = JoinCountEngine::new(plan, limits.engine)?;
-        let sources = engine.sources();
-        let source_schemas = engine.source_schemas();
-        if sources.0 == sources.1
-            || input_schemas[0].relation == input_schemas[1].relation
+        if input_schemas[0].relation == input_schemas[1].relation
             || input_schemas.iter().any(|input| input.version == 0)
-            || !input_schemas.iter().any(|input| {
-                input.relation == source_schemas.0.0 && input.image == *source_schemas.0.1
-            })
-            || !input_schemas.iter().any(|input| {
-                input.relation == source_schemas.1.0 && input.image == *source_schemas.1.1
-            })
         {
             return Err(RuntimeError::IncompatiblePlan);
         }
-        let plan_descriptor =
-            plan_descriptor(plan, &input_schemas, limits.max_plan_descriptor_bytes)?;
-        let plan_digest = plan_digest(plan, limits.max_plan_descriptor_bytes)?;
-        let slate_path = slate_db_path(scope, &root_path);
-        let (mut admission, accepted) = DurableAdmission::open_with_replay(
+        let input_schema_digest =
+            input_schema_digest(&input_schemas, limits.max_plan_descriptor_bytes)?;
+
+        let mut prepared: BTreeMap<PublicationGroupId, BTreeMap<ViewId, PreparedView<'plan>>> =
+            BTreeMap::new();
+        let mut view_ids = BTreeSet::new();
+        let mut descriptor_bytes = 0usize;
+        for config in view_plans {
+            if !view_ids.insert(config.view_id) {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+            let engine = JoinCountEngine::new(config.plan, config.engine_limits)?;
+            let sources = engine.sources();
+            let source_schemas = engine.source_schemas();
+            if sources.0 == sources.1
+                || !input_schemas.iter().any(|input| {
+                    input.relation == source_schemas.0.0 && input.image == *source_schemas.0.1
+                })
+                || !input_schemas.iter().any(|input| {
+                    input.relation == source_schemas.1.0 && input.image == *source_schemas.1.1
+                })
+            {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+            let plan_digest = plan_digest(config.plan, limits.max_plan_descriptor_bytes)?;
+            let plan_descriptor = plan_descriptor(
+                config.plan,
+                &input_schemas,
+                limits.max_plan_descriptor_bytes,
+            )?;
+            descriptor_bytes = descriptor_bytes
+                .checked_add(plan_descriptor.len())
+                .filter(|bytes| *bytes <= durable_limits.max_manifest_bytes)
+                .ok_or(RuntimeError::ResourceLimit)?;
+            let schema = config.plan.schema().clone();
+            let empty = encode_result_snapshot(&schema, &[], limits.max_snapshot_bytes)?;
+            let schema_digest = Sha256::digest(empty).into();
+            let view = PreparedView {
+                sources,
+                engine,
+                plan_digest,
+                plan_descriptor,
+                input_schema_digest,
+                schema,
+                schema_digest,
+                engine_limits: config.engine_limits,
+            };
+            let group = prepared.entry(config.group_id).or_default();
+            if group.insert(config.view_id, view).is_some() {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+        }
+        let default_group = PublicationGroupId(scope.stream);
+        if prepared
+            .get(&default_group)
+            .is_none_or(|members| members.len() != 1)
+        {
+            return Err(RuntimeError::IncompatiblePlan);
+        }
+        if prepared.len() > durable_limits.max_publication_groups
+            || prepared
+                .values()
+                .any(|members| members.len() > durable_limits.max_group_members)
+        {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        let mut descriptors = Vec::new();
+        descriptors
+            .try_reserve_exact(prepared.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        for (&group_id, members) in &mut prepared {
+            let mut member_descriptors = Vec::new();
+            member_descriptors
+                .try_reserve_exact(members.len())
+                .map_err(|_| RuntimeError::ResourceLimit)?;
+            for (&view_id, view) in members {
+                member_descriptors.push(PublicationViewDescriptor {
+                    view_id,
+                    plan_revision: 1,
+                    plan_digest: view.plan_digest,
+                    schema_revision: 1,
+                    schema_digest: view.schema_digest,
+                    input_schema_digest: view.input_schema_digest,
+                    plan_descriptor: std::mem::take(&mut view.plan_descriptor),
+                });
+            }
+            descriptors.push(PublicationGroupRequest {
+                group_id,
+                members: member_descriptors,
+            });
+        }
+        let (mut admission, accepted) = DurableAdmission::open_with_replay_and_groups(
             store.clone(),
-            root_path,
+            root_path.clone(),
             scope,
             fence,
             durable_limits,
-            Some(&input_schemas),
+            &descriptors,
         )
         .await
         .map_err(|error| match error {
             DurableError::IncompatiblePlan => RuntimeError::IncompatiblePlan,
             error => RuntimeError::Metadata(Box::new(error)),
         })?;
+
+        let default_descriptor = descriptors
+            .iter()
+            .find(|request| request.group_id == default_group)
+            .and_then(|request| request.members.first())
+            .ok_or(RuntimeError::Corrupt)?;
         admission
             .bind_plan_descriptor(
-                plan_descriptor,
+                default_descriptor.plan_descriptor.clone(),
                 limits.max_plan_descriptor_bytes,
-                1,
-                plan_digest,
+                default_descriptor.plan_revision,
+                default_descriptor.plan_digest,
             )
             .await
             .map_err(|error| match error {
                 DurableError::IncompatiblePlan => RuntimeError::IncompatiblePlan,
                 error => RuntimeError::Metadata(Box::new(error)),
             })?;
-        let (db, slate_epoch) = open_fenced_db(
-            slate_path,
-            store,
-            admission.slate_epoch(),
-            durable_limits.max_attempts,
-            limits.max_snapshot_bytes,
-        )
-        .await?;
-        admission
-            .record_slate_epoch(fence.owner_generation, slate_epoch)
-            .await?;
 
-        let schema = plan.schema().clone();
-        let empty = encode_result_snapshot(&schema, &[], limits.max_snapshot_bytes)?;
-        let schema_digest: [u8; 32] = Sha256::digest(empty).into();
+        let mut views = BTreeMap::new();
+        for (group_id, members) in prepared {
+            let member_descriptors = descriptors
+                .iter()
+                .find(|request| request.group_id == group_id)
+                .map(|request| request.members.as_slice())
+                .ok_or(RuntimeError::Corrupt)?;
+            admission
+                .register_publication_group(group_id, fence.owner_generation, member_descriptors)
+                .await?;
+            let plan_digest = publication_group_plan_digest(member_descriptors);
+            let schema_digest = publication_group_schema_digest(member_descriptors);
+            let plan_revision = member_descriptors
+                .iter()
+                .map(|member| member.plan_revision)
+                .max()
+                .ok_or(RuntimeError::Corrupt)?;
+            let schema_revision = member_descriptors
+                .iter()
+                .map(|member| member.schema_revision)
+                .max()
+                .ok_or(RuntimeError::Corrupt)?;
+            let view_scope = group_scope(scope, group_id);
+            let path = slate_db_path(view_scope, &root_path);
+            let (db, slate_epoch) = open_fenced_db(
+                path,
+                store.clone(),
+                admission.group_slate_epoch(group_id)?,
+                durable_limits.max_attempts,
+                limits.max_snapshot_bytes,
+            )
+            .await?;
+            admission
+                .record_group_slate_epoch(group_id, fence.owner_generation, slate_epoch)
+                .await?;
+            let mut runtime_members = BTreeMap::new();
+            for (view_id, prepared) in members {
+                runtime_members.insert(
+                    view_id,
+                    RuntimeView {
+                        sources: prepared.sources,
+                        engine: prepared.engine,
+                        schema: prepared.schema,
+                        schema_digest: prepared.schema_digest,
+                        engine_limits: prepared.engine_limits,
+                    },
+                );
+            }
+            let group = RuntimeGroup {
+                db: Arc::new(db),
+                views: runtime_members,
+                plan_digest,
+                schema_digest,
+                plan_revision,
+                schema_revision,
+            };
+            if views.insert(group_id, group).is_some() {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+        }
+        #[cfg(test)]
+        let default_db = views
+            .get(&default_group)
+            .ok_or(RuntimeError::Corrupt)?
+            .db
+            .clone();
         let mut runtime = Self {
             admission,
-            db: Arc::new(db),
             scope,
             fence,
-            sources,
             input_schemas,
-            engine,
-            plan_digest,
-            schema,
-            schema_digest,
+            views,
+            default_group,
             limits,
+            max_group_members: durable_limits.max_group_members,
             poisoned: false,
+            #[cfg(test)]
+            db: default_db,
             #[cfg(test)]
             last_stage_metrics: StageMetrics::default(),
         };
-        runtime.recover(accepted).await?;
+        runtime.recover(&accepted).await?;
         Ok(runtime)
     }
 
-    /// Rebuild the validated plan and input catalog from durable metadata without claiming ownership.
+    /// Rebuild the default view's validated plan and input catalog without claiming ownership.
     pub async fn reconstruct_plan(
         store: Arc<dyn ObjectStore>,
         root_path: Path,
@@ -226,63 +453,208 @@ impl<'plan> DurableJoinCount<'plan> {
         durable_limits: DurableLimits,
         limits: RuntimeLimits,
     ) -> Result<(Plan, [RelationSchema; 2]), RuntimeError> {
-        if limits.max_plan_descriptor_bytes == 0 {
-            return Err(RuntimeError::ResourceLimit);
-        }
-        let descriptor =
-            DurableAdmission::read_plan_descriptor(store, root_path, scope, durable_limits)
-                .await?
-                .ok_or(RuntimeError::IncompatiblePlan)?;
-        let (plan, catalog) =
-            decode_plan_descriptor(&descriptor, limits.max_plan_descriptor_bytes)?;
-        let engine = JoinCountEngine::new(&plan, limits.engine)?;
-        let source_schemas = engine.source_schemas();
-        let mut input_schemas = Vec::new();
-        input_schemas
-            .try_reserve_exact(2)
-            .map_err(|_| RuntimeError::ResourceLimit)?;
-        for entry in catalog {
-            let image = if entry.relation == source_schemas.0.0 {
-                source_schemas.0.1
-            } else if entry.relation == source_schemas.1.0 {
-                source_schemas.1.1
-            } else {
-                return Err(RuntimeError::IncompatiblePlan);
-            };
-            input_schemas.push(RelationSchema {
-                relation: entry.relation,
-                version: entry.version,
-                key: entry.key,
-                image: image.clone(),
-            });
-        }
-        input_schemas.sort_by_key(|schema| schema.relation);
-        let input_schemas: [RelationSchema; 2] = input_schemas
-            .try_into()
-            .map_err(|_| RuntimeError::IncompatiblePlan)?;
-        if engine.sources().0 == engine.sources().1
-            || input_schemas[0].relation == input_schemas[1].relation
-            || input_schemas.iter().any(|input| input.version == 0)
-            || !input_schemas.iter().any(|input| {
-                input.relation == source_schemas.0.0 && input.image == *source_schemas.0.1
-            })
-            || !input_schemas.iter().any(|input| {
-                input.relation == source_schemas.1.0 && input.image == *source_schemas.1.1
-            })
-        {
+        let (views, input_schemas) =
+            Self::reconstruct_views(store, root_path, scope, durable_limits, limits).await?;
+        let mut default = views
+            .into_iter()
+            .filter(|view| view.group_id == PublicationGroupId(scope.stream));
+        let plan = default.next().ok_or(RuntimeError::IncompatiblePlan)?.plan;
+        if default.next().is_some() {
             return Err(RuntimeError::IncompatiblePlan);
         }
-        drop(engine);
         Ok((plan, input_schemas))
     }
 
-    pub fn status(&self) -> RuntimeStatus {
-        RuntimeStatus {
-            accepted_upper: self.admission.input_head(),
-            computed_upper: self.engine.epoch(),
-            published_upper: self.admission.published_upper().unwrap_or(Epoch(0)),
-            owner_generation: self.fence.owner_generation,
+    /// Rebuild all persisted publication-group plans and their shared input catalog without fencing.
+    pub async fn reconstruct_views(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        durable_limits: DurableLimits,
+        limits: RuntimeLimits,
+    ) -> Result<(Vec<ReconstructedView>, [RelationSchema; 2]), RuntimeError> {
+        let descriptors =
+            DurableAdmission::read_group_plan_descriptors(store, root_path, scope, durable_limits)
+                .await?;
+        if descriptors.len() > durable_limits.max_publication_groups {
+            return Err(RuntimeError::ResourceLimit);
         }
+        let descriptor_bytes = descriptors.iter().try_fold(0usize, |total, group| {
+            group.members.values().try_fold(total, |total, member| {
+                total.checked_add(member.plan_descriptor.as_ref().map_or(0, Vec::len))
+            })
+        });
+        if descriptor_bytes
+            .filter(|bytes| *bytes <= durable_limits.max_manifest_bytes)
+            .is_none()
+        {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        let total_members = descriptors
+            .iter()
+            .try_fold(0usize, |count, group| {
+                count.checked_add(group.members.len())
+            })
+            .ok_or(RuntimeError::ResourceLimit)?;
+        if total_members
+            > durable_limits
+                .max_publication_groups
+                .checked_mul(durable_limits.max_group_members)
+                .ok_or(RuntimeError::ResourceLimit)?
+        {
+            return Err(RuntimeError::ResourceLimit);
+        }
+        let mut views = Vec::new();
+        views
+            .try_reserve_exact(total_members)
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        let mut input_schemas: Option<[RelationSchema; 2]> = None;
+        let mut view_ids = BTreeSet::new();
+        for descriptor in descriptors {
+            if descriptor.members.is_empty()
+                || descriptor.members.len() > durable_limits.max_group_members
+            {
+                return Err(RuntimeError::ResourceLimit);
+            }
+            if descriptor.group_id == PublicationGroupId(scope.stream)
+                && descriptor.members.len() != 1
+            {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+            let mut group_input_schemas: Option<[RelationSchema; 2]> = None;
+            for (&view_id, member) in &descriptor.members {
+                if member.view_id != view_id || !view_ids.insert(view_id) {
+                    return Err(RuntimeError::IncompatiblePlan);
+                }
+                let _plan_revision = member
+                    .plan_revision
+                    .filter(|revision| *revision == 1)
+                    .ok_or(RuntimeError::IncompatiblePlan)?;
+                let _schema_revision = member
+                    .schema_revision
+                    .filter(|revision| *revision == 1)
+                    .ok_or(RuntimeError::IncompatiblePlan)?;
+                let bytes = member
+                    .plan_descriptor
+                    .as_deref()
+                    .ok_or(RuntimeError::IncompatiblePlan)?;
+                let (plan, catalog) =
+                    decode_plan_descriptor(bytes, limits.max_plan_descriptor_bytes)?;
+                let engine = JoinCountEngine::new(&plan, limits.engine)?;
+                let source_schemas = engine.source_schemas();
+                if engine.sources().0 == engine.sources().1 {
+                    return Err(RuntimeError::IncompatiblePlan);
+                }
+                let mut reconstructed = Vec::new();
+                reconstructed
+                    .try_reserve_exact(2)
+                    .map_err(|_| RuntimeError::ResourceLimit)?;
+                for entry in catalog {
+                    let image = if entry.relation == source_schemas.0.0 {
+                        source_schemas.0.1
+                    } else if entry.relation == source_schemas.1.0 {
+                        source_schemas.1.1
+                    } else {
+                        return Err(RuntimeError::IncompatiblePlan);
+                    };
+                    reconstructed.push(RelationSchema {
+                        relation: entry.relation,
+                        version: entry.version,
+                        key: entry.key,
+                        image: image.clone(),
+                    });
+                }
+                reconstructed.sort_by_key(|schema| schema.relation);
+                let reconstructed: [RelationSchema; 2] = reconstructed
+                    .try_into()
+                    .map_err(|_| RuntimeError::IncompatiblePlan)?;
+                let schema_binding =
+                    input_schema_digest(&reconstructed, limits.max_plan_descriptor_bytes)?;
+                let computed_plan_digest = plan_digest(&plan, limits.max_plan_descriptor_bytes)?;
+                if member
+                    .input_schema_digest
+                    .is_some_and(|expected| expected != schema_binding)
+                    || member
+                        .plan_digest
+                        .is_some_and(|expected| expected != computed_plan_digest)
+                {
+                    return Err(RuntimeError::IncompatiblePlan);
+                }
+                let empty = encode_result_snapshot(plan.schema(), &[], limits.max_snapshot_bytes)?;
+                let computed_schema_digest: [u8; 32] = Sha256::digest(empty).into();
+                if member
+                    .schema_digest
+                    .is_some_and(|expected| expected != computed_schema_digest)
+                {
+                    return Err(RuntimeError::IncompatiblePlan);
+                }
+                if group_input_schemas
+                    .as_ref()
+                    .is_some_and(|expected| !relation_schemas_match(&reconstructed, expected))
+                {
+                    return Err(RuntimeError::IncompatiblePlan);
+                }
+                group_input_schemas.get_or_insert(reconstructed);
+                views.push(ReconstructedView {
+                    group_id: descriptor.group_id,
+                    view_id,
+                    plan,
+                });
+            }
+            let group_schema = group_input_schemas.ok_or(RuntimeError::Corrupt)?;
+            if input_schemas
+                .as_ref()
+                .is_some_and(|expected| !relation_schemas_match(&group_schema, expected))
+            {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+            input_schemas.get_or_insert(group_schema);
+        }
+        if !views
+            .iter()
+            .any(|view| view.group_id == PublicationGroupId(scope.stream))
+        {
+            return Err(RuntimeError::IncompatiblePlan);
+        }
+        Ok((views, input_schemas.ok_or(RuntimeError::IncompatiblePlan)?))
+    }
+
+    pub fn status(&self) -> RuntimeStatus {
+        self.status_for(self.default_group)
+            .expect("default publication group is registered")
+    }
+
+    pub fn status_for(&self, group_id: PublicationGroupId) -> Result<RuntimeStatus, RuntimeError> {
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let computed_upper = group
+            .views
+            .values()
+            .map(|view| view.engine.epoch())
+            .min()
+            .ok_or(RuntimeError::Corrupt)?;
+        let quarantine = match self.admission.group_status(group_id) {
+            Some(GroupStatus::Active) => None,
+            Some(GroupStatus::Quarantined(quarantine)) => Some(quarantine),
+            None => return Err(RuntimeError::Corrupt),
+        };
+        let published_upper = self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0));
+        Ok(RuntimeStatus {
+            accepted_upper: self.admission.input_head(),
+            computed_upper: if quarantine.is_some() {
+                published_upper
+            } else {
+                computed_upper
+            },
+            published_upper,
+            owner_generation: self.fence.owner_generation,
+            quarantine,
+        })
     }
 
     pub async fn register_generation(
@@ -298,32 +670,98 @@ impl<'plan> DurableJoinCount<'plan> {
     }
 
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, RuntimeError> {
-        self.engine.current_results().map_err(Into::into)
+        self.current_results_for(self.default_group)
+    }
+
+    pub fn current_results_for(
+        &self,
+        group_id: PublicationGroupId,
+    ) -> Result<Vec<(Row, i64)>, RuntimeError> {
+        let view_id = self.singleton_view_id(group_id)?;
+        self.current_results_for_view(group_id, view_id)
+    }
+
+    pub fn current_results_for_view(
+        &self,
+        group_id: PublicationGroupId,
+        view_id: ViewId,
+    ) -> Result<Vec<(Row, i64)>, RuntimeError> {
+        self.ensure_healthy()?;
+        self.ensure_group_active(group_id)?;
+        self.views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?
+            .views
+            .get(&view_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?
+            .engine
+            .current_results()
+            .map_err(Into::into)
     }
 
     pub fn last_apply_work(&self) -> usize {
-        self.engine.last_work()
+        self.views
+            .get(&self.default_group)
+            .expect("default publication group is registered")
+            .views
+            .values()
+            .next()
+            .expect("default view is registered")
+            .engine
+            .last_work()
     }
 
-    /// Persist the input first, then evaluate it exactly once in this process.
-    /// The returned token exists even if evaluation subsequently needs recovery.
+    /// Persist the input once, then apply it to every active publication group.
     pub async fn accept(&mut self, input: InputTransaction) -> Result<AcceptResult, RuntimeError> {
         self.ensure_healthy()?;
-        let status = self.status();
-        if status.computed_upper != status.published_upper
-            || status.accepted_upper != status.computed_upper
-        {
-            return Err(RuntimeError::Backpressured);
-        }
         if let Some(receipt) = self.admission.check_replay(&input)? {
             return self.accept_replay(receipt);
         }
-        let (left, right) = source_changes(
-            &input,
-            &self.input_schemas,
-            self.sources,
-            self.limits.engine.input_rows,
-        )?;
+        validate_input_domain(&input, &self.input_schemas)?;
+        let mut active = Vec::new();
+        active
+            .try_reserve_exact(self.views.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        for &group_id in self.views.keys() {
+            if matches!(
+                self.admission.group_status(group_id),
+                Some(GroupStatus::Active)
+            ) {
+                active.push(group_id);
+            }
+        }
+        for group_id in &active {
+            let group = self.views.get(group_id).ok_or(RuntimeError::Corrupt)?;
+            let published = self
+                .admission
+                .group_published_upper(*group_id)
+                .unwrap_or(Epoch(0));
+            if group
+                .views
+                .values()
+                .any(|view| view.engine.epoch() != published)
+                || published != self.admission.input_head()
+            {
+                return Err(RuntimeError::Backpressured);
+            }
+        }
+        let mut changes = BTreeMap::new();
+        for group_id in &active {
+            let group = self.views.get(group_id).ok_or(RuntimeError::Corrupt)?;
+            let mut member_changes = BTreeMap::new();
+            for (&view_id, view) in &group.views {
+                member_changes.insert(
+                    view_id,
+                    source_changes(
+                        &input,
+                        &self.input_schemas,
+                        view.sources,
+                        view.engine_limits.input_rows,
+                    ),
+                );
+            }
+            changes.insert(*group_id, member_changes);
+        }
         let DurableInputReceipt {
             identity,
             digest,
@@ -344,22 +782,59 @@ impl<'plan> DurableJoinCount<'plan> {
             position,
             digest,
         };
-        if position < self.engine.epoch() {
-            return Ok(AcceptResult::Accepted(token));
-        }
-        if position > self.engine.epoch() {
-            self.poisoned = true;
-            return Err(RuntimeError::AcceptedButUncomputed(Box::new((
-                token,
-                EngineError::WrongEpoch,
-            ))));
-        }
-        if let Err(error) = self.engine.apply(position, &left, &right) {
-            self.poisoned = true;
-            return Err(RuntimeError::AcceptedButUncomputed(Box::new((
-                token,
-                error.clone(),
-            ))));
+        for group_id in active {
+            let member_changes = changes.remove(&group_id).ok_or(RuntimeError::Corrupt)?;
+            let mut failed = None;
+            {
+                let group = self.views.get_mut(&group_id).ok_or(RuntimeError::Corrupt)?;
+                for (&view_id, view) in &mut group.views {
+                    let result = match member_changes.get(&view_id).ok_or(RuntimeError::Corrupt)? {
+                        Err(error) => Err(error.clone()),
+                        Ok((left, right)) => view.engine.apply(position, left, right).map(|_| ()),
+                    };
+                    if let Err(error) = result {
+                        failed = Some(error);
+                        break;
+                    }
+                }
+            }
+            if let Some(error) = failed {
+                let Some(code) = quarantine_code(&error) else {
+                    self.poisoned = true;
+                    return Err(RuntimeError::AcceptedButUncomputed(Box::new((
+                        token, error,
+                    ))));
+                };
+                let parent = self
+                    .admission
+                    .group_publications(group_id)
+                    .last()
+                    .map(|publication| publication.id);
+                let plan_revision = self
+                    .views
+                    .get(&group_id)
+                    .ok_or(RuntimeError::Corrupt)?
+                    .plan_revision;
+                if let Err(metadata_error) = self
+                    .admission
+                    .quarantine_group(
+                        group_id,
+                        self.fence.owner_generation,
+                        parent,
+                        plan_revision,
+                        position,
+                        code,
+                        quarantine_digest(&error),
+                    )
+                    .await
+                {
+                    self.poisoned = true;
+                    let _ = metadata_error;
+                    return Err(RuntimeError::AcceptedButUncomputed(Box::new((
+                        token, error,
+                    ))));
+                }
+            }
         }
         Ok(AcceptResult::Accepted(token))
     }
@@ -377,7 +852,7 @@ impl<'plan> DurableJoinCount<'plan> {
             position,
             digest: receipt.digest,
         };
-        if position < self.engine.epoch() {
+        if position < self.admission.input_head() {
             Ok(AcceptResult::Accepted(token))
         } else {
             self.poisoned = true;
@@ -388,150 +863,393 @@ impl<'plan> DurableJoinCount<'plan> {
         }
     }
 
-    /// Make one computed interval visible through the existing admission root.
+    /// Make the default group's computed interval visible through the root.
     pub async fn publish_pending(&mut self) -> Result<Option<Publication>, RuntimeError> {
+        self.publish_group_pending(self.default_group).await
+    }
+
+    pub async fn publish_group_pending(
+        &mut self,
+        group_id: PublicationGroupId,
+    ) -> Result<Option<Publication>, RuntimeError> {
         self.ensure_healthy()?;
-        let status = self.status();
-        if status.computed_upper == status.published_upper {
+        self.ensure_group_active(group_id)?;
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let published = self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0));
+        if group
+            .views
+            .values()
+            .all(|view| view.engine.epoch() == published)
+        {
             return Ok(None);
         }
-        if status.published_upper.checked_next() != Some(status.computed_upper)
-            || status.accepted_upper != status.computed_upper
+        let computed = group
+            .views
+            .values()
+            .map(|view| view.engine.epoch())
+            .min()
+            .ok_or(RuntimeError::Corrupt)?;
+        if published.checked_next() != Some(computed)
+            || group
+                .views
+                .values()
+                .any(|view| view.engine.epoch() != computed)
+            || self.admission.input_head() != computed
         {
             return Err(RuntimeError::Backpressured);
         }
-        self.stage_and_publish(status.computed_upper)
-            .await
-            .map(Some)
+        self.stage_and_publish(group_id, computed).await.map(Some)
     }
 
     pub async fn wait_for_publication(
         &mut self,
         token: WriteToken,
     ) -> Result<PinnedResult, RuntimeError> {
+        self.wait_for_group_publication(self.default_group, token)
+            .await
+    }
+
+    pub async fn wait_for_group_publication(
+        &mut self,
+        group_id: PublicationGroupId,
+        token: WriteToken,
+    ) -> Result<PinnedResult, RuntimeError> {
+        let view_id = self.singleton_view_id(group_id)?;
+        self.wait_for_view_publication(group_id, view_id, token)
+            .await
+    }
+
+    pub async fn wait_for_view_publication(
+        &mut self,
+        group_id: PublicationGroupId,
+        view_id: ViewId,
+        token: WriteToken,
+    ) -> Result<PinnedResult, RuntimeError> {
         self.ensure_healthy()?;
         if token.scope != self.scope {
             return Err(RuntimeError::WrongToken);
         }
+        self.views
+            .get(&group_id)
+            .and_then(|group| group.views.get(&view_id))
+            .ok_or(RuntimeError::IncompatiblePlan)?;
         let requested = token
             .position
             .checked_next()
             .ok_or(RuntimeError::ResourceLimit)?;
-        if self.status().published_upper < requested {
-            self.publish_pending().await?;
+        let published = self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0));
+        if published >= requested {
+            return self.pin_view_cut(group_id, view_id, requested);
         }
-        if self.status().published_upper < requested {
+        if let Some(GroupStatus::Quarantined(quarantine)) = self.admission.group_status(group_id) {
+            return Err(RuntimeError::ViewQuarantined {
+                published_upper: published,
+                quarantine,
+            });
+        }
+        if self.status_for(group_id)?.computed_upper < requested {
             return Err(RuntimeError::Backpressured);
         }
-        self.pin_cut(requested)
+        self.publish_group_pending(group_id).await?;
+        if self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0))
+            < requested
+        {
+            return Err(RuntimeError::Backpressured);
+        }
+        self.pin_view_cut(group_id, view_id, requested)
     }
 
-    /// Pin one exact root-selected interval boundary in this process.
+    /// Pin one exact published interval boundary in the default group.
     pub fn pin_cut(&self, upper: Epoch) -> Result<PinnedResult, RuntimeError> {
+        self.pin_group_cut(self.default_group, upper)
+    }
+
+    pub fn pin_group_cut(
+        &self,
+        group_id: PublicationGroupId,
+        upper: Epoch,
+    ) -> Result<PinnedResult, RuntimeError> {
+        let view_id = self.singleton_view_id(group_id)?;
+        self.pin_view_cut(group_id, view_id, upper)
+    }
+
+    pub fn pin_view_cut(
+        &self,
+        group_id: PublicationGroupId,
+        view_id: ViewId,
+        upper: Epoch,
+    ) -> Result<PinnedResult, RuntimeError> {
         self.ensure_healthy()?;
-        let publications = self.admission.publications();
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let view = group
+            .views
+            .get(&view_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let publications = self.admission.group_publications(group_id);
         let (index, publication) = publications
             .iter()
             .enumerate()
             .find(|(_, publication)| publication.upper == upper)
             .ok_or(RuntimeError::WrongToken)?;
-        self.check_publication_identity(publication)?;
+        self.check_publication_identity(group_id, publication)?;
+        let publication_count = index.checked_add(1).ok_or(RuntimeError::ResourceLimit)?;
+        let mut pinned_publications = Vec::new();
+        pinned_publications
+            .try_reserve_exact(publication_count)
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        pinned_publications.extend(publications[..=index].iter().cloned());
+        let mut member_ids = Vec::new();
+        member_ids
+            .try_reserve_exact(group.views.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        member_ids.extend(group.views.keys().copied());
         Ok(PinnedResult {
-            db: self.db.clone(),
+            db: group.db.clone(),
             publication: publication.clone(),
-            publications: publications[..=index].to_vec(),
-            plan_digest: self.plan_digest,
-            schema_digest: self.schema_digest,
+            publications: pinned_publications,
+            view_id,
+            member_ids,
+            group_plan_digest: group.plan_digest,
+            view_schema_digest: view.schema_digest,
             max_record_bytes: self.limits.max_snapshot_bytes,
-            max_state_bytes: self.limits.engine.bytes,
-            max_rows: self.limits.engine.output_rows,
+            max_group_members: self.max_group_members,
+            max_state_bytes: view.engine_limits.bytes,
+            max_rows: view.engine_limits.output_rows,
         })
     }
 
-    async fn recover(
+    fn singleton_view_id(&self, group_id: PublicationGroupId) -> Result<ViewId, RuntimeError> {
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        if group.views.len() != 1 {
+            return Err(RuntimeError::IncompatiblePlan);
+        }
+        group
+            .views
+            .keys()
+            .next()
+            .copied()
+            .ok_or(RuntimeError::Corrupt)
+    }
+
+    async fn recover(&mut self, accepted: &[rock_meta::AcceptedInput]) -> Result<(), RuntimeError> {
+        let mut groups = Vec::new();
+        groups
+            .try_reserve_exact(self.views.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        groups.extend(self.views.keys().copied());
+        for group_id in groups {
+            self.recover_group(group_id, accepted).await?;
+        }
+        Ok(())
+    }
+
+    async fn recover_group(
         &mut self,
-        accepted: Vec<rock_meta::AcceptedInput>,
+        group_id: PublicationGroupId,
+        accepted: &[rock_meta::AcceptedInput],
     ) -> Result<(), RuntimeError> {
-        if self.admission.publications().is_empty() {
-            self.stage_and_publish(Epoch(0)).await?;
+        let status = self
+            .admission
+            .group_status(group_id)
+            .ok_or(RuntimeError::Corrupt)?;
+        let persisted_quarantine = match status {
+            GroupStatus::Active => None,
+            GroupStatus::Quarantined(quarantine) => Some(quarantine),
+        };
+        if persisted_quarantine.is_some_and(|quarantine| {
+            quarantine.replay_state == rock_meta::ReplayState::BackfillRequired
+        }) {
+            let published = self
+                .admission
+                .group_published_upper(group_id)
+                .ok_or(RuntimeError::Corrupt)?;
+            let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
+            for view_id in group.views.keys().copied() {
+                self.pin_view_cut(group_id, view_id, published)?
+                    .read()
+                    .await?;
+            }
+            let quarantine = persisted_quarantine.ok_or(RuntimeError::Corrupt)?;
+            return if quarantine.failed_epoch >= published
+                && quarantine.failed_epoch < self.admission.input_head()
+            {
+                Ok(())
+            } else {
+                Err(RuntimeError::Corrupt)
+            };
+        }
+        if self.admission.group_publications(group_id).is_empty() {
+            if persisted_quarantine.is_some() {
+                return Err(RuntimeError::Corrupt);
+            }
+            self.stage_and_publish(group_id, Epoch(0)).await?;
         } else {
             let genesis = self
                 .admission
-                .publications()
+                .group_publications(group_id)
                 .first()
                 .ok_or(RuntimeError::Corrupt)?;
             if genesis.upper != Epoch(0) {
                 return Err(RuntimeError::Corrupt);
             }
-            self.verify_snapshot(genesis).await?;
+            self.verify_snapshot(group_id, genesis).await?;
         }
 
-        for accepted in accepted {
-            if accepted.position != self.engine.epoch() {
+        for accepted_input in accepted {
+            let published = self
+                .admission
+                .group_published_upper(group_id)
+                .unwrap_or(Epoch(0));
+            if persisted_quarantine.is_some() && accepted_input.position >= published {
+                break;
+            }
+            let computed = self
+                .views
+                .get(&group_id)
+                .and_then(|group| group.views.values().map(|view| view.engine.epoch()).min())
+                .ok_or(RuntimeError::Corrupt)?;
+            if accepted_input.position != computed
+                || self.views[&group_id]
+                    .views
+                    .values()
+                    .any(|view| view.engine.epoch() != computed)
+            {
                 return Err(RuntimeError::Corrupt);
             }
-            self.apply_input(accepted.position, &accepted.input)?;
-            let upper = self.engine.epoch();
+            if let Err(error) =
+                self.apply_input(group_id, accepted_input.position, &accepted_input.input)
+            {
+                let Some(code) = quarantine_code(&error) else {
+                    return Err(RuntimeError::Engine(Box::new(error)));
+                };
+                let parent = self
+                    .admission
+                    .group_publications(group_id)
+                    .last()
+                    .map(|publication| publication.id);
+                self.admission
+                    .quarantine_group(
+                        group_id,
+                        self.fence.owner_generation,
+                        parent,
+                        self.views
+                            .get(&group_id)
+                            .ok_or(RuntimeError::Corrupt)?
+                            .plan_revision,
+                        accepted_input.position,
+                        code,
+                        quarantine_digest(&error),
+                    )
+                    .await?;
+                break;
+            }
+            let group = self.views.get(&group_id).ok_or(RuntimeError::Corrupt)?;
+            let upper = group
+                .views
+                .values()
+                .map(|view| view.engine.epoch())
+                .min()
+                .ok_or(RuntimeError::Corrupt)?;
+            if group
+                .views
+                .values()
+                .any(|view| view.engine.epoch() != upper)
+            {
+                return Err(RuntimeError::Corrupt);
+            }
             if let Some(publication) = self
                 .admission
-                .publications()
+                .group_publications(group_id)
                 .iter()
                 .find(|publication| publication.upper == upper)
             {
-                self.verify_snapshot(publication).await?;
+                self.verify_snapshot(group_id, publication).await?;
             } else {
-                self.stage_and_publish(upper).await?;
+                self.stage_and_publish(group_id, upper).await?;
             }
         }
-        if self.admission.input_head() != self.engine.epoch()
-            || self.admission.published_upper() != Some(self.engine.epoch())
-        {
-            return Err(RuntimeError::Corrupt);
+        let published = self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0));
+        match self.admission.group_status(group_id) {
+            Some(GroupStatus::Active)
+                if self.views[&group_id]
+                    .views
+                    .values()
+                    .all(|view| view.engine.epoch() == self.admission.input_head())
+                    && published == self.admission.input_head() =>
+            {
+                Ok(())
+            }
+            Some(GroupStatus::Quarantined(quarantine))
+                if quarantine.failed_epoch >= published
+                    && quarantine.failed_epoch < self.admission.input_head() =>
+            {
+                Ok(())
+            }
+            _ => Err(RuntimeError::Corrupt),
         }
-        Ok(())
     }
 
-    async fn stage_and_publish(&mut self, upper: Epoch) -> Result<Publication, RuntimeError> {
-        let publication = self.stage_snapshot(upper).await?;
+    async fn stage_and_publish(
+        &mut self,
+        group_id: PublicationGroupId,
+        upper: Epoch,
+    ) -> Result<Publication, RuntimeError> {
+        let publication = self.stage_snapshot(group_id, upper).await?;
         self.admission
-            .publish_cut(&self.db, publication.parent, publication)
+            .publish_group_cut(
+                group_id,
+                &self.views[&group_id].db,
+                publication.parent,
+                publication,
+            )
             .await
             .map_err(Into::into)
     }
 
-    async fn stage_snapshot(&mut self, upper: Epoch) -> Result<Publication, RuntimeError> {
+    async fn stage_snapshot(
+        &mut self,
+        group_id: PublicationGroupId,
+        upper: Epoch,
+    ) -> Result<Publication, RuntimeError> {
+        self.ensure_group_active(group_id)?;
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
         #[cfg(test)]
-        let (bytes, materialized_rows, materialized_bytes, allocation) = {
+        let (bytes, metrics) = {
             let mut result: Option<StageSerialization> = None;
             let allocation = allocation_counter::measure(|| {
-                result = Some((|| {
-                    let (rows, materialized_bytes) = canonical_result_delta(
-                        self.engine.output(),
-                        self.limits.engine.output_rows,
-                        self.limits.engine.bytes,
-                    )?;
-                    let materialized_rows = rows.len();
-                    let bytes =
-                        encode_result_delta(&self.schema, &rows, self.limits.max_snapshot_bytes)?;
-                    Ok((bytes, materialized_rows, materialized_bytes))
-                })());
+                result = Some(stage_group_record(
+                    group,
+                    self.limits.max_snapshot_bytes,
+                    self.max_group_members,
+                ));
             });
-            let (bytes, rows, row_bytes) = result.ok_or(RuntimeError::Corrupt)??;
-            (bytes, rows, row_bytes, allocation)
-        };
-        #[cfg(not(test))]
-        let bytes = {
-            let (rows, _) = canonical_result_delta(
-                self.engine.output(),
-                self.limits.engine.output_rows,
-                self.limits.engine.bytes,
-            )?;
-            encode_result_delta(&self.schema, &rows, self.limits.max_snapshot_bytes)?
-        };
-        let snapshot_digest: [u8; 32] = Sha256::digest(&bytes).into();
-        #[cfg(test)]
-        {
-            self.last_stage_metrics = StageMetrics {
+            let (bytes, materialized_rows, materialized_bytes) =
+                result.ok_or(RuntimeError::Corrupt)??;
+            let metrics = StageMetrics {
                 materialized_rows,
                 materialized_bytes,
                 serialized_bytes: bytes.len(),
@@ -539,47 +1257,65 @@ impl<'plan> DurableJoinCount<'plan> {
                 allocated_bytes: allocation.bytes_total,
                 peak_allocation_bytes: allocation.bytes_max,
             };
-        }
+            (bytes, metrics)
+        };
+        #[cfg(not(test))]
+        let bytes = stage_group_record(
+            group,
+            self.limits.max_snapshot_bytes,
+            self.max_group_members,
+        )?
+        .0;
+        let plan_digest = group.plan_digest;
+        let schema_digest = group.schema_digest;
+        let plan_revision = group.plan_revision;
+        let schema_revision = group.schema_revision;
+        let snapshot_digest: [u8; 32] = Sha256::digest(&bytes).into();
         let parent = self
             .admission
-            .publications()
+            .group_publications(group_id)
             .last()
             .map(|publication| publication.id);
         let mut publication = Publication {
-            id: publication_id(
+            id: publication_id_for_group(
                 self.scope,
+                group_id,
                 self.fence.owner_generation,
                 upper,
                 parent,
-                self.plan_digest,
-                self.schema_digest,
+                plan_digest,
+                schema_digest,
                 snapshot_digest,
             ),
             parent,
             upper,
             owner_generation: self.fence.owner_generation,
             staging_owner_generation: self.fence.owner_generation,
-            plan_revision: 1,
-            plan_digest: self.plan_digest,
-            schema_revision: 1,
-            schema_digest: self.schema_digest,
-            snapshot_key: snapshot_key(
+            plan_revision,
+            plan_digest,
+            schema_revision,
+            schema_digest,
+            snapshot_key: snapshot_key_for_group(
                 self.scope,
+                group_id,
                 self.fence.owner_generation,
                 upper,
-                self.plan_digest,
-                self.schema_digest,
+                plan_digest,
+                schema_digest,
                 snapshot_digest,
             ),
             snapshot_bytes: bytes.len(),
             snapshot_digest,
         };
-        let (key, staging_owner_generation) =
-            self.admission.reserve_publication(&publication).await?;
+        let (key, staging_owner_generation) = self
+            .admission
+            .reserve_group_publication(group_id, &publication)
+            .await?;
         publication.snapshot_key = key;
         publication.staging_owner_generation = staging_owner_generation;
-        publication.id = publication_id(
+        publication.id = publication_id_for_group(
             self.scope,
+            group_id,
             publication.owner_generation,
             publication.upper,
             publication.parent,
@@ -587,73 +1323,137 @@ impl<'plan> DurableJoinCount<'plan> {
             publication.schema_digest,
             publication.snapshot_digest,
         );
-        match self.db.get(publication.snapshot_key.as_str()).await? {
+        match self.views[&group_id]
+            .db
+            .get(publication.snapshot_key.as_str())
+            .await?
+        {
             Some(existing) if existing == bytes => {}
             Some(_) => return Err(RuntimeError::Corrupt),
             None => {
                 let mut batch = WriteBatch::new();
                 batch.put(publication.snapshot_key.as_str(), bytes.as_slice());
-                self.db.write(batch).await?.await_durable().await?;
+                self.views[&group_id]
+                    .db
+                    .write(batch)
+                    .await?
+                    .await_durable()
+                    .await?;
             }
+        }
+        #[cfg(test)]
+        if group_id == self.default_group {
+            self.last_stage_metrics = metrics;
         }
         Ok(publication)
     }
 
-    fn result_rows(&self) -> Result<Vec<(Row, i64)>, RuntimeError> {
-        let rows = self.engine.current_results()?;
-        if rows.len() > self.limits.engine.output_rows {
+    fn apply_input(
+        &mut self,
+        group_id: PublicationGroupId,
+        epoch: Epoch,
+        input: &InputTransaction,
+    ) -> Result<(), EngineError> {
+        validate_input_domain(input, &self.input_schemas).map_err(|_| EngineError::WrongSource)?;
+        let group = self
+            .views
+            .get_mut(&group_id)
+            .ok_or(EngineError::WrongEpoch)?;
+        for view in group.views.values_mut() {
+            let (left, right) = source_changes(
+                input,
+                &self.input_schemas,
+                view.sources,
+                view.engine_limits.input_rows,
+            )?;
+            view.engine.apply(epoch, &left, &right).map(|_| ())?;
+        }
+        Ok(())
+    }
+
+    async fn verify_snapshot(
+        &self,
+        group_id: PublicationGroupId,
+        publication: &Publication,
+    ) -> Result<(), RuntimeError> {
+        self.check_publication_identity(group_id, publication)?;
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let record = read_result_record(
+            &group.db,
+            publication,
+            group.plan_digest,
+            self.limits.max_snapshot_bytes,
+            self.max_group_members,
+        )
+        .await?;
+        let mut member_ids = Vec::new();
+        member_ids
+            .try_reserve_exact(group.views.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        member_ids.extend(group.views.keys().copied());
+        validate_group_record(&record, &member_ids)?;
+        for (&view_id, view) in &group.views {
+            let member_record = result_record_for_view(&record, &member_ids, view_id)?;
+            let matches = match member_record {
+                ResultRecord::Snapshot(snapshot) => {
+                    snapshot.schema == view.schema
+                        && snapshot.rows == self.result_rows(group_id, view_id)?
+                }
+                ResultRecord::Delta(delta) => {
+                    let (expected_delta, _) = canonical_result_delta(
+                        view.engine.output(),
+                        view.engine_limits.output_rows,
+                        view.engine_limits.bytes,
+                    )?;
+                    delta.schema == view.schema && delta.rows == expected_delta
+                }
+                ResultRecord::Group(_) => return Err(RuntimeError::Corrupt),
+            };
+            if !matches {
+                return Err(RuntimeError::Corrupt);
+            }
+        }
+        Ok(())
+    }
+
+    fn result_rows(
+        &self,
+        group_id: PublicationGroupId,
+        view_id: ViewId,
+    ) -> Result<Vec<(Row, i64)>, RuntimeError> {
+        let view = self
+            .views
+            .get(&group_id)
+            .and_then(|group| group.views.get(&view_id))
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let rows = view.engine.current_results()?;
+        if rows.len() > view.engine_limits.output_rows {
             return Err(RuntimeError::ResourceLimit);
         }
         Ok(rows)
     }
 
-    fn apply_input(&mut self, epoch: Epoch, input: &InputTransaction) -> Result<(), RuntimeError> {
-        let (left, right) = source_changes(
-            input,
-            &self.input_schemas,
-            self.sources,
-            self.limits.engine.input_rows,
-        )?;
-        self.engine.apply(epoch, &left, &right)?;
-        Ok(())
-    }
-
-    async fn verify_snapshot(&self, publication: &Publication) -> Result<(), RuntimeError> {
-        self.check_publication_identity(publication)?;
-        let record = read_result_record(
-            &self.db,
-            publication,
-            self.plan_digest,
-            self.schema_digest,
-            self.limits.max_snapshot_bytes,
-        )
-        .await?;
-        let matches = match record {
-            ResultRecord::Snapshot(snapshot) => {
-                snapshot.schema == self.schema && snapshot.rows == self.result_rows()?
-            }
-            ResultRecord::Delta(delta) => {
-                let (expected_delta, _) = canonical_result_delta(
-                    self.engine.output(),
-                    self.limits.engine.output_rows,
-                    self.limits.engine.bytes,
-                )?;
-                delta.schema == self.schema && delta.rows == expected_delta
-            }
-        };
-        if !matches {
-            return Err(RuntimeError::Corrupt);
-        }
-        Ok(())
-    }
-
-    fn check_publication_identity(&self, publication: &Publication) -> Result<(), RuntimeError> {
-        if publication.plan_digest != self.plan_digest
-            || publication.schema_digest != self.schema_digest
+    fn check_publication_identity(
+        &self,
+        group_id: PublicationGroupId,
+        publication: &Publication,
+    ) -> Result<(), RuntimeError> {
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        if publication.plan_digest != group.plan_digest
+            || publication.schema_digest != group.schema_digest
+            || publication.plan_revision != group.plan_revision
+            || publication.schema_revision != group.schema_revision
             || publication.snapshot_bytes > self.limits.max_snapshot_bytes
             || publication.id
-                != publication_id(
+                != publication_id_for_group(
                     self.scope,
+                    group_id,
                     publication.owner_generation,
                     publication.upper,
                     publication.parent,
@@ -662,8 +1462,9 @@ impl<'plan> DurableJoinCount<'plan> {
                     publication.snapshot_digest,
                 )
             || publication.snapshot_key
-                != snapshot_key(
+                != snapshot_key_for_group(
                     self.scope,
+                    group_id,
                     publication.staging_owner_generation,
                     publication.upper,
                     publication.plan_digest,
@@ -683,6 +1484,113 @@ impl<'plan> DurableJoinCount<'plan> {
             Ok(())
         }
     }
+
+    fn ensure_group_active(&self, group_id: PublicationGroupId) -> Result<(), RuntimeError> {
+        let published_upper = self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0));
+        match self.admission.group_status(group_id) {
+            Some(GroupStatus::Active) => Ok(()),
+            Some(GroupStatus::Quarantined(quarantine)) => Err(RuntimeError::ViewQuarantined {
+                published_upper,
+                quarantine,
+            }),
+            None => Err(RuntimeError::IncompatiblePlan),
+        }
+    }
+}
+
+fn group_scope(mut scope: Scope, group_id: PublicationGroupId) -> Scope {
+    scope.stream = group_id.0;
+    scope
+}
+
+fn quarantine_code(error: &EngineError) -> Option<QuarantineCode> {
+    match error {
+        EngineError::Overflow => Some(QuarantineCode::Overflow),
+        EngineError::InvalidMultiplicity
+        | EngineError::RepresentationCollision
+        | EngineError::InvalidRow(_) => Some(QuarantineCode::Evaluation),
+        EngineError::InputLimit
+        | EngineError::StateLimit
+        | EngineError::OutputLimit
+        | EngineError::ByteLimit
+        | EngineError::WorkLimit
+        | EngineError::Allocation => Some(QuarantineCode::ResourceLimit),
+        _ => None,
+    }
+}
+
+fn quarantine_digest(error: &EngineError) -> [u8; 32] {
+    let mut digest = Sha256::new();
+    digest.update(b"rockstream-derived-error-v1\0");
+    let label: &[u8] = match error {
+        EngineError::Overflow => b"overflow".as_slice(),
+        EngineError::InputLimit => b"input-limit",
+        EngineError::StateLimit => b"state-limit",
+        EngineError::OutputLimit => b"output-limit",
+        EngineError::ByteLimit => b"byte-limit",
+        EngineError::WorkLimit => b"work-limit",
+        EngineError::Allocation => b"allocation",
+        EngineError::InvalidMultiplicity
+        | EngineError::RepresentationCollision
+        | EngineError::InvalidRow(_) => b"evaluation",
+        _ => b"non-quarantine-error",
+    };
+    digest.update(label);
+    digest.finalize().into()
+}
+
+fn stage_group_record(
+    group: &RuntimeGroup<'_>,
+    max_bytes: usize,
+    max_group_members: usize,
+) -> Result<(Vec<u8>, usize, usize), RuntimeError> {
+    if group.views.len() > max_group_members {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    let mut members = Vec::new();
+    members
+        .try_reserve_exact(group.views.len())
+        .map_err(|_| RuntimeError::ResourceLimit)?;
+    let mut materialized_rows = 0usize;
+    let mut materialized_bytes = 0usize;
+    for (&view_id, view) in &group.views {
+        let (rows, bytes) = canonical_result_delta(
+            view.engine.output(),
+            view.engine_limits.output_rows,
+            view.engine_limits.bytes,
+        )?;
+        materialized_rows = materialized_rows
+            .checked_add(rows.len())
+            .ok_or(RuntimeError::ResourceLimit)?;
+        materialized_bytes = materialized_bytes
+            .checked_add(bytes)
+            .filter(|bytes| *bytes <= max_bytes)
+            .ok_or(RuntimeError::ResourceLimit)?;
+        members.push((
+            view_id,
+            ResultRecord::Delta(rock_meta::ResultDelta {
+                schema: view.schema.clone(),
+                rows,
+            }),
+        ));
+    }
+    let record = if members.len() == 1 {
+        members.pop().ok_or(RuntimeError::Corrupt)?.1
+    } else {
+        ResultRecord::Group(ResultGroupRecord { members })
+    };
+    let bytes = encode_result_record(&record, max_bytes, max_group_members)?;
+    if materialized_bytes
+        .checked_add(bytes.len())
+        .filter(|staging_bytes| *staging_bytes <= max_bytes)
+        .is_none()
+    {
+        return Err(RuntimeError::ResourceLimit);
+    }
+    Ok((bytes, materialized_rows, materialized_bytes))
 }
 
 fn canonical_result_delta(
@@ -750,12 +1658,77 @@ fn canonical_result_delta(
     Ok((canonical, materialized_bytes))
 }
 
+fn validate_group_record(
+    record: &ResultRecord,
+    expected_members: &[ViewId],
+) -> Result<(), RuntimeError> {
+    match record {
+        ResultRecord::Group(group) => {
+            if group.members.len() != expected_members.len()
+                || group.members.iter().zip(expected_members).any(
+                    |((view_id, member), expected)| {
+                        view_id != expected || matches!(member, ResultRecord::Group(_))
+                    },
+                )
+            {
+                return Err(RuntimeError::Corrupt);
+            }
+        }
+        ResultRecord::Snapshot(_) | ResultRecord::Delta(_) if expected_members.len() == 1 => {}
+        ResultRecord::Snapshot(_) | ResultRecord::Delta(_) => return Err(RuntimeError::Corrupt),
+    }
+    Ok(())
+}
+
+fn result_record_for_view<'a>(
+    record: &'a ResultRecord,
+    expected_members: &[ViewId],
+    view_id: ViewId,
+) -> Result<&'a ResultRecord, RuntimeError> {
+    validate_group_record(record, expected_members)?;
+    match record {
+        ResultRecord::Group(group) => group
+            .members
+            .iter()
+            .find(|(member_id, _)| *member_id == view_id)
+            .map(|(_, member)| member)
+            .ok_or(RuntimeError::IncompatiblePlan),
+        ResultRecord::Snapshot(_) | ResultRecord::Delta(_)
+            if expected_members.first() == Some(&view_id) =>
+        {
+            Ok(record)
+        }
+        _ => Err(RuntimeError::IncompatiblePlan),
+    }
+}
+
+fn take_group_member(
+    record: ResultRecord,
+    expected_members: &[ViewId],
+    view_id: ViewId,
+) -> Result<ResultRecord, RuntimeError> {
+    validate_group_record(&record, expected_members)?;
+    match record {
+        ResultRecord::Group(group) => group
+            .members
+            .into_iter()
+            .find_map(|(member_id, member)| (member_id == view_id).then_some(member))
+            .ok_or(RuntimeError::IncompatiblePlan),
+        record @ (ResultRecord::Snapshot(_) | ResultRecord::Delta(_))
+            if expected_members.first() == Some(&view_id) =>
+        {
+            Ok(record)
+        }
+        _ => Err(RuntimeError::IncompatiblePlan),
+    }
+}
+
 async fn read_result_record(
     db: &Db,
     publication: &Publication,
     plan_digest: [u8; 32],
-    schema_digest: [u8; 32],
     max_bytes: usize,
+    max_group_members: usize,
 ) -> Result<ResultRecord, RuntimeError> {
     if publication.plan_digest != plan_digest {
         return Err(RuntimeError::IncompatiblePlan);
@@ -770,25 +1743,19 @@ async fn read_result_record(
     {
         return Err(RuntimeError::Corrupt);
     }
-    let record = decode_result_record(&bytes, max_bytes)?;
-    let schema = match &record {
-        ResultRecord::Snapshot(snapshot) => &snapshot.schema,
-        ResultRecord::Delta(delta) => &delta.schema,
-    };
-    let empty = encode_result_snapshot(schema, &[], max_bytes)?;
-    if <[u8; 32]>::from(Sha256::digest(empty)) != schema_digest {
-        return Err(RuntimeError::IncompatiblePlan);
-    }
-    Ok(record)
+    decode_result_record(&bytes, max_bytes, max_group_members).map_err(Into::into)
 }
 
 pub struct PinnedResult {
     db: Arc<Db>,
     publication: Publication,
     publications: Vec<Publication>,
-    plan_digest: [u8; 32],
-    schema_digest: [u8; 32],
+    view_id: ViewId,
+    member_ids: Vec<ViewId>,
+    group_plan_digest: [u8; 32],
+    view_schema_digest: [u8; 32],
     max_record_bytes: usize,
+    max_group_members: usize,
     max_state_bytes: usize,
     max_rows: usize,
 }
@@ -813,15 +1780,21 @@ impl PinnedResult {
             let record = read_result_record(
                 &self.db,
                 publication,
-                self.plan_digest,
-                self.schema_digest,
+                self.group_plan_digest,
                 self.max_record_bytes,
+                self.max_group_members,
             )
             .await?;
-            let record_schema = match &record {
+            let member = take_group_member(record, &self.member_ids, self.view_id)?;
+            let record_schema = match &member {
                 ResultRecord::Snapshot(snapshot) => &snapshot.schema,
                 ResultRecord::Delta(delta) => &delta.schema,
+                ResultRecord::Group(_) => return Err(RuntimeError::Corrupt),
             };
+            let empty = encode_result_snapshot(record_schema, &[], self.max_record_bytes)?;
+            if <[u8; 32]>::from(Sha256::digest(empty)) != self.view_schema_digest {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
             if schema
                 .as_ref()
                 .is_some_and(|previous| previous != record_schema)
@@ -829,7 +1802,7 @@ impl PinnedResult {
                 return Err(RuntimeError::IncompatiblePlan);
             }
             schema = Some(record_schema.clone());
-            match record {
+            match member {
                 ResultRecord::Snapshot(snapshot) => {
                     validate_result_state(
                         &snapshot.rows,
@@ -843,6 +1816,7 @@ impl PinnedResult {
                     rows =
                         apply_result_delta(rows, delta.rows, self.max_rows, self.max_state_bytes)?;
                 }
+                ResultRecord::Group(_) => return Err(RuntimeError::Corrupt),
             }
             parent = Some(publication.id);
         }
@@ -1062,14 +2036,36 @@ async fn open_fenced_db(
 
 type WeightedRows = Vec<(Row, i64)>;
 
+fn validate_input_domain(
+    input: &InputTransaction,
+    input_schemas: &[RelationSchema; 2],
+) -> Result<(), RuntimeError> {
+    if input.schemas.as_slice() != input_schemas
+        || input.changes.iter().any(|change| {
+            !input_schemas
+                .iter()
+                .any(|schema| schema.relation == change.key.relation)
+        })
+    {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
+    Ok(())
+}
+
 fn source_changes(
     input: &InputTransaction,
     input_schemas: &[RelationSchema; 2],
     sources: (RelationId, RelationId),
     max_input_rows: usize,
-) -> Result<(WeightedRows, WeightedRows), RuntimeError> {
-    if sources.0 == sources.1 || !relation_schemas_match(&input.schemas, input_schemas) {
-        return Err(RuntimeError::IncompatiblePlan);
+) -> Result<(WeightedRows, WeightedRows), EngineError> {
+    if sources.0 == sources.1
+        || input.schemas.len() != input_schemas.len()
+        || input
+            .schemas
+            .iter()
+            .any(|schema| !input_schemas.contains(schema))
+    {
+        return Err(EngineError::WrongSource);
     }
     let mut left_count = 0usize;
     let mut right_count = 0usize;
@@ -1079,44 +2075,36 @@ fn source_changes(
         } else if change.key.relation == sources.1 {
             &mut right_count
         } else {
-            return Err(RuntimeError::IncompatiblePlan);
+            return Err(EngineError::WrongSource);
         };
         *count = count
             .checked_add(usize::from(change.before.is_some()))
             .and_then(|count| count.checked_add(usize::from(change.after.is_some())))
-            .ok_or(RuntimeError::ResourceLimit)?;
+            .ok_or(EngineError::InputLimit)?;
         if *count > max_input_rows {
-            return Err(RuntimeError::ResourceLimit);
+            return Err(EngineError::InputLimit);
         }
     }
     let mut left = Vec::new();
     let mut right = Vec::new();
     left.try_reserve_exact(left_count)
-        .map_err(|_| RuntimeError::ResourceLimit)?;
+        .map_err(|_| EngineError::Allocation)?;
     right
         .try_reserve_exact(right_count)
-        .map_err(|_| RuntimeError::ResourceLimit)?;
+        .map_err(|_| EngineError::Allocation)?;
     for change in &input.changes {
         let target = if change.key.relation == sources.0 {
             &mut left
         } else if change.key.relation == sources.1 {
             &mut right
         } else {
-            return Err(RuntimeError::IncompatiblePlan);
+            return Err(EngineError::WrongSource);
         };
         if let Some(before) = &change.before {
-            target.push((
-                before
-                    .try_clone()
-                    .map_err(|_| RuntimeError::ResourceLimit)?,
-                -1,
-            ));
+            target.push((before.try_clone().map_err(|_| EngineError::Allocation)?, -1));
         }
         if let Some(after) = &change.after {
-            target.push((
-                after.try_clone().map_err(|_| RuntimeError::ResourceLimit)?,
-                1,
-            ));
+            target.push((after.try_clone().map_err(|_| EngineError::Allocation)?, 1));
         }
     }
     Ok((left, right))
@@ -1138,6 +2126,19 @@ impl std::fmt::Write for PlanHasher {
         self.hasher.update(value.as_bytes());
         Ok(())
     }
+}
+
+fn plan_digest(plan: &Plan, limit: usize) -> Result<[u8; 32], RuntimeError> {
+    let mut writer = PlanHasher {
+        hasher: Sha256::new(),
+        written: 0,
+        limit,
+    };
+    writer
+        .write_str(std::str::from_utf8(PLAN_DESCRIPTOR_VERSION).map_err(|_| RuntimeError::Corrupt)?)
+        .map_err(|_| RuntimeError::ResourceLimit)?;
+    write!(&mut writer, "{plan:#?}").map_err(|_| RuntimeError::ResourceLimit)?;
+    Ok(writer.hasher.finalize().into())
 }
 
 struct PlanDescriptorWriter {
@@ -1167,32 +2168,23 @@ impl PlanDescriptorWriter {
         self.bytes.extend_from_slice(value);
         Ok(())
     }
+
     fn u8(&mut self, value: u8) -> Result<(), RuntimeError> {
         self.raw(&[value])
     }
+
     fn u32(&mut self, value: u32) -> Result<(), RuntimeError> {
         self.raw(&value.to_le_bytes())
     }
+
     fn u64(&mut self, value: u64) -> Result<(), RuntimeError> {
         self.raw(&value.to_le_bytes())
     }
+
     fn string(&mut self, value: &str) -> Result<(), RuntimeError> {
         self.u32(u32::try_from(value.len()).map_err(|_| RuntimeError::ResourceLimit)?)?;
         self.raw(value.as_bytes())
     }
-}
-
-fn plan_digest(plan: &Plan, limit: usize) -> Result<[u8; 32], RuntimeError> {
-    let mut writer = PlanHasher {
-        hasher: Sha256::new(),
-        written: 0,
-        limit,
-    };
-    writer
-        .write_str(std::str::from_utf8(PLAN_DESCRIPTOR_VERSION).map_err(|_| RuntimeError::Corrupt)?)
-        .map_err(|_| RuntimeError::ResourceLimit)?;
-    write!(&mut writer, "{plan:#?}").map_err(|_| RuntimeError::ResourceLimit)?;
-    Ok(writer.hasher.finalize().into())
 }
 
 fn plan_descriptor(
@@ -1353,24 +2345,29 @@ impl<'a> RuntimeDescriptorDecoder<'a> {
         self.position = end;
         Ok(bytes)
     }
+
     fn u8(&mut self) -> Result<u8, RuntimeError> {
         Ok(self.raw(1)?[0])
     }
+
     fn u32(&mut self) -> Result<u32, RuntimeError> {
         Ok(u32::from_le_bytes(
             self.raw(4)?.try_into().expect("fixed length"),
         ))
     }
+
     fn u64(&mut self) -> Result<u64, RuntimeError> {
         Ok(u64::from_le_bytes(
             self.raw(8)?.try_into().expect("fixed length"),
         ))
     }
+
     fn i16(&mut self) -> Result<i16, RuntimeError> {
         Ok(i16::from_le_bytes(
             self.raw(2)?.try_into().expect("fixed length"),
         ))
     }
+
     fn count(&mut self) -> Result<usize, RuntimeError> {
         let count = usize::try_from(self.u32()?).map_err(|_| RuntimeError::ResourceLimit)?;
         if count > 4096 {
@@ -1378,6 +2375,7 @@ impl<'a> RuntimeDescriptorDecoder<'a> {
         }
         Ok(count)
     }
+
     fn string(&mut self) -> Result<String, RuntimeError> {
         let length = usize::try_from(self.u32()?).map_err(|_| RuntimeError::ResourceLimit)?;
         let value =
@@ -1388,6 +2386,7 @@ impl<'a> RuntimeDescriptorDecoder<'a> {
         copy.push_str(value);
         Ok(copy)
     }
+
     fn bool(&mut self) -> Result<bool, RuntimeError> {
         match self.u8()? {
             0 => Ok(false),
@@ -1395,6 +2394,7 @@ impl<'a> RuntimeDescriptorDecoder<'a> {
             _ => Err(RuntimeError::IncompatiblePlan),
         }
     }
+
     fn finish(&self) -> Result<(), RuntimeError> {
         if self.position == self.bytes.len() {
             Ok(())

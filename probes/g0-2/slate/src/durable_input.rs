@@ -5,13 +5,13 @@ use rock_meta::{
     InputIdentity, InputTransaction, Outcome, PkChange, PrimaryKey, RelationSchema, Scope,
     Sequence,
 };
-use slatedb::object_store::{self as os, path::Path, ObjectStore};
+use slatedb::object_store::{self as os, ObjectStore, path::Path};
 use std::{
     error::Error,
     fmt, io,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use tokio::sync::Mutex;
@@ -58,6 +58,9 @@ fn limits() -> DurableLimits {
         max_segment_bytes: 8 * 1024,
         max_input_segments: 8,
         max_attempts: 4,
+        max_publication_groups: 8,
+        max_group_members: 8,
+        max_quarantine_retained_segments: 8,
     }
 }
 
@@ -367,11 +370,7 @@ impl Faults {
             }
             None => false,
         };
-        if matches {
-            site.take()
-        } else {
-            None
-        }
+        if matches { site.take() } else { None }
     }
 }
 
@@ -701,9 +700,11 @@ mod tests {
         ));
         assert_eq!(capped_state.input_head().0, 1);
         assert_eq!(capped_state.revision(), revision);
-        assert!(capped_state
-            .image(&PrimaryKey::new(RELATION, row(1, 2)))
-            .is_none());
+        assert!(
+            capped_state
+                .image(&PrimaryKey::new(RELATION, row(1, 2)))
+                .is_none()
+        );
     }
 
     #[tokio::test]

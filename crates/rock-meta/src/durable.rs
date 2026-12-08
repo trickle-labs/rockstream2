@@ -14,9 +14,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 const FORMAT_VERSION: u16 = 1;
 const MANIFEST_FORMAT_WITH_PUBLICATIONS: u16 = 2;
-const MANIFEST_FORMAT_WITH_PENDING_PUBLICATION: u16 = 3;
+const MANIFEST_FORMAT_WITH_PENDING: u16 = 3;
 const MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR: u16 = 4;
-const MANIFEST_FORMAT_VERSION: u16 = 4;
+const MANIFEST_FORMAT_WITH_GROUPS: u16 = 5;
+const MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING: u16 = 6;
+const MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS: u16 = 7;
+const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS;
 const CHECKSUM_BYTES: usize = 32;
 const ROOT_MAGIC: &[u8; 4] = b"RSRT";
 const MANIFEST_MAGIC: &[u8; 4] = b"RSMF";
@@ -24,6 +27,8 @@ const SEGMENT_MAGIC: &[u8; 4] = b"RSIN";
 const PAYLOAD_MAGIC: &[u8; 4] = b"RSPY";
 const RESULT_MAGIC: &[u8; 4] = b"RSOR";
 const RESULT_DELTA_MAGIC: &[u8; 4] = b"RSDL";
+const RESULT_GROUP_MAGIC: &[u8; 4] = b"RSGR";
+const RESULT_GROUP_FORMAT_VERSION: u16 = 2;
 const SNAPSHOT_KEY_PREFIX: &str = "g2/history";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,6 +115,76 @@ pub struct DurableInputReceipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PublicationId(pub [u8; 32]);
 
+/// Stable catalog identity for one atomically published result group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PublicationGroupId(pub [u8; 16]);
+
+/// Stable identity for one view inside an atomic publication group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ViewId(pub [u8; 16]);
+
+/// Immutable plan and schema binding for one publication-group member.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicationViewDescriptor {
+    pub view_id: ViewId,
+    pub plan_revision: u64,
+    pub plan_digest: [u8; 32],
+    pub schema_revision: u64,
+    pub schema_digest: [u8; 32],
+    pub input_schema_digest: [u8; 32],
+    pub plan_descriptor: Vec<u8>,
+}
+
+/// Recovered descriptor fields can be absent in pre-v6 manifests.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredPublicationViewDescriptor {
+    pub view_id: ViewId,
+    pub plan_revision: Option<u64>,
+    pub plan_digest: Option<[u8; 32]>,
+    pub schema_revision: Option<u64>,
+    pub schema_digest: Option<[u8; 32]>,
+    pub input_schema_digest: Option<[u8; 32]>,
+    pub plan_descriptor: Option<Vec<u8>>,
+}
+
+/// One requested atomic group. Members must be sorted by stable view ID.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicationGroupRequest {
+    pub group_id: PublicationGroupId,
+    pub members: Vec<PublicationViewDescriptor>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuarantineCode {
+    Evaluation,
+    Overflow,
+    ResourceLimit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReplayState {
+    IncrementalRetained,
+    BackfillRequired,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Quarantine {
+    pub failed_epoch: Epoch,
+    /// Configured exclusive head threshold; the hard input cap may require earlier backfill.
+    pub retained_until: Epoch,
+    pub code: QuarantineCode,
+    pub diagnostic_digest: [u8; 32],
+    pub replay_state: ReplayState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PublicationGroupStatus {
+    Active,
+    Quarantined(Quarantine),
+}
+
+pub type GroupStatus = PublicationGroupStatus;
+
 /// Immutable result snapshot selected by the authoritative admission root.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Publication {
@@ -140,9 +215,15 @@ pub struct ResultDelta {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResultGroupRecord {
+    pub members: Vec<(ViewId, ResultRecord)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResultRecord {
     Snapshot(ResultSnapshot),
     Delta(ResultDelta),
+    Group(ResultGroupRecord),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,16 +233,22 @@ pub struct DurableLimits {
     pub max_segment_bytes: usize,
     pub max_input_segments: usize,
     pub max_attempts: usize,
+    pub max_publication_groups: usize,
+    pub max_group_members: usize,
+    /// Maximum accepted-input segments retained from a quarantined failure before backfill.
+    pub max_quarantine_retained_segments: usize,
 }
 
 #[derive(Debug)]
 pub enum DurableError {
     Admission(AdmissionError),
-    ResourceLimit,
     IncompatiblePlan,
+    ResourceLimit,
     WrongScope,
+    UnknownPublicationGroup,
     Fenced,
     Conflict,
+    Quarantined,
     Corrupt,
     OutcomeUnknown,
     Storage(object_store::Error),
@@ -233,6 +320,118 @@ pub fn snapshot_key(
     )
 }
 
+pub const fn default_publication_group(scope: Scope) -> PublicationGroupId {
+    PublicationGroupId(scope.stream)
+}
+
+/// Legacy publications keep their original identity; new groups bind the
+/// group ID into both the publication identity and staged snapshot key.
+pub fn publication_id_for_group(
+    scope: Scope,
+    group: PublicationGroupId,
+    owner_generation: u64,
+    upper: Epoch,
+    parent: Option<PublicationId>,
+    plan: [u8; 32],
+    schema: [u8; 32],
+    snapshot: [u8; 32],
+) -> PublicationId {
+    if group == default_publication_group(scope) {
+        return publication_id(
+            scope,
+            owner_generation,
+            upper,
+            parent,
+            plan,
+            schema,
+            snapshot,
+        );
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"rockstream-group-publication-v1\0");
+    hash_scope(&mut hasher, scope);
+    hasher.update(group.0);
+    hasher.update(owner_generation.to_le_bytes());
+    hasher.update(upper.0.to_le_bytes());
+    if let Some(parent) = parent {
+        hasher.update([1]);
+        hasher.update(parent.0);
+    } else {
+        hasher.update([0]);
+    }
+    hasher.update(plan);
+    hasher.update(schema);
+    hasher.update(snapshot);
+    PublicationId(hasher.finalize().into())
+}
+
+pub fn snapshot_key_for_group(
+    scope: Scope,
+    group: PublicationGroupId,
+    staging_owner_generation: u64,
+    upper: Epoch,
+    plan: [u8; 32],
+    schema: [u8; 32],
+    snapshot: [u8; 32],
+) -> String {
+    if group == default_publication_group(scope) {
+        return snapshot_key(
+            scope,
+            staging_owner_generation,
+            upper,
+            plan,
+            schema,
+            snapshot,
+        );
+    }
+    format!(
+        "{SNAPSHOT_KEY_PREFIX}/{}/{}/{}/{}/{}/{}/{}",
+        hex(&scope_digest(scope)),
+        hex(&group.0),
+        staging_owner_generation,
+        upper.0,
+        hex(&plan),
+        hex(&schema),
+        hex(&snapshot)
+    )
+}
+
+/// Aggregate member plan identity in sorted `view_id` order. A singleton
+/// preserves its historical digest so existing publication heads stay stable.
+pub fn publication_group_plan_digest(members: &[PublicationViewDescriptor]) -> [u8; 32] {
+    if let [member] = members {
+        return member.plan_digest;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"rockstream-publication-group-plan-v1\0");
+    hasher.update((members.len() as u64).to_le_bytes());
+    for member in members {
+        hasher.update(member.view_id.0);
+        hasher.update(member.plan_revision.to_le_bytes());
+        hasher.update(member.plan_digest);
+        hasher.update(member.input_schema_digest);
+        hasher.update(Sha256::digest(&member.plan_descriptor));
+    }
+    hasher.finalize().into()
+}
+
+/// Aggregate member schema identity in sorted `view_id` order. A singleton
+/// preserves its historical digest so existing publication heads stay stable.
+pub fn publication_group_schema_digest(members: &[PublicationViewDescriptor]) -> [u8; 32] {
+    if let [member] = members {
+        return member.schema_digest;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"rockstream-publication-group-schema-v1\0");
+    hasher.update((members.len() as u64).to_le_bytes());
+    for member in members {
+        hasher.update(member.view_id.0);
+        hasher.update(member.schema_revision.to_le_bytes());
+        hasher.update(member.schema_digest);
+    }
+    hasher.finalize().into()
+}
+
 fn hash_scope(hasher: &mut Sha256, scope: Scope) {
     hasher.update(scope.run);
     hasher.update(scope.tenant);
@@ -279,12 +478,32 @@ struct Manifest {
     fence: Fence,
     revision: u64,
     input_head: Epoch,
-    slate_epoch: u64,
     plan_descriptor: Option<Vec<u8>>,
-    pending_publication: Option<Publication>,
     clients: BTreeMap<ClientId, Client>,
     segments: Vec<SegmentRef>,
+    publication_groups: BTreeMap<PublicationGroupId, PublicationGroup>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GroupDescriptor {
+    catalog_revision: u64,
+    members: BTreeMap<ViewId, RecoveredPublicationViewDescriptor>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PublicationGroupPlanDescriptor {
+    pub group_id: PublicationGroupId,
+    pub members: BTreeMap<ViewId, RecoveredPublicationViewDescriptor>,
+}
+
+#[derive(Clone, Debug)]
+struct PublicationGroup {
+    descriptor: Option<GroupDescriptor>,
+    slate_epoch: u64,
+    replay_floor: Option<Epoch>,
+    pending_publication: Option<Publication>,
     publications: Vec<Publication>,
+    status: PublicationGroupStatus,
 }
 
 #[derive(Clone, Debug)]
@@ -306,11 +525,14 @@ pub struct DurableAdmission {
     manifest: Manifest,
     root_version: UpdateVersion,
     admission: Admission,
+    validated_group_bindings:
+        BTreeMap<PublicationGroupId, BTreeMap<ViewId, PublicationViewDescriptor>>,
     poisoned: bool,
 }
 
 impl DurableAdmission {
-    /// Read a plan descriptor without advancing the owner fence or replaying input segments.
+    /// Read the root-bound plan descriptor without advancing its fence or
+    /// replaying accepted input segments.
     pub async fn read_plan_descriptor(
         store: Arc<dyn ObjectStore>,
         root_path: Path,
@@ -318,50 +540,101 @@ impl DurableAdmission {
         limits: DurableLimits,
     ) -> Result<Option<Vec<u8>>, DurableError> {
         validate_limits(limits)?;
-        let root_result = match store.get(&root_path).await {
-            Ok(value) => value,
-            Err(object_store::Error::NotFound { .. }) => return Ok(None),
-            Err(error) => return Err(DurableError::Storage(error)),
+        let Some(manifest) = Self::load_manifest_only(&store, &root_path, scope, limits).await?
+        else {
+            return Ok(None);
         };
-        if usize::try_from(root_result.meta.size).map_or(true, |size| size > root_limit(limits)) {
-            return Err(DurableError::ResourceLimit);
-        }
-        if root_result.meta.e_tag.is_none() && root_result.meta.version.is_none() {
-            return Err(DurableError::Corrupt);
-        }
-        let root_bytes = root_result.bytes().await.map_err(DurableError::Storage)?;
-        let root = decode_root(&root_bytes, root_limit(limits))?;
-        if root.scope != scope
-            || root.manifest_path != manifest_path(&root_path, root.revision, root.manifest_digest)
-        {
-            return Err(if root.scope != scope {
-                DurableError::WrongScope
-            } else {
-                DurableError::Corrupt
-            });
-        }
-        let manifest_path = Path::from(root.manifest_path);
-        let manifest_result = store
-            .get(&manifest_path)
-            .await
-            .map_err(DurableError::Storage)?;
-        if usize::try_from(manifest_result.meta.size)
-            .map_or(true, |size| size > limits.max_manifest_bytes)
-        {
-            return Err(DurableError::ResourceLimit);
-        }
-        let manifest_bytes = manifest_result
-            .bytes()
-            .await
-            .map_err(DurableError::Storage)?;
-        if checksum(&manifest_bytes)? != root.manifest_digest {
-            return Err(DurableError::Corrupt);
-        }
-        let manifest = decode_manifest(&manifest_bytes, limits)?;
-        if manifest.scope != scope || manifest.revision != root.revision {
-            return Err(DurableError::Corrupt);
-        }
         Ok(manifest.plan_descriptor)
+    }
+
+    /// Read every recoverable group's bounded plan descriptor without fencing the owner.
+    pub async fn read_group_plan_descriptors(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        limits: DurableLimits,
+    ) -> Result<Vec<PublicationGroupPlanDescriptor>, DurableError> {
+        validate_limits(limits)?;
+        let Some(manifest) = Self::load_manifest_only(&store, &root_path, scope, limits).await?
+        else {
+            return Ok(Vec::new());
+        };
+        let default_id = default_publication_group(scope);
+        let root_descriptor = manifest.plan_descriptor.as_deref();
+        let mut result = Vec::new();
+        result
+            .try_reserve_exact(manifest.publication_groups.len())
+            .map_err(|_| DurableError::ResourceLimit)?;
+        for (&group_id, group) in &manifest.publication_groups {
+            let mut members = match &group.descriptor {
+                Some(descriptor) => clone_recovered_members(&descriptor.members)?,
+                None => BTreeMap::new(),
+            };
+            if members.is_empty()
+                && group_id == default_id
+                && let Some(publication) = group.publications.last()
+            {
+                members.insert(
+                    ViewId(group_id.0),
+                    recovered_member_from_publication(ViewId(group_id.0), publication),
+                );
+            }
+            if members.is_empty() && group_id == default_id && root_descriptor.is_some() {
+                members.insert(
+                    ViewId(group_id.0),
+                    RecoveredPublicationViewDescriptor {
+                        view_id: ViewId(group_id.0),
+                        plan_revision: None,
+                        plan_digest: None,
+                        schema_revision: None,
+                        schema_digest: None,
+                        input_schema_digest: None,
+                        plan_descriptor: root_descriptor.map(copy_bounded).transpose()?,
+                    },
+                );
+            }
+            if group_id == default_id && members.len() == 1 {
+                let member = members.values_mut().next().ok_or(DurableError::Corrupt)?;
+                if let (Some(root), Some(member_bytes)) =
+                    (root_descriptor, member.plan_descriptor.as_deref())
+                    && root != member_bytes
+                {
+                    return Err(DurableError::IncompatiblePlan);
+                }
+                if member.plan_descriptor.is_none() {
+                    member.plan_descriptor = root_descriptor.map(copy_bounded).transpose()?;
+                }
+            }
+            let has_saved_plan = !members.is_empty()
+                && members.values().all(|member| {
+                    member
+                        .plan_descriptor
+                        .as_ref()
+                        .is_some_and(|bytes| !bytes.is_empty())
+                });
+            if !has_saved_plan {
+                if !group.publications.is_empty() || group.pending_publication.is_some() {
+                    return Err(DurableError::IncompatiblePlan);
+                }
+                continue;
+            }
+            for member in members.values_mut() {
+                let bytes = member
+                    .plan_descriptor
+                    .as_ref()
+                    .ok_or(DurableError::IncompatiblePlan)?;
+                if bytes.len() > limits.max_manifest_bytes {
+                    return Err(DurableError::ResourceLimit);
+                }
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(bytes.len())
+                    .map_err(|_| DurableError::ResourceLimit)?;
+                copy.extend_from_slice(bytes);
+                member.plan_descriptor = Some(copy);
+            }
+            result.push(PublicationGroupPlanDescriptor { group_id, members });
+        }
+        Ok(result)
     }
 
     pub async fn open(
@@ -386,7 +659,46 @@ impl DurableAdmission {
         limits: DurableLimits,
         expected_schemas: Option<&[RelationSchema]>,
     ) -> Result<(Self, Vec<AcceptedInput>), DurableError> {
+        Self::open_with_replay_and_groups_checked(
+            store,
+            root_path,
+            scope,
+            fence,
+            limits,
+            &[],
+            expected_schemas,
+        )
+        .await
+    }
+
+    /// Open the root after validating every requested group descriptor and
+    /// capacity bound against the same manifest that will be fenced. A failed
+    /// validation therefore cannot advance the root owner generation.
+    pub async fn open_with_replay_and_groups(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        fence: Fence,
+        limits: DurableLimits,
+        groups: &[PublicationGroupRequest],
+    ) -> Result<(Self, Vec<AcceptedInput>), DurableError> {
+        Self::open_with_replay_and_groups_checked(
+            store, root_path, scope, fence, limits, groups, None,
+        )
+        .await
+    }
+
+    async fn open_with_replay_and_groups_checked(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        fence: Fence,
+        limits: DurableLimits,
+        groups: &[PublicationGroupRequest],
+        expected_schemas: Option<&[RelationSchema]>,
+    ) -> Result<(Self, Vec<AcceptedInput>), DurableError> {
         validate_limits(limits)?;
+        validate_requested_group_count(groups, limits)?;
         match Self::load(&store, &root_path, scope, limits).await {
             Ok((manifest, root_version, admission, accepted)) => {
                 if fence.owner_generation <= manifest.fence.owner_generation
@@ -395,6 +707,8 @@ impl DurableAdmission {
                     return Err(DurableError::Fenced);
                 }
                 validate_accepted_schemas(&accepted, expected_schemas)?;
+                validate_requested_groups(&manifest, scope, fence, limits, groups, &accepted)?;
+                let validated_group_bindings = requested_group_bindings(groups, limits)?;
                 let mut instance = Self {
                     store,
                     root_path,
@@ -403,6 +717,7 @@ impl DurableAdmission {
                     manifest,
                     root_version,
                     admission,
+                    validated_group_bindings,
                     poisoned: false,
                 };
                 if instance.manifest.fence != fence {
@@ -416,25 +731,16 @@ impl DurableAdmission {
                     root_path,
                     scope,
                     limits,
-                    manifest: Manifest {
-                        scope,
-                        fence,
-                        revision: 0,
-                        input_head: Epoch(0),
-                        slate_epoch: 0,
-                        plan_descriptor: None,
-                        pending_publication: None,
-                        clients: BTreeMap::new(),
-                        segments: Vec::new(),
-                        publications: Vec::new(),
-                    },
+                    manifest: empty_manifest(scope, fence),
                     root_version: UpdateVersion {
                         e_tag: None,
                         version: None,
                     },
                     admission: Admission::new(limits.admission),
+                    validated_group_bindings: requested_group_bindings(groups, limits)?,
                     poisoned: false,
                 };
+                validate_requested_groups(&instance.manifest, scope, fence, limits, groups, &[])?;
                 match instance.create_root().await {
                     Ok(()) => Ok((instance, Vec::new())),
                     Err(DurableError::Storage(object_store::Error::AlreadyExists { .. }))
@@ -446,6 +752,14 @@ impl DurableAdmission {
                         {
                             return Err(DurableError::Fenced);
                         }
+                        validate_requested_groups(
+                            &instance.manifest,
+                            scope,
+                            fence,
+                            limits,
+                            groups,
+                            &accepted,
+                        )?;
                         if instance.manifest.fence != fence {
                             instance.advance_fence(fence).await?;
                         }
@@ -458,6 +772,14 @@ impl DurableAdmission {
                             if fence.owner_generation > instance.manifest.fence.owner_generation
                                 && fence_at_least(fence, instance.manifest.fence)
                             {
+                                validate_requested_groups(
+                                    &instance.manifest,
+                                    scope,
+                                    fence,
+                                    limits,
+                                    groups,
+                                    &accepted,
+                                )?;
                                 if instance.manifest.fence != fence {
                                     instance.advance_fence(fence).await?;
                                 }
@@ -488,11 +810,26 @@ impl DurableAdmission {
         if descriptor.is_empty() || plan_revision == 0 {
             return Err(DurableError::IncompatiblePlan);
         }
-        if self
-            .manifest
+        let default_group = self.group(default_publication_group(self.scope))?;
+        if default_group
+            .descriptor
+            .as_ref()
+            .is_some_and(|descriptor| descriptor.members.len() != 1)
+        {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        if default_group
+            .descriptor
+            .as_ref()
+            .and_then(single_descriptor_plan_bytes)
+            .is_some_and(|persisted| persisted != descriptor.as_slice())
+        {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        if default_group
             .publications
             .iter()
-            .chain(self.manifest.pending_publication.iter())
+            .chain(default_group.pending_publication.iter())
             .any(|publication| {
                 publication.plan_revision != plan_revision || publication.plan_digest != plan_digest
             })
@@ -506,10 +843,16 @@ impl DurableAdmission {
                 Err(DurableError::IncompatiblePlan)
             };
         }
-        if !self.manifest.segments.is_empty() && self.manifest.publications.is_empty() {
+        if !self.manifest.segments.is_empty()
+            && default_group.publications.is_empty()
+            && default_group
+                .descriptor
+                .as_ref()
+                .and_then(single_descriptor_plan_bytes)
+                .is_none()
+        {
             return Err(DurableError::IncompatiblePlan);
         }
-
         let mut next = self.manifest.clone();
         next.plan_descriptor = Some(descriptor);
         self.persist_metadata(next).await
@@ -536,18 +879,189 @@ impl DurableAdmission {
     }
 
     pub fn published_upper(&self) -> Option<Epoch> {
+        self.group_published_upper(default_publication_group(self.scope))
+    }
+
+    pub fn publications(&self) -> &[Publication] {
+        self.group_publications(default_publication_group(self.scope))
+    }
+
+    pub fn slate_epoch(&self) -> u64 {
+        self.group_slate_epoch(default_publication_group(self.scope))
+            .expect("the default publication group is always present")
+    }
+
+    pub fn group_status(&self, id: PublicationGroupId) -> Option<PublicationGroupStatus> {
         self.manifest
+            .publication_groups
+            .get(&id)
+            .map(|group| group.status)
+    }
+
+    pub fn group_replay_floor(
+        &self,
+        id: PublicationGroupId,
+    ) -> Result<Option<Epoch>, DurableError> {
+        self.manifest
+            .publication_groups
+            .get(&id)
+            .map(|group| group.replay_floor)
+            .ok_or(DurableError::UnknownPublicationGroup)
+    }
+
+    pub fn group_publications(&self, id: PublicationGroupId) -> &[Publication] {
+        self.manifest
+            .publication_groups
+            .get(&id)
+            .map_or(&[], |group| group.publications.as_slice())
+    }
+
+    pub fn group_published_upper(&self, id: PublicationGroupId) -> Option<Epoch> {
+        self.manifest
+            .publication_groups
+            .get(&id)?
             .publications
             .last()
             .map(|publication| publication.upper)
     }
 
-    pub fn publications(&self) -> &[Publication] {
-        &self.manifest.publications
+    pub fn group_slate_epoch(&self, id: PublicationGroupId) -> Option<u64> {
+        self.manifest
+            .publication_groups
+            .get(&id)
+            .map(|group| group.slate_epoch)
     }
 
-    pub fn slate_epoch(&self) -> u64 {
-        self.manifest.slate_epoch
+    /// Register the immutable semantic descriptor for a publication group.
+    /// Repeating the same descriptor is safe; a mismatch never mutates state.
+    pub async fn register_publication_group(
+        &mut self,
+        id: PublicationGroupId,
+        owner_generation: u64,
+        members: &[PublicationViewDescriptor],
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        if owner_generation != self.manifest.fence.owner_generation {
+            return Err(DurableError::Fenced);
+        }
+        if !self.manifest.publication_groups.contains_key(&id)
+            && self.manifest.publication_groups.len() >= self.limits.max_publication_groups
+        {
+            return Err(DurableError::ResourceLimit);
+        }
+        let requested_members = requested_member_map(members, self.limits)?;
+        let Some(validated) = self.validated_group_bindings.get(&id) else {
+            return Err(DurableError::Conflict);
+        };
+        if validated != &requested_members {
+            return Err(DurableError::Conflict);
+        }
+        let descriptor = GroupDescriptor {
+            catalog_revision: self.manifest.fence.catalog_revision,
+            members: recovered_members_from_request(members)?,
+        };
+        let default_group = default_publication_group(self.scope);
+        if id == default_group {
+            if members.len() != 1 && self.manifest.plan_descriptor.is_some() {
+                return Err(DurableError::IncompatiblePlan);
+            }
+            if let ([member], Some(root_descriptor)) =
+                (members, self.manifest.plan_descriptor.as_deref())
+                && root_descriptor != member.plan_descriptor.as_slice()
+            {
+                return Err(DurableError::IncompatiblePlan);
+            }
+        }
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            if self.manifest.fence.owner_generation != owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            if self.manifest.fence.catalog_revision != descriptor.catalog_revision {
+                return Err(DurableError::Conflict);
+            }
+            match self.manifest.publication_groups.get(&id) {
+                Some(group) => {
+                    let matches_request = group.descriptor.as_ref().is_some_and(|current| {
+                        group_descriptor_matches_request(current, members)
+                            && group.publications.iter().all(|publication| {
+                                publication_matches_members(publication, members)
+                            })
+                            && group
+                                .pending_publication
+                                .as_ref()
+                                .is_none_or(|publication| {
+                                    publication_matches_members(publication, members)
+                                })
+                    });
+                    if group.status != PublicationGroupStatus::Active && !matches_request {
+                        return Err(DurableError::Conflict);
+                    }
+                    if matches_request && group.descriptor.as_ref() == Some(&descriptor) {
+                        return Ok(());
+                    }
+                }
+                None => {
+                    if self.manifest.publication_groups.len() >= self.limits.max_publication_groups
+                    {
+                        return Err(DurableError::ResourceLimit);
+                    }
+                }
+            }
+            let mut next = self.manifest.clone();
+            let previous = next.publication_groups.get(&id).cloned();
+            if id == default_group && members.len() == 1 && next.plan_descriptor.is_none() {
+                let member = members.first().ok_or(DurableError::Corrupt)?;
+                let mut root_descriptor = Vec::new();
+                root_descriptor
+                    .try_reserve_exact(member.plan_descriptor.len())
+                    .map_err(|_| DurableError::ResourceLimit)?;
+                root_descriptor.extend_from_slice(&member.plan_descriptor);
+                next.plan_descriptor = Some(root_descriptor);
+            }
+            next.publication_groups.insert(
+                id,
+                PublicationGroup {
+                    descriptor: Some(descriptor.clone()),
+                    slate_epoch: previous.as_ref().map_or(0, |group| group.slate_epoch),
+                    replay_floor: previous
+                        .as_ref()
+                        .map_or(Some(Epoch(0)), |group| group.replay_floor),
+                    pending_publication: previous
+                        .as_ref()
+                        .and_then(|group| group.pending_publication.clone()),
+                    publications: previous
+                        .as_ref()
+                        .map_or_else(Vec::new, |group| group.publications.clone()),
+                    status: previous.map_or(PublicationGroupStatus::Active, |group| group.status),
+                },
+            );
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(()),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if self
+                        .manifest
+                        .publication_groups
+                        .get(&id)
+                        .is_some_and(|group| group.descriptor.as_ref() == Some(&descriptor))
+                    {
+                        return Ok(());
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
     }
 
     /// Reserve an unpublished snapshot key. A takeover reuses the same
@@ -556,13 +1070,25 @@ impl DurableAdmission {
         &mut self,
         publication: &Publication,
     ) -> Result<(String, u64), DurableError> {
+        self.reserve_group_publication(default_publication_group(self.scope), publication)
+            .await
+    }
+
+    pub async fn reserve_group_publication(
+        &mut self,
+        id: PublicationGroupId,
+        publication: &Publication,
+    ) -> Result<(String, u64), DurableError> {
         self.ensure_healthy()?;
         let mut unknown = false;
         for _ in 0..self.limits.max_attempts {
             if self.manifest.fence.owner_generation != publication.owner_generation {
                 return Err(DurableError::Fenced);
             }
-            if let Some(pending) = &self.manifest.pending_publication {
+            let group = self.group(id)?;
+            ensure_group_active(group)?;
+            ensure_group_catalog_current(&self.manifest, group)?;
+            if let Some(pending) = &group.pending_publication {
                 if !same_publication_content(pending, publication) {
                     return Err(DurableError::Conflict);
                 }
@@ -571,9 +1097,26 @@ impl DurableAdmission {
                     pending.staging_owner_generation,
                 ));
             }
-            validate_publication(&self.manifest, publication.parent, publication, self.limits)?;
+            validate_publication(
+                &self.manifest,
+                id,
+                publication.parent,
+                publication,
+                self.limits,
+            )?;
             let mut next = self.manifest.clone();
-            next.pending_publication = Some(publication.clone());
+            let group = next
+                .publication_groups
+                .get_mut(&id)
+                .ok_or(DurableError::UnknownPublicationGroup)?;
+            if group.descriptor.is_none() {
+                group.descriptor = Some(descriptor_from_publication(
+                    self.manifest.fence.catalog_revision,
+                    id,
+                    publication,
+                ));
+            }
+            group.pending_publication = Some(publication.clone());
             match self.commit_manifest(next).await {
                 Ok(()) => {
                     return Ok((
@@ -587,7 +1130,12 @@ impl DurableAdmission {
                         self.poisoned = true;
                         return Err(DurableError::OutcomeUnknown);
                     }
-                    if let Some(pending) = &self.manifest.pending_publication {
+                    if let Some(pending) = self
+                        .manifest
+                        .publication_groups
+                        .get(&id)
+                        .and_then(|group| group.pending_publication.as_ref())
+                    {
                         if same_publication_content(pending, publication) {
                             return Ok((
                                 pending.snapshot_key.clone(),
@@ -616,26 +1164,45 @@ impl DurableAdmission {
         owner_generation: u64,
         epoch: u64,
     ) -> Result<(), DurableError> {
+        self.record_group_slate_epoch(
+            default_publication_group(self.scope),
+            owner_generation,
+            epoch,
+        )
+        .await
+    }
+
+    pub async fn record_group_slate_epoch(
+        &mut self,
+        id: PublicationGroupId,
+        owner_generation: u64,
+        epoch: u64,
+    ) -> Result<(), DurableError> {
         self.ensure_healthy()?;
         let mut unknown = false;
         for _ in 0..self.limits.max_attempts {
             if self.manifest.fence.owner_generation != owner_generation {
                 return Err(DurableError::Fenced);
             }
-            if epoch == self.manifest.slate_epoch {
+            let group = self.group(id)?;
+            ensure_group_catalog_current(&self.manifest, group)?;
+            if epoch == group.slate_epoch {
                 return Ok(());
             }
             let max_advance =
                 u64::try_from(self.limits.max_attempts).map_err(|_| DurableError::ResourceLimit)?;
-            if epoch < self.manifest.slate_epoch
+            if epoch < group.slate_epoch
                 || epoch
-                    .checked_sub(self.manifest.slate_epoch)
+                    .checked_sub(group.slate_epoch)
                     .is_none_or(|advance| advance > max_advance)
             {
                 return Err(DurableError::ResourceLimit);
             }
             let mut next = self.manifest.clone();
-            next.slate_epoch = epoch;
+            next.publication_groups
+                .get_mut(&id)
+                .ok_or(DurableError::UnknownPublicationGroup)?
+                .slate_epoch = epoch;
             match self.commit_manifest(next).await {
                 Ok(()) => return Ok(()),
                 Err(CommitError::Conflict) => self.refresh().await?,
@@ -644,7 +1211,7 @@ impl DurableAdmission {
                         self.poisoned = true;
                         return Err(DurableError::OutcomeUnknown);
                     }
-                    if self.manifest.slate_epoch == epoch
+                    if self.group_slate_epoch(id) == Some(epoch)
                         && self.manifest.fence.owner_generation == owner_generation
                     {
                         return Ok(());
@@ -670,25 +1237,55 @@ impl DurableAdmission {
         expected_parent: Option<PublicationId>,
         publication: Publication,
     ) -> Result<Publication, DurableError> {
+        self.publish_group_cut(
+            default_publication_group(self.scope),
+            db,
+            expected_parent,
+            publication,
+        )
+        .await
+    }
+
+    pub async fn publish_group_cut(
+        &mut self,
+        id: PublicationGroupId,
+        db: &Db,
+        expected_parent: Option<PublicationId>,
+        publication: Publication,
+    ) -> Result<Publication, DurableError> {
         self.ensure_healthy()?;
         let mut unknown = false;
         for _ in 0..self.limits.max_attempts {
-            if let Some(existing) = self
-                .manifest
+            let group = self.group(id)?;
+            if let Some(existing) = group
                 .publications
                 .iter()
                 .find(|existing| existing.id == publication.id)
             {
-                verify_staged_publication(db, self.scope, existing, self.limits).await?;
+                verify_staged_publication(
+                    db,
+                    self.scope,
+                    id,
+                    group.descriptor.as_ref().ok_or(DurableError::Conflict)?,
+                    existing,
+                    self.limits,
+                )
+                .await?;
                 return if existing == &publication {
                     Ok(existing.clone())
                 } else {
                     Err(DurableError::Conflict)
                 };
             }
-            validate_publication(&self.manifest, expected_parent, &publication, self.limits)?;
-            let pending = self
-                .manifest
+            ensure_group_active(group)?;
+            validate_publication(
+                &self.manifest,
+                id,
+                expected_parent,
+                &publication,
+                self.limits,
+            )?;
+            let pending = group
                 .pending_publication
                 .as_ref()
                 .ok_or(DurableError::Conflict)?;
@@ -698,13 +1295,26 @@ impl DurableAdmission {
             {
                 return Err(DurableError::Conflict);
             }
-            verify_staged_publication(db, self.scope, &publication, self.limits).await?;
+            verify_staged_publication(
+                db,
+                self.scope,
+                id,
+                group.descriptor.as_ref().ok_or(DurableError::Conflict)?,
+                &publication,
+                self.limits,
+            )
+            .await?;
             let mut next = self.manifest.clone();
-            next.publications
+            let next_group = next
+                .publication_groups
+                .get_mut(&id)
+                .ok_or(DurableError::UnknownPublicationGroup)?;
+            next_group
+                .publications
                 .try_reserve(1)
                 .map_err(|_| DurableError::ResourceLimit)?;
-            next.publications.push(publication.clone());
-            next.pending_publication = None;
+            next_group.publications.push(publication.clone());
+            next_group.pending_publication = None;
             match self.commit_manifest(next).await {
                 Ok(()) => return Ok(publication),
                 Err(CommitError::Conflict) => self.refresh().await?,
@@ -713,11 +1323,13 @@ impl DurableAdmission {
                         self.poisoned = true;
                         return Err(DurableError::OutcomeUnknown);
                     }
-                    if let Some(existing) = self
-                        .manifest
-                        .publications
-                        .iter()
-                        .find(|existing| existing.id == publication.id)
+                    if let Some(existing) =
+                        self.manifest.publication_groups.get(&id).and_then(|group| {
+                            group
+                                .publications
+                                .iter()
+                                .find(|existing| existing.id == publication.id)
+                        })
                     {
                         return if existing == &publication {
                             Ok(existing.clone())
@@ -735,6 +1347,126 @@ impl DurableAdmission {
         } else {
             Err(DurableError::Conflict)
         }
+    }
+
+    /// Persist the group's first accepted-input failure at its current head.
+    /// A lost response succeeds only if reread finds this exact durable state.
+    pub async fn quarantine_group(
+        &mut self,
+        id: PublicationGroupId,
+        owner_generation: u64,
+        expected_parent: Option<PublicationId>,
+        expected_plan_revision: u64,
+        failed_epoch: Epoch,
+        code: QuarantineCode,
+        diagnostic_digest: [u8; 32],
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        let expected_descriptor = self
+            .group(id)?
+            .descriptor
+            .clone()
+            .ok_or(DurableError::Conflict)?;
+        let expected_catalog_revision = expected_descriptor.catalog_revision;
+        for _ in 0..self.limits.max_attempts {
+            if self.manifest.fence.owner_generation != owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            if self.manifest.fence.catalog_revision != expected_catalog_revision {
+                return Err(DurableError::Conflict);
+            }
+            let group = self.group(id)?;
+            ensure_group_catalog_current(&self.manifest, group)?;
+            let descriptor = group.descriptor.as_ref().ok_or(DurableError::Conflict)?;
+            if descriptor != &expected_descriptor
+                || group_descriptor_plan_revision(descriptor) != Some(expected_plan_revision)
+            {
+                return Err(DurableError::Conflict);
+            }
+            let head = group.publications.last().map(|publication| publication.id);
+            if let PublicationGroupStatus::Quarantined(existing) = group.status
+                && existing.failed_epoch == failed_epoch
+                && existing.code == code
+                && existing.diagnostic_digest == diagnostic_digest
+                && head == expected_parent
+            {
+                return Ok(());
+            }
+            if group.status != PublicationGroupStatus::Active {
+                return Err(DurableError::Conflict);
+            }
+            let published_upper = group
+                .publications
+                .last()
+                .map(|publication| publication.upper)
+                .unwrap_or(Epoch(0));
+            if head != expected_parent
+                || failed_epoch < published_upper
+                || failed_epoch >= self.manifest.input_head
+            {
+                return Err(DurableError::Conflict);
+            }
+            let retained_until =
+                retained_until(failed_epoch, self.limits.max_quarantine_retained_segments)?;
+            let needed_slots = retained_until
+                .0
+                .checked_sub(self.manifest.input_head.0)
+                .and_then(|remaining| remaining.checked_add(1))
+                .and_then(|remaining| usize::try_from(remaining).ok());
+            let available_slots = self
+                .limits
+                .max_input_segments
+                .saturating_sub(self.manifest.segments.len());
+            let replay_state = if self.manifest.input_head > retained_until
+                || needed_slots.is_some_and(|needed| available_slots >= needed)
+            {
+                ReplayState::IncrementalRetained
+            } else {
+                ReplayState::BackfillRequired
+            };
+            let quarantine = Quarantine {
+                failed_epoch,
+                retained_until,
+                code,
+                diagnostic_digest,
+                replay_state,
+            };
+            let mut next = self.manifest.clone();
+            {
+                let next_group = next
+                    .publication_groups
+                    .get_mut(&id)
+                    .ok_or(DurableError::UnknownPublicationGroup)?;
+                next_group.pending_publication = None;
+                next_group.status = PublicationGroupStatus::Quarantined(quarantine);
+                next_group.replay_floor =
+                    (replay_state == ReplayState::IncrementalRetained).then_some(Epoch(0));
+            }
+            release_expired_group_floors(&mut next);
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(()),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if self.group(id).is_ok_and(|group| {
+                        group.status == PublicationGroupStatus::Quarantined(quarantine)
+                            && group.publications.last().map(|publication| publication.id)
+                                == expected_parent
+                            && group.pending_publication.is_none()
+                            && group.descriptor.as_ref() == Some(&expected_descriptor)
+                    }) {
+                        return Ok(());
+                    }
+                    self.poisoned = true;
+                    return Err(DurableError::OutcomeUnknown);
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        Err(DurableError::Conflict)
     }
 
     /// Advance owner, catalog, or authorization generations after the caller
@@ -984,6 +1716,7 @@ impl DurableAdmission {
                     checksum,
                 });
                 next.input_head = position.checked_next().ok_or(DurableError::ResourceLimit)?;
+                release_expired_group_floors(&mut next);
             }
             match self.commit_manifest(next).await {
                 Ok(()) => {
@@ -1036,6 +1769,13 @@ impl DurableAdmission {
         } else {
             Ok(())
         }
+    }
+
+    fn group(&self, id: PublicationGroupId) -> Result<&PublicationGroup, DurableError> {
+        self.manifest
+            .publication_groups
+            .get(&id)
+            .ok_or(DurableError::UnknownPublicationGroup)
     }
 
     fn recorded(
@@ -1112,6 +1852,7 @@ impl DurableAdmission {
         if next.scope != self.scope || !fence_at_least(next.fence, self.manifest.fence) {
             return Err(CommitError::Failed(DurableError::Fenced));
         }
+        validate_publication_history(&next, self.limits).map_err(CommitError::Failed)?;
         let (manifest_path, manifest_digest, manifest_bytes) =
             self.encode_manifest(&next).map_err(CommitError::Failed)?;
         self.put_immutable(&Path::from(manifest_path.clone()), &manifest_bytes)
@@ -1324,6 +2065,507 @@ impl DurableAdmission {
         }
         Ok((manifest, root_version, admission, accepted))
     }
+
+    async fn load_manifest_only(
+        store: &Arc<dyn ObjectStore>,
+        root_path: &Path,
+        expected_scope: Scope,
+        limits: DurableLimits,
+    ) -> Result<Option<Manifest>, DurableError> {
+        let root_result = match store.get(root_path).await {
+            Ok(value) => value,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(error) => return Err(DurableError::Storage(error)),
+        };
+        if usize::try_from(root_result.meta.size).map_or(true, |size| size > root_limit(limits)) {
+            return Err(DurableError::ResourceLimit);
+        }
+        if root_result.meta.e_tag.is_none() && root_result.meta.version.is_none() {
+            return Err(DurableError::Corrupt);
+        }
+        let root_bytes = root_result.bytes().await.map_err(DurableError::Storage)?;
+        let root = decode_root(&root_bytes, root_limit(limits))?;
+        if root.scope != expected_scope {
+            return Err(DurableError::WrongScope);
+        }
+        if root.manifest_path != manifest_path(root_path, root.revision, root.manifest_digest) {
+            return Err(DurableError::Corrupt);
+        }
+        let path = Path::from(root.manifest_path);
+        let result = store.get(&path).await.map_err(DurableError::Storage)?;
+        if usize::try_from(result.meta.size).map_or(true, |size| size > limits.max_manifest_bytes) {
+            return Err(DurableError::ResourceLimit);
+        }
+        let bytes = result.bytes().await.map_err(DurableError::Storage)?;
+        if checksum(&bytes)? != root.manifest_digest {
+            return Err(DurableError::Corrupt);
+        }
+        let manifest = decode_manifest(&bytes, limits)?;
+        if manifest.scope != expected_scope || manifest.revision != root.revision {
+            return Err(DurableError::Corrupt);
+        }
+        Ok(Some(manifest))
+    }
+}
+
+fn empty_manifest(scope: Scope, fence: Fence) -> Manifest {
+    Manifest {
+        scope,
+        fence,
+        revision: 0,
+        input_head: Epoch(0),
+        plan_descriptor: None,
+        clients: BTreeMap::new(),
+        segments: Vec::new(),
+        publication_groups: BTreeMap::from([(
+            default_publication_group(scope),
+            PublicationGroup {
+                descriptor: None,
+                slate_epoch: 0,
+                replay_floor: Some(Epoch(0)),
+                pending_publication: None,
+                publications: Vec::new(),
+                status: PublicationGroupStatus::Active,
+            },
+        )]),
+    }
+}
+
+fn validate_requested_group_count(
+    groups: &[PublicationGroupRequest],
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    if groups.len() > limits.max_publication_groups {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut ids = std::collections::BTreeSet::new();
+    for group in groups {
+        if !ids.insert(group.group_id) {
+            return Err(DurableError::Corrupt);
+        }
+        requested_member_map(&group.members, limits)?;
+    }
+    Ok(())
+}
+
+fn validate_requested_groups(
+    manifest: &Manifest,
+    scope: Scope,
+    fence: Fence,
+    limits: DurableLimits,
+    groups: &[PublicationGroupRequest],
+    accepted: &[AcceptedInput],
+) -> Result<(), DurableError> {
+    validate_requested_group_count(groups, limits)?;
+    if manifest.publication_groups.len() > limits.max_publication_groups
+        || !manifest
+            .publication_groups
+            .contains_key(&default_publication_group(scope))
+    {
+        return Err(DurableError::Corrupt);
+    }
+    let default_id = default_publication_group(scope);
+    let mut accepted_bindings = Vec::new();
+    accepted_bindings
+        .try_reserve_exact(accepted.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for input in accepted {
+        accepted_bindings.push(input_schema_digest(
+            &input.input.schemas,
+            limits.max_segment_bytes,
+        )?);
+    }
+    let mut missing = 0usize;
+    for request in groups {
+        let members = requested_member_map(&request.members, limits)?;
+        if accepted_bindings.iter().any(|accepted_digest| {
+            members
+                .values()
+                .any(|member| member.input_schema_digest != *accepted_digest)
+        }) {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        if request.group_id == default_id {
+            if members.len() != 1 && manifest.plan_descriptor.is_some() {
+                return Err(DurableError::IncompatiblePlan);
+            }
+            if let ([member], Some(stored)) = (
+                request.members.as_slice(),
+                manifest.plan_descriptor.as_deref(),
+            ) && stored != member.plan_descriptor.as_slice()
+            {
+                return Err(DurableError::IncompatiblePlan);
+            }
+        }
+        match manifest.publication_groups.get(&request.group_id) {
+            Some(group)
+                if group_matches_request(
+                    group,
+                    request.group_id,
+                    default_id,
+                    fence.catalog_revision,
+                    &request.members,
+                ) => {}
+            Some(_) => return Err(DurableError::IncompatiblePlan),
+            None => missing = missing.checked_add(1).ok_or(DurableError::ResourceLimit)?,
+        }
+    }
+    if manifest
+        .publication_groups
+        .len()
+        .checked_add(missing)
+        .is_none_or(|count| count > limits.max_publication_groups)
+    {
+        return Err(DurableError::ResourceLimit);
+    }
+    Ok(())
+}
+
+fn requested_group_bindings(
+    groups: &[PublicationGroupRequest],
+    limits: DurableLimits,
+) -> Result<BTreeMap<PublicationGroupId, BTreeMap<ViewId, PublicationViewDescriptor>>, DurableError>
+{
+    groups
+        .iter()
+        .map(|group| {
+            Ok((
+                group.group_id,
+                requested_member_map(&group.members, limits)?,
+            ))
+        })
+        .collect()
+}
+
+fn ensure_group_active(group: &PublicationGroup) -> Result<(), DurableError> {
+    if matches!(group.status, PublicationGroupStatus::Active) {
+        Ok(())
+    } else {
+        Err(DurableError::Quarantined)
+    }
+}
+
+fn retained_until(failed_epoch: Epoch, retained_segments: usize) -> Result<Epoch, DurableError> {
+    let retained_segments =
+        u64::try_from(retained_segments).map_err(|_| DurableError::ResourceLimit)?;
+    Ok(Epoch(failed_epoch.0.saturating_add(retained_segments)))
+}
+
+fn release_expired_group_floors(manifest: &mut Manifest) {
+    let input_head = manifest.input_head;
+    for group in manifest.publication_groups.values_mut() {
+        if let PublicationGroupStatus::Quarantined(mut quarantine) = group.status
+            && quarantine.replay_state == ReplayState::IncrementalRetained
+            && input_head > quarantine.retained_until
+        {
+            quarantine.replay_state = ReplayState::BackfillRequired;
+            group.status = PublicationGroupStatus::Quarantined(quarantine);
+            group.replay_floor = None;
+        }
+    }
+}
+
+fn ensure_group_catalog_current(
+    manifest: &Manifest,
+    group: &PublicationGroup,
+) -> Result<(), DurableError> {
+    if group
+        .descriptor
+        .as_ref()
+        .is_some_and(|descriptor| descriptor.catalog_revision != manifest.fence.catalog_revision)
+    {
+        Err(DurableError::Conflict)
+    } else {
+        Ok(())
+    }
+}
+
+fn descriptor_from_publication(
+    catalog_revision: u64,
+    group_id: PublicationGroupId,
+    publication: &Publication,
+) -> GroupDescriptor {
+    GroupDescriptor {
+        catalog_revision,
+        members: BTreeMap::from([(
+            ViewId(group_id.0),
+            recovered_member_from_publication(ViewId(group_id.0), publication),
+        )]),
+    }
+}
+
+fn recovered_member_from_publication(
+    view_id: ViewId,
+    publication: &Publication,
+) -> RecoveredPublicationViewDescriptor {
+    RecoveredPublicationViewDescriptor {
+        view_id,
+        plan_revision: Some(publication.plan_revision),
+        plan_digest: Some(publication.plan_digest),
+        schema_revision: Some(publication.schema_revision),
+        schema_digest: Some(publication.schema_digest),
+        input_schema_digest: None,
+        plan_descriptor: None,
+    }
+}
+
+fn single_descriptor_plan_bytes(descriptor: &GroupDescriptor) -> Option<&[u8]> {
+    let mut members = descriptor.members.values();
+    let member = members.next()?;
+    if members.next().is_some() {
+        return None;
+    }
+    member.plan_descriptor.as_deref()
+}
+
+fn group_descriptor_plan_revision(descriptor: &GroupDescriptor) -> Option<u64> {
+    let mut revision = None;
+    for member in descriptor.members.values() {
+        let current = member.plan_revision?;
+        revision = Some(revision.map_or(current, |previous: u64| previous.max(current)));
+    }
+    revision
+}
+
+fn requested_member_map(
+    members: &[PublicationViewDescriptor],
+    limits: DurableLimits,
+) -> Result<BTreeMap<ViewId, PublicationViewDescriptor>, DurableError> {
+    if members.is_empty() {
+        return Err(DurableError::IncompatiblePlan);
+    }
+    if members.len() > limits.max_group_members {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut result = BTreeMap::new();
+    for (index, member) in members.iter().enumerate() {
+        if member.plan_revision == 0 || member.schema_revision == 0 {
+            return Err(DurableError::Corrupt);
+        }
+        if member.plan_descriptor.is_empty() {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        if member.plan_descriptor.len() > limits.max_manifest_bytes {
+            return Err(DurableError::ResourceLimit);
+        }
+        if index > 0 && members[index - 1].view_id >= member.view_id {
+            return Err(DurableError::Corrupt);
+        }
+        result.insert(member.view_id, clone_view_descriptor(member)?);
+    }
+    Ok(result)
+}
+
+fn clone_view_descriptor(
+    member: &PublicationViewDescriptor,
+) -> Result<PublicationViewDescriptor, DurableError> {
+    let mut plan_descriptor = Vec::new();
+    plan_descriptor
+        .try_reserve_exact(member.plan_descriptor.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    plan_descriptor.extend_from_slice(&member.plan_descriptor);
+    Ok(PublicationViewDescriptor {
+        view_id: member.view_id,
+        plan_revision: member.plan_revision,
+        plan_digest: member.plan_digest,
+        schema_revision: member.schema_revision,
+        schema_digest: member.schema_digest,
+        input_schema_digest: member.input_schema_digest,
+        plan_descriptor,
+    })
+}
+
+fn clone_recovered_members(
+    members: &BTreeMap<ViewId, RecoveredPublicationViewDescriptor>,
+) -> Result<BTreeMap<ViewId, RecoveredPublicationViewDescriptor>, DurableError> {
+    let mut copied = BTreeMap::new();
+    for (&view_id, member) in members {
+        let plan_descriptor = member
+            .plan_descriptor
+            .as_deref()
+            .map(copy_bounded)
+            .transpose()?;
+        copied.insert(
+            view_id,
+            RecoveredPublicationViewDescriptor {
+                view_id: member.view_id,
+                plan_revision: member.plan_revision,
+                plan_digest: member.plan_digest,
+                schema_revision: member.schema_revision,
+                schema_digest: member.schema_digest,
+                input_schema_digest: member.input_schema_digest,
+                plan_descriptor,
+            },
+        );
+    }
+    Ok(copied)
+}
+
+fn recovered_members_from_request(
+    members: &[PublicationViewDescriptor],
+) -> Result<BTreeMap<ViewId, RecoveredPublicationViewDescriptor>, DurableError> {
+    members
+        .iter()
+        .map(|member| {
+            let mut plan_descriptor = Vec::new();
+            plan_descriptor
+                .try_reserve_exact(member.plan_descriptor.len())
+                .map_err(|_| DurableError::ResourceLimit)?;
+            plan_descriptor.extend_from_slice(&member.plan_descriptor);
+            Ok((
+                member.view_id,
+                RecoveredPublicationViewDescriptor {
+                    view_id: member.view_id,
+                    plan_revision: Some(member.plan_revision),
+                    plan_digest: Some(member.plan_digest),
+                    schema_revision: Some(member.schema_revision),
+                    schema_digest: Some(member.schema_digest),
+                    input_schema_digest: Some(member.input_schema_digest),
+                    plan_descriptor: Some(plan_descriptor),
+                },
+            ))
+        })
+        .collect()
+}
+
+fn group_descriptor_matches_request(
+    descriptor: &GroupDescriptor,
+    members: &[PublicationViewDescriptor],
+) -> bool {
+    descriptor.members.len() == members.len()
+        && members.iter().all(|member| {
+            descriptor
+                .members
+                .get(&member.view_id)
+                .is_some_and(|stored| {
+                    stored.view_id == member.view_id
+                        && stored
+                            .plan_revision
+                            .is_none_or(|value| value == member.plan_revision)
+                        && stored
+                            .plan_digest
+                            .is_none_or(|value| value == member.plan_digest)
+                        && stored
+                            .schema_revision
+                            .is_none_or(|value| value == member.schema_revision)
+                        && stored
+                            .schema_digest
+                            .is_none_or(|value| value == member.schema_digest)
+                        && stored
+                            .input_schema_digest
+                            .is_none_or(|value| value == member.input_schema_digest)
+                        && stored
+                            .plan_descriptor
+                            .as_deref()
+                            .is_none_or(|value| value == member.plan_descriptor.as_slice())
+                })
+        })
+}
+
+fn publication_group_plan_revision(members: &[PublicationViewDescriptor]) -> u64 {
+    members
+        .iter()
+        .map(|member| member.plan_revision)
+        .max()
+        .unwrap_or(0)
+}
+
+fn publication_group_schema_revision(members: &[PublicationViewDescriptor]) -> u64 {
+    members
+        .iter()
+        .map(|member| member.schema_revision)
+        .max()
+        .unwrap_or(0)
+}
+
+fn publication_matches_members(
+    publication: &Publication,
+    members: &[PublicationViewDescriptor],
+) -> bool {
+    publication.plan_revision == publication_group_plan_revision(members)
+        && publication.plan_digest == publication_group_plan_digest(members)
+        && publication.schema_revision == publication_group_schema_revision(members)
+        && publication.schema_digest == publication_group_schema_digest(members)
+}
+
+fn publication_matches_group_descriptor(
+    publication: &Publication,
+    descriptor: &GroupDescriptor,
+) -> bool {
+    publication.plan_revision == group_descriptor_plan_revision(descriptor).unwrap_or(0)
+        && publication.schema_revision == group_descriptor_schema_revision(descriptor).unwrap_or(0)
+        && group_descriptor_plan_digest(descriptor) == Some(publication.plan_digest)
+        && group_descriptor_schema_digest(descriptor) == Some(publication.schema_digest)
+}
+
+fn group_descriptor_schema_revision(descriptor: &GroupDescriptor) -> Option<u64> {
+    let mut revision = None;
+    for member in descriptor.members.values() {
+        let current = member.schema_revision?;
+        revision = Some(revision.map_or(current, |previous: u64| previous.max(current)));
+    }
+    revision
+}
+
+fn group_descriptor_plan_digest(descriptor: &GroupDescriptor) -> Option<[u8; 32]> {
+    if descriptor.members.len() == 1 {
+        return descriptor.members.values().next()?.plan_digest;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"rockstream-publication-group-plan-v1\0");
+    hasher.update((descriptor.members.len() as u64).to_le_bytes());
+    for (view_id, member) in &descriptor.members {
+        hasher.update(view_id.0);
+        hasher.update(member.plan_revision?.to_le_bytes());
+        hasher.update(member.plan_digest?);
+        hasher.update(member.input_schema_digest?);
+        hasher.update(Sha256::digest(member.plan_descriptor.as_deref()?));
+    }
+    Some(hasher.finalize().into())
+}
+
+fn group_descriptor_schema_digest(descriptor: &GroupDescriptor) -> Option<[u8; 32]> {
+    if descriptor.members.len() == 1 {
+        return descriptor.members.values().next()?.schema_digest;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"rockstream-publication-group-schema-v1\0");
+    hasher.update((descriptor.members.len() as u64).to_le_bytes());
+    for (view_id, member) in &descriptor.members {
+        hasher.update(view_id.0);
+        hasher.update(member.schema_revision?.to_le_bytes());
+        hasher.update(member.schema_digest?);
+    }
+    Some(hasher.finalize().into())
+}
+
+fn group_matches_request(
+    group: &PublicationGroup,
+    group_id: PublicationGroupId,
+    default_group: PublicationGroupId,
+    catalog_revision: u64,
+    members: &[PublicationViewDescriptor],
+) -> bool {
+    match &group.descriptor {
+        Some(descriptor) => {
+            descriptor.catalog_revision <= catalog_revision
+                && group_descriptor_matches_request(descriptor, members)
+                && group
+                    .publications
+                    .iter()
+                    .all(|publication| publication_matches_members(publication, members))
+                && group
+                    .pending_publication
+                    .as_ref()
+                    .is_none_or(|publication| publication_matches_members(publication, members))
+        }
+        None => {
+            group_id == default_group
+                && group.status == PublicationGroupStatus::Active
+                && group.publications.is_empty()
+                && group.pending_publication.is_none()
+        }
+    }
 }
 
 fn try_clone_changes(changes: &[crate::PkChange]) -> Result<Vec<crate::PkChange>, DurableError> {
@@ -1382,6 +2624,10 @@ fn validate_limits(limits: DurableLimits) -> Result<(), DurableError> {
         || limits.max_segment_bytes < 256
         || limits.max_input_segments == 0
         || limits.max_attempts == 0
+        || limits.max_publication_groups == 0
+        || limits.max_group_members == 0
+        || limits.max_quarantine_retained_segments == 0
+        || limits.max_quarantine_retained_segments > limits.max_input_segments
         || limits.admission.max_outcomes == 0
         || limits.admission.max_clients == 0
     {
@@ -1568,6 +2814,7 @@ fn restore_admission(
 
 fn validate_publication(
     manifest: &Manifest,
+    group_id: PublicationGroupId,
     expected_parent: Option<PublicationId>,
     publication: &Publication,
     limits: DurableLimits,
@@ -1578,8 +2825,9 @@ fn validate_publication(
     if publication.staging_owner_generation == 0
         || publication.staging_owner_generation > publication.owner_generation
         || publication.id
-            != publication_id(
+            != publication_id_for_group(
                 manifest.scope,
+                group_id,
                 publication.owner_generation,
                 publication.upper,
                 publication.parent,
@@ -1588,8 +2836,9 @@ fn validate_publication(
                 publication.snapshot_digest,
             )
         || publication.snapshot_key
-            != snapshot_key(
+            != snapshot_key_for_group(
                 manifest.scope,
+                group_id,
                 publication.staging_owner_generation,
                 publication.upper,
                 publication.plan_digest,
@@ -1599,7 +2848,13 @@ fn validate_publication(
     {
         return Err(DurableError::Corrupt);
     }
-    let parent = manifest.publications.last();
+    let group = manifest
+        .publication_groups
+        .get(&group_id)
+        .ok_or(DurableError::UnknownPublicationGroup)?;
+    ensure_group_active(group)?;
+    ensure_group_catalog_current(manifest, group)?;
+    let parent = group.publications.last();
     let next_upper = parent
         .map(|published| published.upper.checked_next())
         .unwrap_or(Some(Epoch(0)))
@@ -1608,13 +2863,11 @@ fn validate_publication(
         .max_input_segments
         .checked_add(1)
         .ok_or(DurableError::ResourceLimit)?;
-    if manifest.publications.len() >= max_publications
+    if group.publications.len() >= max_publications
         || publication.parent != expected_parent
         || parent.map(|published| published.id) != expected_parent
         || publication.upper != next_upper
         || publication.upper > manifest.input_head
-        || publication.plan_revision != 1
-        || publication.schema_revision != 1
         || publication.snapshot_key.is_empty()
         || publication.snapshot_key.len() > limits.max_manifest_bytes
         || publication.snapshot_bytes == 0
@@ -1622,13 +2875,14 @@ fn validate_publication(
     {
         return Err(DurableError::Conflict);
     }
-    if let Some(previous) = parent
-        && (publication.plan_revision != previous.plan_revision
-            || publication.plan_digest != previous.plan_digest
-            || publication.schema_revision != previous.schema_revision
-            || publication.schema_digest != previous.schema_digest)
-    {
-        return Err(DurableError::Conflict);
+    match &group.descriptor {
+        Some(descriptor) if publication_matches_group_descriptor(publication, descriptor) => {}
+        None if group_id == default_publication_group(manifest.scope)
+            && group.publications.is_empty()
+            && group.pending_publication.is_none()
+            && publication.plan_revision == 1
+            && publication.schema_revision == 1 => {}
+        _ => return Err(DurableError::Conflict),
     }
     Ok(())
 }
@@ -1647,6 +2901,8 @@ fn same_publication_content(left: &Publication, right: &Publication) -> bool {
 async fn verify_staged_publication(
     db: &Db,
     scope: Scope,
+    group: PublicationGroupId,
+    descriptor: &GroupDescriptor,
     publication: &Publication,
     limits: DurableLimits,
 ) -> Result<(), DurableError> {
@@ -1658,8 +2914,9 @@ async fn verify_staged_publication(
         return Err(DurableError::ResourceLimit);
     }
     if publication.id
-        != publication_id(
+        != publication_id_for_group(
             scope,
+            group,
             publication.owner_generation,
             publication.upper,
             publication.parent,
@@ -1668,8 +2925,9 @@ async fn verify_staged_publication(
             publication.snapshot_digest,
         )
         || publication.snapshot_key
-            != snapshot_key(
+            != snapshot_key_for_group(
                 scope,
+                group,
                 publication.staging_owner_generation,
                 publication.upper,
                 publication.plan_digest,
@@ -1677,6 +2935,9 @@ async fn verify_staged_publication(
                 publication.snapshot_digest,
             )
     {
+        return Err(DurableError::Corrupt);
+    }
+    if !publication_matches_group_descriptor(publication, descriptor) {
         return Err(DurableError::Corrupt);
     }
     let bytes = db
@@ -1688,124 +2949,234 @@ async fn verify_staged_publication(
     {
         return Err(DurableError::Corrupt);
     }
-    let record = decode_result_record(&bytes, limits.max_segment_bytes)?;
-    let schema = match record {
-        ResultRecord::Snapshot(snapshot) => snapshot.schema,
-        ResultRecord::Delta(delta) => delta.schema,
-    };
-    let empty = encode_result_snapshot(&schema, &[], limits.max_segment_bytes)?;
-    if <[u8; 32]>::from(Sha256::digest(empty)) != publication.schema_digest {
-        return Err(DurableError::Corrupt);
+    let record = decode_result_record(&bytes, limits.max_segment_bytes, limits.max_group_members)?;
+    match record {
+        ResultRecord::Group(group_record) => {
+            if group_record.members.len() != descriptor.members.len()
+                || group_record.members.len() < 2
+            {
+                return Err(DurableError::Corrupt);
+            }
+            for ((view_id, record), (expected_id, member)) in
+                group_record.members.iter().zip(&descriptor.members)
+            {
+                if view_id != expected_id || member.view_id != *expected_id {
+                    return Err(DurableError::Corrupt);
+                }
+                let schema = result_record_schema(record)?;
+                let empty = encode_result_snapshot(&schema, &[], limits.max_segment_bytes)?;
+                let schema_digest: [u8; 32] = Sha256::digest(empty).into();
+                if member.schema_digest != Some(schema_digest) {
+                    return Err(DurableError::Corrupt);
+                }
+            }
+        }
+        record => {
+            if descriptor.members.len() != 1 {
+                return Err(DurableError::Corrupt);
+            }
+            let (view_id, member) = descriptor
+                .members
+                .iter()
+                .next()
+                .ok_or(DurableError::Corrupt)?;
+            if member.view_id != *view_id
+                || member
+                    .schema_digest
+                    .is_some_and(|digest| digest != publication.schema_digest)
+            {
+                return Err(DurableError::Corrupt);
+            }
+            let schema = result_record_schema(&record)?;
+            let empty = encode_result_snapshot(&schema, &[], limits.max_segment_bytes)?;
+            if <[u8; 32]>::from(Sha256::digest(empty)) != publication.schema_digest {
+                return Err(DurableError::Corrupt);
+            }
+        }
     }
     Ok(())
+}
+
+fn result_record_schema(record: &ResultRecord) -> Result<&Schema, DurableError> {
+    match record {
+        ResultRecord::Snapshot(snapshot) => Ok(&snapshot.schema),
+        ResultRecord::Delta(delta) => Ok(&delta.schema),
+        ResultRecord::Group(_) => Err(DurableError::Corrupt),
+    }
 }
 
 fn validate_publication_history(
     manifest: &Manifest,
     limits: DurableLimits,
 ) -> Result<(), DurableError> {
-    let mut ids = std::collections::BTreeSet::new();
-    let mut parent = None;
-    let mut plan = None;
-    let mut schema = None;
     let max_publications = limits
         .max_input_segments
         .checked_add(1)
         .ok_or(DurableError::ResourceLimit)?;
-    if manifest.publications.len() > max_publications {
-        return Err(DurableError::ResourceLimit);
+    if manifest.plan_descriptor.as_ref().is_some_and(Vec::is_empty)
+        || manifest.publication_groups.len() > limits.max_publication_groups
+        || !manifest
+            .publication_groups
+            .contains_key(&default_publication_group(manifest.scope))
+    {
+        return Err(DurableError::Corrupt);
     }
-    for (index, publication) in manifest.publications.iter().enumerate() {
-        let upper = u64::try_from(index).map_err(|_| DurableError::Corrupt)?;
-        if publication.upper != Epoch(upper)
-            || publication.upper > manifest.input_head
-            || publication.parent != parent
-            || publication.owner_generation == 0
-            || publication.owner_generation > manifest.fence.owner_generation
-            || publication.staging_owner_generation == 0
-            || publication.staging_owner_generation > publication.owner_generation
-            || publication.plan_revision != 1
-            || publication.schema_revision != 1
-            || publication.snapshot_key.is_empty()
-            || publication.snapshot_key.len() > limits.max_manifest_bytes
-            || publication.snapshot_bytes == 0
-            || publication.snapshot_bytes > limits.max_segment_bytes
-            || publication.id
-                != publication_id(
-                    manifest.scope,
-                    publication.owner_generation,
-                    publication.upper,
-                    publication.parent,
-                    publication.plan_digest,
-                    publication.schema_digest,
-                    publication.snapshot_digest,
-                )
-            || publication.snapshot_key
-                != snapshot_key(
-                    manifest.scope,
-                    publication.staging_owner_generation,
-                    publication.upper,
-                    publication.plan_digest,
-                    publication.schema_digest,
-                    publication.snapshot_digest,
-                )
-            || !ids.insert(publication.id)
+    let mut ids = std::collections::BTreeSet::new();
+    for (group_id, group) in &manifest.publication_groups {
+        if group.descriptor.as_ref().is_some_and(|descriptor| {
+            descriptor.catalog_revision > manifest.fence.catalog_revision
+                || descriptor.members.is_empty()
+                || descriptor.members.len() > limits.max_group_members
+                || descriptor.members.iter().any(|(view_id, member)| {
+                    member.view_id != *view_id
+                        || member.plan_revision.is_some_and(|revision| revision == 0)
+                        || member.schema_revision.is_some_and(|revision| revision == 0)
+                        || member.plan_descriptor.as_ref().is_some_and(Vec::is_empty)
+                        || member
+                            .plan_descriptor
+                            .as_ref()
+                            .is_some_and(|bytes| bytes.len() > limits.max_manifest_bytes)
+                })
+        }) || (group.descriptor.is_none()
+            && (*group_id != default_publication_group(manifest.scope)
+                || !group.publications.is_empty()
+                || group.pending_publication.is_some()))
+            || group.publications.len() > max_publications
         {
             return Err(DurableError::Corrupt);
         }
-        let current_plan = (publication.plan_revision, publication.plan_digest);
-        let current_schema = (publication.schema_revision, publication.schema_digest);
-        if plan.is_some_and(|value| value != current_plan)
-            || schema.is_some_and(|value| value != current_schema)
-        {
-            return Err(DurableError::Corrupt);
+        match group.status {
+            PublicationGroupStatus::Active if group.replay_floor != Some(Epoch(0)) => {
+                return Err(DurableError::Corrupt);
+            }
+            PublicationGroupStatus::Quarantined(Quarantine {
+                replay_state: ReplayState::IncrementalRetained,
+                ..
+            }) if group.replay_floor != Some(Epoch(0)) => {
+                return Err(DurableError::Corrupt);
+            }
+            PublicationGroupStatus::Quarantined(Quarantine {
+                replay_state: ReplayState::BackfillRequired,
+                ..
+            }) if group.replay_floor.is_some() => return Err(DurableError::Corrupt),
+            _ => {}
         }
-        plan = Some(current_plan);
-        schema = Some(current_schema);
-        parent = Some(publication.id);
-    }
-    if let Some(pending) = &manifest.pending_publication {
-        let next_upper = manifest
-            .publications
-            .last()
-            .map(|publication| publication.upper.checked_next())
-            .unwrap_or(Some(Epoch(0)))
-            .ok_or(DurableError::ResourceLimit)?;
-        if pending.upper != next_upper
-            || pending.upper > manifest.input_head
-            || pending.parent != parent
-            || pending.owner_generation == 0
-            || pending.owner_generation > manifest.fence.owner_generation
-            || pending.staging_owner_generation == 0
-            || pending.staging_owner_generation > pending.owner_generation
-            || pending.plan_revision != 1
-            || pending.schema_revision != 1
-            || pending.snapshot_key.len() > limits.max_manifest_bytes
-            || pending.snapshot_bytes == 0
-            || pending.snapshot_bytes > limits.max_segment_bytes
-            || pending.id
-                != publication_id(
-                    manifest.scope,
-                    pending.owner_generation,
-                    pending.upper,
-                    pending.parent,
-                    pending.plan_digest,
-                    pending.schema_digest,
-                    pending.snapshot_digest,
-                )
-            || pending.snapshot_key
-                != snapshot_key(
-                    manifest.scope,
-                    pending.staging_owner_generation,
-                    pending.upper,
-                    pending.plan_digest,
-                    pending.schema_digest,
-                    pending.snapshot_digest,
-                )
-            || plan.is_some_and(|value| value != (pending.plan_revision, pending.plan_digest))
-            || schema.is_some_and(|value| value != (pending.schema_revision, pending.schema_digest))
-        {
-            return Err(DurableError::Corrupt);
+        let mut parent = None;
+        for (index, publication) in group.publications.iter().enumerate() {
+            let upper = u64::try_from(index).map_err(|_| DurableError::Corrupt)?;
+            if publication.upper != Epoch(upper)
+                || publication.upper > manifest.input_head
+                || publication.parent != parent
+                || publication.owner_generation == 0
+                || publication.owner_generation > manifest.fence.owner_generation
+                || publication.staging_owner_generation == 0
+                || publication.staging_owner_generation > publication.owner_generation
+                || publication.snapshot_key.is_empty()
+                || publication.snapshot_key.len() > limits.max_manifest_bytes
+                || publication.snapshot_bytes == 0
+                || publication.snapshot_bytes > limits.max_segment_bytes
+                || publication.id
+                    != publication_id_for_group(
+                        manifest.scope,
+                        *group_id,
+                        publication.owner_generation,
+                        publication.upper,
+                        publication.parent,
+                        publication.plan_digest,
+                        publication.schema_digest,
+                        publication.snapshot_digest,
+                    )
+                || publication.snapshot_key
+                    != snapshot_key_for_group(
+                        manifest.scope,
+                        *group_id,
+                        publication.staging_owner_generation,
+                        publication.upper,
+                        publication.plan_digest,
+                        publication.schema_digest,
+                        publication.snapshot_digest,
+                    )
+                || !ids.insert(publication.id)
+                || group.descriptor.as_ref().is_none_or(|descriptor| {
+                    !publication_matches_group_descriptor(publication, descriptor)
+                })
+            {
+                return Err(DurableError::Corrupt);
+            }
+            parent = Some(publication.id);
+        }
+        if let Some(pending) = &group.pending_publication {
+            let next_upper = group
+                .publications
+                .last()
+                .map(|publication| publication.upper.checked_next())
+                .unwrap_or(Some(Epoch(0)))
+                .ok_or(DurableError::ResourceLimit)?;
+            if pending.upper != next_upper
+                || pending.upper > manifest.input_head
+                || pending.parent != parent
+                || pending.owner_generation == 0
+                || pending.owner_generation > manifest.fence.owner_generation
+                || pending.staging_owner_generation == 0
+                || pending.staging_owner_generation > pending.owner_generation
+                || pending.snapshot_key.is_empty()
+                || pending.snapshot_key.len() > limits.max_manifest_bytes
+                || pending.snapshot_bytes == 0
+                || pending.snapshot_bytes > limits.max_segment_bytes
+                || pending.id
+                    != publication_id_for_group(
+                        manifest.scope,
+                        *group_id,
+                        pending.owner_generation,
+                        pending.upper,
+                        pending.parent,
+                        pending.plan_digest,
+                        pending.schema_digest,
+                        pending.snapshot_digest,
+                    )
+                || pending.snapshot_key
+                    != snapshot_key_for_group(
+                        manifest.scope,
+                        *group_id,
+                        pending.staging_owner_generation,
+                        pending.upper,
+                        pending.plan_digest,
+                        pending.schema_digest,
+                        pending.snapshot_digest,
+                    )
+                || group.descriptor.as_ref().is_none_or(|descriptor| {
+                    !publication_matches_group_descriptor(pending, descriptor)
+                })
+                || !ids.insert(pending.id)
+                || !matches!(group.status, PublicationGroupStatus::Active)
+            {
+                return Err(DurableError::Corrupt);
+            }
+        }
+        if let PublicationGroupStatus::Quarantined(quarantine) = group.status {
+            let published_upper = group
+                .publications
+                .last()
+                .map(|publication| publication.upper)
+                .unwrap_or(Epoch(0));
+            if group.pending_publication.is_some()
+                || group.descriptor.is_none()
+                || quarantine.failed_epoch < published_upper
+                || quarantine.failed_epoch >= manifest.input_head
+                || quarantine.retained_until <= quarantine.failed_epoch
+                || (quarantine.replay_state == ReplayState::IncrementalRetained
+                    && (manifest.input_head > quarantine.retained_until
+                        || quarantine
+                            .retained_until
+                            .0
+                            .checked_sub(quarantine.failed_epoch.0)
+                            .is_none_or(|quota| {
+                                usize::try_from(quota)
+                                    .map_or(true, |quota| quota > limits.max_input_segments)
+                            })))
+            {
+                return Err(DurableError::Corrupt);
+            }
         }
     }
     Ok(())
@@ -2160,14 +3531,37 @@ fn decode_root(bytes: &[u8], limit: usize) -> Result<Root, DurableError> {
 }
 
 fn encode_manifest(manifest: &Manifest, limit: usize) -> Result<Vec<u8>, DurableError> {
+    encode_manifest_with_version(manifest, limit, MANIFEST_FORMAT_VERSION)
+}
+
+fn encode_manifest_with_version(
+    manifest: &Manifest,
+    limit: usize,
+    format_version: u16,
+) -> Result<Vec<u8>, DurableError> {
+    if !matches!(
+        format_version,
+        MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR
+            | MANIFEST_FORMAT_WITH_GROUPS
+            | MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING
+            | MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS
+    ) {
+        return Err(DurableError::Corrupt);
+    }
     let mut encoder = Encoder::new(limit);
     encoder.raw(MANIFEST_MAGIC)?;
-    encoder.u16(MANIFEST_FORMAT_VERSION)?;
+    encoder.u16(format_version)?;
     encode_scope(&mut encoder, manifest.scope)?;
     encode_fence(&mut encoder, manifest.fence)?;
     encoder.u64(manifest.revision)?;
     encoder.u64(manifest.input_head.0)?;
-    encoder.u64(manifest.slate_epoch)?;
+    if format_version < MANIFEST_FORMAT_WITH_GROUPS {
+        let default_group = manifest
+            .publication_groups
+            .get(&default_publication_group(manifest.scope))
+            .ok_or(DurableError::Corrupt)?;
+        encoder.u64(default_group.slate_epoch)?;
+    }
     encoder.u32(u32::try_from(manifest.clients.len()).map_err(|_| DurableError::ResourceLimit)?)?;
     for (id, client) in &manifest.clients {
         encoder.u128(id.0)?;
@@ -2193,25 +3587,107 @@ fn encode_manifest(manifest: &Manifest, limit: usize) -> Result<Vec<u8>, Durable
         encoder.raw(&segment.digest.0)?;
         encoder.raw(&segment.checksum)?;
     }
-    encoder.u32(
-        u32::try_from(manifest.publications.len()).map_err(|_| DurableError::ResourceLimit)?,
-    )?;
-    for publication in &manifest.publications {
-        encode_publication(&mut encoder, publication)?;
-    }
-    match &manifest.pending_publication {
-        Some(publication) => {
-            encoder.u8(1)?;
+    if format_version < MANIFEST_FORMAT_WITH_GROUPS {
+        let group = manifest
+            .publication_groups
+            .get(&default_publication_group(manifest.scope))
+            .ok_or(DurableError::Corrupt)?;
+        encoder.u32(
+            u32::try_from(group.publications.len()).map_err(|_| DurableError::ResourceLimit)?,
+        )?;
+        for publication in &group.publications {
             encode_publication(&mut encoder, publication)?;
         }
-        None => encoder.u8(0)?,
-    }
-    match &manifest.plan_descriptor {
-        Some(descriptor) => {
-            encoder.u8(1)?;
-            encoder.bytes(descriptor)?;
+        match &group.pending_publication {
+            Some(publication) => {
+                encoder.u8(1)?;
+                encode_publication(&mut encoder, publication)?;
+            }
+            None => encoder.u8(0)?,
         }
-        None => encoder.u8(0)?,
+    } else {
+        if manifest.publication_groups.len() > u32::MAX as usize {
+            return Err(DurableError::ResourceLimit);
+        }
+        encoder.u32(
+            u32::try_from(manifest.publication_groups.len())
+                .map_err(|_| DurableError::ResourceLimit)?,
+        )?;
+        for (id, group) in &manifest.publication_groups {
+            encoder.raw(&id.0)?;
+            match &group.descriptor {
+                Some(descriptor) => {
+                    encoder.u8(1)?;
+                    encoder.u64(descriptor.catalog_revision)?;
+                    if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+                        encoder.u32(
+                            u32::try_from(descriptor.members.len())
+                                .map_err(|_| DurableError::ResourceLimit)?,
+                        )?;
+                        for (view_id, member) in &descriptor.members {
+                            encoder.raw(&view_id.0)?;
+                            encode_optional_u64(&mut encoder, member.plan_revision)?;
+                            encode_optional_digest(&mut encoder, member.plan_digest)?;
+                            encode_optional_u64(&mut encoder, member.schema_revision)?;
+                            encode_optional_digest(&mut encoder, member.schema_digest)?;
+                            encode_optional_digest(&mut encoder, member.input_schema_digest)?;
+                            encode_optional_bytes(&mut encoder, member.plan_descriptor.as_deref())?;
+                        }
+                    } else {
+                        if descriptor.members.len() != 1 {
+                            return Err(DurableError::Corrupt);
+                        }
+                        let member = descriptor
+                            .members
+                            .values()
+                            .next()
+                            .ok_or(DurableError::Corrupt)?;
+                        encoder.u64(member.plan_revision.ok_or(DurableError::Corrupt)?)?;
+                        encoder.raw(&member.plan_digest.ok_or(DurableError::Corrupt)?)?;
+                        encoder.u64(member.schema_revision.ok_or(DurableError::Corrupt)?)?;
+                        encoder.raw(&member.schema_digest.ok_or(DurableError::Corrupt)?)?;
+                        if format_version >= MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING {
+                            encode_optional_digest(&mut encoder, member.input_schema_digest)?;
+                            encode_optional_bytes(&mut encoder, member.plan_descriptor.as_deref())?;
+                        }
+                    }
+                }
+                None => encoder.u8(0)?,
+            }
+            encoder.u64(group.slate_epoch)?;
+            if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+                match group.replay_floor {
+                    Some(floor) => {
+                        encoder.u8(1)?;
+                        encoder.u64(floor.0)?;
+                    }
+                    None => encoder.u8(0)?,
+                }
+            }
+            encode_group_status(&mut encoder, group.status, format_version)?;
+            encoder.u32(
+                u32::try_from(group.publications.len()).map_err(|_| DurableError::ResourceLimit)?,
+            )?;
+            for publication in &group.publications {
+                encode_publication(&mut encoder, publication)?;
+            }
+            match &group.pending_publication {
+                Some(publication) => {
+                    encoder.u8(1)?;
+                    encode_publication(&mut encoder, publication)?;
+                }
+                None => encoder.u8(0)?,
+            }
+        }
+    }
+    if format_version >= MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR {
+        match &manifest.plan_descriptor {
+            Some(descriptor) => {
+                encoder.u8(1)?;
+                encoder.bytes(descriptor)?;
+            }
+            None => encoder.u8(0)?,
+        }
     }
     encoder.sealed()
 }
@@ -2224,8 +3700,11 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
         &[
             FORMAT_VERSION,
             MANIFEST_FORMAT_WITH_PUBLICATIONS,
-            MANIFEST_FORMAT_WITH_PENDING_PUBLICATION,
-            MANIFEST_FORMAT_VERSION,
+            MANIFEST_FORMAT_WITH_PENDING,
+            MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR,
+            MANIFEST_FORMAT_WITH_GROUPS,
+            MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING,
+            MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS,
         ],
     )?;
     let manifest_format = decoder.format_version;
@@ -2233,7 +3712,9 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
     let fence = decode_fence(&mut decoder)?;
     let revision = decoder.u64()?;
     let input_head = Epoch(decoder.u64()?);
-    let slate_epoch = if manifest_format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+    let legacy_slate_epoch = if manifest_format >= MANIFEST_FORMAT_WITH_PUBLICATIONS
+        && manifest_format < MANIFEST_FORMAT_WITH_GROUPS
+    {
         decoder.u64()?
     } else {
         0
@@ -2333,28 +3814,204 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             checksum,
         });
     }
-    let mut publications = Vec::new();
-    if manifest_format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+    let mut publication_groups = BTreeMap::new();
+    if manifest_format >= MANIFEST_FORMAT_WITH_GROUPS {
         let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
-        if count > limits.max_input_segments.saturating_add(1) {
-            return Err(DurableError::ResourceLimit);
+        if count == 0 || count > limits.max_publication_groups {
+            return Err(if count > limits.max_publication_groups {
+                DurableError::ResourceLimit
+            } else {
+                DurableError::Corrupt
+            });
         }
-        publications
-            .try_reserve_exact(count)
-            .map_err(|_| DurableError::ResourceLimit)?;
         for _ in 0..count {
-            publications.push(decode_publication(&mut decoder, limits, manifest_format)?);
-        }
-    }
-    let pending_publication = if manifest_format >= MANIFEST_FORMAT_WITH_PENDING_PUBLICATION {
-        match decoder.u8()? {
-            0 => None,
-            1 => Some(decode_publication(&mut decoder, limits, manifest_format)?),
-            _ => return Err(DurableError::Corrupt),
+            let id = PublicationGroupId(
+                decoder
+                    .raw(16)?
+                    .try_into()
+                    .map_err(|_| DurableError::Corrupt)?,
+            );
+            let descriptor = match decoder.u8()? {
+                0 => None,
+                1 => {
+                    let catalog_revision = decoder.u64()?;
+                    let members = if manifest_format
+                        >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS
+                    {
+                        let member_count =
+                            usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+                        if member_count == 0 || member_count > limits.max_group_members {
+                            return Err(if member_count > limits.max_group_members {
+                                DurableError::ResourceLimit
+                            } else {
+                                DurableError::Corrupt
+                            });
+                        }
+                        let mut members = BTreeMap::new();
+                        let mut previous = None;
+                        for _ in 0..member_count {
+                            let view_id = ViewId(
+                                decoder
+                                    .raw(16)?
+                                    .try_into()
+                                    .map_err(|_| DurableError::Corrupt)?,
+                            );
+                            if previous.is_some_and(|previous| previous >= view_id) {
+                                return Err(DurableError::Corrupt);
+                            }
+                            let member = RecoveredPublicationViewDescriptor {
+                                view_id,
+                                plan_revision: decode_optional_u64(&mut decoder)?,
+                                plan_digest: decode_optional_digest(&mut decoder)?,
+                                schema_revision: decode_optional_u64(&mut decoder)?,
+                                schema_digest: decode_optional_digest(&mut decoder)?,
+                                input_schema_digest: decode_optional_digest(&mut decoder)?,
+                                plan_descriptor: decode_optional_bytes(
+                                    &mut decoder,
+                                    limits.max_manifest_bytes,
+                                )?,
+                            };
+                            if members.insert(view_id, member).is_some() {
+                                return Err(DurableError::Corrupt);
+                            }
+                            previous = Some(view_id);
+                        }
+                        members
+                    } else {
+                        let plan_revision = decoder.u64()?;
+                        let plan_digest = decoder
+                            .raw(32)?
+                            .try_into()
+                            .map_err(|_| DurableError::Corrupt)?;
+                        let schema_revision = decoder.u64()?;
+                        let schema_digest = decoder
+                            .raw(32)?
+                            .try_into()
+                            .map_err(|_| DurableError::Corrupt)?;
+                        let input_schema_digest =
+                            if manifest_format >= MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING {
+                                decode_optional_digest(&mut decoder)?
+                            } else {
+                                None
+                            };
+                        let plan_descriptor =
+                            if manifest_format >= MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING {
+                                decode_optional_bytes(&mut decoder, limits.max_manifest_bytes)?
+                            } else {
+                                None
+                            };
+                        BTreeMap::from([(
+                            ViewId(id.0),
+                            RecoveredPublicationViewDescriptor {
+                                view_id: ViewId(id.0),
+                                plan_revision: Some(plan_revision),
+                                plan_digest: Some(plan_digest),
+                                schema_revision: Some(schema_revision),
+                                schema_digest: Some(schema_digest),
+                                input_schema_digest,
+                                plan_descriptor,
+                            },
+                        )])
+                    };
+                    Some(GroupDescriptor {
+                        catalog_revision,
+                        members,
+                    })
+                }
+                _ => return Err(DurableError::Corrupt),
+            };
+            let slate_epoch = decoder.u64()?;
+            let replay_floor =
+                if manifest_format >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+                    match decoder.u8()? {
+                        0 => None,
+                        1 => Some(Epoch(decoder.u64()?)),
+                        _ => return Err(DurableError::Corrupt),
+                    }
+                } else {
+                    None
+                };
+            let status = decode_group_status(&mut decoder, manifest_format, limits)?;
+            let replay_floor =
+                if manifest_format >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+                    replay_floor
+                } else {
+                    replay_floor_for_status(status)
+                };
+            let publication_count =
+                usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+            if publication_count > limits.max_input_segments.saturating_add(1) {
+                return Err(DurableError::ResourceLimit);
+            }
+            let mut publications = Vec::new();
+            publications
+                .try_reserve_exact(publication_count)
+                .map_err(|_| DurableError::ResourceLimit)?;
+            for _ in 0..publication_count {
+                publications.push(decode_publication(&mut decoder, limits, manifest_format)?);
+            }
+            let pending_publication = match decoder.u8()? {
+                0 => None,
+                1 => Some(decode_publication(&mut decoder, limits, manifest_format)?),
+                _ => return Err(DurableError::Corrupt),
+            };
+            if publication_groups
+                .insert(
+                    id,
+                    PublicationGroup {
+                        descriptor,
+                        slate_epoch,
+                        replay_floor,
+                        pending_publication,
+                        publications,
+                        status,
+                    },
+                )
+                .is_some()
+            {
+                return Err(DurableError::Corrupt);
+            }
         }
     } else {
-        None
-    };
+        let mut publications = Vec::new();
+        if manifest_format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+            let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+            if count > limits.max_input_segments.saturating_add(1) {
+                return Err(DurableError::ResourceLimit);
+            }
+            publications
+                .try_reserve_exact(count)
+                .map_err(|_| DurableError::ResourceLimit)?;
+            for _ in 0..count {
+                publications.push(decode_publication(&mut decoder, limits, manifest_format)?);
+            }
+        }
+        let pending_publication = if manifest_format >= MANIFEST_FORMAT_WITH_PENDING {
+            match decoder.u8()? {
+                0 => None,
+                1 => Some(decode_publication(&mut decoder, limits, manifest_format)?),
+                _ => return Err(DurableError::Corrupt),
+            }
+        } else {
+            None
+        };
+        let descriptor_source = publications.first().or(pending_publication.as_ref());
+        let group_id = default_publication_group(scope);
+        let descriptor = descriptor_source.map(|publication| {
+            descriptor_from_publication(fence.catalog_revision, group_id, publication)
+        });
+        publication_groups.insert(
+            group_id,
+            PublicationGroup {
+                descriptor,
+                slate_epoch: legacy_slate_epoch,
+                replay_floor: Some(Epoch(0)),
+                pending_publication,
+                publications,
+                status: PublicationGroupStatus::Active,
+            },
+        );
+    }
     let plan_descriptor = if manifest_format >= MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR {
         match decoder.u8()? {
             0 => None,
@@ -2365,20 +4022,166 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
         None
     };
     decoder.finish()?;
-    let manifest = Manifest {
+    let mut manifest = Manifest {
         scope,
         fence,
         revision,
         input_head,
-        slate_epoch,
         plan_descriptor,
-        pending_publication,
         clients,
         segments,
-        publications,
+        publication_groups,
     };
+    if manifest_format < MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+        release_expired_group_floors(&mut manifest);
+    }
     validate_publication_history(&manifest, limits)?;
     Ok(manifest)
+}
+
+fn encode_group_status(
+    encoder: &mut Encoder,
+    status: PublicationGroupStatus,
+    format_version: u16,
+) -> Result<(), DurableError> {
+    match status {
+        PublicationGroupStatus::Active => encoder.u8(0),
+        PublicationGroupStatus::Quarantined(quarantine) => {
+            encoder.u8(1)?;
+            encoder.u64(quarantine.failed_epoch.0)?;
+            if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+                encoder.u64(quarantine.retained_until.0)?;
+            }
+            encoder.u8(match quarantine.code {
+                QuarantineCode::Evaluation => 0,
+                QuarantineCode::Overflow => 1,
+                QuarantineCode::ResourceLimit => 2,
+            })?;
+            encoder.raw(&quarantine.diagnostic_digest)?;
+            encoder.u8(match quarantine.replay_state {
+                ReplayState::IncrementalRetained => 0,
+                ReplayState::BackfillRequired => 1,
+            })
+        }
+    }
+}
+
+fn decode_group_status(
+    decoder: &mut Decoder<'_>,
+    format_version: u16,
+    limits: DurableLimits,
+) -> Result<PublicationGroupStatus, DurableError> {
+    match decoder.u8()? {
+        0 => Ok(PublicationGroupStatus::Active),
+        1 => {
+            let failed_epoch = Epoch(decoder.u64()?);
+            let retained_until =
+                if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+                    Epoch(decoder.u64()?)
+                } else {
+                    retained_until(failed_epoch, limits.max_quarantine_retained_segments)?
+                };
+            Ok(PublicationGroupStatus::Quarantined(Quarantine {
+                failed_epoch,
+                retained_until,
+                code: match decoder.u8()? {
+                    0 => QuarantineCode::Evaluation,
+                    1 => QuarantineCode::Overflow,
+                    2 => QuarantineCode::ResourceLimit,
+                    _ => return Err(DurableError::Corrupt),
+                },
+                diagnostic_digest: decoder
+                    .raw(32)?
+                    .try_into()
+                    .map_err(|_| DurableError::Corrupt)?,
+                replay_state: match decoder.u8()? {
+                    0 => ReplayState::IncrementalRetained,
+                    1 => ReplayState::BackfillRequired,
+                    _ => return Err(DurableError::Corrupt),
+                },
+            }))
+        }
+        _ => Err(DurableError::Corrupt),
+    }
+}
+
+fn replay_floor_for_status(status: PublicationGroupStatus) -> Option<Epoch> {
+    match status {
+        PublicationGroupStatus::Active
+        | PublicationGroupStatus::Quarantined(Quarantine {
+            replay_state: ReplayState::IncrementalRetained,
+            ..
+        }) => Some(Epoch(0)),
+        PublicationGroupStatus::Quarantined(Quarantine {
+            replay_state: ReplayState::BackfillRequired,
+            ..
+        }) => None,
+    }
+}
+
+fn encode_optional_u64(encoder: &mut Encoder, value: Option<u64>) -> Result<(), DurableError> {
+    match value {
+        Some(value) => {
+            encoder.u8(1)?;
+            encoder.u64(value)
+        }
+        None => encoder.u8(0),
+    }
+}
+
+fn encode_optional_digest(
+    encoder: &mut Encoder,
+    value: Option<[u8; 32]>,
+) -> Result<(), DurableError> {
+    match value {
+        Some(value) => {
+            encoder.u8(1)?;
+            encoder.raw(&value)
+        }
+        None => encoder.u8(0),
+    }
+}
+
+fn encode_optional_bytes(encoder: &mut Encoder, value: Option<&[u8]>) -> Result<(), DurableError> {
+    match value {
+        Some(value) => {
+            encoder.u8(1)?;
+            encoder.bytes(value)
+        }
+        None => encoder.u8(0),
+    }
+}
+
+fn decode_optional_u64(decoder: &mut Decoder<'_>) -> Result<Option<u64>, DurableError> {
+    match decoder.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(decoder.u64()?)),
+        _ => Err(DurableError::Corrupt),
+    }
+}
+
+fn decode_optional_digest(decoder: &mut Decoder<'_>) -> Result<Option<[u8; 32]>, DurableError> {
+    match decoder.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(
+            decoder
+                .raw(32)?
+                .try_into()
+                .map_err(|_| DurableError::Corrupt)?,
+        )),
+        _ => Err(DurableError::Corrupt),
+    }
+}
+
+fn decode_optional_bytes(
+    decoder: &mut Decoder<'_>,
+    limit: usize,
+) -> Result<Option<Vec<u8>>, DurableError> {
+    match decoder.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(decoder.owned_bytes(limit)?)),
+        _ => Err(DurableError::Corrupt),
+    }
 }
 
 fn encode_publication(
@@ -2429,7 +4232,7 @@ fn decode_publication(
     };
     let upper = Epoch(decoder.u64()?);
     let owner_generation = decoder.u64()?;
-    let staging_owner_generation = if format_version >= MANIFEST_FORMAT_WITH_PENDING_PUBLICATION {
+    let staging_owner_generation = if format_version >= MANIFEST_FORMAT_WITH_PENDING {
         decoder.u64()?
     } else {
         owner_generation
@@ -2772,6 +4575,15 @@ fn encode_payload_parts(
     encode_payload_refs(&schema_refs, &change_refs, limit)
 }
 
+/// Hash a canonical input schema set using the bounded payload codec.
+pub fn input_schema_digest(
+    schemas: &[RelationSchema],
+    limit: usize,
+) -> Result<[u8; 32], DurableError> {
+    let encoded = encode_payload_parts(schemas, &[], limit)?;
+    Ok(Sha256::digest(encoded).into())
+}
+
 fn encode_payload_refs(
     schemas: &[&RelationSchema],
     changes: &[&crate::PkChange],
@@ -2964,12 +4776,138 @@ pub fn decode_result_delta(bytes: &[u8], limit: usize) -> Result<ResultDelta, Du
     Ok(ResultDelta { schema, rows })
 }
 
-pub fn decode_result_record(bytes: &[u8], limit: usize) -> Result<ResultRecord, DurableError> {
-    if bytes.starts_with(RESULT_DELTA_MAGIC) {
+pub fn decode_result_record(
+    bytes: &[u8],
+    limit: usize,
+    max_group_members: usize,
+) -> Result<ResultRecord, DurableError> {
+    if bytes.starts_with(RESULT_GROUP_MAGIC) {
+        decode_result_group_record(bytes, limit, max_group_members).map(ResultRecord::Group)
+    } else if bytes.starts_with(RESULT_DELTA_MAGIC) {
         decode_result_delta(bytes, limit).map(ResultRecord::Delta)
     } else {
         decode_result_snapshot(bytes, limit).map(ResultRecord::Snapshot)
     }
+}
+
+/// Encode one result record. Singleton records retain their existing v1 bytes;
+/// grouped records use a bounded, sorted bundle envelope.
+pub fn encode_result_record(
+    record: &ResultRecord,
+    limit: usize,
+    max_group_members: usize,
+) -> Result<Vec<u8>, DurableError> {
+    match record {
+        ResultRecord::Snapshot(snapshot) => {
+            encode_result_snapshot(&snapshot.schema, &snapshot.rows, limit)
+        }
+        ResultRecord::Delta(delta) => encode_result_delta(&delta.schema, &delta.rows, limit),
+        ResultRecord::Group(group) => encode_result_group_record(group, limit, max_group_members),
+    }
+}
+
+fn encode_result_group_record(
+    group: &ResultGroupRecord,
+    limit: usize,
+    max_group_members: usize,
+) -> Result<Vec<u8>, DurableError> {
+    if group.members.len() < 2 {
+        return Err(DurableError::Corrupt);
+    }
+    if group.members.len() > max_group_members || group.members.len() > limit / (16 + 4 + 42) {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut encoder = Encoder::new(limit);
+    encoder.raw(RESULT_GROUP_MAGIC)?;
+    encoder.u16(RESULT_GROUP_FORMAT_VERSION)?;
+    encoder.u32(u32::try_from(group.members.len()).map_err(|_| DurableError::ResourceLimit)?)?;
+    let mut previous = None;
+    for (index, (view_id, record)) in group.members.iter().enumerate() {
+        if previous.is_some_and(|previous| previous >= *view_id)
+            || matches!(record, ResultRecord::Group(_))
+        {
+            return Err(DurableError::Corrupt);
+        }
+        let future_members = group.members.len() - index - 1;
+        let reserved = 16usize
+            .checked_add(4 + CHECKSUM_BYTES)
+            .and_then(|reserved| {
+                future_members
+                    .checked_mul(16 + 4 + 42)
+                    .and_then(|future| reserved.checked_add(future))
+            })
+            .ok_or(DurableError::ResourceLimit)?;
+        let remaining = limit
+            .checked_sub(encoder.bytes.len())
+            .and_then(|remaining| remaining.checked_sub(reserved))
+            .ok_or(DurableError::ResourceLimit)?;
+        let bytes = match record {
+            ResultRecord::Snapshot(snapshot) => {
+                encode_result_snapshot(&snapshot.schema, &snapshot.rows, remaining)?
+            }
+            ResultRecord::Delta(delta) => {
+                encode_result_delta(&delta.schema, &delta.rows, remaining)?
+            }
+            ResultRecord::Group(_) => return Err(DurableError::Corrupt),
+        };
+        encoder.raw(&view_id.0)?;
+        encoder.bytes(&bytes)?;
+        previous = Some(*view_id);
+    }
+    encoder.sealed()
+}
+
+fn decode_result_group_record(
+    bytes: &[u8],
+    limit: usize,
+    max_group_members: usize,
+) -> Result<ResultGroupRecord, DurableError> {
+    let mut decoder = Decoder::new_with_versions(
+        bytes,
+        limit,
+        RESULT_GROUP_MAGIC,
+        &[RESULT_GROUP_FORMAT_VERSION],
+    )?;
+    let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+    if count < 2 || count > max_group_members || count > limit / (16 + 4 + 42) {
+        return Err(
+            if count > max_group_members || count > limit / (16 + 4 + 42) {
+                DurableError::ResourceLimit
+            } else {
+                DurableError::Corrupt
+            },
+        );
+    }
+    let mut members = Vec::new();
+    members
+        .try_reserve_exact(count)
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for _ in 0..count {
+        let view_id = ViewId(
+            decoder
+                .raw(16)?
+                .try_into()
+                .map_err(|_| DurableError::Corrupt)?,
+        );
+        if members
+            .last()
+            .is_some_and(|(previous, _): &(ViewId, ResultRecord)| *previous >= view_id)
+        {
+            return Err(DurableError::Corrupt);
+        }
+        let encoded = decoder.bytes(limit)?;
+        let record = decode_result_record(encoded, limit, max_group_members)?;
+        if matches!(record, ResultRecord::Group(_)) {
+            return Err(DurableError::Corrupt);
+        }
+        members.push((view_id, record));
+    }
+    decoder.finish()?;
+    let group = ResultGroupRecord { members };
+    if encode_result_group_record(&group, limit, max_group_members)? != bytes {
+        return Err(DurableError::Corrupt);
+    }
+    Ok(group)
 }
 
 fn encode_segment(
@@ -3058,6 +4996,14 @@ mod codec_tests {
         }
     }
 
+    fn binding_digest() -> [u8; 32] {
+        input_schema_digest(&[schema()], 8192).unwrap()
+    }
+
+    fn plan_descriptor_bytes() -> Vec<u8> {
+        b"test-plan-descriptor-v1".to_vec()
+    }
+
     fn row(field: u64, value: i64) -> Row {
         let schema = Schema::new(vec![Field {
             id: FieldId(field),
@@ -3101,6 +5047,9 @@ mod codec_tests {
             max_segment_bytes: 8192,
             max_input_segments: 4,
             max_attempts: 4,
+            max_publication_groups: 4,
+            max_group_members: 8,
+            max_quarantine_retained_segments: 3,
         }
     }
 
@@ -3120,101 +5069,6 @@ mod codec_tests {
             catalog_revision: 10,
             authorization_revision: 11,
         }
-    }
-
-    #[test]
-    fn manifests_v1_and_v2_decode_without_publication_descriptors() {
-        for format in [FORMAT_VERSION, MANIFEST_FORMAT_WITH_PUBLICATIONS] {
-            let mut encoder = Encoder::new(32_768);
-            encoder.raw(MANIFEST_MAGIC).unwrap();
-            encoder.u16(format).unwrap();
-            encode_scope(&mut encoder, scope()).unwrap();
-            encode_fence(&mut encoder, fence()).unwrap();
-            encoder.u64(0).unwrap();
-            encoder.u64(0).unwrap();
-            if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
-                encoder.u64(0).unwrap();
-            }
-            encoder.u32(0).unwrap();
-            encoder.u32(0).unwrap();
-            if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
-                encoder.u32(0).unwrap();
-            }
-            let decoded = decode_manifest(&encoder.sealed().unwrap(), durable_limits()).unwrap();
-            assert_eq!(decoded.plan_descriptor, None);
-            assert!(decoded.publications.is_empty());
-            assert_eq!(decoded.slate_epoch, 0);
-        }
-    }
-
-    #[test]
-    fn manifest_v2_preserves_publication_chain_without_staging_owner_field() {
-        let first = publication(fence().owner_generation, None, 0, 1);
-        let second = publication(fence().owner_generation, Some(first.id), 1, 2);
-        let mut encoder = Encoder::new(32_768);
-        encoder.raw(MANIFEST_MAGIC).unwrap();
-        encoder.u16(MANIFEST_FORMAT_WITH_PUBLICATIONS).unwrap();
-        encode_scope(&mut encoder, scope()).unwrap();
-        encode_fence(&mut encoder, fence()).unwrap();
-        encoder.u64(0).unwrap();
-        encoder.u64(2).unwrap();
-        encoder.u64(2).unwrap();
-        encoder.u32(0).unwrap();
-        encoder.u32(0).unwrap();
-        encoder.u32(2).unwrap();
-        encode_publication_v2(&mut encoder, &first);
-        encode_publication_v2(&mut encoder, &second);
-
-        let decoded = decode_manifest(&encoder.sealed().unwrap(), durable_limits()).unwrap();
-        assert_eq!(decoded.publications, vec![first.clone(), second.clone()]);
-        assert_eq!(decoded.publications[0].id, first.id);
-        assert_eq!(decoded.publications[1].id, second.id);
-        assert!(decoded.plan_descriptor.is_none());
-    }
-
-    #[test]
-    fn manifest_v3_upgrade_preserves_publication_identity() {
-        let first = publication(fence().owner_generation, None, 0, 1);
-        let second = publication(fence().owner_generation, Some(first.id), 1, 2);
-        let manifest = Manifest {
-            scope: scope(),
-            fence: fence(),
-            revision: 0,
-            input_head: Epoch(2),
-            slate_epoch: 2,
-            plan_descriptor: None,
-            pending_publication: None,
-            clients: BTreeMap::new(),
-            segments: Vec::new(),
-            publications: vec![first.clone(), second.clone()],
-        };
-        let encoded = encode_manifest(&manifest, 32_768).unwrap();
-        let mut legacy = encoded[..encoded.len() - CHECKSUM_BYTES].to_vec();
-        assert_eq!(legacy.pop(), Some(0));
-        legacy[4..6].copy_from_slice(&MANIFEST_FORMAT_WITH_PENDING_PUBLICATION.to_le_bytes());
-        let digest: [u8; 32] = Sha256::digest(&legacy).into();
-        legacy.extend_from_slice(&digest);
-
-        let decoded = decode_manifest(&legacy, durable_limits()).unwrap();
-        assert_eq!(decoded.plan_descriptor, None);
-        assert_eq!(decoded.slate_epoch, 2);
-        assert_eq!(decoded.pending_publication, None);
-        assert_eq!(decoded.publications, vec![first.clone(), second.clone()]);
-
-        let mut upgraded = decoded;
-        upgraded.plan_descriptor = Some(b"versioned-plan-descriptor".to_vec());
-        let upgraded = decode_manifest(
-            &encode_manifest(&upgraded, 32_768).unwrap(),
-            durable_limits(),
-        )
-        .unwrap();
-        assert_eq!(upgraded.publications, vec![first.clone(), second.clone()]);
-        assert_eq!(upgraded.publications[0].id, first.id);
-        assert_eq!(upgraded.publications[1].id, second.id);
-        assert_eq!(
-            upgraded.plan_descriptor.as_deref(),
-            Some(b"versioned-plan-descriptor".as_slice())
-        );
     }
 
     fn snapshot_bytes(value: u8) -> Vec<u8> {
@@ -3267,7 +5121,64 @@ mod codec_tests {
         }
     }
 
-    fn encode_publication_v2(encoder: &mut Encoder, publication: &Publication) {
+    fn publication_for_group(
+        group: PublicationGroupId,
+        owner_generation: u64,
+        parent: Option<PublicationId>,
+        upper: u64,
+        value: u8,
+    ) -> Publication {
+        let mut publication = publication(owner_generation, parent, upper, value);
+        publication.id = publication_id_for_group(
+            scope(),
+            group,
+            owner_generation,
+            publication.upper,
+            publication.parent,
+            publication.plan_digest,
+            publication.schema_digest,
+            publication.snapshot_digest,
+        );
+        publication.snapshot_key = snapshot_key_for_group(
+            scope(),
+            group,
+            publication.staging_owner_generation,
+            publication.upper,
+            publication.plan_digest,
+            publication.schema_digest,
+            publication.snapshot_digest,
+        );
+        publication
+    }
+
+    fn view_descriptor(
+        group: PublicationGroupId,
+        publication: &Publication,
+        input_digest: [u8; 32],
+        plan_descriptor: &[u8],
+    ) -> PublicationViewDescriptor {
+        PublicationViewDescriptor {
+            view_id: ViewId(group.0),
+            plan_revision: publication.plan_revision,
+            plan_digest: publication.plan_digest,
+            schema_revision: publication.schema_revision,
+            schema_digest: publication.schema_digest,
+            input_schema_digest: input_digest,
+            plan_descriptor: plan_descriptor.to_vec(),
+        }
+    }
+
+    fn group_request(
+        group_id: PublicationGroupId,
+        member: PublicationViewDescriptor,
+    ) -> PublicationGroupRequest {
+        PublicationGroupRequest {
+            group_id,
+            members: vec![member],
+        }
+    }
+
+    fn encode_legacy_publication(encoder: &mut Encoder, publication: &Publication, format: u16) {
         encoder.raw(&publication.id.0).unwrap();
         match publication.parent {
             Some(parent) => {
@@ -3278,6 +5189,9 @@ mod codec_tests {
         }
         encoder.u64(publication.upper.0).unwrap();
         encoder.u64(publication.owner_generation).unwrap();
+        if format >= MANIFEST_FORMAT_WITH_PENDING {
+            encoder.u64(publication.staging_owner_generation).unwrap();
+        }
         encoder.u64(publication.plan_revision).unwrap();
         encoder.raw(&publication.plan_digest).unwrap();
         encoder.u64(publication.schema_revision).unwrap();
@@ -3287,6 +5201,1351 @@ mod codec_tests {
             .u64(u64::try_from(publication.snapshot_bytes).unwrap())
             .unwrap();
         encoder.raw(&publication.snapshot_digest).unwrap();
+    }
+
+    fn legacy_manifest_bytes(
+        format: u16,
+        slate_epoch: u64,
+        publications: &[Publication],
+        pending: Option<&Publication>,
+        plan_descriptor: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut encoder = Encoder::new(32_768);
+        encoder.raw(MANIFEST_MAGIC).unwrap();
+        encoder.u16(format).unwrap();
+        encode_scope(&mut encoder, scope()).unwrap();
+        encode_fence(&mut encoder, fence()).unwrap();
+        encoder.u64(17).unwrap();
+        encoder.u64(0).unwrap();
+        if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+            encoder.u64(slate_epoch).unwrap();
+        }
+        encoder.u32(0).unwrap(); // clients
+        encoder.u32(0).unwrap(); // accepted input segments
+        if format >= MANIFEST_FORMAT_WITH_PUBLICATIONS {
+            encoder
+                .u32(u32::try_from(publications.len()).unwrap())
+                .unwrap();
+            for publication in publications {
+                encode_legacy_publication(&mut encoder, publication, format);
+            }
+        }
+        if format >= MANIFEST_FORMAT_WITH_PENDING {
+            match pending {
+                Some(publication) => {
+                    encoder.u8(1).unwrap();
+                    encode_legacy_publication(&mut encoder, publication, format);
+                }
+                None => encoder.u8(0).unwrap(),
+            }
+        }
+        if format >= MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR {
+            match plan_descriptor {
+                Some(descriptor) => {
+                    encoder.u8(1).unwrap();
+                    encoder.bytes(descriptor).unwrap();
+                }
+                None => encoder.u8(0).unwrap(),
+            }
+        }
+        encoder.sealed().unwrap()
+    }
+
+    #[test]
+    fn old_manifests_migrate_the_single_chain_into_the_default_group() {
+        let limits = durable_limits();
+        let default = default_publication_group(scope());
+
+        let v1 = decode_manifest(
+            &legacy_manifest_bytes(FORMAT_VERSION, 0, &[], None, None),
+            limits,
+        )
+        .unwrap();
+        let v1_group = v1.publication_groups.get(&default).unwrap();
+        assert_eq!(v1_group.slate_epoch, 0);
+        assert!(v1_group.publications.is_empty());
+        assert_eq!(v1_group.status, PublicationGroupStatus::Active);
+
+        let prior = publication(9, None, 0, 1);
+        let default_identity = publication_id_for_group(
+            scope(),
+            default,
+            prior.owner_generation,
+            prior.upper,
+            prior.parent,
+            prior.plan_digest,
+            prior.schema_digest,
+            prior.snapshot_digest,
+        );
+        let default_key = snapshot_key_for_group(
+            scope(),
+            default,
+            prior.staging_owner_generation,
+            prior.upper,
+            prior.plan_digest,
+            prior.schema_digest,
+            prior.snapshot_digest,
+        );
+        assert_eq!(default_identity, prior.id);
+        assert_eq!(default_key, prior.snapshot_key);
+        let v2 = decode_manifest(
+            &legacy_manifest_bytes(
+                MANIFEST_FORMAT_WITH_PUBLICATIONS,
+                7,
+                std::slice::from_ref(&prior),
+                None,
+                None,
+            ),
+            limits,
+        )
+        .unwrap();
+        let v2_group = v2.publication_groups.get(&default).unwrap();
+        assert_eq!(v2_group.slate_epoch, 7);
+        assert_eq!(v2_group.publications, [prior.clone()]);
+        assert_eq!(v2_group.publications[0].id, prior.id);
+        assert_eq!(
+            v2_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].plan_digest,
+            Some(prior.plan_digest)
+        );
+        assert_eq!(
+            v2_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].input_schema_digest,
+            None
+        );
+
+        let pending = publication(9, None, 0, 2);
+        let v3 = decode_manifest(
+            &legacy_manifest_bytes(MANIFEST_FORMAT_WITH_PENDING, 11, &[], Some(&pending), None),
+            limits,
+        )
+        .unwrap();
+        let v3_group = v3.publication_groups.get(&default).unwrap();
+        assert_eq!(v3_group.slate_epoch, 11);
+        assert_eq!(v3_group.pending_publication, Some(pending.clone()));
+        assert_eq!(
+            v3_group.pending_publication.as_ref().unwrap().id,
+            pending.id
+        );
+        assert_eq!(
+            v3_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].input_schema_digest,
+            None
+        );
+
+        let v4 = decode_manifest(
+            &legacy_manifest_bytes(
+                MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR,
+                13,
+                std::slice::from_ref(&prior),
+                None,
+                Some(b"root-plan-v4"),
+            ),
+            limits,
+        )
+        .unwrap();
+        assert_eq!(
+            v4.plan_descriptor.as_deref(),
+            Some(b"root-plan-v4".as_slice())
+        );
+        assert_eq!(
+            v4.publication_groups
+                .get(&default)
+                .unwrap()
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .members[&ViewId(default.0)]
+                .input_schema_digest,
+            None
+        );
+        assert_eq!(v4.publication_groups.get(&default).unwrap().slate_epoch, 13);
+
+        let v5 = encode_manifest_with_version(
+            &v4,
+            limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_GROUPS,
+        )
+        .unwrap();
+        let v5 = decode_manifest(&v5, limits).unwrap();
+        let v5_group = v5.publication_groups.get(&default).unwrap();
+        assert_eq!(
+            v5.plan_descriptor.as_deref(),
+            Some(b"root-plan-v4".as_slice())
+        );
+        assert_eq!(v5_group.publications, [prior.clone()]);
+        assert_eq!(
+            v5_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].input_schema_digest,
+            None
+        );
+        assert_eq!(
+            v5_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].plan_descriptor,
+            None
+        );
+
+        let mut v6 = v5.clone();
+        v6.plan_descriptor = Some(plan_descriptor_bytes());
+        let descriptor = v6
+            .publication_groups
+            .get_mut(&default)
+            .unwrap()
+            .descriptor
+            .as_mut()
+            .unwrap()
+            .members
+            .get_mut(&ViewId(default.0))
+            .unwrap();
+        descriptor.input_schema_digest = Some(binding_digest());
+        descriptor.plan_descriptor = Some(plan_descriptor_bytes());
+        let v6 = decode_manifest(
+            &encode_manifest_with_version(
+                &v6,
+                limits.max_manifest_bytes,
+                MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING,
+            )
+            .unwrap(),
+            limits,
+        )
+        .unwrap();
+        let v6_group = v6.publication_groups.get(&default).unwrap();
+        assert_eq!(
+            v6_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].input_schema_digest,
+            Some(binding_digest())
+        );
+        assert_eq!(
+            v6_group.descriptor.as_ref().unwrap().members[&ViewId(default.0)].plan_descriptor,
+            Some(plan_descriptor_bytes())
+        );
+
+        let rewritten = encode_manifest(&v2, limits.max_manifest_bytes).unwrap();
+        let current = decode_manifest(&rewritten, limits).unwrap();
+        assert_eq!(
+            current
+                .publication_groups
+                .get(&default)
+                .unwrap()
+                .publications,
+            [prior]
+        );
+    }
+
+    #[tokio::test]
+    async fn v6_accepted_history_and_singleton_publication_reopen_as_v7() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let db = Db::builder("g2/v6-migration-slate", store.clone())
+            .build()
+            .await
+            .unwrap();
+        let root = Path::from("g2/v6-migration-root");
+        let limits = durable_limits();
+        let group = default_publication_group(scope());
+        let proposal = publication(9, None, 0, 1);
+        let member = view_descriptor(group, &proposal, binding_digest(), &plan_descriptor_bytes());
+        let requests = [group_request(group, member.clone())];
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group, 9, &[member])
+            .await
+            .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .accept(input(crate::PkChange::new(
+                    PrimaryKey::new(RelationId(7), row(1, 9)),
+                    None,
+                    Some(row(2, 20)),
+                )))
+                .await
+                .unwrap(),
+            Outcome::Accepted { position: Epoch(0) }
+        );
+        let (stage_key, stage_owner) = state.reserve_publication(&proposal).await.unwrap();
+        assert_eq!(stage_key, proposal.snapshot_key);
+        assert_eq!(stage_owner, 9);
+        stage(&db, &proposal, 1).await;
+        state
+            .publish_cut(&db, None, proposal.clone())
+            .await
+            .unwrap();
+        assert_eq!(state.input_head(), Epoch(1));
+        assert_eq!(state.group_publications(group), &[proposal.clone()]);
+
+        let v6_bytes = encode_manifest_with_version(
+            &state.manifest,
+            limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING,
+        )
+        .unwrap();
+        let v6_digest = checksum(&v6_bytes).unwrap();
+        let v6_path = manifest_path(&root, state.manifest.revision, v6_digest);
+        state
+            .put_immutable(&Path::from(v6_path.clone()), &v6_bytes)
+            .await
+            .unwrap();
+        let root_bytes = encode_root(
+            &Root {
+                scope: scope(),
+                revision: state.manifest.revision,
+                manifest_path: v6_path,
+                manifest_digest: v6_digest,
+            },
+            root_limit(limits),
+        )
+        .unwrap();
+        store
+            .put_opts(
+                &root,
+                root_bytes.into(),
+                PutMode::Update(state.root_version.clone()).into(),
+            )
+            .await
+            .unwrap();
+        drop(state);
+
+        let (reopened, replay) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            Fence {
+                owner_generation: 10,
+                ..fence()
+            },
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(replay[0].position, Epoch(0));
+        assert_eq!(
+            reopened.image(&PrimaryKey::new(RelationId(7), row(1, 9))),
+            Some(&row(2, 20))
+        );
+        assert_eq!(reopened.input_head(), Epoch(1));
+        assert_eq!(reopened.group_publications(group), &[proposal]);
+        assert_eq!(reopened.group_replay_floor(group).unwrap(), Some(Epoch(0)));
+
+        let migrated = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        let migrated_bytes = encode_manifest(&migrated, limits.max_manifest_bytes).unwrap();
+        assert_eq!(
+            &migrated_bytes[4..6],
+            &MANIFEST_FORMAT_VERSION.to_le_bytes()
+        );
+        let descriptors =
+            DurableAdmission::read_group_plan_descriptors(store, root, scope(), limits)
+                .await
+                .unwrap();
+        assert_eq!(descriptors.len(), 1);
+        assert_eq!(descriptors[0].members.len(), 1);
+        assert_eq!(
+            descriptors[0].members[&ViewId(group.0)].plan_descriptor,
+            Some(plan_descriptor_bytes())
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_groups_keep_heads_and_pending_stages_independent() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let limits = durable_limits();
+        let root = Path::from("g2/grouped-root");
+        let group_a = default_publication_group(scope());
+        let group_b = PublicationGroupId([6; 16]);
+        let a = publication(9, None, 0, 1);
+        let b = publication_for_group(group_b, 9, None, 0, 2);
+        let input_digest = binding_digest();
+        let plan_descriptor = plan_descriptor_bytes();
+        let descriptor_a = view_descriptor(group_a, &a, input_digest, &plan_descriptor);
+        let descriptor_b = view_descriptor(group_b, &b, input_digest, &plan_descriptor);
+        let group_descriptors = [
+            group_request(group_a, descriptor_a.clone()),
+            group_request(group_b, descriptor_b.clone()),
+        ];
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root,
+            scope(),
+            fence(),
+            limits,
+            &group_descriptors,
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group_a, 9, &[descriptor_a.clone()])
+            .await
+            .unwrap();
+        state
+            .bind_plan_descriptor(
+                plan_descriptor.clone(),
+                limits.max_manifest_bytes,
+                a.plan_revision,
+                a.plan_digest,
+            )
+            .await
+            .unwrap();
+        assert_eq!(state.plan_descriptor(), Some(plan_descriptor.as_slice()));
+        let same_snapshot_b = publication_for_group(group_b, 9, None, 0, 1);
+        assert_ne!(same_snapshot_b.id, a.id);
+        assert_ne!(same_snapshot_b.snapshot_key, a.snapshot_key);
+        state
+            .register_publication_group(group_b, 9, &[descriptor_b.clone()])
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .manifest
+                .publication_groups
+                .get(&group_b)
+                .unwrap()
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .members[&ViewId(group_b.0)]
+                .input_schema_digest,
+            Some(input_digest)
+        );
+        assert_eq!(
+            state
+                .manifest
+                .publication_groups
+                .get(&group_b)
+                .unwrap()
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .members[&ViewId(group_b.0)]
+                .plan_descriptor,
+            Some(plan_descriptor.clone())
+        );
+        state
+            .register_publication_group(group_b, 9, &[descriptor_b.clone()])
+            .await
+            .unwrap();
+        assert!(matches!(
+            state
+                .register_publication_group(
+                    group_b,
+                    9,
+                    &[PublicationViewDescriptor {
+                        plan_digest: [99; 32],
+                        ..descriptor_b.clone()
+                    }],
+                )
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            state
+                .register_publication_group(
+                    group_b,
+                    9,
+                    &[PublicationViewDescriptor {
+                        plan_descriptor: b"different-plan-descriptor".to_vec(),
+                        ..descriptor_b.clone()
+                    }],
+                )
+                .await,
+            Err(DurableError::Conflict)
+        ));
+
+        let (a_key, _) = state.reserve_publication(&a).await.unwrap();
+        let (b_key, _) = state.reserve_group_publication(group_b, &b).await.unwrap();
+        assert_ne!(a_key, b_key);
+        assert_eq!(
+            state.reserve_group_publication(group_b, &b).await.unwrap(),
+            (b_key.clone(), 9)
+        );
+        assert_eq!(
+            state
+                .manifest
+                .publication_groups
+                .get(&group_a)
+                .unwrap()
+                .pending_publication
+                .as_ref(),
+            Some(&a)
+        );
+        assert_eq!(
+            state
+                .manifest
+                .publication_groups
+                .get(&group_b)
+                .unwrap()
+                .pending_publication
+                .as_ref(),
+            Some(&b)
+        );
+
+        let db_a = Db::builder("g2/group-a", store.clone())
+            .build()
+            .await
+            .unwrap();
+        let db_b = Db::builder("g2/group-b", store.clone())
+            .build()
+            .await
+            .unwrap();
+        stage(&db_b, &b, 2).await;
+        state
+            .publish_group_cut(group_b, &db_b, None, b.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            state
+                .manifest
+                .publication_groups
+                .get(&group_a)
+                .unwrap()
+                .pending_publication
+                .as_ref(),
+            Some(&a)
+        );
+        assert_eq!(
+            state
+                .manifest
+                .publication_groups
+                .get(&group_b)
+                .unwrap()
+                .pending_publication
+                .as_ref(),
+            None
+        );
+        assert_eq!(state.group_published_upper(group_a), None);
+        assert_eq!(state.group_published_upper(group_b), Some(Epoch(0)));
+        assert!(state.group_publications(group_a).is_empty());
+        assert_eq!(state.group_publications(group_b), &[b.clone()]);
+
+        stage(&db_a, &a, 1).await;
+        state.publish_cut(&db_a, None, a.clone()).await.unwrap();
+        assert_eq!(state.group_published_upper(group_a), Some(Epoch(0)));
+        assert_eq!(state.group_publications(group_a), &[a]);
+        assert_eq!(state.group_publications(group_b), &[b]);
+    }
+
+    #[tokio::test]
+    async fn quarantine_is_fenced_idempotent_and_codec_persistent() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let limits = durable_limits();
+        let root = Path::from("g2/quarantine-root");
+        let group = default_publication_group(scope());
+        let descriptor = publication(9, None, 0, 1);
+        let sibling = PublicationGroupId([77; 16]);
+        let sibling_publication = publication_for_group(sibling, 9, None, 0, 2);
+        let input_digest = binding_digest();
+        let plan_descriptor = plan_descriptor_bytes();
+        let member = view_descriptor(group, &descriptor, input_digest, &plan_descriptor);
+        let sibling_member = view_descriptor(
+            sibling,
+            &sibling_publication,
+            input_digest,
+            &plan_descriptor,
+        );
+        let requests = [
+            group_request(group, member.clone()),
+            group_request(sibling, sibling_member.clone()),
+        ];
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group, 9, &[member])
+            .await
+            .unwrap();
+        state
+            .register_publication_group(sibling, 9, &[sibling_member])
+            .await
+            .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        let accepted = input(crate::PkChange::new(
+            PrimaryKey::new(RelationId(7), row(1, 9)),
+            None,
+            Some(row(2, 20)),
+        ));
+        assert_eq!(
+            state.accept(accepted).await.unwrap(),
+            Outcome::Accepted { position: Epoch(0) }
+        );
+
+        let code = QuarantineCode::Overflow;
+        let diagnostic_digest = [33; 32];
+        assert!(matches!(
+            state
+                .quarantine_group(group, 8, None, 1, Epoch(0), code, diagnostic_digest)
+                .await,
+            Err(DurableError::Fenced)
+        ));
+        assert!(matches!(
+            state
+                .quarantine_group(
+                    group,
+                    9,
+                    Some(PublicationId([90; 32])),
+                    1,
+                    Epoch(0),
+                    code,
+                    diagnostic_digest,
+                )
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            state
+                .quarantine_group(group, 9, None, 2, Epoch(0), code, diagnostic_digest)
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        state
+            .quarantine_group(group, 9, None, 1, Epoch(0), code, diagnostic_digest)
+            .await
+            .unwrap();
+        let quarantined = Quarantine {
+            failed_epoch: Epoch(0),
+            retained_until: Epoch(3),
+            code,
+            diagnostic_digest,
+            replay_state: ReplayState::IncrementalRetained,
+        };
+        assert_eq!(
+            state.group_status(group),
+            Some(PublicationGroupStatus::Quarantined(quarantined))
+        );
+        assert_eq!(state.group_replay_floor(group).unwrap(), Some(Epoch(0)));
+        assert_eq!(state.group_replay_floor(sibling).unwrap(), Some(Epoch(0)));
+        state
+            .quarantine_group(group, 9, None, 1, Epoch(0), code, diagnostic_digest)
+            .await
+            .unwrap();
+        assert!(matches!(
+            state
+                .quarantine_group(
+                    group,
+                    9,
+                    None,
+                    1,
+                    Epoch(0),
+                    QuarantineCode::Evaluation,
+                    diagnostic_digest,
+                )
+                .await,
+            Err(DurableError::Conflict)
+        ));
+        assert!(matches!(
+            state.reserve_group_publication(group, &descriptor).await,
+            Err(DurableError::Quarantined)
+        ));
+
+        let mut final_input = None;
+        for sequence in 16..=18 {
+            let key = i64::try_from(sequence).unwrap();
+            let mut next_input = input(crate::PkChange::new(
+                PrimaryKey::new(RelationId(7), row(1, key)),
+                None,
+                Some(row(2, key * 2)),
+            ));
+            next_input.identity.sequence = Sequence(sequence);
+            assert_eq!(
+                state.accept(next_input).await.unwrap(),
+                Outcome::Accepted {
+                    position: Epoch(sequence - 15),
+                }
+            );
+            assert_eq!(
+                state.group_replay_floor(group).unwrap(),
+                if sequence <= 17 { Some(Epoch(0)) } else { None }
+            );
+            assert_eq!(state.group_replay_floor(sibling).unwrap(), Some(Epoch(0)));
+            if sequence == 18 {
+                final_input = Some(next_input);
+            }
+        }
+        assert_eq!(state.input_head(), Epoch(4));
+        let expired = Quarantine {
+            replay_state: ReplayState::BackfillRequired,
+            ..quarantined
+        };
+        assert_eq!(
+            state.group_status(group),
+            Some(PublicationGroupStatus::Quarantined(expired))
+        );
+        assert_eq!(state.group_replay_floor(group).unwrap(), None);
+
+        let next_fence = Fence {
+            owner_generation: 10,
+            ..fence()
+        };
+        let (mut successor, replay) = DurableAdmission::open_with_replay_and_groups(
+            store,
+            root,
+            scope(),
+            next_fence,
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.len(), 4);
+        assert_eq!(successor.input_head(), Epoch(4));
+        assert_eq!(successor.group_status(group), state.group_status(group));
+        assert_eq!(successor.group_replay_floor(group).unwrap(), None);
+        assert_eq!(
+            successor.group_replay_floor(sibling).unwrap(),
+            Some(Epoch(0))
+        );
+        let retried = successor
+            .accept_with_receipt(final_input.ok_or(DurableError::Corrupt).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(retried.outcome, Outcome::Accepted { position: Epoch(3) });
+        assert_eq!(successor.input_head(), Epoch(4));
+        assert_eq!(successor.group_replay_floor(group).unwrap(), None);
+        assert_eq!(successor.group_published_upper(group), None);
+        let quarantined_status = successor.group_status(group);
+        let quarantined_publications = successor.group_publications(group).to_vec();
+        successor
+            .record_group_slate_epoch(group, 10, 1)
+            .await
+            .unwrap();
+        assert_eq!(successor.group_slate_epoch(group), Some(1));
+        assert_eq!(successor.group_status(group), quarantined_status);
+        assert_eq!(
+            successor.group_publications(group),
+            quarantined_publications
+        );
+        let bytes = encode_manifest(&successor.manifest, limits.max_manifest_bytes).unwrap();
+        let recovered = decode_manifest(&bytes, limits).unwrap();
+        assert_eq!(recovered.input_head, Epoch(4));
+        assert_eq!(
+            recovered.publication_groups.get(&group).unwrap().status,
+            PublicationGroupStatus::Quarantined(expired)
+        );
+        assert_eq!(
+            recovered
+                .publication_groups
+                .get(&group)
+                .unwrap()
+                .replay_floor,
+            None
+        );
+        assert_eq!(
+            recovered
+                .publication_groups
+                .get(&sibling)
+                .unwrap()
+                .replay_floor,
+            Some(Epoch(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_requires_backfill_when_the_hard_cap_cannot_reach_its_quota() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut limits = durable_limits();
+        limits.max_input_segments = 4;
+        limits.max_quarantine_retained_segments = 2;
+        let root = Path::from("g2/quarantine-cap-root");
+        let group = default_publication_group(scope());
+        let sibling = PublicationGroupId([78; 16]);
+        let proposal = publication(9, None, 0, 1);
+        let sibling_proposal = publication_for_group(sibling, 9, None, 0, 2);
+        let input_digest = binding_digest();
+        let plan_descriptor = plan_descriptor_bytes();
+        let member = view_descriptor(group, &proposal, input_digest, &plan_descriptor);
+        let sibling_member =
+            view_descriptor(sibling, &sibling_proposal, input_digest, &plan_descriptor);
+        let requests = [
+            group_request(group, member.clone()),
+            group_request(sibling, sibling_member.clone()),
+        ];
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group, 9, &[member])
+            .await
+            .unwrap();
+        state
+            .register_publication_group(sibling, 9, &[sibling_member])
+            .await
+            .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+
+        for sequence in 16..=18 {
+            let mut next_input = input(crate::PkChange::new(
+                PrimaryKey::new(RelationId(7), row(1, i64::try_from(sequence).unwrap())),
+                None,
+                Some(row(2, i64::try_from(sequence * 2).unwrap())),
+            ));
+            next_input.identity.sequence = Sequence(sequence);
+            assert_eq!(
+                state.accept(next_input).await.unwrap(),
+                Outcome::Accepted {
+                    position: Epoch(sequence - 16),
+                }
+            );
+        }
+        assert_eq!(state.input_head(), Epoch(3));
+        assert_eq!(state.manifest.segments.len(), 3);
+
+        state
+            .quarantine_group(
+                group,
+                9,
+                None,
+                1,
+                Epoch(2),
+                QuarantineCode::Overflow,
+                [34; 32],
+            )
+            .await
+            .unwrap();
+        let quarantine = Quarantine {
+            failed_epoch: Epoch(2),
+            retained_until: Epoch(4),
+            code: QuarantineCode::Overflow,
+            diagnostic_digest: [34; 32],
+            replay_state: ReplayState::BackfillRequired,
+        };
+        assert_eq!(
+            state.group_status(group),
+            Some(PublicationGroupStatus::Quarantined(quarantine))
+        );
+        assert_eq!(state.group_replay_floor(group).unwrap(), None);
+        assert_eq!(state.group_replay_floor(sibling).unwrap(), Some(Epoch(0)));
+
+        let mut final_input = input(crate::PkChange::new(
+            PrimaryKey::new(RelationId(7), row(1, 99)),
+            None,
+            Some(row(2, 198)),
+        ));
+        final_input.identity.sequence = Sequence(19);
+        assert_eq!(
+            state.accept(final_input).await.unwrap(),
+            Outcome::Accepted { position: Epoch(3) }
+        );
+        assert_eq!(state.group_replay_floor(group).unwrap(), None);
+        assert_eq!(state.input_head(), Epoch(4));
+
+        let (reopened, replay) = DurableAdmission::open_with_replay_and_groups(
+            store,
+            root,
+            scope(),
+            Fence {
+                owner_generation: 10,
+                ..fence()
+            },
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.len(), 4);
+        assert_eq!(
+            reopened.group_status(group),
+            Some(PublicationGroupStatus::Quarantined(quarantine))
+        );
+        assert_eq!(reopened.group_replay_floor(group).unwrap(), None);
+        assert_eq!(
+            reopened.group_replay_floor(sibling).unwrap(),
+            Some(Epoch(0))
+        );
+    }
+
+    #[tokio::test]
+    async fn quarantine_keeps_a_partially_consumed_quota_when_remaining_capacity_suffices() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut limits = durable_limits();
+        limits.max_input_segments = 10;
+        limits.max_quarantine_retained_segments = 4;
+        let root = Path::from("g2/quarantine-partial-quota-root");
+        let group = default_publication_group(scope());
+        let proposal = publication(9, None, 0, 1);
+        let member = view_descriptor(group, &proposal, binding_digest(), &plan_descriptor_bytes());
+        let requests = [group_request(group, member.clone())];
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store,
+            root,
+            scope(),
+            fence(),
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group, 9, &[member])
+            .await
+            .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        for sequence in 16..24 {
+            let mut next_input = input(crate::PkChange::new(
+                PrimaryKey::new(RelationId(7), row(1, i64::try_from(sequence).unwrap())),
+                None,
+                Some(row(2, i64::try_from(sequence * 2).unwrap())),
+            ));
+            next_input.identity.sequence = Sequence(sequence);
+            assert_eq!(
+                state.accept(next_input).await.unwrap(),
+                Outcome::Accepted {
+                    position: Epoch(sequence - 16),
+                }
+            );
+        }
+        assert_eq!(state.input_head(), Epoch(8));
+        state
+            .quarantine_group(
+                group,
+                9,
+                None,
+                1,
+                Epoch(5),
+                QuarantineCode::Overflow,
+                [35; 32],
+            )
+            .await
+            .unwrap();
+        let retained = Quarantine {
+            failed_epoch: Epoch(5),
+            retained_until: Epoch(9),
+            code: QuarantineCode::Overflow,
+            diagnostic_digest: [35; 32],
+            replay_state: ReplayState::IncrementalRetained,
+        };
+        assert_eq!(
+            state.group_status(group),
+            Some(PublicationGroupStatus::Quarantined(retained))
+        );
+        assert_eq!(state.group_replay_floor(group).unwrap(), Some(Epoch(0)));
+
+        for (sequence, expected_state) in [
+            (24, ReplayState::IncrementalRetained),
+            (25, ReplayState::BackfillRequired),
+        ] {
+            let mut next_input = input(crate::PkChange::new(
+                PrimaryKey::new(RelationId(7), row(1, i64::try_from(sequence).unwrap())),
+                None,
+                Some(row(2, i64::try_from(sequence * 2).unwrap())),
+            ));
+            next_input.identity.sequence = Sequence(sequence);
+            state.accept(next_input).await.unwrap();
+            assert_eq!(
+                state
+                    .group_status(group)
+                    .unwrap()
+                    .quarantine
+                    .unwrap()
+                    .replay_state,
+                expected_state
+            );
+        }
+        assert_eq!(state.input_head(), Epoch(10));
+        assert_eq!(state.group_replay_floor(group).unwrap(), None);
+    }
+
+    #[test]
+    fn group_status_codec_rejects_unknown_tags_and_codes() {
+        for bytes in [
+            {
+                let mut encoder = Encoder::new(64);
+                encoder.raw(b"TEST").unwrap();
+                encoder.u16(1).unwrap();
+                encoder.u8(2).unwrap();
+                encoder.sealed().unwrap()
+            },
+            {
+                let mut encoder = Encoder::new(64);
+                encoder.raw(b"TEST").unwrap();
+                encoder.u16(1).unwrap();
+                encoder.u8(1).unwrap();
+                encoder.u64(0).unwrap();
+                encoder.u8(255).unwrap();
+                encoder.sealed().unwrap()
+            },
+        ] {
+            let mut decoder = Decoder::new(&bytes, 64, b"TEST").unwrap();
+            assert!(matches!(
+                decode_group_status(
+                    &mut decoder,
+                    MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING,
+                    durable_limits(),
+                ),
+                Err(DurableError::Corrupt)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn publication_group_count_is_bounded() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let mut limits = durable_limits();
+        limits.max_publication_groups = 1;
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            Path::from("g2/group-limit"),
+            scope(),
+            fence(),
+            limits,
+            &[],
+        )
+        .await
+        .unwrap();
+        let group = PublicationGroupId([7; 16]);
+        let publication = publication_for_group(group, 9, None, 0, 1);
+        let member = view_descriptor(
+            group,
+            &publication,
+            binding_digest(),
+            &plan_descriptor_bytes(),
+        );
+        let request = group_request(group, member.clone());
+        assert!(matches!(
+            DurableAdmission::open_with_replay_and_groups(
+                store.clone(),
+                Path::from("g2/group-limit"),
+                scope(),
+                Fence {
+                    owner_generation: 10,
+                    ..fence()
+                },
+                limits,
+                &[request],
+            )
+            .await,
+            Err(DurableError::ResourceLimit)
+        ));
+        assert_eq!(state.fence().owner_generation, 9);
+        assert!(matches!(
+            state.register_publication_group(group, 9, &[member]).await,
+            Err(DurableError::ResourceLimit)
+        ));
+        assert_eq!(state.group_status(group), None);
+    }
+
+    #[tokio::test]
+    async fn grouped_open_rejects_incompatible_catalog_before_owner_fencing() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let limits = durable_limits();
+        let root = Path::from("g2/group-preflight");
+        let group = PublicationGroupId([8; 16]);
+        let publication = publication_for_group(group, 9, None, 0, 1);
+        let member = view_descriptor(
+            group,
+            &publication,
+            binding_digest(),
+            &plan_descriptor_bytes(),
+        );
+        let request = group_request(group, member.clone());
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            &[request.clone()],
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group, 9, &[member.clone()])
+            .await
+            .unwrap();
+        let incompatible = PublicationGroupRequest {
+            group_id: group,
+            members: vec![PublicationViewDescriptor {
+                plan_digest: [99; 32],
+                ..member
+            }],
+        };
+        assert!(matches!(
+            DurableAdmission::open_with_replay_and_groups(
+                store.clone(),
+                root.clone(),
+                scope(),
+                Fence {
+                    owner_generation: 10,
+                    ..fence()
+                },
+                limits,
+                &[incompatible],
+            )
+            .await,
+            Err(DurableError::IncompatiblePlan)
+        ));
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.fence.owner_generation, 9);
+    }
+
+    #[tokio::test]
+    async fn grouped_open_rejects_unbound_legacy_input_before_owner_fencing() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let limits = durable_limits();
+        let root = Path::from("g2/group-unbound-legacy-input");
+        let (mut legacy, _) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        legacy
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        let transaction = input(crate::PkChange::new(
+            PrimaryKey::new(schema().relation, row(1, 1)),
+            None,
+            Some(row(2, 10)),
+        ));
+        assert_eq!(
+            legacy.accept(transaction).await.unwrap(),
+            Outcome::Accepted { position: Epoch(0) }
+        );
+        drop(legacy);
+
+        let default = default_publication_group(scope());
+        let publication = publication(9, None, 0, 1);
+        let member = view_descriptor(
+            default,
+            &publication,
+            binding_digest(),
+            &plan_descriptor_bytes(),
+        );
+        assert!(matches!(
+            DurableAdmission::open_with_replay_and_groups(
+                store.clone(),
+                root.clone(),
+                scope(),
+                Fence {
+                    owner_generation: 10,
+                    ..fence()
+                },
+                limits,
+                &[group_request(default, member)],
+            )
+            .await,
+            Err(DurableError::IncompatiblePlan)
+        ));
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.fence.owner_generation, 9);
+        assert!(persisted.plan_descriptor.is_none());
+    }
+
+    #[test]
+    fn legacy_group_binding_requires_every_accepted_input_schema_to_match() {
+        let default = default_publication_group(scope());
+        let publication = publication(9, None, 0, 1);
+        let mut manifest = empty_manifest(scope(), fence());
+        manifest
+            .publication_groups
+            .get_mut(&default)
+            .unwrap()
+            .descriptor = Some(GroupDescriptor {
+            catalog_revision: fence().catalog_revision,
+            members: BTreeMap::from([(
+                ViewId(default.0),
+                RecoveredPublicationViewDescriptor {
+                    view_id: ViewId(default.0),
+                    plan_revision: Some(1),
+                    plan_digest: Some(publication.plan_digest),
+                    schema_revision: Some(1),
+                    schema_digest: Some(publication.schema_digest),
+                    input_schema_digest: None,
+                    plan_descriptor: None,
+                },
+            )]),
+        });
+        let accepted = [AcceptedInput {
+            position: Epoch(0),
+            digest: PayloadDigest([22; 32]),
+            input: input(crate::PkChange::new(
+                PrimaryKey::new(RelationId(7), row(1, 9)),
+                None,
+                Some(row(2, 20)),
+            )),
+        }];
+        let member = view_descriptor(
+            default,
+            &publication,
+            binding_digest(),
+            &plan_descriptor_bytes(),
+        );
+        let request = [group_request(default, member.clone())];
+        validate_requested_groups(
+            &manifest,
+            scope(),
+            fence(),
+            durable_limits(),
+            &request,
+            &accepted,
+        )
+        .unwrap();
+        let incompatible = [group_request(
+            default,
+            PublicationViewDescriptor {
+                input_schema_digest: [99; 32],
+                ..member
+            },
+        )];
+        assert!(matches!(
+            validate_requested_groups(
+                &manifest,
+                scope(),
+                fence(),
+                durable_limits(),
+                &incompatible,
+                &accepted,
+            ),
+            Err(DurableError::IncompatiblePlan)
+        ));
+    }
+
+    #[tokio::test]
+    async fn grouped_open_checks_accepted_schema_binding_before_fencing() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let limits = durable_limits();
+        let root = Path::from("g2/input-binding");
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            &[],
+        )
+        .await
+        .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        state
+            .accept(input(crate::PkChange::new(
+                PrimaryKey::new(RelationId(7), row(1, 9)),
+                None,
+                Some(row(2, 20)),
+            )))
+            .await
+            .unwrap();
+
+        let group = default_publication_group(scope());
+        let publication = publication(9, None, 0, 1);
+        let input_digest = binding_digest();
+        let member = view_descriptor(group, &publication, input_digest, &plan_descriptor_bytes());
+        let wrong_member = PublicationViewDescriptor {
+            input_schema_digest: [99; 32],
+            ..member.clone()
+        };
+        let next_fence = Fence {
+            owner_generation: 10,
+            ..fence()
+        };
+        assert!(matches!(
+            DurableAdmission::open_with_replay_and_groups(
+                store.clone(),
+                root.clone(),
+                scope(),
+                next_fence,
+                limits,
+                &[group_request(group, wrong_member)],
+            )
+            .await,
+            Err(DurableError::IncompatiblePlan)
+        ));
+        assert_eq!(
+            DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+                .await
+                .unwrap()
+                .unwrap()
+                .fence
+                .owner_generation,
+            9
+        );
+
+        let (mut reopened, accepted) = DurableAdmission::open_with_replay_and_groups(
+            store,
+            root,
+            scope(),
+            next_fence,
+            limits,
+            &[group_request(group, member.clone())],
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.len(), 1);
+        reopened
+            .register_publication_group(group, 10, &[member])
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened
+                .manifest
+                .publication_groups
+                .get(&group)
+                .unwrap()
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .members[&ViewId(group.0)]
+                .input_schema_digest,
+            Some(input_digest)
+        );
+    }
+
+    #[test]
+    fn input_schema_digest_uses_canonical_bounded_payload_encoding() {
+        let first = schema();
+        let mut second = schema();
+        second.relation = RelationId(8);
+        assert_eq!(
+            input_schema_digest(&[first.clone(), second.clone()], 8192).unwrap(),
+            input_schema_digest(&[second, first], 8192).unwrap()
+        );
+        assert!(matches!(
+            input_schema_digest(&[schema()], 64),
+            Err(DurableError::ResourceLimit)
+        ));
     }
 
     fn restage_for_owner(
@@ -3688,18 +6947,144 @@ mod codec_tests {
     }
 
     #[test]
+    fn grouped_result_records_are_member_bounded_and_canonical() {
+        let result_schema = schema().image;
+        let group = ResultRecord::Group(ResultGroupRecord {
+            members: vec![
+                (
+                    ViewId([1; 16]),
+                    ResultRecord::Snapshot(ResultSnapshot {
+                        schema: result_schema.clone(),
+                        rows: vec![(row(2, 1), 1)],
+                    }),
+                ),
+                (
+                    ViewId([2; 16]),
+                    ResultRecord::Delta(ResultDelta {
+                        schema: result_schema,
+                        rows: vec![(row(2, 2), -1)],
+                    }),
+                ),
+            ],
+        });
+        let encoded = encode_result_record(&group, 4096, 2).unwrap();
+        assert_eq!(decode_result_record(&encoded, 4096, 2).unwrap(), group);
+        assert!(matches!(
+            decode_result_record(&encoded, 4096, 1),
+            Err(DurableError::ResourceLimit)
+        ));
+        assert!(matches!(
+            encode_result_record(&group, 4096, 1),
+            Err(DurableError::ResourceLimit)
+        ));
+
+        let duplicate = ResultRecord::Group(ResultGroupRecord {
+            members: vec![
+                (
+                    ViewId([1; 16]),
+                    ResultRecord::Snapshot(ResultSnapshot {
+                        schema: schema().image,
+                        rows: Vec::new(),
+                    }),
+                ),
+                (
+                    ViewId([1; 16]),
+                    ResultRecord::Snapshot(ResultSnapshot {
+                        schema: schema().image,
+                        rows: Vec::new(),
+                    }),
+                ),
+            ],
+        });
+        assert!(matches!(
+            encode_result_record(&duplicate, 4096, 2),
+            Err(DurableError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn v7_group_descriptor_round_trips_sorted_members_and_rejects_bad_order() {
+        let group_id = PublicationGroupId([44; 16]);
+        let members = vec![
+            PublicationViewDescriptor {
+                view_id: ViewId([1; 16]),
+                plan_revision: 3,
+                plan_digest: [11; 32],
+                schema_revision: 5,
+                schema_digest: [21; 32],
+                input_schema_digest: binding_digest(),
+                plan_descriptor: b"plan-one".to_vec(),
+            },
+            PublicationViewDescriptor {
+                view_id: ViewId([2; 16]),
+                plan_revision: 4,
+                plan_digest: [12; 32],
+                schema_revision: 6,
+                schema_digest: [22; 32],
+                input_schema_digest: binding_digest(),
+                plan_descriptor: b"plan-two".to_vec(),
+            },
+        ];
+        assert!(requested_member_map(&members, durable_limits()).is_ok());
+        assert!(matches!(
+            requested_member_map(&[members[1].clone(), members[0].clone()], durable_limits()),
+            Err(DurableError::Corrupt)
+        ));
+        assert!(matches!(
+            requested_member_map(&[members[0].clone(), members[0].clone()], durable_limits()),
+            Err(DurableError::Corrupt)
+        ));
+        assert_ne!(
+            publication_group_plan_digest(&members),
+            publication_group_plan_digest(&[members[0].clone()])
+        );
+
+        let mut manifest = empty_manifest(scope(), fence());
+        manifest.publication_groups.insert(
+            group_id,
+            PublicationGroup {
+                descriptor: Some(GroupDescriptor {
+                    catalog_revision: fence().catalog_revision,
+                    members: recovered_members_from_request(&members).unwrap(),
+                }),
+                slate_epoch: 0,
+                replay_floor: Some(Epoch(0)),
+                pending_publication: None,
+                publications: Vec::new(),
+                status: PublicationGroupStatus::Active,
+            },
+        );
+        let encoded = encode_manifest(&manifest, durable_limits().max_manifest_bytes).unwrap();
+        let decoded = decode_manifest(&encoded, durable_limits()).unwrap();
+        let persisted = &decoded.publication_groups[&group_id]
+            .descriptor
+            .as_ref()
+            .unwrap()
+            .members;
+        assert_eq!(persisted.len(), 2);
+        assert_eq!(
+            persisted[&ViewId([1; 16])].plan_descriptor,
+            Some(b"plan-one".to_vec())
+        );
+        assert_eq!(
+            persisted[&ViewId([2; 16])].plan_descriptor,
+            Some(b"plan-two".to_vec())
+        );
+    }
+
+    #[test]
     fn result_delta_is_signed_canonical_and_snapshot_compatible() {
         let schema = schema().image;
         let rows = vec![(row(2, 1), -1), (row(2, 2), 3)];
         let encoded = encode_result_delta(&schema, &rows, 4096).unwrap();
         assert_eq!(decode_result_delta(&encoded, 4096).unwrap().rows, rows);
         assert!(matches!(
-            decode_result_record(&encoded, 4096).unwrap(),
+            decode_result_record(&encoded, 4096, durable_limits().max_group_members).unwrap(),
             ResultRecord::Delta(_)
         ));
         let snapshot = encode_result_snapshot(&schema, &[(row(2, 2), 1)], 4096).unwrap();
         assert!(matches!(
-            decode_result_record(&snapshot, 4096).unwrap(),
+            decode_result_record(&snapshot, 4096, durable_limits().max_group_members).unwrap(),
             ResultRecord::Snapshot(_)
         ));
         assert!(matches!(
