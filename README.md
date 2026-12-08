@@ -106,7 +106,9 @@ and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/
 
 The hosted `fast` aggregate runs the full fast baseline, the standalone storage
 probe tests and the local Silo smoke unconditionally on every PR and `main`
-push. This replaces the former separate `fast` and `g0-2-probe` job statuses;
+push. A companion `workflow-contract` job runs independently of `fast`'s
+outcome, requires it to succeed, and rejects drift in the required workflow
+layout. This replaces the former separate `fast` and `g0-2-probe` job statuses;
 qualification requirements are unchanged.
 
 CI pins the official PostgreSQL 18.7 multi-platform image index to

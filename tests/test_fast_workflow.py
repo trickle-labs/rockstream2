@@ -1,4 +1,4 @@
-"""Protect the small, unconditional Fast job; not a general YAML validator."""
+"""Protect the small, unconditional Fast workflow with stdlib assertions."""
 from pathlib import Path
 import re
 import unittest
@@ -9,15 +9,21 @@ WORKFLOW = ROOT / '.github/workflows/fast.yml'
 
 class FastWorkflow(unittest.TestCase):
     def setUp(self):
-        # This deliberately checks the reviewed workflow layout with stdlib only.
-        # A structural change needs review; comments and blank lines do not.
+        # This deliberately checks the reviewed workflow layout. A structural
+        # change needs review; comments and blank lines do not.
         self.workflow = '\n'.join(line for line in WORKFLOW.read_text(encoding='utf-8').splitlines()
                                   if line.strip() and not line.lstrip().startswith('#')) + '\n'
+        fast, separator, contract = self.workflow.partition('\n  workflow-contract:\n')
+        self.assertTrue(separator)
+        fast += '\n'
+        self.header, separator, body = fast.partition('    steps:\n')
+        self.assertTrue(separator)
+        self.steps = re.split(r'(?m)(?=^      - )', body)
+        self.assertEqual(self.steps.pop(0), '')
+        self.contract = '  workflow-contract:\n' + contract
 
     def test_trigger_concurrency_and_job_contract(self):
-        header, separator, _ = self.workflow.partition('    steps:\n')
-        self.assertTrue(separator)
-        self.assertEqual(header, '''name: Fast checks
+        self.assertEqual(self.header, '''name: Fast checks
 on:
   pull_request:
   push:
@@ -49,14 +55,26 @@ jobs:
       PGUSER: postgres
       PGPASSWORD: postgres
 ''')
+        self.assertEqual(self.contract, '''  workflow-contract:
+    needs: fast
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 5
+        with:
+          persist-credentials: false
+      - name: Verify the Fast workflow contract
+        timeout-minutes: 1
+        env:
+          FAST_RESULT: ${{ needs.fast.result }}
+        run: |
+          test "$FAST_RESULT" = success
+          python3 -B -m unittest discover -s tests -p 'test_fast_workflow.py'
+''')
 
     def test_required_steps_and_pins_run_unconditionally(self):
-        _, separator, body = self.workflow.partition('    steps:\n')
-        self.assertTrue(separator)
-        # Match complete steps, not fragments that can be followed by a ref,
-        # shell, working-directory or other execution-changing override.
-        steps = re.split(r'(?m)(?=^      - )', body)
-        self.assertEqual(steps.pop(0), '')
         required = [
             '''      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         timeout-minutes: 5
@@ -91,15 +109,12 @@ jobs:
         run: scripts/check-silo.sh
 ''',
         ]
-        self.assertEqual([step for step in steps if step in required], required)
-        # Allow ordinary bounded additional commands (e.g. G2 measurements)
-        # without allowing a conditional, failure mask, or second job. Review
-        # still checks what the commands actually do.
-        for step in steps:
-            if step not in required:
-                self.assertRegex(step, r'\A      - name: [^\n]+\n'
-                                 r'        timeout-minutes: [1-9][0-9]*\n'
-                                 r'        run: [^\n]+\n\Z')
+        g2_measurement = '''      - name: Report durable fixed-delta measurements
+        timeout-minutes: 5
+        run: cargo test --locked --offline -p rock-runtime durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle -- --nocapture
+'''
+        with_g2_measurement = required[:4] + [g2_measurement] + required[4:]
+        self.assertIn(self.steps, (required, with_g2_measurement))
 
 
 if __name__ == '__main__':
