@@ -77,6 +77,7 @@ struct StageMetrics {
     materialized_bytes: usize,
     serialized_bytes: usize,
     hashed_bytes: usize,
+    allocation_count: u64,
     allocated_bytes: u64,
     peak_allocation_bytes: u64,
 }
@@ -1256,6 +1257,7 @@ impl<'plan> DurableJoinCount<'plan> {
                 materialized_bytes,
                 serialized_bytes: bytes.len(),
                 hashed_bytes: bytes.len(),
+                allocation_count: allocation.count_total,
                 allocated_bytes: allocation.bytes_total,
                 peak_allocation_bytes: allocation.bytes_max,
             };

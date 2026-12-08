@@ -2596,6 +2596,7 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         );
     }
     assert!(stage_measurements[0].materialized_rows > 0);
+    assert!(stage_measurements[0].allocation_count > 0);
     assert!(
         stage_measurements
             .iter()
@@ -2615,6 +2616,16 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         stage_measurements
             .iter()
             .all(|stage| stage.allocated_bytes == stage_measurements[0].allocated_bytes)
+    );
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.allocation_count == stage_measurements[0].allocation_count)
+    );
+    assert!(
+        stage_measurements
+            .iter()
+            .all(|stage| stage.peak_allocation_bytes == stage_measurements[0].peak_allocation_bytes)
     );
     assert_eq!(target_io[0], target_io[1]);
     assert_eq!(target_io[1], target_io[2]);
