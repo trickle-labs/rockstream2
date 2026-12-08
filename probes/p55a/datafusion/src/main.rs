@@ -64,13 +64,14 @@ fn rows_and_types(
 
 async fn observe(context: &SessionContext, sql: &str) -> Observation {
     match timeout(Duration::from_secs(5), async {
-        let frame = context.sql(sql).await?;
-        frame.collect().await
+        let frame = context.sql(sql).await.map_err(|error| (true, error))?;
+        frame.collect().await.map_err(|error| (false, error))
     })
     .await
     {
         Err(_) => Observation::Timeout,
-        Ok(Err(error)) => Observation::PlanError(error.to_string()),
+        Ok(Err((true, error))) => Observation::PlanError(error.to_string()),
+        Ok(Err((false, error))) => Observation::ExecutionError(error.to_string()),
         Ok(Ok(batches)) => match rows_and_types(&batches) {
             Ok(observation) => observation,
             Err(error) => Observation::ExecutionError(error.to_string()),
@@ -204,6 +205,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         &["Int64", "Int64", "Int64"],
         &[&["1", "2", "99"], &["2", "2", "99"]],
     );
+    let nested_shadow_gap = match &first_run[2].1 {
+        Observation::Rows(_, _) if nested_shadow_confirmed => false,
+        Observation::PlanError(error)
+            if error.contains("WITH query name \"walk\" specified more than once") =>
+        {
+            true
+        }
+        other => {
+            return Err(format!("unexpected nested-shadow outcome: {other:?}").into());
+        }
+    };
     println!(
         "semantic_check\tset_bag={}\tset_cycle={}\tcycle_cuts={}\tdemand={}\tnested_shadow={}",
         bag_ok, set_ok, cycles_ok, demand_ok, nested_shadow_confirmed
@@ -211,10 +223,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let invalid = observe(&context, INVALID_REFERENCE).await;
     print_observation("invalid_reference", &invalid);
-    let invalid_rejected = matches!(
-        invalid,
-        Observation::PlanError(_) | Observation::ExecutionError(_)
-    );
+    let invalid_rejected = matches!(invalid, Observation::PlanError(_));
     println!("invalid_shape_check\trejected={invalid_rejected}");
 
     let all_bounded = bounded_query(&context, &pool, "unbounded_all", UNBOUNDED_ALL).await;
@@ -234,10 +243,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("DataFusion probe failed a declared semantic or bounded-outcome check".into());
     }
-    if !nested_shadow_confirmed {
-        println!(
-            "scope_gap\tDataFusion did not satisfy the PostgreSQL same-name nested CTE result"
-        );
+    if nested_shadow_gap {
+        println!("scope_gap\tmatched the expected same-name nested CTE planner diagnostic");
     }
     Ok(())
 }
