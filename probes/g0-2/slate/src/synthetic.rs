@@ -30,11 +30,11 @@ async fn write_and_verify(
     name: &str,
     delta_layout: bool,
     metrics: Option<&HttpMetrics>,
-    owned_lifecycle: bool,
+    disable_cache: bool,
 ) -> Result<(Option<String>, Option<WriteObservation>), Box<dyn Error>> {
     let before = metrics.map(HttpMetrics::class_snapshot);
     let start = Instant::now();
-    let db = open_profile_db(format!("{name}/index"), store.clone(), owned_lifecycle).await?;
+    let db = open_profile_db(format!("{name}/index"), store.clone(), disable_cache).await?;
     let mut root_version = None;
     let mut checkpoint_id = String::new();
     let mut checkpoint_cuts = Vec::new();
@@ -118,7 +118,7 @@ async fn write_and_verify(
     assert_eq!(checkpoint_cuts, expected_checkpoints);
     assert_eq!(overlay.len(), if delta_layout { 8 } else { 0 });
     let verify_start = Instant::now();
-    let reopened = open_profile_db(format!("{name}/index"), store.clone(), owned_lifecycle).await?;
+    let reopened = open_profile_db(format!("{name}/index"), store.clone(), disable_cache).await?;
     assert_eq!(reopened.get(key).await?.as_deref(), Some(checkpoint_value));
     let root = store
         .get(&Path::from(format!("{name}/root")))
@@ -164,28 +164,16 @@ async fn write_and_verify(
     Ok((registered_checkpoint, observation))
 }
 
-fn synthetic_profile_settings(owned_lifecycle: bool) -> Settings {
-    let mut settings = Settings {
-        manifest_poll_interval: Duration::from_secs(1),
-        ..Settings::default()
-    };
-    // Bounded retention fixtures own checkpoints and GC explicitly; paired
-    // qualification workers retain SlateDB's default background lifecycle.
-    if owned_lifecycle {
-        settings.compactor_options = None;
-        settings.garbage_collector_options = None;
-    }
-    settings
-}
-
 async fn open_profile_db(
     path: String,
     store: Arc<dyn ObjectStore>,
-    owned_lifecycle: bool,
+    disable_cache: bool,
 ) -> Result<Db, Box<dyn Error>> {
-    let builder =
-        Db::builder(path, store).with_settings(synthetic_profile_settings(owned_lifecycle));
-    Ok(if owned_lifecycle {
+    let builder = Db::builder(path, store).with_settings(Settings {
+        manifest_poll_interval: Duration::from_secs(1),
+        ..Settings::default()
+    });
+    Ok(if disable_cache {
         builder.with_db_cache_disabled().build().await?
     } else {
         builder.build().await?
@@ -2065,17 +2053,6 @@ mod tests {
     use slatedb::object_store as os;
     use slatedb::object_store::memory::InMemory;
 
-    #[test]
-    fn only_owned_lifecycle_profiles_disable_background_maintenance() {
-        let qualification = synthetic_profile_settings(false);
-        assert!(qualification.compactor_options.is_some());
-        assert!(qualification.garbage_collector_options.is_some());
-
-        let bounded_retention = synthetic_profile_settings(true);
-        assert!(bounded_retention.compactor_options.is_none());
-        assert!(bounded_retention.garbage_collector_options.is_none());
-    }
-
     #[derive(Debug)]
     struct LostMutationResponseStore {
         inner: Arc<dyn ObjectStore>,
@@ -2437,10 +2414,22 @@ mod tests {
         .close()
         .await
         .unwrap();
+        let (root, _) = load_retention_root(&store, hybrid_name).await.unwrap();
+        root.validate_hybrid().unwrap();
+        let checkpoint24 = root.checkpoint24.unwrap();
+        let checkpoint32 = root.checkpoint32.unwrap();
         let hybrid_admin = slatedb::admin::AdminBuilder::new(format!("{hybrid_name}/index"), store.clone())
             .build();
         let checkpoints_after_writer_reopen = hybrid_admin.list_checkpoints(None).await.unwrap();
-        assert_eq!(checkpoints_after_writer_reopen.len(), 2);
+        let non_expiring = checkpoints_after_writer_reopen
+            .iter()
+            .filter(|checkpoint| checkpoint.expire_time.is_none())
+            .map(|checkpoint| checkpoint.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            non_expiring,
+            std::collections::HashSet::from([checkpoint24, checkpoint32])
+        );
         let (hybrid_objects, hybrid_bytes) =
             measure_bounded_retained_bytes(store.clone(), hybrid_name)
                 .await
@@ -2483,21 +2472,19 @@ mod tests {
             }
         }
 
-        let (root, _) = load_retention_root(&store, hybrid_name).await.unwrap();
-        root.validate_hybrid().unwrap();
-        let checkpoint24 = root.checkpoint24.unwrap();
-        let checkpoint32 = root.checkpoint32.unwrap();
         let admin =
             slatedb::admin::AdminBuilder::new(format!("{hybrid_name}/index"), store.clone())
                 .build();
         let checkpoints = admin.list_checkpoints(None).await.unwrap();
-        assert_eq!(checkpoints.len(), 2);
-        assert!(checkpoints
+        let non_expiring = checkpoints
             .iter()
-            .any(|checkpoint| checkpoint.id == checkpoint24));
-        assert!(checkpoints
-            .iter()
-            .any(|checkpoint| checkpoint.id == checkpoint32));
+            .filter(|checkpoint| checkpoint.expire_time.is_none())
+            .map(|checkpoint| checkpoint.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            non_expiring,
+            std::collections::HashSet::from([checkpoint24, checkpoint32])
+        );
 
         assert_bounded_hybrid_missing_delta_fails_closed(store.clone(), hybrid_name, "")
             .await
