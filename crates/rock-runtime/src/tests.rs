@@ -3748,11 +3748,12 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
     };
     boundaries.block_slate_write.store(true, Ordering::Release);
     {
+        let marker = root.join("ready");
         let publication = runtime.wait_for_publication(token);
         tokio::pin!(publication);
         tokio::select! {
             _ = &mut publication => panic!("blocked SlateDB publication completed"),
-            _ = wait_for_marker(&root.join("ready")) => {}
+            _ = wait_for_marker(&marker) => {}
         }
     }
     assert_eq!(runtime.status().accepted_upper, Epoch(2));
