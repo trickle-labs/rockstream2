@@ -844,14 +844,7 @@ impl DurableAdmission {
                 Err(DurableError::IncompatiblePlan)
             };
         }
-        if !self.manifest.segments.is_empty()
-            && default_group.publications.is_empty()
-            && default_group
-                .descriptor
-                .as_ref()
-                .and_then(single_descriptor_plan_bytes)
-                .is_none()
-        {
+        if default_plan_is_unbound(&self.manifest, default_group) {
             return Err(DurableError::IncompatiblePlan);
         }
         let mut next = self.manifest.clone();
@@ -2188,6 +2181,13 @@ fn validate_requested_groups(
             return Err(DurableError::IncompatiblePlan);
         }
         if request.group_id == default_id {
+            let default_group = manifest
+                .publication_groups
+                .get(&default_id)
+                .ok_or(DurableError::Corrupt)?;
+            if default_plan_is_unbound(manifest, default_group) {
+                return Err(DurableError::IncompatiblePlan);
+            }
             if members.len() != 1 && manifest.plan_descriptor.is_some() {
                 return Err(DurableError::IncompatiblePlan);
             }
@@ -2375,6 +2375,17 @@ fn clone_view_descriptor(
         input_schema_digest: member.input_schema_digest,
         plan_descriptor,
     })
+}
+
+fn default_plan_is_unbound(manifest: &Manifest, default_group: &PublicationGroup) -> bool {
+    !manifest.segments.is_empty()
+        && manifest.plan_descriptor.is_none()
+        && default_group.publications.is_empty()
+        && default_group
+            .descriptor
+            .as_ref()
+            .and_then(single_descriptor_plan_bytes)
+            .is_none()
 }
 
 fn clone_recovered_members(
