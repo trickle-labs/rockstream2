@@ -3744,6 +3744,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = scaled_runtime_limits();
     let transaction_limit = durable_limits.admission.max_changes_per_transaction;
+    let max_input_segments = durable_limits.max_input_segments;
     let state_row_limit = limits.engine.state_rows;
     let input_row_limit = limits.engine.input_rows;
     let work_limit = limits.engine.work;
@@ -3774,7 +3775,30 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         )
         .unwrap(),
     )]);
+    let decimal = DecimalType::new(18, 2).unwrap();
     let mut orders = BTreeMap::new();
+    for index in 0..16 {
+        let id = 100_000 + i64::try_from(index).unwrap();
+        orders.insert(
+            id,
+            Row::new(
+                &schemas[1].image,
+                vec![
+                    Value::BigInt(id),
+                    Value::BigInt(customer_id),
+                    Value::Decimal(Decimal::new(decimal, 100).unwrap()),
+                ],
+            )
+            .unwrap(),
+        );
+    }
+    let mut seed_changes = pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customers);
+    seed_changes.extend(pk_changes(
+        ORDERS,
+        &schemas[1].key,
+        &BTreeMap::new(),
+        &orders,
+    ));
     let seed = InputTransaction {
         identity: InputIdentity {
             client: CLIENT,
@@ -3783,17 +3807,28 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
-        changes: pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customers),
+        changes: seed_changes,
     };
     let AcceptResult::Accepted(token) = runtime.accept(seed).await.unwrap() else {
-        panic!("hot-key customer seed was rejected")
+        panic!("hot-key fanout 16 seed was rejected")
     };
     runtime.wait_for_publication(token).await.unwrap();
 
-    let mut retained_pins = vec![runtime.pin_cut(Epoch(1)).unwrap()];
-    let mut expected_cuts = vec![expected(&customers, &orders)];
-    let decimal = DecimalType::new(18, 2).unwrap();
-    for (rung, target_fanout) in [16usize, 64, 256].into_iter().enumerate() {
+    let seed_pin = runtime.pin_cut(Epoch(1)).unwrap();
+    let seed_expected = expected(&customers, &orders);
+    assert_eq!(
+        observed(&seed_pin.read().await.unwrap()),
+        seed_expected,
+        "hot-key fanout result at seed cut"
+    );
+    let seed_profile = profile_fields(linux_memory_profile());
+    std::fs::write(root.join("profile-fanout-16"), &seed_profile).unwrap();
+    eprintln!(
+        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_slate_response_blocked=false exact_cut=true profile={seed_profile}"
+    );
+    let mut retained_pins = vec![seed_pin];
+    let mut expected_cuts = vec![seed_expected];
+    for (rung, target_fanout) in [64usize, 256].into_iter().enumerate() {
         let previous_orders = orders.clone();
         for index in previous_orders.len()..target_fanout {
             let id = 100_000 + i64::try_from(index).unwrap();
@@ -3870,7 +3905,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         )
         .unwrap();
         eprintln!(
-            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_slate_response_blocked={overlap_read} exact_cut=true profile={profile}",
+            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_slate_response_blocked={overlap_read} exact_cut=true profile={profile}",
             orders.len() - previous_orders.len(),
             retained_pins.len()
         );
