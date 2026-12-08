@@ -290,10 +290,10 @@ impl<'plan> DurableJoinCount<'plan> {
                 return Err(RuntimeError::IncompatiblePlan);
             }
         }
-        let default_group = PublicationGroupId(scope.stream);
+        let legacy_group = PublicationGroupId(scope.stream);
         if prepared
-            .get(&default_group)
-            .is_none_or(|members| members.len() != 1)
+            .get(&legacy_group)
+            .is_some_and(|members| members.len() != 1)
         {
             return Err(RuntimeError::IncompatiblePlan);
         }
@@ -343,23 +343,33 @@ impl<'plan> DurableJoinCount<'plan> {
             error => RuntimeError::Metadata(Box::new(error)),
         })?;
 
-        let default_descriptor = descriptors
+        if let Some(default_descriptor) = descriptors
             .iter()
-            .find(|request| request.group_id == default_group)
+            .find(|request| request.group_id == legacy_group)
             .and_then(|request| request.members.first())
-            .ok_or(RuntimeError::Corrupt)?;
-        admission
-            .bind_plan_descriptor(
-                default_descriptor.plan_descriptor.clone(),
-                limits.max_plan_descriptor_bytes,
-                default_descriptor.plan_revision,
-                default_descriptor.plan_digest,
-            )
-            .await
-            .map_err(|error| match error {
-                DurableError::IncompatiblePlan => RuntimeError::IncompatiblePlan,
-                error => RuntimeError::Metadata(Box::new(error)),
-            })?;
+        {
+            admission
+                .bind_plan_descriptor(
+                    default_descriptor.plan_descriptor.clone(),
+                    limits.max_plan_descriptor_bytes,
+                    default_descriptor.plan_revision,
+                    default_descriptor.plan_digest,
+                )
+                .await
+                .map_err(|error| match error {
+                    DurableError::IncompatiblePlan => RuntimeError::IncompatiblePlan,
+                    error => RuntimeError::Metadata(Box::new(error)),
+                })?;
+        }
+        let default_group = if prepared.contains_key(&legacy_group) {
+            legacy_group
+        } else {
+            prepared
+                .keys()
+                .next()
+                .copied()
+                .ok_or(RuntimeError::IncompatiblePlan)?
+        };
 
         let mut views = BTreeMap::new();
         for (group_id, members) in prepared {
@@ -612,12 +622,6 @@ impl<'plan> DurableJoinCount<'plan> {
                 return Err(RuntimeError::IncompatiblePlan);
             }
             input_schemas.get_or_insert(group_schema);
-        }
-        if !views
-            .iter()
-            .any(|view| view.group_id == PublicationGroupId(scope.stream))
-        {
-            return Err(RuntimeError::IncompatiblePlan);
         }
         Ok((views, input_schemas.ok_or(RuntimeError::IncompatiblePlan)?))
     }
@@ -1186,7 +1190,11 @@ impl<'plan> DurableJoinCount<'plan> {
             {
                 self.verify_snapshot(group_id, publication).await?;
             } else {
-                self.stage_and_publish(group_id, upper).await?;
+                match self.stage_and_publish(group_id, upper).await {
+                    Ok(_) => {}
+                    Err(RuntimeError::ViewQuarantined { .. }) => break,
+                    Err(error) => return Err(error),
+                }
             }
         }
         let published = self
@@ -1218,7 +1226,15 @@ impl<'plan> DurableJoinCount<'plan> {
         group_id: PublicationGroupId,
         upper: Epoch,
     ) -> Result<Publication, RuntimeError> {
-        let publication = self.stage_snapshot(group_id, upper).await?;
+        let publication = match self.stage_snapshot(group_id, upper).await {
+            Ok(publication) => publication,
+            Err(error) if is_publication_resource_limit(&error) && upper != Epoch(0) => {
+                self.quarantine_publication_resource_limit(group_id, upper)
+                    .await?;
+                unreachable!("quarantine_publication_resource_limit must return an error")
+            }
+            Err(error) => return Err(error),
+        };
         self.admission
             .publish_group_cut(
                 group_id,
@@ -1228,6 +1244,52 @@ impl<'plan> DurableJoinCount<'plan> {
             )
             .await
             .map_err(Into::into)
+    }
+
+    async fn quarantine_publication_resource_limit(
+        &mut self,
+        group_id: PublicationGroupId,
+        upper: Epoch,
+    ) -> Result<(), RuntimeError> {
+        let failed_epoch = Epoch(upper.0.checked_sub(1).ok_or(RuntimeError::Corrupt)?);
+        let parent = self
+            .admission
+            .group_publications(group_id)
+            .last()
+            .map(|publication| publication.id);
+        let plan_revision = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::Corrupt)?
+            .plan_revision;
+        let published_upper = self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0));
+        if let Err(error) = self
+            .admission
+            .quarantine_group(
+                group_id,
+                self.fence.owner_generation,
+                parent,
+                plan_revision,
+                failed_epoch,
+                QuarantineCode::ResourceLimit,
+                quarantine_digest(&EngineError::OutputLimit),
+            )
+            .await
+        {
+            self.poisoned = true;
+            return Err(RuntimeError::Metadata(Box::new(error)));
+        }
+        let Some(GroupStatus::Quarantined(quarantine)) = self.admission.group_status(group_id)
+        else {
+            return Err(RuntimeError::Corrupt);
+        };
+        Err(RuntimeError::ViewQuarantined {
+            published_upper,
+            quarantine: quarantine.clone(),
+        })
     }
 
     async fn stage_snapshot(
@@ -1524,6 +1586,14 @@ fn quarantine_code(error: &EngineError) -> Option<QuarantineCode> {
         | EngineError::Allocation => Some(QuarantineCode::ResourceLimit),
         _ => None,
     }
+}
+
+fn is_publication_resource_limit(error: &RuntimeError) -> bool {
+    matches!(error, RuntimeError::ResourceLimit)
+        || matches!(
+            error,
+            RuntimeError::Metadata(error) if matches!(error.as_ref(), DurableError::ResourceLimit)
+        )
 }
 
 fn quarantine_digest(error: &EngineError) -> [u8; 32] {

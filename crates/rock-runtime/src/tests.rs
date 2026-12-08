@@ -984,6 +984,126 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
 }
 
 #[tokio::test]
+async fn explicit_only_group_opens_publishes_and_reconstructs_without_legacy_group() {
+    let (sum_plan, schemas) = plans();
+    let count_plan = count_plan(&schemas);
+    let root = new_dir("explicit-only-group");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let views = coupled_quarantine_views(&count_plan, &sum_plan, limits.engine, limits.engine);
+    let explicit = &views[..2];
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        explicit,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+    let count = runtime
+        .wait_for_view_publication(COUPLED_QUARANTINE_GROUP, COUPLED_GOOD_VIEW, token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed_counts(&count.read().await.unwrap()),
+        expected_counts(&cut.customers, &cut.orders)
+    );
+    assert_eq!(
+        runtime
+            .pin_view_cut(COUPLED_QUARANTINE_GROUP, COUPLED_BAD_VIEW, Epoch(1))
+            .unwrap()
+            .publication()
+            .upper,
+        Epoch(1)
+    );
+    drop(runtime);
+
+    let (reconstructed, reconstructed_schemas) = DurableJoinCount::reconstruct_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        durable_limits,
+        limits,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconstructed.len(), 2);
+    assert_eq!(reconstructed_schemas, schemas);
+    let recovered = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        explicit,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered
+            .status_for(COUPLED_QUARANTINE_GROUP)
+            .unwrap()
+            .published_upper,
+        Epoch(1)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn explicit_only_reopen_rejects_an_omitted_configured_legacy_group() {
+    let (sum_plan, schemas) = plans();
+    let count_plan = count_plan(&schemas);
+    let root = new_dir("omitted-legacy-group");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let views = coupled_quarantine_views(&count_plan, &sum_plan, limits.engine, limits.engine);
+    drop(
+        DurableJoinCount::open(
+            store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &sum_plan,
+        )
+        .await
+        .unwrap(),
+    );
+    assert!(matches!(
+        DurableJoinCount::open_views(
+            store,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(2),
+            durable_limits,
+            limits,
+            schemas,
+            &views[..2],
+        )
+        .await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn coupled_member_failure_keeps_nonempty_group_cut_and_sibling_recovers() {
     let (sum_plan, schemas) = plans();
     let count_plan = count_plan(&schemas);
@@ -1615,6 +1735,114 @@ async fn covered_quarantine_wait_uses_published_upper_before_failure_epoch() {
     assert!(observed(&sibling.read().await.unwrap()).is_empty());
     drop(recovered);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn publication_serialization_resource_failure_quarantines_group_durably() {
+    let (plan, schemas) = plans();
+    let root = new_dir("publication-stage-quarantine");
+    let store = local_store(&root);
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    runtime.limits.max_snapshot_bytes = 1;
+    let genesis_error = runtime
+        .stage_and_publish(BAD_QUARANTINE_GROUP, Epoch(0))
+        .await
+        .unwrap_err();
+    assert!(is_publication_resource_limit(&genesis_error));
+    assert!(
+        runtime
+            .status_for(BAD_QUARANTINE_GROUP)
+            .unwrap()
+            .quarantine
+            .is_none()
+    );
+    runtime.limits.max_snapshot_bytes = limits.max_snapshot_bytes;
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+    let sibling = runtime
+        .wait_for_group_publication(PublicationGroupId(scope().stream), token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed(&sibling.read().await.unwrap()),
+        expected(&cut.customers, &cut.orders)
+    );
+    runtime.limits.max_snapshot_bytes = 1;
+    let Err(RuntimeError::ViewQuarantined {
+        published_upper: Epoch(0),
+        quarantine,
+    }) = runtime
+        .wait_for_group_publication(BAD_QUARANTINE_GROUP, token)
+        .await
+    else {
+        panic!("publication-stage resource failure did not quarantine")
+    };
+    assert_eq!(quarantine.failed_epoch, Epoch(0));
+    assert_eq!(quarantine.code, QuarantineCode::ResourceLimit);
+    assert_eq!(
+        runtime.status_for(BAD_QUARANTINE_GROUP).unwrap().quarantine,
+        Some(quarantine)
+    );
+    drop(runtime);
+
+    let recovered = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        recovered
+            .status_for(BAD_QUARANTINE_GROUP)
+            .unwrap()
+            .quarantine,
+        Some(quarantine)
+    );
+    assert_eq!(
+        recovered
+            .status_for(PublicationGroupId(scope().stream))
+            .unwrap()
+            .published_upper,
+        Epoch(1)
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn wrapped_metadata_resource_limit_is_publication_resource_exhaustion() {
+    assert!(is_publication_resource_limit(&RuntimeError::ResourceLimit));
+    assert!(is_publication_resource_limit(&RuntimeError::Metadata(
+        Box::new(rock_meta::DurableError::ResourceLimit)
+    )));
+    assert!(!is_publication_resource_limit(&RuntimeError::Metadata(
+        Box::new(rock_meta::DurableError::OutcomeUnknown)
+    )));
 }
 
 #[tokio::test]

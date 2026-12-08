@@ -954,7 +954,8 @@ impl DurableAdmission {
             return Err(DurableError::Fenced);
         }
         if !self.manifest.publication_groups.contains_key(&id)
-            && self.manifest.publication_groups.len() >= self.limits.max_publication_groups
+            && configured_publication_group_count(&self.manifest)
+                >= self.limits.max_publication_groups
         {
             return Err(DurableError::ResourceLimit);
         }
@@ -1011,7 +1012,8 @@ impl DurableAdmission {
                     }
                 }
                 None => {
-                    if self.manifest.publication_groups.len() >= self.limits.max_publication_groups
+                    if configured_publication_group_count(&self.manifest)
+                        >= self.limits.max_publication_groups
                     {
                         return Err(DurableError::ResourceLimit);
                     }
@@ -2157,6 +2159,14 @@ fn validate_requested_group_count(
     Ok(())
 }
 
+fn configured_publication_group_count(manifest: &Manifest) -> usize {
+    manifest
+        .publication_groups
+        .values()
+        .filter(|group| group.descriptor.is_some())
+        .count()
+}
+
 fn validate_requested_groups(
     manifest: &Manifest,
     scope: Scope,
@@ -2166,7 +2176,7 @@ fn validate_requested_groups(
     accepted: &[AcceptedInput],
 ) -> Result<(), DurableError> {
     validate_requested_group_count(groups, limits)?;
-    if manifest.publication_groups.len() > limits.max_publication_groups
+    if configured_publication_group_count(manifest) > limits.max_publication_groups
         || !manifest
             .publication_groups
             .contains_key(&default_publication_group(scope))
@@ -2184,7 +2194,18 @@ fn validate_requested_groups(
             limits.max_segment_bytes,
         )?);
     }
-    let mut missing = 0usize;
+    let requested_ids = groups
+        .iter()
+        .map(|group| group.group_id)
+        .collect::<std::collections::BTreeSet<_>>();
+    if !requested_ids.is_empty()
+        && manifest
+            .publication_groups
+            .iter()
+            .any(|(id, group)| group.descriptor.is_some() && !requested_ids.contains(id))
+    {
+        return Err(DurableError::IncompatiblePlan);
+    }
     for request in groups {
         let members = requested_member_map(&request.members, limits)?;
         if accepted_bindings.iter().any(|accepted_digest| {
@@ -2225,15 +2246,17 @@ fn validate_requested_groups(
                     &request.members,
                 ) => {}
             Some(_) => return Err(DurableError::IncompatiblePlan),
-            None => missing = missing.checked_add(1).ok_or(DurableError::ResourceLimit)?,
+            None => {}
         }
     }
-    if manifest
+    let configured = manifest
         .publication_groups
-        .len()
-        .checked_add(missing)
-        .is_none_or(|count| count > limits.max_publication_groups)
-    {
+        .iter()
+        .filter(|(_, group)| group.descriptor.is_some())
+        .map(|(&id, _)| id)
+        .chain(groups.iter().map(|group| group.group_id))
+        .collect::<std::collections::BTreeSet<_>>();
+    if configured.len() > limits.max_publication_groups {
         return Err(DurableError::ResourceLimit);
     }
     Ok(())
@@ -3037,7 +3060,7 @@ fn validate_publication_history(
         .checked_add(1)
         .ok_or(DurableError::ResourceLimit)?;
     if manifest.plan_descriptor.as_ref().is_some_and(Vec::is_empty)
-        || manifest.publication_groups.len() > limits.max_publication_groups
+        || configured_publication_group_count(manifest) > limits.max_publication_groups
         || !manifest
             .publication_groups
             .contains_key(&default_publication_group(manifest.scope))
@@ -3840,8 +3863,12 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
     let mut publication_groups = BTreeMap::new();
     if manifest_format >= MANIFEST_FORMAT_WITH_GROUPS {
         let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
-        if count == 0 || count > limits.max_publication_groups {
-            return Err(if count > limits.max_publication_groups {
+        let max_stored_groups = limits
+            .max_publication_groups
+            .checked_add(1)
+            .ok_or(DurableError::ResourceLimit)?;
+        if count == 0 || count > max_stored_groups {
+            return Err(if count > max_stored_groups {
                 DurableError::ResourceLimit
             } else {
                 DurableError::Corrupt
@@ -6343,16 +6370,6 @@ mod codec_tests {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let mut limits = durable_limits();
         limits.max_publication_groups = 1;
-        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
-            store.clone(),
-            Path::from("g2/group-limit"),
-            scope(),
-            fence(),
-            limits,
-            &[],
-        )
-        .await
-        .unwrap();
         let group = PublicationGroupId([7; 16]);
         let publication = publication_for_group(group, 9, None, 0, 1);
         let member = view_descriptor(
@@ -6362,6 +6379,29 @@ mod codec_tests {
             &plan_descriptor_bytes(),
         );
         let request = group_request(group, member.clone());
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            Path::from("g2/group-limit"),
+            scope(),
+            fence(),
+            limits,
+            std::slice::from_ref(&request),
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group, 9, std::slice::from_ref(&member))
+            .await
+            .unwrap();
+        let second_group = PublicationGroupId([8; 16]);
+        let second_publication = publication_for_group(second_group, 9, None, 0, 1);
+        let second_member = view_descriptor(
+            second_group,
+            &second_publication,
+            binding_digest(),
+            &plan_descriptor_bytes(),
+        );
+        let second_request = group_request(second_group, second_member.clone());
         assert!(matches!(
             DurableAdmission::open_with_replay_and_groups(
                 store.clone(),
@@ -6372,17 +6412,19 @@ mod codec_tests {
                     ..fence()
                 },
                 limits,
-                &[request],
+                &[request.clone(), second_request],
             )
             .await,
             Err(DurableError::ResourceLimit)
         ));
         assert_eq!(state.fence().owner_generation, 9);
         assert!(matches!(
-            state.register_publication_group(group, 9, &[member]).await,
+            state
+                .register_publication_group(second_group, 9, &[second_member])
+                .await,
             Err(DurableError::ResourceLimit)
         ));
-        assert_eq!(state.group_status(group), None);
+        assert_eq!(state.group_status(second_group), None);
     }
 
     #[tokio::test]
