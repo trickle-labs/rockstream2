@@ -812,18 +812,22 @@ impl DurableAdmission {
             return Err(DurableError::IncompatiblePlan);
         }
         let default_group = self.group(default_publication_group(self.scope))?;
-        if default_group
-            .descriptor
-            .as_ref()
-            .is_some_and(|descriptor| descriptor.members.len() != 1)
-        {
-            return Err(DurableError::IncompatiblePlan);
-        }
-        if default_group
-            .descriptor
-            .as_ref()
-            .and_then(single_descriptor_plan_bytes)
-            .is_some_and(|persisted| persisted != descriptor.as_slice())
+        let persisted_group = default_group.descriptor.as_ref();
+        if persisted_group.is_some_and(|group| group.members.len() != 1)
+            || persisted_group
+                .and_then(|group| group.members.values().next())
+                .is_some_and(|member| {
+                    member
+                        .plan_revision
+                        .is_some_and(|persisted| persisted != plan_revision)
+                        || member
+                            .plan_digest
+                            .is_some_and(|persisted| persisted != plan_digest)
+                        || member
+                            .plan_descriptor
+                            .as_deref()
+                            .is_some_and(|persisted| persisted != descriptor.as_slice())
+                })
         {
             return Err(DurableError::IncompatiblePlan);
         }
@@ -2322,15 +2326,6 @@ fn recovered_member_from_publication(
         input_schema_digest: None,
         plan_descriptor: None,
     }
-}
-
-fn single_descriptor_plan_bytes(descriptor: &GroupDescriptor) -> Option<&[u8]> {
-    let mut members = descriptor.members.values();
-    let member = members.next()?;
-    if members.next().is_some() {
-        return None;
-    }
-    member.plan_descriptor.as_deref()
 }
 
 fn group_descriptor_plan_revision(descriptor: &GroupDescriptor) -> Option<u64> {
@@ -5343,6 +5338,22 @@ mod codec_tests {
         manifest.revision = manifest.revision.checked_add(1).unwrap();
         manifest.plan_descriptor = None;
         let bytes = v3_manifest_with_history(&manifest);
+        rewrite_manifest_root(state, manifest, bytes).await;
+    }
+
+    async fn rewrite_as_v5_manifest(state: &DurableAdmission) {
+        let mut manifest = state.manifest.clone();
+        manifest.revision = manifest.revision.checked_add(1).unwrap();
+        let bytes = encode_manifest_with_version(
+            &manifest,
+            state.limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_GROUPS,
+        )
+        .unwrap();
+        rewrite_manifest_root(state, manifest, bytes).await;
+    }
+
+    async fn rewrite_manifest_root(state: &DurableAdmission, manifest: Manifest, bytes: Vec<u8>) {
         let digest = checksum(&bytes).unwrap();
         let path = manifest_path(&state.root_path, manifest.revision, digest);
         state
@@ -6598,6 +6609,85 @@ mod codec_tests {
             .unwrap()
             .unwrap();
         assert_eq!(persisted.fence.owner_generation, 11);
+    }
+
+    #[tokio::test]
+    async fn v5_digest_only_plan_rejects_mismatched_legacy_binding() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let limits = durable_limits();
+        let root = Path::from("g2/v5-digest-only-plan");
+        let (mut state, _) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        state
+            .accept(input(crate::PkChange::new(
+                PrimaryKey::new(schema().relation, row(1, 9)),
+                None,
+                Some(row(2, 20)),
+            )))
+            .await
+            .unwrap();
+
+        let default = default_publication_group(scope());
+        let publication = publication(9, None, 0, 1);
+        let mut manifest = state.manifest.clone();
+        manifest
+            .publication_groups
+            .get_mut(&default)
+            .unwrap()
+            .descriptor = Some(descriptor_from_publication(
+            fence().catalog_revision,
+            default,
+            &publication,
+        ));
+        state.persist_metadata(manifest).await.unwrap();
+        rewrite_as_v5_manifest(&state).await;
+        drop(state);
+
+        let (mut reopened, accepted) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope(),
+            Fence {
+                owner_generation: 10,
+                ..fence()
+            },
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.len(), 1);
+        assert!(matches!(
+            reopened
+                .bind_plan_descriptor(
+                    plan_descriptor_bytes(),
+                    8192,
+                    publication.plan_revision,
+                    [99; 32],
+                )
+                .await,
+            Err(DurableError::IncompatiblePlan)
+        ));
+        drop(reopened);
+
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.fence.owner_generation, 10);
+        assert!(persisted.plan_descriptor.is_none());
     }
 
     #[test]

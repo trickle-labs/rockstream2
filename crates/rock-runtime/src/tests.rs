@@ -874,7 +874,8 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     let (plan, schemas) = plans();
     let root = new_dir("durable-quarantine-sibling");
     let store = local_store(&root);
-    let (durable_limits, mut constrained) = runtime_limits();
+    let (mut durable_limits, mut constrained) = runtime_limits();
+    durable_limits.max_input_segments = 5;
     constrained.engine.state_rows = 1;
     let bad_group = BAD_QUARANTINE_GROUP;
     let good_group = PublicationGroupId(scope().stream);
@@ -965,7 +966,8 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
         Some(quarantine)
     );
 
-    let next_cut = fixture(fence(1), &schemas).remove(1);
+    let mut next_cut = fixture(fence(1), &schemas).remove(1);
+    next_cut.input.fence = fence(2);
     let AcceptResult::Accepted(next_token) = recovered.accept(next_cut.input).await.unwrap() else {
         panic!("healthy sibling rejected a later transaction")
     };
@@ -1270,6 +1272,10 @@ async fn quarantine_replay_quota_expires_on_accepted_segment_boundary() {
         runtime.admission.group_replay_floor(bad_group).unwrap(),
         Some(Epoch(0))
     );
+    runtime
+        .wait_for_group_publication(good_group, failed_token)
+        .await
+        .unwrap();
 
     let empty_input = |sequence| InputTransaction {
         identity: InputIdentity {
@@ -1467,6 +1473,7 @@ async fn covered_quarantine_wait_uses_published_upper_before_failure_epoch() {
     let store = local_store(&root);
     let (mut durable_limits, mut limits) = runtime_limits();
     durable_limits.max_input_segments = 64;
+    durable_limits.max_manifest_bytes = 256 * 1024;
     durable_limits.admission.max_outcomes = 64;
     limits.engine.state_rows = 1;
     let bad_group = BAD_QUARANTINE_GROUP;
@@ -1711,7 +1718,8 @@ async fn sigkill_after_group_quarantine_recovers_without_poison_replay() {
     );
 
     let (plan, schemas) = plans();
-    let (durable_limits, mut constrained) = runtime_limits();
+    let (mut durable_limits, mut constrained) = runtime_limits();
+    durable_limits.max_input_segments = 5;
     constrained.engine.state_rows = 1;
     let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
     let mut recovered = DurableJoinCount::open_views(
@@ -2624,7 +2632,8 @@ async fn sigkill_child() {
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
     if mode == "group-quarantined" {
-        let (durable_limits, mut constrained) = runtime_limits();
+        let (mut durable_limits, mut constrained) = runtime_limits();
+        durable_limits.max_input_segments = 5;
         constrained.engine.state_rows = 1;
         let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
         let (store, _, _, _) = local_store_with_boundaries(&root, Some(root.join("ready")));
