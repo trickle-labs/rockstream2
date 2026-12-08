@@ -578,20 +578,29 @@ fn local_store_with_boundaries(
     Arc<dyn ObjectStore>,
     Arc<AtomicBool>,
     Arc<AtomicBool>,
+    Arc<AtomicBool>,
     Arc<AtomicUsize>,
 ) {
     let block_root_put = Arc::new(AtomicBool::new(false));
+    let block_root_before_put = Arc::new(AtomicBool::new(false));
     let block_slate_write = Arc::new(AtomicBool::new(false));
     let skip_root_puts = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(LocalConditionalStore {
         inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
         update_lock: tokio::sync::Mutex::new(()),
         block_root_put: block_root_put.clone(),
+        block_root_before_put: block_root_before_put.clone(),
         block_slate_write: block_slate_write.clone(),
         skip_root_puts: skip_root_puts.clone(),
         ready_path,
     });
-    (store, block_root_put, block_slate_write, skip_root_puts)
+    (
+        store,
+        block_root_put,
+        block_root_before_put,
+        block_slate_write,
+        skip_root_puts,
+    )
 }
 
 async fn open_runtime<'a>(
@@ -1105,6 +1114,243 @@ async fn explicit_only_reopen_rejects_an_omitted_configured_legacy_group() {
 }
 
 #[tokio::test]
+async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let root_path = object_store::path::Path::from("metadata/root");
+    let default_group = PublicationGroupId(scope().stream);
+    let default_view = ViewId(scope().stream);
+    let sibling_group = PublicationGroupId([211; 16]);
+    let sibling_view = ViewId([212; 16]);
+    let sibling_view_2 = ViewId([213; 16]);
+    let views = [
+        DurableViewPlan {
+            group_id: default_group,
+            view_id: default_view,
+            plan: &plan,
+            engine_limits: limits.engine,
+        },
+        DurableViewPlan {
+            group_id: sibling_group,
+            view_id: sibling_view,
+            plan: &plan,
+            engine_limits: limits.engine,
+        },
+        DurableViewPlan {
+            group_id: sibling_group,
+            view_id: sibling_view_2,
+            plan: &plan,
+            engine_limits: limits.engine,
+        },
+    ];
+    let store = Arc::new(DropRootResponseStore {
+        inner: Arc::new(InMemory::new()),
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: false,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let store_ref: Arc<dyn ObjectStore> = store.clone();
+    let mut runtime = DurableJoinCount::open_views(
+        store_ref.clone(),
+        root_path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let mut cuts = fixture(fence(1), &schemas);
+    let first_cut = cuts.remove(0);
+    let AcceptResult::Accepted(first_token) = runtime.accept(first_cut.input).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+    let acquired_before_drop = runtime
+        .wait_for_view_publication(default_group, default_view, first_token)
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime
+            .admission
+            .drop_publication_group(default_group, 0, 1, None)
+            .await,
+        Err(DurableError::Fenced)
+    ));
+    let head = runtime
+        .admission
+        .group_publications(default_group)
+        .last()
+        .unwrap()
+        .id;
+    assert!(matches!(
+        runtime
+            .admission
+            .drop_publication_group(default_group, 1, 1, None)
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    assert!(matches!(
+        runtime
+            .admission
+            .drop_publication_group(default_group, 1, 2, Some(head))
+            .await,
+        Err(DurableError::Conflict)
+    ));
+    store.armed.store(true, Ordering::Release);
+    runtime.drop_publication_group(default_group).await.unwrap();
+    assert!(!store.armed.load(Ordering::Acquire));
+    assert!(runtime.status_for(default_group).unwrap().dropped);
+    assert_eq!(
+        runtime.admission.group_replay_floor(default_group).unwrap(),
+        Some(Epoch(0))
+    );
+    assert!(matches!(
+        runtime.pin_view_cut(default_group, default_view, Epoch(1)),
+        Err(RuntimeError::ViewDropped)
+    ));
+    assert_eq!(
+        observed(&acquired_before_drop.read().await.unwrap()),
+        expected(&first_cut.customers, &first_cut.orders)
+    );
+    drop(acquired_before_drop);
+    drop(runtime);
+
+    let mut restarted = DurableJoinCount::open_views(
+        store_ref.clone(),
+        root_path.clone(),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views[1..],
+    )
+    .await
+    .unwrap();
+    assert!(restarted.status_for(default_group).unwrap().dropped);
+    let recovered_sibling = restarted
+        .pin_view_cut(sibling_group, sibling_view, Epoch(1))
+        .unwrap();
+    assert_eq!(
+        observed(&recovered_sibling.read().await.unwrap()),
+        expected(&first_cut.customers, &first_cut.orders)
+    );
+    let recovered_sibling_2 = restarted
+        .pin_view_cut(sibling_group, sibling_view_2, Epoch(1))
+        .unwrap();
+    assert_eq!(
+        observed(&recovered_sibling_2.read().await.unwrap()),
+        expected(&first_cut.customers, &first_cut.orders)
+    );
+    let second_cut = cuts.remove(0);
+    let AcceptResult::Accepted(second_token) = restarted.accept(second_cut.input).await.unwrap()
+    else {
+        panic!("post-restart W1-G input was rejected")
+    };
+    let sibling = restarted
+        .wait_for_view_publication(sibling_group, sibling_view, second_token)
+        .await
+        .unwrap();
+    assert_eq!(
+        observed(&sibling.read().await.unwrap()),
+        expected(&second_cut.customers, &second_cut.orders)
+    );
+    assert_eq!(
+        observed(
+            &restarted
+                .pin_view_cut(sibling_group, sibling_view_2, Epoch(2))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&second_cut.customers, &second_cut.orders)
+    );
+    restarted
+        .drop_publication_group(sibling_group)
+        .await
+        .unwrap();
+    assert!(matches!(
+        restarted.pin_view_cut(sibling_group, sibling_view_2, Epoch(2)),
+        Err(RuntimeError::ViewDropped)
+    ));
+    drop(sibling);
+    drop(recovered_sibling);
+    drop(recovered_sibling_2);
+    drop(restarted);
+
+    let (reconstructed, reconstructed_schemas) = DurableJoinCount::reconstruct_views(
+        store_ref.clone(),
+        root_path.clone(),
+        scope(),
+        durable_limits,
+        limits,
+    )
+    .await
+    .unwrap();
+    assert!(reconstructed.is_empty());
+    assert_eq!(reconstructed_schemas, schemas);
+    let reused_view = [DurableViewPlan {
+        group_id: PublicationGroupId([214; 16]),
+        view_id: default_view,
+        plan: &plan,
+        engine_limits: limits.engine,
+    }];
+    assert!(matches!(
+        DurableJoinCount::open_views(
+            store_ref.clone(),
+            root_path.clone(),
+            scope(),
+            fence(3),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &reused_view,
+        )
+        .await,
+        Err(RuntimeError::IncompatiblePlan)
+    ));
+    let mut recovered = DurableJoinCount::open_views(
+        store_ref,
+        root_path,
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &[],
+    )
+    .await
+    .unwrap();
+    assert!(recovered.status().dropped);
+    assert_eq!(recovered.status().accepted_upper, Epoch(2));
+    assert!(recovered.status_for(sibling_group).unwrap().dropped);
+    assert!(matches!(
+        recovered.pin_cut(Epoch(1)),
+        Err(RuntimeError::ViewDropped)
+    ));
+    assert!(matches!(
+        recovered.publish_pending().await,
+        Err(RuntimeError::ViewDropped)
+    ));
+    recovered
+        .drop_publication_group(default_group)
+        .await
+        .unwrap();
+    drop(recovered);
+}
+
+#[tokio::test]
 async fn coupled_member_failure_keeps_nonempty_group_cut_and_sibling_recovers() {
     let (sum_plan, schemas) = plans();
     let count_plan = count_plan(&schemas);
@@ -1507,6 +1753,104 @@ async fn quarantine_replay_quota_expires_on_accepted_segment_boundary() {
                 .unwrap()
         )
         .is_empty()
+    );
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn dropped_quarantine_releases_replay_floor_at_retention_boundary() {
+    let (plan, schemas) = plans();
+    let root = new_dir("dropped-quarantine-expiry");
+    let store = local_store(&root);
+    let (mut durable_limits, mut constrained) = runtime_limits();
+    durable_limits.max_quarantine_retained_segments = 2;
+    constrained.engine.state_rows = 1;
+    let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
+    let bad_group = BAD_QUARANTINE_GROUP;
+    let good_group = PublicationGroupId(scope().stream);
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        constrained,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let first = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(first_token) = runtime.accept(first.input).await.unwrap() else {
+        panic!("accepted W1-G input was rejected")
+    };
+    runtime
+        .wait_for_group_publication(good_group, first_token)
+        .await
+        .unwrap();
+    runtime.drop_publication_group(bad_group).await.unwrap();
+    assert_eq!(
+        runtime.admission.group_replay_floor(bad_group).unwrap(),
+        Some(Epoch(0))
+    );
+
+    let next = InputTransaction {
+        identity: InputIdentity {
+            client: CLIENT,
+            generation: GENERATION,
+            sequence: Sequence(1),
+        },
+        fence: fence(1),
+        schemas: schemas.to_vec(),
+        changes: Vec::new(),
+    };
+    let AcceptResult::Accepted(next_token) = runtime.accept(next).await.unwrap() else {
+        panic!("input at the replay quota boundary was rejected")
+    };
+    runtime
+        .wait_for_group_publication(good_group, next_token)
+        .await
+        .unwrap();
+    assert!(runtime.status_for(bad_group).unwrap().dropped);
+    assert_eq!(
+        runtime.admission.group_replay_floor(bad_group).unwrap(),
+        None
+    );
+    drop(runtime);
+
+    let recovered = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+        constrained,
+        schemas,
+        &views[1..],
+    )
+    .await
+    .unwrap();
+    assert!(recovered.status_for(bad_group).unwrap().dropped);
+    assert_eq!(
+        recovered.admission.group_replay_floor(bad_group).unwrap(),
+        None
+    );
+    assert_eq!(
+        observed(
+            &recovered
+                .pin_group_cut(good_group, Epoch(2))
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&first.customers, &first.orders)
     );
     drop(recovered);
     std::fs::remove_dir_all(root).unwrap();
@@ -2501,6 +2845,43 @@ async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sigkill_before_or_after_group_retirement_commit_recovers_exact_status() {
+    let (plan, schemas) = plans();
+    let group_id = PublicationGroupId(scope().stream);
+    for (mode, expected_boundary, dropped) in [
+        ("drop-precommit", "before:metadata/root", false),
+        ("drop-postcommit", "metadata/root", true),
+    ] {
+        let root = new_dir(mode);
+        drop(open_runtime(local_store(&root), 1, &plan, schemas.clone()).await);
+        assert_eq!(sigkill_child_at(&root, mode), expected_boundary);
+
+        if dropped {
+            let recovered = DurableJoinCount::open_views(
+                local_store(&root),
+                object_store::path::Path::from("metadata/root"),
+                scope(),
+                fence(3),
+                runtime_limits().0,
+                runtime_limits().1,
+                schemas.clone(),
+                &[],
+            )
+            .await
+            .unwrap();
+            assert!(recovered.status_for(group_id).unwrap().dropped);
+        } else {
+            let mut recovered = open_runtime(local_store(&root), 3, &plan, schemas.clone()).await;
+            assert!(!recovered.status_for(group_id).unwrap().dropped);
+            recovered.drop_publication_group(group_id).await.unwrap();
+            assert!(recovered.status_for(group_id).unwrap().dropped);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sigkill_viewless_acceptance_recovers_pk_state_and_retry() {
     let root = new_dir("zero-view-accepted");
     assert_eq!(
@@ -3000,7 +3381,7 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         target_io.push(operation_io);
 
         let before_drain = metrics.snapshot();
-        runtime.db.flush().await.unwrap();
+        runtime.db.as_ref().unwrap().flush().await.unwrap();
         let flush_drain_io = metrics.snapshot().delta(before_drain);
         assert_eq!(flush_drain_io, StoreSnapshot::default());
 
@@ -3205,7 +3586,7 @@ async fn sigkill_child() {
         durable_limits.max_input_segments = 5;
         constrained.engine.state_rows = 1;
         let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
-        let (store, _, _, _) = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let (store, _, _, _, _) = local_store_with_boundaries(&root, Some(root.join("ready")));
         let mut runtime = DurableJoinCount::open_views(
             store,
             object_store::path::Path::from("metadata/root"),
@@ -3238,7 +3619,7 @@ async fn sigkill_child() {
     if let Some(count) = mode.strip_prefix("scaled-publish-inflight-") {
         let unrelated_count = count.parse::<usize>().unwrap();
         let (durable_limits, limits) = scaled_runtime_limits();
-        let (store, block_root_put, _, skip_root_puts) =
+        let (store, block_root_put, _, _, skip_root_puts) =
             local_store_with_boundaries(&root, Some(root.join("ready")));
         let mut runtime = DurableJoinCount::open(
             store,
@@ -3294,7 +3675,22 @@ async fn sigkill_child() {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
     }
-    let (store, block_root_put, block_slate_write, skip_root_puts) =
+    if mode == "drop-precommit" || mode == "drop-postcommit" {
+        let (store, block_root_put, block_root_before_put, _, _) =
+            local_store_with_boundaries(&root, Some(root.join("ready")));
+        let mut runtime = open_runtime(store, 2, &plan, schemas).await;
+        if mode == "drop-precommit" {
+            block_root_before_put.store(true, Ordering::Release);
+        } else {
+            block_root_put.store(true, Ordering::Release);
+        }
+        runtime
+            .drop_publication_group(PublicationGroupId(scope().stream))
+            .await
+            .unwrap();
+        panic!("child returned after retirement root boundary")
+    }
+    let (store, block_root_put, _, block_slate_write, skip_root_puts) =
         local_store_with_boundaries(&root, Some(root.join("ready")));
     let mut runtime = open_runtime(store, 1, &plan, schemas.clone()).await;
     runtime
@@ -3475,6 +3871,7 @@ struct LocalConditionalStore {
     inner: Arc<LocalFileSystem>,
     update_lock: tokio::sync::Mutex<()>,
     block_root_put: Arc<AtomicBool>,
+    block_root_before_put: Arc<AtomicBool>,
     block_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
     ready_path: Option<PathBuf>,
@@ -3511,6 +3908,16 @@ impl ObjectStore for LocalConditionalStore {
                 return Err(precondition(&physical));
             }
             options.mode = PutMode::Overwrite;
+        }
+        if location.as_ref() == "metadata/root"
+            && self.block_root_before_put.swap(false, Ordering::AcqRel)
+        {
+            if let Some(path) = &self.ready_path {
+                std::fs::write(path, format!("before:{}", location.as_ref())).unwrap();
+            }
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
         }
         let result = self.inner.put_opts(&physical, payload, options).await?;
         let skip_root_put = location.as_ref() == "metadata/root"

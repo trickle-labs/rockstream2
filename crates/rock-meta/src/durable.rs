@@ -19,7 +19,8 @@ const MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR: u16 = 4;
 const MANIFEST_FORMAT_WITH_GROUPS: u16 = 5;
 const MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING: u16 = 6;
 const MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS: u16 = 7;
-const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS;
+const MANIFEST_FORMAT_WITH_DROPPED_GROUPS: u16 = 8;
+const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_DROPPED_GROUPS;
 const CHECKSUM_BYTES: usize = 32;
 const ROOT_MAGIC: &[u8; 4] = b"RSRT";
 const MANIFEST_MAGIC: &[u8; 4] = b"RSMF";
@@ -181,6 +182,9 @@ pub struct Quarantine {
 pub enum PublicationGroupStatus {
     Active,
     Quarantined(Quarantine),
+    Dropped {
+        previous_quarantine: Option<Quarantine>,
+    },
 }
 
 pub type GroupStatus = PublicationGroupStatus;
@@ -246,6 +250,7 @@ pub enum DurableError {
     ResourceLimit,
     WrongScope,
     UnknownPublicationGroup,
+    GroupDropped,
     Fenced,
     Conflict,
     Quarantined,
@@ -495,6 +500,7 @@ struct GroupDescriptor {
 pub struct PublicationGroupPlanDescriptor {
     pub group_id: PublicationGroupId,
     pub members: BTreeMap<ViewId, RecoveredPublicationViewDescriptor>,
+    pub status: PublicationGroupStatus,
 }
 
 #[derive(Clone, Debug)]
@@ -633,7 +639,11 @@ impl DurableAdmission {
                 copy.extend_from_slice(bytes);
                 member.plan_descriptor = Some(copy);
             }
-            result.push(PublicationGroupPlanDescriptor { group_id, members });
+            result.push(PublicationGroupPlanDescriptor {
+                group_id,
+                members,
+                status: group.status,
+            });
         }
         Ok(result)
     }
@@ -992,6 +1002,9 @@ impl DurableAdmission {
             }
             match self.manifest.publication_groups.get(&id) {
                 Some(group) => {
+                    if matches!(group.status, PublicationGroupStatus::Dropped { .. }) {
+                        return Err(DurableError::GroupDropped);
+                    }
                     let matches_request = group.descriptor.as_ref().is_some_and(|current| {
                         group_descriptor_matches_request(current, members)
                             && group.publications.iter().all(|publication| {
@@ -1060,6 +1073,89 @@ impl DurableAdmission {
                         .publication_groups
                         .get(&id)
                         .is_some_and(|group| group.descriptor.as_ref() == Some(&descriptor))
+                    {
+                        return Ok(());
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
+    }
+
+    /// Retire a publication group without deleting its published history.
+    /// The expected head makes a retry of a lost response unambiguous.
+    pub async fn drop_publication_group(
+        &mut self,
+        id: PublicationGroupId,
+        owner_generation: u64,
+        catalog_revision: u64,
+        expected_parent: Option<PublicationId>,
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            if self.manifest.fence.owner_generation != owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            if self.manifest.fence.catalog_revision != catalog_revision {
+                return Err(DurableError::Conflict);
+            }
+            let group = self.group(id)?;
+            let descriptor = group
+                .descriptor
+                .as_ref()
+                .ok_or(DurableError::UnknownPublicationGroup)?;
+            if descriptor.catalog_revision != catalog_revision
+                || group.publications.last().map(|publication| publication.id) != expected_parent
+            {
+                return Err(DurableError::Conflict);
+            }
+            if matches!(group.status, PublicationGroupStatus::Dropped { .. }) {
+                return Ok(());
+            }
+            let previous_quarantine = match group.status {
+                PublicationGroupStatus::Active => None,
+                PublicationGroupStatus::Quarantined(quarantine) => Some(quarantine),
+                PublicationGroupStatus::Dropped { .. } => return Ok(()),
+            };
+            let mut next = self.manifest.clone();
+            let group = next
+                .publication_groups
+                .get_mut(&id)
+                .ok_or(DurableError::UnknownPublicationGroup)?;
+            group.status = PublicationGroupStatus::Dropped {
+                previous_quarantine,
+            };
+            group.pending_publication = None;
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(()),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if self
+                        .manifest
+                        .publication_groups
+                        .get(&id)
+                        .is_some_and(|group| {
+                            group.status
+                                == PublicationGroupStatus::Dropped {
+                                    previous_quarantine,
+                                }
+                                && group.descriptor.as_ref().is_some_and(|descriptor| {
+                                    descriptor.catalog_revision == catalog_revision
+                                })
+                                && group.publications.last().map(|publication| publication.id)
+                                    == expected_parent
+                        })
                     {
                         return Ok(());
                     }
@@ -2198,11 +2294,30 @@ fn validate_requested_groups(
         .iter()
         .map(|group| group.group_id)
         .collect::<std::collections::BTreeSet<_>>();
-    if !requested_ids.is_empty()
-        && manifest
-            .publication_groups
-            .iter()
-            .any(|(id, group)| group.descriptor.is_some() && !requested_ids.contains(id))
+    if groups
+        .iter()
+        .flat_map(|group| &group.members)
+        .any(|member| {
+            manifest.publication_groups.values().any(|stored| {
+                matches!(stored.status, PublicationGroupStatus::Dropped { .. })
+                    && stored
+                        .descriptor
+                        .as_ref()
+                        .is_some_and(|descriptor| descriptor.members.contains_key(&member.view_id))
+            })
+        })
+    {
+        return Err(DurableError::IncompatiblePlan);
+    }
+    if manifest
+        .publication_groups
+        .iter()
+        .any(|(id, group)| match group.status {
+            PublicationGroupStatus::Dropped { .. } => requested_ids.contains(id),
+            PublicationGroupStatus::Active | PublicationGroupStatus::Quarantined(_) => {
+                group.descriptor.is_some() && !requested_ids.contains(id)
+            }
+        })
     {
         return Err(DurableError::IncompatiblePlan);
     }
@@ -2279,10 +2394,10 @@ fn requested_group_bindings(
 }
 
 fn ensure_group_active(group: &PublicationGroup) -> Result<(), DurableError> {
-    if matches!(group.status, PublicationGroupStatus::Active) {
-        Ok(())
-    } else {
-        Err(DurableError::Quarantined)
+    match group.status {
+        PublicationGroupStatus::Active => Ok(()),
+        PublicationGroupStatus::Quarantined(_) => Err(DurableError::Quarantined),
+        PublicationGroupStatus::Dropped { .. } => Err(DurableError::GroupDropped),
     }
 }
 
@@ -2295,13 +2410,27 @@ fn retained_until(failed_epoch: Epoch, retained_segments: usize) -> Result<Epoch
 fn release_expired_group_floors(manifest: &mut Manifest) {
     let input_head = manifest.input_head;
     for group in manifest.publication_groups.values_mut() {
-        if let PublicationGroupStatus::Quarantined(mut quarantine) = group.status
-            && quarantine.replay_state == ReplayState::IncrementalRetained
-            && input_head >= quarantine.retained_until
-        {
-            quarantine.replay_state = ReplayState::BackfillRequired;
-            group.status = PublicationGroupStatus::Quarantined(quarantine);
-            group.replay_floor = None;
+        match group.status {
+            PublicationGroupStatus::Quarantined(mut quarantine)
+                if quarantine.replay_state == ReplayState::IncrementalRetained
+                    && input_head >= quarantine.retained_until =>
+            {
+                quarantine.replay_state = ReplayState::BackfillRequired;
+                group.status = PublicationGroupStatus::Quarantined(quarantine);
+                group.replay_floor = None;
+            }
+            PublicationGroupStatus::Dropped {
+                previous_quarantine: Some(mut quarantine),
+            } if quarantine.replay_state == ReplayState::IncrementalRetained
+                && input_head >= quarantine.retained_until =>
+            {
+                quarantine.replay_state = ReplayState::BackfillRequired;
+                group.status = PublicationGroupStatus::Dropped {
+                    previous_quarantine: Some(quarantine),
+                };
+                group.replay_floor = None;
+            }
+            _ => {}
         }
     }
 }
@@ -2594,7 +2723,8 @@ fn group_matches_request(
 ) -> bool {
     match &group.descriptor {
         Some(descriptor) => {
-            descriptor.catalog_revision <= catalog_revision
+            !matches!(group.status, PublicationGroupStatus::Dropped { .. })
+                && descriptor.catalog_revision <= catalog_revision
                 && group_descriptor_matches_request(descriptor, members)
                 && group
                     .publications
@@ -3105,6 +3235,24 @@ fn validate_publication_history(
                 replay_state: ReplayState::BackfillRequired,
                 ..
             }) if group.replay_floor.is_some() => return Err(DurableError::Corrupt),
+            PublicationGroupStatus::Dropped {
+                previous_quarantine,
+            } if group.descriptor.is_none()
+                || group.pending_publication.is_some()
+                || match previous_quarantine {
+                    None => group.replay_floor != Some(Epoch(0)),
+                    Some(Quarantine {
+                        replay_state: ReplayState::IncrementalRetained,
+                        ..
+                    }) => group.replay_floor != Some(Epoch(0)),
+                    Some(Quarantine {
+                        replay_state: ReplayState::BackfillRequired,
+                        ..
+                    }) => group.replay_floor.is_some(),
+                } =>
+            {
+                return Err(DurableError::Corrupt);
+            }
             _ => {}
         }
         let mut parent = None;
@@ -3199,7 +3347,14 @@ fn validate_publication_history(
                 return Err(DurableError::Corrupt);
             }
         }
-        if let PublicationGroupStatus::Quarantined(quarantine) = group.status {
+        let quarantine = match group.status {
+            PublicationGroupStatus::Quarantined(quarantine) => Some(quarantine),
+            PublicationGroupStatus::Dropped {
+                previous_quarantine,
+            } => previous_quarantine,
+            PublicationGroupStatus::Active => None,
+        };
+        if let Some(quarantine) = quarantine {
             let published_upper = group
                 .publications
                 .last()
@@ -3591,6 +3746,7 @@ fn encode_manifest_with_version(
             | MANIFEST_FORMAT_WITH_GROUPS
             | MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING
             | MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS
+            | MANIFEST_FORMAT_WITH_DROPPED_GROUPS
     ) {
         return Err(DurableError::Corrupt);
     }
@@ -3751,6 +3907,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             MANIFEST_FORMAT_WITH_GROUPS,
             MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING,
             MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS,
+            MANIFEST_FORMAT_WITH_DROPPED_GROUPS,
         ],
     )?;
     let manifest_format = decoder.format_version;
@@ -4098,22 +4255,45 @@ fn encode_group_status(
         PublicationGroupStatus::Active => encoder.u8(0),
         PublicationGroupStatus::Quarantined(quarantine) => {
             encoder.u8(1)?;
-            encoder.u64(quarantine.failed_epoch.0)?;
-            if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
-                encoder.u64(quarantine.retained_until.0)?;
+            encode_quarantine(encoder, quarantine, format_version)
+        }
+        PublicationGroupStatus::Dropped {
+            previous_quarantine,
+        } => {
+            if format_version < MANIFEST_FORMAT_WITH_DROPPED_GROUPS {
+                return Err(DurableError::Corrupt);
             }
-            encoder.u8(match quarantine.code {
-                QuarantineCode::Evaluation => 0,
-                QuarantineCode::Overflow => 1,
-                QuarantineCode::ResourceLimit => 2,
-            })?;
-            encoder.raw(&quarantine.diagnostic_digest)?;
-            encoder.u8(match quarantine.replay_state {
-                ReplayState::IncrementalRetained => 0,
-                ReplayState::BackfillRequired => 1,
-            })
+            encoder.u8(2)?;
+            match previous_quarantine {
+                Some(quarantine) => {
+                    encoder.u8(1)?;
+                    encode_quarantine(encoder, quarantine, format_version)
+                }
+                None => encoder.u8(0),
+            }
         }
     }
+}
+
+fn encode_quarantine(
+    encoder: &mut Encoder,
+    quarantine: Quarantine,
+    format_version: u16,
+) -> Result<(), DurableError> {
+    encoder.u64(quarantine.failed_epoch.0)?;
+    if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+        encoder.u64(quarantine.retained_until.0)?;
+    }
+    encoder.u8(match quarantine.code {
+        QuarantineCode::Evaluation => 0,
+        QuarantineCode::Overflow => 1,
+        QuarantineCode::ResourceLimit => 2,
+    })?;
+    encoder.raw(&quarantine.diagnostic_digest)?;
+    encoder.u8(match quarantine.replay_state {
+        ReplayState::IncrementalRetained => 0,
+        ReplayState::BackfillRequired => 1,
+    })
 }
 
 fn decode_group_status(
@@ -4123,36 +4303,55 @@ fn decode_group_status(
 ) -> Result<PublicationGroupStatus, DurableError> {
     match decoder.u8()? {
         0 => Ok(PublicationGroupStatus::Active),
-        1 => {
-            let failed_epoch = Epoch(decoder.u64()?);
-            let retained_until =
-                if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
-                    Epoch(decoder.u64()?)
-                } else {
-                    retained_until(failed_epoch, limits.max_quarantine_retained_segments)?
-                };
-            Ok(PublicationGroupStatus::Quarantined(Quarantine {
-                failed_epoch,
-                retained_until,
-                code: match decoder.u8()? {
-                    0 => QuarantineCode::Evaluation,
-                    1 => QuarantineCode::Overflow,
-                    2 => QuarantineCode::ResourceLimit,
-                    _ => return Err(DurableError::Corrupt),
-                },
-                diagnostic_digest: decoder
-                    .raw(32)?
-                    .try_into()
-                    .map_err(|_| DurableError::Corrupt)?,
-                replay_state: match decoder.u8()? {
-                    0 => ReplayState::IncrementalRetained,
-                    1 => ReplayState::BackfillRequired,
-                    _ => return Err(DurableError::Corrupt),
-                },
-            }))
+        1 => Ok(PublicationGroupStatus::Quarantined(decode_quarantine(
+            decoder,
+            format_version,
+            limits,
+        )?)),
+        2 if format_version >= MANIFEST_FORMAT_WITH_DROPPED_GROUPS => {
+            let previous_quarantine = match decoder.u8()? {
+                0 => None,
+                1 => Some(decode_quarantine(decoder, format_version, limits)?),
+                _ => return Err(DurableError::Corrupt),
+            };
+            Ok(PublicationGroupStatus::Dropped {
+                previous_quarantine,
+            })
         }
         _ => Err(DurableError::Corrupt),
     }
+}
+
+fn decode_quarantine(
+    decoder: &mut Decoder<'_>,
+    format_version: u16,
+    limits: DurableLimits,
+) -> Result<Quarantine, DurableError> {
+    let failed_epoch = Epoch(decoder.u64()?);
+    let retained_until = if format_version >= MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
+        Epoch(decoder.u64()?)
+    } else {
+        retained_until(failed_epoch, limits.max_quarantine_retained_segments)?
+    };
+    Ok(Quarantine {
+        failed_epoch,
+        retained_until,
+        code: match decoder.u8()? {
+            0 => QuarantineCode::Evaluation,
+            1 => QuarantineCode::Overflow,
+            2 => QuarantineCode::ResourceLimit,
+            _ => return Err(DurableError::Corrupt),
+        },
+        diagnostic_digest: decoder
+            .raw(32)?
+            .try_into()
+            .map_err(|_| DurableError::Corrupt)?,
+        replay_state: match decoder.u8()? {
+            0 => ReplayState::IncrementalRetained,
+            1 => ReplayState::BackfillRequired,
+            _ => return Err(DurableError::Corrupt),
+        },
+    })
 }
 
 fn replay_floor_for_status(status: PublicationGroupStatus) -> Option<Epoch> {
@@ -4166,6 +4365,7 @@ fn replay_floor_for_status(status: PublicationGroupStatus) -> Option<Epoch> {
             replay_state: ReplayState::BackfillRequired,
             ..
         }) => None,
+        PublicationGroupStatus::Dropped { .. } => None,
     }
 }
 
@@ -5589,7 +5789,7 @@ mod codec_tests {
     }
 
     #[tokio::test]
-    async fn v6_accepted_history_and_singleton_publication_reopen_as_v7() {
+    async fn v6_accepted_history_reopens_and_v7_migrates_to_v8() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let db = Db::builder("g2/v6-migration-slate", store.clone())
             .build()
@@ -5696,7 +5896,10 @@ mod codec_tests {
             Some(&row(2, 20))
         );
         assert_eq!(reopened.input_head(), Epoch(1));
-        assert_eq!(reopened.group_publications(group), &[proposal]);
+        assert_eq!(
+            reopened.group_publications(group),
+            std::slice::from_ref(&proposal)
+        );
         assert_eq!(reopened.group_replay_floor(group).unwrap(), Some(Epoch(0)));
 
         let migrated = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
@@ -5708,15 +5911,86 @@ mod codec_tests {
             &migrated_bytes[4..6],
             &MANIFEST_FORMAT_VERSION.to_le_bytes()
         );
-        let descriptors =
-            DurableAdmission::read_group_plan_descriptors(store, root, scope(), limits)
-                .await
-                .unwrap();
+        let descriptors = DurableAdmission::read_group_plan_descriptors(
+            store.clone(),
+            root.clone(),
+            scope(),
+            limits,
+        )
+        .await
+        .unwrap();
         assert_eq!(descriptors.len(), 1);
         assert_eq!(descriptors[0].members.len(), 1);
         assert_eq!(
             descriptors[0].members[&ViewId(group.0)].plan_descriptor,
             Some(plan_descriptor_bytes())
+        );
+
+        let mut v7_manifest = reopened.manifest.clone();
+        v7_manifest.revision = v7_manifest.revision.checked_add(1).unwrap();
+        let v7_bytes = encode_manifest_with_version(
+            &v7_manifest,
+            limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS,
+        )
+        .unwrap();
+        let v7_digest = checksum(&v7_bytes).unwrap();
+        let v7_path = manifest_path(&root, v7_manifest.revision, v7_digest);
+        reopened
+            .put_immutable(&Path::from(v7_path.clone()), &v7_bytes)
+            .await
+            .unwrap();
+        let root_bytes = encode_root(
+            &Root {
+                scope: scope(),
+                revision: v7_manifest.revision,
+                manifest_path: v7_path,
+                manifest_digest: v7_digest,
+            },
+            root_limit(limits),
+        )
+        .unwrap();
+        store
+            .put_opts(
+                &root,
+                root_bytes.into(),
+                PutMode::Update(reopened.root_version.clone()).into(),
+            )
+            .await
+            .unwrap();
+        drop(reopened);
+
+        let (v7_reopened, replay) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            Fence {
+                owner_generation: 11,
+                ..fence()
+            },
+            limits,
+            &requests,
+        )
+        .await
+        .unwrap();
+        assert_eq!(replay.len(), 1);
+        assert_eq!(v7_reopened.input_head(), Epoch(1));
+        assert_eq!(
+            v7_reopened.group_publications(group),
+            std::slice::from_ref(&proposal)
+        );
+        assert_eq!(
+            v7_reopened.group_replay_floor(group).unwrap(),
+            Some(Epoch(0))
+        );
+        let migrated = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        let migrated_bytes = encode_manifest(&migrated, limits.max_manifest_bytes).unwrap();
+        assert_eq!(
+            &migrated_bytes[4..6],
+            &MANIFEST_FORMAT_VERSION.to_le_bytes()
         );
     }
 
@@ -6370,6 +6644,7 @@ mod codec_tests {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let mut limits = durable_limits();
         limits.max_publication_groups = 1;
+        let root = Path::from("g2/group-limit");
         let group = PublicationGroupId([7; 16]);
         let publication = publication_for_group(group, 9, None, 0, 1);
         let member = view_descriptor(
@@ -6381,7 +6656,7 @@ mod codec_tests {
         let request = group_request(group, member.clone());
         let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
             store.clone(),
-            Path::from("g2/group-limit"),
+            root.clone(),
             scope(),
             fence(),
             limits,
@@ -6405,19 +6680,55 @@ mod codec_tests {
         assert!(matches!(
             DurableAdmission::open_with_replay_and_groups(
                 store.clone(),
-                Path::from("g2/group-limit"),
+                root.clone(),
                 scope(),
                 Fence {
                     owner_generation: 10,
                     ..fence()
                 },
                 limits,
-                &[request.clone(), second_request],
+                &[request.clone(), second_request.clone()],
             )
             .await,
             Err(DurableError::ResourceLimit)
         ));
         assert_eq!(state.fence().owner_generation, 9);
+        state
+            .drop_publication_group(group, 9, 1, None)
+            .await
+            .unwrap();
+        let dropped_revision = state.manifest.revision;
+        assert!(matches!(
+            DurableAdmission::open_with_replay_and_groups(
+                store.clone(),
+                root.clone(),
+                scope(),
+                Fence {
+                    owner_generation: 10,
+                    ..fence()
+                },
+                limits,
+                std::slice::from_ref(&second_request),
+            )
+            .await,
+            Err(DurableError::ResourceLimit)
+        ));
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.revision, dropped_revision);
+        assert_eq!(persisted.fence.owner_generation, 9);
+        assert!(!persisted.publication_groups.contains_key(&second_group));
+        assert_eq!(
+            persisted
+                .publication_groups
+                .get(&group)
+                .map(|group| group.status),
+            Some(PublicationGroupStatus::Dropped {
+                previous_quarantine: None,
+            })
+        );
         assert!(matches!(
             state
                 .register_publication_group(second_group, 9, &[second_member])

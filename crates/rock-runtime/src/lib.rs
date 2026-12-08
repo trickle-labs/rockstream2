@@ -55,6 +55,7 @@ pub struct RuntimeStatus {
     pub published_upper: Epoch,
     pub owner_generation: u64,
     pub quarantine: Option<Quarantine>,
+    pub dropped: bool,
 }
 
 pub struct DurableViewPlan<'plan> {
@@ -96,6 +97,7 @@ pub enum RuntimeError {
         published_upper: Epoch,
         quarantine: Quarantine,
     },
+    ViewDropped,
     AcceptedButUncomputed(Box<(WriteToken, EngineError)>),
 }
 
@@ -167,7 +169,7 @@ pub struct DurableJoinCount<'plan> {
     max_group_members: usize,
     poisoned: bool,
     #[cfg(test)]
-    db: Arc<Db>,
+    db: Option<Arc<Db>>,
     #[cfg(test)]
     last_stage_metrics: StageMetrics,
 }
@@ -228,7 +230,6 @@ impl<'plan> DurableJoinCount<'plan> {
             || durable_limits.max_attempts == 0
             || u32::try_from(durable_limits.max_attempts.saturating_sub(1)).is_err()
             || fence.owner_generation == 0
-            || view_plans.is_empty()
             || durable_limits.max_group_members == 0
             || view_plans.len()
                 > durable_limits
@@ -246,6 +247,33 @@ impl<'plan> DurableJoinCount<'plan> {
         }
         let input_schema_digest =
             input_schema_digest(&input_schemas, limits.max_plan_descriptor_bytes)?;
+        let persisted_groups = if view_plans.is_empty()
+            || !view_plans
+                .iter()
+                .any(|view| view.group_id == PublicationGroupId(scope.stream))
+        {
+            let groups = DurableAdmission::read_group_plan_descriptors(
+                store.clone(),
+                root_path.clone(),
+                scope,
+                durable_limits,
+            )
+            .await?;
+            if view_plans.is_empty()
+                && (groups.is_empty()
+                    || groups.iter().any(|group| {
+                        !matches!(group.status, GroupStatus::Dropped { .. })
+                            || group.members.values().any(|member| {
+                                member.input_schema_digest != Some(input_schema_digest)
+                            })
+                    }))
+            {
+                return Err(RuntimeError::IncompatiblePlan);
+            }
+            Some(groups)
+        } else {
+            None
+        };
 
         let mut prepared: BTreeMap<PublicationGroupId, BTreeMap<ViewId, PreparedView<'plan>>> =
             BTreeMap::new();
@@ -367,14 +395,26 @@ impl<'plan> DurableJoinCount<'plan> {
                     error => RuntimeError::Metadata(Box::new(error)),
                 })?;
         }
-        let default_group = if prepared.contains_key(&legacy_group) {
+        let default_group = if prepared.contains_key(&legacy_group)
+            || descriptors
+                .iter()
+                .any(|request| request.group_id == legacy_group)
+            || persisted_groups
+                .as_ref()
+                .is_some_and(|groups| groups.iter().any(|group| group.group_id == legacy_group))
+        {
             legacy_group
         } else {
             prepared
                 .keys()
                 .next()
                 .copied()
-                .ok_or(RuntimeError::IncompatiblePlan)?
+                .or_else(|| {
+                    persisted_groups
+                        .as_ref()
+                        .and_then(|groups| groups.first().map(|group| group.group_id))
+                })
+                .unwrap_or(legacy_group)
         };
 
         let mut views = BTreeMap::new();
@@ -440,11 +480,7 @@ impl<'plan> DurableJoinCount<'plan> {
             }
         }
         #[cfg(test)]
-        let default_db = views
-            .get(&default_group)
-            .ok_or(RuntimeError::Corrupt)?
-            .db
-            .clone();
+        let default_db = views.get(&default_group).map(|group| group.db.clone());
         let mut runtime = Self {
             admission,
             scope,
@@ -614,11 +650,13 @@ impl<'plan> DurableJoinCount<'plan> {
                     return Err(RuntimeError::IncompatiblePlan);
                 }
                 group_input_schemas.get_or_insert(reconstructed);
-                views.push(ReconstructedView {
-                    group_id: descriptor.group_id,
-                    view_id,
-                    plan,
-                });
+                if !matches!(descriptor.status, GroupStatus::Dropped { .. }) {
+                    views.push(ReconstructedView {
+                        group_id: descriptor.group_id,
+                        view_id,
+                        plan,
+                    });
+                }
             }
             let group_schema = group_input_schemas.ok_or(RuntimeError::Corrupt)?;
             if input_schemas
@@ -638,20 +676,43 @@ impl<'plan> DurableJoinCount<'plan> {
     }
 
     pub fn status_for(&self, group_id: PublicationGroupId) -> Result<RuntimeStatus, RuntimeError> {
-        let group = self
-            .views
-            .get(&group_id)
-            .ok_or(RuntimeError::IncompatiblePlan)?;
-        let computed_upper = group
-            .views
-            .values()
-            .map(|view| view.engine.epoch())
-            .min()
+        let status = self
+            .admission
+            .group_status(group_id)
             .ok_or(RuntimeError::Corrupt)?;
-        let quarantine = match self.admission.group_status(group_id) {
-            Some(GroupStatus::Active) => None,
-            Some(GroupStatus::Quarantined(quarantine)) => Some(quarantine),
-            None => return Err(RuntimeError::Corrupt),
+        let (computed_upper, quarantine, dropped) = match (self.views.get(&group_id), status) {
+            (Some(group), GroupStatus::Active) => (
+                group
+                    .views
+                    .values()
+                    .map(|view| view.engine.epoch())
+                    .min()
+                    .ok_or(RuntimeError::Corrupt)?,
+                None,
+                false,
+            ),
+            (Some(_), GroupStatus::Quarantined(quarantine)) => (
+                self.admission
+                    .group_published_upper(group_id)
+                    .unwrap_or(Epoch(0)),
+                Some(quarantine),
+                false,
+            ),
+            (None, GroupStatus::Dropped { .. }) => (
+                self.admission
+                    .group_published_upper(group_id)
+                    .unwrap_or(Epoch(0)),
+                None,
+                true,
+            ),
+            (Some(_), GroupStatus::Dropped { .. }) => (
+                self.admission
+                    .group_published_upper(group_id)
+                    .unwrap_or(Epoch(0)),
+                None,
+                true,
+            ),
+            _ => return Err(RuntimeError::IncompatiblePlan),
         };
         let published_upper = self
             .admission
@@ -667,6 +728,7 @@ impl<'plan> DurableJoinCount<'plan> {
             published_upper,
             owner_generation: self.fence.owner_generation,
             quarantine,
+            dropped,
         })
     }
 
@@ -715,13 +777,36 @@ impl<'plan> DurableJoinCount<'plan> {
     pub fn last_apply_work(&self) -> usize {
         self.views
             .get(&self.default_group)
-            .expect("default publication group is registered")
-            .views
-            .values()
-            .next()
-            .expect("default view is registered")
-            .engine
-            .last_work()
+            .and_then(|group| group.views.values().next())
+            .map_or(0, |view| view.engine.last_work())
+    }
+
+    /// Retire one publication group while preserving its published snapshots.
+    pub async fn drop_publication_group(
+        &mut self,
+        group_id: PublicationGroupId,
+    ) -> Result<(), RuntimeError> {
+        self.ensure_healthy()?;
+        let expected_parent = self
+            .admission
+            .group_publications(group_id)
+            .last()
+            .map(|publication| publication.id);
+        let result = self
+            .admission
+            .drop_publication_group(
+                group_id,
+                self.fence.owner_generation,
+                self.fence.catalog_revision,
+                expected_parent,
+            )
+            .await;
+        if matches!(&result, Err(DurableError::OutcomeUnknown)) {
+            self.poisoned = true;
+        }
+        result?;
+        self.views.remove(&group_id);
+        Ok(())
     }
 
     /// Persist the input once, then apply it to every active publication group.
@@ -948,10 +1033,25 @@ impl<'plan> DurableJoinCount<'plan> {
         if token.scope != self.scope {
             return Err(RuntimeError::WrongToken);
         }
+        if matches!(
+            self.admission.group_status(group_id),
+            Some(GroupStatus::Dropped { .. })
+        ) {
+            return Err(RuntimeError::ViewDropped);
+        }
         self.views
             .get(&group_id)
             .and_then(|group| group.views.get(&view_id))
-            .ok_or(RuntimeError::IncompatiblePlan)?;
+            .ok_or_else(|| {
+                if matches!(
+                    self.admission.group_status(group_id),
+                    Some(GroupStatus::Dropped { .. })
+                ) {
+                    RuntimeError::ViewDropped
+                } else {
+                    RuntimeError::IncompatiblePlan
+                }
+            })?;
         let requested = token
             .position
             .checked_next()
@@ -1005,10 +1105,22 @@ impl<'plan> DurableJoinCount<'plan> {
         upper: Epoch,
     ) -> Result<PinnedResult, RuntimeError> {
         self.ensure_healthy()?;
-        let group = self
-            .views
-            .get(&group_id)
-            .ok_or(RuntimeError::IncompatiblePlan)?;
+        if matches!(
+            self.admission.group_status(group_id),
+            Some(GroupStatus::Dropped { .. })
+        ) {
+            return Err(RuntimeError::ViewDropped);
+        }
+        let group = self.views.get(&group_id).ok_or_else(|| {
+            if matches!(
+                self.admission.group_status(group_id),
+                Some(GroupStatus::Dropped { .. })
+            ) {
+                RuntimeError::ViewDropped
+            } else {
+                RuntimeError::IncompatiblePlan
+            }
+        })?;
         let view = group
             .views
             .get(&view_id)
@@ -1047,6 +1159,12 @@ impl<'plan> DurableJoinCount<'plan> {
     }
 
     fn singleton_view_id(&self, group_id: PublicationGroupId) -> Result<ViewId, RuntimeError> {
+        if matches!(
+            self.admission.group_status(group_id),
+            Some(GroupStatus::Dropped { .. })
+        ) {
+            return Err(RuntimeError::ViewDropped);
+        }
         let group = self
             .views
             .get(&group_id)
@@ -1086,6 +1204,7 @@ impl<'plan> DurableJoinCount<'plan> {
         let persisted_quarantine = match status {
             GroupStatus::Active => None,
             GroupStatus::Quarantined(quarantine) => Some(quarantine),
+            GroupStatus::Dropped { .. } => return Err(RuntimeError::ViewDropped),
         };
         if persisted_quarantine.is_some_and(|quarantine| {
             quarantine.replay_state == rock_meta::ReplayState::BackfillRequired
@@ -1223,6 +1342,7 @@ impl<'plan> DurableJoinCount<'plan> {
             {
                 Ok(())
             }
+            Some(GroupStatus::Dropped { .. }) => Err(RuntimeError::ViewDropped),
             _ => Err(RuntimeError::Corrupt),
         }
     }
@@ -1568,6 +1688,7 @@ impl<'plan> DurableJoinCount<'plan> {
                 published_upper,
                 quarantine,
             }),
+            Some(GroupStatus::Dropped { .. }) => Err(RuntimeError::ViewDropped),
             None => Err(RuntimeError::IncompatiblePlan),
         }
     }
