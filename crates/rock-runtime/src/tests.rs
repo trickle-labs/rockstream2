@@ -568,19 +568,18 @@ fn new_dir(label: &str) -> PathBuf {
 }
 
 fn local_store(path: &FsPath) -> Arc<dyn ObjectStore> {
-    local_store_with_boundaries(path, None).0
+    local_store_with_boundaries(path, None).store
 }
 
-fn local_store_with_boundaries(
-    path: &FsPath,
-    ready_path: Option<PathBuf>,
-) -> (
-    Arc<dyn ObjectStore>,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
-    Arc<AtomicBool>,
-    Arc<AtomicUsize>,
-) {
+struct LocalStoreBoundaries {
+    store: Arc<dyn ObjectStore>,
+    block_root_put: Arc<AtomicBool>,
+    block_root_before_put: Arc<AtomicBool>,
+    block_slate_write: Arc<AtomicBool>,
+    skip_root_puts: Arc<AtomicUsize>,
+}
+
+fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> LocalStoreBoundaries {
     let block_root_put = Arc::new(AtomicBool::new(false));
     let block_root_before_put = Arc::new(AtomicBool::new(false));
     let block_slate_write = Arc::new(AtomicBool::new(false));
@@ -594,13 +593,13 @@ fn local_store_with_boundaries(
         skip_root_puts: skip_root_puts.clone(),
         ready_path,
     });
-    (
+    LocalStoreBoundaries {
         store,
         block_root_put,
         block_root_before_put,
         block_slate_write,
         skip_root_puts,
-    )
+    }
 }
 
 async fn open_runtime<'a>(
@@ -3586,7 +3585,7 @@ async fn sigkill_child() {
         durable_limits.max_input_segments = 5;
         constrained.engine.state_rows = 1;
         let views = quarantine_views(&plan, constrained.engine, runtime_limits().1.engine);
-        let (store, _, _, _, _) = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let store = local_store_with_boundaries(&root, Some(root.join("ready"))).store;
         let mut runtime = DurableJoinCount::open_views(
             store,
             object_store::path::Path::from("metadata/root"),
@@ -3619,8 +3618,8 @@ async fn sigkill_child() {
     if let Some(count) = mode.strip_prefix("scaled-publish-inflight-") {
         let unrelated_count = count.parse::<usize>().unwrap();
         let (durable_limits, limits) = scaled_runtime_limits();
-        let (store, block_root_put, _, _, skip_root_puts) =
-            local_store_with_boundaries(&root, Some(root.join("ready")));
+        let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let store = boundaries.store;
         let mut runtime = DurableJoinCount::open(
             store,
             object_store::path::Path::from("metadata/root"),
@@ -3654,8 +3653,8 @@ async fn sigkill_child() {
             panic!("fixed-delta input was rejected")
         };
         std::fs::write(root.join("accepted-token"), format!("{fixed:?}")).unwrap();
-        skip_root_puts.store(1, Ordering::Release);
-        block_root_put.store(true, Ordering::Release);
+        boundaries.skip_root_puts.store(1, Ordering::Release);
+        boundaries.block_root_put.store(true, Ordering::Release);
         runtime.wait_for_publication(fixed).await.unwrap();
         panic!("child returned after the successful root CAS boundary")
     }
@@ -3676,13 +3675,15 @@ async fn sigkill_child() {
         }
     }
     if mode == "drop-precommit" || mode == "drop-postcommit" {
-        let (store, block_root_put, block_root_before_put, _, _) =
-            local_store_with_boundaries(&root, Some(root.join("ready")));
+        let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let store = boundaries.store;
         let mut runtime = open_runtime(store, 2, &plan, schemas).await;
         if mode == "drop-precommit" {
-            block_root_before_put.store(true, Ordering::Release);
+            boundaries
+                .block_root_before_put
+                .store(true, Ordering::Release);
         } else {
-            block_root_put.store(true, Ordering::Release);
+            boundaries.block_root_put.store(true, Ordering::Release);
         }
         runtime
             .drop_publication_group(PublicationGroupId(scope().stream))
@@ -3690,8 +3691,8 @@ async fn sigkill_child() {
             .unwrap();
         panic!("child returned after retirement root boundary")
     }
-    let (store, block_root_put, _, block_slate_write, skip_root_puts) =
-        local_store_with_boundaries(&root, Some(root.join("ready")));
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let store = boundaries.store;
     let mut runtime = open_runtime(store, 1, &plan, schemas.clone()).await;
     runtime
         .register_generation(CLIENT, GENERATION)
@@ -3711,14 +3712,14 @@ async fn sigkill_child() {
             Err(RuntimeError::WrongToken)
         ));
     } else if mode == "stage-inflight" {
-        block_slate_write.store(true, Ordering::Release);
+        boundaries.block_slate_write.store(true, Ordering::Release);
         runtime.publish_pending().await.unwrap();
     } else if mode == "published" {
         let published = runtime.wait_for_publication(token).await.unwrap();
         assert_eq!(published.publication().upper, Epoch(1));
     } else if mode == "publish-inflight" {
-        skip_root_puts.store(1, Ordering::Release);
-        block_root_put.store(true, Ordering::Release);
+        boundaries.skip_root_puts.store(1, Ordering::Release);
+        boundaries.block_root_put.store(true, Ordering::Release);
         runtime.wait_for_publication(token).await.unwrap();
     }
     std::fs::write(root.join("ready"), mode).unwrap();
