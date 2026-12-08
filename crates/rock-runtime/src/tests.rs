@@ -1306,16 +1306,23 @@ async fn named_catalog_reopens_plans_and_keeps_group_lifecycle_atomic() {
         .create_catalog_schema(schema_id, "analytics")
         .await
         .unwrap();
+    let default_binding = CatalogViewBinding {
+        schema_id,
+        schema_name: "analytics".to_owned(),
+        view_name: "default_count".to_owned(),
+        view_id: default_view,
+    };
+    let oversized_bindings = vec![default_binding.clone(); durable_limits.max_group_members + 1];
+    let revision_before_oversized = first_owner.admission.revision();
+    assert!(matches!(
+        first_owner
+            .create_catalog_views(default_group, &oversized_bindings)
+            .await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::ResourceLimit)
+    ));
+    assert_eq!(first_owner.admission.revision(), revision_before_oversized);
     first_owner
-        .create_catalog_views(
-            default_group,
-            &[CatalogViewBinding {
-                schema_id,
-                schema_name: "analytics".to_owned(),
-                view_name: "default_count".to_owned(),
-                view_id: default_view,
-            }],
-        )
+        .create_catalog_views(default_group, std::slice::from_ref(&default_binding))
         .await
         .unwrap();
     assert!(matches!(

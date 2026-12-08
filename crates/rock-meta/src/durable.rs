@@ -739,7 +739,7 @@ impl DurableAdmission {
                     root_version,
                     admission,
                     validated_group_bindings,
-                    validated_catalog_bindings: requested_catalog_bindings(groups)?,
+                    validated_catalog_bindings: requested_catalog_bindings(groups, limits)?,
                     poisoned: false,
                 };
                 if instance.manifest.fence != fence {
@@ -760,7 +760,7 @@ impl DurableAdmission {
                     },
                     admission: Admission::new(limits.admission),
                     validated_group_bindings: requested_group_bindings(groups, limits)?,
-                    validated_catalog_bindings: requested_catalog_bindings(groups)?,
+                    validated_catalog_bindings: requested_catalog_bindings(groups, limits)?,
                     poisoned: false,
                 };
                 validate_requested_groups(&instance.manifest, scope, fence, limits, groups, &[])?;
@@ -1061,7 +1061,7 @@ impl DurableAdmission {
         catalog_revision: u64,
     ) -> Result<(), DurableError> {
         self.ensure_healthy()?;
-        let bindings = clone_catalog_bindings(bindings)?;
+        let bindings = clone_catalog_bindings(bindings, self.limits)?;
         if bindings.is_empty() {
             return Err(DurableError::Conflict);
         }
@@ -1193,7 +1193,7 @@ impl DurableAdmission {
             .validated_catalog_bindings
             .get(&id)
             .ok_or(DurableError::Conflict)?;
-        let catalog_bindings = clone_catalog_bindings(catalog_bindings)?;
+        let catalog_bindings = clone_catalog_bindings(catalog_bindings, self.limits)?;
         if validated != &requested_members {
             return Err(DurableError::Conflict);
         }
@@ -2719,10 +2719,11 @@ fn requested_group_bindings(
 
 fn requested_catalog_bindings(
     groups: &[PublicationGroupRequest],
+    limits: DurableLimits,
 ) -> Result<BTreeMap<PublicationGroupId, Vec<CatalogViewBinding>>, DurableError> {
     let mut result = BTreeMap::new();
     for group in groups {
-        let bindings = clone_catalog_bindings(&group.catalog_bindings)?;
+        let bindings = clone_catalog_bindings(&group.catalog_bindings, limits)?;
         if result.insert(group.group_id, bindings).is_some() {
             return Err(DurableError::Corrupt);
         }
@@ -2732,7 +2733,11 @@ fn requested_catalog_bindings(
 
 fn clone_catalog_bindings(
     bindings: &[CatalogViewBinding],
+    limits: DurableLimits,
 ) -> Result<Vec<CatalogViewBinding>, DurableError> {
+    if bindings.len() > limits.max_group_members {
+        return Err(DurableError::ResourceLimit);
+    }
     let mut copied = Vec::new();
     copied
         .try_reserve_exact(bindings.len())
@@ -2821,7 +2826,10 @@ fn validate_catalog_group_bindings(
             Err(DurableError::IncompatiblePlan)
         };
     }
-    if bindings.len() != member_ids.clone().count() || bindings.len() > limits.max_group_members {
+    if bindings.len() > limits.max_group_members {
+        return Err(DurableError::ResourceLimit);
+    }
+    if bindings.len() != member_ids.clone().count() {
         return Err(DurableError::Conflict);
     }
     let mut requested_names = std::collections::BTreeSet::new();
@@ -6594,7 +6602,7 @@ mod codec_tests {
     }
 
     #[test]
-    fn named_catalog_v9_round_trips_and_v8_migrates_empty() {
+    fn named_catalog_v9_round_trips_and_v8_migrates_tombstones() {
         let limits = durable_limits();
         let scope = scope();
         let group_id = default_publication_group(scope);
@@ -6652,6 +6660,74 @@ mod codec_tests {
                 .is_empty()
         );
 
+        let dropped_group_id = PublicationGroupId([8; 16]);
+        let dropped_view_id = ViewId([9; 16]);
+        let mut legacy = empty_manifest(scope, fence());
+        legacy.publication_groups.insert(
+            dropped_group_id,
+            PublicationGroup {
+                descriptor: Some(GroupDescriptor {
+                    catalog_revision: fence().catalog_revision,
+                    members: BTreeMap::from([(
+                        dropped_view_id,
+                        RecoveredPublicationViewDescriptor {
+                            view_id: dropped_view_id,
+                            plan_revision: Some(1),
+                            plan_digest: Some([4; 32]),
+                            schema_revision: Some(1),
+                            schema_digest: Some([5; 32]),
+                            input_schema_digest: Some(binding_digest()),
+                            plan_descriptor: Some(plan_descriptor_bytes()),
+                        },
+                    )]),
+                }),
+                slate_epoch: 0,
+                replay_floor: Some(Epoch(0)),
+                pending_publication: None,
+                publications: Vec::new(),
+                status: PublicationGroupStatus::Dropped {
+                    previous_quarantine: None,
+                },
+            },
+        );
+        let v8 = encode_manifest_with_version(
+            &legacy,
+            limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_DROPPED_GROUPS,
+        )
+        .unwrap();
+        let reopened_v8 = decode_manifest(&v8, limits).unwrap();
+        assert!(matches!(
+            reopened_v8.publication_groups[&dropped_group_id].status,
+            PublicationGroupStatus::Dropped {
+                previous_quarantine: None
+            }
+        ));
+        let upgraded_v9 = decode_manifest(
+            &encode_manifest(&reopened_v8, limits.max_manifest_bytes).unwrap(),
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(
+            upgraded_v9.publication_groups[&dropped_group_id].status,
+            PublicationGroupStatus::Dropped {
+                previous_quarantine: None
+            }
+        ));
+        assert_eq!(
+            upgraded_v9.publication_groups[&dropped_group_id].replay_floor,
+            Some(Epoch(0))
+        );
+        assert!(
+            upgraded_v9.publication_groups[&dropped_group_id]
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .members
+                .contains_key(&dropped_view_id)
+        );
+        assert!(upgraded_v9.catalog.is_empty());
+
         let mut duplicate_schema_id = manifest.clone();
         duplicate_schema_id.catalog.insert(
             "reporting".to_owned(),
@@ -6684,6 +6760,28 @@ mod codec_tests {
         };
         assert!(matches!(
             decode_manifest(&encoded, bounded),
+            Err(DurableError::ResourceLimit)
+        ));
+    }
+
+    #[test]
+    fn requested_catalog_bindings_respect_group_member_limit_before_copy() {
+        let limits = durable_limits();
+        let group = PublicationGroupRequest {
+            group_id: PublicationGroupId([6; 16]),
+            members: Vec::new(),
+            catalog_bindings: vec![
+                CatalogViewBinding {
+                    schema_id: SchemaId([3; 16]),
+                    schema_name: "analytics".to_owned(),
+                    view_name: "orders".to_owned(),
+                    view_id: ViewId([9; 16]),
+                };
+                limits.max_group_members + 1
+            ],
+        };
+        assert!(matches!(
+            requested_catalog_bindings(&[group], limits),
             Err(DurableError::ResourceLimit)
         ));
     }
