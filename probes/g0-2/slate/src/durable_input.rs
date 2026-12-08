@@ -677,6 +677,7 @@ mod tests {
 
         let capped = DurableLimits {
             max_input_segments: 1,
+            max_quarantine_retained_segments: 1,
             ..limits()
         };
         let root = Path::from("segment-cap/root");
