@@ -3778,7 +3778,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
     let decimal = DecimalType::new(18, 2).unwrap();
     let mut orders = BTreeMap::new();
     for index in 0..16 {
-        let id = 100_000 + i64::try_from(index).unwrap();
+        let id = 100_000 + i64::from(index);
         orders.insert(
             id,
             Row::new(
