@@ -3821,12 +3821,12 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             changes: pk_changes(ORDERS, &schemas[1].key, &previous_orders, &orders),
         };
         let overlap_read = target_fanout == 256;
-        if overlap_read {
-            boundaries.block_slate_write.store(true, Ordering::Release);
-        }
         let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
             panic!("hot-key fanout {target_fanout} was rejected")
         };
+        if overlap_read {
+            boundaries.block_slate_write.store(true, Ordering::Release);
+        }
         let expected_previous = expected_cuts.last().unwrap();
         let previous_snapshot = if overlap_read {
             let publication = runtime.wait_for_publication(token);
