@@ -574,24 +574,24 @@ fn local_store(path: &FsPath) -> Arc<dyn ObjectStore> {
 struct LocalStoreBoundaries {
     store: Arc<dyn ObjectStore>,
     block_root_put: Arc<AtomicBool>,
+    release_root_put: Arc<tokio::sync::Notify>,
     block_slate_write: Arc<AtomicBool>,
-    release_slate_write: Arc<tokio::sync::Notify>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
 }
 
 fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> LocalStoreBoundaries {
     let block_root_put = Arc::new(AtomicBool::new(false));
+    let release_root_put = Arc::new(tokio::sync::Notify::new());
     let block_slate_write = Arc::new(AtomicBool::new(false));
-    let release_slate_write = Arc::new(tokio::sync::Notify::new());
     let allocate_until_failure_on_slate_write = Arc::new(AtomicBool::new(false));
     let skip_root_puts = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(LocalConditionalStore {
         inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
         update_lock: tokio::sync::Mutex::new(()),
         block_root_put: block_root_put.clone(),
+        release_root_put: release_root_put.clone(),
         block_slate_write: block_slate_write.clone(),
-        release_slate_write: release_slate_write.clone(),
         allocate_until_failure_on_slate_write: allocate_until_failure_on_slate_write.clone(),
         skip_root_puts: skip_root_puts.clone(),
         ready_path,
@@ -599,8 +599,8 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
     LocalStoreBoundaries {
         store,
         block_root_put,
+        release_root_put,
         block_slate_write,
-        release_slate_write,
         allocate_until_failure_on_slate_write,
         skip_root_puts,
     }
@@ -3825,7 +3825,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
     let seed_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-fanout-16"), &seed_profile).unwrap();
     eprintln!(
-        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_slate_response_blocked=false exact_cut=true profile={seed_profile}"
+        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_root_response_blocked=false exact_cut=true profile={seed_profile}"
     );
     let mut retained_pins = vec![seed_pin];
     let mut expected_cuts = vec![seed_expected];
@@ -3861,7 +3861,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             panic!("hot-key fanout {target_fanout} was rejected")
         };
         if overlap_read {
-            boundaries.block_slate_write.store(true, Ordering::Release);
+            boundaries.block_root_put.store(true, Ordering::Release);
         }
         let expected_previous = expected_cuts.last().unwrap();
         let previous_snapshot = if overlap_read {
@@ -3869,11 +3869,11 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             tokio::pin!(publication);
             let marker = root.join("ready");
             tokio::select! {
-                _ = &mut publication => panic!("publication completed before its SlateDB write was blocked"),
+                _ = &mut publication => panic!("publication completed before its root response was blocked"),
                 _ = wait_for_marker(&marker) => {}
             }
             let snapshot = retained_pins.last().unwrap().read().await.unwrap();
-            boundaries.release_slate_write.notify_one();
+            boundaries.release_root_put.notify_one();
             publication.await.unwrap();
             snapshot
         } else {
@@ -3906,7 +3906,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         )
         .unwrap();
         eprintln!(
-            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_slate_response_blocked={overlap_read} exact_cut=true profile={profile}",
+            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_root_response_blocked={overlap_read} exact_cut=true profile={profile}",
             orders.len() - previous_orders.len(),
             retained_pins.len()
         );
@@ -4341,8 +4341,8 @@ struct LocalConditionalStore {
     inner: Arc<LocalFileSystem>,
     update_lock: tokio::sync::Mutex<()>,
     block_root_put: Arc<AtomicBool>,
+    release_root_put: Arc<tokio::sync::Notify>,
     block_slate_write: Arc<AtomicBool>,
-    release_slate_write: Arc<tokio::sync::Notify>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
     ready_path: Option<PathBuf>,
@@ -4409,15 +4409,13 @@ impl ObjectStore for LocalConditionalStore {
             if let Some(path) = &self.ready_path {
                 std::fs::write(path, location.as_ref()).unwrap();
             }
-            loop {
-                std::thread::sleep(std::time::Duration::from_secs(60));
-            }
+            self.release_root_put.notified().await;
         }
         if is_slate_write && self.block_slate_write.swap(false, Ordering::AcqRel) {
             if let Some(path) = &self.ready_path {
                 std::fs::write(path, location.as_ref()).unwrap();
             }
-            self.release_slate_write.notified().await;
+            std::future::pending::<()>().await;
         }
         Ok(result)
     }
