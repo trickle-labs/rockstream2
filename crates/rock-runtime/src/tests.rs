@@ -828,8 +828,8 @@ async fn accepted_work_remains_recoverable_after_engine_limit_is_raised() {
 }
 
 #[cfg(unix)]
-fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
-    let mut child = ChildGuard(
+fn spawn_child(root: &FsPath, mode: &str) -> ChildGuard {
+    ChildGuard(
         Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
             .arg("tests::sigkill_child")
@@ -840,7 +840,11 @@ fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
             .stderr(Stdio::null())
             .spawn()
             .unwrap(),
-    );
+    )
+}
+
+#[cfg(unix)]
+fn wait_child_ready(child: &mut ChildGuard, root: &FsPath, mode: &str) -> String {
     let ready_path = root.join("ready");
     let mut ready = false;
     for _ in 0..3000 {
@@ -856,7 +860,13 @@ fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
     if !ready {
         panic!("child did not reach crash boundary: {mode}");
     }
-    let boundary = std::fs::read_to_string(ready_path).unwrap();
+    std::fs::read_to_string(ready_path).unwrap()
+}
+
+#[cfg(unix)]
+fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
+    let mut child = spawn_child(root, mode);
+    let boundary = wait_child_ready(&mut child, root, mode);
     assert!(
         Command::new("kill")
             .arg("-KILL")
@@ -869,6 +879,104 @@ fn sigkill_child_at(root: &FsPath, mode: &str) -> String {
     use std::os::unix::process::ExitStatusExt;
     assert_eq!(status.signal(), Some(9));
     boundary
+}
+
+#[cfg(unix)]
+async fn wait_child_exit(child: &mut ChildGuard) -> std::process::ExitStatus {
+    for _ in 0..3000 {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            return status;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("child did not exit after drain signal");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn supervisor_waits_for_pinned_predecessor_before_replacement_serves() {
+    let root = new_dir("confirmed-handoff");
+    let mut child = spawn_child(&root, "pinned-result-held");
+    assert_eq!(
+        wait_child_ready(&mut child, &root, "pinned-result-held"),
+        "pinned-result-held"
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert!(!root.join("successor-ready").exists());
+
+    std::fs::write(root.join("release"), "drain").unwrap();
+    assert!(wait_child_exit(&mut child).await.success());
+
+    let (plan, schemas) = plans();
+    let cuts = fixture(fence(1), &schemas);
+    assert_eq!(
+        std::fs::read_to_string(root.join("pinned-response")).unwrap(),
+        format!("{:?}", expected(&cuts[0].customers, &cuts[0].orders))
+    );
+    let mut successor = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        open_runtime(local_store(&root), 2, &plan, schemas.clone()),
+    )
+    .await
+    .expect("successor open timed out");
+    assert_eq!(successor.status().published_upper, Epoch(1));
+    let pinned = successor.pin_cut(Epoch(1)).unwrap();
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), pinned.read())
+        .await
+        .expect("successor pinned read timed out")
+        .unwrap();
+    assert_eq!(
+        observed(&snapshot),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+    std::fs::write(root.join("successor-ready"), "served").unwrap();
+    drop(successor);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn raw_runtime_open_and_read_are_an_overlap_negative_control() {
+    let root = new_dir("overlap-negative-control");
+    let mut child = spawn_child(&root, "pinned-result-held");
+    assert_eq!(
+        wait_child_ready(&mut child, &root, "pinned-result-held"),
+        "pinned-result-held"
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
+    assert!(!root.join("pinned-response").exists());
+
+    let (plan, schemas) = plans();
+    let cuts = fixture(fence(1), &schemas);
+    // This bypasses the required process-lifetime gate and must remain a negative control.
+    let mut successor = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        open_runtime(local_store(&root), 2, &plan, schemas.clone()),
+    )
+    .await
+    .expect("ungated successor open timed out");
+    assert!(child.0.try_wait().unwrap().is_none());
+    let pinned = successor.pin_cut(Epoch(1)).unwrap();
+    let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), pinned.read())
+        .await
+        .expect("ungated successor pinned read timed out")
+        .unwrap();
+    assert_eq!(
+        observed(&snapshot),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+    assert!(child.0.try_wait().unwrap().is_none());
+    std::fs::write(root.join("successor-ready"), "served-too-early").unwrap();
+    std::fs::write(root.join("release"), "finish-held-response").unwrap();
+    assert!(wait_child_exit(&mut child).await.success());
+    assert_eq!(
+        std::fs::read_to_string(root.join("pinned-response")).unwrap(),
+        format!("{:?}", expected(&cuts[0].customers, &cuts[0].orders))
+    );
+    assert!(root.join("successor-ready").exists());
+    assert_eq!(successor.status().published_upper, Epoch(1));
+    drop(successor);
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
@@ -1375,6 +1483,34 @@ async fn sigkill_child() {
     };
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
+    if mode == "pinned-result-held" {
+        let mut runtime = open_runtime(local_store(&root), 1, &plan, schemas.clone()).await;
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let first = fixture(fence(1), &schemas).remove(0);
+        let AcceptResult::Accepted(token) = runtime.accept(first.input).await.unwrap() else {
+            panic!("W1-G input was rejected")
+        };
+        drop(runtime.wait_for_publication(token).await.unwrap());
+        let pinned = runtime.pin_cut(Epoch(1)).unwrap();
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), pinned.read())
+            .await
+            .expect("predecessor pinned read timed out")
+            .unwrap();
+        let response = format!("{:?}", observed(&snapshot));
+        let ready_temp = root.join("ready.tmp");
+        std::fs::write(&ready_temp, mode).unwrap();
+        std::fs::rename(ready_temp, root.join("ready")).unwrap();
+        while !root.join("release").exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        std::fs::write(root.join("pinned-response"), response).unwrap();
+        drop(pinned);
+        drop(runtime);
+        return;
+    }
     if let Some(count) = mode.strip_prefix("scaled-publish-inflight-") {
         let unrelated_count = count.parse::<usize>().unwrap();
         let (durable_limits, limits) = scaled_runtime_limits();
