@@ -1,0 +1,15 @@
+[package]
+name = "p55a-datafusion-probe"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+members = ["."]
+resolver = "2"
+
+[dependencies]
+arrow = "=60.2.0"
+datafusion = { version = "=56.0.0", default-features = false, features = ["sql", "recursive_protection"] }
+sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
+tokio = { version = "1.52", features = ["macros", "rt-multi-thread", "time"] }

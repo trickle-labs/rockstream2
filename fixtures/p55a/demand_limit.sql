@@ -1,0 +1,5 @@
+WITH RECURSIVE t(n) AS (
+    VALUES (0::bigint)
+    UNION ALL SELECT n + 1 FROM t
+)
+SELECT n FROM t WHERE n = 32 LIMIT 1;
