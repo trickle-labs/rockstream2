@@ -37,7 +37,7 @@ Choose the simplest complete architecture that achieves the product objectives, 
 
 ## Gate
 
-**G0.2** checks a bounded pinned-SlateDB read/write/restart path on Silo and Azure. The #139 selection fixes the initial bounded storage layout for #448. The full G2 gate still requires the public durable path and P2.5 resource evidence. Direct-DML PK-index recovery is in P2.1; arbitrary-cut and live-reader deletion evidence belongs to G3b-I and G4.0 respectively.
+**G0.2** checks a bounded pinned-SlateDB read/write/restart path on Silo and Azure. #139 selected the initial bounded storage layout; [#448 closeout](https://github.com/trickle-labs/rockstream2/issues/448#issuecomment-7524709762) records its internal local integration on 2026-12-08. The full G2 gate still requires the public durable path and P2.5 resource evidence. Direct-DML PK-index recovery is in P2.1; arbitrary-cut and live-reader deletion evidence belongs to G3b-I and G4.0 respectively.
 
 ## G2 evidence status (2026-12-07)
 
