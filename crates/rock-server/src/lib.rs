@@ -84,7 +84,7 @@ pub struct PgWireConfig {
 pub struct PgWireServer<'plan, A> {
     state: Arc<ServerState<'plan>>,
     startup: Arc<A>,
-    pin_release_rx: Mutex<mpsc::UnboundedReceiver<ReadPinId>>,
+    pin_release_rx: Mutex<mpsc::Receiver<PendingPinRelease>>,
     operation_rx: Mutex<mpsc::Receiver<PendingOperation>>,
 }
 
@@ -93,9 +93,10 @@ struct ServerState<'plan> {
     reader: DurableViewReader,
     config: PgWireConfig,
     view_schema: Schema,
-    pin_release_tx: mpsc::UnboundedSender<ReadPinId>,
+    pin_release_tx: mpsc::Sender<PendingPinRelease>,
     operation_tx: mpsc::Sender<PendingOperation>,
     operation_slots: Arc<Semaphore>,
+    pin_cleanup_slots: Arc<Semaphore>,
 }
 
 enum PendingOperation {
@@ -123,6 +124,12 @@ struct PendingPin {
     view_id: ViewId,
     pin_id: ReadPinId,
     response: oneshot::Sender<Result<(ServerReadPin, rock_core::Epoch), RuntimeError>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    cleanup_permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+struct PendingPinRelease {
+    pin_id: ReadPinId,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -168,10 +175,10 @@ where
             .await?;
         let reader = runtime.reader_for_view(config.group_id, config.view_id)?;
         let initial = reader.pin_latest().await?.read().await?;
-        // DurableLimits::max_read_pins bounds queued cleanup IDs.
-        let (pin_release_tx, pin_release_rx) = mpsc::unbounded_channel();
+        let (pin_release_tx, pin_release_rx) = mpsc::channel(config.max_connections);
         let (operation_tx, operation_rx) = mpsc::channel(config.max_connections);
         let operation_slots = Arc::new(Semaphore::new(config.max_connections));
+        let pin_cleanup_slots = Arc::new(Semaphore::new(config.max_connections));
         Ok(Self {
             state: Arc::new(ServerState {
                 runtime: Mutex::new(runtime),
@@ -181,6 +188,7 @@ where
                 pin_release_tx,
                 operation_tx,
                 operation_slots,
+                pin_cleanup_slots,
             }),
             startup: Arc::new(startup),
             pin_release_rx: Mutex::new(pin_release_rx),
@@ -205,7 +213,7 @@ where
             Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>,
         > = FuturesUnordered::new();
         let mut pending_operations: FuturesUnordered<
-            Pin<Box<dyn Future<Output = ()> + Send + 'plan>>,
+            Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'plan>>,
         > = FuturesUnordered::new();
         loop {
             tokio::select! {
@@ -241,40 +249,56 @@ where
                                     }
                                 }
                                 PendingOperation::Pin(request) => {
-                                    let result = state.runtime.lock().await.pin_view_latest_durably(
+                                    let pin_result = state.runtime.lock().await.pin_view_latest_durably(
                                         request.group_id,
                                         request.view_id,
                                         request.pin_id,
                                     ).await;
-                                    let result = result.map(|(pinned, upper)| {
-                                        (
+                                    let result = match pin_result {
+                                        Ok((pinned, upper)) => Ok((
                                             ServerReadPin {
                                                 pin_id: Some(request.pin_id),
                                                 pinned,
                                                 release_tx: state.pin_release_tx.clone(),
+                                                cleanup_permit: Some(request.cleanup_permit),
                                             },
                                             upper,
-                                        )
-                                    });
-                                    let cleanup_uncertain_pin = matches!(
-                                        &result,
-                                        Err(RuntimeError::Metadata(error))
-                                            if matches!(error.as_ref(), DurableError::OutcomeUnknown)
-                                    );
+                                        )),
+                                        Err(error) => {
+                                            if matches!(
+                                                &error,
+                                                RuntimeError::Metadata(error)
+                                                    if matches!(error.as_ref(), DurableError::OutcomeUnknown)
+                                            ) {
+                                                let _ = state.pin_release_tx.send(PendingPinRelease {
+                                                    pin_id: request.pin_id,
+                                                    _permit: request.cleanup_permit,
+                                                }).await;
+                                            }
+                                            Err(error)
+                                        }
+                                    };
                                     let _ = request.response.send(result);
-                                    if cleanup_uncertain_pin {
-                                        let _ = state.pin_release_tx.send(request.pin_id);
-                                    }
                                 }
                             }
+                            Ok(())
                         }));
                     }
                 }
-                _ = pending_operations.next(), if !pending_operations.is_empty() => {}
-                pin_id = pin_release_rx.recv() => {
-                    if let Some(pin_id) = pin_id {
-                        self.state.runtime.lock().await.release_read_pin(pin_id).await
-                            .map_err(|error| io::Error::other(format!("read pin release failed: {error:?}")))?;
+                result = pending_operations.next(), if !pending_operations.is_empty() => {
+                    if let Some(Err(error)) = result {
+                        return Err(error);
+                    }
+                }
+                release = pin_release_rx.recv() => {
+                    if let Some(release) = release {
+                        let state = self.state.clone();
+                        pending_operations.push(Box::pin(async move {
+                            let _permit = release._permit;
+                            state.runtime.lock().await.release_read_pin(release.pin_id).await
+                                .map_err(|error| io::Error::other(format!("read pin release failed: {error:?}")))?;
+                            Ok(())
+                        }));
                     }
                 }
                 accepted = listener.accept(), if connections.len() < self.state.config.max_connections => {
@@ -590,6 +614,11 @@ impl QueryHandler<'_> {
             ));
         }
         let token = WriteToken::from_hex(&wait.token).map_err(runtime_error)?;
+        self.wait_for_token(token).await?;
+        Ok(Response::Execution(Tag::new("WAIT FOR PUBLICATION")))
+    }
+
+    async fn wait_for_token(&self, token: WriteToken) -> PgWireResult<PinnedResult> {
         let deadline = time::Instant::now()
             .checked_add(self.state.config.statement_timeout)
             .ok_or_else(|| timeout_error("publication wait deadline overflow"))?;
@@ -619,9 +648,7 @@ impl QueryHandler<'_> {
                 timeout_error("publication wait timed out; durable input remains accepted")
             })?
             .map_err(|_| user_error("57P01", "publication wait service stopped unexpectedly"))?;
-        let pinned = result.map_err(runtime_error)?;
-        drop(pinned);
-        Ok(Response::Execution(Tag::new("WAIT FOR PUBLICATION")))
+        result.map_err(runtime_error)
     }
 
     async fn execute_statement<C>(
@@ -711,13 +738,25 @@ impl QueryHandler<'_> {
             {
                 self.set_sequence(client, values.first(), params).await
             }
+            Statement::Set(Set::SingleAssignment {
+                scope: None,
+                hivevar: false,
+                variable,
+                values,
+            }) if variable
+                .to_string()
+                .eq_ignore_ascii_case("rockstream.read_policy") =>
+            {
+                self.set_read_policy(client, values.first(), params).await
+            }
             Statement::Query(query)
                 if is_view_select(&Statement::Query(query.clone()), &self.state.config)? =>
             {
                 self.select_view(client, result_format).await
             }
             Statement::Query(query) if is_status_select(&Statement::Query(query.clone())) => {
-                self.select_status(&query, params, result_format).await
+                self.select_status(client, &query, params, result_format)
+                    .await
             }
             Statement::Insert(insert) => self.insert(client, &insert, params).await,
             Statement::Update(update) => self.update(client, &update, params).await,
@@ -1050,12 +1089,16 @@ impl QueryHandler<'_> {
             .ok_or_else(|| user_error("42P01", "input table is not registered"))
     }
 
-    async fn select_status(
+    async fn select_status<C>(
         &self,
+        client: &C,
         query: &sqlparser::ast::Query,
         params: &[Value],
         result_format: Option<&pgwire::api::portal::Format>,
-    ) -> PgWireResult<Response> {
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo,
+    {
         let SetExpr::Select(select) = query.body.as_ref() else {
             return Err(user_error("0A000", "unsupported status query"));
         };
@@ -1091,24 +1134,28 @@ impl QueryHandler<'_> {
             sequence: Sequence(sequence),
         };
         let runtime = self.state.runtime.lock().await;
-        let status = match runtime
+        let (status, token) = match runtime
             .write_receipt_for_identity(identity)
             .map_err(runtime_error)?
         {
             Some(receipt) => match receipt.outcome {
-                Outcome::Accepted { .. } => format!(
-                    "accepted:{}",
-                    runtime
+                Outcome::Accepted { .. } => {
+                    let token = runtime
                         .write_token_for_identity(identity)
                         .map_err(runtime_error)?
-                        .ok_or_else(|| user_error("XX000", "accepted write receipt has no token"))?
-                        .to_hex()
-                ),
-                Outcome::Rejected { reason, .. } => format!("rejected:{reason:?}"),
+                        .ok_or_else(|| {
+                            user_error("XX000", "accepted write receipt has no token")
+                        })?;
+                    (format!("accepted:{}", token.to_hex()), Some(token))
+                }
+                Outcome::Rejected { reason, .. } => (format!("rejected:{reason:?}"), None),
             },
-            None => "not_found".to_owned(),
+            None => ("not_found".to_owned(), None),
         };
         drop(runtime);
+        if let Some(token) = token {
+            session(client).lock().await.last_write_token = Some(token);
+        }
         let fields = Arc::new(vec![FieldInfo::new(
             "status".to_owned(),
             None,
@@ -1151,6 +1198,13 @@ impl QueryHandler<'_> {
         if session.transaction.is_some() {
             return Err(user_error("25001", "a transaction is already active"));
         }
+        if read_only
+            && session.read_policy == ReadPolicy::ReadYourWrites
+            && let Some(token) = session.last_write_token
+        {
+            drop(self.wait_for_token(token).await?);
+            session.last_write_token = None;
+        }
         let retry_input = if !read_only {
             if let Some(sequence) = session.sequence {
                 let identity = InputIdentity {
@@ -1191,6 +1245,13 @@ impl QueryHandler<'_> {
         };
         let read_pin = if read_only {
             let pin_id = next_read_pin_id()?;
+            let cleanup_permit = self
+                .state
+                .pin_cleanup_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| user_error("57P01", "read pin cleanup service is stopping"))?;
             let permit = self
                 .state
                 .operation_slots
@@ -1207,6 +1268,7 @@ impl QueryHandler<'_> {
                     pin_id,
                     response,
                     _permit: permit,
+                    cleanup_permit,
                 }))
                 .await
                 .map_err(|_| user_error("57P01", "metadata operation service is stopping"))?;
@@ -1319,6 +1381,7 @@ impl QueryHandler<'_> {
                 let session = session(client);
                 let mut session = session.lock().await;
                 session.sequence = sequence.checked_add(1);
+                session.last_write_token = Some(token);
                 Ok(Response::TransactionEnd(Tag::new(&format!(
                     "COMMIT {}",
                     token.to_hex()
@@ -1384,6 +1447,42 @@ impl QueryHandler<'_> {
         Ok(Response::Execution(Tag::new("SET")))
     }
 
+    async fn set_read_policy<C>(
+        &self,
+        client: &C,
+        expression: Option<&Expr>,
+        params: &[Value],
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo,
+    {
+        let expression =
+            expression.ok_or_else(|| user_error("22023", "read policy is required"))?;
+        let Value::Text(policy) = expression_value(expression, params)? else {
+            return Err(user_error("22023", "read policy must be text"));
+        };
+        let policy = match policy.to_ascii_lowercase().as_str() {
+            "latest_committed" => ReadPolicy::LatestCommitted,
+            "read_your_writes" => ReadPolicy::ReadYourWrites,
+            _ => {
+                return Err(user_error(
+                    "22023",
+                    "read policy must be latest_committed or read_your_writes",
+                ));
+            }
+        };
+        let session = session(client);
+        let mut session = session.lock().await;
+        if session.transaction.is_some() {
+            return Err(user_error(
+                "25001",
+                "set the read policy outside a transaction",
+            ));
+        }
+        session.read_policy = policy;
+        Ok(Response::Execution(Tag::new("SET")))
+    }
+
     async fn select_view<C>(
         &self,
         client: &C,
@@ -1392,8 +1491,8 @@ impl QueryHandler<'_> {
     where
         C: ClientInfo,
     {
-        let session = session(client);
-        let session = session.lock().await;
+        let session_state = session(client);
+        let session = session_state.lock().await;
         if let Some(transaction) = &session.transaction {
             if !transaction.read_only {
                 return Err(user_error(
@@ -1411,13 +1510,31 @@ impl QueryHandler<'_> {
                 .map_err(runtime_error)?;
             return self.snapshot_response(snapshot, result_format);
         }
+        let last_write = session.last_write_token;
+        let read_policy = session.read_policy;
         drop(session);
+        if read_policy == ReadPolicy::ReadYourWrites
+            && let Some(token) = last_write
+        {
+            drop(self.wait_for_token(token).await?);
+        }
         let pinned = self
             .state
             .reader
             .pin_latest()
             .await
             .map_err(runtime_error)?;
+        if last_write.is_some_and(|token| {
+            token
+                .position
+                .checked_next()
+                .is_some_and(|required| pinned.publication().upper >= required)
+        }) {
+            let mut session = session_state.lock().await;
+            if session.last_write_token == last_write {
+                session.last_write_token = None;
+            }
+        }
         let snapshot = pinned.read().await.map_err(runtime_error)?;
         drop(pinned);
         self.snapshot_response(snapshot, result_format)
@@ -1483,7 +1600,16 @@ impl QueryHandler<'_> {
 #[derive(Default)]
 struct Session {
     sequence: Option<u64>,
+    last_write_token: Option<WriteToken>,
+    read_policy: ReadPolicy,
     transaction: Option<Transaction>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReadPolicy {
+    #[default]
+    LatestCommitted,
+    ReadYourWrites,
 }
 
 struct Transaction {
@@ -1498,7 +1624,8 @@ struct Transaction {
 struct ServerReadPin {
     pin_id: Option<ReadPinId>,
     pinned: PinnedResult,
-    release_tx: mpsc::UnboundedSender<ReadPinId>,
+    release_tx: mpsc::Sender<PendingPinRelease>,
+    cleanup_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl ServerReadPin {
@@ -1506,20 +1633,28 @@ impl ServerReadPin {
         mut self,
         runtime: &mut DurableJoinCount<'plan>,
     ) -> Result<(), RuntimeError> {
-        let pin_id = self.pin_id.ok_or(RuntimeError::Corrupt)?;
+        let pin_id = self.pin_id.take().ok_or(RuntimeError::Corrupt)?;
         let result = runtime.release_read_pin(pin_id).await;
         if result.is_err() {
-            let _ = self.release_tx.send(pin_id);
+            let cleanup_permit = self.cleanup_permit.take().ok_or(RuntimeError::Corrupt)?;
+            let _ = self.release_tx.try_send(PendingPinRelease {
+                pin_id,
+                _permit: cleanup_permit,
+            });
         }
-        self.pin_id = None;
         result
     }
 }
 
 impl Drop for ServerReadPin {
     fn drop(&mut self) {
-        if let Some(pin_id) = self.pin_id {
-            let _ = self.release_tx.send(pin_id);
+        if let (Some(pin_id), Some(cleanup_permit)) =
+            (self.pin_id.take(), self.cleanup_permit.take())
+        {
+            let _ = self.release_tx.try_send(PendingPinRelease {
+                pin_id,
+                _permit: cleanup_permit,
+            });
         }
     }
 }
@@ -1870,10 +2005,13 @@ fn parse_decimal(
     text: &str,
     target: rock_core::decimal::DecimalType,
 ) -> PgWireResult<rock_core::decimal::Decimal> {
-    let (negative, unsigned) = text
-        .strip_prefix('-')
-        .map_or((false, text), |value| (true, value));
-    let unsigned = unsigned.strip_prefix('+').unwrap_or(unsigned);
+    let (negative, unsigned) = if let Some(unsigned) = text.strip_prefix('-') {
+        (true, unsigned)
+    } else if let Some(unsigned) = text.strip_prefix('+') {
+        (false, unsigned)
+    } else {
+        (false, text)
+    };
     let mut parts = unsigned.split('.');
     let whole = parts.next().unwrap_or_default();
     let fraction = parts.next().unwrap_or_default();
@@ -1901,6 +2039,16 @@ fn parse_decimal(
     rock_core::decimal::Decimal::new(source_type, coefficient)
         .and_then(|value| value.cast(target))
         .map_err(|_| user_error("22003", "DECIMAL value is out of range"))
+}
+
+#[cfg(test)]
+#[test]
+fn decimal_parser_rejects_multiple_signs() {
+    let target = rock_core::decimal::DecimalType::new(5, 2).unwrap();
+    assert!(parse_decimal("-+1", target).is_err());
+    assert!(parse_decimal("++1", target).is_err());
+    assert!(parse_decimal("+1", target).is_ok());
+    assert!(parse_decimal("-1", target).is_ok());
 }
 
 fn decimal_text(value: rock_core::decimal::Decimal) -> String {
@@ -2332,7 +2480,7 @@ fn runtime_error(error: RuntimeError) -> PgWireError {
             published_upper,
             quarantine,
         } => user_error(
-            "P0001",
+            "55000",
             &format!(
                 "RS_VIEW_QUARANTINED: published_upper={published_upper:?}, failure={quarantine:?}"
             ),
@@ -2384,7 +2532,41 @@ mod tests {
     };
     use rock_sql::{Relation, bind_join};
     use std::{net::SocketAddr, sync::Arc};
+    use tokio_postgres::types::{Format as PgFormat, IsNull, ToSql};
     use tokio_postgres::{NoTls, types::Type as PgType};
+
+    #[derive(Debug)]
+    struct NumericText<'a>(&'a str);
+
+    impl ToSql for NumericText<'_> {
+        fn to_sql(
+            &self,
+            ty: &PgType,
+            out: &mut bytes::BytesMut,
+        ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            if !Self::accepts(ty) {
+                return Err(std::io::Error::other("expected NUMERIC").into());
+            }
+            out.extend_from_slice(self.0.as_bytes());
+            Ok(IsNull::No)
+        }
+
+        fn accepts(ty: &PgType) -> bool {
+            *ty == PgType::NUMERIC
+        }
+
+        fn to_sql_checked(
+            &self,
+            ty: &PgType,
+            out: &mut bytes::BytesMut,
+        ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            self.to_sql(ty, out)
+        }
+
+        fn encode_format(&self, _ty: &PgType) -> PgFormat {
+            PgFormat::Text
+        }
+    }
 
     fn field(id: u64, name: &str, data_type: LogicalType) -> Field {
         Field {
@@ -2396,9 +2578,16 @@ mod tests {
     }
 
     fn schemas_and_plan() -> ([RelationSchema; 2], Plan) {
+        let mut amount = field(
+            5,
+            "amount",
+            LogicalType::Decimal(rock_core::decimal::DecimalType::new(6, 2).unwrap()),
+        );
+        amount.nullable = true;
         let customers = Schema::new(vec![
             field(1, "customer_id", LogicalType::BigInt),
             field(2, "region", LogicalType::BinaryUtf8V1),
+            amount,
         ])
         .unwrap();
         let orders = Schema::new(vec![
@@ -2571,7 +2760,11 @@ mod tests {
             .unwrap();
         let customers = row(
             &schemas[0].image,
-            vec![Value::BigInt(1), Value::Text("north".to_owned())],
+            vec![
+                Value::BigInt(1),
+                Value::Text("north".to_owned()),
+                Value::Null,
+            ],
         );
         let order1 = row(&schemas[1].image, vec![Value::BigInt(10), Value::BigInt(1)]);
         let order2 = row(&schemas[1].image, vec![Value::BigInt(11), Value::BigInt(2)]);
@@ -2618,6 +2811,282 @@ mod tests {
             address.ip(),
             address.port()
         )
+    }
+
+    #[tokio::test]
+    async fn postgres_select_waits_for_the_session_write_token() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        {
+            let mut runtime = server.state.runtime.lock().await;
+            let fence = runtime.fence();
+            let AcceptResult::Accepted(_) = runtime
+                .accept(InputTransaction {
+                    identity: InputIdentity {
+                        client: ClientId(44),
+                        generation: ClientGeneration(1),
+                        sequence: Sequence(1),
+                    },
+                    fence,
+                    schemas: schemas.to_vec(),
+                    changes: vec![
+                        PkChange::new(
+                            PrimaryKey::new(
+                                RelationId(1),
+                                row(&schemas[0].key, vec![Value::BigInt(2)]),
+                            ),
+                            None,
+                            Some(row(
+                                &schemas[0].image,
+                                vec![
+                                    Value::BigInt(2),
+                                    Value::Text("south".to_owned()),
+                                    Value::Null,
+                                ],
+                            )),
+                        ),
+                        PkChange::new(
+                            PrimaryKey::new(
+                                RelationId(2),
+                                row(&schemas[1].key, vec![Value::BigInt(12)]),
+                            ),
+                            None,
+                            Some(row(
+                                &schemas[1].image,
+                                vec![Value::BigInt(12), Value::BigInt(2)],
+                            )),
+                        ),
+                    ],
+                })
+                .await
+                .unwrap()
+            else {
+                panic!("read-your-writes input was rejected")
+            };
+            assert_eq!(runtime.status().accepted_upper, rock_core::Epoch(2));
+            assert_eq!(runtime.status().published_upper, rock_core::Epoch(1));
+        }
+
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+            client
+                .simple_query("SET rockstream.read_policy = 'read_your_writes'")
+                .await
+                .unwrap();
+            let status = client
+                .prepare_typed("SELECT rockstream_write_status($1)", &[PgType::INT8])
+                .await
+                .unwrap();
+            assert!(
+                client
+                    .query_one(&status, &[&1i64])
+                    .await
+                    .unwrap()
+                    .get::<_, String>(0)
+                    .starts_with("accepted:")
+            );
+
+            let rows = client
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            let exact = rows
+                .iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                exact,
+                BTreeMap::from([("north".to_owned(), 1), ("south".to_owned(), 2)])
+            );
+            assert_eq!(
+                server.state.runtime.lock().await.status().published_upper,
+                rock_core::Epoch(2)
+            );
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn latest_read_progresses_while_pin_cleanup_waits_for_metadata_lock() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (pinned, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            let connection = tokio::spawn(async move { connection.await.unwrap() });
+            pinned.simple_query("BEGIN READ ONLY").await.unwrap();
+            assert_eq!(
+                server.state.pin_cleanup_slots.available_permits(),
+                server.state.config.max_connections - 1
+            );
+
+            let runtime_guard = server.state.runtime.lock().await;
+            drop(pinned);
+            connection.abort();
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            assert_eq!(
+                server.state.pin_cleanup_slots.available_permits(),
+                server.state.config.max_connections - 1,
+                "the disconnected reader keeps its cleanup reservation while metadata is blocked"
+            );
+
+            let (latest, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            let connection = tokio::spawn(async move { connection.await.unwrap() });
+            let rows = tokio::time::timeout(
+                Duration::from_secs(1),
+                latest.query("SELECT * FROM analytics.order_counts", &[]),
+            )
+            .await
+            .expect("latest read is independent of blocked durable cleanup")
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get::<_, String>(0), "north");
+            assert_eq!(rows[0].get::<_, i64>(1), 1);
+
+            drop(runtime_guard);
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while server.state.pin_cleanup_slots.available_permits()
+                    != server.state.config.max_connections
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("durable pin cleanup releases its bounded slot");
+            drop(latest);
+            connection.abort();
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_numeric_text_parameters_reject_multiple_signs() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+            let insert_customer = client
+                .prepare_typed(
+                    "INSERT INTO customers (customer_id, region, amount) VALUES ($1, $2, $3)",
+                    &[PgType::INT8, PgType::TEXT, PgType::NUMERIC],
+                )
+                .await
+                .unwrap();
+            let insert_order = client
+                .prepare_typed(
+                    "INSERT INTO orders (order_id, customer_id) VALUES ($1, $2)",
+                    &[PgType::INT8, PgType::INT8],
+                )
+                .await
+                .unwrap();
+
+            client
+                .simple_query("SET rockstream.sequence = 1; BEGIN")
+                .await
+                .unwrap();
+            let malformed = NumericText("-+1");
+            let error = client
+                .execute(&insert_customer, &[&2i64, &"south", &malformed])
+                .await
+                .unwrap_err();
+            assert_eq!(error.as_db_error().unwrap().code().code(), "22P02");
+            client.simple_query("ROLLBACK").await.unwrap();
+            let status = client
+                .prepare_typed("SELECT rockstream_write_status($1)", &[PgType::INT8])
+                .await
+                .unwrap();
+            assert_eq!(
+                client
+                    .query_one(&status, &[&1i64])
+                    .await
+                    .unwrap()
+                    .get::<_, String>(0),
+                "not_found"
+            );
+
+            client
+                .simple_query("SET rockstream.sequence = 1; BEGIN")
+                .await
+                .unwrap();
+            let positive = NumericText("+1.25");
+            client
+                .execute(&insert_customer, &[&2i64, &"south", &positive])
+                .await
+                .unwrap();
+            client
+                .execute(&insert_order, &[&12i64, &2i64])
+                .await
+                .unwrap();
+            client.simple_query("COMMIT").await.unwrap();
+
+            client
+                .simple_query("SET rockstream.sequence = 2; BEGIN")
+                .await
+                .unwrap();
+            let negative = NumericText("-1.25");
+            client
+                .execute(&insert_customer, &[&3i64, &"west", &negative])
+                .await
+                .unwrap();
+            client
+                .execute(&insert_order, &[&13i64, &3i64])
+                .await
+                .unwrap();
+            client.simple_query("COMMIT").await.unwrap();
+
+            let token = client
+                .query_one(&status, &[&2i64])
+                .await
+                .unwrap()
+                .get::<_, String>(0)
+                .strip_prefix("accepted:")
+                .unwrap()
+                .to_owned();
+            client
+                .simple_query(&format!(
+                    "WAIT FOR PUBLICATION '{token}' IN VIEW analytics.order_counts"
+                ))
+                .await
+                .unwrap();
+            let rows = client
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            let exact = rows
+                .iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                .collect::<BTreeMap<_, _>>();
+            assert_eq!(
+                exact,
+                BTreeMap::from([
+                    ("north".to_owned(), 1),
+                    ("south".to_owned(), 2),
+                    ("west".to_owned(), 1),
+                ])
+            );
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
     }
 
     #[tokio::test]
@@ -2914,11 +3383,19 @@ mod tests {
                     PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)])),
                     Some(row(
                         &schemas[0].image,
-                        vec![Value::BigInt(2), Value::Text("west".to_owned())],
+                        vec![
+                            Value::BigInt(2),
+                            Value::Text("west".to_owned()),
+                            Value::Null,
+                        ],
                     )),
                     Some(row(
                         &schemas[0].image,
-                        vec![Value::BigInt(2), Value::Text("external".to_owned())],
+                        vec![
+                            Value::BigInt(2),
+                            Value::Text("external".to_owned()),
+                            Value::Null,
+                        ],
                     )),
                 )],
             };
@@ -3769,7 +4246,7 @@ mod tests {
             let error = error
                 .as_db_error()
                 .expect("quarantine is a PostgreSQL error");
-            assert_eq!(error.code().code(), "P0001");
+            assert_eq!(error.code().code(), "55000");
             assert!(error.message().contains("RS_VIEW_QUARANTINED"));
             assert!(error.message().contains("published_upper=Epoch(1)"));
             assert!(error.message().contains("failed_epoch: Epoch(1)"));
