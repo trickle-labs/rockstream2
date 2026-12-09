@@ -20,8 +20,9 @@ workspace_rust() {
     run cargo fmt --all -- --check
     run cargo clippy --workspace --all-targets --locked -- -D warnings
     # Keep process-RLIMIT profiles out of the parallel workspace test load.
-    run cargo test --workspace --locked -- --skip p25_
-    run cargo test -p rock-runtime --locked p25_ -- --test-threads=1
+    # Show reports from these executions so CI does not rerun them for output.
+    run cargo test --workspace --locked -- --skip p25_ --show-output
+    run cargo test -p rock-runtime --locked p25_ -- --test-threads=1 --show-output
 }
 
 workspace_python() {
