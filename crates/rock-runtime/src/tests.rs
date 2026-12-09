@@ -4710,8 +4710,8 @@ fn p25_allocator_fault(
     );
     let boundary = std::fs::read_to_string(root.join("ready")).unwrap();
     assert!(
-        boundary.starts_with("allocator-pressure:g2/db/"),
-        "allocator did not fail at the SlateDB object-write response boundary: {boundary}"
+        boundary.starts_with("allocator-pressure:g2/db/") && boundary.ends_with(".sst"),
+        "allocator did not fail after a SlateDB SST write: {boundary}"
     );
     assert_eq!(child.status.code(), None);
     assert_eq!(
