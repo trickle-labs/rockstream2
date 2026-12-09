@@ -6,7 +6,7 @@ import subprocess
 import sys
 
 # Each workspace crate lists every workspace crate it may reach, directly or not.
-ALLOWED = {"g1-verify": {"rock-core", "rock-algebra", "rock-engine", "rock-sql", "rock-meta", "rock-runtime", "w1g-oracle"}, "rock-core": set(), "rock-sql": {"rock-core", "rock-algebra"}, "rock-algebra": {"rock-core"}, "rock-engine": {"rock-core", "rock-algebra"}, "rock-meta": {"rock-core"}, "rock-runtime": {"rock-core", "rock-algebra", "rock-engine", "rock-meta", "rock-sql", "w1g-oracle"}, "rock-server": {"rock-core", "rock-meta", "rock-runtime", "rock-algebra", "rock-engine", "rock-sql", "w1g-oracle"}, "w1g-oracle": set(), "w1g-kernel": {"w1g-oracle"}}
+ALLOWED = {"g1-verify": {"rock-core", "rock-algebra", "rock-engine", "rock-sql", "rock-meta", "rock-runtime", "w1g-oracle"}, "rock-core": set(), "rock-sql": {"rock-core", "rock-algebra"}, "rock-algebra": {"rock-core"}, "rock-engine": {"rock-core", "rock-algebra"}, "rock-meta": {"rock-core"}, "rock-runtime": {"rock-core", "rock-algebra", "rock-engine", "rock-meta", "rock-sql", "w1g-oracle"}, "rock-server": {"rock-core", "rock-meta", "rock-runtime", "rock-algebra", "rock-engine", "rock-sql", "w1g-oracle"}, "rock-cli": {"rock-core", "rock-algebra", "rock-engine", "rock-meta", "rock-runtime", "rock-server", "rock-sql", "w1g-oracle"}, "w1g-oracle": set(), "w1g-kernel": {"w1g-oracle"}}
 
 
 def valid(packages, nodes, workspace, allowed):

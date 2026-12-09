@@ -1,0 +1,524 @@
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    fs,
+    io::{BufRead, BufReader},
+    path::PathBuf,
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio_postgres::{
+    NoTls, SimpleQueryMessage,
+    types::{ToSql, Type},
+};
+
+const PASSWORD: &str = "rockstream-local-quickstart-password";
+
+struct LocalData(PathBuf);
+
+impl LocalData {
+    fn new() -> Self {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "rockstream-local-quickstart-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).expect("create isolated durable root");
+        Self(path)
+    }
+}
+
+impl Drop for LocalData {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct RunningServer {
+    child: Option<Child>,
+    ready: Option<Receiver<Option<String>>>,
+}
+
+impl RunningServer {
+    fn start(data: &LocalData) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+            .args([
+                "--data-dir",
+                data.0.to_str().expect("temporary path is utf-8"),
+                "--port",
+                "0",
+                "--max-connections",
+                "4",
+            ])
+            .env("ROCKSTREAM_LOCAL_PASSWORD", PASSWORD)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("start local Rockstream executable");
+        let stdout = child.stdout.take().expect("capture readiness output");
+        let (sender, ready) = mpsc::channel();
+        thread::spawn(move || {
+            let line = BufReader::new(stdout).lines().next().and_then(Result::ok);
+            let _ = sender.send(line);
+        });
+        Self {
+            child: Some(child),
+            ready: Some(ready),
+        }
+    }
+
+    async fn address(&mut self) -> String {
+        let ready = self.ready.take().expect("readiness checked once");
+        let line = tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(30)))
+            .await
+            .expect("readiness reader did not panic")
+            .expect("executable did not become ready")
+            .expect("executable exited before readiness");
+        assert!(line.starts_with("READY "), "unexpected readiness: {line}");
+        for expected in [
+            "tokio_worker_threads=1",
+            "tokio_max_blocking_threads=1",
+            "max_connections=4",
+            "max_statement_bytes=16384",
+            "max_transaction_changes=32",
+            "max_transaction_bytes=65536",
+            "max_result_rows=128",
+            "max_result_bytes=65536",
+            "max_engine_input_rows=128",
+            "max_engine_state_rows=1000",
+            "max_engine_output_rows=128",
+            "max_engine_bytes=16000000",
+            "max_engine_work=150000000",
+            "max_snapshot_bytes=65536",
+            "max_plan_descriptor_bytes=131072",
+            "max_input_segments=4",
+            "max_attempts=4",
+            "max_read_pins=16",
+            "max_quarantine_retained_segments=4",
+        ] {
+            assert!(
+                line.split_whitespace().any(|part| part == expected),
+                "{line}"
+            );
+        }
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix("address="))
+            .expect("readiness includes bound address")
+            .to_owned()
+    }
+
+    async fn stop(mut self) {
+        let mut child = self.child.take().expect("server process exists");
+        let signal = Command::new("/bin/kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .expect("send clean-stop signal");
+        assert!(signal.success(), "could not signal the local server");
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .expect("wait task did not panic")
+            .expect("wait for local server");
+        assert!(status.success(), "server exited unsuccessfully: {status}");
+    }
+}
+
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = Command::new("/bin/kill")
+                .args(["-INT", &child.id().to_string()])
+                .status();
+            let _ = child.wait();
+        }
+    }
+}
+
+async fn connect(address: &str) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
+    let port = address
+        .strip_prefix("127.0.0.1:")
+        .expect("local readiness address is loopback");
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port={port} user=rockstream_local password={PASSWORD} dbname=rockstream sslmode=disable"
+        ),
+        NoTls,
+    )
+    .await
+    .expect("connect with the supported PostgreSQL driver");
+    let connection = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    (client, connection)
+}
+
+async fn reject_wrong_password(address: &str) {
+    let port = address
+        .strip_prefix("127.0.0.1:")
+        .expect("local readiness address is loopback");
+    let connection = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port={port} user=rockstream_local password=incorrect-local-password dbname=rockstream sslmode=disable"
+        ),
+        NoTls,
+    )
+    .await;
+    assert!(connection.is_err(), "incorrect password must be rejected");
+}
+
+#[derive(Default)]
+struct RowChange<T> {
+    before: Option<T>,
+    after: Option<T>,
+}
+
+#[derive(Default)]
+struct FixtureEpoch {
+    customers: BTreeMap<i64, RowChange<String>>,
+    orders: BTreeMap<i64, RowChange<(i64, i64)>>,
+}
+
+fn w1g_transactions() -> Vec<FixtureEpoch> {
+    let mut epochs = (0..4).map(|_| FixtureEpoch::default()).collect::<Vec<_>>();
+    for line in include_str!("../../../fixtures/w1g/transactions.csv")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields = line.split(',').collect::<Vec<_>>();
+        assert_eq!(fields.len(), 6, "invalid W1-G fixture row: {line}");
+        let epoch = fields[0]
+            .parse::<usize>()
+            .expect("fixture epoch is numeric");
+        let weight = fields[2].parse::<i64>().expect("fixture weight is numeric");
+        assert!(
+            weight == -1 || weight == 1,
+            "invalid fixture weight: {line}"
+        );
+        let id = fields[3].parse::<i64>().expect("fixture key is numeric");
+        let changes = epochs.get_mut(epoch).expect("fixture epoch is in range");
+        match fields[1] {
+            "customer" => {
+                let value = fields[4].to_owned();
+                let change = changes.customers.entry(id).or_default();
+                let slot = if weight == -1 {
+                    &mut change.before
+                } else {
+                    &mut change.after
+                };
+                assert!(
+                    slot.replace(value).is_none(),
+                    "duplicate customer image: {line}"
+                );
+            }
+            "order" => {
+                let value = (
+                    fields[4].parse().expect("fixture customer key is numeric"),
+                    fields[5].parse().expect("fixture amount is integer cents"),
+                );
+                let change = changes.orders.entry(id).or_default();
+                let slot = if weight == -1 {
+                    &mut change.before
+                } else {
+                    &mut change.after
+                };
+                assert!(
+                    slot.replace(value).is_none(),
+                    "duplicate order image: {line}"
+                );
+            }
+            _ => panic!("invalid W1-G fixture relation: {line}"),
+        }
+    }
+    assert!(
+        epochs
+            .iter()
+            .all(|epoch| !epoch.customers.is_empty() || !epoch.orders.is_empty())
+    );
+    epochs
+}
+
+async fn expect_one(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    types: &[Type],
+    params: &[&(dyn ToSql + Sync)],
+) {
+    let statement = client
+        .prepare_typed(sql, types)
+        .await
+        .expect("prepare keyed W1-G mutation");
+    let changed = client
+        .execute(&statement, params)
+        .await
+        .expect("execute keyed W1-G mutation");
+    assert_eq!(changed, 1, "expected one keyed W1-G row to change");
+}
+
+async fn apply_w1g_epoch(
+    client: &tokio_postgres::Client,
+    sequence: i64,
+    epoch: &FixtureEpoch,
+    customers: &mut BTreeMap<i64, String>,
+    orders: &mut BTreeMap<i64, (i64, i64)>,
+) -> String {
+    client
+        .simple_query(&format!("SET rockstream.sequence = {sequence}; BEGIN"))
+        .await
+        .expect("begin fixture transaction");
+    for (&id, change) in &epoch.customers {
+        match (&change.before, &change.after) {
+            (None, Some(region)) => {
+                assert!(
+                    !customers.contains_key(&id),
+                    "fixture inserts existing customer"
+                );
+                expect_one(
+                    client,
+                    "INSERT INTO customers (customer_id, region) VALUES ($1, $2)",
+                    &[Type::INT8, Type::TEXT],
+                    &[&id, region],
+                )
+                .await;
+            }
+            (Some(before), Some(region)) => {
+                assert_eq!(
+                    customers.get(&id),
+                    Some(before),
+                    "customer preimage mismatch"
+                );
+                expect_one(
+                    client,
+                    "UPDATE customers SET region = $1 WHERE customer_id = $2",
+                    &[Type::TEXT, Type::INT8],
+                    &[region, &id],
+                )
+                .await;
+            }
+            (Some(before), None) => {
+                assert_eq!(
+                    customers.get(&id),
+                    Some(before),
+                    "customer preimage mismatch"
+                );
+                expect_one(
+                    client,
+                    "DELETE FROM customers WHERE customer_id = $1",
+                    &[Type::INT8],
+                    &[&id],
+                )
+                .await;
+            }
+            (None, None) => panic!("empty customer change"),
+        }
+        if let Some(region) = &change.after {
+            customers.insert(id, region.clone());
+        } else {
+            customers.remove(&id);
+        }
+    }
+    for (&id, change) in &epoch.orders {
+        match (&change.before, &change.after) {
+            (None, Some((customer_id, cents))) => {
+                assert!(!orders.contains_key(&id), "fixture inserts existing order");
+                let amount = format_cents(*cents);
+                let sql = format!(
+                    "INSERT INTO orders (order_id, customer_id, amount) VALUES ($1, $2, {amount})"
+                );
+                expect_one(client, &sql, &[Type::INT8, Type::INT8], &[&id, customer_id]).await;
+            }
+            (Some(before), Some((customer_id, cents))) => {
+                assert_eq!(orders.get(&id), Some(before), "order preimage mismatch");
+                let amount = format_cents(*cents);
+                let sql = format!(
+                    "UPDATE orders SET customer_id = $2, amount = {amount} WHERE order_id = $1"
+                );
+                expect_one(client, &sql, &[Type::INT8, Type::INT8], &[&id, customer_id]).await;
+            }
+            (Some(before), None) => {
+                assert_eq!(orders.get(&id), Some(before), "order preimage mismatch");
+                expect_one(
+                    client,
+                    "DELETE FROM orders WHERE order_id = $1",
+                    &[Type::INT8],
+                    &[&id],
+                )
+                .await;
+            }
+            (None, None) => panic!("empty order change"),
+        }
+        if let Some(order) = &change.after {
+            orders.insert(id, *order);
+        } else {
+            orders.remove(&id);
+        }
+    }
+    client
+        .simple_query("COMMIT")
+        .await
+        .expect("durably accept fixture transaction");
+    write_status(client, sequence).await
+}
+
+async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String {
+    let statement = client
+        .prepare_typed("SELECT rockstream_write_status($1)", &[Type::INT8])
+        .await
+        .expect("prepare durable write status query");
+    let status = client
+        .query_one(&statement, &[&sequence])
+        .await
+        .expect("query durable write status")
+        .get::<_, String>(0);
+    status
+        .strip_prefix("accepted:")
+        .expect("durable acceptance is reported separately")
+        .to_owned()
+}
+
+async fn read_rows(client: &tokio_postgres::Client) -> Vec<(String, String, String)> {
+    client
+        .simple_query("BEGIN READ ONLY")
+        .await
+        .expect("begin pinned result read");
+    let messages = client
+        .simple_query("SELECT * FROM analytics.sales_by_region")
+        .await
+        .expect("read named durable result");
+    let mut rows = messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some((
+                row.get(0).expect("region is non-null").to_owned(),
+                row.get(1).expect("order count is non-null").to_owned(),
+                row.get(2).expect("revenue is non-null").to_owned(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    client
+        .simple_query("COMMIT")
+        .await
+        .expect("release pinned result read");
+    rows
+}
+
+async fn wait_and_read(
+    client: &tokio_postgres::Client,
+    token: &str,
+    expected: &[(String, String, String)],
+) {
+    client
+        .simple_query(&format!(
+            "WAIT FOR PUBLICATION '{token}' IN VIEW analytics.sales_by_region"
+        ))
+        .await
+        .expect("wait for the exact accepted token to publish");
+    let mut expected = expected.to_vec();
+    expected.sort();
+    assert_eq!(read_rows(client).await, expected);
+}
+
+fn oracle_rows(
+    customers: &BTreeMap<i64, String>,
+    orders: &BTreeMap<i64, (i64, i64)>,
+) -> Vec<(String, String, String)> {
+    w1g_oracle::evaluate(customers, orders)
+        .into_iter()
+        .map(|(region, (count, cents))| (region, count.to_string(), format_cents(cents)))
+        .collect()
+}
+
+fn format_cents(cents: i64) -> String {
+    let absolute = cents.unsigned_abs();
+    format!(
+        "{}{}.{:02}",
+        if cents < 0 { "-" } else { "" },
+        absolute / 100,
+        absolute % 100
+    )
+}
+
+fn expected_w1g_cut(cut: i64) -> Vec<(String, String, String)> {
+    include_str!("../../../fixtures/w1g/expected.csv")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let [row_cut, region, count, cents]: [&str; 4] = line
+                .split(',')
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("expected fixture row has four columns");
+            (row_cut.parse::<i64>().expect("fixture cut is numeric") == cut).then(|| {
+                let cents = cents.parse::<i64>().expect("fixture cents are numeric");
+                (region.to_owned(), count.to_owned(), format_cents(cents))
+            })
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart()
+-> Result<(), Box<dyn Error>> {
+    let data = LocalData::new();
+    let mut server = RunningServer::start(&data);
+    let address = server.address().await;
+    assert!(address.starts_with("127.0.0.1:"));
+
+    let contention = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        .args([
+            "--data-dir",
+            data.0.to_str().expect("temporary path is utf-8"),
+            "--port",
+            "0",
+        ])
+        .env("ROCKSTREAM_LOCAL_PASSWORD", PASSWORD)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .expect("attempt concurrent local owner");
+    assert!(!contention.status.success());
+    assert!(String::from_utf8_lossy(&contention.stderr).contains("another local owner"));
+    reject_wrong_password(&address).await;
+
+    let history = w1g_transactions();
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
+    let (client, connection) = connect(&address).await;
+    let empty = oracle_rows(&customers, &orders);
+    assert_eq!(empty, expected_w1g_cut(0));
+    assert_eq!(read_rows(&client).await, empty);
+    let first = apply_w1g_epoch(&client, 1, &history[0], &mut customers, &mut orders).await;
+    let first_expected = oracle_rows(&customers, &orders);
+    assert_eq!(first_expected, expected_w1g_cut(1));
+    wait_and_read(&client, &first, &first_expected).await;
+
+    let second = apply_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
+    let second_expected = oracle_rows(&customers, &orders);
+    assert_eq!(second_expected, expected_w1g_cut(2));
+    drop(client);
+    connection.abort();
+    server.stop().await;
+
+    let mut restarted = RunningServer::start(&data);
+    let restart_address = restarted.address().await;
+    let (client, connection) = connect(&restart_address).await;
+    let recovered_token = write_status(&client, 2).await;
+    assert_eq!(recovered_token, second, "accepted token survives restart");
+    wait_and_read(&client, &recovered_token, &second_expected).await;
+    for (index, epoch) in history.iter().enumerate().skip(2) {
+        let sequence = index as i64 + 1;
+        let token = apply_w1g_epoch(&client, sequence, epoch, &mut customers, &mut orders).await;
+        let expected = oracle_rows(&customers, &orders);
+        assert_eq!(expected, expected_w1g_cut(sequence));
+        wait_and_read(&client, &token, &expected).await;
+    }
+    drop(client);
+    connection.abort();
+    restarted.stop().await;
+    Ok(())
+}

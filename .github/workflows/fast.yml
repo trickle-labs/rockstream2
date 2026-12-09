@@ -50,12 +50,6 @@ jobs:
         id: fast_checks
         timeout-minutes: 10
         run: scripts/check-fast.sh
-      - name: Report durable fixed-delta measurements
-        timeout-minutes: 5
-        run: cargo test --locked --offline -p rock-runtime durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle -- --nocapture
-      - name: Report local resource and ambiguous-write evidence
-        timeout-minutes: 5
-        run: cargo test --locked --offline -p rock-runtime p25_ -- --nocapture --test-threads=1
       - name: Test the standalone storage probe
         id: probe
         timeout-minutes: 20
