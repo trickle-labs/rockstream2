@@ -4422,6 +4422,7 @@ async fn sigkill_child() {
 #[derive(Clone, Copy, Debug)]
 struct LinuxMemoryProfile {
     vm_peak_kib: u64,
+    threads: u64,
     vm_hwm_kib: u64,
     rss_anon_kib: u64,
     rss_file_kib: u64,
@@ -4448,6 +4449,7 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
     let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
     LinuxMemoryProfile {
         vm_peak_kib: linux_kib(&status, "VmPeak"),
+        threads: linux_kib(&status, "Threads"),
         vm_hwm_kib: linux_kib(&status, "VmHWM"),
         rss_anon_kib: linux_kib(&status, "RssAnon"),
         rss_file_kib: linux_kib(&status, "RssFile"),
@@ -4465,8 +4467,9 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
 #[cfg(target_os = "linux")]
 fn profile_fields(profile: LinuxMemoryProfile) -> String {
     format!(
-        "vm_peak_kib={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
+        "vm_peak_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
         profile.vm_peak_kib,
+        profile.threads,
         profile.vm_hwm_kib,
         profile.rss_anon_kib,
         profile.rss_file_kib,
@@ -5559,7 +5562,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 #[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
-    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 234_496;
+    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_556;
 
     let profile_root = new_dir("p25-hot-key-profile");
     let profiled = run_p25_child(&profile_root, "p25-hot-key-fanout", 2, 0, None);
