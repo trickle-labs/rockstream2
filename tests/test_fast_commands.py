@@ -10,7 +10,8 @@ SCRIPT = ROOT / 'scripts' / 'check-fast.sh'
 RUST = [
     'cargo fmt --all -- --check',
     'cargo clippy --workspace --all-targets --locked -- -D warnings',
-    'cargo test --workspace --locked',
+    'cargo test --workspace --locked -- --skip p25_',
+    'cargo test -p rock-runtime --locked p25_ -- --test-threads=1',
 ]
 WORKSPACE_PYTHON = 'python3 -B -m unittest discover -s tests -p test_*.py'
 PROBE_PYTHON = 'python3 -B -m unittest discover -s probes/g0-2 -p test_*.py'
@@ -57,7 +58,7 @@ if [ "$command" = "$FAIL_COMMAND" ]; then exit 23; fi
 
     def test_focused_commands(self):
         for mode, expected in (
-            ('semantic', ['cargo test --workspace --locked --offline', CROSS_TERM]),
+            ('semantic', ['cargo test --workspace --locked --offline -- --skip p25_', CROSS_TERM]),
             ('workspace', RUST + [WORKSPACE_PYTHON, DEPENDENCIES, CROSS_TERM]),
             ('probe-python', [PROBE_PYTHON]),
             ('postgres', [POSTGRES]),
