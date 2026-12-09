@@ -18,6 +18,7 @@ class MetaVisibility(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
+            shutil.copyfile(ROOT / 'Cargo.lock', root / 'Cargo.lock')
             (root / 'src').mkdir()
             (root / 'src' / 'main.rs').write_text('fn main() {}\n')
             (root / 'Cargo.toml').write_text(
@@ -25,8 +26,9 @@ class MetaVisibility(unittest.TestCase):
                 '[workspace]\n[dependencies]\nrock-meta={path=' +
                 json.dumps(str(ROOT / 'crates' / 'rock-meta')) + '}\n')
             env['CARGO_TARGET_DIR'] = str(root / 'target')
-            subprocess.run(['cargo', 'generate-lockfile', '--offline'], cwd=root,
-                           env=env, check=True, capture_output=True)
+            result = subprocess.run(['cargo', 'metadata', '--offline', '--format-version', '1'],
+                                    cwd=root, env=env, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
 
             def check(source):
                 (root / 'src' / 'main.rs').write_text(source)
