@@ -127,9 +127,10 @@ fn nested_position_calls_within_existing_parser_limits_remain_unsupported() {
         })
         .unwrap();
 
-    assert!(rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("parser should finish quickly, not loop exponentially"));
+    assert!(
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("parser should finish quickly, not loop exponentially")
+    );
 }
 
 #[test]
