@@ -71,7 +71,7 @@ impl Config {
                 return Ok(None);
             }
             let Some(value) = args.next() else {
-                return Err(format!("{argument} requires a value"));
+                return Err("option requires a value".to_owned());
             };
             match argument.as_str() {
                 "--data-dir" => config.data_dir = PathBuf::from(value),
@@ -80,7 +80,7 @@ impl Config {
                     config.max_connections =
                         bounded_usize("max-connections", &value, 1, MAX_CONNECTIONS)?
                 }
-                _ => return Err(format!("unknown option: {argument}")),
+                _ => return Err("unknown option".to_owned()),
             }
         }
         Ok(Some(config))
@@ -772,5 +772,17 @@ mod tests {
         assert!(Config::parse_args(["--blocking-threads", "2"]).is_err());
         assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
         assert!(Config::parse_args(["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn configuration_diagnostics_do_not_echo_raw_arguments() {
+        let secret = "local-password-must-not-appear";
+        let inline = Config::parse_args([format!("--password={secret}")]).unwrap_err();
+        let separate = Config::parse_args(["--password", secret]).unwrap_err();
+
+        assert!(!inline.contains(secret));
+        assert!(!separate.contains(secret));
+        assert_eq!(inline, "option requires a value");
+        assert_eq!(separate, "unknown option");
     }
 }

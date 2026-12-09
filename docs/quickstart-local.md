@@ -2,7 +2,7 @@
 
 This executable is a local development profile for the frozen W1-G workload. It serves one named view through PostgreSQL wire protocol and persists its catalog, accepted inputs, SlateDB working state and publications under one local data directory.
 
-The supported envelope is one process on one machine, loopback clients, the `customers` and `orders` input tables, and `analytics.sales_by_region`. The local owner lock rejects a second process using the same data directory. The executable reports its effective Tokio worker and blocking thread limits, SQL limits, connection limit and selected runtime bounds on its `READY` line.
+The supported envelope is one process on one machine, loopback clients, the `customers` and `orders` input tables, and `analytics.sales_by_region`. This is a trusted single-user development profile: it uses cleartext password authentication over loopback (`sslmode=disable`) and is not protected from other local processes. Do not expose the listener to an untrusted network. The local owner lock rejects a second process using the same data directory. The executable reports its effective Tokio worker and blocking thread limits, SQL limits, connection limit and selected runtime bounds on its `READY` line.
 
 ## Start
 
