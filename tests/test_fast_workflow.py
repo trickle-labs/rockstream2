@@ -98,12 +98,15 @@ jobs:
 '''
         p25_measurement = '''      - name: Report local resource and ambiguous-write evidence
         timeout-minutes: 5
-        run: cargo test --locked --offline -p rock-runtime p25_ -- --nocapture
+        run: cargo test --locked --offline -p rock-runtime p25_ -- --nocapture --test-threads=1
 '''
         grouped_quarantine = ROOT / 'crates/rock-meta/src/durable.rs'
         if 'max_publication_groups' in grouped_quarantine.read_text(encoding='utf-8'):
             required = required[:4] + [g2_measurement, p25_measurement] + required[4:]
         self.assertEqual(self.steps, required)
+        fast_script = (ROOT / 'scripts/check-fast.sh').read_text(encoding='utf-8')
+        self.assertIn('cargo test --workspace --locked -- --skip p25_', fast_script)
+        self.assertIn('cargo test -p rock-runtime --locked p25_ -- --test-threads=1', fast_script)
 
 
 if __name__ == '__main__':
