@@ -106,15 +106,30 @@ fn errors_and_unsupported_clauses_are_not_erased() {
 
 #[test]
 fn nested_position_calls_within_existing_parser_limits_remain_unsupported() {
-    let nested = (0..24).fold("'x'".to_owned(), |inner, _| {
-        format!("POSITION({inner} IN 'haystack')")
-    });
-    let sql = format!("SELECT {nested} FROM orders");
-    assert!(sql.len() < 65_536);
-    assert_eq!(
-        bind(&sql, "orders", RelationId(7), schema()),
-        Err(BindError::Unsupported)
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let sql = format!(
+        "SELECT {}1{} FROM orders",
+        "POSITION(".repeat(24),
+        ")".repeat(24)
     );
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let unsupported = matches!(
+                bind(&sql, "orders", RelationId(7), schema()),
+                Err(BindError::Unsupported)
+            );
+            tx.send(unsupported).unwrap();
+        })
+        .unwrap();
+
+    assert!(rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("parser should finish quickly, not loop exponentially"));
 }
 
 #[test]
