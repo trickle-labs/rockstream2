@@ -135,6 +135,7 @@ impl From<SlateError> for RuntimeError {
 struct RuntimeView<'plan> {
     sources: (RelationId, RelationId),
     engine: JoinCountEngine<'plan>,
+    plan_digest: [u8; 32],
     schema: Schema,
     schema_digest: [u8; 32],
     engine_limits: EngineLimits,
@@ -163,6 +164,9 @@ struct PreparedView<'plan> {
 
 pub struct DurableJoinCount<'plan> {
     admission: DurableAdmission,
+    serving_store: Arc<dyn ObjectStore>,
+    root_path: Path,
+    durable_limits: DurableLimits,
     scope: Scope,
     fence: Fence,
     input_schemas: [RelationSchema; 2],
@@ -228,6 +232,8 @@ impl<'plan> DurableJoinCount<'plan> {
         mut input_schemas: [RelationSchema; 2],
         view_plans: &[DurableViewPlan<'plan>],
     ) -> Result<Self, RuntimeError> {
+        let serving_store = store.clone();
+        let serving_root_path = root_path.clone();
         if limits.max_snapshot_bytes == 0
             || limits.max_snapshot_bytes > durable_limits.max_segment_bytes
             || limits.max_plan_descriptor_bytes == 0
@@ -489,6 +495,7 @@ impl<'plan> DurableJoinCount<'plan> {
                     RuntimeView {
                         sources: prepared.sources,
                         engine: prepared.engine,
+                        plan_digest: prepared.plan_digest,
                         schema: prepared.schema,
                         schema_digest: prepared.schema_digest,
                         engine_limits: prepared.engine_limits,
@@ -511,6 +518,9 @@ impl<'plan> DurableJoinCount<'plan> {
         let default_db = views.get(&default_group).map(|group| group.db.clone());
         let mut runtime = Self {
             admission,
+            serving_store,
+            root_path: serving_root_path,
+            durable_limits,
             scope,
             fence,
             input_schemas,
@@ -1224,6 +1234,49 @@ impl<'plan> DurableJoinCount<'plan> {
         self.pin_view_cut(group_id, view_id, requested)
     }
 
+    /// Create a read handle that resolves each query from the current durable root.
+    pub fn reader_for_view(
+        &self,
+        group_id: PublicationGroupId,
+        view_id: ViewId,
+    ) -> Result<DurableViewReader, RuntimeError> {
+        let group = self
+            .views
+            .get(&group_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let view = group
+            .views
+            .get(&view_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        let mut member_ids = Vec::new();
+        member_ids
+            .try_reserve_exact(group.views.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        member_ids.extend(group.views.keys().copied());
+        Ok(DurableViewReader {
+            store: self.serving_store.clone(),
+            root_path: self.root_path.clone(),
+            scope: self.scope,
+            owner_generation: self.fence.owner_generation,
+            catalog_revision: self.fence.catalog_revision,
+            durable_limits: self.durable_limits,
+            db: group.db.clone(),
+            group_id,
+            view_id,
+            member_ids,
+            group_plan_digest: group.plan_digest,
+            group_schema_digest: group.schema_digest,
+            group_plan_revision: group.plan_revision,
+            group_schema_revision: group.schema_revision,
+            view_plan_digest: view.plan_digest,
+            view_schema_digest: view.schema_digest,
+            max_record_bytes: self.limits.max_snapshot_bytes,
+            max_group_members: self.max_group_members,
+            max_state_bytes: view.engine_limits.bytes,
+            max_rows: view.engine_limits.output_rows,
+        })
+    }
+
     /// Pin one exact published interval boundary in the default group.
     pub fn pin_cut(&self, upper: Epoch) -> Result<PinnedResult, RuntimeError> {
         self.pin_group_cut(self.default_group, upper)
@@ -1285,6 +1338,7 @@ impl<'plan> DurableJoinCount<'plan> {
         member_ids.extend(group.views.keys().copied());
         Ok(PinnedResult {
             db: group.db.clone(),
+            selected_root_revision: self.admission.revision(),
             publication: publication.clone(),
             publications: pinned_publications,
             view_id,
@@ -1777,36 +1831,16 @@ impl<'plan> DurableJoinCount<'plan> {
             .views
             .get(&group_id)
             .ok_or(RuntimeError::IncompatiblePlan)?;
-        if publication.plan_digest != group.plan_digest
-            || publication.schema_digest != group.schema_digest
-            || publication.plan_revision != group.plan_revision
-            || publication.schema_revision != group.schema_revision
-            || publication.snapshot_bytes > self.limits.max_snapshot_bytes
-            || publication.id
-                != publication_id_for_group(
-                    self.scope,
-                    group_id,
-                    publication.owner_generation,
-                    publication.upper,
-                    publication.parent,
-                    publication.plan_digest,
-                    publication.schema_digest,
-                    publication.snapshot_digest,
-                )
-            || publication.snapshot_key
-                != snapshot_key_for_group(
-                    self.scope,
-                    group_id,
-                    publication.staging_owner_generation,
-                    publication.upper,
-                    publication.plan_digest,
-                    publication.schema_digest,
-                    publication.snapshot_digest,
-                )
-        {
-            return Err(RuntimeError::IncompatiblePlan);
-        }
-        Ok(())
+        validate_publication_identity(
+            self.scope,
+            group_id,
+            group.plan_digest,
+            group.schema_digest,
+            group.plan_revision,
+            group.schema_revision,
+            self.limits.max_snapshot_bytes,
+            publication,
+        )
     }
 
     fn ensure_healthy(&self) -> Result<(), RuntimeError> {
@@ -2087,8 +2121,176 @@ async fn read_result_record(
     decode_result_record(&bytes, max_bytes, max_group_members).map_err(Into::into)
 }
 
+pub struct DurableViewReader {
+    store: Arc<dyn ObjectStore>,
+    root_path: Path,
+    scope: Scope,
+    owner_generation: u64,
+    catalog_revision: u64,
+    durable_limits: DurableLimits,
+    db: Arc<Db>,
+    group_id: PublicationGroupId,
+    view_id: ViewId,
+    member_ids: Vec<ViewId>,
+    group_plan_digest: [u8; 32],
+    group_schema_digest: [u8; 32],
+    group_plan_revision: u64,
+    group_schema_revision: u64,
+    view_plan_digest: [u8; 32],
+    view_schema_digest: [u8; 32],
+    max_record_bytes: usize,
+    max_group_members: usize,
+    max_state_bytes: usize,
+    max_rows: usize,
+}
+
+impl DurableViewReader {
+    /// Select the latest published result from one inline durable-root read.
+    pub async fn pin_latest(&self) -> Result<PinnedResult, RuntimeError> {
+        self.pin(None).await
+    }
+
+    /// Select one retained published boundary from one inline durable-root read.
+    pub async fn pin_cut(&self, upper: Epoch) -> Result<PinnedResult, RuntimeError> {
+        self.pin(Some(upper)).await
+    }
+
+    async fn pin(&self, requested_upper: Option<Epoch>) -> Result<PinnedResult, RuntimeError> {
+        let snapshot = DurableAdmission::read_publication_group_snapshot(
+            self.store.clone(),
+            self.root_path.clone(),
+            self.scope,
+            self.durable_limits,
+            self.group_id,
+        )
+        .await?
+        .ok_or(RuntimeError::Corrupt)?;
+        if snapshot.fence.owner_generation != self.owner_generation
+            || snapshot.fence.catalog_revision != self.catalog_revision
+        {
+            return Err(RuntimeError::Metadata(Box::new(DurableError::Fenced)));
+        }
+        if matches!(snapshot.plan.status, GroupStatus::Dropped { .. }) {
+            return Err(RuntimeError::ViewDropped);
+        }
+        if snapshot.plan.members.len() != self.member_ids.len()
+            || !snapshot
+                .plan
+                .members
+                .keys()
+                .copied()
+                .eq(self.member_ids.iter().copied())
+        {
+            return Err(RuntimeError::IncompatiblePlan);
+        }
+        let member = snapshot
+            .plan
+            .members
+            .get(&self.view_id)
+            .ok_or(RuntimeError::IncompatiblePlan)?;
+        if member
+            .plan_revision
+            .is_some_and(|revision| revision != self.group_plan_revision)
+            || member
+                .schema_revision
+                .is_some_and(|revision| revision != self.group_schema_revision)
+            || member
+                .plan_digest
+                .is_some_and(|digest| digest != self.view_plan_digest)
+            || member
+                .schema_digest
+                .is_some_and(|digest| digest != self.view_schema_digest)
+        {
+            return Err(RuntimeError::IncompatiblePlan);
+        }
+        let mut publications = snapshot.publications;
+        let upper = requested_upper
+            .or_else(|| publications.last().map(|publication| publication.upper))
+            .ok_or(RuntimeError::WrongToken)?;
+        let (index, publication) = publications
+            .iter()
+            .enumerate()
+            .find(|(_, publication)| publication.upper == upper)
+            .ok_or(RuntimeError::WrongToken)?;
+        validate_publication_identity(
+            self.scope,
+            self.group_id,
+            self.group_plan_digest,
+            self.group_schema_digest,
+            self.group_plan_revision,
+            self.group_schema_revision,
+            self.max_record_bytes,
+            publication,
+        )?;
+        let publication = publications[index].clone();
+        publications.truncate(index + 1);
+        let mut member_ids = Vec::new();
+        member_ids
+            .try_reserve_exact(self.member_ids.len())
+            .map_err(|_| RuntimeError::ResourceLimit)?;
+        member_ids.extend(self.member_ids.iter().copied());
+        Ok(PinnedResult {
+            db: self.db.clone(),
+            selected_root_revision: snapshot.revision,
+            publication,
+            publications,
+            view_id: self.view_id,
+            member_ids,
+            group_plan_digest: self.group_plan_digest,
+            view_schema_digest: self.view_schema_digest,
+            max_record_bytes: self.max_record_bytes,
+            max_group_members: self.max_group_members,
+            max_state_bytes: self.max_state_bytes,
+            max_rows: self.max_rows,
+        })
+    }
+}
+
+fn validate_publication_identity(
+    scope: Scope,
+    group_id: PublicationGroupId,
+    plan_digest: [u8; 32],
+    schema_digest: [u8; 32],
+    plan_revision: u64,
+    schema_revision: u64,
+    max_snapshot_bytes: usize,
+    publication: &Publication,
+) -> Result<(), RuntimeError> {
+    if publication.plan_digest != plan_digest
+        || publication.schema_digest != schema_digest
+        || publication.plan_revision != plan_revision
+        || publication.schema_revision != schema_revision
+        || publication.snapshot_bytes > max_snapshot_bytes
+        || publication.id
+            != publication_id_for_group(
+                scope,
+                group_id,
+                publication.owner_generation,
+                publication.upper,
+                publication.parent,
+                publication.plan_digest,
+                publication.schema_digest,
+                publication.snapshot_digest,
+            )
+        || publication.snapshot_key
+            != snapshot_key_for_group(
+                scope,
+                group_id,
+                publication.staging_owner_generation,
+                publication.upper,
+                publication.plan_digest,
+                publication.schema_digest,
+                publication.snapshot_digest,
+            )
+    {
+        return Err(RuntimeError::IncompatiblePlan);
+    }
+    Ok(())
+}
+
 pub struct PinnedResult {
     db: Arc<Db>,
+    selected_root_revision: u64,
     publication: Publication,
     publications: Vec<Publication>,
     view_id: ViewId,
@@ -2102,6 +2304,10 @@ pub struct PinnedResult {
 }
 
 impl PinnedResult {
+    pub fn selected_root_revision(&self) -> u64 {
+        self.selected_root_revision
+    }
+
     pub fn publication(&self) -> &Publication {
         &self.publication
     }

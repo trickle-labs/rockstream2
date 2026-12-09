@@ -892,6 +892,110 @@ async fn full_w1g_history_is_published_pinned_and_matches_independent_oracle() {
 }
 
 #[tokio::test]
+async fn durable_reader_selects_each_head_inline_without_the_mutation_lock() {
+    let (plan, schemas) = plans();
+    let root = new_dir("inline-serving-root");
+    let store = local_store(&root);
+    let runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    let group_id = PublicationGroupId(scope().stream);
+    let view_id = ViewId(scope().stream);
+    let reader = runtime.reader_for_view(group_id, view_id).unwrap();
+    let runtime = tokio::sync::Mutex::new(runtime);
+    runtime
+        .lock()
+        .await
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let initial = reader.pin_latest().await.unwrap();
+    assert_eq!(initial.publication().upper, Epoch(0));
+    assert!(initial.read().await.unwrap().rows.is_empty());
+    let initial_revision = initial.selected_root_revision();
+
+    let cuts = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(first_token) = runtime
+        .lock()
+        .await
+        .accept(cuts[0].input.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("first fixture input unexpectedly rejected")
+    };
+    runtime
+        .lock()
+        .await
+        .wait_for_publication(first_token)
+        .await
+        .unwrap();
+    let first = reader.pin_latest().await.unwrap();
+    assert_eq!(first.publication().upper, Epoch(1));
+    assert!(first.selected_root_revision() > initial_revision);
+    assert_eq!(
+        observed(&first.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+
+    let AcceptResult::Accepted(second_token) = runtime
+        .lock()
+        .await
+        .accept(cuts[1].input.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("second fixture input unexpectedly rejected")
+    };
+    runtime
+        .lock()
+        .await
+        .wait_for_publication(second_token)
+        .await
+        .unwrap();
+    let mutation_guard = runtime.lock().await;
+    let latest = reader.pin_latest().await.unwrap();
+    assert_eq!(latest.publication().upper, Epoch(2));
+    assert!(latest.selected_root_revision() > first.selected_root_revision());
+    assert_eq!(
+        observed(&latest.read().await.unwrap()),
+        expected(&cuts[1].customers, &cuts[1].orders)
+    );
+    assert_eq!(
+        observed(&first.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+    let pinned_cut = reader.pin_cut(Epoch(1)).await.unwrap();
+    assert_eq!(pinned_cut.publication().upper, Epoch(1));
+    assert_eq!(
+        observed(&pinned_cut.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+    drop(mutation_guard);
+    drop(latest);
+    drop(pinned_cut);
+    drop(first);
+    drop(initial);
+    drop(runtime);
+    let (durable_limits, _) = runtime_limits();
+    let next_owner = DurableAdmission::open(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+    )
+    .await
+    .unwrap();
+    drop(next_owner);
+    assert!(matches!(
+        reader.pin_latest().await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Fenced)
+    ));
+    drop(reader);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     let (plan, schemas) = plans();
     let root = new_dir("durable-quarantine-sibling");
@@ -1045,6 +1149,14 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
         )
         .is_empty()
     );
+    let quarantined_reader = recovered
+        .reader_for_view(bad_group, ViewId(bad_group.0))
+        .unwrap();
+    let quarantined_latest = quarantined_reader.pin_latest().await.unwrap();
+    assert_eq!(quarantined_latest.publication().upper, Epoch(0));
+    assert!(observed(&quarantined_latest.read().await.unwrap()).is_empty());
+    drop(quarantined_latest);
+    drop(quarantined_reader);
     assert_eq!(
         observed(
             &recovered
