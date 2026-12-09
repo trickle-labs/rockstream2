@@ -761,7 +761,13 @@ async fn write_token_is_versioned_roundtrippable_and_receipt_checked() {
     drop(runtime);
 
     let mut runtime = open_runtime(store, 2, &plan, schemas).await;
-    runtime.validate_write_token(decoded).unwrap();
+    let reconnected_token = WriteToken::from_hex(&encoded).unwrap();
+    assert_eq!(reconnected_token, decoded);
+    let pinned = runtime
+        .wait_for_publication(reconnected_token)
+        .await
+        .unwrap();
+    drop(pinned);
 
     let mut tampered = encoded.clone();
     let replacement = if tampered.as_bytes()[250] == b'0' {
