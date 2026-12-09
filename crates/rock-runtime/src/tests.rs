@@ -6136,6 +6136,18 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
     let after_no_work_vm_peak_kib = parse_profile_field(&after_no_work_profile, "vm_peak_kib");
     let after_no_work_headroom_bytes =
         address_space_limit_bytes.saturating_sub(after_no_work_vm_peak_kib * 1024);
+    let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
+    let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
+    let negative_headroom_bytes =
+        address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
+    let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    eprintln!(
+        "P2.5 hot-key constrained phase profiles: RLIMIT_AS_bytes={address_space_limit_bytes} seed={constrained_seed_profile} seed_headroom_bytes={} before_fanout={no_work_profile} before_fanout_headroom_bytes={no_work_headroom_bytes} after_no_work={after_no_work_profile} after_no_work_headroom_bytes={after_no_work_headroom_bytes} final_fanout={constrained_profile} final_fanout_headroom_bytes={headroom_bytes} negative_control={negative_profile} negative_control_headroom_bytes={negative_headroom_bytes} negative_control_bytes={negative_control_bytes}",
+        address_space_limit_bytes.saturating_sub(constrained_seed_vm_peak_kib * 1024)
+    );
     assert!(
         no_work_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
         "open+seed control consumed its reserve: profile={no_work_profile} limit={address_space_limit_bytes}"
@@ -6148,11 +6160,6 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
         "constrained hot-key fanout consumed its reserve: profile={constrained_profile} limit={address_space_limit_bytes}"
     );
-    let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
-    let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
     const MIN_NEGATIVE_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_NEGATIVE_CONTROL_BYTES: u64 = 256 * 1024 * 1024;
     const NEGATIVE_CONTROL_HEADROOM_BYTES: u64 = 126 * 1024 * 1024;
