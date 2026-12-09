@@ -5186,12 +5186,16 @@ fn slatedb_file_bytes(root: &FsPath) -> (usize, u64) {
     while let Some(path) = pending.pop() {
         for entry in std::fs::read_dir(path).unwrap() {
             let entry = entry.unwrap();
-            let kind = entry.file_type().unwrap();
-            if kind.is_dir() {
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("failed to inspect {}: {error}", entry.path().display()),
+            };
+            if metadata.is_dir() {
                 pending.push(entry.path());
-            } else if kind.is_file() {
+            } else if metadata.is_file() {
                 files += 1;
-                bytes = bytes.checked_add(entry.metadata().unwrap().len()).unwrap();
+                bytes = bytes.checked_add(metadata.len()).unwrap();
             }
         }
     }
