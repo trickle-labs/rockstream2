@@ -107,6 +107,7 @@ jobs:
         fast_script = (ROOT / 'scripts/check-fast.sh').read_text(encoding='utf-8')
         self.assertIn('cargo test --workspace --locked -- --skip p25_', fast_script)
         self.assertIn('cargo test -p rock-runtime --locked p25_ -- --test-threads=1', fast_script)
+        self.assertIn('cargo test --workspace --locked --offline -- --skip p25_', fast_script)
 
 
 if __name__ == '__main__':

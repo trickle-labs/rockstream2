@@ -55,7 +55,7 @@ case "${1-all}" in
         postgres
         ;;
     semantic)
-        run cargo test --workspace --locked --offline
+        run cargo test --workspace --locked --offline -- --skip p25_
         run python3 scripts/check-cross-term.py
         ;;
     workspace)
