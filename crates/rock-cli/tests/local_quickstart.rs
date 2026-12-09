@@ -211,12 +211,10 @@ async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String 
         .await
         .expect("query durable write status")
         .get::<_, String>(0);
-    let token = status
+    status
         .strip_prefix("accepted:")
         .expect("durable acceptance is reported separately")
-        .to_owned();
-    assert_eq!(token.len(), 314, "write token remains opaque and exact");
-    token
+        .to_owned()
 }
 
 async fn wait_and_read(

@@ -37,7 +37,7 @@ For coding agents, [AGENTS.md](AGENTS.md) is the mandatory entry point. It requi
 | [Requirements](docs/planning/requirements.md) | Product thesis, guarantees, target workloads, and honest profile SLOs |
 | [Implementation plan](docs/planning/implementation-plan.md) | The single roadmap: gate ladder, work IDs, exit evidence, and stop/pivot signals (`G0 → G1 → G2 → G3a`, independent IVM capabilities, and profile-based `G6-S`/`G6-D`) |
 | [Implementation start](docs/planning/implementation-start.md) | Two-track G0 kill-switch probes, canonical `W1-G` golden workload, and initial issue seeds |
-| [Local W1-G quickstart](docs/quickstart-local.md) | Runnable single-process PostgreSQL-wire profile, supported SQL envelope, explicit resource bounds, and clean restart steps |
+| [Local W1-G quickstart](docs/quickstart-local.md) | Runnable single-process PostgreSQL-wire profile, supported SQL envelope, explicit resource bounds, and stop/restart recovery steps |
 | [Decision records](docs/adr/README.md) | Architectural commitments, alternatives, and decision gates (`ADR 0001`–`0014`) |
 | [Current-system audit](docs/research/current-system-audit.md) | Evidence-based comparison with Rockstream v1 |
 | [Implementation experience report](docs/research/implementation-experience-report.md) | Lessons from Rockstream v1's delivery history, verification, and CI |
