@@ -3794,9 +3794,6 @@ async fn sigkill_child() {
     }
     let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
     let store = boundaries.store.clone();
-    let block_root_put = boundaries.block_root_put.clone();
-    let block_slate_write = boundaries.block_slate_write.clone();
-    let skip_root_puts = boundaries.skip_root_puts.clone();
     let mut runtime = open_runtime(store, 1, &plan, schemas.clone()).await;
     runtime
         .register_generation(CLIENT, GENERATION)
