@@ -892,6 +892,110 @@ async fn full_w1g_history_is_published_pinned_and_matches_independent_oracle() {
 }
 
 #[tokio::test]
+async fn durable_reader_selects_each_head_inline_without_the_mutation_lock() {
+    let (plan, schemas) = plans();
+    let root = new_dir("inline-serving-root");
+    let store = local_store(&root);
+    let runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    let group_id = PublicationGroupId(scope().stream);
+    let view_id = ViewId(scope().stream);
+    let reader = runtime.reader_for_view(group_id, view_id).unwrap();
+    let runtime = tokio::sync::Mutex::new(runtime);
+    runtime
+        .lock()
+        .await
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let initial = reader.pin_latest().await.unwrap();
+    assert_eq!(initial.publication().upper, Epoch(0));
+    assert!(initial.read().await.unwrap().rows.is_empty());
+    let initial_revision = initial.selected_root_revision();
+
+    let cuts = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(first_token) = runtime
+        .lock()
+        .await
+        .accept(cuts[0].input.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("first fixture input unexpectedly rejected")
+    };
+    runtime
+        .lock()
+        .await
+        .wait_for_publication(first_token)
+        .await
+        .unwrap();
+    let first = reader.pin_latest().await.unwrap();
+    assert_eq!(first.publication().upper, Epoch(1));
+    assert!(first.selected_root_revision() > initial_revision);
+    assert_eq!(
+        observed(&first.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+
+    let AcceptResult::Accepted(second_token) = runtime
+        .lock()
+        .await
+        .accept(cuts[1].input.clone())
+        .await
+        .unwrap()
+    else {
+        panic!("second fixture input unexpectedly rejected")
+    };
+    runtime
+        .lock()
+        .await
+        .wait_for_publication(second_token)
+        .await
+        .unwrap();
+    let mutation_guard = runtime.lock().await;
+    let latest = reader.pin_latest().await.unwrap();
+    assert_eq!(latest.publication().upper, Epoch(2));
+    assert!(latest.selected_root_revision() > first.selected_root_revision());
+    assert_eq!(
+        observed(&latest.read().await.unwrap()),
+        expected(&cuts[1].customers, &cuts[1].orders)
+    );
+    assert_eq!(
+        observed(&first.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+    let pinned_cut = reader.pin_cut(Epoch(1)).await.unwrap();
+    assert_eq!(pinned_cut.publication().upper, Epoch(1));
+    assert_eq!(
+        observed(&pinned_cut.read().await.unwrap()),
+        expected(&cuts[0].customers, &cuts[0].orders)
+    );
+    drop(mutation_guard);
+    drop(latest);
+    drop(pinned_cut);
+    drop(first);
+    drop(initial);
+    drop(runtime);
+    let (durable_limits, _) = runtime_limits();
+    let next_owner = DurableAdmission::open(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(2),
+        durable_limits,
+    )
+    .await
+    .unwrap();
+    drop(next_owner);
+    assert!(matches!(
+        reader.pin_latest().await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Fenced)
+    ));
+    drop(reader);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     let (plan, schemas) = plans();
     let root = new_dir("durable-quarantine-sibling");
@@ -1045,6 +1149,14 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
         )
         .is_empty()
     );
+    let quarantined_reader = recovered
+        .reader_for_view(bad_group, ViewId(bad_group.0))
+        .unwrap();
+    let quarantined_latest = quarantined_reader.pin_latest().await.unwrap();
+    assert_eq!(quarantined_latest.publication().upper, Epoch(0));
+    assert!(observed(&quarantined_latest.read().await.unwrap()).is_empty());
+    drop(quarantined_latest);
+    drop(quarantined_reader);
     assert_eq!(
         observed(
             &recovered
@@ -1656,6 +1768,9 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
         .wait_for_view_publication(sibling_group, sibling_view, second_token)
         .await
         .unwrap();
+    let retired_reader = restarted
+        .reader_for_view(sibling_group, sibling_view)
+        .unwrap();
     assert_eq!(
         observed(&sibling.read().await.unwrap()),
         expected(&second_cut.customers, &second_cut.orders)
@@ -1677,6 +1792,10 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
         .unwrap();
     assert!(matches!(
         restarted.pin_view_cut(sibling_group, sibling_view_2, Epoch(2)),
+        Err(RuntimeError::ViewDropped)
+    ));
+    assert!(matches!(
+        retired_reader.pin_latest().await,
         Err(RuntimeError::ViewDropped)
     ));
     drop(sibling);
@@ -1775,6 +1894,9 @@ async fn coupled_member_failure_keeps_nonempty_group_cut_and_sibling_recovers() 
 
     let cuts = fixture(fence(1), &schemas);
     let first = &cuts[0];
+    let quarantined_reader = runtime
+        .reader_for_view(COUPLED_QUARANTINE_GROUP, COUPLED_BAD_VIEW)
+        .unwrap();
     let AcceptResult::Accepted(first_token) = runtime.accept(first.input.clone()).await.unwrap()
     else {
         panic!("accepted W1-G input was rejected")
@@ -1888,6 +2010,18 @@ async fn coupled_member_failure_keeps_nonempty_group_cut_and_sibling_recovers() 
             ..
         })
     ));
+    assert_eq!(
+        observed(
+            &quarantined_reader
+                .pin_latest()
+                .await
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&first.customers, &first.orders)
+    );
 
     assert_eq!(
         observed_counts(
@@ -4422,6 +4556,7 @@ async fn sigkill_child() {
 #[derive(Clone, Copy, Debug)]
 struct LinuxMemoryProfile {
     vm_peak_kib: u64,
+    vm_size_kib: u64,
     threads: u64,
     vm_hwm_kib: u64,
     rss_anon_kib: u64,
@@ -4449,6 +4584,7 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
     let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
     LinuxMemoryProfile {
         vm_peak_kib: linux_kib(&status, "VmPeak"),
+        vm_size_kib: linux_kib(&status, "VmSize"),
         threads: linux_kib(&status, "Threads"),
         vm_hwm_kib: linux_kib(&status, "VmHWM"),
         rss_anon_kib: linux_kib(&status, "RssAnon"),
@@ -4467,8 +4603,9 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
 #[cfg(target_os = "linux")]
 fn profile_fields(profile: LinuxMemoryProfile) -> String {
     format!(
-        "vm_peak_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
+        "vm_peak_kib={} vm_size_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
         profile.vm_peak_kib,
+        profile.vm_size_kib,
         profile.threads,
         profile.vm_hwm_kib,
         profile.rss_anon_kib,
@@ -5087,19 +5224,48 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         );
     }
     if let Ok(limit) = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES") {
+        let limit = limit.parse::<u64>().unwrap();
         let final_profile = profile_fields(linux_memory_profile());
         std::fs::write(root.join("profile-final"), &final_profile).unwrap();
-        const NEGATIVE_CONTROL_BYTES: usize = 32 * 1024 * 1024;
+        let pre_control_vm_peak_bytes = parse_profile_field(&final_profile, "vm_peak_kib")
+            .checked_mul(1024)
+            .unwrap();
+        let pre_control_vm_size_bytes = parse_profile_field(&final_profile, "vm_size_kib")
+            .checked_mul(1024)
+            .unwrap();
+        let pre_control_headroom_bytes = limit.checked_sub(pre_control_vm_peak_bytes).unwrap();
+        const MIN_NEGATIVE_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_NEGATIVE_CONTROL_BYTES: u64 = 256 * 1024 * 1024;
+        const NEGATIVE_CONTROL_HEADROOM_BYTES: u64 = 126 * 1024 * 1024;
+        let target_peak_bytes = pre_control_vm_peak_bytes
+            .checked_add(MIN_NEGATIVE_CONTROL_BYTES)
+            .unwrap()
+            .max(limit.checked_sub(NEGATIVE_CONTROL_HEADROOM_BYTES).unwrap());
+        let negative_control_bytes = target_peak_bytes
+            .checked_sub(pre_control_vm_size_bytes)
+            .unwrap_or_else(|| {
+                panic!("live VmSize already exceeds negative-control target: {final_profile}")
+            });
+        assert!(
+            (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES)
+                .contains(&negative_control_bytes),
+            "hot-key profile is outside the frozen negative-control range: profile={final_profile} limit={limit}"
+        );
+        std::fs::write(
+            root.join("negative-control-bytes"),
+            negative_control_bytes.to_string(),
+        )
+        .unwrap();
         let mut negative_control = Vec::<u8>::new();
         negative_control
-            .try_reserve_exact(NEGATIVE_CONTROL_BYTES)
+            .try_reserve_exact(usize::try_from(negative_control_bytes).unwrap())
             .unwrap();
         std::hint::black_box(&negative_control);
         let negative_profile = profile_fields(linux_memory_profile());
         std::fs::write(root.join("profile-negative-control"), &negative_profile).unwrap();
         eprintln!("P2.5 hot-key final profile: profile={final_profile} RLIMIT_AS_bytes={limit}");
         eprintln!(
-            "P2.5 hot-key negative control: extra_mapping_bytes={NEGATIVE_CONTROL_BYTES} profile={negative_profile} RLIMIT_AS_bytes={limit}"
+            "P2.5 hot-key negative control: extra_mapping_bytes={negative_control_bytes} pre_control_headroom_bytes={pre_control_headroom_bytes} profile={negative_profile} RLIMIT_AS_bytes={limit}"
         );
     }
 }
@@ -5562,7 +5728,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 #[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
-    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 234_496;
+    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_648;
 
     let profile_root = new_dir("p25-hot-key-profile");
     let profiled = run_p25_child(&profile_root, "p25-hot-key-fanout", 2, 0, None);
@@ -5630,9 +5796,44 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "constrained hot-key fanout consumed its reserve: profile={constrained_profile} limit={address_space_limit_bytes}"
     );
     let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
+    let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    const MIN_NEGATIVE_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_NEGATIVE_CONTROL_BYTES: u64 = 256 * 1024 * 1024;
+    const NEGATIVE_CONTROL_HEADROOM_BYTES: u64 = 126 * 1024 * 1024;
+    let constrained_vm_peak_bytes = constrained_vm_peak_kib.checked_mul(1024).unwrap();
+    let constrained_vm_size_bytes = parse_profile_field(&constrained_profile, "vm_size_kib")
+        .checked_mul(1024)
+        .unwrap();
+    let negative_control_target_peak_bytes = constrained_vm_peak_bytes
+        .checked_add(MIN_NEGATIVE_CONTROL_BYTES)
+        .unwrap()
+        .max(
+            address_space_limit_bytes
+                .checked_sub(NEGATIVE_CONTROL_HEADROOM_BYTES)
+                .unwrap(),
+        );
+    let expected_negative_control_bytes = negative_control_target_peak_bytes
+        .checked_sub(constrained_vm_size_bytes)
+        .unwrap();
+    assert!(
+        (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES).contains(&negative_control_bytes)
+    );
+    assert_eq!(negative_control_bytes, expected_negative_control_bytes);
     let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
-    let negative_headroom_bytes =
-        address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
+    let negative_vm_peak_bytes = negative_vm_peak_kib.checked_mul(1024).unwrap();
+    let actual_negative_vm_peak_delta_bytes = negative_vm_peak_bytes
+        .checked_sub(constrained_vm_peak_bytes)
+        .unwrap();
+    assert!(
+        (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES)
+            .contains(&actual_negative_vm_peak_delta_bytes)
+    );
+    let negative_headroom_bytes = address_space_limit_bytes
+        .checked_sub(negative_vm_peak_bytes)
+        .unwrap();
     assert!(
         negative_vm_peak_kib >= constrained_vm_peak_kib + 8 * 1024,
         "negative mapping did not increase VmPeak by 8 MiB: final={constrained_profile} negative={negative_profile}"
@@ -5642,7 +5843,7 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "negative mapping failed to trip the reserve check: profile={negative_profile} limit={address_space_limit_bytes}"
     );
     eprintln!(
-        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} open_seed_headroom_bytes={no_work_headroom_bytes} after_no_work_headroom_bytes={after_no_work_headroom_bytes} remaining_headroom_bytes={headroom_bytes} negative_control_headroom_bytes={negative_headroom_bytes} profile={constrained_profile}"
+        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} open_seed_headroom_bytes={no_work_headroom_bytes} after_no_work_headroom_bytes={after_no_work_headroom_bytes} remaining_headroom_bytes={headroom_bytes} negative_control_bytes={negative_control_bytes} negative_control_headroom_bytes={negative_headroom_bytes} profile={constrained_profile}"
     );
     std::fs::remove_dir_all(root).unwrap();
 }
