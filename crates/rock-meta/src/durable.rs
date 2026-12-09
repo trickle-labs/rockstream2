@@ -21,7 +21,8 @@ const MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING: u16 = 6;
 const MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS: u16 = 7;
 const MANIFEST_FORMAT_WITH_DROPPED_GROUPS: u16 = 8;
 const MANIFEST_FORMAT_WITH_NAMED_CATALOG: u16 = 9;
-const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_NAMED_CATALOG;
+const MANIFEST_FORMAT_WITH_DURABLE_READ_PINS: u16 = 10;
+const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_DURABLE_READ_PINS;
 const CHECKSUM_BYTES: usize = 32;
 const MAX_CATALOG_NAME_BYTES: usize = 63;
 const ROOT_MAGIC: &[u8; 4] = b"RSRT";
@@ -117,6 +118,9 @@ pub struct DurableInputReceipt {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PublicationId(pub [u8; 32]);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ReadPinId(pub [u8; 16]);
 
 /// Stable catalog identity for one atomically published result group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -278,6 +282,7 @@ pub struct DurableLimits {
     pub max_attempts: usize,
     pub max_publication_groups: usize,
     pub max_group_members: usize,
+    pub max_read_pins: usize,
     /// Maximum accepted-input segments retained starting at `failed_epoch` before backfill.
     pub max_quarantine_retained_segments: usize,
 }
@@ -529,6 +534,14 @@ struct Manifest {
     segments: Vec<SegmentRef>,
     publication_groups: BTreeMap<PublicationGroupId, PublicationGroup>,
     catalog: BTreeMap<String, CatalogSchema>,
+    read_pins: BTreeMap<ReadPinId, ReadPinRecord>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadPinRecord {
+    group_id: PublicationGroupId,
+    publication_id: PublicationId,
+    owner_generation: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -680,20 +693,157 @@ impl DurableAdmission {
         else {
             return Ok(None);
         };
-        let Some(plan) = group_publication_descriptor(&manifest, group_id)? else {
-            return Ok(None);
-        };
-        let group = manifest
-            .publication_groups
-            .get(&group_id)
-            .ok_or(DurableError::Corrupt)?;
-        Ok(Some(DurablePublicationGroupSnapshot {
-            revision: manifest.revision,
-            fence: manifest.fence,
-            input_head: manifest.input_head,
-            plan,
-            publications: clone_publications(&group.publications, limits)?,
-        }))
+        durable_group_snapshot(&manifest, group_id, limits)
+    }
+
+    /// Select and protect the latest publication in one metadata-root CAS.
+    pub async fn pin_latest_publication_group(
+        &mut self,
+        group_id: PublicationGroupId,
+        pin_id: ReadPinId,
+    ) -> Result<(DurablePublicationGroupSnapshot, PublicationId), DurableError> {
+        self.ensure_healthy()?;
+        let owner_generation = self.manifest.fence.owner_generation;
+        for _ in 0..self.limits.max_attempts {
+            if self.manifest.fence.owner_generation != owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            if let Some(existing) = self.manifest.read_pins.get(&pin_id) {
+                if existing.group_id != group_id || existing.owner_generation != owner_generation {
+                    return Err(DurableError::Conflict);
+                }
+                let publication_id = existing.publication_id;
+                let snapshot = self
+                    .pinned_group_snapshot(group_id, pin_id, owner_generation, publication_id)
+                    .await?;
+                return Ok((snapshot, publication_id));
+            }
+            if self.manifest.read_pins.len() >= self.limits.max_read_pins {
+                return Err(DurableError::ResourceLimit);
+            }
+            let group = self.group(group_id)?;
+            if matches!(group.status, PublicationGroupStatus::Dropped { .. }) {
+                return Err(DurableError::GroupDropped);
+            }
+            let publication = group
+                .publications
+                .last()
+                .ok_or(DurableError::UnknownPublicationGroup)?;
+            let publication_id = publication.id;
+            let mut next = self.manifest.clone();
+            next.read_pins.insert(
+                pin_id,
+                ReadPinRecord {
+                    group_id,
+                    publication_id,
+                    owner_generation,
+                },
+            );
+            match self.commit_manifest(next).await {
+                Ok(()) => {
+                    let snapshot = self
+                        .pinned_group_snapshot(group_id, pin_id, owner_generation, publication_id)
+                        .await?;
+                    return Ok((snapshot, publication_id));
+                }
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if let Some(existing) = self.manifest.read_pins.get(&pin_id) {
+                        if existing.group_id != group_id
+                            || existing.publication_id != publication_id
+                            || existing.owner_generation != owner_generation
+                        {
+                            return Err(DurableError::Conflict);
+                        }
+                        let snapshot = self
+                            .pinned_group_snapshot(
+                                group_id,
+                                pin_id,
+                                owner_generation,
+                                publication_id,
+                            )
+                            .await?;
+                        return Ok((snapshot, publication_id));
+                    }
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        Err(DurableError::Conflict)
+    }
+
+    async fn pinned_group_snapshot(
+        &mut self,
+        group_id: PublicationGroupId,
+        pin_id: ReadPinId,
+        owner_generation: u64,
+        publication_id: PublicationId,
+    ) -> Result<DurablePublicationGroupSnapshot, DurableError> {
+        let snapshot = durable_group_snapshot(&self.manifest, group_id, self.limits)
+            .and_then(|snapshot| snapshot.ok_or(DurableError::UnknownPublicationGroup))
+            .and_then(|snapshot| {
+                if snapshot
+                    .publications
+                    .iter()
+                    .any(|publication| publication.id == publication_id)
+                {
+                    Ok(snapshot)
+                } else {
+                    Err(DurableError::Corrupt)
+                }
+            });
+        if snapshot.is_err()
+            && self
+                .release_read_pin(pin_id, owner_generation)
+                .await
+                .is_err()
+        {
+            self.poisoned = true;
+            return Err(DurableError::OutcomeUnknown);
+        }
+        snapshot
+    }
+
+    /// Release one read pin. Repeating a release is safe; an old owner cannot
+    /// release a pin after a newer generation has taken over.
+    pub async fn release_read_pin(
+        &mut self,
+        pin_id: ReadPinId,
+        owner_generation: u64,
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        for _ in 0..self.limits.max_attempts {
+            if self.manifest.fence.owner_generation != owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            let Some(pin) = self.manifest.read_pins.get(&pin_id) else {
+                return Ok(());
+            };
+            if pin.owner_generation != owner_generation {
+                return Err(DurableError::Fenced);
+            }
+            let mut next = self.manifest.clone();
+            next.read_pins.remove(&pin_id);
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(()),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if !self.manifest.read_pins.contains_key(&pin_id) {
+                        return Ok(());
+                    }
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        Err(DurableError::Conflict)
     }
 
     pub async fn open(
@@ -941,6 +1091,10 @@ impl DurableAdmission {
 
     pub fn revision(&self) -> u64 {
         self.manifest.revision
+    }
+
+    pub fn read_pin_count(&self) -> usize {
+        self.manifest.read_pins.len()
     }
 
     pub fn fence(&self) -> Fence {
@@ -1856,6 +2010,11 @@ impl DurableAdmission {
             return Ok(());
         }
         let mut next = self.manifest.clone();
+        if fence.owner_generation > self.manifest.fence.owner_generation {
+            // A higher owner generation is installed only after the predecessor drained or died.
+            next.read_pins
+                .retain(|_, pin| pin.owner_generation == fence.owner_generation);
+        }
         next.fence = fence;
         self.persist_metadata(next).await
     }
@@ -2022,6 +2181,44 @@ impl DurableAdmission {
                 digest: recorded.digest,
                 outcome: recorded.outcome,
             }))
+    }
+
+    /// Read a still-retained accepted payload so a caller can reconstruct an
+    /// identical retry without deriving preimages from the already-updated PK index.
+    pub async fn accepted_input_for_identity(
+        &self,
+        identity: InputIdentity,
+    ) -> Result<Option<InputTransaction>, DurableError> {
+        let Some(receipt) = self.lookup_receipt(identity)? else {
+            return Ok(None);
+        };
+        let Outcome::Accepted { position } = receipt.outcome else {
+            return Ok(None);
+        };
+        let Some(reference) = self
+            .manifest
+            .segments
+            .iter()
+            .find(|reference| reference.identity == identity)
+        else {
+            return Ok(None);
+        };
+        if reference.position != position || reference.digest != receipt.digest {
+            return Err(DurableError::Corrupt);
+        }
+        let expected_position =
+            usize::try_from(position.0).map_err(|_| DurableError::ResourceLimit)?;
+        let segment = read_segment_reference(
+            &self.store,
+            &self.root_path,
+            self.scope,
+            self.manifest.fence,
+            self.limits,
+            expected_position,
+            reference,
+        )
+        .await?;
+        Ok(Some(segment.input))
     }
 
     pub async fn accept_with_receipt(
@@ -2406,46 +2603,20 @@ impl DurableAdmission {
             .try_reserve_exact(manifest.segments.len())
             .map_err(|_| LoadError::Invalid(DurableError::ResourceLimit))?;
         for (expected_position, reference) in manifest.segments.iter().enumerate() {
-            if reference.position.0 != expected_position as u64
-                || reference.size > limits.max_segment_bytes
-            {
-                return Err(LoadError::Invalid(DurableError::Corrupt));
-            }
-            let path = Path::from(reference.path.clone());
-            let result = store.get(&path).await.map_err(LoadError::Storage)?;
-            if usize::try_from(result.meta.size).ok() != Some(reference.size) {
-                return Err(LoadError::Invalid(DurableError::Corrupt));
-            }
-            let bytes = result.bytes().await.map_err(LoadError::Storage)?;
-            if bytes.len() != reference.size
-                || checksum(&bytes).map_err(LoadError::Invalid)? != reference.checksum
-            {
-                return Err(LoadError::Invalid(DurableError::Corrupt));
-            }
-            let segment = decode_segment(&bytes, expected_scope, limits.max_segment_bytes)
-                .map_err(LoadError::Invalid)?;
-            if segment.identity != reference.identity
-                || segment.position != reference.position
-                || segment.digest != reference.digest
-                || !fence_at_least(manifest.fence, segment.input.fence)
-                || reference.path
-                    != segment_path(
-                        root_path,
-                        segment.input.fence,
-                        segment.identity,
-                        reference.attempt_revision,
-                        segment.position,
-                        segment.digest,
-                    )
-                    .to_string()
-            {
-                return Err(LoadError::Invalid(DurableError::Corrupt));
-            }
-            let payload = encode_payload(&segment.input, limits.max_segment_bytes)
-                .map_err(LoadError::Invalid)?;
-            if PayloadDigest(Sha256::digest(payload).into()) != segment.digest {
-                return Err(LoadError::Invalid(DurableError::Corrupt));
-            }
+            let segment = read_segment_reference(
+                store,
+                root_path,
+                expected_scope,
+                manifest.fence,
+                limits,
+                expected_position,
+                reference,
+            )
+            .await
+            .map_err(|error| match error {
+                DurableError::Storage(error) => LoadError::Storage(error),
+                error => LoadError::Invalid(error),
+            })?;
             decoded.push(segment);
         }
         if manifest.input_head.0 != manifest.segments.len() as u64 {
@@ -2651,6 +2822,27 @@ fn group_publication_descriptor(
     }))
 }
 
+fn durable_group_snapshot(
+    manifest: &Manifest,
+    group_id: PublicationGroupId,
+    limits: DurableLimits,
+) -> Result<Option<DurablePublicationGroupSnapshot>, DurableError> {
+    let Some(plan) = group_publication_descriptor(manifest, group_id)? else {
+        return Ok(None);
+    };
+    let group = manifest
+        .publication_groups
+        .get(&group_id)
+        .ok_or(DurableError::Corrupt)?;
+    Ok(Some(DurablePublicationGroupSnapshot {
+        revision: manifest.revision,
+        fence: manifest.fence,
+        input_head: manifest.input_head,
+        plan,
+        publications: clone_publications(&group.publications, limits)?,
+    }))
+}
+
 fn clone_publications(
     publications: &[Publication],
     limits: DurableLimits,
@@ -2707,6 +2899,7 @@ fn empty_manifest(scope: Scope, fence: Fence) -> Manifest {
             },
         )]),
         catalog: BTreeMap::new(),
+        read_pins: BTreeMap::new(),
     }
 }
 
@@ -3584,6 +3777,53 @@ struct Segment {
     input: InputTransaction,
 }
 
+async fn read_segment_reference(
+    store: &Arc<dyn ObjectStore>,
+    root_path: &Path,
+    scope: Scope,
+    manifest_fence: Fence,
+    limits: DurableLimits,
+    expected_position: usize,
+    reference: &SegmentRef,
+) -> Result<Segment, DurableError> {
+    if reference.position.0 != expected_position as u64 || reference.size > limits.max_segment_bytes
+    {
+        return Err(DurableError::Corrupt);
+    }
+    let path = Path::from(reference.path.clone());
+    let result = store.get(&path).await.map_err(DurableError::Storage)?;
+    if usize::try_from(result.meta.size).ok() != Some(reference.size) {
+        return Err(DurableError::Corrupt);
+    }
+    let bytes = result.bytes().await.map_err(DurableError::Storage)?;
+    if bytes.len() != reference.size || checksum(&bytes)? != reference.checksum {
+        return Err(DurableError::Corrupt);
+    }
+    let segment = decode_segment(&bytes, scope, limits.max_segment_bytes)?;
+    if segment.identity != reference.identity
+        || segment.position != reference.position
+        || segment.digest != reference.digest
+        || !fence_at_least(manifest_fence, segment.input.fence)
+        || reference.path
+            != segment_path(
+                root_path,
+                segment.input.fence,
+                segment.identity,
+                reference.attempt_revision,
+                segment.position,
+                segment.digest,
+            )
+            .to_string()
+    {
+        return Err(DurableError::Corrupt);
+    }
+    let payload = encode_payload(&segment.input, limits.max_segment_bytes)?;
+    if PayloadDigest(Sha256::digest(payload).into()) != segment.digest {
+        return Err(DurableError::Corrupt);
+    }
+    Ok(segment)
+}
+
 fn validate_limits(limits: DurableLimits) -> Result<(), DurableError> {
     if limits.max_manifest_bytes < 256
         || limits.max_segment_bytes < 256
@@ -3591,6 +3831,7 @@ fn validate_limits(limits: DurableLimits) -> Result<(), DurableError> {
         || limits.max_attempts == 0
         || limits.max_publication_groups == 0
         || limits.max_group_members == 0
+        || limits.max_read_pins == 0
         || limits.max_quarantine_retained_segments == 0
         || limits.max_quarantine_retained_segments > limits.max_input_segments
         || limits.admission.max_outcomes == 0
@@ -4169,6 +4410,24 @@ fn validate_publication_history(
             }
         }
     }
+    if manifest.read_pins.len() > limits.max_read_pins {
+        return Err(DurableError::ResourceLimit);
+    }
+    for pin in manifest.read_pins.values() {
+        if pin.owner_generation != manifest.fence.owner_generation
+            || !manifest
+                .publication_groups
+                .get(&pin.group_id)
+                .is_some_and(|group| {
+                    group
+                        .publications
+                        .iter()
+                        .any(|publication| publication.id == pin.publication_id)
+                })
+        {
+            return Err(DurableError::Corrupt);
+        }
+    }
     validate_catalog_manifest(manifest, limits)?;
     Ok(())
 }
@@ -4595,6 +4854,7 @@ fn encode_manifest_with_version(
             | MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS
             | MANIFEST_FORMAT_WITH_DROPPED_GROUPS
             | MANIFEST_FORMAT_WITH_NAMED_CATALOG
+            | MANIFEST_FORMAT_WITH_DURABLE_READ_PINS
     ) {
         return Err(DurableError::Corrupt);
     }
@@ -4745,6 +5005,22 @@ fn encode_manifest_with_version(
     if format_version >= MANIFEST_FORMAT_WITH_NAMED_CATALOG {
         encode_catalog(&mut encoder, &manifest.catalog)?;
     }
+    if format_version >= MANIFEST_FORMAT_WITH_DURABLE_READ_PINS {
+        if manifest.read_pins.len() > u32::MAX as usize {
+            return Err(DurableError::ResourceLimit);
+        }
+        encoder.u32(
+            u32::try_from(manifest.read_pins.len()).map_err(|_| DurableError::ResourceLimit)?,
+        )?;
+        for (id, pin) in &manifest.read_pins {
+            encoder.raw(&id.0)?;
+            encoder.raw(&pin.group_id.0)?;
+            encoder.raw(&pin.publication_id.0)?;
+            encoder.u64(pin.owner_generation)?;
+        }
+    } else if !manifest.read_pins.is_empty() {
+        return Err(DurableError::Corrupt);
+    }
     encoder.sealed()
 }
 
@@ -4868,6 +5144,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS,
             MANIFEST_FORMAT_WITH_DROPPED_GROUPS,
             MANIFEST_FORMAT_WITH_NAMED_CATALOG,
+            MANIFEST_FORMAT_WITH_DURABLE_READ_PINS,
         ],
     )?;
     let manifest_format = decoder.format_version;
@@ -5193,6 +5470,48 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
     } else {
         BTreeMap::new()
     };
+    let mut read_pins = BTreeMap::new();
+    if manifest_format >= MANIFEST_FORMAT_WITH_DURABLE_READ_PINS {
+        let count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+        if count > limits.max_read_pins {
+            return Err(DurableError::ResourceLimit);
+        }
+        for _ in 0..count {
+            let id = ReadPinId(
+                decoder
+                    .raw(16)?
+                    .try_into()
+                    .map_err(|_| DurableError::Corrupt)?,
+            );
+            let group_id = PublicationGroupId(
+                decoder
+                    .raw(16)?
+                    .try_into()
+                    .map_err(|_| DurableError::Corrupt)?,
+            );
+            let publication_id = PublicationId(
+                decoder
+                    .raw(32)?
+                    .try_into()
+                    .map_err(|_| DurableError::Corrupt)?,
+            );
+            let owner_generation = decoder.u64()?;
+            if owner_generation == 0
+                || read_pins
+                    .insert(
+                        id,
+                        ReadPinRecord {
+                            group_id,
+                            publication_id,
+                            owner_generation,
+                        },
+                    )
+                    .is_some()
+            {
+                return Err(DurableError::Corrupt);
+            }
+        }
+    }
     decoder.finish()?;
     let mut manifest = Manifest {
         scope,
@@ -5204,6 +5523,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
         segments,
         publication_groups,
         catalog,
+        read_pins,
     };
     if manifest_format < MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
         release_expired_group_floors(&mut manifest);
@@ -6265,6 +6585,7 @@ mod codec_tests {
             max_attempts: 4,
             max_publication_groups: 4,
             max_group_members: 8,
+            max_read_pins: 16,
             max_quarantine_retained_segments: 3,
         }
     }
@@ -8537,6 +8858,13 @@ mod codec_tests {
             state.accept(accepted.clone()).await.unwrap(),
             Outcome::Accepted { position: Epoch(0) }
         );
+        assert_eq!(
+            state
+                .accepted_input_for_identity(accepted.identity)
+                .await
+                .unwrap(),
+            Some(accepted.clone())
+        );
 
         let mut rejected = input(crate::PkChange::new(
             PrimaryKey::new(RelationId(7), row(1, 99)),
@@ -8572,6 +8900,13 @@ mod codec_tests {
         assert_eq!(recovered.input_head(), Epoch(1));
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].position, Epoch(0));
+        assert_eq!(
+            recovered
+                .accepted_input_for_identity(accepted.identity)
+                .await
+                .unwrap(),
+            Some(accepted.clone())
+        );
         assert_eq!(replay[0].input.changes[0].after, Some(row(2, 123)));
         assert_eq!(
             recovered.image(&replay[0].input.changes[0].key),

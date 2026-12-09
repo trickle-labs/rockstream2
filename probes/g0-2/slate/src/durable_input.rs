@@ -60,6 +60,7 @@ fn limits() -> DurableLimits {
         max_attempts: 4,
         max_publication_groups: 8,
         max_group_members: 8,
+        max_read_pins: 8,
         max_quarantine_retained_segments: 8,
     }
 }
