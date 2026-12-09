@@ -1,6 +1,6 @@
 # ADR 0001: one semantic kernel for incremental SQL
 
-**Status:** Proposed. **Date:** 2026-11-25. **Owners:** compiler/algebra and verification roles.
+**Status:** Working semantic foundation; the [declared G1 envelope was accepted](../../VERIFICATION.md#g1-maintainer-acceptance-and-baseline) on 2026-12-05. This is not blanket acceptance or qualification of all future semantic capabilities. **Date:** 2026-11-25. **Owners:** compiler/algebra and verification roles.
 
 ## Context
 
