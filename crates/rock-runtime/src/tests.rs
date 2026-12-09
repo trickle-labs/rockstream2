@@ -4525,7 +4525,11 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 constrained cancellation requires Linux");
     }
-    if mode == "p25-recover" || mode == "p25-cancel-recover" || mode == "p25-recover-open-control" {
+    if mode == "p25-recover"
+        || mode == "p25-cancel-recover"
+        || mode == "p25-recover-diagnostic"
+        || mode == "p25-recover-open-control"
+    {
         #[cfg(target_os = "linux")]
         {
             let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
@@ -4542,6 +4546,7 @@ async fn sigkill_child() {
                 epoch_index,
                 mode != "p25-cancel-recover",
                 mode != "p25-recover-open-control",
+                mode == "p25-recover-diagnostic" || mode == "p25-recover-open-control",
             )
             .await;
             return;
@@ -5643,8 +5648,10 @@ async fn p25_recover_child(
     epoch_index: usize,
     has_background: bool,
     retry_token: bool,
+    profile_phases: bool,
 ) {
-    let mut phase_profiles = vec![("entry".to_owned(), linux_memory_profile())];
+    let mut phase_profiles =
+        profile_phases.then(|| vec![("entry".to_owned(), linux_memory_profile())]);
     let (durable_limits, limits) = runtime_limits();
     let (plan, schemas) = plans();
     let mut runtime = DurableJoinCount::open(
@@ -5659,7 +5666,9 @@ async fn p25_recover_child(
     )
     .await
     .unwrap();
-    phase_profiles.push(("opened".to_owned(), linux_memory_profile()));
+    if let Some(profiles) = &mut phase_profiles {
+        profiles.push(("opened".to_owned(), linux_memory_profile()));
+    }
     let expected_upper =
         u64::try_from(epoch_index + 1 + if has_background { 1 } else { 0 }).unwrap();
     assert_eq!(runtime.status().accepted_upper, Epoch(expected_upper));
@@ -5677,7 +5686,9 @@ async fn p25_recover_child(
             format!("{token:?}"),
             std::fs::read_to_string(root.join("accepted-token")).unwrap()
         );
-        phase_profiles.push(("after-retry".to_owned(), linux_memory_profile()));
+        if let Some(profiles) = &mut phase_profiles {
+            profiles.push(("after-retry".to_owned(), linux_memory_profile()));
+        }
     }
 
     let (_, background_customers, background_orders) = unrelated_populated_groups(
@@ -5705,7 +5716,9 @@ async fn p25_recover_child(
         expected_cuts.len(),
         usize::try_from(expected_upper + 1).unwrap()
     );
-    phase_profiles.push(("after-expected-cuts".to_owned(), linux_memory_profile()));
+    if let Some(profiles) = &mut phase_profiles {
+        profiles.push(("after-expected-cuts".to_owned(), linux_memory_profile()));
+    }
     for (upper, expected_result) in expected_cuts.iter().enumerate() {
         assert_eq!(
             observed(
@@ -5719,18 +5732,23 @@ async fn p25_recover_child(
             *expected_result,
             "constrained recovery cut {upper}"
         );
-        phase_profiles.push((format!("cut-{upper}"), linux_memory_profile()));
+        if let Some(profiles) = &mut phase_profiles {
+            profiles.push((format!("cut-{upper}"), linux_memory_profile()));
+        }
     }
     drop(runtime);
-    phase_profiles.push(("exit".to_owned(), linux_memory_profile()));
-    for (phase, sample) in &phase_profiles {
-        std::fs::write(
-            root.join(format!("recovery-phase-{phase}")),
-            profile_fields(*sample),
-        )
-        .unwrap();
+    let exit_profile = linux_memory_profile();
+    if let Some(mut profiles) = phase_profiles {
+        profiles.push(("exit".to_owned(), exit_profile));
+        for (phase, sample) in &profiles {
+            std::fs::write(
+                root.join(format!("recovery-phase-{phase}")),
+                profile_fields(*sample),
+            )
+            .unwrap();
+        }
     }
-    let profile = profile_fields(phase_profiles.last().unwrap().1);
+    let profile = profile_fields(exit_profile);
     std::fs::write(root.join("recovery-profile"), &profile).unwrap();
     eprintln!(
         "P2.5 constrained recovery: owner_generation={owner_generation} accepted_upper={expected_upper} retry_token={retry_token} exact_cuts={} profile={profile}",
@@ -5746,13 +5764,16 @@ fn run_p25_recovery_child(
     address_space_limit_bytes: u64,
     has_background: bool,
     retry_token: bool,
+    profile_phases: bool,
 ) -> String {
     let child = run_p25_child(
         root,
         if !has_background {
             "p25-cancel-recover"
-        } else if retry_token {
+        } else if !profile_phases {
             "p25-recover"
+        } else if retry_token {
+            "p25-recover-diagnostic"
         } else {
             "p25-recover-open-control"
         },
@@ -5984,8 +6005,15 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         "P2.5 constrained overload: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={overload_headroom_bytes} profile={overload_profile}"
     );
 
-    let recovery_profile =
-        run_p25_recovery_child(&overload_root, 3, 1, address_space_limit_bytes, true, true);
+    let recovery_profile = run_p25_recovery_child(
+        &overload_root,
+        3,
+        1,
+        address_space_limit_bytes,
+        true,
+        true,
+        true,
+    );
 
     let control_root = new_dir("p25-overload-open-control");
     let control_background = p25_seed_root(&control_root, 8).await;
@@ -5996,8 +6024,15 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         "open-only control setup failed: {}",
         String::from_utf8_lossy(&control_overload.stderr)
     );
-    let control_profile =
-        run_p25_recovery_child(&control_root, 3, 1, address_space_limit_bytes, true, false);
+    let control_profile = run_p25_recovery_child(
+        &control_root,
+        3,
+        1,
+        address_space_limit_bytes,
+        true,
+        false,
+        true,
+    );
     report_p25_recovery_comparison(&overload_root, &control_root);
     assert_p25_recovery_reserve(
         &recovery_profile,
@@ -6030,6 +6065,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             allocator_address_space_limit_bytes,
             true,
             true,
+            false,
         );
         assert_p25_recovery_reserve(
             &recovered_profile,
@@ -6218,7 +6254,7 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
         "P2.5 cancellation envelope: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={cancel_headroom_bytes} profile={cancel_profile}"
     );
     let recovery_profile =
-        run_p25_recovery_child(&root, 2, 1, address_space_limit_bytes, false, true);
+        run_p25_recovery_child(&root, 2, 1, address_space_limit_bytes, false, true, false);
     assert_p25_recovery_reserve(
         &recovery_profile,
         address_space_limit_bytes,
