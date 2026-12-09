@@ -4244,6 +4244,18 @@ mod tests {
                     .unwrap();
             }
             client.simple_query("COMMIT").await.unwrap();
+            let error = tokio::time::timeout(
+                Duration::from_millis(500),
+                client.simple_query("SELECT * FROM analytics.order_counts"),
+            )
+            .await
+            .expect("read-your-writes fails promptly on the quarantined dependency")
+            .unwrap_err();
+            let error = error
+                .as_db_error()
+                .expect("read-your-writes quarantine is a PostgreSQL error");
+            assert_eq!(error.code().code(), "55000");
+            assert!(error.message().contains("RS_VIEW_QUARANTINED"));
             let status = client
                 .query_one(&status_stmt, &[])
                 .await
@@ -4269,18 +4281,6 @@ mod tests {
             assert!(error.message().contains("published_upper=Epoch(1)"));
             assert!(error.message().contains("failed_epoch: Epoch(1)"));
             assert!(error.message().contains("code: ResourceLimit"));
-            let error = tokio::time::timeout(
-                Duration::from_millis(500),
-                client.simple_query("SELECT * FROM analytics.order_counts"),
-            )
-            .await
-            .expect("read-your-writes fails promptly on the quarantined dependency")
-            .unwrap_err();
-            let error = error
-                .as_db_error()
-                .expect("read-your-writes quarantine is a PostgreSQL error");
-            assert_eq!(error.code().code(), "55000");
-            assert!(error.message().contains("RS_VIEW_QUARANTINED"));
             client
                 .simple_query("SET rockstream.read_policy = 'latest_committed'")
                 .await
