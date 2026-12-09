@@ -5006,12 +5006,34 @@ fn parse_profile_field(profile: &str, key: &str) -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+const P25_ALLOCATOR_PROFILE_LIMIT_BYTES: u64 = 805_306_368;
+
+#[cfg(target_os = "linux")]
 fn run_p25_child(
     root: &FsPath,
     mode: &str,
     owner_generation: u64,
     epoch_index: usize,
     address_space_limit_bytes: Option<u64>,
+) -> std::process::Output {
+    run_p25_child_with_arena_max(
+        root,
+        mode,
+        owner_generation,
+        epoch_index,
+        address_space_limit_bytes,
+        None,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_p25_child_with_arena_max(
+    root: &FsPath,
+    mode: &str,
+    owner_generation: u64,
+    epoch_index: usize,
+    address_space_limit_bytes: Option<u64>,
+    malloc_arena_max: Option<&str>,
 ) -> std::process::Output {
     let executable = std::env::current_exe().unwrap();
     let mut command;
@@ -5027,6 +5049,9 @@ fn run_p25_child(
         );
     } else {
         command = Command::new(executable);
+    }
+    if let Some(max) = malloc_arena_max {
+        command.env("MALLOC_ARENA_MAX", max);
     }
     command
         .arg("--exact")
@@ -5046,6 +5071,7 @@ fn p25_allocator_fault(
     owner_generation: u64,
     epoch_index: usize,
     address_space_limit_bytes: u64,
+    malloc_arena_max: Option<&str>,
 ) {
     for marker in [
         "ready",
@@ -5058,12 +5084,13 @@ fn p25_allocator_fault(
             std::fs::remove_file(marker).unwrap();
         }
     }
-    let child = run_p25_child(
+    let child = run_p25_child_with_arena_max(
         root,
         "p25-allocator-write",
         owner_generation,
         epoch_index,
         Some(address_space_limit_bytes),
+        malloc_arena_max,
     );
     let boundary = std::fs::read_to_string(root.join("ready")).unwrap();
     assert!(
@@ -5742,6 +5769,116 @@ fn run_p25_recovery_child(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn p25_allocator_arena_limit_comparison_preserves_profile() {
+    const RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    let address_space_limit_bytes = P25_ALLOCATOR_PROFILE_LIMIT_BYTES;
+
+    assert!(
+        std::env::var_os("MALLOC_ARENA_MAX").is_none(),
+        "the parent process must use the default allocator profile"
+    );
+    let libc = Command::new("getconf")
+        .arg("GNU_LIBC_VERSION")
+        .output()
+        .unwrap();
+    assert!(
+        libc.status.success(),
+        "could not confirm GNU libc: {}",
+        String::from_utf8_lossy(&libc.stderr)
+    );
+    let libc_version = String::from_utf8_lossy(&libc.stdout).trim().to_owned();
+    assert!(
+        libc_version.starts_with("glibc "),
+        "MALLOC_ARENA_MAX experiment requires GNU libc, found {libc_version:?}"
+    );
+
+    let default_root = new_dir("p25-arena-default");
+    let default_background = p25_seed_root(&default_root, 8).await;
+    p25_allocator_fault(&default_root, 2, 1, address_space_limit_bytes, None);
+    let default_recovery = run_p25_child_with_arena_max(
+        &default_root,
+        "p25-recover",
+        3,
+        1,
+        Some(address_space_limit_bytes),
+        None,
+    );
+    assert!(
+        default_recovery.status.success(),
+        "default allocator recovery failed: {}",
+        String::from_utf8_lossy(&default_recovery.stderr)
+    );
+    let default_profile = std::fs::read_to_string(default_root.join("recovery-profile")).unwrap();
+
+    let limited_root = new_dir("p25-arena-limited");
+    let limited_background = p25_seed_root(&limited_root, 8).await;
+    assert_eq!(default_background, limited_background);
+    p25_allocator_fault(&limited_root, 2, 1, address_space_limit_bytes, Some("1"));
+    let limited_recovery = run_p25_child_with_arena_max(
+        &limited_root,
+        "p25-recover",
+        3,
+        1,
+        Some(address_space_limit_bytes),
+        Some("1"),
+    );
+    assert!(
+        limited_recovery.status.success(),
+        "single-arena allocator recovery failed: {}",
+        String::from_utf8_lossy(&limited_recovery.stderr)
+    );
+    let limited_profile = std::fs::read_to_string(limited_root.join("recovery-profile")).unwrap();
+
+    let peak = |profile: &str| parse_profile_field(profile, "vm_peak_kib");
+    let headroom = |profile: &str| {
+        address_space_limit_bytes.saturating_sub(peak(profile).saturating_mul(1024))
+    };
+    let anonymous_prot_none_maps = |profile: &str| {
+        profile
+            .split_whitespace()
+            .find_map(|field| field.strip_prefix("large_mappings="))
+            .unwrap_or_default()
+            .split('|')
+            .filter(|mapping| mapping.ends_with(":---p:anonymous"))
+            .count()
+    };
+    let default_threads = parse_profile_field(&default_profile, "threads");
+    let limited_threads = parse_profile_field(&limited_profile, "threads");
+    let default_maps = anonymous_prot_none_maps(&default_profile);
+    let limited_maps = anonymous_prot_none_maps(&limited_profile);
+    let default_headroom = headroom(&default_profile);
+    let limited_headroom = headroom(&limited_profile);
+
+    eprintln!(
+        "P2.5 allocator arena comparison: glibc={libc_version} RLIMIT_AS_bytes={address_space_limit_bytes} reserve_bytes={RESERVE_BYTES} default_headroom_bytes={default_headroom} default_anon_prot_none_maps={default_maps} default_profile={default_profile} single_arena_headroom_bytes={limited_headroom} single_arena_anon_prot_none_maps={limited_maps} single_arena_profile={limited_profile}"
+    );
+    assert!(
+        default_headroom < RESERVE_BYTES,
+        "the default arm no longer reproduces its peak-reserve failure"
+    );
+    assert_eq!(
+        default_threads, limited_threads,
+        "the allocator treatment changed the thread profile"
+    );
+    assert!(
+        limited_headroom >= RESERVE_BYTES,
+        "MALLOC_ARENA_MAX=1 did not preserve the frozen peak reserve"
+    );
+    assert!(
+        default_maps > limited_maps,
+        "MALLOC_ARENA_MAX=1 did not reduce large anonymous PROT_NONE maps"
+    );
+    assert!(
+        peak(&default_profile) >= peak(&limited_profile).saturating_add(64 * 1024),
+        "MALLOC_ARENA_MAX=1 did not reduce VmPeak by one 64 MiB region"
+    );
+
+    std::fs::remove_dir_all(default_root).unwrap();
+    std::fs::remove_dir_all(limited_root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
@@ -5809,6 +5946,10 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         * 1024
         + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
         .max(ALLOCATOR_PROFILE_LIMIT_BYTES);
+    assert_eq!(
+        allocator_profile_limit_bytes, P25_ALLOCATOR_PROFILE_LIMIT_BYTES,
+        "allocator profile exceeded the frozen P2.5 address-space cap"
+    );
     let allocator_profile_root = new_dir("p25-allocator-recovery-profile");
     let allocator_background = p25_seed_root(&allocator_profile_root, 8).await;
     assert_eq!(profile_background, allocator_background);
@@ -5819,6 +5960,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             owner_generation,
             epoch_index,
             allocator_profile_limit_bytes,
+            None,
         );
         let recovered = run_p25_child(
             &allocator_profile_root,
@@ -5923,6 +6065,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             owner_generation,
             epoch_index,
             allocator_address_space_limit_bytes,
+            None,
         );
         run_p25_recovery_child(
             &root,
