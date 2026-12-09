@@ -5651,6 +5651,8 @@ async fn p25_recover_child(
     epoch_index: usize,
     has_background: bool,
 ) {
+    let mut phase_profiles = Vec::with_capacity(4);
+    phase_profiles.push(linux_memory_profile());
     let (durable_limits, limits) = runtime_limits();
     let (plan, schemas) = plans();
     let mut runtime = DurableJoinCount::open(
@@ -5665,6 +5667,7 @@ async fn p25_recover_child(
     )
     .await
     .unwrap();
+    phase_profiles.push(linux_memory_profile());
     let expected_upper =
         u64::try_from(epoch_index + 1 + if has_background { 1 } else { 0 }).unwrap();
     assert_eq!(runtime.status().accepted_upper, Epoch(expected_upper));
@@ -5677,6 +5680,7 @@ async fn p25_recover_child(
     let AcceptResult::Accepted(token) = runtime.accept(retry).await.unwrap() else {
         panic!("accepted W1-G retry was rejected in constrained recovery")
     };
+    phase_profiles.push(linux_memory_profile());
     assert_eq!(
         format!("{token:?}"),
         std::fs::read_to_string(root.join("accepted-token")).unwrap()
@@ -5721,6 +5725,20 @@ async fn p25_recover_child(
             "constrained recovery cut {upper}"
         );
     }
+    phase_profiles.push(linux_memory_profile());
+    let phase = |profile: LinuxMemoryProfile| {
+        format!(
+            "vm_peak_kib={} vm_size_kib={} threads={}",
+            profile.vm_peak_kib, profile.vm_size_kib, profile.threads
+        )
+    };
+    let phase_profiles = phase_profiles.into_iter().map(phase).collect::<Vec<_>>();
+    let phase_profile = format!(
+        "entered=({}) opened=({}) retry=({}) cuts=({})",
+        phase_profiles[0], phase_profiles[1], phase_profiles[2], phase_profiles[3]
+    );
+    std::fs::write(root.join("recovery-phases"), &phase_profile).unwrap();
+    eprintln!("P2.5 recovery phases: {phase_profile}");
     let profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("recovery-profile"), &profile).unwrap();
     eprintln!(
@@ -5809,6 +5827,7 @@ async fn p25_allocator_arena_limit_comparison_preserves_profile() {
         String::from_utf8_lossy(&default_recovery.stderr)
     );
     let default_profile = std::fs::read_to_string(default_root.join("recovery-profile")).unwrap();
+    let default_phases = std::fs::read_to_string(default_root.join("recovery-phases")).unwrap();
 
     let limited_root = new_dir("p25-arena-limited");
     let limited_background = p25_seed_root(&limited_root, 8).await;
@@ -5828,6 +5847,7 @@ async fn p25_allocator_arena_limit_comparison_preserves_profile() {
         String::from_utf8_lossy(&limited_recovery.stderr)
     );
     let limited_profile = std::fs::read_to_string(limited_root.join("recovery-profile")).unwrap();
+    let limited_phases = std::fs::read_to_string(limited_root.join("recovery-phases")).unwrap();
 
     let peak = |profile: &str| parse_profile_field(profile, "vm_peak_kib");
     let headroom = |profile: &str| {
@@ -5850,7 +5870,7 @@ async fn p25_allocator_arena_limit_comparison_preserves_profile() {
     let limited_headroom = headroom(&limited_profile);
 
     eprintln!(
-        "P2.5 allocator arena comparison: glibc={libc_version} RLIMIT_AS_bytes={address_space_limit_bytes} reserve_bytes={RESERVE_BYTES} default_headroom_bytes={default_headroom} default_anon_prot_none_maps={default_maps} default_profile={default_profile} single_arena_headroom_bytes={limited_headroom} single_arena_anon_prot_none_maps={limited_maps} single_arena_profile={limited_profile}"
+        "P2.5 allocator arena comparison: glibc={libc_version} RLIMIT_AS_bytes={address_space_limit_bytes} reserve_bytes={RESERVE_BYTES} default_headroom_bytes={default_headroom} default_anon_prot_none_maps={default_maps} default_profile={default_profile} default_phases={default_phases} single_arena_headroom_bytes={limited_headroom} single_arena_anon_prot_none_maps={limited_maps} single_arena_profile={limited_profile} single_arena_phases={limited_phases}"
     );
     assert!(
         default_headroom < RESERVE_BYTES,
