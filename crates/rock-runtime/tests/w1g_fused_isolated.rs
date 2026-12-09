@@ -1,4 +1,4 @@
-use object_store::{ObjectStore, local::LocalFileSystem, path::Path as ObjectPath};
+use object_store::{ObjectStore, memory::InMemory, path::Path as ObjectPath};
 use rock_algebra::Plan;
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
@@ -13,12 +13,7 @@ use rock_runtime::{AcceptResult, DurableJoinCount, DurableViewPlan, RuntimeLimit
 use rock_sql::{Relation, bind_join};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    sync::Arc,
 };
 
 const CUSTOMER: RelationId = RelationId(1);
@@ -36,32 +31,6 @@ GROUP BY c.region;";
 const SUM_SQL: &str = "SELECT c.region, SUM(o.amount) AS revenue
 FROM customers c JOIN orders o ON c.customer_id = o.customer_id
 GROUP BY c.region;";
-static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
-
-struct TemporaryStore(PathBuf);
-
-impl TemporaryStore {
-    fn new() -> Self {
-        let id = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "rockstream-w1g-fused-isolated-{}-{nanos}-{id}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for TemporaryStore {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
 struct FixtureCut {
     input: InputTransaction,
     expected: BTreeMap<String, (i64, i64)>,
@@ -293,7 +262,7 @@ fn expected(
 }
 
 fn observe_fused(snapshot: &ResultSnapshot) -> BTreeMap<String, (i64, i64)> {
-    snapshot
+    let observed: BTreeMap<_, _> = snapshot
         .rows
         .iter()
         .map(|(row, weight)| {
@@ -315,11 +284,17 @@ fn observe_fused(snapshot: &ResultSnapshot) -> BTreeMap<String, (i64, i64)> {
                 ),
             )
         })
-        .collect()
+        .collect();
+    assert_eq!(
+        observed.len(),
+        snapshot.rows.len(),
+        "duplicate fused region row"
+    );
+    observed
 }
 
 fn observe_count(snapshot: &ResultSnapshot) -> BTreeMap<String, i64> {
-    snapshot
+    let observed: BTreeMap<_, _> = snapshot
         .rows
         .iter()
         .map(|(row, weight)| {
@@ -329,11 +304,17 @@ fn observe_count(snapshot: &ResultSnapshot) -> BTreeMap<String, i64> {
             };
             (region.clone(), *count)
         })
-        .collect()
+        .collect();
+    assert_eq!(
+        observed.len(),
+        snapshot.rows.len(),
+        "duplicate count region row"
+    );
+    observed
 }
 
 fn observe_sum(snapshot: &ResultSnapshot) -> BTreeMap<String, i64> {
-    snapshot
+    let observed: BTreeMap<_, _> = snapshot
         .rows
         .iter()
         .map(|(row, weight)| {
@@ -347,7 +328,13 @@ fn observe_sum(snapshot: &ResultSnapshot) -> BTreeMap<String, i64> {
                 sum.try_coefficient().unwrap().to_string().parse().unwrap(),
             )
         })
-        .collect()
+        .collect();
+    assert_eq!(
+        observed.len(),
+        snapshot.rows.len(),
+        "duplicate sum region row"
+    );
+    observed
 }
 
 fn durable_limits() -> (DurableLimits, RuntimeLimits) {
@@ -423,9 +410,7 @@ async fn w1g_fused_and_separate_count_sum_views_match_oracle_at_every_cut() {
             catalog_binding: None,
         },
     ];
-    let temporary = TemporaryStore::new();
-    let store: Arc<dyn ObjectStore> =
-        Arc::new(LocalFileSystem::new_with_prefix(&temporary.0).unwrap());
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
     let (durable, runtime_limits) = durable_limits();
     let mut runtime = DurableJoinCount::open_views(
         store,
