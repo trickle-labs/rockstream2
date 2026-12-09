@@ -742,6 +742,61 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
 }
 
 #[tokio::test]
+async fn write_token_is_versioned_roundtrippable_and_receipt_checked() {
+    let (plan, schemas) = plans();
+    let mut runtime = open_runtime(Arc::new(InMemory::new()), 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cuts = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(token) = runtime.accept(cuts[0].input.clone()).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+
+    let encoded = token.to_hex();
+    let decoded = WriteToken::from_hex(&encoded).unwrap();
+    assert_eq!(decoded, token);
+    runtime.validate_write_token(decoded).unwrap();
+
+    let mut changed_digest = decoded;
+    changed_digest.digest.0[0] ^= 1;
+    assert!(matches!(
+        runtime.validate_write_token(changed_digest),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_position = decoded;
+    changed_position.position = Epoch(decoded.position.0 + 1);
+    assert!(matches!(
+        runtime.validate_write_token(changed_position),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_scope = decoded;
+    changed_scope.scope.stream[0] ^= 1;
+    assert!(matches!(
+        runtime.validate_write_token(changed_scope),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    assert!(matches!(
+        WriteToken::from_hex("not-a-token"),
+        Err(RuntimeError::WrongToken)
+    ));
+    assert!(matches!(
+        WriteToken::from_hex(&"0".repeat(WRITE_TOKEN_BYTES * 2 + 1)),
+        Err(RuntimeError::WrongToken)
+    ));
+    let mut unknown_version = encoded;
+    unknown_version.replace_range(8..10, "02");
+    assert!(matches!(
+        WriteToken::from_hex(&unknown_version),
+        Err(RuntimeError::WrongToken)
+    ));
+}
+
+#[tokio::test]
 async fn takeover_preserves_old_publications_and_isolates_new_staging() {
     let (plan, schemas) = plans();
     let root = new_dir("takeover");
