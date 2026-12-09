@@ -58,7 +58,7 @@ G4 depends on the capabilities its selected distributed workload actually uses. 
 
 ### 4. Select one storage layout using a neutral rubric
 
-The immutable-delta + SlateDB working-index + bounded-overlay design remains a candidate, with its detailed recovery and checkpoint obligations. Pure SlateDB history is a competing candidate. G2 evaluates the chosen layout against the applicable workload, correctness, recovery and resource limits; the bounded G0.2 integration does not select a layout.
+At the time of this rubric, the immutable-delta + SlateDB working-index + bounded-overlay design and pure SlateDB history were competing candidates. [ADR 0004](0004-arrangement-storage.md) records the subsequent narrow pure-history selection; the hybrid remains unselected. The applicable workload, correctness, recovery and resource limits still govern full G2 qualification; the bounded G0.2 integration did not select a layout.
 
 1. Reject providers or candidates that fail conditional-write/read-after-write conformance, durable retry outcomes, exact-parent and zero-double-apply recovery, protected history or hard resource bounds.
 2. Freeze numeric freshness, recovery, amplification, memory and total-cost limits before confirmatory runs. Count metadata, indexes, checkpoints, replay, validation and requests consistently; disclose omissions and non-equivalent experiments.
