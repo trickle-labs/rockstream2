@@ -5089,17 +5089,34 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
     if let Ok(limit) = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES") {
         let final_profile = profile_fields(linux_memory_profile());
         std::fs::write(root.join("profile-final"), &final_profile).unwrap();
-        const NEGATIVE_CONTROL_BYTES: usize = 32 * 1024 * 1024;
+        let pre_control_vm_peak_kib = parse_profile_field(&final_profile, "vm_peak_kib");
+        let pre_control_headroom_bytes = limit.saturating_sub(pre_control_vm_peak_kib * 1024);
+        const SMALL_NEGATIVE_CONTROL_BYTES: usize = 32 * 1024 * 1024;
+        const LARGE_NEGATIVE_CONTROL_BYTES: usize = 132 * 1024 * 1024;
+        let negative_control_bytes = if pre_control_headroom_bytes < 132 * 1024 * 1024 {
+            SMALL_NEGATIVE_CONTROL_BYTES
+        } else {
+            LARGE_NEGATIVE_CONTROL_BYTES
+        };
+        assert!(
+            (127 * 1024 * 1024..259 * 1024 * 1024).contains(&pre_control_headroom_bytes),
+            "hot-key profile is outside the frozen negative-control range: profile={final_profile} limit={limit}"
+        );
+        std::fs::write(
+            root.join("negative-control-bytes"),
+            negative_control_bytes.to_string(),
+        )
+        .unwrap();
         let mut negative_control = Vec::<u8>::new();
         negative_control
-            .try_reserve_exact(NEGATIVE_CONTROL_BYTES)
+            .try_reserve_exact(negative_control_bytes)
             .unwrap();
         std::hint::black_box(&negative_control);
         let negative_profile = profile_fields(linux_memory_profile());
         std::fs::write(root.join("profile-negative-control"), &negative_profile).unwrap();
         eprintln!("P2.5 hot-key final profile: profile={final_profile} RLIMIT_AS_bytes={limit}");
         eprintln!(
-            "P2.5 hot-key negative control: extra_mapping_bytes={NEGATIVE_CONTROL_BYTES} profile={negative_profile} RLIMIT_AS_bytes={limit}"
+            "P2.5 hot-key negative control: extra_mapping_bytes={negative_control_bytes} pre_control_headroom_bytes={pre_control_headroom_bytes} profile={negative_profile} RLIMIT_AS_bytes={limit}"
         );
     }
 }
@@ -5562,7 +5579,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 #[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
-    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 234_496;
+    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_648;
 
     let profile_root = new_dir("p25-hot-key-profile");
     let profiled = run_p25_child(&profile_root, "p25-hot-key-fanout", 2, 0, None);
@@ -5630,6 +5647,16 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "constrained hot-key fanout consumed its reserve: profile={constrained_profile} limit={address_space_limit_bytes}"
     );
     let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
+    let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let expected_negative_control_bytes = if headroom_bytes < 132 * 1024 * 1024 {
+        32 * 1024 * 1024
+    } else {
+        132 * 1024 * 1024
+    };
+    assert_eq!(negative_control_bytes, expected_negative_control_bytes);
     let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
     let negative_headroom_bytes =
         address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
@@ -5642,7 +5669,7 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "negative mapping failed to trip the reserve check: profile={negative_profile} limit={address_space_limit_bytes}"
     );
     eprintln!(
-        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} open_seed_headroom_bytes={no_work_headroom_bytes} after_no_work_headroom_bytes={after_no_work_headroom_bytes} remaining_headroom_bytes={headroom_bytes} negative_control_headroom_bytes={negative_headroom_bytes} profile={constrained_profile}"
+        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} open_seed_headroom_bytes={no_work_headroom_bytes} after_no_work_headroom_bytes={after_no_work_headroom_bytes} remaining_headroom_bytes={headroom_bytes} negative_control_bytes={negative_control_bytes} negative_control_headroom_bytes={negative_headroom_bytes} profile={constrained_profile}"
     );
     std::fs::remove_dir_all(root).unwrap();
 }
