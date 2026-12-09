@@ -5732,7 +5732,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                 changes: vec![PkChange::new(
                     PrimaryKey::new(
                         CUSTOMERS,
-                        row(&schemas[0].key, vec![Value::BigInt(customer_id)]),
+                        Row::new(&schemas[0].key, vec![Value::BigInt(customer_id)]).unwrap(),
                     ),
                     Some(before),
                     Some(after),
