@@ -5180,6 +5180,47 @@ async fn p25_partial_sst_profile_child(root: PathBuf, owner_generation: u64, epo
 }
 
 #[cfg(target_os = "linux")]
+fn slatedb_file_bytes(root: &FsPath) -> (usize, u64) {
+    let mut pending = vec![root.to_owned()];
+    let (mut files, mut bytes) = (0usize, 0u64);
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                files += 1;
+                bytes = bytes.checked_add(entry.metadata().unwrap().len()).unwrap();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn held_snapshot_backing_bytes(snapshots: &[ResultSnapshot]) -> usize {
+    snapshots
+        .capacity()
+        .checked_mul(size_of::<ResultSnapshot>())
+        .and_then(|bytes| {
+            snapshots.iter().try_fold(bytes, |bytes, snapshot| {
+                let row_bytes = snapshot.rows.iter().try_fold(
+                    snapshot
+                        .rows
+                        .capacity()
+                        .checked_mul(size_of::<(Row, i64)>())?,
+                    |bytes, (row, _)| bytes.checked_add(row.allocated_bytes()?),
+                )?;
+                bytes
+                    .checked_add(snapshot.schema.allocated_bytes()?)?
+                    .checked_add(row_bytes)
+            })
+        })
+        .expect("snapshot backing estimate overflowed")
+}
+
+#[cfg(target_os = "linux")]
 async fn p25_hot_key_fanout_child(root: PathBuf) {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = scaled_runtime_limits();
@@ -5257,17 +5298,29 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
 
     let seed_pin = runtime.pin_cut(Epoch(1)).unwrap();
     let seed_expected = expected(&customers, &orders);
+    let seed_snapshot = seed_pin.read().await.unwrap();
     assert_eq!(
-        observed(&seed_pin.read().await.unwrap()),
+        observed(&seed_snapshot),
         seed_expected,
         "hot-key fanout result at seed cut"
     );
     let mut retained_pins = vec![seed_pin];
     let mut expected_cuts = vec![seed_expected];
+    let mut held_snapshots = vec![seed_snapshot];
     let seed_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-fanout-16"), &seed_profile).unwrap();
+    let (engine_state_rows, engine_state_bytes) = runtime.views[&runtime.default_group].views
+        [&ViewId(scope().stream)]
+        .engine
+        .accounted_state()
+        .expect("engine state charge overflowed");
+    let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
+    let snapshot_bytes = held_snapshot_backing_bytes(&held_snapshots);
+    assert!(engine_state_rows > 0 && engine_state_rows <= state_row_limit);
+    assert!(engine_state_bytes > 0 && engine_state_bytes <= limits.engine.bytes);
+    assert!(slatedb_files > 0 && slatedb_bytes > 0 && snapshot_bytes > 0);
     eprintln!(
-        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_root_response_blocked=false exact_cut=true profile={seed_profile}"
+        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_result_snapshots=1 snapshot_backing_bytes={snapshot_bytes} slatedb_files={slatedb_files} slatedb_file_bytes={slatedb_bytes} retained_pins=1 overlap_read_with_root_response_blocked=false exact_cut=true profile={seed_profile}"
     );
     if let Ok(limit) = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES") {
         let limit = limit.parse::<u64>().unwrap();
@@ -5343,23 +5396,44 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
 
         let cut = Epoch(u64::try_from(rung + 2).unwrap());
         let pinned = runtime.pin_cut(cut).unwrap();
+        let snapshot = pinned.read().await.unwrap();
         assert_eq!(
-            observed(&pinned.read().await.unwrap()),
+            observed(&snapshot),
             expected(&customers, &orders),
             "hot-key fanout result at cut {cut:?}"
         );
         expected_cuts.push(expected(&customers, &orders));
         retained_pins.push(pinned);
+        held_snapshots.push(snapshot);
         let profile = profile_fields(linux_memory_profile());
         std::fs::write(
             root.join(format!("profile-fanout-{target_fanout}")),
             &profile,
         )
         .unwrap();
+        let (engine_state_rows, engine_state_bytes) = runtime.views[&runtime.default_group].views
+            [&ViewId(scope().stream)]
+            .engine
+            .accounted_state()
+            .expect("engine state charge overflowed");
+        let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
+        let snapshot_bytes = held_snapshot_backing_bytes(&held_snapshots);
+        assert!(engine_state_rows > 0 && engine_state_rows <= state_row_limit);
+        assert!(engine_state_bytes > 0 && engine_state_bytes <= limits.engine.bytes);
+        assert!(slatedb_files > 0 && slatedb_bytes > 0 && snapshot_bytes > 0);
         eprintln!(
-            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_root_response_blocked={overlap_read} exact_cut=true profile={profile}",
+            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_result_snapshots={} snapshot_backing_bytes={snapshot_bytes} slatedb_files={slatedb_files} slatedb_file_bytes={slatedb_bytes} retained_pins={} overlap_read_with_root_response_blocked={overlap_read} exact_cut=true profile={profile}",
             orders.len() - previous_orders.len(),
+            held_snapshots.len(),
             retained_pins.len()
+        );
+    }
+    for (index, (snapshot, expected_cut)) in held_snapshots.iter().zip(&expected_cuts).enumerate() {
+        assert_eq!(
+            observed(snapshot),
+            *expected_cut,
+            "held result snapshot at cut {} after later publications",
+            index + 1
         );
     }
     for (index, (pinned, expected_cut)) in retained_pins.iter().zip(&expected_cuts).enumerate() {
