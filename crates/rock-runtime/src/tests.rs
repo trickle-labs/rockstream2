@@ -3248,7 +3248,20 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 bounded overload requires Linux");
     }
-    if mode == "p25-recover" {
+    if mode == "p25-cancel-write" {
+        #[cfg(target_os = "linux")]
+        {
+            let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
+                .unwrap()
+                .parse()
+                .unwrap();
+            p25_cancel_child(root, owner_generation).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 constrained cancellation requires Linux");
+    }
+    if mode == "p25-recover" || mode == "p25-cancel-recover" {
         #[cfg(target_os = "linux")]
         {
             let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
@@ -3259,7 +3272,7 @@ async fn sigkill_child() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            p25_recover_child(root, owner_generation, epoch_index).await;
+            p25_recover_child(root, owner_generation, epoch_index, mode == "p25-recover").await;
             return;
         }
         #[cfg(not(target_os = "linux"))]
@@ -3966,6 +3979,58 @@ async fn wait_for_marker(path: &FsPath) {
 }
 
 #[cfg(target_os = "linux")]
+async fn p25_cancel_child(root: PathBuf, owner_generation: u64) {
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let mut runtime = DurableJoinCount::open(
+        boundaries.store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(owner_generation),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let history = fixture(fence(owner_generation), &schemas);
+    let AcceptResult::Accepted(seed) = runtime.accept(history[0].input.clone()).await.unwrap()
+    else {
+        panic!("W1-G seed was rejected")
+    };
+    runtime.wait_for_publication(seed).await.unwrap();
+    let AcceptResult::Accepted(token) = runtime.accept(history[1].input.clone()).await.unwrap()
+    else {
+        panic!("W1-G update was rejected")
+    };
+    boundaries.block_slate_write.store(true, Ordering::Release);
+    {
+        let marker = root.join("ready");
+        let publication = runtime.wait_for_publication(token);
+        tokio::pin!(publication);
+        tokio::select! {
+            _ = &mut publication => panic!("blocked SlateDB publication completed"),
+            _ = wait_for_marker(&marker) => {}
+        }
+    }
+    assert_eq!(runtime.status().accepted_upper, Epoch(2));
+    assert_eq!(runtime.status().published_upper, Epoch(1));
+    let profile = profile_fields(linux_memory_profile());
+    std::fs::write(root.join("accepted-token"), format!("{token:?}")).unwrap();
+    std::fs::write(root.join("cancel-profile"), &profile).unwrap();
+    eprintln!(
+        "P2.5 constrained cancellation: owner_generation={owner_generation} accepted_token={token:?} accepted_upper=2 published_upper=1 profile={profile}"
+    );
+    drop(runtime);
+}
+
+#[cfg(target_os = "linux")]
 async fn p25_overload_child(root: PathBuf, owner_generation: u64) {
     let (durable_limits, limits) = runtime_limits();
     let (plan, schemas) = plans();
@@ -4034,7 +4099,12 @@ async fn p25_overload_child(root: PathBuf, owner_generation: u64) {
 }
 
 #[cfg(target_os = "linux")]
-async fn p25_recover_child(root: PathBuf, owner_generation: u64, epoch_index: usize) {
+async fn p25_recover_child(
+    root: PathBuf,
+    owner_generation: u64,
+    epoch_index: usize,
+    has_background: bool,
+) {
     let (durable_limits, limits) = runtime_limits();
     let (plan, schemas) = plans();
     let mut runtime = DurableJoinCount::open(
@@ -4049,13 +4119,15 @@ async fn p25_recover_child(root: PathBuf, owner_generation: u64, epoch_index: us
     )
     .await
     .unwrap();
-    let expected_upper = u64::try_from(epoch_index + 2).unwrap();
+    let expected_upper =
+        u64::try_from(epoch_index + 1 + if has_background { 1 } else { 0 }).unwrap();
     assert_eq!(runtime.status().accepted_upper, Epoch(expected_upper));
     assert_eq!(runtime.status().published_upper, Epoch(expected_upper));
 
     let history = fixture(fence(owner_generation), &schemas);
     let mut retry = history[epoch_index].input.clone();
-    retry.identity.sequence = Sequence(u64::try_from(epoch_index + 1).unwrap());
+    retry.identity.sequence =
+        Sequence(u64::try_from(epoch_index + if has_background { 1 } else { 0 }).unwrap());
     let AcceptResult::Accepted(token) = runtime.accept(retry).await.unwrap() else {
         panic!("accepted W1-G retry was rejected in constrained recovery")
     };
@@ -4064,15 +4136,20 @@ async fn p25_recover_child(root: PathBuf, owner_generation: u64, epoch_index: us
         std::fs::read_to_string(root.join("accepted-token")).unwrap()
     );
 
-    let (_, background_customers, background_orders) =
-        unrelated_populated_groups(fence(owner_generation), &schemas, 8);
+    let (_, background_customers, background_orders) = unrelated_populated_groups(
+        fence(owner_generation),
+        &schemas,
+        if has_background { 8 } else { 0 },
+    );
     let mut expected_cuts = vec![BTreeMap::new()];
     expected_cuts.push(expected(&history[0].customers, &history[0].orders));
     let mut customers = history[0].customers.clone();
     customers.extend(background_customers.clone());
     let mut orders = history[0].orders.clone();
     orders.extend(background_orders.clone());
-    expected_cuts.push(expected(&customers, &orders));
+    if has_background {
+        expected_cuts.push(expected(&customers, &orders));
+    }
     for cut in history.iter().skip(1).take(epoch_index) {
         let mut customers = cut.customers.clone();
         customers.extend(background_customers.clone());
@@ -4114,10 +4191,15 @@ fn run_p25_recovery_child(
     epoch_index: usize,
     address_space_limit_bytes: u64,
     reserve_bytes: u64,
+    has_background: bool,
 ) {
     let child = run_p25_child(
         root,
-        "p25-recover",
+        if has_background {
+            "p25-recover"
+        } else {
+            "p25-cancel-recover"
+        },
         owner_generation,
         epoch_index,
         Some(address_space_limit_bytes),
@@ -4214,6 +4296,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         1,
         address_space_limit_bytes,
         EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+        true,
     );
     std::fs::remove_dir_all(&overload_root).unwrap();
 
@@ -4270,6 +4353,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             epoch_index,
             address_space_limit_bytes,
             EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+            true,
         );
     }
     std::fs::remove_dir_all(profile_root).unwrap();
@@ -4279,8 +4363,10 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
-    let root = new_dir("p25-hot-key-profile");
-    let profiled = run_p25_child(&root, "p25-hot-key-fanout", 2, 0, None);
+    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+
+    let profile_root = new_dir("p25-hot-key-profile");
+    let profiled = run_p25_child(&profile_root, "p25-hot-key-fanout", 2, 0, None);
     assert!(
         profiled.status.success(),
         "hot-key profile child failed: {}",
@@ -4290,87 +4376,89 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "P2.5 hot-key isolated process profile:\n{}",
         String::from_utf8_lossy(&profiled.stderr).trim()
     );
-    assert!(root.join("profile-fanout-255").exists());
+    let profile = std::fs::read_to_string(profile_root.join("profile-fanout-255")).unwrap();
+    let profiled_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
+    let address_space_limit_bytes = profiled_vm_peak_kib * 1024 + EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
+    std::fs::remove_dir_all(profile_root).unwrap();
+
+    let root = new_dir("p25-hot-key-constrained");
+    let constrained = run_p25_child(
+        &root,
+        "p25-hot-key-fanout",
+        2,
+        0,
+        Some(address_space_limit_bytes),
+    );
+    assert!(
+        constrained.status.success(),
+        "constrained hot-key child failed: {}",
+        String::from_utf8_lossy(&constrained.stderr)
+    );
+    let constrained_profile = std::fs::read_to_string(root.join("profile-fanout-255")).unwrap();
+    let constrained_vm_peak_kib = parse_profile_field(&constrained_profile, "vm_peak_kib");
+    let headroom_bytes = address_space_limit_bytes.saturating_sub(constrained_vm_peak_kib * 1024);
+    assert!(
+        headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+        "constrained hot-key fanout consumed its reserve: profile={constrained_profile} limit={address_space_limit_bytes}"
+    );
+    eprintln!(
+        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={headroom_bytes} profile={constrained_profile}"
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
-    let root = new_dir("p25-cancel-slate-write");
-    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
-    let (plan, schemas) = plans();
-    let (durable_limits, limits) = runtime_limits();
-    let mut runtime = DurableJoinCount::open(
-        boundaries.store.clone(),
-        object_store::path::Path::from("metadata/root"),
-        scope(),
-        fence(1),
-        durable_limits,
-        limits,
-        schemas.clone(),
-        &plan,
-    )
-    .await
-    .unwrap();
-    runtime
-        .register_generation(CLIENT, GENERATION)
-        .await
-        .unwrap();
-    let history = fixture(fence(1), &schemas);
-    let AcceptResult::Accepted(seed) = runtime.accept(history[0].input.clone()).await.unwrap()
-    else {
-        panic!("W1-G seed was rejected")
-    };
-    runtime.wait_for_publication(seed).await.unwrap();
-    let AcceptResult::Accepted(token) = runtime.accept(history[1].input.clone()).await.unwrap()
-    else {
-        panic!("W1-G update was rejected")
-    };
-    boundaries.block_slate_write.store(true, Ordering::Release);
-    {
-        let marker = root.join("ready");
-        let publication = runtime.wait_for_publication(token);
-        tokio::pin!(publication);
-        tokio::select! {
-            _ = &mut publication => panic!("blocked SlateDB publication completed"),
-            _ = wait_for_marker(&marker) => {}
-        }
-    }
-    assert_eq!(runtime.status().accepted_upper, Epoch(2));
-    assert_eq!(runtime.status().published_upper, Epoch(1));
-    drop(runtime);
+    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
-    let mut recovered = DurableJoinCount::open(
-        local_store(&root),
-        object_store::path::Path::from("metadata/root"),
-        scope(),
-        fence(2),
-        durable_limits,
-        limits,
-        schemas,
-        &plan,
-    )
-    .await
-    .unwrap();
-    assert_eq!(recovered.status().published_upper, Epoch(2));
-    let AcceptResult::Accepted(retried) = recovered
-        .accept({
-            let mut input = history[1].input.clone();
-            input.fence = fence(2);
-            input
-        })
-        .await
-        .unwrap()
-    else {
-        panic!("canceled accepted W1-G retry was rejected")
-    };
-    assert_eq!(retried, token);
-    assert_eq!(
-        observed(&recovered.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
-        expected(&history[1].customers, &history[1].orders)
+    let profile_root = new_dir("p25-cancel-profile");
+    let _ = p25_seed_root(&profile_root).await;
+    let profile_child = run_p25_child(&profile_root, "p25-profile-write", 2, 1, None);
+    assert!(
+        profile_child.status.success(),
+        "cancellation profile child failed: {}",
+        String::from_utf8_lossy(&profile_child.stderr)
     );
-    drop(recovered);
+    let profile = std::fs::read_to_string(profile_root.join("profile-published")).unwrap();
+    let profile_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
+    let address_space_limit_bytes = (profile_vm_peak_kib * 1024
+        + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
+        .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
+    std::fs::remove_dir_all(profile_root).unwrap();
+
+    let root = new_dir("p25-cancel-slate-write");
+    let child = run_p25_child(
+        &root,
+        "p25-cancel-write",
+        1,
+        1,
+        Some(address_space_limit_bytes),
+    );
+    assert!(
+        child.status.success(),
+        "constrained cancellation child failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let cancel_profile = std::fs::read_to_string(root.join("cancel-profile")).unwrap();
+    let cancel_vm_peak_kib = parse_profile_field(&cancel_profile, "vm_peak_kib");
+    let cancel_headroom_bytes = address_space_limit_bytes.saturating_sub(cancel_vm_peak_kib * 1024);
+    assert!(
+        cancel_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+        "cancellation consumed the recovery reserve: profile={cancel_profile} limit={address_space_limit_bytes}"
+    );
+    eprintln!(
+        "P2.5 cancellation envelope: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={cancel_headroom_bytes} profile={cancel_profile}"
+    );
+    run_p25_recovery_child(
+        &root,
+        2,
+        1,
+        address_space_limit_bytes,
+        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+        false,
+    );
     std::fs::remove_dir_all(root).unwrap();
 }
 
