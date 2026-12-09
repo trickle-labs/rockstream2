@@ -64,10 +64,14 @@ Run the v2 engine against the same fixture from the Rockstream2 repository:
 cargo test -p rock-engine --locked --offline --test w1g_paired_runtime
 ```
 
-The fixture's five complete expected cuts are the common comparison result. A
-future #507 binary may consume these existing SQL, transaction and expected-cut
-assets; it must add public-path durability, read, restart and failure evidence
-before making any equivalent-service claim.
+The fixture's five complete expected cuts are the common comparison result. The
+#507 local executable now consumes `transactions.csv` through its keyed SQL and
+pgwire path and compares each published cut with `expected.csv` and the
+independent W1-G oracle, including same-directory restart token reconciliation.
+That makes the same workload reusable across the kernel and executable paths;
+it does not yet cover deterministic pending publication, no-view startup,
+local-state loss or provider/deployment lifecycle requirements. Keep this
+kernel comparison separate from any equivalent-service claim.
 
 ## Recorded local result
 
