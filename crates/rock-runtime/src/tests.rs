@@ -5199,9 +5199,8 @@ fn slatedb_file_bytes(root: &FsPath) -> (usize, u64) {
 }
 
 #[cfg(target_os = "linux")]
-fn held_snapshot_backing_bytes(snapshots: &[ResultSnapshot]) -> usize {
-    snapshots
-        .capacity()
+fn held_snapshot_backing_bytes(snapshots: &[ResultSnapshot], capacity: usize) -> usize {
+    capacity
         .checked_mul(size_of::<ResultSnapshot>())
         .and_then(|bytes| {
             snapshots.iter().try_fold(bytes, |bytes, snapshot| {
@@ -5315,7 +5314,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         .accounted_state()
         .expect("engine state charge overflowed");
     let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
-    let snapshot_bytes = held_snapshot_backing_bytes(&held_snapshots);
+    let snapshot_bytes = held_snapshot_backing_bytes(&held_snapshots, held_snapshots.capacity());
     assert!(engine_state_rows > 0 && engine_state_rows <= state_row_limit);
     assert!(engine_state_bytes > 0 && engine_state_bytes <= limits.engine.bytes);
     assert!(slatedb_files > 0 && slatedb_bytes > 0 && snapshot_bytes > 0);
@@ -5417,7 +5416,8 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             .accounted_state()
             .expect("engine state charge overflowed");
         let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
-        let snapshot_bytes = held_snapshot_backing_bytes(&held_snapshots);
+        let snapshot_bytes =
+            held_snapshot_backing_bytes(&held_snapshots, held_snapshots.capacity());
         assert!(engine_state_rows > 0 && engine_state_rows <= state_row_limit);
         assert!(engine_state_bytes > 0 && engine_state_bytes <= limits.engine.bytes);
         assert!(slatedb_files > 0 && slatedb_bytes > 0 && snapshot_bytes > 0);
