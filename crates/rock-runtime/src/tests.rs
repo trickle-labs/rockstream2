@@ -5562,7 +5562,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 #[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
-    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_556;
+    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 234_496;
 
     let profile_root = new_dir("p25-hot-key-profile");
     let profiled = run_p25_child(&profile_root, "p25-hot-key-fanout", 2, 0, None);
