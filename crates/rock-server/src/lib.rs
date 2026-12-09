@@ -4,16 +4,16 @@ use async_trait::async_trait;
 use futures_util::{Sink, StreamExt, stream::FuturesUnordered};
 use pgwire::{
     api::{
-        ClientInfo, ClientPortalStore, ConnectionGuard, ConnectionHandle, ConnectionManager,
-        NoopHandler, PgWireConnectionState, Type,
-        auth::StartupHandler,
+        ClientInfo, ClientPortalStore, ConnectionManager, NoopHandler, PgWireConnectionState, Type,
+        auth::mechanism::AuthMechanismFactory,
+        auth::{AuthDriver, AuthOutcome, DefaultServerParameterProvider, StartupHandler},
         cancel::DefaultCancelHandler,
         portal::Portal,
         query::{ExtendedQueryHandler, SimpleQueryHandler},
         results::{DataRowEncoder, FieldFormat, FieldInfo, QueryResponse, Response, Tag},
         stmt::QueryParser,
     },
-    error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR},
+    error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL},
     messages::{PgWireBackendMessage, PgWireFrontendMessage, data::DataRow},
     tokio::server::{negotiate_tls, process_error, process_message},
 };
@@ -68,6 +68,7 @@ pub struct InputTable {
 
 #[derive(Clone, Debug)]
 pub struct PgWireConfig {
+    pub principal: String,
     pub schema_name: String,
     pub view_name: String,
     pub group_id: rock_meta::PublicationGroupId,
@@ -140,7 +141,7 @@ struct PendingPinRelease {
 
 impl<'plan, A> PgWireServer<'plan, A>
 where
-    A: StartupHandler,
+    A: AuthMechanismFactory<String> + 'static,
 {
     pub async fn new(
         mut runtime: DurableJoinCount<'plan>,
@@ -207,8 +208,12 @@ where
     pub async fn serve(&self, listener: TcpListener) -> io::Result<()> {
         let manager = Arc::new(ConnectionManager::new());
         let startup = Arc::new(ServerStartup {
-            inner: self.startup.clone(),
-            manager: manager.clone(),
+            auth: self.startup.clone(),
+            principal: self.state.config.principal.clone(),
+            client_id: self.state.config.client_id,
+            generation: self.state.config.generation,
+            driver: AuthDriver::new(DefaultServerParameterProvider::default())
+                .with_connection_manager(manager.clone()),
         });
         let query = Arc::new(QueryHandler {
             state: self.state.clone(),
@@ -332,7 +337,8 @@ where
 }
 
 fn validate_config(config: &PgWireConfig) -> Result<(), ServerError> {
-    if config.schema_name.is_empty()
+    if config.principal.is_empty()
+        || config.schema_name.is_empty()
         || config.view_name.is_empty()
         || config.tables.iter().any(|table| table.name.is_empty())
         || config.tables[0].name == config.tables[1].name
@@ -369,7 +375,7 @@ async fn process_connection<A>(
     cancel: Arc<DefaultCancelHandler>,
 ) -> io::Result<()>
 where
-    A: StartupHandler,
+    A: AuthMechanismFactory<String> + 'static,
 {
     let negotiated = time::timeout(
         STARTUP_TIMEOUT,
@@ -428,14 +434,23 @@ where
 }
 
 struct ServerStartup<A> {
-    inner: Arc<A>,
-    manager: Arc<ConnectionManager>,
+    auth: Arc<A>,
+    principal: String,
+    client_id: ClientId,
+    generation: ClientGeneration,
+    driver: AuthDriver<DefaultServerParameterProvider, String>,
+}
+
+struct AuthenticatedPgWireClient {
+    principal: String,
+    client_id: ClientId,
+    generation: ClientGeneration,
 }
 
 #[async_trait]
 impl<A> StartupHandler for ServerStartup<A>
 where
-    A: StartupHandler,
+    A: AuthMechanismFactory<String>,
 {
     async fn on_startup<C>(
         &self,
@@ -447,21 +462,70 @@ where
         C::Error: fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
-        self.inner.on_startup(client, message).await?;
-        if matches!(client.state(), PgWireConnectionState::ReadyForQuery)
-            && client
-                .session_extensions()
-                .get::<Arc<ConnectionHandle>>()
-                .is_none()
-        {
-            let (pid, secret) = client.pid_and_secret_key();
-            let (handle, guard) = self.manager.register(pid, secret);
-            client
-                .session_extensions()
-                .insert::<Arc<ConnectionHandle>>(handle);
-            client.session_extensions().insert::<ConnectionGuard>(guard);
+        let outcome = match (client.state(), message) {
+            (PgWireConnectionState::AwaitingStartup, PgWireFrontendMessage::Startup(startup)) => {
+                pgwire::api::auth::protocol_negotiation(client, &startup).await?;
+                pgwire::api::auth::save_startup_parameters_to_metadata(client, &startup);
+                self.driver
+                    .begin_authentication(client, self.auth.create())
+                    .await
+            }
+            (
+                PgWireConnectionState::AuthenticationInProgress,
+                PgWireFrontendMessage::PasswordMessageFamily(message),
+            ) => self.driver.advance_authentication(client, message).await,
+            _ => return Err(self.authentication_failed()),
         }
-        Ok(())
+        .map_err(|_| self.authentication_failed())?;
+
+        match outcome {
+            AuthOutcome::InProgress => Ok(()),
+            AuthOutcome::Authenticated {
+                identity,
+                final_message,
+            } => {
+                self.complete_authentication(client, identity, final_message)
+                    .await
+            }
+        }
+    }
+}
+
+impl<A> ServerStartup<A> {
+    fn authentication_failed(&self) -> PgWireError {
+        PgWireError::UserError(Box::new(ErrorInfo::new(
+            SEVERITY_FATAL.to_owned(),
+            "28P01".to_owned(),
+            "authentication failed".to_owned(),
+        )))
+    }
+
+    async fn complete_authentication<C>(
+        &self,
+        client: &mut C,
+        identity: Option<String>,
+        final_message: Option<pgwire::messages::startup::Authentication>,
+    ) -> PgWireResult<()>
+    where
+        C: ClientInfo + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::Error: fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let Some(principal) = identity.filter(|identity| {
+            identity == &self.principal && client.metadata().get("user") == Some(&self.principal)
+        }) else {
+            return Err(self.authentication_failed());
+        };
+        client
+            .session_extensions()
+            .insert(AuthenticatedPgWireClient {
+                principal,
+                client_id: self.client_id,
+                generation: self.generation,
+            });
+        self.driver
+            .complete_authentication(client, final_message)
+            .await
     }
 }
 
@@ -481,13 +545,14 @@ impl QueryParser for QueryHandler<'_> {
 
     async fn parse_sql<C>(
         &self,
-        _client: &C,
+        client: &C,
         sql: &str,
         parameter_types: &[Option<Type>],
     ) -> PgWireResult<Option<ParsedStatement>>
     where
         C: ClientInfo + Unpin + Send + Sync,
     {
+        self.ensure_authenticated(client)?;
         if sql.len() > self.state.config.max_statement_bytes {
             return Err(user_error(
                 "54000",
@@ -548,6 +613,7 @@ impl SimpleQueryHandler for QueryHandler<'_> {
         C::Error: fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.ensure_authenticated(client)?;
         if sql.len() > self.state.config.max_statement_bytes {
             return Err(user_error(
                 "54000",
@@ -599,6 +665,7 @@ impl<'plan> ExtendedQueryHandler for QueryHandler<'plan> {
         C::Error: fmt::Debug,
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
+        self.ensure_authenticated(client)?;
         let params = decode_parameters(portal)?;
         self.execute_statement(
             client,
@@ -611,6 +678,22 @@ impl<'plan> ExtendedQueryHandler for QueryHandler<'plan> {
 }
 
 impl QueryHandler<'_> {
+    fn ensure_authenticated<C: ClientInfo>(&self, client: &C) -> PgWireResult<()> {
+        if client
+            .session_extensions()
+            .get::<AuthenticatedPgWireClient>()
+            .is_some_and(|identity| {
+                identity.principal == self.state.config.principal
+                    && identity.client_id == self.state.config.client_id
+                    && identity.generation == self.state.config.generation
+            })
+        {
+            Ok(())
+        } else {
+            Err(user_error("28000", "authenticated pgwire session required"))
+        }
+    }
+
     async fn execute_wait<C>(&self, client: &C, wait: WaitRequest) -> PgWireResult<Response>
     where
         C: ClientInfo,
@@ -2532,6 +2615,7 @@ impl From<RuntimeError> for ServerError {
 mod tests {
     use super::*;
     use object_store::{ObjectStore, memory::InMemory, path::Path};
+    use pgwire::api::auth::{AuthSource, LoginInfo, Password, cleartext::CleartextPasswordAuth};
     use rock_algebra::Plan;
     use rock_core::{Field, FieldId, RelationId};
     use rock_engine::Limits as EngineLimits;
@@ -2543,6 +2627,36 @@ mod tests {
     use std::{net::SocketAddr, sync::Arc};
     use tokio_postgres::types::{Format as PgFormat, IsNull, ToSql};
     use tokio_postgres::{NoTls, types::Type as PgType};
+
+    const TEST_PRINCIPAL: &str = "test";
+    const TEST_PASSWORD: &str = "rockstream-test-secret";
+
+    #[derive(Debug)]
+    struct TestAuthSource;
+
+    #[async_trait]
+    impl AuthSource<String> for TestAuthSource {
+        async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
+            Ok(Password::new(None, Vec::new()))
+        }
+
+        async fn verify_password(
+            &self,
+            login: &LoginInfo,
+            presented_password: &[u8],
+        ) -> PgWireResult<Option<String>> {
+            if presented_password != TEST_PASSWORD.as_bytes() {
+                return Err(PgWireError::InvalidOptionValue(format!(
+                    "test provider rejected {}",
+                    String::from_utf8_lossy(presented_password)
+                )));
+            }
+            if login.user() == Some("identityless") {
+                return Ok(None);
+            }
+            Ok(login.user().map(str::to_owned))
+        }
+    }
 
     #[derive(Debug)]
     struct NumericText<'a>(&'a str);
@@ -2689,6 +2803,7 @@ mod tests {
 
     fn config(schemas: &[RelationSchema; 2]) -> PgWireConfig {
         PgWireConfig {
+            principal: TEST_PRINCIPAL.to_owned(),
             schema_name: "analytics".to_owned(),
             view_name: "order_counts".to_owned(),
             group_id: PublicationGroupId(scope().stream),
@@ -2718,7 +2833,10 @@ mod tests {
     async fn start_server<'plan>(
         schemas: &[RelationSchema; 2],
         plan: &'plan Plan,
-    ) -> (PgWireServer<'plan, NoopHandler>, TcpListener) {
+    ) -> (
+        PgWireServer<'plan, CleartextPasswordAuth<TestAuthSource>>,
+        TcpListener,
+    ) {
         start_server_with_limits(schemas, plan, 128, 128, 10_000_000).await
     }
 
@@ -2728,7 +2846,10 @@ mod tests {
         output_rows: usize,
         state_rows: usize,
         work: usize,
-    ) -> (PgWireServer<'plan, NoopHandler>, TcpListener) {
+    ) -> (
+        PgWireServer<'plan, CleartextPasswordAuth<TestAuthSource>>,
+        TcpListener,
+    ) {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (durable_limits, mut runtime_limits) = limits();
         runtime_limits.engine.output_rows = output_rows;
@@ -2807,19 +2928,68 @@ mod tests {
             panic!("seed write rejected")
         };
         drop(runtime.wait_for_publication(token).await.unwrap());
-        let server = PgWireServer::new(runtime, config(schemas), NoopHandler)
-            .await
-            .unwrap();
+        let server = PgWireServer::new(
+            runtime,
+            config(schemas),
+            CleartextPasswordAuth::new(Arc::new(TestAuthSource)),
+        )
+        .await
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         (server, listener)
     }
 
     fn connection_config(address: SocketAddr) -> String {
+        connection_config_for(address, TEST_PRINCIPAL, TEST_PASSWORD)
+    }
+
+    fn connection_config_for(address: SocketAddr, user: &str, password: &str) -> String {
         format!(
-            "host={} port={} user=test dbname=test sslmode=disable",
+            "host={} port={} user={} password={} dbname=test sslmode=disable",
             address.ip(),
-            address.port()
+            address.port(),
+            user,
+            password,
         )
+    }
+
+    async fn assert_authentication_rejected(address: SocketAddr, user: &str, password: &str) {
+        let error =
+            match tokio_postgres::connect(&connection_config_for(address, user, password), NoTls)
+                .await
+            {
+                Err(error) => error,
+                Ok((client, connection)) => {
+                    drop(client);
+                    tokio::spawn(async move {
+                        let _ = connection.await;
+                    });
+                    panic!("unauthorized pgwire principal reached ReadyForQuery")
+                }
+            };
+        let db_error = error
+            .as_db_error()
+            .expect("authentication error is from pgwire");
+        assert_eq!(db_error.code().code(), "28P01");
+        assert!(!error.to_string().contains(password));
+        assert!(!format!("{error:?}").contains(password));
+    }
+
+    #[tokio::test]
+    async fn pgwire_requires_authenticated_configured_principal_and_redacts_secrets() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            assert_authentication_rejected(address, "other", TEST_PASSWORD).await;
+            let rejected_secret = "must-not-appear-in-an-error";
+            assert_authentication_rejected(address, TEST_PRINCIPAL, rejected_secret).await;
+            assert_authentication_rejected(address, "identityless", TEST_PASSWORD).await;
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
     }
 
     #[tokio::test]
