@@ -4556,6 +4556,7 @@ async fn sigkill_child() {
 #[derive(Clone, Copy, Debug)]
 struct LinuxMemoryProfile {
     vm_peak_kib: u64,
+    threads: u64,
     vm_hwm_kib: u64,
     rss_anon_kib: u64,
     rss_file_kib: u64,
@@ -4582,6 +4583,7 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
     let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
     LinuxMemoryProfile {
         vm_peak_kib: linux_kib(&status, "VmPeak"),
+        threads: linux_kib(&status, "Threads"),
         vm_hwm_kib: linux_kib(&status, "VmHWM"),
         rss_anon_kib: linux_kib(&status, "RssAnon"),
         rss_file_kib: linux_kib(&status, "RssFile"),
@@ -4599,8 +4601,9 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
 #[cfg(target_os = "linux")]
 fn profile_fields(profile: LinuxMemoryProfile) -> String {
     format!(
-        "vm_peak_kib={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
+        "vm_peak_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
         profile.vm_peak_kib,
+        profile.threads,
         profile.vm_hwm_kib,
         profile.rss_anon_kib,
         profile.rss_file_kib,
@@ -4802,6 +4805,10 @@ fn run_p25_child(
             .arg(format!("--as={limit}"))
             .arg("--")
             .arg(executable);
+        command.env(
+            "ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES",
+            limit.to_string(),
+        );
     } else {
         command = Command::new(executable);
     }
@@ -5105,13 +5112,24 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         seed_expected,
         "hot-key fanout result at seed cut"
     );
+    let mut retained_pins = vec![seed_pin];
+    let mut expected_cuts = vec![seed_expected];
     let seed_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-fanout-16"), &seed_profile).unwrap();
     eprintln!(
         "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_root_response_blocked=false exact_cut=true profile={seed_profile}"
     );
-    let mut retained_pins = vec![seed_pin];
-    let mut expected_cuts = vec![seed_expected];
+    if let Ok(limit) = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES") {
+        let limit = limit.parse::<u64>().unwrap();
+        let open_profile = profile_fields(linux_memory_profile());
+        std::fs::write(root.join("profile-before-fanout"), &open_profile).unwrap();
+        tokio::task::yield_now().await;
+        let no_work_profile = profile_fields(linux_memory_profile());
+        std::fs::write(root.join("profile-no-work"), &no_work_profile).unwrap();
+        eprintln!(
+            "P2.5 hot-key no-work control: RLIMIT_AS_bytes={limit} before_fanout={open_profile} after_no_work={no_work_profile}"
+        );
+    }
     for (rung, target_fanout) in [64usize, 255].into_iter().enumerate() {
         let previous_orders = orders.clone();
         for index in previous_orders.len()..target_fanout {
@@ -5200,6 +5218,22 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             *expected_cut,
             "retained hot-key cut {} after later publications",
             index + 1
+        );
+    }
+    if let Ok(limit) = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES") {
+        let final_profile = profile_fields(linux_memory_profile());
+        std::fs::write(root.join("profile-final"), &final_profile).unwrap();
+        const NEGATIVE_CONTROL_BYTES: usize = 32 * 1024 * 1024;
+        let mut negative_control = Vec::<u8>::new();
+        negative_control
+            .try_reserve_exact(NEGATIVE_CONTROL_BYTES)
+            .unwrap();
+        std::hint::black_box(&negative_control);
+        let negative_profile = profile_fields(linux_memory_profile());
+        std::fs::write(root.join("profile-negative-control"), &negative_profile).unwrap();
+        eprintln!("P2.5 hot-key final profile: profile={final_profile} RLIMIT_AS_bytes={limit}");
+        eprintln!(
+            "P2.5 hot-key negative control: extra_mapping_bytes={NEGATIVE_CONTROL_BYTES} profile={negative_profile} RLIMIT_AS_bytes={limit}"
         );
     }
 }
@@ -5662,6 +5696,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 #[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 234_496;
 
     let profile_root = new_dir("p25-hot-key-profile");
     let profiled = run_p25_child(&profile_root, "p25-hot-key-fanout", 2, 0, None);
@@ -5676,7 +5711,16 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
     );
     let profile = std::fs::read_to_string(profile_root.join("profile-fanout-255")).unwrap();
     let profiled_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
-    let address_space_limit_bytes = profiled_vm_peak_kib * 1024 + EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
+    let profiled_seed = std::fs::read_to_string(profile_root.join("profile-fanout-16")).unwrap();
+    let profiled_seed_vm_peak_kib = parse_profile_field(&profiled_seed, "vm_peak_kib");
+    let address_space_limit_bytes =
+        FROZEN_PROFILE_VM_PEAK_KIB * 1024 + EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
+    let profiled_headroom_bytes =
+        address_space_limit_bytes.saturating_sub(profiled_vm_peak_kib * 1024);
+    assert!(
+        profiled_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+        "unconstrained profile exceeded the frozen envelope: profile={profile} limit={address_space_limit_bytes}"
+    );
     std::fs::remove_dir_all(profile_root).unwrap();
 
     let root = new_dir("p25-hot-key-constrained");
@@ -5692,15 +5736,47 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "constrained hot-key child failed: {}",
         String::from_utf8_lossy(&constrained.stderr)
     );
-    let constrained_profile = std::fs::read_to_string(root.join("profile-fanout-255")).unwrap();
+    let constrained_seed_profile = std::fs::read_to_string(root.join("profile-fanout-16")).unwrap();
+    let constrained_seed_vm_peak_kib =
+        parse_profile_field(&constrained_seed_profile, "vm_peak_kib");
+    let constrained_profile = std::fs::read_to_string(root.join("profile-final")).unwrap();
     let constrained_vm_peak_kib = parse_profile_field(&constrained_profile, "vm_peak_kib");
     let headroom_bytes = address_space_limit_bytes.saturating_sub(constrained_vm_peak_kib * 1024);
+    let no_work_profile = std::fs::read_to_string(root.join("profile-before-fanout")).unwrap();
+    let no_work_vm_peak_kib = parse_profile_field(&no_work_profile, "vm_peak_kib");
+    let no_work_headroom_bytes =
+        address_space_limit_bytes.saturating_sub(no_work_vm_peak_kib * 1024);
+    let seed_profile_delta_kib = constrained_seed_vm_peak_kib.abs_diff(profiled_seed_vm_peak_kib);
+    let after_no_work_profile = std::fs::read_to_string(root.join("profile-no-work")).unwrap();
+    let after_no_work_vm_peak_kib = parse_profile_field(&after_no_work_profile, "vm_peak_kib");
+    let after_no_work_headroom_bytes =
+        address_space_limit_bytes.saturating_sub(after_no_work_vm_peak_kib * 1024);
+    assert!(
+        no_work_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+        "open+seed control consumed its reserve: profile={no_work_profile} limit={address_space_limit_bytes}"
+    );
+    assert!(
+        after_no_work_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+        "no-work profile control consumed its reserve: profile={after_no_work_profile} limit={address_space_limit_bytes}"
+    );
     assert!(
         headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
         "constrained hot-key fanout consumed its reserve: profile={constrained_profile} limit={address_space_limit_bytes}"
     );
+    let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
+    let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
+    let negative_headroom_bytes =
+        address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
+    assert!(
+        negative_vm_peak_kib >= constrained_vm_peak_kib + 8 * 1024,
+        "negative mapping did not increase VmPeak by 8 MiB: final={constrained_profile} negative={negative_profile}"
+    );
+    assert!(
+        negative_headroom_bytes < EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+        "negative mapping failed to trip the reserve check: profile={negative_profile} limit={address_space_limit_bytes}"
+    );
     eprintln!(
-        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={headroom_bytes} profile={constrained_profile}"
+        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} open_seed_headroom_bytes={no_work_headroom_bytes} after_no_work_headroom_bytes={after_no_work_headroom_bytes} remaining_headroom_bytes={headroom_bytes} negative_control_headroom_bytes={negative_headroom_bytes} profile={constrained_profile}"
     );
     std::fs::remove_dir_all(root).unwrap();
 }
