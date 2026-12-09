@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 rock-core = { path = "../rock-core" }
 rock-algebra = { path = "../rock-algebra" }
-sqlparser = { version = "=0.63.0", default-features = false, features = ["std"] }
+sqlparser = { version = "=0.64.0", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "forbid"
