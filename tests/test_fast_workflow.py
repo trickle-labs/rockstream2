@@ -73,7 +73,7 @@ jobs:
 ''',
             '''      - name: Run fast checks
         id: fast_checks
-        timeout-minutes: 5
+        timeout-minutes: 6
         run: scripts/check-fast.sh
 ''',
             '''      - name: Test the standalone storage probe
