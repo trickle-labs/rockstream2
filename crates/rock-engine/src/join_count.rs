@@ -237,6 +237,15 @@ impl<'a> JoinCountEngine<'a> {
     pub fn last_work(&self) -> usize {
         self.last_work
     }
+    /// Current engine-owned logical state charge as `(rows, bytes)`.
+    /// Excludes plan descriptors and allocator/container overhead.
+    pub fn accounted_state(&self) -> Option<(usize, usize)> {
+        let (count_rows, count_bytes) = self.count.accounted_state();
+        Some((
+            self.join.state_rows.checked_add(count_rows)?,
+            self.join.state_bytes.checked_add(count_bytes)?,
+        ))
+    }
     pub fn epoch(&self) -> Epoch {
         self.count.epoch()
     }
