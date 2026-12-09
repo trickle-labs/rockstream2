@@ -5536,6 +5536,7 @@ async fn record_p25_compaction_pressure(
     held_snapshots: &mut Vec<ResultSnapshot>,
     expected_cut: &BTreeMap<String, (i64, String)>,
     decoded_input_bytes: usize,
+    overlapped_publication: bool,
 ) {
     let marker = root.join("ready");
     let boundary = std::fs::read_to_string(&marker).unwrap();
@@ -5564,7 +5565,7 @@ async fn record_p25_compaction_pressure(
     let headroom_bytes = limit.saturating_sub(vm_peak_bytes);
     std::fs::write(root.join("profile-compaction"), &profile).unwrap();
     eprintln!(
-        "P2.5 compaction pressure: boundary={boundary} fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} recovery_reserve_satisfied={} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
+        "P2.5 compaction pressure: boundary={boundary} overlapped_publication={overlapped_publication} fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} recovery_reserve_satisfied={} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
         headroom_bytes >= 128 * 1024 * 1024,
         held_snapshots.len(),
         held_snapshots.last().unwrap().rows.len()
@@ -5606,13 +5607,13 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         .await
         .unwrap();
 
-    let region = p25_region(1);
+    let unrelated_region = p25_region(1);
     let customer_id = 120_000;
     let mut customers = BTreeMap::from([(
         customer_id,
         Row::new(
             &schemas[0].image,
-            vec![Value::BigInt(customer_id), Value::Text(region.clone())],
+            vec![Value::BigInt(customer_id), Value::Text("hot-1".to_owned())],
         )
         .unwrap(),
     )]);
@@ -5641,7 +5642,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             id,
             Row::new(
                 &schemas[0].image,
-                vec![Value::BigInt(id), Value::Text(region.clone())],
+                vec![Value::BigInt(id), Value::Text(unrelated_region.clone())],
             )
             .unwrap(),
         );
@@ -5713,12 +5714,9 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         "unrelated decoded input leaves the exact W1-G result unchanged"
     );
     boundaries.metrics.reset();
-    boundaries
-        .block_compaction_write
-        .store(true, Ordering::Release);
     let mut compaction_seen = false;
     for update in 0..2u64 {
-        let next_region = p25_region(update + 2);
+        let next_region = format!("hot-{}", update + 2);
         let before = customers[&customer_id].clone();
         let after = Row::new(
             &schemas[0].image,
@@ -5750,6 +5748,11 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             AcceptResult::Accepted(token) => token,
             AcceptResult::Rejected(_) => panic!("hot customer update was rejected"),
         };
+        if update == 1 {
+            boundaries
+                .block_compaction_write
+                .store(true, Ordering::Release);
+        }
         let compaction_during_publication = {
             let publication = runtime.wait_for_publication(token);
             tokio::pin!(publication);
@@ -5768,6 +5771,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                                 &mut held_snapshots,
                                 &expected_cut,
                                 decoded_input_bytes,
+                                true,
                             )
                             .await;
                             boundaries.release_compaction_write.notify_one();
@@ -5799,6 +5803,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                                     &mut held_snapshots,
                                     &expected_cut,
                                     decoded_input_bytes,
+                                    false,
                                 )
                                 .await;
                                 boundaries.release_compaction_write.notify_one();
