@@ -1,6 +1,6 @@
 # ADR 0008: step-by-step vertical delivery with a small, honest verification stack
 
-**Status:** Proposed engineering policy. **Date:** 2026-11-26. **Owners:** technical lead and verification role.
+**Status:** Working verification policy; the declared G0 and G1 milestones are accepted within their recorded scope. The [maintainer integration decision in #95](https://github.com/trickle-labs/rockstream2/issues/95) applies the procedural integration policy; later qualification and release remain separate. **Date:** 2026-11-26. **Owners:** technical lead and verification role.
 
 ## Decision
 
