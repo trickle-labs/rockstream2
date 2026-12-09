@@ -558,6 +558,15 @@ pub struct PublicationGroupPlanDescriptor {
     pub status: PublicationGroupStatus,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DurablePublicationGroupSnapshot {
+    pub revision: u64,
+    pub fence: Fence,
+    pub input_head: Epoch,
+    pub plan: PublicationGroupPlanDescriptor,
+    pub publications: Vec<Publication>,
+}
+
 #[derive(Clone, Debug)]
 struct PublicationGroup {
     descriptor: Option<GroupDescriptor>,
@@ -656,6 +665,35 @@ impl DurableAdmission {
             catalog_snapshot(&manifest, limits)?,
             group_plan_descriptors(&manifest, limits)?,
         ))
+    }
+
+    /// Read one group's plan, status, and published heads from one root revision.
+    pub async fn read_publication_group_snapshot(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        limits: DurableLimits,
+        group_id: PublicationGroupId,
+    ) -> Result<Option<DurablePublicationGroupSnapshot>, DurableError> {
+        validate_limits(limits)?;
+        let Some(manifest) = Self::load_manifest_only(&store, &root_path, scope, limits).await?
+        else {
+            return Ok(None);
+        };
+        let Some(plan) = group_publication_descriptor(&manifest, group_id)? else {
+            return Ok(None);
+        };
+        let group = manifest
+            .publication_groups
+            .get(&group_id)
+            .ok_or(DurableError::Corrupt)?;
+        Ok(Some(DurablePublicationGroupSnapshot {
+            revision: manifest.revision,
+            fence: manifest.fence,
+            input_head: manifest.input_head,
+            plan,
+            publications: clone_publications(&group.publications, limits)?,
+        }))
     }
 
     pub async fn open(
@@ -2450,86 +2488,177 @@ fn group_plan_descriptors(
     manifest: &Manifest,
     limits: DurableLimits,
 ) -> Result<Vec<PublicationGroupPlanDescriptor>, DurableError> {
-    let default_id = default_publication_group(manifest.scope);
-    let root_descriptor = manifest.plan_descriptor.as_deref();
     let mut result = Vec::new();
     result
         .try_reserve_exact(manifest.publication_groups.len())
         .map_err(|_| DurableError::ResourceLimit)?;
-    for (&group_id, group) in &manifest.publication_groups {
-        let mut members = match &group.descriptor {
-            Some(descriptor) => clone_recovered_members(&descriptor.members)?,
-            None => BTreeMap::new(),
-        };
-        if members.is_empty()
-            && group_id == default_id
-            && let Some(publication) = group.publications.last()
-        {
-            members.insert(
-                ViewId(group_id.0),
-                recovered_member_from_publication(ViewId(group_id.0), publication),
-            );
+    for &group_id in manifest.publication_groups.keys() {
+        if let Some(descriptor) = group_plan_descriptor(manifest, group_id, limits)? {
+            result.push(descriptor);
         }
-        if members.is_empty() && group_id == default_id && root_descriptor.is_some() {
+    }
+    Ok(result)
+}
+
+fn group_plan_descriptor(
+    manifest: &Manifest,
+    group_id: PublicationGroupId,
+    limits: DurableLimits,
+) -> Result<Option<PublicationGroupPlanDescriptor>, DurableError> {
+    let default_id = default_publication_group(manifest.scope);
+    let root_descriptor = manifest.plan_descriptor.as_deref();
+    let group = manifest
+        .publication_groups
+        .get(&group_id)
+        .ok_or(DurableError::UnknownPublicationGroup)?;
+    let mut members = match &group.descriptor {
+        Some(descriptor) => clone_recovered_members(&descriptor.members)?,
+        None => BTreeMap::new(),
+    };
+    if members.is_empty()
+        && group_id == default_id
+        && let Some(publication) = group.publications.last()
+    {
+        members.insert(
+            ViewId(group_id.0),
+            recovered_member_from_publication(ViewId(group_id.0), publication),
+        );
+    }
+    if members.is_empty() && group_id == default_id && root_descriptor.is_some() {
+        members.insert(
+            ViewId(group_id.0),
+            RecoveredPublicationViewDescriptor {
+                view_id: ViewId(group_id.0),
+                plan_revision: None,
+                plan_digest: None,
+                schema_revision: None,
+                schema_digest: None,
+                input_schema_digest: None,
+                plan_descriptor: root_descriptor.map(copy_bounded).transpose()?,
+            },
+        );
+    }
+    if group_id == default_id && members.len() == 1 {
+        let member = members.values_mut().next().ok_or(DurableError::Corrupt)?;
+        if let (Some(root), Some(member_bytes)) =
+            (root_descriptor, member.plan_descriptor.as_deref())
+            && root != member_bytes
+        {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        if member.plan_descriptor.is_none() {
+            member.plan_descriptor = root_descriptor.map(copy_bounded).transpose()?;
+        }
+    }
+    let has_saved_plan = !members.is_empty()
+        && members.values().all(|member| {
+            member
+                .plan_descriptor
+                .as_ref()
+                .is_some_and(|bytes| !bytes.is_empty())
+        });
+    if !has_saved_plan {
+        if !group.publications.is_empty() || group.pending_publication.is_some() {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        return Ok(None);
+    }
+    for member in members.values_mut() {
+        let bytes = member
+            .plan_descriptor
+            .as_ref()
+            .ok_or(DurableError::IncompatiblePlan)?;
+        if bytes.len() > limits.max_manifest_bytes {
+            return Err(DurableError::ResourceLimit);
+        }
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(bytes.len())
+            .map_err(|_| DurableError::ResourceLimit)?;
+        copy.extend_from_slice(bytes);
+        member.plan_descriptor = Some(copy);
+    }
+    Ok(Some(PublicationGroupPlanDescriptor {
+        group_id,
+        members,
+        status: group.status,
+    }))
+}
+
+fn group_publication_descriptor(
+    manifest: &Manifest,
+    group_id: PublicationGroupId,
+) -> Result<Option<PublicationGroupPlanDescriptor>, DurableError> {
+    let group = manifest
+        .publication_groups
+        .get(&group_id)
+        .ok_or(DurableError::UnknownPublicationGroup)?;
+    let mut members = BTreeMap::new();
+    if let Some(descriptor) = &group.descriptor {
+        for (&view_id, member) in &descriptor.members {
             members.insert(
-                ViewId(group_id.0),
+                view_id,
                 RecoveredPublicationViewDescriptor {
-                    view_id: ViewId(group_id.0),
-                    plan_revision: None,
-                    plan_digest: None,
-                    schema_revision: None,
-                    schema_digest: None,
-                    input_schema_digest: None,
-                    plan_descriptor: root_descriptor.map(copy_bounded).transpose()?,
+                    view_id: member.view_id,
+                    plan_revision: member.plan_revision,
+                    plan_digest: member.plan_digest,
+                    schema_revision: member.schema_revision,
+                    schema_digest: member.schema_digest,
+                    input_schema_digest: member.input_schema_digest,
+                    plan_descriptor: None,
                 },
             );
         }
-        if group_id == default_id && members.len() == 1 {
-            let member = members.values_mut().next().ok_or(DurableError::Corrupt)?;
-            if let (Some(root), Some(member_bytes)) =
-                (root_descriptor, member.plan_descriptor.as_deref())
-                && root != member_bytes
-            {
-                return Err(DurableError::IncompatiblePlan);
-            }
-            if member.plan_descriptor.is_none() {
-                member.plan_descriptor = root_descriptor.map(copy_bounded).transpose()?;
-            }
-        }
-        let has_saved_plan = !members.is_empty()
-            && members.values().all(|member| {
-                member
-                    .plan_descriptor
-                    .as_ref()
-                    .is_some_and(|bytes| !bytes.is_empty())
-            });
-        if !has_saved_plan {
-            if !group.publications.is_empty() || group.pending_publication.is_some() {
-                return Err(DurableError::IncompatiblePlan);
-            }
-            continue;
-        }
-        for member in members.values_mut() {
-            let bytes = member
-                .plan_descriptor
-                .as_ref()
-                .ok_or(DurableError::IncompatiblePlan)?;
-            if bytes.len() > limits.max_manifest_bytes {
-                return Err(DurableError::ResourceLimit);
-            }
-            let mut copy = Vec::new();
-            copy.try_reserve_exact(bytes.len())
-                .map_err(|_| DurableError::ResourceLimit)?;
-            copy.extend_from_slice(bytes);
-            member.plan_descriptor = Some(copy);
-        }
-        result.push(PublicationGroupPlanDescriptor {
-            group_id,
-            members,
-            status: group.status,
+    } else if group_id == default_publication_group(manifest.scope)
+        && let Some(publication) = group.publications.last()
+    {
+        members.insert(
+            ViewId(group_id.0),
+            recovered_member_from_publication(ViewId(group_id.0), publication),
+        );
+    }
+    if members.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(PublicationGroupPlanDescriptor {
+        group_id,
+        members,
+        status: group.status,
+    }))
+}
+
+fn clone_publications(
+    publications: &[Publication],
+    limits: DurableLimits,
+) -> Result<Vec<Publication>, DurableError> {
+    let max_publications = limits
+        .max_input_segments
+        .checked_add(1)
+        .ok_or(DurableError::ResourceLimit)?;
+    if publications.len() > max_publications {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut copied = Vec::new();
+    copied
+        .try_reserve_exact(publications.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for publication in publications {
+        let snapshot_key = copy_bounded(publication.snapshot_key.as_bytes())?;
+        copied.push(Publication {
+            id: publication.id,
+            parent: publication.parent,
+            upper: publication.upper,
+            owner_generation: publication.owner_generation,
+            staging_owner_generation: publication.staging_owner_generation,
+            plan_revision: publication.plan_revision,
+            plan_digest: publication.plan_digest,
+            schema_revision: publication.schema_revision,
+            schema_digest: publication.schema_digest,
+            snapshot_key: String::from_utf8(snapshot_key).map_err(|_| DurableError::Corrupt)?,
+            snapshot_bytes: publication.snapshot_bytes,
+            snapshot_digest: publication.snapshot_digest,
         });
     }
-    Ok(result)
+    Ok(copied)
 }
 
 fn empty_manifest(scope: Scope, fence: Fence) -> Manifest {
@@ -6868,6 +6997,21 @@ mod codec_tests {
                 view_id,
             }]
         ));
+        let serving = DurableAdmission::read_publication_group_snapshot(
+            store,
+            root,
+            scope(),
+            limits,
+            group_id,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(serving.revision, state.revision());
+        assert_eq!(serving.fence, next_fence);
+        assert_eq!(serving.plan.group_id, group_id);
+        assert_eq!(serving.plan.members[&view_id].plan_digest, Some([1; 32]));
+        assert!(serving.publications.is_empty());
     }
 
     #[tokio::test]
