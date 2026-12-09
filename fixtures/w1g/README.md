@@ -20,6 +20,10 @@ that it differs from batch evaluation at cut 2.
 The PostgreSQL oracle rejects transaction epochs outside 0–3 and expected cuts
 outside 0–4 before executing SQL, so no fixture row is silently omitted.
 
+The bounded, kernel-only v1/v2 comparison contract and its local exact-cut
+results are recorded in [comparison-contract.md](comparison-contract.md). It
+does not claim durable service parity or performance benefit.
+
 The [paired reference test](../../crates/rock-algebra/tests/w1g_count_sum.rs)
 compares every reconstructed batch cut against the handwritten expected rows and
 [captured donor cut lines](donor-count-sum-cuts.txt). Those lines are the `cut`
