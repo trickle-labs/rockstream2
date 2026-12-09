@@ -5778,7 +5778,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             boundaries
                 .block_compaction_write
                 .store(true, Ordering::Release);
-            wait_for_compaction_marker(&marker, &root.join("g2/db"), l0_sources).await;
+            wait_for_compaction_marker(&marker, &root.join("g2/db")).await;
             record_p25_compaction_pressure(
                 &root,
                 &boundaries,
