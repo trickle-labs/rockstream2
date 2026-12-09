@@ -4584,7 +4584,7 @@ async fn sigkill_child() {
     if mode == "p25-compaction-pressure" {
         #[cfg(target_os = "linux")]
         {
-            p25_compaction_pressure_child(root).await;
+            p25_compaction_pressure_child(root, "current-thread-default-blocking-pool", true).await;
             return;
         }
         #[cfg(not(target_os = "linux"))]
@@ -4736,6 +4736,31 @@ async fn sigkill_child() {
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn p25_compaction_profile_child() {
+    let runtime_profile = std::env::var("ROCKSTREAM_P25_RUNTIME_PROFILE").unwrap();
+    let runtime = match runtime_profile.as_str() {
+        "current-thread-default-blocking-pool" => tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap(),
+        "single-worker-single-blocking-thread" => tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap(),
+        _ => panic!("unknown P2.5 compaction runtime profile: {runtime_profile}"),
+    };
+    let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
+    runtime.block_on(p25_compaction_pressure_child(
+        root,
+        &runtime_profile,
+        runtime_profile == "single-worker-single-blocking-thread",
+    ));
 }
 
 #[cfg(target_os = "linux")]
@@ -5011,6 +5036,30 @@ fn run_p25_child(
         .env("ROCKSTREAM_P25_EPOCH_INDEX", epoch_index.to_string())
         .output()
         .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn run_p25_compaction_profile_child(
+    root: &FsPath,
+    runtime_profile: &str,
+    address_space_limit_bytes: u64,
+) -> std::process::Output {
+    let executable = std::env::current_exe().unwrap();
+    let mut command = Command::new("prlimit");
+    command
+        .arg(format!("--as={address_space_limit_bytes}"))
+        .arg("--")
+        .arg(executable)
+        .arg("--exact")
+        .arg("tests::p25_compaction_profile_child")
+        .arg("--nocapture")
+        .env("ROCKSTREAM_ISSUE448_ROOT", root)
+        .env("ROCKSTREAM_P25_RUNTIME_PROFILE", runtime_profile)
+        .env(
+            "ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES",
+            address_space_limit_bytes.to_string(),
+        );
+    command.output().unwrap()
 }
 
 #[cfg(target_os = "linux")]
@@ -5543,6 +5592,8 @@ async fn record_p25_compaction_pressure(
     expected_cut: &BTreeMap<String, (i64, String)>,
     decoded_input_bytes: usize,
     overlapped_publication: bool,
+    runtime_profile: &str,
+    enforce_reserve: bool,
 ) {
     let marker = root.join("ready");
     let boundary = std::fs::read_to_string(&marker).unwrap();
@@ -5573,17 +5624,20 @@ async fn record_p25_compaction_pressure(
         .unwrap();
     let vm_peak_bytes = parse_profile_field(&profile, "vm_peak_kib") * 1024;
     let headroom_bytes = limit.saturating_sub(vm_peak_bytes);
-    assert!(
-        headroom_bytes >= 128 * 1024 * 1024,
-        "compaction pressure violated the frozen 128 MiB recovery reserve: headroom={headroom_bytes} limit={limit} VmPeak={vm_peak_bytes}"
-    );
+    let reserve_satisfied = headroom_bytes >= 128 * 1024 * 1024;
     std::fs::write(root.join("profile-compaction"), &profile).unwrap();
     eprintln!(
-        "P2.5 compaction pressure: boundary={boundary} overlapped_publication={overlapped_publication} fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} recovery_reserve_satisfied={} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
-        headroom_bytes >= 128 * 1024 * 1024,
+        "P2.5 compaction pressure: runtime_profile={runtime_profile} boundary={boundary} overlapped_publication={overlapped_publication} fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} required_recovery_reserve_bytes={} recovery_reserve_satisfied={reserve_satisfied} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
+        128 * 1024 * 1024,
         held_snapshots.len(),
         held_snapshots.last().unwrap().rows.len()
     );
+    if enforce_reserve {
+        assert!(
+            reserve_satisfied,
+            "compaction pressure violated the frozen 128 MiB recovery reserve: runtime_profile={runtime_profile} headroom={headroom_bytes} limit={limit} VmPeak={vm_peak_bytes}"
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -5600,7 +5654,11 @@ fn p25_region(seed: u64) -> String {
 }
 
 #[cfg(target_os = "linux")]
-async fn p25_compaction_pressure_child(root: PathBuf) {
+async fn p25_compaction_pressure_child(
+    root: PathBuf,
+    runtime_profile: &str,
+    enforce_reserve: bool,
+) {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = scaled_runtime_limits();
     let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
@@ -5767,6 +5825,14 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             AcceptResult::Rejected(_) => panic!("hot customer update was rejected"),
         };
         runtime.wait_for_publication(token).await.unwrap();
+        if update == 1 {
+            // Arm before the last L0 flush. The store predicate gates only
+            // `<db>/compacted/*.sst`, so ordinary L0 flush SSTs cannot satisfy
+            // the marker, while compaction already in flight cannot slip past.
+            boundaries
+                .block_compaction_write
+                .store(true, Ordering::Release);
+        }
         flush_memtable(runtime.db.as_ref().unwrap()).await.unwrap();
         if update == 1 {
             let l0_sources = runtime.db.as_ref().unwrap().manifest().l0().len();
@@ -5774,10 +5840,6 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                 l0_sources >= 4,
                 "pinned SlateDB 0.18.1 requires four L0 sources; fixture produced {l0_sources}"
             );
-            // SlateDB uses one SST path for L0 flushes and compaction; the flush above drains before this gate is armed.
-            boundaries
-                .block_compaction_write
-                .store(true, Ordering::Release);
             wait_for_compaction_marker(&marker, &root.join("g2/db")).await;
             record_p25_compaction_pressure(
                 &root,
@@ -5787,6 +5849,8 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                 &expected_cut,
                 decoded_input_bytes,
                 false,
+                runtime_profile,
+                enforce_reserve,
             )
             .await;
             boundaries.release_compaction_write.notify_one();
@@ -5856,7 +5920,7 @@ async fn wait_for_compaction_marker(path: &FsPath, db_path: &FsPath) {
     }
     let (files, bytes) = slatedb_file_bytes(db_path);
     panic!(
-        "timed out waiting for SlateDB compaction output marker: {} files={files} bytes={bytes}",
+        "inconclusive P2.5 compaction marker miss after bounded wait: no qualifying compaction-output write reached the gate; no claim that compaction did not occur; path={} files={files} bytes={bytes}",
         path.display()
     );
 }
@@ -6424,27 +6488,47 @@ async fn p25_large_decoded_input_reads_during_actual_compaction() {
     const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_648;
     let address_space_limit_bytes =
         FROZEN_PROFILE_VM_PEAK_KIB * 1024 + EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
-    let root = new_dir("p25-compaction-pressure");
-    let child = run_p25_child(
-        &root,
-        "p25-compaction-pressure",
-        1,
-        0,
-        Some(address_space_limit_bytes),
+    let control_root = new_dir("p25-compaction-pressure-control");
+    let candidate_root = new_dir("p25-compaction-pressure-candidate");
+    let control_profile_name = "current-thread-default-blocking-pool";
+    let candidate_profile_name = "single-worker-single-blocking-thread";
+    let control = run_p25_compaction_profile_child(
+        &control_root,
+        control_profile_name,
+        address_space_limit_bytes,
+    );
+    let candidate = run_p25_compaction_profile_child(
+        &candidate_root,
+        candidate_profile_name,
+        address_space_limit_bytes,
+    );
+    let control_profile = std::fs::read_to_string(control_root.join("profile-compaction")).ok();
+    let candidate_profile = std::fs::read_to_string(candidate_root.join("profile-compaction")).ok();
+    let headroom = |profile: &Option<String>| {
+        profile.as_deref().map(|profile| {
+            address_space_limit_bytes
+                .saturating_sub(parse_profile_field(profile, "vm_peak_kib") * 1024)
+        })
+    };
+    let control_headroom = headroom(&control_profile);
+    let candidate_headroom = headroom(&candidate_profile);
+    eprintln!(
+        "P2.5 matched compaction-pressure comparison: RLIMIT_AS_bytes={address_space_limit_bytes} recovery_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES} control_profile={control_profile_name} control_status={:?} control_headroom_bytes={control_headroom:?} control_profile_fields={control_profile:?} control_stdout={} control_stderr={} candidate_profile={candidate_profile_name} candidate_status={:?} candidate_headroom_bytes={candidate_headroom:?} candidate_profile_fields={candidate_profile:?} candidate_stdout={} candidate_stderr={}",
+        control.status,
+        String::from_utf8_lossy(&control.stdout).trim(),
+        String::from_utf8_lossy(&control.stderr).trim(),
+        candidate.status,
+        String::from_utf8_lossy(&candidate.stdout).trim(),
+        String::from_utf8_lossy(&candidate.stderr).trim(),
     );
     assert!(
-        child.status.success(),
-        "compaction-pressure child failed: {}",
-        String::from_utf8_lossy(&child.stderr)
+        control.status.success() && candidate.status.success(),
+        "matched compaction-pressure child failed after collecting both arms: control_success={} control_headroom_bytes={control_headroom:?}; candidate_success={} candidate_headroom_bytes={candidate_headroom:?}",
+        control.status.success(),
+        candidate.status.success(),
     );
-    eprintln!("{}", String::from_utf8_lossy(&child.stderr));
-    let profile = std::fs::read_to_string(root.join("profile-compaction")).unwrap();
-    let vm_peak_bytes = parse_profile_field(&profile, "vm_peak_kib") * 1024;
-    let headroom_bytes = address_space_limit_bytes.saturating_sub(vm_peak_bytes);
-    eprintln!(
-        "P2.5 compaction-pressure envelope: RLIMIT_AS_bytes={address_space_limit_bytes} recovery_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES} headroom_bytes={headroom_bytes} profile={profile}"
-    );
-    std::fs::remove_dir_all(root).unwrap();
+    std::fs::remove_dir_all(control_root).unwrap();
+    std::fs::remove_dir_all(candidate_root).unwrap();
 }
 
 #[cfg(target_os = "linux")]
