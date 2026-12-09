@@ -5744,65 +5744,65 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             AcceptResult::Accepted(token) => token,
             AcceptResult::Rejected(_) => panic!("hot customer update was rejected"),
         };
-        let publication = runtime.wait_for_publication(token);
-        tokio::pin!(publication);
-        let publication_complete = loop {
-            tokio::select! {
-                result = &mut publication => {
-                    result.unwrap();
-                    break true;
-                }
-                found = wait_briefly_for_marker(&marker) => {
-                    if found {
+        let compaction_during_publication = {
+            let publication = runtime.wait_for_publication(token);
+            tokio::pin!(publication);
+            loop {
+                tokio::select! {
+                    result = &mut publication => {
+                        result.unwrap();
                         break false;
+                    }
+                    found = wait_briefly_for_marker(&marker) => {
+                        if found {
+                            record_p25_compaction_pressure(
+                                &root,
+                                &boundaries,
+                                &retained_pin,
+                                &mut held_snapshots,
+                                &expected_cut,
+                                decoded_input_bytes,
+                            )
+                            .await;
+                            boundaries.release_compaction_write.notify_one();
+                            publication.await.unwrap();
+                            break true;
+                        }
                     }
                 }
             }
         };
-        if !publication_complete {
-            record_p25_compaction_pressure(
-                &root,
-                &boundaries,
-                &retained_pin,
-                &mut held_snapshots,
-                &expected_cut,
-                decoded_input_bytes,
-            )
-            .await;
-            boundaries.release_compaction_write.notify_one();
-            publication.await.unwrap();
+        if compaction_during_publication {
             compaction_seen = true;
         } else {
-            drop(publication);
-            let flush = runtime.db.as_ref().unwrap().flush();
-            tokio::pin!(flush);
-            let flush_complete = loop {
-                tokio::select! {
-                    result = &mut flush => {
-                        result.unwrap();
-                        break true;
-                    }
-                    found = wait_briefly_for_marker(&marker) => {
-                        if found {
+            compaction_seen = {
+                let flush = runtime.db.as_ref().unwrap().flush();
+                tokio::pin!(flush);
+                loop {
+                    tokio::select! {
+                        result = &mut flush => {
+                            result.unwrap();
                             break false;
+                        }
+                        found = wait_briefly_for_marker(&marker) => {
+                            if found {
+                                record_p25_compaction_pressure(
+                                    &root,
+                                    &boundaries,
+                                    &retained_pin,
+                                    &mut held_snapshots,
+                                    &expected_cut,
+                                    decoded_input_bytes,
+                                )
+                                .await;
+                                boundaries.release_compaction_write.notify_one();
+                                flush.await.unwrap();
+                                break true;
+                            }
                         }
                     }
                 }
             };
-            if !flush_complete {
-                record_p25_compaction_pressure(
-                    &root,
-                    &boundaries,
-                    &retained_pin,
-                    &mut held_snapshots,
-                    &expected_cut,
-                    decoded_input_bytes,
-                )
-                .await;
-                boundaries.release_compaction_write.notify_one();
-                flush.await.unwrap();
-                compaction_seen = true;
-            }
         }
         let upper = Epoch(update + 3);
         assert_eq!(
