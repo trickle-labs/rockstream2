@@ -73,7 +73,6 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders *",
         "SELECT random() FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
-        "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
         "SELECT 1 + 2 FROM orders",
         "SELECT amount FROM orders WHERE 1 = 1",
@@ -102,6 +101,20 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         ),
         Err(BindError::UnknownRelation)
     );
+}
+
+#[test]
+fn postgres_string_literal_aliases_are_invalid_sql() {
+    for sql in [
+        "SELECT amount AS 'x' FROM orders",
+        "SELECT o.amount FROM orders AS 'o'",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::InvalidSql),
+            "{sql}"
+        );
+    }
 }
 
 #[test]
@@ -331,7 +344,6 @@ fn qualified_names_resolve_only_to_the_visible_relation() {
     for sql in [
         "SELECT orders.o.amount FROM orders AS o",
         "SELECT o.amount FROM orders AS o(x)",
-        "SELECT o.amount FROM orders AS 'o'",
     ] {
         assert_eq!(
             bind(sql, "orders", RelationId(7), input.clone()),
@@ -339,6 +351,15 @@ fn qualified_names_resolve_only_to_the_visible_relation() {
             "{sql}"
         );
     }
+    assert_eq!(
+        bind(
+            "SELECT o.amount FROM orders AS 'o'",
+            "orders",
+            RelationId(7),
+            input.clone()
+        ),
+        Err(BindError::InvalidSql)
+    );
     assert_eq!(
         bind(
             "SELECT o.missing FROM orders AS o",
