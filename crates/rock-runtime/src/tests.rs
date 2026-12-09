@@ -5617,7 +5617,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         .unwrap(),
     )]);
     let decimal = DecimalType::new(18, 2).unwrap();
-    let orders: BTreeMap<_, _> = (0..255)
+    let orders: BTreeMap<_, _> = (0..239)
         .map(|index| {
             let id = 130_000 + i64::from(index);
             (
@@ -5634,7 +5634,25 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             )
         })
         .collect();
+    let mut unrelated = BTreeMap::new();
+    for index in 0..16 {
+        let id = 140_000 + i64::from(index);
+        unrelated.insert(
+            id,
+            Row::new(
+                &schemas[0].image,
+                vec![Value::BigInt(id), Value::Text(region.clone())],
+            )
+            .unwrap(),
+        );
+    }
     let mut seed_changes = pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customers);
+    seed_changes.extend(pk_changes(
+        CUSTOMERS,
+        &schemas[0].key,
+        &BTreeMap::new(),
+        &unrelated,
+    ));
     seed_changes.extend(pk_changes(
         ORDERS,
         &schemas[1].key,
@@ -5665,18 +5683,6 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
     assert_eq!(observed(&retained_snapshot), expected_cut);
     let mut held_snapshots = vec![retained_snapshot];
 
-    let mut unrelated = BTreeMap::new();
-    for index in 0..16 {
-        let id = 140_000 + i64::from(index);
-        unrelated.insert(
-            id,
-            Row::new(
-                &schemas[0].image,
-                vec![Value::BigInt(id), Value::Text(region.clone())],
-            )
-            .unwrap(),
-        );
-    }
     let large_input = InputTransaction {
         identity: InputIdentity {
             client: CLIENT,
@@ -5685,7 +5691,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
-        changes: pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &unrelated),
+        changes: pk_changes(CUSTOMERS, &schemas[0].key, &unrelated, &BTreeMap::new()),
     };
     assert_eq!(large_input.changes.len(), 16);
     let decoded_input_bytes = unrelated
