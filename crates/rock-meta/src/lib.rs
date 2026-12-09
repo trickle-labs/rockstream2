@@ -7,12 +7,13 @@
 mod durable;
 
 pub use durable::{
-    AcceptedInput, DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence,
-    GroupStatus, InputIdentity, InputTransaction, Publication, PublicationGroupId,
+    AcceptedInput, CatalogSchemaRecord, CatalogSnapshot, CatalogViewBinding, CatalogViewRecord,
+    DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence, GroupStatus,
+    InputIdentity, InputTransaction, Publication, PublicationGroupId,
     PublicationGroupPlanDescriptor, PublicationGroupRequest, PublicationGroupStatus, PublicationId,
     PublicationViewDescriptor, Quarantine, QuarantineCode, RecoveredPublicationViewDescriptor,
     RelationSchema, ReplayState, ResultDelta, ResultGroupRecord, ResultRecord, ResultSnapshot,
-    Scope, ViewId, decode_result_delta, decode_result_record, decode_result_snapshot,
+    SchemaId, Scope, ViewId, decode_result_delta, decode_result_record, decode_result_snapshot,
     default_publication_group, encode_result_delta, encode_result_record, encode_result_snapshot,
     input_schema_digest, publication_group_plan_digest, publication_group_schema_digest,
     publication_id, publication_id_for_group, relation_schemas_match, snapshot_key,

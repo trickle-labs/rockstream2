@@ -20,8 +20,10 @@ const MANIFEST_FORMAT_WITH_GROUPS: u16 = 5;
 const MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING: u16 = 6;
 const MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS: u16 = 7;
 const MANIFEST_FORMAT_WITH_DROPPED_GROUPS: u16 = 8;
-const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_DROPPED_GROUPS;
+const MANIFEST_FORMAT_WITH_NAMED_CATALOG: u16 = 9;
+const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_NAMED_CATALOG;
 const CHECKSUM_BYTES: usize = 32;
+const MAX_CATALOG_NAME_BYTES: usize = 63;
 const ROOT_MAGIC: &[u8; 4] = b"RSRT";
 const MANIFEST_MAGIC: &[u8; 4] = b"RSMF";
 const SEGMENT_MAGIC: &[u8; 4] = b"RSIN";
@@ -124,6 +126,42 @@ pub struct PublicationGroupId(pub [u8; 16]);
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ViewId(pub [u8; 16]);
 
+/// Stable identity for one SQL schema namespace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SchemaId(pub [u8; 16]);
+
+/// The name-to-identity part of a named view creation request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogViewBinding {
+    pub schema_id: SchemaId,
+    pub schema_name: String,
+    pub view_name: String,
+    pub view_id: ViewId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogSchemaRecord {
+    pub id: SchemaId,
+    pub name: String,
+    pub dropped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogViewRecord {
+    pub schema_id: SchemaId,
+    pub schema_name: String,
+    pub name: String,
+    pub group_id: PublicationGroupId,
+    pub view_id: ViewId,
+    pub dropped: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogSnapshot {
+    pub schemas: Vec<CatalogSchemaRecord>,
+    pub views: Vec<CatalogViewRecord>,
+}
+
 /// Immutable plan and schema binding for one publication-group member.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PublicationViewDescriptor {
@@ -153,6 +191,7 @@ pub struct RecoveredPublicationViewDescriptor {
 pub struct PublicationGroupRequest {
     pub group_id: PublicationGroupId,
     pub members: Vec<PublicationViewDescriptor>,
+    pub catalog_bindings: Vec<CatalogViewBinding>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -249,6 +288,7 @@ pub enum DurableError {
     IncompatiblePlan,
     ResourceLimit,
     WrongScope,
+    UnknownCatalogSchema,
     UnknownPublicationGroup,
     GroupDropped,
     Fenced,
@@ -488,6 +528,21 @@ struct Manifest {
     clients: BTreeMap<ClientId, Client>,
     segments: Vec<SegmentRef>,
     publication_groups: BTreeMap<PublicationGroupId, PublicationGroup>,
+    catalog: BTreeMap<String, CatalogSchema>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CatalogSchema {
+    id: SchemaId,
+    dropped: bool,
+    views: BTreeMap<String, CatalogView>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CatalogView {
+    group_id: PublicationGroupId,
+    view_id: ViewId,
+    dropped: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -534,6 +589,7 @@ pub struct DurableAdmission {
     admission: Admission,
     validated_group_bindings:
         BTreeMap<PublicationGroupId, BTreeMap<ViewId, PublicationViewDescriptor>>,
+    validated_catalog_bindings: BTreeMap<PublicationGroupId, Vec<CatalogViewBinding>>,
     poisoned: bool,
 }
 
@@ -566,86 +622,40 @@ impl DurableAdmission {
         else {
             return Ok(Vec::new());
         };
-        let default_id = default_publication_group(scope);
-        let root_descriptor = manifest.plan_descriptor.as_deref();
-        let mut result = Vec::new();
-        result
-            .try_reserve_exact(manifest.publication_groups.len())
-            .map_err(|_| DurableError::ResourceLimit)?;
-        for (&group_id, group) in &manifest.publication_groups {
-            let mut members = match &group.descriptor {
-                Some(descriptor) => clone_recovered_members(&descriptor.members)?,
-                None => BTreeMap::new(),
-            };
-            if members.is_empty()
-                && group_id == default_id
-                && let Some(publication) = group.publications.last()
-            {
-                members.insert(
-                    ViewId(group_id.0),
-                    recovered_member_from_publication(ViewId(group_id.0), publication),
-                );
-            }
-            if members.is_empty() && group_id == default_id && root_descriptor.is_some() {
-                members.insert(
-                    ViewId(group_id.0),
-                    RecoveredPublicationViewDescriptor {
-                        view_id: ViewId(group_id.0),
-                        plan_revision: None,
-                        plan_digest: None,
-                        schema_revision: None,
-                        schema_digest: None,
-                        input_schema_digest: None,
-                        plan_descriptor: root_descriptor.map(copy_bounded).transpose()?,
-                    },
-                );
-            }
-            if group_id == default_id && members.len() == 1 {
-                let member = members.values_mut().next().ok_or(DurableError::Corrupt)?;
-                if let (Some(root), Some(member_bytes)) =
-                    (root_descriptor, member.plan_descriptor.as_deref())
-                    && root != member_bytes
-                {
-                    return Err(DurableError::IncompatiblePlan);
-                }
-                if member.plan_descriptor.is_none() {
-                    member.plan_descriptor = root_descriptor.map(copy_bounded).transpose()?;
-                }
-            }
-            let has_saved_plan = !members.is_empty()
-                && members.values().all(|member| {
-                    member
-                        .plan_descriptor
-                        .as_ref()
-                        .is_some_and(|bytes| !bytes.is_empty())
-                });
-            if !has_saved_plan {
-                if !group.publications.is_empty() || group.pending_publication.is_some() {
-                    return Err(DurableError::IncompatiblePlan);
-                }
-                continue;
-            }
-            for member in members.values_mut() {
-                let bytes = member
-                    .plan_descriptor
-                    .as_ref()
-                    .ok_or(DurableError::IncompatiblePlan)?;
-                if bytes.len() > limits.max_manifest_bytes {
-                    return Err(DurableError::ResourceLimit);
-                }
-                let mut copy = Vec::new();
-                copy.try_reserve_exact(bytes.len())
-                    .map_err(|_| DurableError::ResourceLimit)?;
-                copy.extend_from_slice(bytes);
-                member.plan_descriptor = Some(copy);
-            }
-            result.push(PublicationGroupPlanDescriptor {
-                group_id,
-                members,
-                status: group.status,
-            });
-        }
-        Ok(result)
+        group_plan_descriptors(&manifest, limits)
+    }
+
+    /// Read named schemas and views from the same bounded root manifest without fencing it.
+    pub async fn read_catalog(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        limits: DurableLimits,
+    ) -> Result<CatalogSnapshot, DurableError> {
+        validate_limits(limits)?;
+        let Some(manifest) = Self::load_manifest_only(&store, &root_path, scope, limits).await?
+        else {
+            return Ok(CatalogSnapshot::default());
+        };
+        catalog_snapshot(&manifest, limits)
+    }
+
+    /// Read the named catalog and plan descriptors from one root revision.
+    pub async fn read_catalog_and_group_plan_descriptors(
+        store: Arc<dyn ObjectStore>,
+        root_path: Path,
+        scope: Scope,
+        limits: DurableLimits,
+    ) -> Result<(CatalogSnapshot, Vec<PublicationGroupPlanDescriptor>), DurableError> {
+        validate_limits(limits)?;
+        let Some(manifest) = Self::load_manifest_only(&store, &root_path, scope, limits).await?
+        else {
+            return Ok((CatalogSnapshot::default(), Vec::new()));
+        };
+        Ok((
+            catalog_snapshot(&manifest, limits)?,
+            group_plan_descriptors(&manifest, limits)?,
+        ))
     }
 
     pub async fn open(
@@ -729,6 +739,7 @@ impl DurableAdmission {
                     root_version,
                     admission,
                     validated_group_bindings,
+                    validated_catalog_bindings: requested_catalog_bindings(groups, limits)?,
                     poisoned: false,
                 };
                 if instance.manifest.fence != fence {
@@ -749,6 +760,7 @@ impl DurableAdmission {
                     },
                     admission: Admission::new(limits.admission),
                     validated_group_bindings: requested_group_bindings(groups, limits)?,
+                    validated_catalog_bindings: requested_catalog_bindings(groups, limits)?,
                     poisoned: false,
                 };
                 validate_requested_groups(&instance.manifest, scope, fence, limits, groups, &[])?;
@@ -917,6 +929,210 @@ impl DurableAdmission {
             .map(|group| group.status)
     }
 
+    /// Create by stable `(id, name)` identity; exact retries survive later drops.
+    pub async fn create_catalog_schema(
+        &mut self,
+        id: SchemaId,
+        name: &str,
+        owner_generation: u64,
+        catalog_revision: u64,
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        validate_catalog_name(name)?;
+        let name = copy_catalog_name(name)?;
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            self.check_catalog_fence(owner_generation, catalog_revision)?;
+            if let Some(existing) = self.manifest.catalog.get(&name) {
+                return if existing.id == id {
+                    Ok(())
+                } else {
+                    Err(DurableError::Conflict)
+                };
+            }
+            if self.manifest.catalog.values().any(|schema| schema.id == id) {
+                return Err(DurableError::Conflict);
+            }
+            if self.manifest.catalog.len() >= catalog_entry_limit(self.limits)? {
+                return Err(DurableError::ResourceLimit);
+            }
+            let mut next = self.manifest.clone();
+            next.catalog.insert(
+                name.clone(),
+                CatalogSchema {
+                    id,
+                    dropped: false,
+                    views: BTreeMap::new(),
+                },
+            );
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(()),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if self
+                        .manifest
+                        .catalog
+                        .get(&name)
+                        .is_some_and(|schema| schema.id == id)
+                    {
+                        return Ok(());
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
+    }
+
+    /// Tombstone an empty schema; names and stable IDs are never reused.
+    pub async fn drop_catalog_schema(
+        &mut self,
+        id: SchemaId,
+        owner_generation: u64,
+        catalog_revision: u64,
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            self.check_catalog_fence(owner_generation, catalog_revision)?;
+            let Some((name, schema)) = self
+                .manifest
+                .catalog
+                .iter()
+                .find(|(_, schema)| schema.id == id)
+            else {
+                return Err(DurableError::UnknownCatalogSchema);
+            };
+            if schema.dropped {
+                return Ok(());
+            }
+            if schema.views.values().any(|view| !view.dropped) {
+                return Err(DurableError::Conflict);
+            }
+            let name = name.clone();
+            let mut next = self.manifest.clone();
+            next.catalog
+                .get_mut(&name)
+                .ok_or(DurableError::Corrupt)?
+                .dropped = true;
+            match self.commit_manifest(next).await {
+                Ok(()) => return Ok(()),
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if self
+                        .manifest
+                        .catalog
+                        .get(&name)
+                        .is_some_and(|schema| schema.id == id && schema.dropped)
+                    {
+                        return Ok(());
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
+    }
+
+    /// Add stable names to every member of an existing group in one root transition.
+    pub async fn create_catalog_views(
+        &mut self,
+        id: PublicationGroupId,
+        bindings: &[CatalogViewBinding],
+        owner_generation: u64,
+        catalog_revision: u64,
+    ) -> Result<(), DurableError> {
+        self.ensure_healthy()?;
+        let bindings = clone_catalog_bindings(bindings, self.limits)?;
+        if bindings.is_empty() {
+            return Err(DurableError::Conflict);
+        }
+        let mut unknown = false;
+        for _ in 0..self.limits.max_attempts {
+            self.check_catalog_fence(owner_generation, catalog_revision)?;
+            let group = self.group(id)?;
+            let descriptor = group
+                .descriptor
+                .as_ref()
+                .ok_or(DurableError::UnknownPublicationGroup)?;
+            if descriptor.catalog_revision != catalog_revision {
+                return Err(DurableError::Conflict);
+            }
+            if catalog_group_matches(&self.manifest, id, &bindings) {
+                self.validated_catalog_bindings.insert(id, bindings);
+                return Ok(());
+            }
+            if matches!(group.status, PublicationGroupStatus::Dropped { .. }) {
+                return Err(DurableError::GroupDropped);
+            }
+            validate_catalog_group_bindings(
+                &self.manifest,
+                id,
+                descriptor.members.keys().copied(),
+                &bindings,
+                self.limits,
+            )?;
+            let mut next = self.manifest.clone();
+            insert_catalog_group(&mut next, id, &bindings, self.limits)?;
+            match self.commit_manifest(next).await {
+                Ok(()) => {
+                    self.validated_catalog_bindings.insert(id, bindings);
+                    return Ok(());
+                }
+                Err(CommitError::Conflict) => self.refresh().await?,
+                Err(CommitError::Unknown) => {
+                    if self.refresh().await.is_err() {
+                        self.poisoned = true;
+                        return Err(DurableError::OutcomeUnknown);
+                    }
+                    if catalog_group_matches(&self.manifest, id, &bindings) {
+                        self.validated_catalog_bindings.insert(id, bindings);
+                        return Ok(());
+                    }
+                    unknown = true;
+                }
+                Err(CommitError::Failed(error)) => return Err(error),
+            }
+        }
+        if unknown {
+            Err(DurableError::OutcomeUnknown)
+        } else {
+            Err(DurableError::Conflict)
+        }
+    }
+
+    fn check_catalog_fence(
+        &self,
+        owner_generation: u64,
+        catalog_revision: u64,
+    ) -> Result<(), DurableError> {
+        if self.manifest.fence.owner_generation != owner_generation {
+            return Err(DurableError::Fenced);
+        }
+        if self.manifest.fence.catalog_revision != catalog_revision {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
+
     pub fn group_replay_floor(
         &self,
         id: PublicationGroupId,
@@ -973,6 +1189,11 @@ impl DurableAdmission {
         let Some(validated) = self.validated_group_bindings.get(&id) else {
             return Err(DurableError::Conflict);
         };
+        let catalog_bindings = self
+            .validated_catalog_bindings
+            .get(&id)
+            .ok_or(DurableError::Conflict)?;
+        let catalog_bindings = clone_catalog_bindings(catalog_bindings, self.limits)?;
         if validated != &requested_members {
             return Err(DurableError::Conflict);
         }
@@ -1020,7 +1241,10 @@ impl DurableAdmission {
                     if group.status != PublicationGroupStatus::Active && !matches_request {
                         return Err(DurableError::Conflict);
                     }
-                    if matches_request && group.descriptor.as_ref() == Some(&descriptor) {
+                    if matches_request
+                        && group.descriptor.as_ref() == Some(&descriptor)
+                        && catalog_group_matches(&self.manifest, id, &catalog_bindings)
+                    {
                         return Ok(());
                     }
                 }
@@ -1060,6 +1284,7 @@ impl DurableAdmission {
                     status: previous.map_or(PublicationGroupStatus::Active, |group| group.status),
                 },
             );
+            insert_catalog_group(&mut next, id, &catalog_bindings, self.limits)?;
             match self.commit_manifest(next).await {
                 Ok(()) => return Ok(()),
                 Err(CommitError::Conflict) => self.refresh().await?,
@@ -1073,6 +1298,7 @@ impl DurableAdmission {
                         .publication_groups
                         .get(&id)
                         .is_some_and(|group| group.descriptor.as_ref() == Some(&descriptor))
+                        && catalog_group_matches(&self.manifest, id, &catalog_bindings)
                     {
                         return Ok(());
                     }
@@ -1133,6 +1359,11 @@ impl DurableAdmission {
                 previous_quarantine,
             };
             group.pending_publication = None;
+            for schema in next.catalog.values_mut() {
+                for view in schema.views.values_mut().filter(|view| view.group_id == id) {
+                    view.dropped = true;
+                }
+            }
             match self.commit_manifest(next).await {
                 Ok(()) => return Ok(()),
                 Err(CommitError::Conflict) => self.refresh().await?,
@@ -2215,6 +2446,92 @@ impl DurableAdmission {
     }
 }
 
+fn group_plan_descriptors(
+    manifest: &Manifest,
+    limits: DurableLimits,
+) -> Result<Vec<PublicationGroupPlanDescriptor>, DurableError> {
+    let default_id = default_publication_group(manifest.scope);
+    let root_descriptor = manifest.plan_descriptor.as_deref();
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(manifest.publication_groups.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for (&group_id, group) in &manifest.publication_groups {
+        let mut members = match &group.descriptor {
+            Some(descriptor) => clone_recovered_members(&descriptor.members)?,
+            None => BTreeMap::new(),
+        };
+        if members.is_empty()
+            && group_id == default_id
+            && let Some(publication) = group.publications.last()
+        {
+            members.insert(
+                ViewId(group_id.0),
+                recovered_member_from_publication(ViewId(group_id.0), publication),
+            );
+        }
+        if members.is_empty() && group_id == default_id && root_descriptor.is_some() {
+            members.insert(
+                ViewId(group_id.0),
+                RecoveredPublicationViewDescriptor {
+                    view_id: ViewId(group_id.0),
+                    plan_revision: None,
+                    plan_digest: None,
+                    schema_revision: None,
+                    schema_digest: None,
+                    input_schema_digest: None,
+                    plan_descriptor: root_descriptor.map(copy_bounded).transpose()?,
+                },
+            );
+        }
+        if group_id == default_id && members.len() == 1 {
+            let member = members.values_mut().next().ok_or(DurableError::Corrupt)?;
+            if let (Some(root), Some(member_bytes)) =
+                (root_descriptor, member.plan_descriptor.as_deref())
+                && root != member_bytes
+            {
+                return Err(DurableError::IncompatiblePlan);
+            }
+            if member.plan_descriptor.is_none() {
+                member.plan_descriptor = root_descriptor.map(copy_bounded).transpose()?;
+            }
+        }
+        let has_saved_plan = !members.is_empty()
+            && members.values().all(|member| {
+                member
+                    .plan_descriptor
+                    .as_ref()
+                    .is_some_and(|bytes| !bytes.is_empty())
+            });
+        if !has_saved_plan {
+            if !group.publications.is_empty() || group.pending_publication.is_some() {
+                return Err(DurableError::IncompatiblePlan);
+            }
+            continue;
+        }
+        for member in members.values_mut() {
+            let bytes = member
+                .plan_descriptor
+                .as_ref()
+                .ok_or(DurableError::IncompatiblePlan)?;
+            if bytes.len() > limits.max_manifest_bytes {
+                return Err(DurableError::ResourceLimit);
+            }
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(bytes.len())
+                .map_err(|_| DurableError::ResourceLimit)?;
+            copy.extend_from_slice(bytes);
+            member.plan_descriptor = Some(copy);
+        }
+        result.push(PublicationGroupPlanDescriptor {
+            group_id,
+            members,
+            status: group.status,
+        });
+    }
+    Ok(result)
+}
+
 fn empty_manifest(scope: Scope, fence: Fence) -> Manifest {
     Manifest {
         scope,
@@ -2235,6 +2552,7 @@ fn empty_manifest(scope: Scope, fence: Fence) -> Manifest {
                 status: PublicationGroupStatus::Active,
             },
         )]),
+        catalog: BTreeMap::new(),
     }
 }
 
@@ -2251,6 +2569,10 @@ fn validate_requested_group_count(
             return Err(DurableError::Corrupt);
         }
         requested_member_map(&group.members, limits)?;
+        if !group.catalog_bindings.is_empty() && group.catalog_bindings.len() != group.members.len()
+        {
+            return Err(DurableError::Conflict);
+        }
     }
     Ok(())
 }
@@ -2272,6 +2594,7 @@ fn validate_requested_groups(
     accepted: &[AcceptedInput],
 ) -> Result<(), DurableError> {
     validate_requested_group_count(groups, limits)?;
+    validate_requested_catalog(manifest, groups, limits)?;
     if configured_publication_group_count(manifest) > limits.max_publication_groups
         || !manifest
             .publication_groups
@@ -2392,6 +2715,317 @@ fn requested_group_bindings(
             ))
         })
         .collect()
+}
+
+fn requested_catalog_bindings(
+    groups: &[PublicationGroupRequest],
+    limits: DurableLimits,
+) -> Result<BTreeMap<PublicationGroupId, Vec<CatalogViewBinding>>, DurableError> {
+    let mut result = BTreeMap::new();
+    for group in groups {
+        let bindings = clone_catalog_bindings(&group.catalog_bindings, limits)?;
+        if result.insert(group.group_id, bindings).is_some() {
+            return Err(DurableError::Corrupt);
+        }
+    }
+    Ok(result)
+}
+
+fn clone_catalog_bindings(
+    bindings: &[CatalogViewBinding],
+    limits: DurableLimits,
+) -> Result<Vec<CatalogViewBinding>, DurableError> {
+    if bindings.len() > limits.max_group_members {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut copied = Vec::new();
+    copied
+        .try_reserve_exact(bindings.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for binding in bindings {
+        copied.push(CatalogViewBinding {
+            schema_id: binding.schema_id,
+            schema_name: copy_catalog_name(&binding.schema_name)?,
+            view_name: copy_catalog_name(&binding.view_name)?,
+            view_id: binding.view_id,
+        });
+    }
+    Ok(copied)
+}
+
+fn catalog_entry_limit(limits: DurableLimits) -> Result<usize, DurableError> {
+    limits
+        .max_publication_groups
+        .checked_mul(limits.max_group_members)
+        .ok_or(DurableError::ResourceLimit)
+}
+
+fn validate_catalog_name(name: &str) -> Result<(), DurableError> {
+    if name.is_empty() || name.len() > MAX_CATALOG_NAME_BYTES || name.contains('\0') {
+        return Err(DurableError::IncompatiblePlan);
+    }
+    Ok(())
+}
+
+fn copy_catalog_name(name: &str) -> Result<String, DurableError> {
+    validate_catalog_name(name)?;
+    let mut copy = String::new();
+    copy.try_reserve_exact(name.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    copy.push_str(name);
+    Ok(copy)
+}
+
+fn validate_requested_catalog(
+    manifest: &Manifest,
+    groups: &[PublicationGroupRequest],
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    let mut requested_names = std::collections::BTreeSet::new();
+    let mut requested_view_ids = std::collections::BTreeSet::new();
+    for request in groups {
+        validate_catalog_group_bindings(
+            manifest,
+            request.group_id,
+            request.members.iter().map(|member| member.view_id),
+            &request.catalog_bindings,
+            limits,
+        )?;
+        for binding in &request.catalog_bindings {
+            if !requested_view_ids.insert(binding.view_id)
+                || !requested_names
+                    .insert((binding.schema_name.as_str(), binding.view_name.as_str()))
+            {
+                return Err(DurableError::Conflict);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_catalog_group_bindings(
+    manifest: &Manifest,
+    group_id: PublicationGroupId,
+    member_ids: impl Iterator<Item = ViewId> + Clone,
+    bindings: &[CatalogViewBinding],
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    let mapped = manifest
+        .catalog
+        .values()
+        .flat_map(|schema| schema.views.values())
+        .filter(|view| view.group_id == group_id)
+        .count();
+    if mapped > limits.max_group_members {
+        return Err(DurableError::ResourceLimit);
+    }
+    if bindings.is_empty() {
+        return if mapped == 0 {
+            Ok(())
+        } else {
+            Err(DurableError::IncompatiblePlan)
+        };
+    }
+    if bindings.len() > limits.max_group_members {
+        return Err(DurableError::ResourceLimit);
+    }
+    if bindings.len() != member_ids.clone().count() {
+        return Err(DurableError::Conflict);
+    }
+    let mut requested_names = std::collections::BTreeSet::new();
+    let mut requested_view_ids = std::collections::BTreeSet::new();
+    for binding in bindings {
+        validate_catalog_name(&binding.schema_name)?;
+        validate_catalog_name(&binding.view_name)?;
+        if !member_ids
+            .clone()
+            .any(|member_id| member_id == binding.view_id)
+            || !requested_view_ids.insert(binding.view_id)
+            || !requested_names.insert((binding.schema_name.as_str(), binding.view_name.as_str()))
+        {
+            return Err(DurableError::Conflict);
+        }
+        let schema = manifest
+            .catalog
+            .get(&binding.schema_name)
+            .ok_or(DurableError::UnknownCatalogSchema)?;
+        if schema.id != binding.schema_id || schema.dropped {
+            return Err(DurableError::Conflict);
+        }
+        if let Some(existing) = schema.views.get(&binding.view_name)
+            && (existing.group_id != group_id
+                || existing.view_id != binding.view_id
+                || existing.dropped)
+        {
+            return Err(DurableError::Conflict);
+        }
+        if manifest.catalog.values().any(|candidate| {
+            candidate.views.iter().any(|(name, view)| {
+                view.view_id == binding.view_id
+                    && (candidate.id != binding.schema_id || name != &binding.view_name)
+            })
+        }) {
+            return Err(DurableError::Conflict);
+        }
+    }
+    for (schema_name, schema) in &manifest.catalog {
+        for (view_name, view) in &schema.views {
+            if view.group_id == group_id
+                && (view.dropped
+                    || !bindings.iter().any(|binding| {
+                        binding.schema_id == schema.id
+                            && binding.schema_name.as_str() == schema_name.as_str()
+                            && binding.view_name.as_str() == view_name.as_str()
+                            && binding.view_id == view.view_id
+                    }))
+            {
+                return Err(DurableError::IncompatiblePlan);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn insert_catalog_group(
+    manifest: &mut Manifest,
+    group_id: PublicationGroupId,
+    bindings: &[CatalogViewBinding],
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    validate_catalog_name_count(bindings, limits)?;
+    for binding in bindings {
+        let schema = manifest
+            .catalog
+            .get(&binding.schema_name)
+            .ok_or(DurableError::UnknownCatalogSchema)?;
+        if schema.id != binding.schema_id || schema.dropped {
+            return Err(DurableError::Conflict);
+        }
+        match schema.views.get(&binding.view_name) {
+            Some(existing)
+                if existing.group_id == group_id
+                    && existing.view_id == binding.view_id
+                    && !existing.dropped => {}
+            Some(_) => return Err(DurableError::Conflict),
+            None => {
+                if manifest.catalog.values().any(|candidate| {
+                    candidate
+                        .views
+                        .values()
+                        .any(|view| view.view_id == binding.view_id)
+                }) {
+                    return Err(DurableError::Conflict);
+                }
+                manifest
+                    .catalog
+                    .get_mut(&binding.schema_name)
+                    .ok_or(DurableError::Corrupt)?
+                    .views
+                    .insert(
+                        binding.view_name.clone(),
+                        CatalogView {
+                            group_id,
+                            view_id: binding.view_id,
+                            dropped: false,
+                        },
+                    );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_catalog_name_count(
+    bindings: &[CatalogViewBinding],
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    let bound = catalog_entry_limit(limits)?;
+    if bindings.len() > limits.max_group_members || bound == 0 {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    for binding in bindings {
+        validate_catalog_name(&binding.schema_name)?;
+        validate_catalog_name(&binding.view_name)?;
+        if !seen.insert((binding.schema_id, binding.view_id)) {
+            return Err(DurableError::Conflict);
+        }
+    }
+    Ok(())
+}
+
+fn catalog_group_matches(
+    manifest: &Manifest,
+    group_id: PublicationGroupId,
+    bindings: &[CatalogViewBinding],
+) -> bool {
+    let dropped = manifest
+        .publication_groups
+        .get(&group_id)
+        .is_some_and(|group| matches!(group.status, PublicationGroupStatus::Dropped { .. }));
+    let mut mapped = 0usize;
+    for (schema_name, schema) in &manifest.catalog {
+        for (view_name, view) in &schema.views {
+            if view.group_id == group_id {
+                mapped += 1;
+                if view.dropped != dropped
+                    || !bindings.iter().any(|binding| {
+                        binding.schema_id == schema.id
+                            && binding.schema_name.as_str() == schema_name.as_str()
+                            && binding.view_name.as_str() == view_name.as_str()
+                            && binding.view_id == view.view_id
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    mapped == bindings.len()
+}
+
+fn catalog_snapshot(
+    manifest: &Manifest,
+    limits: DurableLimits,
+) -> Result<CatalogSnapshot, DurableError> {
+    let view_count = manifest.catalog.values().try_fold(0usize, |count, schema| {
+        count.checked_add(schema.views.len())
+    });
+    let view_count = view_count.ok_or(DurableError::ResourceLimit)?;
+    let bound = catalog_entry_limit(limits)?;
+    if manifest.catalog.len() > bound || view_count > bound {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut snapshot = CatalogSnapshot::default();
+    snapshot
+        .schemas
+        .try_reserve_exact(manifest.catalog.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    snapshot
+        .views
+        .try_reserve_exact(view_count)
+        .map_err(|_| DurableError::ResourceLimit)?;
+    for (schema_name, schema) in &manifest.catalog {
+        snapshot.schemas.push(CatalogSchemaRecord {
+            id: schema.id,
+            name: copy_catalog_name(schema_name)?,
+            dropped: schema.dropped,
+        });
+        for (view_name, view) in &schema.views {
+            snapshot.views.push(CatalogViewRecord {
+                schema_id: schema.id,
+                schema_name: copy_catalog_name(schema_name)?,
+                name: copy_catalog_name(view_name)?,
+                group_id: view.group_id,
+                view_id: view.view_id,
+                dropped: view.dropped,
+            });
+        }
+    }
+    Ok(snapshot)
 }
 
 fn ensure_group_active(group: &PublicationGroup) -> Result<(), DurableError> {
@@ -3381,6 +4015,64 @@ fn validate_publication_history(
             }
         }
     }
+    validate_catalog_manifest(manifest, limits)?;
+    Ok(())
+}
+
+fn validate_catalog_manifest(
+    manifest: &Manifest,
+    limits: DurableLimits,
+) -> Result<(), DurableError> {
+    let entry_limit = catalog_entry_limit(limits)?;
+    let view_count = manifest.catalog.values().try_fold(0usize, |count, schema| {
+        count.checked_add(schema.views.len())
+    });
+    if manifest.catalog.len() > entry_limit
+        || view_count.ok_or(DurableError::ResourceLimit)? > entry_limit
+    {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut schema_ids = std::collections::BTreeSet::new();
+    let mut view_ids = std::collections::BTreeSet::new();
+    let mut group_counts = BTreeMap::<PublicationGroupId, usize>::new();
+    for (schema_name, schema) in &manifest.catalog {
+        validate_catalog_name(schema_name).map_err(|_| DurableError::Corrupt)?;
+        if !schema_ids.insert(schema.id)
+            || (schema.dropped && schema.views.values().any(|view| !view.dropped))
+        {
+            return Err(DurableError::Corrupt);
+        }
+        for (view_name, view) in &schema.views {
+            validate_catalog_name(view_name).map_err(|_| DurableError::Corrupt)?;
+            if !view_ids.insert(view.view_id) {
+                return Err(DurableError::Corrupt);
+            }
+            let group = manifest
+                .publication_groups
+                .get(&view.group_id)
+                .ok_or(DurableError::Corrupt)?;
+            let descriptor = group.descriptor.as_ref().ok_or(DurableError::Corrupt)?;
+            if !descriptor.members.contains_key(&view.view_id)
+                || (view.dropped != matches!(group.status, PublicationGroupStatus::Dropped { .. }))
+            {
+                return Err(DurableError::Corrupt);
+            }
+            *group_counts.entry(view.group_id).or_default() += 1;
+        }
+    }
+    for (group_id, count) in group_counts {
+        let group = manifest
+            .publication_groups
+            .get(&group_id)
+            .ok_or(DurableError::Corrupt)?;
+        if group
+            .descriptor
+            .as_ref()
+            .is_none_or(|descriptor| descriptor.members.len() != count)
+        {
+            return Err(DurableError::Corrupt);
+        }
+    }
     Ok(())
 }
 
@@ -3748,7 +4440,11 @@ fn encode_manifest_with_version(
             | MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING
             | MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS
             | MANIFEST_FORMAT_WITH_DROPPED_GROUPS
+            | MANIFEST_FORMAT_WITH_NAMED_CATALOG
     ) {
+        return Err(DurableError::Corrupt);
+    }
+    if format_version < MANIFEST_FORMAT_WITH_NAMED_CATALOG && !manifest.catalog.is_empty() {
         return Err(DurableError::Corrupt);
     }
     let mut encoder = Encoder::new(limit);
@@ -3892,7 +4588,115 @@ fn encode_manifest_with_version(
             None => encoder.u8(0)?,
         }
     }
+    if format_version >= MANIFEST_FORMAT_WITH_NAMED_CATALOG {
+        encode_catalog(&mut encoder, &manifest.catalog)?;
+    }
     encoder.sealed()
+}
+
+fn encode_catalog(
+    encoder: &mut Encoder,
+    catalog: &BTreeMap<String, CatalogSchema>,
+) -> Result<(), DurableError> {
+    encoder.u32(u32::try_from(catalog.len()).map_err(|_| DurableError::ResourceLimit)?)?;
+    for (schema_name, schema) in catalog {
+        validate_catalog_name(schema_name)?;
+        encoder.string(schema_name)?;
+        encoder.raw(&schema.id.0)?;
+        encoder.u8(u8::from(schema.dropped))?;
+        encoder.u32(u32::try_from(schema.views.len()).map_err(|_| DurableError::ResourceLimit)?)?;
+        for (view_name, view) in &schema.views {
+            validate_catalog_name(view_name)?;
+            encoder.string(view_name)?;
+            encoder.raw(&view.group_id.0)?;
+            encoder.raw(&view.view_id.0)?;
+            encoder.u8(u8::from(view.dropped))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_catalog(
+    decoder: &mut Decoder<'_>,
+    limits: DurableLimits,
+) -> Result<BTreeMap<String, CatalogSchema>, DurableError> {
+    let entry_limit = catalog_entry_limit(limits)?;
+    let schema_count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+    if schema_count > entry_limit {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut catalog = BTreeMap::new();
+    let mut total_views = 0usize;
+    let mut previous_schema: Option<String> = None;
+    for _ in 0..schema_count {
+        let name = decoder.string(MAX_CATALOG_NAME_BYTES)?;
+        validate_catalog_name(&name)?;
+        if previous_schema
+            .as_ref()
+            .is_some_and(|previous| previous >= &name)
+        {
+            return Err(DurableError::Corrupt);
+        }
+        let id = SchemaId(
+            decoder
+                .raw(16)?
+                .try_into()
+                .map_err(|_| DurableError::Corrupt)?,
+        );
+        let dropped = decode_catalog_flag(decoder)?;
+        let view_count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+        total_views = total_views
+            .checked_add(view_count)
+            .ok_or(DurableError::ResourceLimit)?;
+        if total_views > entry_limit {
+            return Err(DurableError::ResourceLimit);
+        }
+        let mut views = BTreeMap::new();
+        let mut previous_view: Option<String> = None;
+        for _ in 0..view_count {
+            let view_name = decoder.string(MAX_CATALOG_NAME_BYTES)?;
+            validate_catalog_name(&view_name)?;
+            if previous_view
+                .as_ref()
+                .is_some_and(|previous| previous >= &view_name)
+            {
+                return Err(DurableError::Corrupt);
+            }
+            let group_id = PublicationGroupId(
+                decoder
+                    .raw(16)?
+                    .try_into()
+                    .map_err(|_| DurableError::Corrupt)?,
+            );
+            let view_id = ViewId(
+                decoder
+                    .raw(16)?
+                    .try_into()
+                    .map_err(|_| DurableError::Corrupt)?,
+            );
+            let view_dropped = decode_catalog_flag(decoder)?;
+            views.insert(
+                view_name.clone(),
+                CatalogView {
+                    group_id,
+                    view_id,
+                    dropped: view_dropped,
+                },
+            );
+            previous_view = Some(view_name);
+        }
+        catalog.insert(name.clone(), CatalogSchema { id, dropped, views });
+        previous_schema = Some(name);
+    }
+    Ok(catalog)
+}
+
+fn decode_catalog_flag(decoder: &mut Decoder<'_>) -> Result<bool, DurableError> {
+    match decoder.u8()? {
+        0 => Ok(false),
+        1 => Ok(true),
+        _ => Err(DurableError::Corrupt),
+    }
 }
 
 fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, DurableError> {
@@ -3909,6 +4713,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             MANIFEST_FORMAT_WITH_GROUP_INPUT_BINDING,
             MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS,
             MANIFEST_FORMAT_WITH_DROPPED_GROUPS,
+            MANIFEST_FORMAT_WITH_NAMED_CATALOG,
         ],
     )?;
     let manifest_format = decoder.format_version;
@@ -4229,6 +5034,11 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
     } else {
         None
     };
+    let catalog = if manifest_format >= MANIFEST_FORMAT_WITH_NAMED_CATALOG {
+        decode_catalog(&mut decoder, limits)?
+    } else {
+        BTreeMap::new()
+    };
     decoder.finish()?;
     let mut manifest = Manifest {
         scope,
@@ -4239,6 +5049,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
         clients,
         segments,
         publication_groups,
+        catalog,
     };
     if manifest_format < MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
         release_expired_group_floors(&mut manifest);
@@ -5426,6 +6237,7 @@ mod codec_tests {
         PublicationGroupRequest {
             group_id,
             members: vec![member],
+            catalog_bindings: Vec::new(),
         }
     }
 
@@ -5789,8 +6601,277 @@ mod codec_tests {
         );
     }
 
+    #[test]
+    fn named_catalog_v9_round_trips_and_v8_migrates_tombstones() {
+        let limits = durable_limits();
+        let scope = scope();
+        let group_id = default_publication_group(scope);
+        let view_id = ViewId(group_id.0);
+        let mut manifest = empty_manifest(scope, fence());
+        let group = manifest.publication_groups.get_mut(&group_id).unwrap();
+        group.descriptor = Some(GroupDescriptor {
+            catalog_revision: fence().catalog_revision,
+            members: BTreeMap::from([(
+                view_id,
+                RecoveredPublicationViewDescriptor {
+                    view_id,
+                    plan_revision: Some(1),
+                    plan_digest: Some([1; 32]),
+                    schema_revision: Some(1),
+                    schema_digest: Some([2; 32]),
+                    input_schema_digest: Some(binding_digest()),
+                    plan_descriptor: Some(plan_descriptor_bytes()),
+                },
+            )]),
+        });
+        manifest.catalog.insert(
+            "analytics".to_owned(),
+            CatalogSchema {
+                id: SchemaId([3; 16]),
+                dropped: false,
+                views: BTreeMap::from([(
+                    "orders".to_owned(),
+                    CatalogView {
+                        group_id,
+                        view_id,
+                        dropped: false,
+                    },
+                )]),
+            },
+        );
+
+        let encoded = encode_manifest(&manifest, limits.max_manifest_bytes).unwrap();
+        assert_eq!(
+            decode_manifest(&encoded, limits).unwrap().catalog,
+            manifest.catalog
+        );
+
+        let legacy = empty_manifest(scope, fence());
+        let encoded = encode_manifest_with_version(
+            &legacy,
+            limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_DROPPED_GROUPS,
+        )
+        .unwrap();
+        assert!(
+            decode_manifest(&encoded, limits)
+                .unwrap()
+                .catalog
+                .is_empty()
+        );
+
+        let dropped_group_id = PublicationGroupId([8; 16]);
+        let dropped_view_id = ViewId([9; 16]);
+        let mut legacy = empty_manifest(scope, fence());
+        legacy.publication_groups.insert(
+            dropped_group_id,
+            PublicationGroup {
+                descriptor: Some(GroupDescriptor {
+                    catalog_revision: fence().catalog_revision,
+                    members: BTreeMap::from([(
+                        dropped_view_id,
+                        RecoveredPublicationViewDescriptor {
+                            view_id: dropped_view_id,
+                            plan_revision: Some(1),
+                            plan_digest: Some([4; 32]),
+                            schema_revision: Some(1),
+                            schema_digest: Some([5; 32]),
+                            input_schema_digest: Some(binding_digest()),
+                            plan_descriptor: Some(plan_descriptor_bytes()),
+                        },
+                    )]),
+                }),
+                slate_epoch: 0,
+                replay_floor: Some(Epoch(0)),
+                pending_publication: None,
+                publications: Vec::new(),
+                status: PublicationGroupStatus::Dropped {
+                    previous_quarantine: None,
+                },
+            },
+        );
+        let v8 = encode_manifest_with_version(
+            &legacy,
+            limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_DROPPED_GROUPS,
+        )
+        .unwrap();
+        let reopened_v8 = decode_manifest(&v8, limits).unwrap();
+        assert!(matches!(
+            reopened_v8.publication_groups[&dropped_group_id].status,
+            PublicationGroupStatus::Dropped {
+                previous_quarantine: None
+            }
+        ));
+        let upgraded_v9 = decode_manifest(
+            &encode_manifest(&reopened_v8, limits.max_manifest_bytes).unwrap(),
+            limits,
+        )
+        .unwrap();
+        assert!(matches!(
+            upgraded_v9.publication_groups[&dropped_group_id].status,
+            PublicationGroupStatus::Dropped {
+                previous_quarantine: None
+            }
+        ));
+        assert_eq!(
+            upgraded_v9.publication_groups[&dropped_group_id].replay_floor,
+            Some(Epoch(0))
+        );
+        assert!(
+            upgraded_v9.publication_groups[&dropped_group_id]
+                .descriptor
+                .as_ref()
+                .unwrap()
+                .members
+                .contains_key(&dropped_view_id)
+        );
+        assert!(upgraded_v9.catalog.is_empty());
+
+        let mut duplicate_schema_id = manifest.clone();
+        duplicate_schema_id.catalog.insert(
+            "reporting".to_owned(),
+            CatalogSchema {
+                id: SchemaId([3; 16]),
+                dropped: false,
+                views: BTreeMap::new(),
+            },
+        );
+        let encoded = encode_manifest(&duplicate_schema_id, limits.max_manifest_bytes).unwrap();
+        assert!(matches!(
+            decode_manifest(&encoded, limits),
+            Err(DurableError::Corrupt)
+        ));
+
+        let mut over_limit = manifest.clone();
+        over_limit.catalog.insert(
+            "reporting".to_owned(),
+            CatalogSchema {
+                id: SchemaId([4; 16]),
+                dropped: false,
+                views: BTreeMap::new(),
+            },
+        );
+        let encoded = encode_manifest(&over_limit, limits.max_manifest_bytes).unwrap();
+        let bounded = DurableLimits {
+            max_publication_groups: 1,
+            max_group_members: 1,
+            ..limits
+        };
+        assert!(matches!(
+            decode_manifest(&encoded, bounded),
+            Err(DurableError::ResourceLimit)
+        ));
+    }
+
+    #[test]
+    fn requested_catalog_bindings_respect_group_member_limit_before_copy() {
+        let limits = durable_limits();
+        let group = PublicationGroupRequest {
+            group_id: PublicationGroupId([6; 16]),
+            members: Vec::new(),
+            catalog_bindings: vec![
+                CatalogViewBinding {
+                    schema_id: SchemaId([3; 16]),
+                    schema_name: "analytics".to_owned(),
+                    view_name: "orders".to_owned(),
+                    view_id: ViewId([9; 16]),
+                };
+                limits.max_group_members + 1
+            ],
+        };
+        assert!(matches!(
+            requested_catalog_bindings(&[group], limits),
+            Err(DurableError::ResourceLimit)
+        ));
+    }
+
     #[tokio::test]
-    async fn v6_accepted_history_reopens_and_v7_migrates_to_v8() {
+    async fn named_default_plan_and_mapping_commit_in_one_root_transition() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let root = Path::from("g2/named-default-atomic-root");
+        let limits = durable_limits();
+        let schema_id = SchemaId([31; 16]);
+        let group_id = default_publication_group(scope());
+        let view_id = ViewId(group_id.0);
+        let (mut state, _) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        state
+            .create_catalog_schema(
+                schema_id,
+                "analytics",
+                fence().owner_generation,
+                fence().catalog_revision,
+            )
+            .await
+            .unwrap();
+        let member = PublicationViewDescriptor {
+            view_id,
+            plan_revision: 1,
+            plan_digest: [1; 32],
+            schema_revision: 1,
+            schema_digest: [2; 32],
+            input_schema_digest: binding_digest(),
+            plan_descriptor: plan_descriptor_bytes(),
+        };
+        let request = PublicationGroupRequest {
+            group_id,
+            members: vec![member.clone()],
+            catalog_bindings: vec![CatalogViewBinding {
+                schema_id,
+                schema_name: "analytics".to_owned(),
+                view_name: "orders".to_owned(),
+                view_id,
+            }],
+        };
+        let next_fence = Fence {
+            owner_generation: fence().owner_generation + 1,
+            ..fence()
+        };
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            next_fence,
+            limits,
+            &[request],
+        )
+        .await
+        .unwrap();
+        let before = state.revision();
+        state
+            .register_publication_group(group_id, next_fence.owner_generation, &[member])
+            .await
+            .unwrap();
+        assert_eq!(state.revision(), before + 1);
+
+        let manifest = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(manifest.plan_descriptor.is_some());
+        assert!(catalog_group_matches(
+            &manifest,
+            group_id,
+            &[CatalogViewBinding {
+                schema_id,
+                schema_name: "analytics".to_owned(),
+                view_name: "orders".to_owned(),
+                view_id,
+            }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn v6_and_v7_histories_reopen_and_migrate_to_v9() {
         let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
         let db = Db::builder("g2/v6-migration-slate", store.clone())
             .build()
@@ -6773,6 +7854,7 @@ mod codec_tests {
                 plan_digest: [99; 32],
                 ..member
             }],
+            catalog_bindings: Vec::new(),
         };
         assert!(matches!(
             DurableAdmission::open_with_replay_and_groups(

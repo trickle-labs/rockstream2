@@ -19,7 +19,9 @@ run() {
 workspace_rust() {
     run cargo fmt --all -- --check
     run cargo clippy --workspace --all-targets --locked -- -D warnings
-    run cargo test --workspace --locked
+    # Keep process-RLIMIT profiles out of the parallel workspace test load.
+    run cargo test --workspace --locked -- --skip p25_
+    run cargo test -p rock-runtime --locked p25_ -- --test-threads=1
 }
 
 workspace_python() {
@@ -53,7 +55,7 @@ case "${1-all}" in
         postgres
         ;;
     semantic)
-        run cargo test --workspace --locked --offline
+        run cargo test --workspace --locked --offline -- --skip p25_
         run python3 scripts/check-cross-term.py
         ;;
     workspace)
