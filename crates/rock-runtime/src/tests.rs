@@ -5697,8 +5697,9 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES)
             .contains(&actual_negative_vm_peak_delta_bytes)
     );
-    let negative_headroom_bytes =
-        address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
+    let negative_headroom_bytes = address_space_limit_bytes
+        .checked_sub(negative_vm_peak_bytes)
+        .unwrap();
     assert!(
         negative_vm_peak_kib >= constrained_vm_peak_kib + 8 * 1024,
         "negative mapping did not increase VmPeak by 8 MiB: final={constrained_profile} negative={negative_profile}"
