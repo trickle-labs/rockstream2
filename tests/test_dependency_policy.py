@@ -60,7 +60,6 @@ class DependencyPolicy(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
-            shutil.copyfile(ROOT / 'Cargo.lock', root / 'Cargo.lock')
             for name in ('rock-runtime', 'w1g-oracle', 'rock-core'):
                 (root / name / 'src').mkdir(parents=True)
                 (root / name / 'src' / 'lib.rs').write_text('')
@@ -81,6 +80,7 @@ class DependencyPolicy(unittest.TestCase):
             runtime_base, core_base = runtime.read_text(), core.read_text()
 
             def run():
+                shutil.copyfile(ROOT / 'Cargo.lock', root / 'Cargo.lock')
                 result = subprocess.run(['cargo', 'metadata', '--offline', '--format-version', '1'],
                                         cwd=root, capture_output=True, text=True, env=env)
                 self.assertEqual(result.returncode, 0, result.stderr)
