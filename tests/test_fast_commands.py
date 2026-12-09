@@ -10,8 +10,8 @@ SCRIPT = ROOT / 'scripts' / 'check-fast.sh'
 RUST = [
     'cargo fmt --all -- --check',
     'cargo clippy --workspace --all-targets --locked -- -D warnings',
-    'cargo test --workspace --locked -- --skip p25_',
-    'cargo test -p rock-runtime --locked p25_ -- --test-threads=1',
+    'cargo test --workspace --locked -- --skip p25_ --show-output',
+    'cargo test -p rock-runtime --locked p25_ -- --test-threads=1 --show-output',
 ]
 FETCH = 'cargo fetch --locked'
 WORKSPACE_PYTHON = 'python3 -B -m unittest discover -s tests -p test_*.py'
