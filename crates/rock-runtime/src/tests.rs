@@ -4422,6 +4422,7 @@ async fn sigkill_child() {
 #[derive(Clone, Copy, Debug)]
 struct LinuxMemoryProfile {
     vm_peak_kib: u64,
+    vm_size_kib: u64,
     threads: u64,
     vm_hwm_kib: u64,
     rss_anon_kib: u64,
@@ -4449,6 +4450,7 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
     let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap();
     LinuxMemoryProfile {
         vm_peak_kib: linux_kib(&status, "VmPeak"),
+        vm_size_kib: linux_kib(&status, "VmSize"),
         threads: linux_kib(&status, "Threads"),
         vm_hwm_kib: linux_kib(&status, "VmHWM"),
         rss_anon_kib: linux_kib(&status, "RssAnon"),
@@ -4467,8 +4469,9 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
 #[cfg(target_os = "linux")]
 fn profile_fields(profile: LinuxMemoryProfile) -> String {
     format!(
-        "vm_peak_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
+        "vm_peak_kib={} vm_size_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
         profile.vm_peak_kib,
+        profile.vm_size_kib,
         profile.threads,
         profile.vm_hwm_kib,
         profile.rss_anon_kib,
@@ -5090,17 +5093,28 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         let limit = limit.parse::<u64>().unwrap();
         let final_profile = profile_fields(linux_memory_profile());
         std::fs::write(root.join("profile-final"), &final_profile).unwrap();
-        let pre_control_vm_peak_kib = parse_profile_field(&final_profile, "vm_peak_kib");
-        let pre_control_headroom_bytes = limit.saturating_sub(pre_control_vm_peak_kib * 1024);
-        const SMALL_NEGATIVE_CONTROL_BYTES: usize = 32 * 1024 * 1024;
-        const LARGE_NEGATIVE_CONTROL_BYTES: usize = 132 * 1024 * 1024;
-        let negative_control_bytes = if pre_control_headroom_bytes < 132 * 1024 * 1024 {
-            SMALL_NEGATIVE_CONTROL_BYTES
-        } else {
-            LARGE_NEGATIVE_CONTROL_BYTES
-        };
+        let pre_control_vm_peak_bytes = parse_profile_field(&final_profile, "vm_peak_kib")
+            .checked_mul(1024)
+            .unwrap();
+        let pre_control_vm_size_bytes = parse_profile_field(&final_profile, "vm_size_kib")
+            .checked_mul(1024)
+            .unwrap();
+        let pre_control_headroom_bytes = limit.checked_sub(pre_control_vm_peak_bytes).unwrap();
+        const MIN_NEGATIVE_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
+        const MAX_NEGATIVE_CONTROL_BYTES: u64 = 256 * 1024 * 1024;
+        const NEGATIVE_CONTROL_HEADROOM_BYTES: u64 = 126 * 1024 * 1024;
+        let target_peak_bytes = pre_control_vm_peak_bytes
+            .checked_add(MIN_NEGATIVE_CONTROL_BYTES)
+            .unwrap()
+            .max(limit.checked_sub(NEGATIVE_CONTROL_HEADROOM_BYTES).unwrap());
+        let negative_control_bytes = target_peak_bytes
+            .checked_sub(pre_control_vm_size_bytes)
+            .unwrap_or_else(|| {
+                panic!("live VmSize already exceeds negative-control target: {final_profile}")
+            });
         assert!(
-            (127 * 1024 * 1024..259 * 1024 * 1024).contains(&pre_control_headroom_bytes),
+            (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES)
+                .contains(&negative_control_bytes),
             "hot-key profile is outside the frozen negative-control range: profile={final_profile} limit={limit}"
         );
         std::fs::write(
@@ -5110,7 +5124,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         .unwrap();
         let mut negative_control = Vec::<u8>::new();
         negative_control
-            .try_reserve_exact(negative_control_bytes)
+            .try_reserve_exact(usize::try_from(negative_control_bytes).unwrap())
             .unwrap();
         std::hint::black_box(&negative_control);
         let negative_profile = profile_fields(linux_memory_profile());
@@ -5652,13 +5666,37 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         .unwrap()
         .parse::<u64>()
         .unwrap();
-    let expected_negative_control_bytes = if headroom_bytes < 132 * 1024 * 1024 {
-        32 * 1024 * 1024
-    } else {
-        132 * 1024 * 1024
-    };
+    const MIN_NEGATIVE_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
+    const MAX_NEGATIVE_CONTROL_BYTES: u64 = 256 * 1024 * 1024;
+    const NEGATIVE_CONTROL_HEADROOM_BYTES: u64 = 126 * 1024 * 1024;
+    let constrained_vm_peak_bytes = constrained_vm_peak_kib.checked_mul(1024).unwrap();
+    let constrained_vm_size_bytes = parse_profile_field(&constrained_profile, "vm_size_kib")
+        .checked_mul(1024)
+        .unwrap();
+    let negative_control_target_peak_bytes = constrained_vm_peak_bytes
+        .checked_add(MIN_NEGATIVE_CONTROL_BYTES)
+        .unwrap()
+        .max(
+            address_space_limit_bytes
+                .checked_sub(NEGATIVE_CONTROL_HEADROOM_BYTES)
+                .unwrap(),
+        );
+    let expected_negative_control_bytes = negative_control_target_peak_bytes
+        .checked_sub(constrained_vm_size_bytes)
+        .unwrap();
+    assert!(
+        (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES).contains(&negative_control_bytes)
+    );
     assert_eq!(negative_control_bytes, expected_negative_control_bytes);
     let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
+    let negative_vm_peak_bytes = negative_vm_peak_kib.checked_mul(1024).unwrap();
+    let actual_negative_vm_peak_delta_bytes = negative_vm_peak_bytes
+        .checked_sub(constrained_vm_peak_bytes)
+        .unwrap();
+    assert!(
+        (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES)
+            .contains(&actual_negative_vm_peak_delta_bytes)
+    );
     let negative_headroom_bytes =
         address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
     assert!(
