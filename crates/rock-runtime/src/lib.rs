@@ -42,6 +42,91 @@ pub struct WriteToken {
     pub digest: PayloadDigest,
 }
 
+const WRITE_TOKEN_MAGIC: &[u8; 4] = b"RSWT";
+const WRITE_TOKEN_VERSION: u8 = 1;
+const WRITE_TOKEN_BYTES: usize = 157;
+
+impl WriteToken {
+    /// Encode the opaque token for a client to retain and present later.
+    pub fn to_hex(self) -> String {
+        let mut bytes = [0; WRITE_TOKEN_BYTES];
+        bytes[..4].copy_from_slice(WRITE_TOKEN_MAGIC);
+        bytes[4] = WRITE_TOKEN_VERSION;
+        bytes[5..21].copy_from_slice(&self.scope.run);
+        bytes[21..37].copy_from_slice(&self.scope.tenant);
+        bytes[37..53].copy_from_slice(&self.scope.database);
+        bytes[53..69].copy_from_slice(&self.scope.domain);
+        bytes[69..85].copy_from_slice(&self.scope.stream);
+        bytes[85..101].copy_from_slice(&self.identity.client.0.to_be_bytes());
+        bytes[101..109].copy_from_slice(&self.identity.generation.0.to_be_bytes());
+        bytes[109..117].copy_from_slice(&self.identity.sequence.0.to_be_bytes());
+        bytes[117..125].copy_from_slice(&self.position.0.to_be_bytes());
+        bytes[125..].copy_from_slice(&self.digest.0);
+
+        hex::encode(bytes)
+    }
+
+    /// Decode a client-held token. Validate it against the durable receipt before use.
+    pub fn from_hex(encoded: &str) -> Result<Self, RuntimeError> {
+        if encoded.len() != WRITE_TOKEN_BYTES * 2 || !encoded.is_ascii() {
+            return Err(RuntimeError::WrongToken);
+        }
+        let bytes: [u8; WRITE_TOKEN_BYTES] = hex::decode(encoded)
+            .map_err(|_| RuntimeError::WrongToken)?
+            .try_into()
+            .map_err(|_| RuntimeError::WrongToken)?;
+        if &bytes[..4] != WRITE_TOKEN_MAGIC || bytes[4] != WRITE_TOKEN_VERSION {
+            return Err(RuntimeError::WrongToken);
+        }
+        Ok(Self {
+            scope: Scope {
+                run: bytes[5..21]
+                    .try_into()
+                    .map_err(|_| RuntimeError::WrongToken)?,
+                tenant: bytes[21..37]
+                    .try_into()
+                    .map_err(|_| RuntimeError::WrongToken)?,
+                database: bytes[37..53]
+                    .try_into()
+                    .map_err(|_| RuntimeError::WrongToken)?,
+                domain: bytes[53..69]
+                    .try_into()
+                    .map_err(|_| RuntimeError::WrongToken)?,
+                stream: bytes[69..85]
+                    .try_into()
+                    .map_err(|_| RuntimeError::WrongToken)?,
+            },
+            identity: InputIdentity {
+                client: rock_meta::ClientId(u128::from_be_bytes(
+                    bytes[85..101]
+                        .try_into()
+                        .map_err(|_| RuntimeError::WrongToken)?,
+                )),
+                generation: rock_meta::ClientGeneration(u64::from_be_bytes(
+                    bytes[101..109]
+                        .try_into()
+                        .map_err(|_| RuntimeError::WrongToken)?,
+                )),
+                sequence: rock_meta::Sequence(u64::from_be_bytes(
+                    bytes[109..117]
+                        .try_into()
+                        .map_err(|_| RuntimeError::WrongToken)?,
+                )),
+            },
+            position: Epoch(u64::from_be_bytes(
+                bytes[117..125]
+                    .try_into()
+                    .map_err(|_| RuntimeError::WrongToken)?,
+            )),
+            digest: PayloadDigest(
+                bytes[125..]
+                    .try_into()
+                    .map_err(|_| RuntimeError::WrongToken)?,
+            ),
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptResult {
     Accepted(WriteToken),
@@ -1180,9 +1265,7 @@ impl<'plan> DurableJoinCount<'plan> {
         token: WriteToken,
     ) -> Result<PinnedResult, RuntimeError> {
         self.ensure_healthy()?;
-        if token.scope != self.scope {
-            return Err(RuntimeError::WrongToken);
-        }
+        self.validate_write_token(token)?;
         if matches!(
             self.admission.group_status(group_id),
             Some(GroupStatus::Dropped { .. })
@@ -1232,6 +1315,30 @@ impl<'plan> DurableJoinCount<'plan> {
             return Err(RuntimeError::Backpressured);
         }
         self.pin_view_cut(group_id, view_id, requested)
+    }
+
+    /// Check a client-supplied token against its retained durable acceptance receipt.
+    pub fn validate_write_token(&self, token: WriteToken) -> Result<(), RuntimeError> {
+        if token.scope != self.scope {
+            return Err(RuntimeError::WrongToken);
+        }
+        let receipt = match self.admission.lookup_receipt(token.identity) {
+            Ok(Some(receipt)) => receipt,
+            Ok(None)
+            | Err(DurableError::Admission(
+                rock_meta::Error::UnknownClient | rock_meta::Error::UnknownGeneration,
+            )) => return Err(RuntimeError::WrongToken),
+            Err(error) => return Err(RuntimeError::Metadata(Box::new(error))),
+        };
+        if receipt.digest != token.digest
+            || receipt.outcome
+                != (Outcome::Accepted {
+                    position: token.position,
+                })
+        {
+            return Err(RuntimeError::WrongToken);
+        }
+        Ok(())
     }
 
     /// Create a read handle that resolves each query from the current durable root.

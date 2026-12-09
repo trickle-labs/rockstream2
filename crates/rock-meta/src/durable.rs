@@ -1999,6 +1999,31 @@ impl DurableAdmission {
         }
     }
 
+    /// Look up one still-retained durable outcome without resubmitting its payload.
+    pub fn lookup_receipt(
+        &self,
+        identity: InputIdentity,
+    ) -> Result<Option<DurableInputReceipt>, DurableError> {
+        self.ensure_healthy()?;
+        let client = self
+            .manifest
+            .clients
+            .get(&identity.client)
+            .ok_or(DurableError::Admission(AdmissionError::UnknownClient))?;
+        check_generation(client, identity.generation)?;
+        if identity.sequence < client.replay_floor {
+            return Err(DurableError::Admission(AdmissionError::Expired));
+        }
+        Ok(client
+            .outcomes
+            .get(&identity.sequence)
+            .map(|recorded| DurableInputReceipt {
+                identity,
+                digest: recorded.digest,
+                outcome: recorded.outcome,
+            }))
+    }
+
     pub async fn accept_with_receipt(
         &mut self,
         mut input: InputTransaction,

@@ -1427,6 +1427,7 @@ dependencies = [
  "allocation-counter",
  "async-trait",
  "futures-util",
+ "hex",
  "object_store",
  "rock-algebra",
  "rock-core",

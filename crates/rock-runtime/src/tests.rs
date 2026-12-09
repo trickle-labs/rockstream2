@@ -742,6 +742,119 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
 }
 
 #[tokio::test]
+async fn write_token_is_versioned_roundtrippable_and_receipt_checked() {
+    let (plan, schemas) = plans();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cuts = fixture(fence(1), &schemas);
+    let AcceptResult::Accepted(token) = runtime.accept(cuts[0].input.clone()).await.unwrap() else {
+        panic!("W1-G input was rejected")
+    };
+
+    let encoded = token.to_hex();
+    let decoded = WriteToken::from_hex(&encoded).unwrap();
+    assert_eq!(decoded, token);
+    drop(runtime);
+
+    let mut runtime = open_runtime(store, 2, &plan, schemas).await;
+    let reconnected_token = WriteToken::from_hex(&encoded).unwrap();
+    assert_eq!(reconnected_token, decoded);
+    let pinned = runtime
+        .wait_for_publication(reconnected_token)
+        .await
+        .unwrap();
+    drop(pinned);
+
+    let mut tampered = encoded.clone();
+    let replacement = if tampered.as_bytes()[250] == b'0' {
+        "1"
+    } else {
+        "0"
+    };
+    tampered.replace_range(250..251, replacement);
+    assert!(matches!(
+        WriteToken::from_hex(&tampered).and_then(|token| runtime.validate_write_token(token)),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_digest = decoded;
+    changed_digest.digest.0[0] ^= 1;
+    assert!(matches!(
+        runtime.validate_write_token(changed_digest),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_position = decoded;
+    changed_position.position = Epoch(decoded.position.0 + 1);
+    assert!(matches!(
+        runtime.validate_write_token(changed_position),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_scope = decoded;
+    changed_scope.scope.stream[0] ^= 1;
+    assert!(matches!(
+        runtime.validate_write_token(changed_scope),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_client = decoded;
+    changed_client.identity.client = rock_meta::ClientId(45);
+    assert!(matches!(
+        runtime.validate_write_token(changed_client),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_generation = decoded;
+    changed_generation.identity.generation = rock_meta::ClientGeneration(2);
+    assert!(matches!(
+        runtime.validate_write_token(changed_generation),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_sequence = decoded;
+    changed_sequence.identity.sequence = Sequence(decoded.identity.sequence.0 + 1);
+    assert!(matches!(
+        runtime.validate_write_token(changed_sequence),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    runtime
+        .admission
+        .advance_replay_floor(
+            CLIENT,
+            GENERATION,
+            Sequence(decoded.identity.sequence.0 + 1),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime.validate_write_token(decoded),
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::Admission(rock_meta::Error::Expired))
+    ));
+
+    assert!(matches!(
+        WriteToken::from_hex("not-a-token"),
+        Err(RuntimeError::WrongToken)
+    ));
+    assert!(matches!(
+        WriteToken::from_hex(&"0".repeat(WRITE_TOKEN_BYTES * 2 + 1)),
+        Err(RuntimeError::WrongToken)
+    ));
+    let mut unknown_version = encoded;
+    unknown_version.replace_range(8..10, "02");
+    assert!(matches!(
+        WriteToken::from_hex(&unknown_version),
+        Err(RuntimeError::WrongToken)
+    ));
+}
+
+#[tokio::test]
 async fn takeover_preserves_old_publications_and_isolates_new_staging() {
     let (plan, schemas) = plans();
     let root = new_dir("takeover");
