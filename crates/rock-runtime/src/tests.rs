@@ -744,7 +744,8 @@ fn pinned_read_allocation_ladder_matches_exact_cut() {
 #[tokio::test]
 async fn write_token_is_versioned_roundtrippable_and_receipt_checked() {
     let (plan, schemas) = plans();
-    let mut runtime = open_runtime(Arc::new(InMemory::new()), 1, &plan, schemas.clone()).await;
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
     runtime
         .register_generation(CLIENT, GENERATION)
         .await
@@ -757,6 +758,9 @@ async fn write_token_is_versioned_roundtrippable_and_receipt_checked() {
     let encoded = token.to_hex();
     let decoded = WriteToken::from_hex(&encoded).unwrap();
     assert_eq!(decoded, token);
+    drop(runtime);
+
+    let mut runtime = open_runtime(store, 2, &plan, schemas).await;
     runtime.validate_write_token(decoded).unwrap();
 
     let mut changed_digest = decoded;
@@ -778,6 +782,42 @@ async fn write_token_is_versioned_roundtrippable_and_receipt_checked() {
     assert!(matches!(
         runtime.validate_write_token(changed_scope),
         Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_client = decoded;
+    changed_client.identity.client = rock_meta::ClientId(45);
+    assert!(matches!(
+        runtime.validate_write_token(changed_client),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_generation = decoded;
+    changed_generation.identity.generation = rock_meta::ClientGeneration(2);
+    assert!(matches!(
+        runtime.validate_write_token(changed_generation),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    let mut changed_sequence = decoded;
+    changed_sequence.identity.sequence = Sequence(decoded.identity.sequence.0 + 1);
+    assert!(matches!(
+        runtime.validate_write_token(changed_sequence),
+        Err(RuntimeError::WrongToken)
+    ));
+
+    runtime
+        .admission
+        .advance_replay_floor(
+            CLIENT,
+            GENERATION,
+            Sequence(decoded.identity.sequence.0 + 1),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        runtime.validate_write_token(decoded),
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::Admission(rock_meta::Error::Expired))
     ));
 
     assert!(matches!(

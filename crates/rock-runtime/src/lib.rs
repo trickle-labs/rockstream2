@@ -1322,10 +1322,14 @@ impl<'plan> DurableJoinCount<'plan> {
         if token.scope != self.scope {
             return Err(RuntimeError::WrongToken);
         }
-        let receipt = self
-            .admission
-            .lookup_receipt(token.identity)?
-            .ok_or(RuntimeError::WrongToken)?;
+        let receipt = match self.admission.lookup_receipt(token.identity) {
+            Ok(Some(receipt)) => receipt,
+            Ok(None)
+            | Err(DurableError::Admission(
+                rock_meta::Error::UnknownClient | rock_meta::Error::UnknownGeneration,
+            )) => return Err(RuntimeError::WrongToken),
+            Err(error) => return Err(RuntimeError::Metadata(Box::new(error))),
+        };
         if receipt.digest != token.digest
             || receipt.outcome
                 != (Outcome::Accepted {
