@@ -1768,6 +1768,9 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
         .wait_for_view_publication(sibling_group, sibling_view, second_token)
         .await
         .unwrap();
+    let retired_reader = restarted
+        .reader_for_view(sibling_group, sibling_view)
+        .unwrap();
     assert_eq!(
         observed(&sibling.read().await.unwrap()),
         expected(&second_cut.customers, &second_cut.orders)
@@ -1789,6 +1792,10 @@ async fn dropped_groups_keep_acquired_pins_and_recover_as_tombstones() {
         .unwrap();
     assert!(matches!(
         restarted.pin_view_cut(sibling_group, sibling_view_2, Epoch(2)),
+        Err(RuntimeError::ViewDropped)
+    ));
+    assert!(matches!(
+        retired_reader.pin_latest().await,
         Err(RuntimeError::ViewDropped)
     ));
     drop(sibling);
@@ -1887,6 +1894,9 @@ async fn coupled_member_failure_keeps_nonempty_group_cut_and_sibling_recovers() 
 
     let cuts = fixture(fence(1), &schemas);
     let first = &cuts[0];
+    let quarantined_reader = runtime
+        .reader_for_view(COUPLED_QUARANTINE_GROUP, COUPLED_BAD_VIEW)
+        .unwrap();
     let AcceptResult::Accepted(first_token) = runtime.accept(first.input.clone()).await.unwrap()
     else {
         panic!("accepted W1-G input was rejected")
@@ -2000,6 +2010,18 @@ async fn coupled_member_failure_keeps_nonempty_group_cut_and_sibling_recovers() 
             ..
         })
     ));
+    assert_eq!(
+        observed(
+            &quarantined_reader
+                .pin_latest()
+                .await
+                .unwrap()
+                .read()
+                .await
+                .unwrap()
+        ),
+        expected(&first.customers, &first.orders)
+    );
 
     assert_eq!(
         observed_counts(
