@@ -25,6 +25,8 @@ workspace_rust() {
 }
 
 workspace_python() {
+    # The offline Cargo fixtures resolve dependencies for all targets.
+    run cargo fetch --locked
     run python3 -B -m unittest discover -s tests -p 'test_*.py'
 }
 
