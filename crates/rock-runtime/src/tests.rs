@@ -5808,7 +5808,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                         }
                     };
                     if flush_completed {
-                        wait_for_marker(&marker).await;
+                        wait_for_compaction_marker(&marker, &root.join("g2/db")).await;
                     }
                     record_p25_compaction_pressure(
                         &root,
@@ -5879,6 +5879,22 @@ async fn wait_for_marker(path: &FsPath) {
     }
     panic!(
         "timed out waiting for persistence boundary marker: {}",
+        path.display()
+    );
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_for_compaction_marker(path: &FsPath, db_path: &FsPath) {
+    // The SlateDB coordinator and worker each poll on a five-second interval.
+    for _ in 0..2_000 {
+        if path.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let (files, bytes) = slatedb_file_bytes(db_path);
+    panic!(
+        "timed out waiting for SlateDB compaction output marker: {} files={files} bytes={bytes}",
         path.display()
     );
 }
