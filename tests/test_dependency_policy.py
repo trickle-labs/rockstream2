@@ -55,6 +55,7 @@ class DependencyPolicy(unittest.TestCase):
     def test_real_cargo_dependency_kinds_and_renamed_package(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
             for name in ('rock-runtime', 'w1g-oracle', 'rock-core'):
                 (root / name / 'src').mkdir(parents=True)
                 (root / name / 'src' / 'lib.rs').write_text('')

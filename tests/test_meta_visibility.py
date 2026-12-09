@@ -1,6 +1,7 @@
 """External callers cannot bypass the admission authority's checked API."""
 import json
 import os
+import shutil
 from pathlib import Path
 import subprocess
 import tempfile
@@ -16,6 +17,7 @@ class MetaVisibility(unittest.TestCase):
         env.pop('CARGO_ENCODED_RUSTFLAGS', None)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            shutil.copyfile(ROOT / 'rust-toolchain.toml', root / 'rust-toolchain.toml')
             (root / 'src').mkdir()
             (root / 'src' / 'main.rs').write_text('fn main() {}\n')
             (root / 'Cargo.toml').write_text(
