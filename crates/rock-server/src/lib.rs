@@ -20,7 +20,8 @@ use pgwire::{
 use rock_core::{Field, FieldId, LogicalType, Row, Schema, Value};
 use rock_meta::{
     ClientGeneration, ClientId, DurableError, InputIdentity, InputTransaction, Outcome, PkChange,
-    PrimaryKey, ReadPinId, RelationSchema, Sequence, ViewId, relation_schemas_match,
+    PrimaryKey, QuarantineCode, ReadPinId, RelationSchema, ReplayState, Sequence, ViewId,
+    relation_schemas_match,
 };
 use rock_runtime::{
     AcceptResult, DurableJoinCount, DurableViewReader, PinnedResult, RuntimeError, WriteToken,
@@ -601,6 +602,9 @@ impl QueryParser for QueryHandler<'_> {
                 column_format.map_or(FieldFormat::Text, |fmt| fmt.format_for(0)),
             )]);
         }
+        if is_progress_select(&statement.statement)? {
+            return Ok(progress_fields(column_format));
+        }
         Ok(Vec::new())
     }
 }
@@ -849,6 +853,9 @@ impl QueryHandler<'_> {
             Statement::Query(query) if is_status_select(&Statement::Query(query.clone())) => {
                 self.select_status(client, &query, params, result_format)
                     .await
+            }
+            Statement::Query(query) if is_progress_select(&Statement::Query(query.clone()))? => {
+                self.select_progress(result_format).await
             }
             Statement::Insert(insert) => self.insert(client, &insert, params).await,
             Statement::Update(update) => self.update(client, &update, params).await,
@@ -1257,6 +1264,58 @@ impl QueryHandler<'_> {
         )]);
         let mut encoder = DataRowEncoder::new(fields.clone());
         encoder.encode_field(&status)?;
+        let response =
+            QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
+        Ok(Response::Query(response))
+    }
+
+    async fn select_progress(
+        &self,
+        result_format: Option<&pgwire::api::portal::Format>,
+    ) -> PgWireResult<Response> {
+        let runtime = self.state.runtime.lock().await;
+        let status = runtime
+            .status_for(self.state.config.group_id)
+            .map_err(runtime_error)?;
+        let fields = Arc::new(progress_fields(result_format));
+        let mut encoder = DataRowEncoder::new(fields.clone());
+        for upper in [
+            status.accepted_upper.0,
+            status.computed_upper.0,
+            status.published_upper.0,
+            status.owner_generation,
+        ] {
+            encoder.encode_field(
+                &i64::try_from(upper)
+                    .map_err(|_| user_error("22003", "progress value exceeds BIGINT"))?,
+            )?;
+        }
+        let (quarantine_code, failed_epoch, replay_state) = match status.quarantine {
+            Some(quarantine) => {
+                let code = match quarantine.code {
+                    QuarantineCode::Evaluation => "evaluation",
+                    QuarantineCode::Overflow => "overflow",
+                    QuarantineCode::ResourceLimit => "resource_limit",
+                };
+                let replay_state = match quarantine.replay_state {
+                    ReplayState::IncrementalRetained => "incremental_retained",
+                    ReplayState::BackfillRequired => "backfill_required",
+                };
+                (
+                    Some(code),
+                    Some(
+                        i64::try_from(quarantine.failed_epoch.0)
+                            .map_err(|_| user_error("22003", "failed epoch exceeds BIGINT"))?,
+                    ),
+                    Some(replay_state),
+                )
+            }
+            None => (None, None, None),
+        };
+        encoder.encode_field(&quarantine_code)?;
+        encoder.encode_field(&failed_epoch)?;
+        encoder.encode_field(&replay_state)?;
+        encoder.encode_field(&status.dropped)?;
         let response =
             QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
         Ok(Response::Query(response))
@@ -2252,6 +2311,27 @@ fn is_view_select(statement: &Statement, config: &PgWireConfig) -> PgWireResult<
     ) || object_name_matches(name, &config.view_name))
 }
 
+fn is_progress_select(statement: &Statement) -> PgWireResult<bool> {
+    let Statement::Query(query) = statement else {
+        return Ok(false);
+    };
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(false);
+    };
+    let valid_shape = is_plain_select(query, select)
+        && select.projection.len() == 1
+        && matches!(&select.projection[0], SelectItem::Wildcard(options) if options.opt_ilike.is_none() && options.opt_exclude.is_none() && options.opt_except.is_none() && options.opt_replace.is_none() && options.opt_rename.is_none() && options.opt_alias.is_none())
+        && select.from.len() == 1
+        && select.from[0].joins.is_empty();
+    if !valid_shape {
+        return Ok(false);
+    }
+    let Some(name) = plain_table_function_name(&select.from[0].relation) else {
+        return Ok(false);
+    };
+    Ok(object_name_matches(name, "rockstream_progress"))
+}
+
 fn plain_table_name(relation: &TableFactor) -> Option<&ObjectName> {
     let TableFactor::Table {
         name,
@@ -2270,6 +2350,36 @@ fn plain_table_name(relation: &TableFactor) -> Option<&ObjectName> {
         return None;
     };
     (with_hints.is_empty()
+        && version.is_none()
+        && !with_ordinality
+        && partitions.is_empty()
+        && json_path.is_none()
+        && sample.is_none()
+        && index_directives.is_empty()
+        && inheritance.is_none())
+    .then_some(name)
+}
+
+fn plain_table_function_name(relation: &TableFactor) -> Option<&ObjectName> {
+    let TableFactor::Table {
+        name,
+        alias: None,
+        args: Some(arguments),
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+        sample,
+        index_directives,
+        inheritance,
+    } = relation
+    else {
+        return None;
+    };
+    (arguments.args.is_empty()
+        && arguments.settings.is_none()
+        && with_hints.is_empty()
         && version.is_none()
         && !with_ordinality
         && partitions.is_empty()
@@ -2352,6 +2462,31 @@ fn sql_identifier_matches(actual: &Ident, configured: &str) -> bool {
     } else {
         actual.value.to_lowercase() == configured
     }
+}
+
+fn progress_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInfo> {
+    [
+        ("accepted_upper", Type::INT8),
+        ("computed_upper", Type::INT8),
+        ("published_upper", Type::INT8),
+        ("owner_generation", Type::INT8),
+        ("quarantine_code", Type::TEXT),
+        ("failed_epoch", Type::INT8),
+        ("replay_state", Type::TEXT),
+        ("dropped", Type::BOOL),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (name, datatype))| {
+        FieldInfo::new(
+            name.to_owned(),
+            None,
+            None,
+            datatype,
+            format.map_or(FieldFormat::Text, |format| format.format_for(index)),
+        )
+    })
+    .collect()
 }
 
 fn schema_fields(
@@ -2993,6 +3128,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_progress_relation_reports_exact_group_progress() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+
+            let progress = client
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                progress
+                    .columns()
+                    .iter()
+                    .map(|column| column.name())
+                    .collect::<Vec<_>>(),
+                [
+                    "accepted_upper",
+                    "computed_upper",
+                    "published_upper",
+                    "owner_generation",
+                    "quarantine_code",
+                    "failed_epoch",
+                    "replay_state",
+                    "dropped",
+                ]
+            );
+            assert_eq!(progress.get::<_, i64>(0), 1);
+            assert_eq!(progress.get::<_, i64>(1), 1);
+            assert_eq!(progress.get::<_, i64>(2), 1);
+            assert_eq!(progress.get::<_, i64>(3), 1);
+            assert_eq!(progress.get::<_, Option<String>>(4), None);
+            assert_eq!(progress.get::<_, Option<i64>>(5), None);
+            assert_eq!(progress.get::<_, Option<String>>(6), None);
+            assert!(!progress.get::<_, bool>(7));
+
+            assert!(
+                client
+                    .query("SELECT * FROM unknown_progress()", &[])
+                    .await
+                    .is_err()
+            );
+            assert!(
+                client
+                    .query("SELECT accepted_upper FROM rockstream_progress()", &[],)
+                    .await
+                    .is_err()
+            );
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn progress_table_function_does_not_shadow_a_configured_view() {
+        let (schemas, _) = schemas_and_plan();
+        let mut config = config(&schemas);
+        config.view_name = "rockstream_progress".to_owned();
+        let view = Parser::parse_sql(
+            &PostgreSqlDialect {},
+            "SELECT * FROM analytics.rockstream_progress",
+        )
+        .unwrap()
+        .remove(0);
+        let progress =
+            Parser::parse_sql(&PostgreSqlDialect {}, "SELECT * FROM rockstream_progress()")
+                .unwrap()
+                .remove(0);
+        assert!(is_view_select(&view, &config).unwrap());
+        assert!(!is_progress_select(&view).unwrap());
+        assert!(is_progress_select(&progress).unwrap());
+        assert!(!is_view_select(&progress, &config).unwrap());
+    }
+
+    #[tokio::test]
     async fn postgres_select_waits_for_the_session_write_token() {
         let (schemas, plan) = schemas_and_plan();
         let (server, listener) = start_server(&schemas, &plan).await;
@@ -3043,6 +3259,7 @@ mod tests {
                 panic!("read-your-writes input was rejected")
             };
             assert_eq!(runtime.status().accepted_upper, rock_core::Epoch(2));
+            assert_eq!(runtime.status().computed_upper, rock_core::Epoch(2));
             assert_eq!(runtime.status().published_upper, rock_core::Epoch(1));
         }
 
@@ -3068,6 +3285,18 @@ mod tests {
                     .get::<_, String>(0)
                     .starts_with("accepted:")
             );
+            let progress = client
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    progress.get::<_, i64>(0),
+                    progress.get::<_, i64>(1),
+                    progress.get::<_, i64>(2)
+                ),
+                (2, 2, 1)
+            );
 
             let rows = client
                 .query("SELECT * FROM analytics.order_counts", &[])
@@ -3080,6 +3309,18 @@ mod tests {
             assert_eq!(
                 exact,
                 BTreeMap::from([("north".to_owned(), 1), ("south".to_owned(), 2)])
+            );
+            let progress = client
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                (
+                    progress.get::<_, i64>(0),
+                    progress.get::<_, i64>(1),
+                    progress.get::<_, i64>(2)
+                ),
+                (2, 2, 2)
             );
             assert_eq!(
                 server.state.runtime.lock().await.status().published_upper,
@@ -4451,6 +4692,26 @@ mod tests {
             assert!(error.message().contains("published_upper=Epoch(1)"));
             assert!(error.message().contains("failed_epoch: Epoch(1)"));
             assert!(error.message().contains("code: ResourceLimit"));
+            let progress = client
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert_eq!(progress.get::<_, String>(4), "resource_limit");
+            assert_eq!(progress.get::<_, i64>(5), 1);
+            assert_eq!(progress.get::<_, String>(6), "incremental_retained");
+            assert_eq!(
+                (
+                    progress.get::<_, i64>(0),
+                    progress.get::<_, i64>(1),
+                    progress.get::<_, i64>(2)
+                ),
+                (2, 1, 1)
+            );
+            assert_eq!(
+                progress.columns().len(),
+                8,
+                "diagnostic digest is not exposed"
+            );
             client
                 .simple_query("SET rockstream.read_policy = 'latest_committed'")
                 .await
