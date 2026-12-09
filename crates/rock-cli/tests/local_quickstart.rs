@@ -379,6 +379,34 @@ async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String 
         .to_owned()
 }
 
+async fn read_rows(client: &tokio_postgres::Client) -> Vec<(String, String, String)> {
+    client
+        .simple_query("BEGIN READ ONLY")
+        .await
+        .expect("begin pinned result read");
+    let messages = client
+        .simple_query("SELECT * FROM analytics.sales_by_region")
+        .await
+        .expect("read named durable result");
+    let mut rows = messages
+        .iter()
+        .filter_map(|message| match message {
+            SimpleQueryMessage::Row(row) => Some((
+                row.get(0).expect("region is non-null").to_owned(),
+                row.get(1).expect("order count is non-null").to_owned(),
+                row.get(2).expect("revenue is non-null").to_owned(),
+            )),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    rows.sort();
+    client
+        .simple_query("COMMIT")
+        .await
+        .expect("release pinned result read");
+    rows
+}
+
 async fn wait_and_read(
     client: &tokio_postgres::Client,
     token: &str,
@@ -390,30 +418,9 @@ async fn wait_and_read(
         ))
         .await
         .expect("wait for the exact accepted token to publish");
-    client
-        .simple_query("BEGIN READ ONLY")
-        .await
-        .expect("begin pinned result read");
-    let messages = client
-        .simple_query("SELECT * FROM analytics.sales_by_region")
-        .await
-        .expect("read named durable result");
-    let rows = messages
-        .iter()
-        .filter_map(|message| match message {
-            SimpleQueryMessage::Row(row) => Some((
-                row.get(0).expect("region is non-null").to_owned(),
-                row.get(1).expect("order count is non-null").to_owned(),
-                row.get(2).expect("revenue is non-null").to_owned(),
-            )),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(rows, expected);
-    client
-        .simple_query("COMMIT")
-        .await
-        .expect("release pinned result read");
+    let mut expected = expected.to_vec();
+    expected.sort();
+    assert_eq!(read_rows(client).await, expected);
 }
 
 fn oracle_rows(
@@ -482,6 +489,9 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let mut customers = BTreeMap::new();
     let mut orders = BTreeMap::new();
     let (client, connection) = connect(&address).await;
+    let empty = oracle_rows(&customers, &orders);
+    assert_eq!(empty, expected_w1g_cut(0));
+    assert_eq!(read_rows(&client).await, empty);
     let first = apply_w1g_epoch(&client, 1, &history[0], &mut customers, &mut orders).await;
     let first_expected = oracle_rows(&customers, &orders);
     assert_eq!(first_expected, expected_w1g_cut(1));
