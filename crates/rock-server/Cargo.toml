@@ -1,0 +1,29 @@
+[package]
+name = "rock-server"
+version = "0.1.0"
+license = "Apache-2.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+async-trait = "=0.1.92"
+futures-util = "=0.3.34"
+pgwire = { version = "=0.43.0", default-features = false, features = ["server-api"] }
+rock-core = { path = "../rock-core" }
+rock-meta = { path = "../rock-meta" }
+rock-runtime = { path = "../rock-runtime" }
+sqlparser = "=0.64.0"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }
+rock-algebra = { path = "../rock-algebra" }
+rock-engine = { path = "../rock-engine" }
+rock-sql = { path = "../rock-sql" }
+tokio-postgres = "=0.7.18"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "deny"

@@ -6,11 +6,12 @@ use rock_core::decimal::DecimalType;
 use rock_core::{Epoch, Field, FieldId, LogicalType, RelationId, Row, Schema};
 use rock_engine::{Error as EngineError, JoinCountEngine, Limits as EngineLimits};
 use rock_meta::{
-    CatalogViewBinding, DurableAdmission, DurableError, DurableInputReceipt, DurableLimits, Fence,
-    GroupStatus, InputIdentity, InputTransaction, Outcome, PayloadDigest, Publication,
-    PublicationGroupId, PublicationGroupRequest, PublicationViewDescriptor, Quarantine,
-    QuarantineCode, RelationSchema, ResultGroupRecord, ResultRecord, ResultSnapshot, Scope, ViewId,
-    decode_result_record, encode_result_record, encode_result_snapshot, input_schema_digest,
+    CatalogViewBinding, DurableAdmission, DurableError, DurableInputReceipt, DurableLimits,
+    DurablePublicationGroupSnapshot, Fence, GroupStatus, InputIdentity, InputTransaction, Outcome,
+    PayloadDigest, PrimaryKey, Publication, PublicationGroupId, PublicationGroupRequest,
+    PublicationViewDescriptor, Quarantine, QuarantineCode, ReadPinId, RelationSchema,
+    ResultGroupRecord, ResultRecord, ResultSnapshot, Scope, ViewId, decode_result_record,
+    encode_result_record, encode_result_snapshot, input_schema_digest,
     publication_group_plan_digest, publication_group_schema_digest, publication_id_for_group,
     relation_schemas_match, snapshot_key_for_group,
 };
@@ -867,6 +868,65 @@ impl<'plan> DurableJoinCount<'plan> {
             .expect("default publication group is registered")
     }
 
+    pub fn fence(&self) -> Fence {
+        self.fence
+    }
+
+    pub fn input_schemas(&self) -> &[RelationSchema; 2] {
+        &self.input_schemas
+    }
+
+    pub fn read_pin_count(&self) -> usize {
+        self.admission.read_pin_count()
+    }
+
+    pub fn primary_key_image(&self, key: &PrimaryKey) -> Option<&Row> {
+        self.admission.image(key)
+    }
+
+    pub fn write_token_for_identity(
+        &self,
+        identity: InputIdentity,
+    ) -> Result<Option<WriteToken>, RuntimeError> {
+        let Some(receipt) = self.write_receipt_for_identity(identity)? else {
+            return Ok(None);
+        };
+        let Outcome::Accepted { position } = receipt.outcome else {
+            return Ok(None);
+        };
+        Ok(Some(WriteToken {
+            scope: self.scope,
+            identity,
+            position,
+            digest: receipt.digest,
+        }))
+    }
+
+    pub fn write_receipt_for_identity(
+        &self,
+        identity: InputIdentity,
+    ) -> Result<Option<DurableInputReceipt>, RuntimeError> {
+        Ok(self.admission.lookup_receipt(identity)?)
+    }
+
+    /// Read the original accepted payload when it remains in the bounded input log.
+    pub async fn accepted_input_for_identity(
+        &self,
+        identity: InputIdentity,
+    ) -> Result<Option<InputTransaction>, RuntimeError> {
+        Ok(self.admission.accepted_input_for_identity(identity).await?)
+    }
+
+    pub async fn catalog_snapshot(&self) -> Result<rock_meta::CatalogSnapshot, RuntimeError> {
+        Ok(DurableAdmission::read_catalog(
+            self.serving_store.clone(),
+            self.root_path.clone(),
+            self.scope,
+            self.durable_limits,
+        )
+        .await?)
+    }
+
     pub async fn create_catalog_schema(
         &mut self,
         id: rock_meta::SchemaId,
@@ -1382,6 +1442,69 @@ impl<'plan> DurableJoinCount<'plan> {
             max_state_bytes: view.engine_limits.bytes,
             max_rows: view.engine_limits.output_rows,
         })
+    }
+
+    /// Select the current cut and protect it in the durable metadata root.
+    pub async fn pin_view_latest_durably(
+        &mut self,
+        group_id: PublicationGroupId,
+        view_id: ViewId,
+        pin_id: ReadPinId,
+    ) -> Result<(PinnedResult, Epoch), RuntimeError> {
+        self.ensure_healthy()?;
+        let reader = self.reader_for_view(group_id, view_id)?;
+        let (snapshot, publication_id) = match self
+            .admission
+            .pin_latest_publication_group(group_id, pin_id)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                if matches!(&error, DurableError::OutcomeUnknown) {
+                    self.poisoned = true;
+                }
+                return Err(error.into());
+            }
+        };
+        let Some(upper) = snapshot
+            .publications
+            .iter()
+            .find(|publication| publication.id == publication_id)
+            .map(|publication| publication.upper)
+        else {
+            if self
+                .admission
+                .release_read_pin(pin_id, self.fence.owner_generation)
+                .await
+                .is_err()
+            {
+                self.poisoned = true;
+                return Err(DurableError::OutcomeUnknown.into());
+            }
+            return Err(RuntimeError::Corrupt);
+        };
+        match reader.pin_snapshot(snapshot, Some(upper)) {
+            Ok(pinned) => Ok((pinned, upper)),
+            Err(error) => {
+                if self
+                    .admission
+                    .release_read_pin(pin_id, self.fence.owner_generation)
+                    .await
+                    .is_err()
+                {
+                    self.poisoned = true;
+                    return Err(DurableError::OutcomeUnknown.into());
+                }
+                Err(error)
+            }
+        }
+    }
+
+    pub async fn release_read_pin(&mut self, pin_id: ReadPinId) -> Result<(), RuntimeError> {
+        self.admission
+            .release_read_pin(pin_id, self.fence.owner_generation)
+            .await?;
+        Ok(())
     }
 
     /// Pin one exact published interval boundary in the default group.
@@ -2272,6 +2395,14 @@ impl DurableViewReader {
         )
         .await?
         .ok_or(RuntimeError::Corrupt)?;
+        self.pin_snapshot(snapshot, requested_upper)
+    }
+
+    pub fn pin_snapshot(
+        &self,
+        snapshot: DurablePublicationGroupSnapshot,
+        requested_upper: Option<Epoch>,
+    ) -> Result<PinnedResult, RuntimeError> {
         if snapshot.fence.owner_generation != self.owner_generation
             || snapshot.fence.catalog_revision != self.catalog_revision
         {

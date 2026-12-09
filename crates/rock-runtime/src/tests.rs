@@ -11,8 +11,8 @@ use rock_core::{
 };
 use rock_meta::{
     CatalogViewBinding, ClientGeneration, ClientId, DurableLimits, Fence, InputIdentity,
-    InputTransaction, Limits, Outcome, PkChange, PrimaryKey, QuarantineCode, RelationSchema, Scope,
-    Sequence, ViewId, publication_id, snapshot_key,
+    InputTransaction, Limits, Outcome, PkChange, PrimaryKey, QuarantineCode, ReadPinId,
+    RelationSchema, Scope, Sequence, ViewId, publication_id, snapshot_key,
 };
 use rock_sql::{Relation, bind_join};
 use std::{
@@ -452,6 +452,7 @@ fn runtime_limits() -> (DurableLimits, RuntimeLimits) {
             max_attempts: 4,
             max_publication_groups: 8,
             max_group_members: 8,
+            max_read_pins: 16,
             max_quarantine_retained_segments: 4,
         },
         RuntimeLimits {
@@ -961,6 +962,39 @@ async fn writer_epoch_probe_limit_fails_closed_and_raised_bound_recovers() {
     let (db, slate_epoch) = open_fenced_db(path, store, 1, 5, 1_048_576).await.unwrap();
     assert_eq!(slate_epoch, 6);
     db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn durable_read_pins_release_and_are_fenced_on_owner_recovery() {
+    let (plan, schemas) = plans();
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    let group_id = PublicationGroupId(scope().stream);
+    let view_id = ViewId(scope().stream);
+    let pin_id = ReadPinId([9; 16]);
+    let (pinned, upper) = runtime
+        .pin_view_latest_durably(group_id, view_id, pin_id)
+        .await
+        .unwrap();
+    assert_eq!(upper, Epoch(0));
+    assert_eq!(runtime.read_pin_count(), 1);
+    assert!(pinned.read().await.unwrap().rows.is_empty());
+    drop(pinned);
+    runtime.release_read_pin(pin_id).await.unwrap();
+    runtime.release_read_pin(pin_id).await.unwrap();
+    assert_eq!(runtime.read_pin_count(), 0);
+
+    let abandoned_pin = ReadPinId([10; 16]);
+    let (pinned, _) = runtime
+        .pin_view_latest_durably(group_id, view_id, abandoned_pin)
+        .await
+        .unwrap();
+    drop(pinned);
+    assert_eq!(runtime.read_pin_count(), 1);
+    drop(runtime);
+
+    let successor = open_runtime(store, 2, &plan, schemas).await;
+    assert_eq!(successor.read_pin_count(), 0);
 }
 
 #[tokio::test]
