@@ -69,9 +69,10 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders; SELECT 1",
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
+        "SELECT region FROM ONLY orders",
+        "SELECT region FROM orders *",
         "SELECT random() FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
-        "SELECT amount AS 'x' FROM orders",
         "SELECT 1 FROM orders",
         "SELECT 1 + 2 FROM orders",
         "SELECT amount FROM orders WHERE 1 = 1",
@@ -99,6 +100,49 @@ fn errors_and_unsupported_clauses_are_not_erased() {
             schema()
         ),
         Err(BindError::UnknownRelation)
+    );
+}
+
+#[test]
+fn postgres_string_literal_aliases_are_invalid_sql() {
+    for sql in [
+        "SELECT amount AS 'x' FROM orders",
+        "SELECT o.amount FROM orders AS 'o'",
+    ] {
+        assert_eq!(
+            bind(sql, "orders", RelationId(7), schema()),
+            Err(BindError::InvalidSql),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn nested_position_calls_within_existing_parser_limits_remain_unsupported() {
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    let sql = format!(
+        "SELECT {}1{} FROM orders",
+        "POSITION(".repeat(24),
+        ")".repeat(24)
+    );
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let unsupported = matches!(
+                bind(&sql, "orders", RelationId(7), schema()),
+                Err(BindError::Unsupported)
+            );
+            tx.send(unsupported).unwrap();
+        })
+        .unwrap();
+
+    assert!(
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("parser should finish quickly, not loop exponentially")
     );
 }
 
@@ -300,7 +344,6 @@ fn qualified_names_resolve_only_to_the_visible_relation() {
     for sql in [
         "SELECT orders.o.amount FROM orders AS o",
         "SELECT o.amount FROM orders AS o(x)",
-        "SELECT o.amount FROM orders AS 'o'",
     ] {
         assert_eq!(
             bind(sql, "orders", RelationId(7), input.clone()),
@@ -308,6 +351,15 @@ fn qualified_names_resolve_only_to_the_visible_relation() {
             "{sql}"
         );
     }
+    assert_eq!(
+        bind(
+            "SELECT o.amount FROM orders AS 'o'",
+            "orders",
+            RelationId(7),
+            input.clone()
+        ),
+        Err(BindError::InvalidSql)
+    );
     assert_eq!(
         bind(
             "SELECT o.missing FROM orders AS o",
