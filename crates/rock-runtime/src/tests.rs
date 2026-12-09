@@ -4525,7 +4525,11 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 constrained cancellation requires Linux");
     }
-    if mode == "p25-recover" || mode == "p25-cancel-recover" {
+    if mode == "p25-recover"
+        || mode == "p25-cancel-recover"
+        || mode == "p25-recover-diagnostic"
+        || mode == "p25-recover-open-control"
+    {
         #[cfg(target_os = "linux")]
         {
             let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
@@ -4536,7 +4540,15 @@ async fn sigkill_child() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            p25_recover_child(root, owner_generation, epoch_index, mode == "p25-recover").await;
+            p25_recover_child(
+                root,
+                owner_generation,
+                epoch_index,
+                mode != "p25-cancel-recover",
+                mode != "p25-recover-open-control",
+                mode == "p25-recover-diagnostic" || mode == "p25-recover-open-control",
+            )
+            .await;
             return;
         }
         #[cfg(not(target_os = "linux"))]
@@ -5180,6 +5192,50 @@ async fn p25_partial_sst_profile_child(root: PathBuf, owner_generation: u64, epo
 }
 
 #[cfg(target_os = "linux")]
+fn slatedb_file_bytes(root: &FsPath) -> (usize, u64) {
+    let mut pending = vec![root.to_owned()];
+    let (mut files, mut bytes) = (0usize, 0u64);
+    while let Some(path) = pending.pop() {
+        for entry in std::fs::read_dir(path).unwrap() {
+            let entry = entry.unwrap();
+            let metadata = match entry.metadata() {
+                Ok(metadata) => metadata,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => panic!("failed to inspect {}: {error}", entry.path().display()),
+            };
+            if metadata.is_dir() {
+                pending.push(entry.path());
+            } else if metadata.is_file() {
+                files += 1;
+                bytes = bytes.checked_add(metadata.len()).unwrap();
+            }
+        }
+    }
+    (files, bytes)
+}
+
+#[cfg(target_os = "linux")]
+fn held_snapshot_backing_bytes(snapshots: &[ResultSnapshot], capacity: usize) -> usize {
+    capacity
+        .checked_mul(size_of::<ResultSnapshot>())
+        .and_then(|bytes| {
+            snapshots.iter().try_fold(bytes, |bytes, snapshot| {
+                let row_bytes = snapshot.rows.iter().try_fold(
+                    snapshot
+                        .rows
+                        .capacity()
+                        .checked_mul(size_of::<(Row, i64)>())?,
+                    |bytes, (row, _)| bytes.checked_add(row.allocated_bytes()?),
+                )?;
+                bytes
+                    .checked_add(snapshot.schema.allocated_bytes()?)?
+                    .checked_add(row_bytes)
+            })
+        })
+        .expect("snapshot backing estimate overflowed")
+}
+
+#[cfg(target_os = "linux")]
 async fn p25_hot_key_fanout_child(root: PathBuf) {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = scaled_runtime_limits();
@@ -5257,17 +5313,29 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
 
     let seed_pin = runtime.pin_cut(Epoch(1)).unwrap();
     let seed_expected = expected(&customers, &orders);
+    let seed_snapshot = seed_pin.read().await.unwrap();
     assert_eq!(
-        observed(&seed_pin.read().await.unwrap()),
+        observed(&seed_snapshot),
         seed_expected,
         "hot-key fanout result at seed cut"
     );
     let mut retained_pins = vec![seed_pin];
     let mut expected_cuts = vec![seed_expected];
+    let mut held_snapshots = vec![seed_snapshot];
     let seed_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-fanout-16"), &seed_profile).unwrap();
+    let (engine_state_rows, engine_state_bytes) = runtime.views[&runtime.default_group].views
+        [&ViewId(scope().stream)]
+        .engine
+        .accounted_state()
+        .expect("engine state charge overflowed");
+    let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
+    let snapshot_bytes = held_snapshot_backing_bytes(&held_snapshots, held_snapshots.capacity());
+    assert!(engine_state_rows > 0 && engine_state_rows <= state_row_limit);
+    assert!(engine_state_bytes > 0 && engine_state_bytes <= limits.engine.bytes);
+    assert!(slatedb_files > 0 && slatedb_bytes > 0 && snapshot_bytes > 0);
     eprintln!(
-        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins=1 overlap_read_with_root_response_blocked=false exact_cut=true profile={seed_profile}"
+        "P2.5 hot-key fanout: fanout=16 transaction_changes=17 transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_result_snapshots=1 snapshot_backing_bytes={snapshot_bytes} slatedb_files={slatedb_files} slatedb_file_bytes={slatedb_bytes} retained_pins=1 overlap_read_with_root_response_blocked=false exact_cut=true profile={seed_profile}"
     );
     if let Ok(limit) = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES") {
         let limit = limit.parse::<u64>().unwrap();
@@ -5343,23 +5411,45 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
 
         let cut = Epoch(u64::try_from(rung + 2).unwrap());
         let pinned = runtime.pin_cut(cut).unwrap();
+        let snapshot = pinned.read().await.unwrap();
         assert_eq!(
-            observed(&pinned.read().await.unwrap()),
+            observed(&snapshot),
             expected(&customers, &orders),
             "hot-key fanout result at cut {cut:?}"
         );
         expected_cuts.push(expected(&customers, &orders));
         retained_pins.push(pinned);
+        held_snapshots.push(snapshot);
         let profile = profile_fields(linux_memory_profile());
         std::fs::write(
             root.join(format!("profile-fanout-{target_fanout}")),
             &profile,
         )
         .unwrap();
+        let (engine_state_rows, engine_state_bytes) = runtime.views[&runtime.default_group].views
+            [&ViewId(scope().stream)]
+            .engine
+            .accounted_state()
+            .expect("engine state charge overflowed");
+        let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
+        let snapshot_bytes =
+            held_snapshot_backing_bytes(&held_snapshots, held_snapshots.capacity());
+        assert!(engine_state_rows > 0 && engine_state_rows <= state_row_limit);
+        assert!(engine_state_bytes > 0 && engine_state_bytes <= limits.engine.bytes);
+        assert!(slatedb_files > 0 && slatedb_bytes > 0 && snapshot_bytes > 0);
         eprintln!(
-            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} retained_pins={} overlap_read_with_root_response_blocked={overlap_read} exact_cut=true profile={profile}",
+            "P2.5 hot-key fanout: fanout={target_fanout} transaction_changes={} transaction_limit={transaction_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} work_limit={work_limit} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_result_snapshots={} snapshot_backing_bytes={snapshot_bytes} slatedb_files={slatedb_files} slatedb_file_bytes={slatedb_bytes} retained_pins={} overlap_read_with_root_response_blocked={overlap_read} exact_cut=true profile={profile}",
             orders.len() - previous_orders.len(),
+            held_snapshots.len(),
             retained_pins.len()
+        );
+    }
+    for (index, (snapshot, expected_cut)) in held_snapshots.iter().zip(&expected_cuts).enumerate() {
+        assert_eq!(
+            observed(snapshot),
+            *expected_cut,
+            "held result snapshot at cut {} after later publications",
+            index + 1
         );
     }
     for (index, (pinned, expected_cut)) in retained_pins.iter().zip(&expected_cuts).enumerate() {
@@ -5557,7 +5647,11 @@ async fn p25_recover_child(
     owner_generation: u64,
     epoch_index: usize,
     has_background: bool,
+    retry_token: bool,
+    profile_phases: bool,
 ) {
+    let mut phase_profiles =
+        profile_phases.then(|| vec![("entry".to_owned(), linux_memory_profile())]);
     let (durable_limits, limits) = runtime_limits();
     let (plan, schemas) = plans();
     let mut runtime = DurableJoinCount::open(
@@ -5572,22 +5666,30 @@ async fn p25_recover_child(
     )
     .await
     .unwrap();
+    if let Some(profiles) = &mut phase_profiles {
+        profiles.push(("opened".to_owned(), linux_memory_profile()));
+    }
     let expected_upper =
         u64::try_from(epoch_index + 1 + if has_background { 1 } else { 0 }).unwrap();
     assert_eq!(runtime.status().accepted_upper, Epoch(expected_upper));
     assert_eq!(runtime.status().published_upper, Epoch(expected_upper));
 
     let history = fixture(fence(owner_generation), &schemas);
-    let mut retry = history[epoch_index].input.clone();
-    retry.identity.sequence =
-        Sequence(u64::try_from(epoch_index + if has_background { 1 } else { 0 }).unwrap());
-    let AcceptResult::Accepted(token) = runtime.accept(retry).await.unwrap() else {
-        panic!("accepted W1-G retry was rejected in constrained recovery")
-    };
-    assert_eq!(
-        format!("{token:?}"),
-        std::fs::read_to_string(root.join("accepted-token")).unwrap()
-    );
+    if retry_token {
+        let mut retry = history[epoch_index].input.clone();
+        retry.identity.sequence =
+            Sequence(u64::try_from(epoch_index + if has_background { 1 } else { 0 }).unwrap());
+        let AcceptResult::Accepted(token) = runtime.accept(retry).await.unwrap() else {
+            panic!("accepted W1-G retry was rejected in constrained recovery")
+        };
+        assert_eq!(
+            format!("{token:?}"),
+            std::fs::read_to_string(root.join("accepted-token")).unwrap()
+        );
+        if let Some(profiles) = &mut phase_profiles {
+            profiles.push(("after-retry".to_owned(), linux_memory_profile()));
+        }
+    }
 
     let (_, background_customers, background_orders) = unrelated_populated_groups(
         fence(owner_generation),
@@ -5614,6 +5716,9 @@ async fn p25_recover_child(
         expected_cuts.len(),
         usize::try_from(expected_upper + 1).unwrap()
     );
+    if let Some(profiles) = &mut phase_profiles {
+        profiles.push(("after-expected-cuts".to_owned(), linux_memory_profile()));
+    }
     for (upper, expected_result) in expected_cuts.iter().enumerate() {
         assert_eq!(
             observed(
@@ -5627,14 +5732,28 @@ async fn p25_recover_child(
             *expected_result,
             "constrained recovery cut {upper}"
         );
+        if let Some(profiles) = &mut phase_profiles {
+            profiles.push((format!("cut-{upper}"), linux_memory_profile()));
+        }
     }
-    let profile = profile_fields(linux_memory_profile());
+    drop(runtime);
+    let exit_profile = linux_memory_profile();
+    if let Some(mut profiles) = phase_profiles {
+        profiles.push(("exit".to_owned(), exit_profile));
+        for (phase, sample) in &profiles {
+            std::fs::write(
+                root.join(format!("recovery-phase-{phase}")),
+                profile_fields(*sample),
+            )
+            .unwrap();
+        }
+    }
+    let profile = profile_fields(exit_profile);
     std::fs::write(root.join("recovery-profile"), &profile).unwrap();
     eprintln!(
-        "P2.5 constrained recovery: owner_generation={owner_generation} accepted_token={token:?} accepted_upper={expected_upper} exact_cuts={} profile={profile}",
+        "P2.5 constrained recovery: owner_generation={owner_generation} accepted_upper={expected_upper} retry_token={retry_token} exact_cuts={} profile={profile}",
         expected_cuts.len()
     );
-    drop(runtime);
 }
 
 #[cfg(target_os = "linux")]
@@ -5643,15 +5762,20 @@ fn run_p25_recovery_child(
     owner_generation: u64,
     epoch_index: usize,
     address_space_limit_bytes: u64,
-    reserve_bytes: u64,
     has_background: bool,
-) {
+    retry_token: bool,
+    profile_phases: bool,
+) -> String {
     let child = run_p25_child(
         root,
-        if has_background {
-            "p25-recover"
-        } else {
+        if !has_background {
             "p25-cancel-recover"
+        } else if !profile_phases {
+            "p25-recover"
+        } else if retry_token {
+            "p25-recover-diagnostic"
+        } else {
+            "p25-recover-open-control"
         },
         owner_generation,
         epoch_index,
@@ -5665,12 +5789,56 @@ fn run_p25_recovery_child(
     let profile = std::fs::read_to_string(root.join("recovery-profile")).unwrap();
     let vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
     let headroom_bytes = address_space_limit_bytes.saturating_sub(vm_peak_kib * 1024);
+    eprintln!(
+        "P2.5 recovery envelope: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={headroom_bytes} profile={profile}"
+    );
+    profile
+}
+
+#[cfg(target_os = "linux")]
+fn assert_p25_recovery_reserve(profile: &str, address_space_limit_bytes: u64, reserve_bytes: u64) {
+    let vm_peak_kib = parse_profile_field(profile, "vm_peak_kib");
+    let headroom_bytes = address_space_limit_bytes.saturating_sub(vm_peak_kib * 1024);
     assert!(
         headroom_bytes >= reserve_bytes.saturating_sub(1024 * 1024),
         "constrained recovery consumed the reserve: profile={profile} limit={address_space_limit_bytes}"
     );
+}
+
+#[cfg(target_os = "linux")]
+fn report_p25_recovery_comparison(recovery_root: &FsPath, control_root: &FsPath) {
+    let phases = [
+        "entry",
+        "opened",
+        "after-expected-cuts",
+        "cut-0",
+        "cut-1",
+        "cut-2",
+        "cut-3",
+        "exit",
+    ];
+    let mut comparable = true;
+    for phase in phases {
+        let recovery =
+            std::fs::read_to_string(recovery_root.join(format!("recovery-phase-{phase}"))).unwrap();
+        let control =
+            std::fs::read_to_string(control_root.join(format!("recovery-phase-{phase}"))).unwrap();
+        let same_threads =
+            parse_profile_field(&recovery, "threads") == parse_profile_field(&control, "threads");
+        comparable &= same_threads;
+        eprintln!(
+            "P2.5 matched recovery phase={phase} same_threads={same_threads} recovery={recovery} open_only={control}"
+        );
+    }
+    let retry = std::fs::read_to_string(recovery_root.join("recovery-phase-after-retry")).unwrap();
+    eprintln!("P2.5 matched recovery phase=after-retry recovery={retry}");
     eprintln!(
-        "P2.5 recovery envelope: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={headroom_bytes} profile={profile}"
+        "P2.5 matched recovery comparison: {}",
+        if comparable {
+            "comparable"
+        } else {
+            "INCONCLUSIVE: thread counts differed"
+        }
     );
 }
 
@@ -5837,14 +6005,46 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         "P2.5 constrained overload: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={overload_headroom_bytes} profile={overload_profile}"
     );
 
-    run_p25_recovery_child(
+    let recovery_profile = run_p25_recovery_child(
         &overload_root,
         3,
         1,
         address_space_limit_bytes,
-        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+        true,
+        true,
         true,
     );
+
+    let control_root = new_dir("p25-overload-open-control");
+    let control_background = p25_seed_root(&control_root, 8).await;
+    assert_eq!(profile_background, control_background);
+    let control_overload = run_p25_child(&control_root, "p25-overload", 2, 0, None);
+    assert!(
+        control_overload.status.success(),
+        "open-only control setup failed: {}",
+        String::from_utf8_lossy(&control_overload.stderr)
+    );
+    let control_profile = run_p25_recovery_child(
+        &control_root,
+        3,
+        1,
+        address_space_limit_bytes,
+        true,
+        false,
+        true,
+    );
+    report_p25_recovery_comparison(&overload_root, &control_root);
+    assert_p25_recovery_reserve(
+        &recovery_profile,
+        address_space_limit_bytes,
+        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+    );
+    assert_p25_recovery_reserve(
+        &control_profile,
+        address_space_limit_bytes,
+        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+    );
+    std::fs::remove_dir_all(&control_root).unwrap();
     std::fs::remove_dir_all(&overload_root).unwrap();
 
     let root = new_dir("p25-allocator-failure");
@@ -5858,13 +6058,19 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             epoch_index,
             allocator_address_space_limit_bytes,
         );
-        run_p25_recovery_child(
+        let recovered_profile = run_p25_recovery_child(
             &root,
             recovered_owner,
             epoch_index,
             allocator_address_space_limit_bytes,
-            EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
             true,
+            true,
+            false,
+        );
+        assert_p25_recovery_reserve(
+            &recovered_profile,
+            allocator_address_space_limit_bytes,
+            EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
         );
     }
     std::fs::remove_dir_all(profile_root).unwrap();
@@ -5930,6 +6136,18 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
     let after_no_work_vm_peak_kib = parse_profile_field(&after_no_work_profile, "vm_peak_kib");
     let after_no_work_headroom_bytes =
         address_space_limit_bytes.saturating_sub(after_no_work_vm_peak_kib * 1024);
+    let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
+    let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
+    let negative_headroom_bytes =
+        address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
+    let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    eprintln!(
+        "P2.5 hot-key constrained phase profiles: RLIMIT_AS_bytes={address_space_limit_bytes} seed={constrained_seed_profile} seed_headroom_bytes={} before_fanout={no_work_profile} before_fanout_headroom_bytes={no_work_headroom_bytes} after_no_work={after_no_work_profile} after_no_work_headroom_bytes={after_no_work_headroom_bytes} final_fanout={constrained_profile} final_fanout_headroom_bytes={headroom_bytes} negative_control={negative_profile} negative_control_headroom_bytes={negative_headroom_bytes} negative_control_bytes={negative_control_bytes}",
+        address_space_limit_bytes.saturating_sub(constrained_seed_vm_peak_kib * 1024)
+    );
     assert!(
         no_work_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
         "open+seed control consumed its reserve: profile={no_work_profile} limit={address_space_limit_bytes}"
@@ -5942,11 +6160,6 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
         "constrained hot-key fanout consumed its reserve: profile={constrained_profile} limit={address_space_limit_bytes}"
     );
-    let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
-    let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
-        .unwrap()
-        .parse::<u64>()
-        .unwrap();
     const MIN_NEGATIVE_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_NEGATIVE_CONTROL_BYTES: u64 = 256 * 1024 * 1024;
     const NEGATIVE_CONTROL_HEADROOM_BYTES: u64 = 126 * 1024 * 1024;
@@ -6047,13 +6260,12 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
     eprintln!(
         "P2.5 cancellation envelope: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={cancel_headroom_bytes} profile={cancel_profile}"
     );
-    run_p25_recovery_child(
-        &root,
-        2,
-        1,
+    let recovery_profile =
+        run_p25_recovery_child(&root, 2, 1, address_space_limit_bytes, false, true, false);
+    assert_p25_recovery_reserve(
+        &recovery_profile,
         address_space_limit_bytes,
         EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
-        false,
     );
     std::fs::remove_dir_all(root).unwrap();
 }
