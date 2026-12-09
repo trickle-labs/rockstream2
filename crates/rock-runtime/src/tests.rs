@@ -3235,7 +3235,7 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 allocator fault requires Linux");
     }
-    if mode == "p25-accept-unpublished" {
+    if mode == "p25-partial-sst-profile" {
         #[cfg(target_os = "linux")]
         {
             let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
@@ -3246,7 +3246,7 @@ async fn sigkill_child() {
                 .unwrap()
                 .parse()
                 .unwrap();
-            p25_accept_unpublished_child(root, owner_generation, epoch_index).await;
+            p25_partial_sst_profile_child(root, owner_generation, epoch_index).await;
             return;
         }
         #[cfg(not(target_os = "linux"))]
@@ -3804,11 +3804,12 @@ async fn p25_write_child(
 }
 
 #[cfg(target_os = "linux")]
-async fn p25_accept_unpublished_child(root: PathBuf, owner_generation: u64, epoch_index: usize) {
+async fn p25_partial_sst_profile_child(root: PathBuf, owner_generation: u64, epoch_index: usize) {
     let (durable_limits, limits) = runtime_limits();
     let (plan, schemas) = plans();
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
     let mut runtime = DurableJoinCount::open(
-        local_store(&root),
+        boundaries.store.clone(),
         object_store::path::Path::from("metadata/root"),
         scope(),
         fence(owner_generation),
@@ -3834,11 +3835,27 @@ async fn p25_accept_unpublished_child(root: PathBuf, owner_generation: u64, epoc
         runtime.status().published_upper,
         Epoch(epoch_index as u64 + 1)
     );
+    let marker = root.join("ready");
+    let _ = std::fs::remove_file(&marker);
+    boundaries.block_slate_write.store(true, Ordering::Release);
+    {
+        let publication = runtime.wait_for_publication(token);
+        tokio::pin!(publication);
+        tokio::select! {
+            _ = &mut publication => panic!("profiled partial-SST publication completed"),
+            _ = wait_for_marker(&marker) => {}
+        }
+    }
+    let boundary = std::fs::read_to_string(&marker).unwrap();
+    assert!(
+        boundary.starts_with("g2/db/") && boundary.ends_with(".sst"),
+        "recovery profile did not stop after the SlateDB object write: {boundary}"
+    );
     std::fs::write(root.join("accepted-token"), format!("{token:?}")).unwrap();
     let profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("accepted-profile"), &profile).unwrap();
     eprintln!(
-        "P2.5 accepted-but-unpublished profile: owner_generation={owner_generation} accepted_token={token:?} profile={profile}"
+        "P2.5 partial-SST profile: owner_generation={owner_generation} accepted_token={token:?} epoch_index={epoch_index} boundary={boundary} profile={profile}"
     );
     drop(runtime);
 }
@@ -4302,7 +4319,13 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     let recovery_profile_root = new_dir("p25-recovery-profile");
     let recovery_background = p25_seed_root(&recovery_profile_root, 8).await;
     assert_eq!(profile_background, recovery_background);
-    let accepted = run_p25_child(&recovery_profile_root, "p25-accept-unpublished", 2, 1, None);
+    let accepted = run_p25_child(
+        &recovery_profile_root,
+        "p25-partial-sst-profile",
+        2,
+        1,
+        None,
+    );
     assert!(
         accepted.status.success(),
         "unconstrained accepted-input profile child failed: {}",
@@ -4316,8 +4339,13 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     );
     let recovery = std::fs::read_to_string(recovery_profile_root.join("recovery-profile")).unwrap();
     let first_recovery_vm_peak_kib = parse_profile_field(&recovery, "vm_peak_kib");
-    let accepted_later =
-        run_p25_child(&recovery_profile_root, "p25-accept-unpublished", 4, 2, None);
+    let accepted_later = run_p25_child(
+        &recovery_profile_root,
+        "p25-partial-sst-profile",
+        4,
+        2,
+        None,
+    );
     assert!(
         accepted_later.status.success(),
         "unconstrained later-input profile child failed: {}",
@@ -4510,7 +4538,7 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
 
     let profile_root = new_dir("p25-cancel-profile");
     let _ = p25_seed_root(&profile_root, 8).await;
-    let accepted = run_p25_child(&profile_root, "p25-accept-unpublished", 2, 1, None);
+    let accepted = run_p25_child(&profile_root, "p25-partial-sst-profile", 2, 1, None);
     assert!(
         accepted.status.success(),
         "cancellation accepted-input profile child failed: {}",
