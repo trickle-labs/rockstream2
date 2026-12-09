@@ -5815,14 +5815,6 @@ async fn p25_compaction_pressure_child(root: PathBuf, runtime_profile: &str) {
             AcceptResult::Rejected(_) => panic!("hot customer update was rejected"),
         };
         runtime.wait_for_publication(token).await.unwrap();
-        if update == 1 {
-            // Arm before the last L0 flush. The store predicate gates only
-            // `<db>/compacted/*.sst`, so ordinary L0 flush SSTs cannot satisfy
-            // the marker, while compaction already in flight cannot slip past.
-            boundaries
-                .block_compaction_write
-                .store(true, Ordering::Release);
-        }
         flush_memtable(runtime.db.as_ref().unwrap()).await.unwrap();
         if update == 1 {
             let l0_sources = runtime.db.as_ref().unwrap().manifest().l0().len();
@@ -5830,6 +5822,12 @@ async fn p25_compaction_pressure_child(root: PathBuf, runtime_profile: &str) {
                 l0_sources >= 4,
                 "pinned SlateDB 0.18.1 requires four L0 sources; fixture produced {l0_sources}"
             );
+            // Drain the final ordinary L0 flush before arming the shared SST
+            // path gate. If compaction already uploaded its output, the bounded
+            // marker wait below reports an inconclusive miss.
+            boundaries
+                .block_compaction_write
+                .store(true, Ordering::Release);
             wait_for_compaction_marker(&marker, &root.join("g2/db")).await;
             record_p25_compaction_pressure(
                 &root,
