@@ -4602,8 +4602,14 @@ fn linux_memory_profile() -> LinuxMemoryProfile {
 
 #[cfg(target_os = "linux")]
 fn profile_fields(profile: LinuxMemoryProfile) -> String {
+    let large_mappings = linux_mapping_profile();
+    let after_inventory = linux_memory_profile();
+    let mapping_capture_vm_peak_delta_kib = after_inventory
+        .vm_peak_kib
+        .saturating_sub(profile.vm_peak_kib);
+    let profile = after_inventory;
     format!(
-        "vm_peak_kib={} vm_size_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={}",
+        "vm_peak_kib={} vm_size_kib={} threads={} vm_hwm_kib={} rss_anon_kib={} rss_file_kib={} pss_kib={} shared_kib={} private_kib={} swap_kib={} mapping_capture_vm_peak_delta_kib={} large_mappings={}",
         profile.vm_peak_kib,
         profile.vm_size_kib,
         profile.threads,
@@ -4613,8 +4619,215 @@ fn profile_fields(profile: LinuxMemoryProfile) -> String {
         profile.pss_kib,
         profile.shared_kib,
         profile.private_kib,
-        profile.swap_kib
+        profile.swap_kib,
+        mapping_capture_vm_peak_delta_kib,
+        large_mappings
     )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LinuxMapping {
+    start: u64,
+    end: u64,
+    permissions: String,
+    path: String,
+}
+
+fn parse_linux_mapping(line: &str) -> Option<LinuxMapping> {
+    parse_linux_mapping_bytes(line.as_bytes())
+}
+
+fn parse_linux_mapping_bytes(line: &[u8]) -> Option<LinuxMapping> {
+    let (start, end, permissions, path) = parse_linux_mapping_fields(line)?;
+    Some(LinuxMapping {
+        start,
+        end,
+        permissions: std::str::from_utf8(permissions).ok()?.to_owned(),
+        path: encode_linux_path(path),
+    })
+}
+
+fn parse_linux_mapping_fields(line: &[u8]) -> Option<(u64, u64, &[u8], &[u8])> {
+    let mut fields = line;
+    let (range, rest) = take_linux_map_field(fields)?;
+    fields = rest;
+    let (permissions, rest) = take_linux_map_field(fields)?;
+    fields = rest;
+    for _ in 0..3 {
+        fields = take_linux_map_field(fields)?.1;
+    }
+    let dash = range.iter().position(|byte| *byte == b'-')?;
+    let start = u64::from_str_radix(std::str::from_utf8(&range[..dash]).ok()?, 16).ok()?;
+    let end = u64::from_str_radix(std::str::from_utf8(&range[dash + 1..]).ok()?, 16).ok()?;
+    if end <= start {
+        return None;
+    }
+    Some((start, end, permissions, fields))
+}
+
+fn take_linux_map_field(input: &[u8]) -> Option<(&[u8], &[u8])> {
+    let start = input.iter().position(|byte| !byte.is_ascii_whitespace())?;
+    let input = &input[start..];
+    if input.is_empty() {
+        return None;
+    }
+    match input.iter().position(|byte| byte.is_ascii_whitespace()) {
+        Some(end) => {
+            let rest = &input[end..];
+            let start = rest
+                .iter()
+                .position(|byte| !byte.is_ascii_whitespace())
+                .unwrap_or(rest.len());
+            Some((&input[..end], &rest[start..]))
+        }
+        None => Some((input, &[])),
+    }
+}
+
+fn encode_linux_path(path: &[u8]) -> String {
+    use std::fmt::Write;
+
+    let mut encoded = String::with_capacity(path.len().min(256) * 3 + 16);
+    for byte in path.iter().take(256) {
+        if byte.is_ascii_alphanumeric() || b"/._-[]".contains(byte) {
+            encoded.push(char::from(*byte));
+        } else {
+            write!(&mut encoded, "%{:02X}", *byte).unwrap();
+        }
+    }
+    if path.len() > 256 {
+        encoded.push_str("...[truncated]");
+    }
+    encoded
+}
+
+fn read_bounded_linux_map_line(
+    reader: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<bool> {
+    line.clear();
+    loop {
+        let buffer = reader.fill_buf()?;
+        if buffer.is_empty() {
+            return Ok(!line.is_empty());
+        }
+        let newline = buffer.iter().position(|byte| *byte == b'\n');
+        let count = newline.unwrap_or(buffer.len());
+        if line
+            .len()
+            .checked_add(count)
+            .is_none_or(|length| length > max_bytes)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "process mapping line exceeds the profile bound",
+            ));
+        }
+        line.extend_from_slice(&buffer[..count]);
+        let consumed = count + usize::from(newline.is_some());
+        let complete = newline.is_some();
+        reader.consume(consumed);
+        if complete {
+            return Ok(true);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+// shortcut: scan 4096 mappings and keep the 24 largest >=4 MiB with 256-byte labels; expand if omitted regions matter.
+fn linux_mapping_profile() -> String {
+    const MAX_MAPPINGS: usize = 4096;
+
+    let maps = std::io::BufReader::new(std::fs::File::open("/proc/self/maps").unwrap());
+    let mut mappings = Vec::with_capacity(24);
+    let mut reader = maps;
+    let mut line = Vec::with_capacity(4096);
+    let mut scanned = 0;
+    while read_bounded_linux_map_line(&mut reader, &mut line, 16 * 1024)
+        .unwrap_or_else(|error| panic!("cannot profile /proc/self/maps: {error}"))
+    {
+        scanned += 1;
+        assert!(
+            scanned <= MAX_MAPPINGS,
+            "too many process mappings to profile"
+        );
+        let Some((start, end, permissions, path)) = parse_linux_mapping_fields(&line) else {
+            continue;
+        };
+        if end - start < 4 * 1024 * 1024 {
+            continue;
+        }
+        let mapping = LinuxMapping {
+            start,
+            end,
+            permissions: std::str::from_utf8(permissions).unwrap().to_owned(),
+            path: encode_linux_path(path),
+        };
+        mappings.push(mapping);
+        mappings.sort_unstable_by_key(|mapping| std::cmp::Reverse(mapping.end - mapping.start));
+        mappings.truncate(24);
+    }
+    mappings
+        .iter()
+        .map(|mapping| {
+            format!(
+                "{:x}-{:x}:{}k:{}:{}",
+                mapping.start,
+                mapping.end,
+                (mapping.end - mapping.start) / 1024,
+                mapping.permissions,
+                if mapping.path.is_empty() {
+                    "anonymous"
+                } else {
+                    &mapping.path
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+#[test]
+fn linux_proc_mapping_parser_handles_hex_fields_and_paths() {
+    assert_eq!(
+        parse_linux_mapping("7fff12345000-7fff12349000 rw-p 00000000 00:00 0"),
+        Some(LinuxMapping {
+            start: 0x7fff_1234_5000,
+            end: 0x7fff_1234_9000,
+            permissions: "rw-p".to_owned(),
+            path: String::new(),
+        })
+    );
+    assert_eq!(
+        parse_linux_mapping("7fff12345000-7fff12349000 rw-p 00000000 00:00 0 [anon:worker stack]"),
+        Some(LinuxMapping {
+            start: 0x7fff_1234_5000,
+            end: 0x7fff_1234_9000,
+            permissions: "rw-p".to_owned(),
+            path: "[anon%3Aworker%20stack]".to_owned(),
+        })
+    );
+
+    let mut non_utf8 =
+        b"7fff12345000-7fff12349000 rw-p 00000000 00:00 0 [anon:worker stack".to_vec();
+    non_utf8.extend_from_slice(&[0xff, b']']);
+    assert_eq!(
+        parse_linux_mapping_bytes(&non_utf8).unwrap().path,
+        "[anon%3Aworker%20stack%FF]"
+    );
+}
+
+#[test]
+fn linux_proc_mapping_line_reader_enforces_its_byte_bound() {
+    let mut reader = std::io::Cursor::new(b"abc\n".to_vec());
+    let mut line = Vec::new();
+    assert!(read_bounded_linux_map_line(&mut reader, &mut line, 3).unwrap());
+    assert_eq!(line, b"abc");
+    assert!(!read_bounded_linux_map_line(&mut reader, &mut line, 3).unwrap());
+
+    let mut reader = std::io::Cursor::new(b"abcd\n".to_vec());
+    assert!(read_bounded_linux_map_line(&mut reader, &mut line, 3).is_err());
 }
 
 #[cfg(target_os = "linux")]
