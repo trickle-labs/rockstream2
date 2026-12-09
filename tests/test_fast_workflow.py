@@ -96,9 +96,13 @@ jobs:
         timeout-minutes: 5
         run: cargo test --locked --offline -p rock-runtime durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle -- --nocapture
 '''
+        p25_measurement = '''      - name: Report local resource and ambiguous-write evidence
+        timeout-minutes: 5
+        run: cargo test --locked --offline -p rock-runtime p25_ -- --nocapture
+'''
         grouped_quarantine = ROOT / 'crates/rock-meta/src/durable.rs'
         if 'max_publication_groups' in grouped_quarantine.read_text(encoding='utf-8'):
-            required = required[:4] + [g2_measurement] + required[4:]
+            required = required[:4] + [g2_measurement, p25_measurement] + required[4:]
         self.assertEqual(self.steps, required)
 
 
