@@ -5390,6 +5390,12 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     let later = std::fs::read_to_string(recovery_profile_root.join("recovery-profile")).unwrap();
     let later_recovery_vm_peak_kib = parse_profile_field(&later, "vm_peak_kib");
     // Allocator-abort recovery has a higher peak than graceful partial-SST recovery.
+    let allocator_profile_limit_bytes = (profiled_vm_peak_kib
+        .max(first_recovery_vm_peak_kib)
+        .max(later_recovery_vm_peak_kib)
+        * 1024
+        + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
+        .max(ALLOCATOR_PROFILE_LIMIT_BYTES);
     let allocator_profile_root = new_dir("p25-allocator-recovery-profile");
     let allocator_background = p25_seed_root(&allocator_profile_root, 8).await;
     assert_eq!(profile_background, allocator_background);
@@ -5399,14 +5405,14 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             &allocator_profile_root,
             owner_generation,
             epoch_index,
-            ALLOCATOR_PROFILE_LIMIT_BYTES,
+            allocator_profile_limit_bytes,
         );
         let recovered = run_p25_child(
             &allocator_profile_root,
             "p25-recover",
             recovered_owner,
             epoch_index,
-            None,
+            Some(allocator_profile_limit_bytes),
         );
         assert!(
             recovered.status.success(),
@@ -5416,6 +5422,11 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         let fault_recovery =
             std::fs::read_to_string(allocator_profile_root.join("recovery-profile")).unwrap();
         let vm_peak_kib = parse_profile_field(&fault_recovery, "vm_peak_kib");
+        let headroom_bytes = allocator_profile_limit_bytes.saturating_sub(vm_peak_kib * 1024);
+        assert!(
+            headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
+            "allocator recovery profile consumed its reserve: profile={fault_recovery} limit={allocator_profile_limit_bytes}"
+        );
         allocator_recovery_vm_peak_kib = allocator_recovery_vm_peak_kib.max(vm_peak_kib);
         eprintln!(
             "P2.5 allocator recovery profile: owner_generation={recovered_owner} epoch_index={epoch_index} profile={fault_recovery}"
@@ -5428,9 +5439,10 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     let address_space_limit_bytes = (profiled_vm_peak_kib.max(recovery_vm_peak_kib) * 1024
         + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
+    let allocator_address_space_limit_bytes = allocator_profile_limit_bytes;
     let cgroup_memory_limit = linux_cgroup_visible_ancestor_min();
     eprintln!(
-        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; first_recovery_profile_vm_peak_kib={first_recovery_vm_peak_kib}; later_recovery_profile_vm_peak_kib={later_recovery_vm_peak_kib}; allocator_recovery_profile_vm_peak_kib={allocator_recovery_vm_peak_kib}; profile={profile}; first_recovery_profile={recovery}; later_recovery_profile={later}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
+        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; first_recovery_profile_vm_peak_kib={first_recovery_vm_peak_kib}; later_recovery_profile_vm_peak_kib={later_recovery_vm_peak_kib}; allocator_recovery_profile_vm_peak_kib={allocator_recovery_vm_peak_kib}; profile={profile}; first_recovery_profile={recovery}; later_recovery_profile={later}; RLIMIT_AS_bytes={address_space_limit_bytes}; allocator_recovery_RLIMIT_AS_bytes={allocator_address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
         std::env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned()),
         cgroup_memory_limit.trim(),
         32,
@@ -5497,13 +5509,13 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             &root,
             owner_generation,
             epoch_index,
-            address_space_limit_bytes,
+            allocator_address_space_limit_bytes,
         );
         run_p25_recovery_child(
             &root,
             recovered_owner,
             epoch_index,
-            address_space_limit_bytes,
+            allocator_address_space_limit_bytes,
             EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
             true,
         );
