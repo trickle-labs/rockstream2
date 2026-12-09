@@ -4684,6 +4684,56 @@ fn run_p25_child(
 }
 
 #[cfg(target_os = "linux")]
+fn p25_allocator_fault(
+    root: &FsPath,
+    owner_generation: u64,
+    epoch_index: usize,
+    address_space_limit_bytes: u64,
+) {
+    for marker in [
+        "ready",
+        "accepted-token",
+        "child-profile",
+        "recovery-profile",
+    ] {
+        let marker = root.join(marker);
+        if marker.exists() {
+            std::fs::remove_file(marker).unwrap();
+        }
+    }
+    let child = run_p25_child(
+        root,
+        "p25-allocator-write",
+        owner_generation,
+        epoch_index,
+        Some(address_space_limit_bytes),
+    );
+    let boundary = std::fs::read_to_string(root.join("ready")).unwrap();
+    assert!(
+        boundary.starts_with("allocator-pressure:g2/db/"),
+        "allocator did not fail at the SlateDB object-write response boundary: {boundary}"
+    );
+    assert_eq!(child.status.code(), None);
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&child.status),
+        Some(6),
+        "allocator failure did not abort the constrained process: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&child.stderr).contains("memory allocation of"),
+        "missing allocator failure evidence: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    let accepted_token = std::fs::read_to_string(root.join("accepted-token")).unwrap();
+    let prelude = std::fs::read_to_string(root.join("child-profile")).unwrap();
+    eprintln!(
+        "P2.5 allocator fault: owner_generation={owner_generation} accepted_token={accepted_token} child_profile={prelude} boundary={boundary} exit_signal=SIGABRT stderr={}",
+        String::from_utf8_lossy(&child.stderr).trim()
+    );
+}
+
+#[cfg(target_os = "linux")]
 async fn p25_seed_root(
     root: &FsPath,
     unrelated_group_count: usize,
@@ -5282,6 +5332,8 @@ fn run_p25_recovery_child(
 async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
+    const ALLOCATOR_PROFILE_LIMIT_BYTES: u64 =
+        MIN_ADDRESS_SPACE_LIMIT_BYTES + 2 * EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
 
     let (durable_limits, limits) = runtime_limits();
     let profile_root = new_dir("p25-profile");
@@ -5337,13 +5389,48 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     );
     let later = std::fs::read_to_string(recovery_profile_root.join("recovery-profile")).unwrap();
     let later_recovery_vm_peak_kib = parse_profile_field(&later, "vm_peak_kib");
-    let recovery_vm_peak_kib = first_recovery_vm_peak_kib.max(later_recovery_vm_peak_kib);
+    // Allocator-abort recovery has a higher peak than graceful partial-SST recovery.
+    let allocator_profile_root = new_dir("p25-allocator-recovery-profile");
+    let allocator_background = p25_seed_root(&allocator_profile_root, 8).await;
+    assert_eq!(profile_background, allocator_background);
+    let mut allocator_recovery_vm_peak_kib = 0;
+    for (owner_generation, epoch_index, recovered_owner) in [(2, 1, 3), (4, 2, 5)] {
+        p25_allocator_fault(
+            &allocator_profile_root,
+            owner_generation,
+            epoch_index,
+            ALLOCATOR_PROFILE_LIMIT_BYTES,
+        );
+        let recovered = run_p25_child(
+            &allocator_profile_root,
+            "p25-recover",
+            recovered_owner,
+            epoch_index,
+            None,
+        );
+        assert!(
+            recovered.status.success(),
+            "unconstrained allocator recovery profile child failed: {}",
+            String::from_utf8_lossy(&recovered.stderr)
+        );
+        let fault_recovery =
+            std::fs::read_to_string(allocator_profile_root.join("recovery-profile")).unwrap();
+        let vm_peak_kib = parse_profile_field(&fault_recovery, "vm_peak_kib");
+        allocator_recovery_vm_peak_kib = allocator_recovery_vm_peak_kib.max(vm_peak_kib);
+        eprintln!(
+            "P2.5 allocator recovery profile: owner_generation={recovered_owner} epoch_index={epoch_index} profile={fault_recovery}"
+        );
+    }
+    std::fs::remove_dir_all(&allocator_profile_root).unwrap();
+    let recovery_vm_peak_kib = first_recovery_vm_peak_kib
+        .max(later_recovery_vm_peak_kib)
+        .max(allocator_recovery_vm_peak_kib);
     let address_space_limit_bytes = (profiled_vm_peak_kib.max(recovery_vm_peak_kib) * 1024
         + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
     let cgroup_memory_limit = linux_cgroup_visible_ancestor_min();
     eprintln!(
-        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; first_recovery_profile_vm_peak_kib={first_recovery_vm_peak_kib}; later_recovery_profile_vm_peak_kib={later_recovery_vm_peak_kib}; profile={profile}; first_recovery_profile={recovery}; later_recovery_profile={later}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
+        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; first_recovery_profile_vm_peak_kib={first_recovery_vm_peak_kib}; later_recovery_profile_vm_peak_kib={later_recovery_vm_peak_kib}; allocator_recovery_profile_vm_peak_kib={allocator_recovery_vm_peak_kib}; profile={profile}; first_recovery_profile={recovery}; later_recovery_profile={later}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
         std::env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned()),
         cgroup_memory_limit.trim(),
         32,
@@ -5406,48 +5493,12 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     assert_eq!(profile_background, background);
 
     for (owner_generation, epoch_index, recovered_owner) in [(2, 1, 3), (4, 2, 5)] {
-        for marker in [
-            "ready",
-            "accepted-token",
-            "child-profile",
-            "recovery-profile",
-        ] {
-            let marker = root.join(marker);
-            if marker.exists() {
-                std::fs::remove_file(marker).unwrap();
-            }
-        }
-        let child = run_p25_child(
+        p25_allocator_fault(
             &root,
-            "p25-allocator-write",
             owner_generation,
             epoch_index,
-            Some(address_space_limit_bytes),
+            address_space_limit_bytes,
         );
-        let boundary = std::fs::read_to_string(root.join("ready")).unwrap();
-        assert!(
-            boundary.starts_with("allocator-pressure:g2/db/"),
-            "allocator did not fail at the SlateDB object-write response boundary: {boundary}"
-        );
-        assert_eq!(child.status.code(), None);
-        assert_eq!(
-            std::os::unix::process::ExitStatusExt::signal(&child.status),
-            Some(6),
-            "allocator failure did not abort the constrained process: {}",
-            String::from_utf8_lossy(&child.stderr)
-        );
-        assert!(
-            String::from_utf8_lossy(&child.stderr).contains("memory allocation of"),
-            "missing allocator failure evidence: {}",
-            String::from_utf8_lossy(&child.stderr)
-        );
-        let accepted_token = std::fs::read_to_string(root.join("accepted-token")).unwrap();
-        let prelude = std::fs::read_to_string(root.join("child-profile")).unwrap();
-        eprintln!(
-            "P2.5 allocator fault: owner_generation={owner_generation} accepted_token={accepted_token} child_profile={prelude} boundary={boundary} exit_signal=SIGABRT stderr={}",
-            String::from_utf8_lossy(&child.stderr).trim()
-        );
-
         run_p25_recovery_child(
             &root,
             recovered_owner,
