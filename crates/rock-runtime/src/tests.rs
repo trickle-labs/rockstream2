@@ -5087,6 +5087,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         );
     }
     if let Ok(limit) = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES") {
+        let limit = limit.parse::<u64>().unwrap();
         let final_profile = profile_fields(linux_memory_profile());
         std::fs::write(root.join("profile-final"), &final_profile).unwrap();
         let pre_control_vm_peak_kib = parse_profile_field(&final_profile, "vm_peak_kib");
