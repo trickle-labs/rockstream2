@@ -863,7 +863,7 @@ impl QueryHandler<'_> {
                 self.select_progress(result_format).await
             }
             Statement::Query(query) if is_catalog_select(&Statement::Query(query.clone()))? => {
-                self.select_catalog(result_format).await
+                self.select_catalog(client, result_format).await
             }
             Statement::Insert(insert) => self.insert(client, &insert, params).await,
             Statement::Update(update) => self.update(client, &update, params).await,
@@ -1329,10 +1329,20 @@ impl QueryHandler<'_> {
         Ok(Response::Query(response))
     }
 
-    async fn select_catalog(
+    async fn select_catalog<C>(
         &self,
+        client: &C,
         result_format: Option<&pgwire::api::portal::Format>,
-    ) -> PgWireResult<Response> {
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo,
+    {
+        if session(client).lock().await.transaction.is_some() {
+            return Err(user_error(
+                "0A000",
+                "catalog reads inside transactions are unsupported",
+            ));
+        }
         let catalog = self
             .state
             .reader
@@ -3473,6 +3483,41 @@ mod tests {
             ];
             expected.sort();
             assert_eq!(actual, expected);
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_catalog_function_rejects_transactional_reads() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+
+            for begin in ["BEGIN", "BEGIN READ ONLY"] {
+                client.simple_query(begin).await.unwrap();
+                let error = client
+                    .simple_query("SELECT * FROM rockstream_catalog()")
+                    .await
+                    .unwrap_err();
+                let error = error
+                    .as_db_error()
+                    .expect("transactional catalog reads are PostgreSQL errors");
+                assert_eq!(error.code().code(), "0A000");
+                assert!(
+                    error
+                        .message()
+                        .contains("inside transactions are unsupported")
+                );
+                client.simple_query("ROLLBACK").await.unwrap();
+            }
         };
         tokio::select! {
             result = transcript => result,
