@@ -9,7 +9,10 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio_postgres::{NoTls, SimpleQueryMessage, types::Type};
+use tokio_postgres::{
+    NoTls, SimpleQueryMessage,
+    types::{ToSql, Type},
+};
 
 const PASSWORD: &str = "rockstream-local-quickstart-password";
 
@@ -167,38 +170,197 @@ async fn reject_wrong_password(address: &str) {
     assert!(connection.is_err(), "incorrect password must be rejected");
 }
 
-async fn submit_sequence_one(client: &tokio_postgres::Client) -> String {
+#[derive(Default)]
+struct RowChange<T> {
+    before: Option<T>,
+    after: Option<T>,
+}
+
+#[derive(Default)]
+struct FixtureEpoch {
+    customers: BTreeMap<i64, RowChange<String>>,
+    orders: BTreeMap<i64, RowChange<(i64, i64)>>,
+}
+
+fn w1g_transactions() -> Vec<FixtureEpoch> {
+    let mut epochs = (0..4).map(|_| FixtureEpoch::default()).collect::<Vec<_>>();
+    for line in include_str!("../../../fixtures/w1g/transactions.csv")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+    {
+        let fields = line.split(',').collect::<Vec<_>>();
+        assert_eq!(fields.len(), 6, "invalid W1-G fixture row: {line}");
+        let epoch = fields[0]
+            .parse::<usize>()
+            .expect("fixture epoch is numeric");
+        let weight = fields[2].parse::<i64>().expect("fixture weight is numeric");
+        assert!(
+            weight == -1 || weight == 1,
+            "invalid fixture weight: {line}"
+        );
+        let id = fields[3].parse::<i64>().expect("fixture key is numeric");
+        let changes = epochs.get_mut(epoch).expect("fixture epoch is in range");
+        match fields[1] {
+            "customer" => {
+                let value = fields[4].to_owned();
+                let change = changes.customers.entry(id).or_default();
+                let slot = if weight == -1 {
+                    &mut change.before
+                } else {
+                    &mut change.after
+                };
+                assert!(
+                    slot.replace(value).is_none(),
+                    "duplicate customer image: {line}"
+                );
+            }
+            "order" => {
+                let value = (
+                    fields[4].parse().expect("fixture customer key is numeric"),
+                    fields[5].parse().expect("fixture amount is integer cents"),
+                );
+                let change = changes.orders.entry(id).or_default();
+                let slot = if weight == -1 {
+                    &mut change.before
+                } else {
+                    &mut change.after
+                };
+                assert!(
+                    slot.replace(value).is_none(),
+                    "duplicate order image: {line}"
+                );
+            }
+            _ => panic!("invalid W1-G fixture relation: {line}"),
+        }
+    }
+    assert!(
+        epochs
+            .iter()
+            .all(|epoch| !epoch.customers.is_empty() || !epoch.orders.is_empty())
+    );
+    epochs
+}
+
+async fn expect_one(
+    client: &tokio_postgres::Client,
+    sql: &str,
+    types: &[Type],
+    params: &[&(dyn ToSql + Sync)],
+) {
+    let statement = client
+        .prepare_typed(sql, types)
+        .await
+        .expect("prepare keyed W1-G mutation");
+    let changed = client
+        .execute(&statement, params)
+        .await
+        .expect("execute keyed W1-G mutation");
+    assert_eq!(changed, 1, "expected one keyed W1-G row to change");
+}
+
+async fn apply_w1g_epoch(
+    client: &tokio_postgres::Client,
+    sequence: i64,
+    epoch: &FixtureEpoch,
+    customers: &mut BTreeMap<i64, String>,
+    orders: &mut BTreeMap<i64, (i64, i64)>,
+) -> String {
     client
-        .simple_query("SET rockstream.sequence = 1; BEGIN")
+        .simple_query(&format!("SET rockstream.sequence = {sequence}; BEGIN"))
         .await
-        .expect("begin keyed transaction");
-    let customer = client
-        .prepare_typed(
-            "INSERT INTO customers (customer_id, region) VALUES ($1, $2)",
-            &[Type::INT8, Type::TEXT],
-        )
-        .await
-        .expect("prepare keyed customer insert");
-    client
-        .execute(&customer, &[&7_i64, &"north"])
-        .await
-        .expect("insert keyed customer");
-    let order = client
-        .prepare_typed(
-            "INSERT INTO orders (order_id, customer_id, amount) VALUES ($1, $2, 1.25)",
-            &[Type::INT8, Type::INT8],
-        )
-        .await
-        .expect("prepare keyed order insert");
-    client
-        .execute(&order, &[&70_i64, &7_i64])
-        .await
-        .expect("insert keyed order");
+        .expect("begin fixture transaction");
+    for (&id, change) in &epoch.customers {
+        match (&change.before, &change.after) {
+            (None, Some(region)) => {
+                assert!(
+                    !customers.contains_key(&id),
+                    "fixture inserts existing customer"
+                );
+                expect_one(
+                    client,
+                    "INSERT INTO customers (customer_id, region) VALUES ($1, $2)",
+                    &[Type::INT8, Type::TEXT],
+                    &[&id, region],
+                )
+                .await;
+            }
+            (Some(before), Some(region)) => {
+                assert_eq!(
+                    customers.get(&id),
+                    Some(before),
+                    "customer preimage mismatch"
+                );
+                expect_one(
+                    client,
+                    "UPDATE customers SET region = $1 WHERE customer_id = $2",
+                    &[Type::TEXT, Type::INT8],
+                    &[region, &id],
+                )
+                .await;
+            }
+            (Some(before), None) => {
+                assert_eq!(
+                    customers.get(&id),
+                    Some(before),
+                    "customer preimage mismatch"
+                );
+                expect_one(
+                    client,
+                    "DELETE FROM customers WHERE customer_id = $1",
+                    &[Type::INT8],
+                    &[&id],
+                )
+                .await;
+            }
+            (None, None) => panic!("empty customer change"),
+        }
+        if let Some(region) = &change.after {
+            customers.insert(id, region.clone());
+        } else {
+            customers.remove(&id);
+        }
+    }
+    for (&id, change) in &epoch.orders {
+        match (&change.before, &change.after) {
+            (None, Some((customer_id, cents))) => {
+                assert!(!orders.contains_key(&id), "fixture inserts existing order");
+                let amount = format_cents(*cents);
+                let sql = format!(
+                    "INSERT INTO orders (order_id, customer_id, amount) VALUES ($1, $2, {amount})"
+                );
+                expect_one(client, &sql, &[Type::INT8, Type::INT8], &[&id, customer_id]).await;
+            }
+            (Some(before), Some((customer_id, cents))) => {
+                assert_eq!(orders.get(&id), Some(before), "order preimage mismatch");
+                let amount = format_cents(*cents);
+                let sql = format!(
+                    "UPDATE orders SET customer_id = $2, amount = {amount} WHERE order_id = $1"
+                );
+                expect_one(client, &sql, &[Type::INT8, Type::INT8], &[&id, customer_id]).await;
+            }
+            (Some(before), None) => {
+                assert_eq!(orders.get(&id), Some(before), "order preimage mismatch");
+                expect_one(
+                    client,
+                    "DELETE FROM orders WHERE order_id = $1",
+                    &[Type::INT8],
+                    &[&id],
+                )
+                .await;
+            }
+            (None, None) => panic!("empty order change"),
+        }
+        if let Some(order) = &change.after {
+            orders.insert(id, *order);
+        } else {
+            orders.remove(&id);
+        }
+    }
     client
         .simple_query("COMMIT")
         .await
-        .expect("durably accept input");
-    write_status(client, 1).await
+        .expect("durably accept fixture transaction");
+    write_status(client, sequence).await
 }
 
 async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String {
@@ -260,10 +422,34 @@ fn oracle_rows(
 ) -> Vec<(String, String, String)> {
     w1g_oracle::evaluate(customers, orders)
         .into_iter()
-        .map(|(region, (count, cents))| {
-            let whole = cents / 100;
-            let fraction = cents.abs() % 100;
-            (region, count.to_string(), format!("{whole}.{fraction:02}"))
+        .map(|(region, (count, cents))| (region, count.to_string(), format_cents(cents)))
+        .collect()
+}
+
+fn format_cents(cents: i64) -> String {
+    let absolute = cents.unsigned_abs();
+    format!(
+        "{}{}.{:02}",
+        if cents < 0 { "-" } else { "" },
+        absolute / 100,
+        absolute % 100
+    )
+}
+
+fn expected_w1g_cut(cut: i64) -> Vec<(String, String, String)> {
+    include_str!("../../../fixtures/w1g/expected.csv")
+        .lines()
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let [row_cut, region, count, cents]: [&str; 4] = line
+                .split(',')
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("expected fixture row has four columns");
+            (row_cut.parse::<i64>().expect("fixture cut is numeric") == cut).then(|| {
+                let cents = cents.parse::<i64>().expect("fixture cents are numeric");
+                (region.to_owned(), count.to_owned(), format_cents(cents))
+            })
         })
         .collect()
 }
@@ -292,38 +478,18 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     assert!(String::from_utf8_lossy(&contention.stderr).contains("another local owner"));
     reject_wrong_password(&address).await;
 
+    let history = w1g_transactions();
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
     let (client, connection) = connect(&address).await;
-    let first = submit_sequence_one(&client).await;
-    let mut customers = BTreeMap::from([(7, "north".to_owned())]);
-    let orders = BTreeMap::from([(70, (7, 125))]);
+    let first = apply_w1g_epoch(&client, 1, &history[0], &mut customers, &mut orders).await;
     let first_expected = oracle_rows(&customers, &orders);
+    assert_eq!(first_expected, expected_w1g_cut(1));
     wait_and_read(&client, &first, &first_expected).await;
 
-    client
-        .simple_query("SET rockstream.sequence = 2; BEGIN")
-        .await
-        .expect("begin second keyed transaction");
-    let update = client
-        .prepare_typed(
-            "UPDATE customers SET region = $1 WHERE customer_id = $2",
-            &[Type::TEXT, Type::INT8],
-        )
-        .await
-        .expect("prepare primary-key update");
-    assert_eq!(
-        client
-            .execute(&update, &[&"west", &7_i64])
-            .await
-            .expect("update customer by primary key"),
-        1
-    );
-    client
-        .simple_query("COMMIT")
-        .await
-        .expect("accept second input");
-    customers.insert(7, "west".to_owned());
+    let second = apply_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
     let second_expected = oracle_rows(&customers, &orders);
-
+    assert_eq!(second_expected, expected_w1g_cut(2));
     drop(client);
     connection.abort();
     server.stop().await;
@@ -331,8 +497,16 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let mut restarted = RunningServer::start(&data);
     let restart_address = restarted.address().await;
     let (client, connection) = connect(&restart_address).await;
-    let second = write_status(&client, 2).await;
-    wait_and_read(&client, &second, &second_expected).await;
+    let recovered_token = write_status(&client, 2).await;
+    assert_eq!(recovered_token, second, "accepted token survives restart");
+    wait_and_read(&client, &recovered_token, &second_expected).await;
+    for (index, epoch) in history.iter().enumerate().skip(2) {
+        let sequence = index as i64 + 1;
+        let token = apply_w1g_epoch(&client, sequence, epoch, &mut customers, &mut orders).await;
+        let expected = oracle_rows(&customers, &orders);
+        assert_eq!(expected, expected_w1g_cut(sequence));
+        wait_and_read(&client, &token, &expected).await;
+    }
     drop(client);
     connection.abort();
     restarted.stop().await;

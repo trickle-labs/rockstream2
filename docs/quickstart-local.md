@@ -79,7 +79,7 @@ SELECT * FROM analytics.sales_by_region;
 COMMIT;
 ```
 
-The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-postgres` with typed primary-key parameters and compares both result cuts against the independent W1-G batch oracle.
+The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-postgres` with typed primary-key parameters, replays the canonical four-epoch W1-G fixture through the same binary and compares every cut against its frozen rows and the independent batch oracle.
 
 ## Restart
 
