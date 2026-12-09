@@ -600,6 +600,10 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
     let skip_root_puts = Arc::new(AtomicUsize::new(0));
     let block_compaction_write = Arc::new(AtomicBool::new(false));
     let release_compaction_write = Arc::new(tokio::sync::Notify::new());
+    let compaction_prefix = format!(
+        "{}/compacted/",
+        slate_db_path(scope(), &Path::from("metadata/root"))
+    );
     let metrics = Arc::new(StoreMetrics::default());
     let store = Arc::new(LocalConditionalStore {
         inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
@@ -612,6 +616,7 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         skip_root_puts: skip_root_puts.clone(),
         block_compaction_write: block_compaction_write.clone(),
         release_compaction_write: release_compaction_write.clone(),
+        compaction_prefix,
         metrics: metrics.clone(),
         ready_path,
     });
@@ -5541,8 +5546,12 @@ async fn record_p25_compaction_pressure(
 ) {
     let marker = root.join("ready");
     let boundary = std::fs::read_to_string(&marker).unwrap();
+    let compaction_prefix = format!(
+        "compaction-output:{}/compacted/",
+        slate_db_path(scope(), &Path::from("metadata/root"))
+    );
     assert!(
-        boundary.starts_with("compaction-output:g2/db/compacted/") && boundary.ends_with(".sst"),
+        boundary.starts_with(&compaction_prefix) && boundary.ends_with(".sst"),
         "expected an actual SlateDB compaction output write, got {boundary}"
     );
     let before_read_io = boundaries.metrics.snapshot();
@@ -5564,6 +5573,10 @@ async fn record_p25_compaction_pressure(
         .unwrap();
     let vm_peak_bytes = parse_profile_field(&profile, "vm_peak_kib") * 1024;
     let headroom_bytes = limit.saturating_sub(vm_peak_bytes);
+    assert!(
+        headroom_bytes >= 128 * 1024 * 1024,
+        "compaction pressure violated the frozen 128 MiB recovery reserve: headroom={headroom_bytes} limit={limit} VmPeak={vm_peak_bytes}"
+    );
     std::fs::write(root.join("profile-compaction"), &profile).unwrap();
     eprintln!(
         "P2.5 compaction pressure: boundary={boundary} overlapped_publication={overlapped_publication} fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} recovery_reserve_satisfied={} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
@@ -5753,81 +5766,31 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             AcceptResult::Accepted(token) => token,
             AcceptResult::Rejected(_) => panic!("hot customer update was rejected"),
         };
-        if update == 0 {
-            runtime.wait_for_publication(token).await.unwrap();
-            flush_memtable(runtime.db.as_ref().unwrap()).await.unwrap();
-        } else {
+        runtime.wait_for_publication(token).await.unwrap();
+        flush_memtable(runtime.db.as_ref().unwrap()).await.unwrap();
+        if update == 1 {
+            let l0_sources = runtime.db.as_ref().unwrap().manifest().l0().len();
+            assert!(
+                l0_sources >= 4,
+                "pinned SlateDB 0.18.1 requires four L0 sources; fixture produced {l0_sources}"
+            );
+            // SlateDB uses one SST path for L0 flushes and compaction; the flush above drains before this gate is armed.
             boundaries
                 .block_compaction_write
                 .store(true, Ordering::Release);
-            let compaction_during_publication = {
-                let publication = runtime.wait_for_publication(token);
-                tokio::pin!(publication);
-                loop {
-                    tokio::select! {
-                        result = &mut publication => {
-                            result.unwrap();
-                            break false;
-                        }
-                        found = wait_briefly_for_marker(&marker) => {
-                            if found {
-                                record_p25_compaction_pressure(
-                                    &root,
-                                    &boundaries,
-                                    &retained_pin,
-                                    &mut held_snapshots,
-                                    &expected_cut,
-                                    decoded_input_bytes,
-                                    true,
-                                )
-                                .await;
-                                boundaries.release_compaction_write.notify_one();
-                                publication.await.unwrap();
-                                break true;
-                            }
-                        }
-                    }
-                }
-            };
-            if compaction_during_publication {
-                compaction_seen = true;
-            } else {
-                compaction_seen = {
-                    let flush = flush_memtable(runtime.db.as_ref().unwrap());
-                    tokio::pin!(flush);
-                    let flush_completed = loop {
-                        tokio::select! {
-                            result = &mut flush => {
-                                result.unwrap();
-                                break true;
-                            }
-                            found = wait_briefly_for_marker(&marker) => {
-                                if found {
-                                    break false;
-                                }
-                            }
-                        }
-                    };
-                    if flush_completed {
-                        wait_for_compaction_marker(&marker, &root.join("g2/db")).await;
-                    }
-                    record_p25_compaction_pressure(
-                        &root,
-                        &boundaries,
-                        &retained_pin,
-                        &mut held_snapshots,
-                        &expected_cut,
-                        decoded_input_bytes,
-                        false,
-                    )
-                    .await;
-                    boundaries.release_compaction_write.notify_one();
-                    if !flush_completed {
-                        flush.await.unwrap();
-                    }
-                    true
-                }
-            }
+            wait_for_compaction_marker(&marker, &root.join("g2/db"), l0_sources).await;
+            record_p25_compaction_pressure(
+                &root,
+                &boundaries,
+                &retained_pin,
+                &mut held_snapshots,
+                &expected_cut,
+                decoded_input_bytes,
+                false,
+            )
+            .await;
+            boundaries.release_compaction_write.notify_one();
+            compaction_seen = true;
         }
         let upper = Epoch(update + 3);
         assert_eq!(
@@ -5866,17 +5829,6 @@ async fn flush_memtable(db: &slatedb::Db) -> Result<(), slatedb::Error> {
         flush_type: FlushType::MemTable,
     })
     .await
-}
-
-#[cfg(target_os = "linux")]
-async fn wait_briefly_for_marker(path: &FsPath) -> bool {
-    for _ in 0..50 {
-        if path.exists() {
-            return true;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    false
 }
 
 #[cfg(target_os = "linux")]
@@ -6839,6 +6791,7 @@ struct LocalConditionalStore {
     skip_root_puts: Arc<AtomicUsize>,
     block_compaction_write: Arc<AtomicBool>,
     release_compaction_write: Arc<tokio::sync::Notify>,
+    compaction_prefix: String,
     metrics: Arc<StoreMetrics>,
     ready_path: Option<PathBuf>,
 }
@@ -6897,7 +6850,8 @@ impl ObjectStore for LocalConditionalStore {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
         }
-        let is_compaction_write = location.as_ref().starts_with("g2/db/compacted/");
+        let is_compaction_write = location.as_ref().starts_with(&self.compaction_prefix)
+            && location.as_ref().ends_with(".sst");
         if is_compaction_write && self.block_compaction_write.swap(false, Ordering::AcqRel) {
             if let Some(path) = &self.ready_path {
                 std::fs::write(path, format!("compaction-output:{}", location.as_ref())).unwrap();
