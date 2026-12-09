@@ -26,7 +26,7 @@ The independently reviewed [bounded feasibility decision](../../evidence/g0-4/bo
 
 Keep the semantic IR, logical time, and durable storage/publication contracts decoupled from runtime scheduling so an evidence-triggered runtime substitution never forces rewriting the compiler or storage protocol.
 
-The merged P5.5a feasibility decision ([#279](https://github.com/trickle-labs/rockstream2/issues/279), [PR #478](https://github.com/trickle-labs/rockstream2/pull/478)) is **ADAPT**: start P5.5b with one typed local working-table node in the existing acyclic graph, using explicit relation inputs and an independent test-only oracle. The pinned DataFusion recursive planner rejected nested same-name CTE shadowing and its physical-plan ownership/resource integration is unqualified; use the upstream implementation as a reference, not a new production dependency for this slice. This does not reject DataFusion for all future qualified reuse or establish full recursive SQL support. [ADR 0017](0017-full-recursive-sql.md) owns the recursion decision and retained alternatives; [ADR 0018](0018-resource-ownership-and-containment.md) summarizes the unchanged resource boundary.
+P5.5a separately selected **ADAPT** for the initial typed native recursive scope; [ADR 0017](0017-full-recursive-sql.md#p55a-disposition-adapt) owns its rationale, evidence and reconsideration criteria. [ADR 0018](0018-resource-ownership-and-containment.md) records the resource-boundary decision.
 
 ## Consequences
 
