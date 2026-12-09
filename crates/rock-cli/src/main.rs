@@ -1,0 +1,776 @@
+use async_trait::async_trait;
+use fs4::fs_std::FileExt;
+use futures_util::{StreamExt, stream::BoxStream};
+use object_store::{
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UpdateVersion,
+    local::LocalFileSystem, path::Path,
+};
+use pgwire::api::auth::{AuthSource, LoginInfo, Password, cleartext::CleartextPasswordAuth};
+use pgwire::error::{PgWireError, PgWireResult};
+use rock_algebra::Plan;
+use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
+use rock_engine::Limits as EngineLimits;
+use rock_meta::{
+    CatalogViewBinding, ClientGeneration, ClientId, DurableAdmission, DurableLimits, Fence,
+    Limits as AdmissionLimits, PublicationGroupId, RelationSchema, SchemaId, Scope, ViewId,
+};
+use rock_runtime::{DurableJoinCount, DurableViewPlan, ReconstructedView, RuntimeLimits};
+use rock_server::{InputTable, PgWireConfig, PgWireServer};
+use rock_sql::{Relation, bind_join};
+use std::{
+    env,
+    error::Error,
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::Write,
+    path::{Path as FsPath, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{net::TcpListener, runtime::Builder};
+
+const PRINCIPAL: &str = "rockstream_local";
+const PASSWORD_ENV: &str = "ROCKSTREAM_LOCAL_PASSWORD";
+const LOCAL_CLIENT_GENERATION: ClientGeneration = ClientGeneration(1);
+const CUSTOMER_RELATION: RelationId = RelationId(1);
+const ORDER_RELATION: RelationId = RelationId(2);
+const SCHEMA_ID: SchemaId = SchemaId([6; 16]);
+const VIEW_NAME: &str = "sales_by_region";
+const VIEW_SQL: &str = include_str!("../../../fixtures/w1g/query.sql");
+const TOKIO_WORKER_THREADS: usize = 1;
+const TOKIO_MAX_BLOCKING_THREADS: usize = 1;
+const MAX_CONNECTIONS: usize = 4;
+
+#[derive(Debug)]
+struct Config {
+    data_dir: PathBuf,
+    port: u16,
+    max_connections: usize,
+}
+
+impl Config {
+    fn parse() -> Result<Option<Self>, String> {
+        Self::parse_args(env::args().skip(1))
+    }
+
+    fn parse_args<I, S>(args: I) -> Result<Option<Self>, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let mut config = Self {
+            data_dir: PathBuf::from("rockstream-data"),
+            port: 55432,
+            max_connections: MAX_CONNECTIONS,
+        };
+        let mut args = args.into_iter().map(Into::into);
+        while let Some(argument) = args.next() {
+            if argument == "--help" || argument == "-h" {
+                return Ok(None);
+            }
+            let Some(value) = args.next() else {
+                return Err(format!("{argument} requires a value"));
+            };
+            match argument.as_str() {
+                "--data-dir" => config.data_dir = PathBuf::from(value),
+                "--port" => config.port = value.parse().map_err(|_| "invalid port".to_owned())?,
+                "--max-connections" => {
+                    config.max_connections =
+                        bounded_usize("max-connections", &value, 1, MAX_CONNECTIONS)?
+                }
+                _ => return Err(format!("unknown option: {argument}")),
+            }
+        }
+        Ok(Some(config))
+    }
+}
+
+fn bounded_usize(name: &str, value: &str, minimum: usize, maximum: usize) -> Result<usize, String> {
+    let parsed = value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid {name}"))?;
+    if !(minimum..=maximum).contains(&parsed) {
+        return Err(format!("{name} must be in {minimum}..={maximum}"));
+    }
+    Ok(parsed)
+}
+
+fn print_help() {
+    println!(
+        "Rockstream local W1-G profile\n\
+         Usage: rockstream [--data-dir PATH] [--port PORT] [--max-connections N]\n\
+         Requires {PASSWORD_ENV}; listens on 127.0.0.1 only.\n\
+         Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
+         Defaults: data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
+         Bounds: connections 1..={MAX_CONNECTIONS}."
+    );
+}
+
+fn main() -> ExitCode {
+    let config = match Config::parse() {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            print_help();
+            return ExitCode::SUCCESS;
+        }
+        Err(error) => {
+            eprintln!("configuration error: {error}");
+            return ExitCode::from(2);
+        }
+    };
+    let password = match env::var(PASSWORD_ENV) {
+        Ok(value) if (12..=1024).contains(&value.len()) => value.into_bytes(),
+        Ok(_) => {
+            eprintln!("{PASSWORD_ENV} must contain 12..=1024 bytes");
+            return ExitCode::from(2);
+        }
+        Err(_) => {
+            eprintln!("{PASSWORD_ENV} must be set");
+            return ExitCode::from(2);
+        }
+    };
+
+    match Builder::new_multi_thread()
+        .worker_threads(TOKIO_WORKER_THREADS)
+        .max_blocking_threads(TOKIO_MAX_BLOCKING_THREADS)
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => match runtime.block_on(run(config, password)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("rockstream stopped: {error}");
+                ExitCode::FAILURE
+            }
+        },
+        Err(error) => {
+            eprintln!("could not create Tokio runtime: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
+    fs::create_dir_all(&config.data_dir)?;
+    let _owner_lock = acquire_local_owner_lock(&config.data_dir)?;
+    let password = Arc::new(LocalPassword(password));
+    let store: Arc<dyn ObjectStore> = Arc::new(LocalDurableStore::new(&config.data_dir)?);
+    let root = Path::from("metadata/root");
+    let scope = local_scope();
+    let (plan, schemas) = w1g_profile()?;
+    let (durable_limits, runtime_limits) = local_limits();
+    let (catalog, groups) = DurableAdmission::read_catalog_and_group_plan_descriptors(
+        store.clone(),
+        root.clone(),
+        scope,
+        durable_limits,
+    )
+    .await
+    .map_err(|error| std::io::Error::other(format!("read durable catalog: {error:?}")))?;
+
+    let mut owner_generation = next_owner_generation(&config.data_dir)?;
+    let reconstructed_storage = if groups.is_empty() {
+        None
+    } else {
+        let (reconstructed, recovered_schemas) = DurableJoinCount::reconstruct_views(
+            store.clone(),
+            root.clone(),
+            scope,
+            durable_limits,
+            runtime_limits,
+        )
+        .await
+        .map_err(|error| std::io::Error::other(format!("reconstruct durable views: {error:?}")))?;
+        validate_reconstructed_profile(
+            &catalog,
+            &reconstructed,
+            &recovered_schemas,
+            &plan,
+            &schemas,
+        )?;
+        Some((reconstructed, recovered_schemas))
+    };
+    let runtime = if let Some((reconstructed, recovered_schemas)) = reconstructed_storage.as_ref() {
+        DurableJoinCount::open_reconstructed_views(
+            store,
+            root,
+            scope,
+            fence(owner_generation),
+            durable_limits,
+            runtime_limits,
+            recovered_schemas.clone(),
+            reconstructed,
+        )
+        .await
+        .map_err(|error| std::io::Error::other(format!("reopen durable views: {error:?}")))?
+    } else {
+        ensure_initial_catalog(&catalog, &schemas)?;
+        if catalog.schemas.is_empty() {
+            let (mut admission, _) = DurableAdmission::open_with_replay(
+                store.clone(),
+                root.clone(),
+                scope,
+                fence(owner_generation),
+                durable_limits,
+                Some(&schemas),
+            )
+            .await
+            .map_err(|error| std::io::Error::other(format!("open durable admission: {error:?}")))?;
+            admission
+                .create_catalog_schema(SCHEMA_ID, "analytics", owner_generation, 1)
+                .await
+                .map_err(|error| {
+                    std::io::Error::other(format!("create local catalog schema: {error:?}"))
+                })?;
+            drop(admission);
+            owner_generation = next_owner_generation(&config.data_dir)?;
+        }
+        let group_id = PublicationGroupId(scope.stream);
+        let view_id = ViewId(scope.stream);
+        let view = DurableViewPlan {
+            group_id,
+            view_id,
+            plan: &plan,
+            engine_limits: runtime_limits.engine,
+            catalog_binding: Some(CatalogViewBinding {
+                schema_id: SCHEMA_ID,
+                schema_name: "analytics".to_owned(),
+                view_name: VIEW_NAME.to_owned(),
+                view_id,
+            }),
+        };
+        DurableJoinCount::open_views(
+            store,
+            root,
+            scope,
+            fence(owner_generation),
+            durable_limits,
+            runtime_limits,
+            schemas.clone(),
+            &[view],
+        )
+        .await
+        .map_err(|error| std::io::Error::other(format!("open initial durable view: {error:?}")))?
+    };
+
+    let listen = TcpListener::bind(("127.0.0.1", config.port)).await?;
+    let address = listen.local_addr()?;
+    let pgwire_config = server_config(&schemas, scope, config.max_connections);
+    let server = PgWireServer::new(
+        runtime,
+        pgwire_config.clone(),
+        CleartextPasswordAuth::new(password),
+    )
+    .await
+    .map_err(|error| std::io::Error::other(format!("start local pgwire server: {error:?}")))?;
+    println!(
+        "READY address={address} tokio_worker_threads={} tokio_max_blocking_threads={} max_connections={} max_statement_bytes={} max_transaction_changes={} max_transaction_bytes={} max_result_rows={} max_result_bytes={} max_engine_input_rows={} max_engine_state_rows={} max_engine_output_rows={} max_engine_bytes={} max_engine_work={} max_snapshot_bytes={} max_plan_descriptor_bytes={} max_input_segments={} max_attempts={} max_read_pins={} max_quarantine_retained_segments={}",
+        TOKIO_WORKER_THREADS,
+        TOKIO_MAX_BLOCKING_THREADS,
+        pgwire_config.max_connections,
+        pgwire_config.max_statement_bytes,
+        durable_limits.admission.max_changes_per_transaction,
+        durable_limits.admission.max_transaction_bytes,
+        pgwire_config.max_result_rows,
+        pgwire_config.max_result_bytes,
+        runtime_limits.engine.input_rows,
+        runtime_limits.engine.state_rows,
+        runtime_limits.engine.output_rows,
+        runtime_limits.engine.bytes,
+        runtime_limits.engine.work,
+        runtime_limits.max_snapshot_bytes,
+        runtime_limits.max_plan_descriptor_bytes,
+        durable_limits.max_input_segments,
+        durable_limits.max_attempts,
+        durable_limits.max_read_pins,
+        durable_limits.max_quarantine_retained_segments,
+    );
+    tokio::select! {
+        result = server.serve(listen) => result.map_err(Into::into),
+        signal = tokio::signal::ctrl_c() => {
+            signal?;
+            eprintln!("stopping local server; acknowledged durable input is recovered on restart");
+            Ok(())
+        }
+    }
+}
+
+fn ensure_initial_catalog(
+    catalog: &rock_meta::CatalogSnapshot,
+    schemas: &[RelationSchema; 2],
+) -> Result<(), Box<dyn Error>> {
+    let active_schemas = catalog
+        .schemas
+        .iter()
+        .filter(|schema| !schema.dropped)
+        .count();
+    if !catalog.views.is_empty() || active_schemas > 1 {
+        return Err("local W1-G profile found unsupported catalog state".into());
+    }
+    if catalog.schemas.is_empty() {
+        return Ok(());
+    }
+    if catalog.schemas.iter().any(|schema| schema.dropped)
+        || catalog
+            .schemas
+            .first()
+            .is_none_or(|schema| schema.id != SCHEMA_ID || schema.name != "analytics")
+    {
+        return Err("local W1-G profile found an incompatible schema".into());
+    }
+    if schemas.len() != 2 {
+        return Err("local W1-G profile requires two input relations".into());
+    }
+    Ok(())
+}
+
+fn validate_reconstructed_profile(
+    catalog: &rock_meta::CatalogSnapshot,
+    views: &[ReconstructedView],
+    recovered_schemas: &[RelationSchema; 2],
+    plan: &Plan,
+    expected_schemas: &[RelationSchema; 2],
+) -> Result<(), Box<dyn Error>> {
+    let scope = local_scope();
+    let binding = CatalogViewBinding {
+        schema_id: SCHEMA_ID,
+        schema_name: "analytics".to_owned(),
+        view_name: VIEW_NAME.to_owned(),
+        view_id: ViewId(scope.stream),
+    };
+    if views.len() != 1
+        || views[0].group_id != PublicationGroupId(scope.stream)
+        || views[0].view_id != binding.view_id
+        || views[0].plan != *plan
+        || views[0].catalog_binding.as_ref() != Some(&binding)
+        || recovered_schemas != expected_schemas
+        || catalog
+            .schemas
+            .iter()
+            .filter(|schema| !schema.dropped)
+            .count()
+            != 1
+        || catalog
+            .schemas
+            .iter()
+            .find(|schema| !schema.dropped)
+            .is_none_or(|schema| schema.id != SCHEMA_ID || schema.name != "analytics")
+        || catalog.views.len() != 1
+        || catalog.views[0]
+            != (rock_meta::CatalogViewRecord {
+                schema_id: SCHEMA_ID,
+                schema_name: "analytics".to_owned(),
+                name: VIEW_NAME.to_owned(),
+                group_id: PublicationGroupId(scope.stream),
+                view_id: ViewId(scope.stream),
+                dropped: false,
+            })
+    {
+        return Err("durable catalog is outside the local W1-G support envelope".into());
+    }
+    Ok(())
+}
+
+fn server_config(
+    schemas: &[RelationSchema; 2],
+    scope: Scope,
+    max_connections: usize,
+) -> PgWireConfig {
+    PgWireConfig {
+        principal: PRINCIPAL.to_owned(),
+        schema_name: "analytics".to_owned(),
+        view_name: VIEW_NAME.to_owned(),
+        group_id: PublicationGroupId(scope.stream),
+        view_id: ViewId(scope.stream),
+        client_id: ClientId(44),
+        // Keep the input identity stable across local process restarts so the
+        // supported SQL status function can reconcile durable sequence receipts.
+        // Owner fencing remains independent in Fence::owner_generation.
+        generation: LOCAL_CLIENT_GENERATION,
+        tables: [
+            InputTable {
+                name: "customers".to_owned(),
+                schema: schemas[0].clone(),
+            },
+            InputTable {
+                name: "orders".to_owned(),
+                schema: schemas[1].clone(),
+            },
+        ],
+        max_connections,
+        max_statement_bytes: 16 * 1024,
+        max_transaction_changes: 32,
+        max_transaction_bytes: 64 * 1024,
+        max_result_rows: 128,
+        max_result_bytes: 64 * 1024,
+        statement_timeout: Duration::from_secs(30),
+    }
+}
+
+fn w1g_profile() -> Result<(Plan, [RelationSchema; 2]), Box<dyn Error>> {
+    let field = |id, name: &str, data_type| Field {
+        id: FieldId(id),
+        name: name.to_owned(),
+        data_type,
+        nullable: false,
+    };
+    let customers = Schema::new(vec![
+        field(1, "customer_id", LogicalType::BigInt),
+        field(2, "region", LogicalType::BinaryUtf8V1),
+    ])
+    .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+    let decimal =
+        DecimalType::new(18, 2).map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+    let orders = Schema::new(vec![
+        field(1, "order_id", LogicalType::BigInt),
+        field(2, "customer_id", LogicalType::BigInt),
+        field(3, "amount", LogicalType::Decimal(decimal)),
+    ])
+    .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+    let relations = [
+        Relation {
+            id: CUSTOMER_RELATION,
+            name: "customers",
+            schema: &customers,
+        },
+        Relation {
+            id: ORDER_RELATION,
+            name: "orders",
+            schema: &orders,
+        },
+    ];
+    let plan = bind_join(VIEW_SQL, &relations)
+        .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+    if plan
+        .schema()
+        .fields()
+        .iter()
+        .map(|field| field.name.as_str())
+        .collect::<Vec<_>>()
+        != ["region", "order_count", "revenue"]
+    {
+        return Err("frozen W1-G query has an unexpected result schema".into());
+    }
+    let customer_key = Schema::new(vec![field(1, "customer_id", LogicalType::BigInt)])
+        .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+    let order_key = Schema::new(vec![field(1, "order_id", LogicalType::BigInt)])
+        .map_err(|error| std::io::Error::other(format!("{error:?}")))?;
+    Ok((
+        plan,
+        [
+            RelationSchema {
+                relation: CUSTOMER_RELATION,
+                version: 1,
+                key: customer_key,
+                image: customers,
+            },
+            RelationSchema {
+                relation: ORDER_RELATION,
+                version: 1,
+                key: order_key,
+                image: orders,
+            },
+        ],
+    ))
+}
+
+fn local_limits() -> (DurableLimits, RuntimeLimits) {
+    (
+        DurableLimits {
+            admission: AdmissionLimits {
+                max_clients: 4,
+                max_outcomes: 32,
+                max_sequence_span: 64,
+                max_changes_per_transaction: 32,
+                max_transaction_bytes: 64 * 1024,
+                max_primary_key_images: 64,
+                max_primary_key_bytes: 64 * 1024,
+            },
+            max_manifest_bytes: 64 * 1024,
+            max_segment_bytes: 64 * 1024,
+            max_input_segments: 4,
+            max_attempts: 4,
+            max_publication_groups: 8,
+            max_group_members: 8,
+            max_read_pins: 16,
+            max_quarantine_retained_segments: 4,
+        },
+        RuntimeLimits {
+            engine: EngineLimits {
+                input_rows: 128,
+                state_rows: 1000,
+                output_rows: 128,
+                bytes: 16_000_000,
+                work: 150_000_000,
+            },
+            max_snapshot_bytes: 64 * 1024,
+            max_plan_descriptor_bytes: 128 * 1024,
+        },
+    )
+}
+
+fn local_scope() -> Scope {
+    Scope {
+        run: [1; 16],
+        tenant: [2; 16],
+        database: [3; 16],
+        domain: [4; 16],
+        stream: [5; 16],
+    }
+}
+
+fn fence(owner_generation: u64) -> Fence {
+    Fence {
+        owner_generation,
+        catalog_revision: 1,
+        authorization_revision: 1,
+    }
+}
+
+fn next_owner_generation(data_dir: &FsPath) -> Result<u64, Box<dyn Error>> {
+    let path = data_dir.join("owner-generation");
+    let current = match fs::read_to_string(&path) {
+        Ok(value) => value.trim().parse::<u64>()?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    let next = current.checked_add(1).ok_or("owner generation exhausted")?;
+    let temporary = data_dir.join(format!("owner-generation.{}.tmp", std::process::id()));
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&temporary)?;
+    writeln!(file, "{next}")?;
+    file.sync_all()?;
+    fs::rename(&temporary, &path)?;
+    File::open(data_dir)?.sync_all()?;
+    Ok(next)
+}
+
+fn acquire_local_owner_lock(data_dir: &FsPath) -> Result<File, std::io::Error> {
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data_dir.join("owner.lock"))?;
+    if !lock.try_lock_exclusive()? {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "another local owner already holds this data directory",
+        ));
+    }
+    Ok(lock)
+}
+
+#[derive(Debug)]
+struct LocalDurableStore {
+    inner: Arc<LocalFileSystem>,
+    update_lock: tokio::sync::Mutex<()>,
+}
+
+impl LocalDurableStore {
+    fn new(data_dir: &FsPath) -> Result<Self, object_store::Error> {
+        Ok(Self {
+            inner: Arc::new(LocalFileSystem::new_with_prefix(data_dir)?),
+            update_lock: tokio::sync::Mutex::new(()),
+        })
+    }
+}
+
+impl fmt::Display for LocalDurableStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("rockstream-local-durable-store")
+    }
+}
+
+#[async_trait]
+impl ObjectStore for LocalDurableStore {
+    async fn put_opts(
+        &self,
+        location: &Path,
+        payload: PutPayload,
+        mut options: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        let _guard = self.update_lock.lock().await;
+        let physical = physical_path(location);
+        if let PutMode::Update(expected) = options.mode.clone() {
+            let actual = match self.inner.get_opts(&physical, GetOptions::default()).await {
+                Ok(result) => UpdateVersion {
+                    e_tag: result.meta.e_tag,
+                    version: result.meta.version,
+                },
+                Err(object_store::Error::NotFound { .. }) => {
+                    return Err(local_precondition(&physical));
+                }
+                Err(error) => return Err(error),
+            };
+            if actual != expected {
+                return Err(local_precondition(&physical));
+            }
+            options.mode = PutMode::Overwrite;
+        }
+        self.inner.put_opts(&physical, payload, options).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &Path,
+        options: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner
+            .put_multipart_opts(&physical_path(location), options)
+            .await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &Path,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(&physical_path(location), options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<Path>>,
+    ) -> BoxStream<'static, object_store::Result<Path>> {
+        let locations = locations
+            .map(|result| result.map(|path| physical_path(&path)))
+            .boxed();
+        self.inner
+            .delete_stream(locations)
+            .map(|result| result.map(|path| logical_path(&path)))
+            .boxed()
+    }
+
+    fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let physical_prefix = prefix.map(physical_path);
+        self.inner
+            .list(physical_prefix.as_ref())
+            .map(|result| {
+                result.map(|mut meta| {
+                    meta.location = logical_path(&meta.location);
+                    meta
+                })
+            })
+            .boxed()
+    }
+
+    async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
+        let physical_prefix = prefix.map(physical_path);
+        let mut result = self
+            .inner
+            .list_with_delimiter(physical_prefix.as_ref())
+            .await?;
+        for meta in &mut result.objects {
+            meta.location = logical_path(&meta.location);
+        }
+        for prefix in &mut result.common_prefixes {
+            *prefix = logical_path(prefix);
+        }
+        Ok(result)
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner
+            .copy_opts(&physical_path(from), &physical_path(to), options)
+            .await
+    }
+
+    async fn rename_opts(
+        &self,
+        from: &Path,
+        to: &Path,
+        options: RenameOptions,
+    ) -> object_store::Result<()> {
+        self.inner
+            .rename_opts(&physical_path(from), &physical_path(to), options)
+            .await
+    }
+}
+
+fn physical_path(path: &Path) -> Path {
+    if path.as_ref() == "metadata/root" {
+        Path::from("metadata/root-object")
+    } else {
+        path.clone()
+    }
+}
+
+fn logical_path(path: &Path) -> Path {
+    if path.as_ref() == "metadata/root-object" {
+        Path::from("metadata/root")
+    } else {
+        path.clone()
+    }
+}
+
+fn local_precondition(path: &Path) -> object_store::Error {
+    object_store::Error::Precondition {
+        path: path.to_string(),
+        source: Box::new(std::io::Error::other("stale local root version")),
+    }
+}
+
+#[derive(Clone)]
+struct LocalPassword(Vec<u8>);
+
+impl fmt::Debug for LocalPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("LocalPassword([redacted])")
+    }
+}
+
+#[async_trait]
+impl AuthSource<String> for LocalPassword {
+    async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
+        Ok(Password::new(None, Vec::new()))
+    }
+
+    async fn verify_password(
+        &self,
+        login: &LoginInfo,
+        presented_password: &[u8],
+    ) -> PgWireResult<Option<String>> {
+        if login.user() == Some(PRINCIPAL) && presented_password == self.0 {
+            Ok(Some(PRINCIPAL.to_owned()))
+        } else {
+            Err(PgWireError::InvalidPassword(PRINCIPAL.to_owned()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_configuration_defaults_and_explicit_bounds_are_exact() {
+        let defaults = Config::parse_args(std::iter::empty::<String>())
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.data_dir, PathBuf::from("rockstream-data"));
+        assert_eq!(defaults.port, 55432);
+        assert_eq!(TOKIO_WORKER_THREADS, 1);
+        assert_eq!(TOKIO_MAX_BLOCKING_THREADS, 1);
+        assert_eq!(defaults.max_connections, MAX_CONNECTIONS);
+
+        let bounded = Config::parse_args(["--max-connections", "4"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(bounded.max_connections, MAX_CONNECTIONS);
+
+        assert!(Config::parse_args(["--workers", "2"]).is_err());
+        assert!(Config::parse_args(["--blocking-threads", "2"]).is_err());
+        assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
+        assert!(Config::parse_args(["--help"]).unwrap().is_none());
+    }
+}
