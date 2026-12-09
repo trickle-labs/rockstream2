@@ -53,6 +53,9 @@ use tokio::{
     time,
 };
 
+#[cfg(test)]
+use tokio::sync::Notify;
+
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STATEMENTS_PER_QUERY: usize = 16;
 static NEXT_READ_PIN: AtomicU64 = AtomicU64::new(1);
@@ -97,6 +100,8 @@ struct ServerState<'plan> {
     operation_tx: mpsc::Sender<PendingOperation>,
     operation_slots: Arc<Semaphore>,
     pin_cleanup_slots: Arc<Semaphore>,
+    #[cfg(test)]
+    pin_cleanup_started: Notify,
 }
 
 enum PendingOperation {
@@ -189,6 +194,8 @@ where
                 operation_tx,
                 operation_slots,
                 pin_cleanup_slots,
+                #[cfg(test)]
+                pin_cleanup_started: Notify::new(),
             }),
             startup: Arc::new(startup),
             pin_release_rx: Mutex::new(pin_release_rx),
@@ -295,6 +302,8 @@ where
                         let state = self.state.clone();
                         pending_operations.push(Box::pin(async move {
                             let _permit = release._permit;
+                            #[cfg(test)]
+                            state.pin_cleanup_started.notify_one();
                             state.runtime.lock().await.release_read_pin(release.pin_id).await
                                 .map_err(|error| io::Error::other(format!("read pin release failed: {error:?}")))?;
                             Ok(())
@@ -2932,7 +2941,12 @@ mod tests {
             let runtime_guard = server.state.runtime.lock().await;
             drop(pinned);
             connection.abort();
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                server.state.pin_cleanup_started.notified(),
+            )
+            .await
+            .expect("durable pin release is dequeued and waiting on the held runtime lock");
             assert_eq!(
                 server.state.pin_cleanup_slots.available_permits(),
                 server.state.config.max_connections - 1,
@@ -4199,6 +4213,10 @@ mod tests {
                 .await
                 .unwrap();
             client
+                .simple_query("SET rockstream.read_policy = 'read_your_writes'")
+                .await
+                .unwrap();
+            client
                 .simple_query("SET rockstream.sequence = 1; BEGIN")
                 .await
                 .unwrap();
@@ -4251,6 +4269,22 @@ mod tests {
             assert!(error.message().contains("published_upper=Epoch(1)"));
             assert!(error.message().contains("failed_epoch: Epoch(1)"));
             assert!(error.message().contains("code: ResourceLimit"));
+            let error = tokio::time::timeout(
+                Duration::from_millis(500),
+                client.simple_query("SELECT * FROM analytics.order_counts"),
+            )
+            .await
+            .expect("read-your-writes fails promptly on the quarantined dependency")
+            .unwrap_err();
+            let error = error
+                .as_db_error()
+                .expect("read-your-writes quarantine is a PostgreSQL error");
+            assert_eq!(error.code().code(), "55000");
+            assert!(error.message().contains("RS_VIEW_QUARANTINED"));
+            client
+                .simple_query("SET rockstream.read_policy = 'latest_committed'")
+                .await
+                .unwrap();
             let rows = client
                 .query("SELECT * FROM analytics.order_counts", &[])
                 .await
