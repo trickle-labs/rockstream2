@@ -58,19 +58,14 @@ SELECT * FROM analytics.sales_by_region;
 COMMIT;
 ```
 
-The pinned result is one row: `north | 1 | 1.25`. Apply a keyed change at the next sequence and observe the next complete cut:
+The pinned result is one row: `north | 1 | 1.25`. Apply a keyed change at the next sequence. This restart check resolves its accepted token and result after restarting:
 
 ```sql
 SET rockstream.sequence = 2;
 BEGIN;
 UPDATE customers SET region = 'west' WHERE customer_id = 7;
 COMMIT;
-
--- Copy this transaction's opaque token into the quoted literal below.
-WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
-BEGIN READ ONLY;
-SELECT * FROM analytics.sales_by_region;
-COMMIT;
+-- Stop the server with Ctrl-C before querying status or waiting for publication.
 ```
 
 Restart the server with the same `--data-dir` before querying sequence 2's status or explicitly waiting for publication. Then reconcile and wait for the accepted token:
@@ -90,4 +85,4 @@ The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-post
 
 The process test acknowledges sequence 2 with `COMMIT`, sends Ctrl-C before querying its status or explicitly waiting for publication, waits for the predecessor process to exit, then restarts with the same data directory. It reads the durable acceptance status, waits for the token and checks the exact pinned result. Tokio shutdown ends the server future; it does not promise to drain arbitrary in-flight clients. Stop after client work is complete, or rely only on the tested recovery behavior for an already acknowledged commit.
 
-This demonstrates clean process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, OCI or Helm installation, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
+This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, OCI or Helm installation, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
