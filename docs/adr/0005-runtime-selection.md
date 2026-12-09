@@ -1,6 +1,6 @@
 # ADR 0005: lean native Arrow/DataFusion runtime with evidence-triggered fallback
 
-**Status:** Proposed working choice; scoped feasibility decided in G0.4, with runtime resource qualification before G2 preview qualification under [ADR 0013](0013-minimum-mechanisms-and-independent-qualification.md). **Date:** 2026-11-26. **Owners:** runtime, compiler, and storage leads.
+**Status:** Native starting runtime retained after the bounded G0.4 feasibility pass; P5.5a records a separate ADAPT decision for the initial recursive scope. Full runtime resource qualification remains required before G2 preview under [ADR 0013](0013-minimum-mechanisms-and-independent-qualification.md). **Date:** 2026-11-26. **Owners:** runtime, compiler, and storage leads.
 
 ## Decision
 
@@ -25,6 +25,8 @@ G0.4 is a bounded feasibility decision, not whole-process memory qualification. 
 The independently reviewed [bounded feasibility decision](../../evidence/g0-4/bounded-feasibility-decision.md) records a G0.4 native-feasibility pass for the `W1-G` spike under its explicit trusted-input and logical-resource envelope. The historical inconclusive report and physical resource counterexamples remain valid; this decision does not qualify the G0 milestone or any later resource gate.
 
 Keep the semantic IR, logical time, and durable storage/publication contracts decoupled from runtime scheduling so an evidence-triggered runtime substitution never forces rewriting the compiler or storage protocol.
+
+The merged P5.5a feasibility decision ([#279](https://github.com/trickle-labs/rockstream2/issues/279), [PR #478](https://github.com/trickle-labs/rockstream2/pull/478)) is **ADAPT**: start P5.5b with one typed local working-table node in the existing acyclic graph, using explicit relation inputs and an independent test-only oracle. The pinned DataFusion recursive planner rejected nested same-name CTE shadowing and its physical-plan ownership/resource integration is unqualified; use the upstream implementation as a reference, not a new production dependency for this slice. This does not reject DataFusion for all future qualified reuse or establish full recursive SQL support. [ADR 0017](0017-full-recursive-sql.md) owns the recursion decision and retained alternatives; [ADR 0018](0018-resource-ownership-and-containment.md) summarizes the unchanged resource boundary.
 
 ## Consequences
 
