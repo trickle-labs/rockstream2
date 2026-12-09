@@ -180,4 +180,9 @@ cross-term negative controls, and the PostgreSQL W1-G cuts. This is not G0
 qualification; the queue-inclusive CI timing objective and broader donor inventory remain open. See the [scoped G0.1 decision](evidence/g0-1/scoped-correctness-decision.md). The dependency
 policy checks the complete all-features resolved graph for paths between
 workspace crates, including paths through external dependencies. Resolved path
-dependencies must be workspace members.
+dependencies must be workspace members. A separate normal/build-edge traversal
+prevents production crates from depending on independent verification crates
+and excludes selected infrastructure packages from the pure semantic crates.
+This all-features, all-targets graph is conservative, not the composition of a
+particular target or feature build; its package exclusions do not prove the
+absence of all I/O.
