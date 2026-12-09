@@ -3235,6 +3235,23 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 allocator fault requires Linux");
     }
+    if mode == "p25-accept-unpublished" {
+        #[cfg(target_os = "linux")]
+        {
+            let owner_generation = std::env::var("ROCKSTREAM_P25_OWNER")
+                .unwrap()
+                .parse()
+                .unwrap();
+            let epoch_index = std::env::var("ROCKSTREAM_P25_EPOCH_INDEX")
+                .unwrap()
+                .parse()
+                .unwrap();
+            p25_accept_unpublished_child(root, owner_generation, epoch_index).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 recovery profile requires Linux");
+    }
     if mode == "p25-overload" {
         #[cfg(target_os = "linux")]
         {
@@ -3689,7 +3706,10 @@ fn run_p25_child(
 }
 
 #[cfg(target_os = "linux")]
-async fn p25_seed_root(root: &FsPath) -> (BTreeMap<i64, Row>, BTreeMap<i64, Row>) {
+async fn p25_seed_root(
+    root: &FsPath,
+    unrelated_group_count: usize,
+) -> (BTreeMap<i64, Row>, BTreeMap<i64, Row>) {
     let (durable_limits, limits) = runtime_limits();
     let (plan, schemas) = plans();
     let mut runtime = DurableJoinCount::open(
@@ -3718,7 +3738,8 @@ async fn p25_seed_root(root: &FsPath) -> (BTreeMap<i64, Row>, BTreeMap<i64, Row>
         observed(&runtime.pin_cut(Epoch(1)).unwrap().read().await.unwrap()),
         expected(&history[0].customers, &history[0].orders)
     );
-    let (background, customers, orders) = unrelated_populated_groups(fence(1), &schemas, 8);
+    let (background, customers, orders) =
+        unrelated_populated_groups(fence(1), &schemas, unrelated_group_count);
     let AcceptResult::Accepted(populate) = runtime.accept(background).await.unwrap() else {
         panic!("P2.5 background population was rejected")
     };
@@ -3780,6 +3801,46 @@ async fn p25_write_child(
         profile_fields(linux_memory_profile()),
     )
     .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+async fn p25_accept_unpublished_child(root: PathBuf, owner_generation: u64, epoch_index: usize) {
+    let (durable_limits, limits) = runtime_limits();
+    let (plan, schemas) = plans();
+    let mut runtime = DurableJoinCount::open(
+        local_store(&root),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(owner_generation),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    let mut input = fixture(fence(owner_generation), &schemas)
+        .remove(epoch_index)
+        .input;
+    input.identity.sequence = Sequence(u64::try_from(epoch_index + 1).unwrap());
+    let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
+        panic!("P2.5 recovery profile input was rejected")
+    };
+    assert_eq!(
+        runtime.status().accepted_upper,
+        Epoch(epoch_index as u64 + 2)
+    );
+    assert_eq!(
+        runtime.status().published_upper,
+        Epoch(epoch_index as u64 + 1)
+    );
+    std::fs::write(root.join("accepted-token"), format!("{token:?}")).unwrap();
+    let profile = profile_fields(linux_memory_profile());
+    std::fs::write(root.join("accepted-profile"), &profile).unwrap();
+    eprintln!(
+        "P2.5 accepted-but-unpublished profile: owner_generation={owner_generation} accepted_token={token:?} profile={profile}"
+    );
+    drop(runtime);
 }
 
 #[cfg(target_os = "linux")]
@@ -4229,7 +4290,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 
     let (durable_limits, limits) = runtime_limits();
     let profile_root = new_dir("p25-profile");
-    let profile_background = p25_seed_root(&profile_root).await;
+    let profile_background = p25_seed_root(&profile_root, 8).await;
     let profile_child = run_p25_child(&profile_root, "p25-profile-write", 2, 1, None);
     assert!(
         profile_child.status.success(),
@@ -4238,20 +4299,45 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     );
     let profile = std::fs::read_to_string(profile_root.join("profile-published")).unwrap();
     let profiled_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
-    let recovery_profile = run_p25_child(&profile_root, "p25-recover", 3, 1, None);
+    let recovery_profile_root = new_dir("p25-recovery-profile");
+    let recovery_background = p25_seed_root(&recovery_profile_root, 8).await;
+    assert_eq!(profile_background, recovery_background);
+    let accepted = run_p25_child(&recovery_profile_root, "p25-accept-unpublished", 2, 1, None);
+    assert!(
+        accepted.status.success(),
+        "unconstrained accepted-input profile child failed: {}",
+        String::from_utf8_lossy(&accepted.stderr)
+    );
+    let recovery_profile = run_p25_child(&recovery_profile_root, "p25-recover", 3, 1, None);
     assert!(
         recovery_profile.status.success(),
         "unconstrained recovery profile child failed: {}",
         String::from_utf8_lossy(&recovery_profile.stderr)
     );
-    let recovery = std::fs::read_to_string(profile_root.join("recovery-profile")).unwrap();
-    let recovery_vm_peak_kib = parse_profile_field(&recovery, "vm_peak_kib");
+    let recovery = std::fs::read_to_string(recovery_profile_root.join("recovery-profile")).unwrap();
+    let first_recovery_vm_peak_kib = parse_profile_field(&recovery, "vm_peak_kib");
+    let accepted_later =
+        run_p25_child(&recovery_profile_root, "p25-accept-unpublished", 4, 2, None);
+    assert!(
+        accepted_later.status.success(),
+        "unconstrained later-input profile child failed: {}",
+        String::from_utf8_lossy(&accepted_later.stderr)
+    );
+    let later_recovery = run_p25_child(&recovery_profile_root, "p25-recover", 5, 2, None);
+    assert!(
+        later_recovery.status.success(),
+        "unconstrained later recovery profile child failed: {}",
+        String::from_utf8_lossy(&later_recovery.stderr)
+    );
+    let later = std::fs::read_to_string(recovery_profile_root.join("recovery-profile")).unwrap();
+    let later_recovery_vm_peak_kib = parse_profile_field(&later, "vm_peak_kib");
+    let recovery_vm_peak_kib = first_recovery_vm_peak_kib.max(later_recovery_vm_peak_kib);
     let address_space_limit_bytes = (profiled_vm_peak_kib.max(recovery_vm_peak_kib) * 1024
         + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
     let cgroup_memory_limit = linux_cgroup_visible_ancestor_min();
     eprintln!(
-        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; recovery_profile_vm_peak_kib={recovery_vm_peak_kib}; profile={profile}; recovery_profile={recovery}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
+        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; first_recovery_profile_vm_peak_kib={first_recovery_vm_peak_kib}; later_recovery_profile_vm_peak_kib={later_recovery_vm_peak_kib}; profile={profile}; first_recovery_profile={recovery}; later_recovery_profile={later}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
         std::env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned()),
         cgroup_memory_limit.trim(),
         32,
@@ -4270,9 +4356,10 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         durable_limits.max_group_members,
     );
     assert!(address_space_limit_bytes > profiled_vm_peak_kib * 1024);
+    std::fs::remove_dir_all(recovery_profile_root).unwrap();
 
     let overload_root = new_dir("p25-overload");
-    let overload_background = p25_seed_root(&overload_root).await;
+    let overload_background = p25_seed_root(&overload_root, 8).await;
     assert_eq!(profile_background, overload_background);
     let overload_child = run_p25_child(
         &overload_root,
@@ -4309,7 +4396,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     std::fs::remove_dir_all(&overload_root).unwrap();
 
     let root = new_dir("p25-allocator-failure");
-    let background = p25_seed_root(&root).await;
+    let background = p25_seed_root(&root, 8).await;
     assert_eq!(profile_background, background);
 
     for (owner_generation, epoch_index, recovered_owner) in [(2, 1, 3), (4, 2, 5)] {
@@ -4422,14 +4509,14 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
     const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
     let profile_root = new_dir("p25-cancel-profile");
-    let _ = p25_seed_root(&profile_root).await;
-    let profile_child = run_p25_child(&profile_root, "p25-profile-write", 2, 1, None);
+    let _ = p25_seed_root(&profile_root, 8).await;
+    let accepted = run_p25_child(&profile_root, "p25-accept-unpublished", 2, 1, None);
     assert!(
-        profile_child.status.success(),
-        "cancellation profile child failed: {}",
-        String::from_utf8_lossy(&profile_child.stderr)
+        accepted.status.success(),
+        "cancellation accepted-input profile child failed: {}",
+        String::from_utf8_lossy(&accepted.stderr)
     );
-    let profile = std::fs::read_to_string(profile_root.join("profile-published")).unwrap();
+    let profile = std::fs::read_to_string(profile_root.join("accepted-profile")).unwrap();
     let profile_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
     let recovery_profile = run_p25_child(&profile_root, "p25-recover", 3, 1, None);
     assert!(
