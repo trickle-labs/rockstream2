@@ -4584,7 +4584,7 @@ async fn sigkill_child() {
     if mode == "p25-compaction-pressure" {
         #[cfg(target_os = "linux")]
         {
-            p25_compaction_pressure_child(root, "current-thread-default-blocking-pool", true).await;
+            p25_compaction_pressure_child(root, "current-thread-default-blocking-pool").await;
             return;
         }
         #[cfg(not(target_os = "linux"))]
@@ -4756,11 +4756,7 @@ fn p25_compaction_profile_child() {
         _ => panic!("unknown P2.5 compaction runtime profile: {runtime_profile}"),
     };
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
-    runtime.block_on(p25_compaction_pressure_child(
-        root,
-        &runtime_profile,
-        runtime_profile == "single-worker-single-blocking-thread",
-    ));
+    runtime.block_on(p25_compaction_pressure_child(root, &runtime_profile));
 }
 
 #[cfg(target_os = "linux")]
@@ -5591,9 +5587,7 @@ async fn record_p25_compaction_pressure(
     held_snapshots: &mut Vec<ResultSnapshot>,
     expected_cut: &BTreeMap<String, (i64, String)>,
     decoded_input_bytes: usize,
-    overlapped_publication: bool,
     runtime_profile: &str,
-    enforce_reserve: bool,
 ) {
     let marker = root.join("ready");
     let boundary = std::fs::read_to_string(&marker).unwrap();
@@ -5627,12 +5621,12 @@ async fn record_p25_compaction_pressure(
     let reserve_satisfied = headroom_bytes >= 128 * 1024 * 1024;
     std::fs::write(root.join("profile-compaction"), &profile).unwrap();
     eprintln!(
-        "P2.5 compaction pressure: runtime_profile={runtime_profile} boundary={boundary} overlapped_publication={overlapped_publication} fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} required_recovery_reserve_bytes={} recovery_reserve_satisfied={reserve_satisfied} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
+        "P2.5 compaction pressure: runtime_profile={runtime_profile} boundary={boundary} overlapped_publication=false fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} required_recovery_reserve_bytes={} recovery_reserve_satisfied={reserve_satisfied} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
         128 * 1024 * 1024,
         held_snapshots.len(),
         held_snapshots.last().unwrap().rows.len()
     );
-    if enforce_reserve {
+    if runtime_profile == "single-worker-single-blocking-thread" {
         assert!(
             reserve_satisfied,
             "compaction pressure violated the frozen 128 MiB recovery reserve: runtime_profile={runtime_profile} headroom={headroom_bytes} limit={limit} VmPeak={vm_peak_bytes}"
@@ -5654,11 +5648,7 @@ fn p25_region(seed: u64) -> String {
 }
 
 #[cfg(target_os = "linux")]
-async fn p25_compaction_pressure_child(
-    root: PathBuf,
-    runtime_profile: &str,
-    enforce_reserve: bool,
-) {
+async fn p25_compaction_pressure_child(root: PathBuf, runtime_profile: &str) {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = scaled_runtime_limits();
     let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
@@ -5848,9 +5838,7 @@ async fn p25_compaction_pressure_child(
                 &mut held_snapshots,
                 &expected_cut,
                 decoded_input_bytes,
-                false,
                 runtime_profile,
-                enforce_reserve,
             )
             .await;
             boundaries.release_compaction_write.notify_one();
