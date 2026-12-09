@@ -2246,6 +2246,7 @@ impl DurableViewReader {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_publication_identity(
     scope: Scope,
     group_id: PublicationGroupId,
