@@ -1033,7 +1033,8 @@ fn table_reference(factor: &TableFactor) -> Result<(String, String), BindError> 
         partitions,
         json_path,
         sample,
-        index_hints,
+        index_directives,
+        inheritance,
     } = factor
     else {
         return Err(BindError::Unsupported);
@@ -1045,7 +1046,8 @@ fn table_reference(factor: &TableFactor) -> Result<(String, String), BindError> 
         || !partitions.is_empty()
         || json_path.is_some()
         || sample.is_some()
-        || !index_hints.is_empty()
+        || !index_directives.is_empty()
+        || inheritance.is_some()
     {
         return Err(BindError::Unsupported);
     }

@@ -69,6 +69,8 @@ fn errors_and_unsupported_clauses_are_not_erased() {
         "SELECT region FROM orders; SELECT 1",
         "SELECT region FROM orders GROUP BY region",
         "SELECT * FROM orders",
+        "SELECT region FROM ONLY orders",
+        "SELECT region FROM orders *",
         "SELECT random() FROM orders",
         "SELECT amount FROM orders WHERE amount == 1",
         "SELECT amount AS 'x' FROM orders",
@@ -99,6 +101,19 @@ fn errors_and_unsupported_clauses_are_not_erased() {
             schema()
         ),
         Err(BindError::UnknownRelation)
+    );
+}
+
+#[test]
+fn nested_position_calls_within_existing_parser_limits_remain_unsupported() {
+    let nested = (0..24).fold("'x'".to_owned(), |inner, _| {
+        format!("POSITION({inner} IN 'haystack')")
+    });
+    let sql = format!("SELECT {nested} FROM orders");
+    assert!(sql.len() < 65_536);
+    assert_eq!(
+        bind(&sql, "orders", RelationId(7), schema()),
+        Err(BindError::Unsupported)
     );
 }
 
