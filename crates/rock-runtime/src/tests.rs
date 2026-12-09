@@ -585,6 +585,9 @@ struct LocalStoreBoundaries {
     block_slate_write: Arc<AtomicBool>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
+    block_compaction_write: Arc<AtomicBool>,
+    release_compaction_write: Arc<tokio::sync::Notify>,
+    metrics: Arc<StoreMetrics>,
 }
 
 fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> LocalStoreBoundaries {
@@ -594,6 +597,9 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
     let block_slate_write = Arc::new(AtomicBool::new(false));
     let allocate_until_failure_on_slate_write = Arc::new(AtomicBool::new(false));
     let skip_root_puts = Arc::new(AtomicUsize::new(0));
+    let block_compaction_write = Arc::new(AtomicBool::new(false));
+    let release_compaction_write = Arc::new(tokio::sync::Notify::new());
+    let metrics = Arc::new(StoreMetrics::default());
     let store = Arc::new(LocalConditionalStore {
         inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
         update_lock: tokio::sync::Mutex::new(()),
@@ -603,6 +609,9 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         block_slate_write: block_slate_write.clone(),
         allocate_until_failure_on_slate_write: allocate_until_failure_on_slate_write.clone(),
         skip_root_puts: skip_root_puts.clone(),
+        block_compaction_write: block_compaction_write.clone(),
+        release_compaction_write: release_compaction_write.clone(),
+        metrics: metrics.clone(),
         ready_path,
     });
     LocalStoreBoundaries {
@@ -613,6 +622,9 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         block_slate_write,
         allocate_until_failure_on_slate_write,
         skip_root_puts,
+        block_compaction_write,
+        release_compaction_write,
+        metrics,
     }
 }
 
@@ -4563,6 +4575,15 @@ async fn sigkill_child() {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 hot-key profile requires Linux");
     }
+    if mode == "p25-compaction-pressure" {
+        #[cfg(target_os = "linux")]
+        {
+            p25_compaction_pressure_child(root).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 compaction profile requires Linux");
+    }
     if mode == "group-quarantined" {
         let (mut durable_limits, mut constrained) = runtime_limits();
         durable_limits.max_input_segments = 5;
@@ -5508,6 +5529,323 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
 }
 
 #[cfg(target_os = "linux")]
+async fn record_p25_compaction_pressure(
+    root: &FsPath,
+    boundaries: &LocalStoreBoundaries,
+    retained_pin: &PinnedResult,
+    held_snapshots: &mut Vec<ResultSnapshot>,
+    expected_cut: &BTreeMap<String, (i64, String)>,
+    decoded_input_bytes: usize,
+) {
+    let marker = root.join("ready");
+    let boundary = std::fs::read_to_string(&marker).unwrap();
+    assert!(
+        boundary.starts_with("compaction-output:g2/db/compacted/") && boundary.ends_with(".sst"),
+        "expected an actual SlateDB compaction output write, got {boundary}"
+    );
+    let before_read_io = boundaries.metrics.snapshot();
+    let concurrent_read = retained_pin.read().await.unwrap();
+    let concurrent_read_io = boundaries.metrics.snapshot().delta(before_read_io);
+    assert_eq!(
+        observed(&concurrent_read),
+        *expected_cut,
+        "held result remains exact during the blocked compaction output write"
+    );
+    held_snapshots.push(concurrent_read);
+    let profile = profile_fields(linux_memory_profile());
+    let io = boundaries.metrics.snapshot();
+    let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
+    let snapshot_bytes = held_snapshot_backing_bytes(held_snapshots, held_snapshots.capacity());
+    let limit = std::env::var("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES")
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    let vm_peak_bytes = parse_profile_field(&profile, "vm_peak_kib") * 1024;
+    let headroom_bytes = limit.saturating_sub(vm_peak_bytes);
+    std::fs::write(root.join("profile-compaction"), &profile).unwrap();
+    eprintln!(
+        "P2.5 compaction pressure: boundary={boundary} fixed_cap_bytes={limit} reserve_headroom_bytes={headroom_bytes} recovery_reserve_satisfied={} large_decoded_rows=16 held_decoded_input_row_bytes={decoded_input_bytes} affected_keys=1 output_delta_rows=2 held_result_snapshots={} retained_result_rows={} retained_result_backing_bytes={snapshot_bytes} SlateDB_files={slatedb_files} SlateDB_file_bytes={slatedb_bytes} concurrent_read_io={concurrent_read_io:?} object_store_io_attempts={io:?} temporary_and_dependency_bytes=not_individually_attributed profile={profile}",
+        headroom_bytes >= 128 * 1024 * 1024,
+        held_snapshots.len(),
+        held_snapshots.last().unwrap().rows.len()
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn p25_region(seed: u64) -> String {
+    let mut state = seed | 1;
+    let mut bytes = Vec::with_capacity(24 * 1024);
+    for _ in 0..24 * 1024 {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        bytes.push(b'!' + u8::try_from(state % 94).unwrap());
+    }
+    String::from_utf8(bytes).unwrap()
+}
+
+#[cfg(target_os = "linux")]
+async fn p25_compaction_pressure_child(root: PathBuf) {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = scaled_runtime_limits();
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let mut runtime = DurableJoinCount::open(
+        boundaries.store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let region = p25_region(1);
+    let customer_id = 120_000;
+    let mut customers = BTreeMap::from([(
+        customer_id,
+        Row::new(
+            &schemas[0].image,
+            vec![Value::BigInt(customer_id), Value::Text(region.clone())],
+        )
+        .unwrap(),
+    )]);
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let orders: BTreeMap<_, _> = (0..255)
+        .map(|index| {
+            let id = 130_000 + i64::from(index);
+            (
+                id,
+                Row::new(
+                    &schemas[1].image,
+                    vec![
+                        Value::BigInt(id),
+                        Value::BigInt(customer_id),
+                        Value::Decimal(Decimal::new(decimal, 100).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+    let mut seed_changes = pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customers);
+    seed_changes.extend(pk_changes(
+        ORDERS,
+        &schemas[1].key,
+        &BTreeMap::new(),
+        &orders,
+    ));
+    assert_eq!(seed_changes.len(), 256);
+    let AcceptResult::Accepted(seed_token) = runtime
+        .accept(InputTransaction {
+            identity: InputIdentity {
+                client: CLIENT,
+                generation: GENERATION,
+                sequence: Sequence(1),
+            },
+            fence: fence(1),
+            schemas: schemas.to_vec(),
+            changes: seed_changes,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("large-input seed was rejected")
+    };
+    runtime.wait_for_publication(seed_token).await.unwrap();
+    let expected_cut = expected(&customers, &orders);
+    let retained_pin = runtime.pin_cut(Epoch(1)).unwrap();
+    let retained_snapshot = retained_pin.read().await.unwrap();
+    assert_eq!(observed(&retained_snapshot), expected_cut);
+    let mut held_snapshots = vec![retained_snapshot];
+
+    let mut unrelated = BTreeMap::new();
+    for index in 0..16 {
+        let id = 140_000 + i64::from(index);
+        unrelated.insert(
+            id,
+            Row::new(
+                &schemas[0].image,
+                vec![Value::BigInt(id), Value::Text(region.clone())],
+            )
+            .unwrap(),
+        );
+    }
+    let large_input = InputTransaction {
+        identity: InputIdentity {
+            client: CLIENT,
+            generation: GENERATION,
+            sequence: Sequence(2),
+        },
+        fence: fence(1),
+        schemas: schemas.to_vec(),
+        changes: pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &unrelated),
+    };
+    assert_eq!(large_input.changes.len(), 16);
+    let decoded_input_bytes = unrelated
+        .values()
+        .try_fold(0usize, |bytes, row| {
+            bytes.checked_add(row.allocated_bytes()?)
+        })
+        .expect("decoded input accounting overflowed");
+    assert!(decoded_input_bytes < durable_limits.admission.max_transaction_bytes);
+    let marker = root.join("ready");
+    let _ = std::fs::remove_file(&marker);
+    let AcceptResult::Accepted(unrelated_token) = runtime.accept(large_input).await.unwrap() else {
+        panic!("large decoded input was rejected")
+    };
+    runtime.wait_for_publication(unrelated_token).await.unwrap();
+    assert_eq!(
+        observed(&runtime.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
+        expected_cut,
+        "unrelated decoded input leaves the exact W1-G result unchanged"
+    );
+    boundaries.metrics.reset();
+    boundaries
+        .block_compaction_write
+        .store(true, Ordering::Release);
+    let mut compaction_seen = false;
+    for update in 0..2u64 {
+        let next_region = p25_region(update + 2);
+        let before = customers[&customer_id].clone();
+        let after = Row::new(
+            &schemas[0].image,
+            vec![Value::BigInt(customer_id), Value::Text(next_region.clone())],
+        )
+        .unwrap();
+        customers.insert(customer_id, after.clone());
+        let token = match runtime
+            .accept(InputTransaction {
+                identity: InputIdentity {
+                    client: CLIENT,
+                    generation: GENERATION,
+                    sequence: Sequence(update + 3),
+                },
+                fence: fence(1),
+                schemas: schemas.to_vec(),
+                changes: vec![PkChange::new(
+                    PrimaryKey::new(
+                        CUSTOMERS,
+                        row(&schemas[0].key, vec![Value::BigInt(customer_id)]),
+                    ),
+                    Some(before),
+                    Some(after),
+                )],
+            })
+            .await
+            .unwrap()
+        {
+            AcceptResult::Accepted(token) => token,
+            AcceptResult::Rejected(_) => panic!("hot customer update was rejected"),
+        };
+        let publication = runtime.wait_for_publication(token);
+        tokio::pin!(publication);
+        let publication_complete = loop {
+            tokio::select! {
+                result = &mut publication => {
+                    result.unwrap();
+                    break true;
+                }
+                found = wait_briefly_for_marker(&marker) => {
+                    if found {
+                        break false;
+                    }
+                }
+            }
+        };
+        if !publication_complete {
+            record_p25_compaction_pressure(
+                &root,
+                &boundaries,
+                &retained_pin,
+                &mut held_snapshots,
+                &expected_cut,
+                decoded_input_bytes,
+            )
+            .await;
+            boundaries.release_compaction_write.notify_one();
+            publication.await.unwrap();
+            compaction_seen = true;
+        } else {
+            drop(publication);
+            let flush = runtime.db.as_ref().unwrap().flush();
+            tokio::pin!(flush);
+            let flush_complete = loop {
+                tokio::select! {
+                    result = &mut flush => {
+                        result.unwrap();
+                        break true;
+                    }
+                    found = wait_briefly_for_marker(&marker) => {
+                        if found {
+                            break false;
+                        }
+                    }
+                }
+            };
+            if !flush_complete {
+                record_p25_compaction_pressure(
+                    &root,
+                    &boundaries,
+                    &retained_pin,
+                    &mut held_snapshots,
+                    &expected_cut,
+                    decoded_input_bytes,
+                )
+                .await;
+                boundaries.release_compaction_write.notify_one();
+                flush.await.unwrap();
+                compaction_seen = true;
+            }
+        }
+        let upper = Epoch(update + 3);
+        assert_eq!(
+            observed(&runtime.pin_cut(upper).unwrap().read().await.unwrap()),
+            expected(&customers, &orders),
+            "exact W1-G result after hot-key region update {upper:?}"
+        );
+        if compaction_seen {
+            break;
+        }
+    }
+    assert!(
+        compaction_seen,
+        "SlateDB did not produce a compaction output under the bounded flush workload"
+    );
+    assert_eq!(
+        unrelated.len(),
+        16,
+        "retain decoded input through compaction"
+    );
+    let (engine_state_rows, engine_state_bytes) = runtime.views[&runtime.default_group].views
+        [&ViewId(scope().stream)]
+        .engine
+        .accounted_state()
+        .expect("engine state charge overflowed");
+    eprintln!(
+        "P2.5 compaction pressure published engine state: rows={engine_state_rows} bytes={engine_state_bytes}"
+    );
+    drop(runtime);
+}
+
+#[cfg(target_os = "linux")]
+async fn wait_briefly_for_marker(path: &FsPath) -> bool {
+    for _ in 0..50 {
+        if path.exists() {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
 async fn wait_for_marker(path: &FsPath) {
     for _ in 0..500 {
         if path.exists() {
@@ -6079,6 +6417,36 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn p25_large_decoded_input_reads_during_actual_compaction() {
+    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_648;
+    let address_space_limit_bytes =
+        FROZEN_PROFILE_VM_PEAK_KIB * 1024 + EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
+    let root = new_dir("p25-compaction-pressure");
+    let child = run_p25_child(
+        &root,
+        "p25-compaction-pressure",
+        1,
+        0,
+        Some(address_space_limit_bytes),
+    );
+    assert!(
+        child.status.success(),
+        "compaction-pressure child failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    eprintln!("{}", String::from_utf8_lossy(&child.stderr));
+    let profile = std::fs::read_to_string(root.join("profile-compaction")).unwrap();
+    let vm_peak_bytes = parse_profile_field(&profile, "vm_peak_kib") * 1024;
+    let headroom_bytes = address_space_limit_bytes.saturating_sub(vm_peak_bytes);
+    eprintln!(
+        "P2.5 compaction-pressure envelope: RLIMIT_AS_bytes={address_space_limit_bytes} recovery_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES} headroom_bytes={headroom_bytes} profile={profile}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_648;
@@ -6419,6 +6787,9 @@ struct LocalConditionalStore {
     block_slate_write: Arc<AtomicBool>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
+    block_compaction_write: Arc<AtomicBool>,
+    release_compaction_write: Arc<tokio::sync::Notify>,
+    metrics: Arc<StoreMetrics>,
     ready_path: Option<PathBuf>,
 }
 
@@ -6437,13 +6808,25 @@ impl ObjectStore for LocalConditionalStore {
         mut options: PutOptions,
     ) -> object_store::Result<PutResult> {
         let _guard = self.update_lock.lock().await;
+        if let Some(meter) = self.metrics.meter(location.as_ref()) {
+            meter.note_put(payload.content_length());
+        }
         let physical = local_path(location);
         if let PutMode::Update(expected) = &options.mode {
+            let meter = self.metrics.meter(location.as_ref());
+            if let Some(meter) = meter {
+                meter.note_get();
+            }
             let actual = match self.inner.get_opts(&physical, GetOptions::default()).await {
-                Ok(result) => UpdateVersion {
-                    e_tag: result.meta.e_tag,
-                    version: result.meta.version,
-                },
+                Ok(result) => {
+                    if let Some(meter) = meter {
+                        meter.note_get_bytes(usize::try_from(result.meta.size).unwrap());
+                    }
+                    UpdateVersion {
+                        e_tag: result.meta.e_tag,
+                        version: result.meta.version,
+                    }
+                }
                 Err(object_store::Error::NotFound { .. }) => {
                     return Err(precondition(&physical));
                 }
@@ -6463,6 +6846,13 @@ impl ObjectStore for LocalConditionalStore {
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
             }
+        }
+        let is_compaction_write = location.as_ref().starts_with("g2/db/compacted/");
+        if is_compaction_write && self.block_compaction_write.swap(false, Ordering::AcqRel) {
+            if let Some(path) = &self.ready_path {
+                std::fs::write(path, format!("compaction-output:{}", location.as_ref())).unwrap();
+            }
+            self.release_compaction_write.notified().await;
         }
         let result = self.inner.put_opts(&physical, payload, options).await?;
         let is_slate_write = location.as_ref().starts_with("g2/db/");
@@ -6509,6 +6899,9 @@ impl ObjectStore for LocalConditionalStore {
         location: &object_store::path::Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        if let Some(meter) = self.metrics.meter(location.as_ref()) {
+            meter.note_multipart_put();
+        }
         self.inner.put_multipart_opts(location, options).await
     }
 
@@ -6517,7 +6910,15 @@ impl ObjectStore for LocalConditionalStore {
         location: &object_store::path::Path,
         options: GetOptions,
     ) -> object_store::Result<GetResult> {
-        self.inner.get_opts(&local_path(location), options).await
+        let meter = self.metrics.meter(location.as_ref());
+        if let Some(meter) = meter {
+            meter.note_get();
+        }
+        let result = self.inner.get_opts(&local_path(location), options).await?;
+        if let Some(meter) = meter {
+            meter.note_get_bytes(usize::try_from(result.meta.size).unwrap());
+        }
+        Ok(result)
     }
 
     fn delete_stream(
@@ -6531,6 +6932,9 @@ impl ObjectStore for LocalConditionalStore {
         &self,
         prefix: Option<&object_store::path::Path>,
     ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if let Some(meter) = prefix.and_then(|path| self.metrics.meter(path.as_ref())) {
+            meter.note_list();
+        }
         self.inner.list(prefix)
     }
 
