@@ -15,6 +15,7 @@ use rock_meta::{
     RelationSchema, Scope, Sequence, ViewId, publication_id, snapshot_key,
 };
 use rock_sql::{Relation, bind_join};
+use slatedb::config::{FlushOptions, FlushType};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -5678,7 +5679,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         panic!("large-input seed was rejected")
     };
     runtime.wait_for_publication(seed_token).await.unwrap();
-    runtime.db.as_ref().unwrap().flush().await.unwrap();
+    flush_memtable(runtime.db.as_ref().unwrap()).await.unwrap();
     let expected_cut = expected(&customers, &orders);
     let retained_pin = runtime.pin_cut(Epoch(1)).unwrap();
     let retained_snapshot = retained_pin.read().await.unwrap();
@@ -5709,7 +5710,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         panic!("large decoded input was rejected")
     };
     runtime.wait_for_publication(unrelated_token).await.unwrap();
-    runtime.db.as_ref().unwrap().flush().await.unwrap();
+    flush_memtable(runtime.db.as_ref().unwrap()).await.unwrap();
     assert_eq!(
         observed(&runtime.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
         expected_cut,
@@ -5754,7 +5755,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         };
         if update == 0 {
             runtime.wait_for_publication(token).await.unwrap();
-            runtime.db.as_ref().unwrap().flush().await.unwrap();
+            flush_memtable(runtime.db.as_ref().unwrap()).await.unwrap();
         } else {
             boundaries
                 .block_compaction_write
@@ -5792,7 +5793,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                 compaction_seen = true;
             } else {
                 compaction_seen = {
-                    let flush = runtime.db.as_ref().unwrap().flush();
+                    let flush = flush_memtable(runtime.db.as_ref().unwrap());
                     tokio::pin!(flush);
                     let flush_completed = loop {
                         tokio::select! {
@@ -5856,6 +5857,15 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         "P2.5 compaction pressure published engine state: rows={engine_state_rows} bytes={engine_state_bytes}"
     );
     drop(runtime);
+}
+
+#[cfg(target_os = "linux")]
+async fn flush_memtable(db: &slatedb::Db) -> Result<(), slatedb::Error> {
+    // With WAL enabled, Db::flush only persists WAL entries, not SSTs.
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await
 }
 
 #[cfg(target_os = "linux")]
