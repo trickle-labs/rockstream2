@@ -41,13 +41,19 @@ INFRASTRUCTURE = {"slatedb", "object_store", "tokio", "pgwire"}
 
 def production_violation(packages, nodes, workspace):
     names = {p["id"]: p["name"] for p in packages}
+    if len(names) != len(packages):
+        raise ValueError("duplicate package ID")
     graph = {}
     for node in nodes:
         edges = []
         for dep in node["deps"]:
             kinds = dep["dep_kinds"]
-            if not kinds or any(k["kind"] not in (None, "dev", "build") for k in kinds):
-                raise ValueError("unknown or empty dependency kinds")
+            if not kinds or any(
+                k["kind"] not in (None, "dev", "build")
+                or not (k["target"] is None or isinstance(k["target"], str))
+                for k in kinds
+            ):
+                raise ValueError("unknown or malformed dependency kinds")
             if dep["pkg"] not in names:
                 raise ValueError("dependency refers to unknown package")
             selected = [k["kind"] for k in kinds if k["kind"] != "dev"]

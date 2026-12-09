@@ -47,6 +47,10 @@ class DependencyPolicy(unittest.TestCase):
             check({'rock-core': [('tokio', ['future-kind'])]})
         with self.assertRaises(ValueError):
             check({'rock-core': [('tokio', [])]})
+        nodes = graph({'rock-core': [('tokio', [None])]})
+        next(n for n in nodes if n['id'] == 'rock-core')['deps'][0]['dep_kinds'][0]['target'] = 42
+        with self.assertRaises(ValueError):
+            policy.production_violation(packages, nodes, workspace)
         nodes = graph({})
         nodes[0]['dependencies'] = ['tokio']
         with self.assertRaises(ValueError):
