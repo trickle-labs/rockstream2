@@ -6677,3 +6677,6 @@ impl ObjectStore for DropRootResponseStore {
         self.inner.copy_opts(from, to, options).await
     }
 }
+
+#[path = "tests_idle_cost.rs"]
+mod tests_idle_cost;
