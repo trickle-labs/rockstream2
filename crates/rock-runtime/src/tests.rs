@@ -4238,12 +4238,20 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     );
     let profile = std::fs::read_to_string(profile_root.join("profile-published")).unwrap();
     let profiled_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
-    let address_space_limit_bytes = (profiled_vm_peak_kib * 1024
+    let recovery_profile = run_p25_child(&profile_root, "p25-recover", 3, 1, None);
+    assert!(
+        recovery_profile.status.success(),
+        "unconstrained recovery profile child failed: {}",
+        String::from_utf8_lossy(&recovery_profile.stderr)
+    );
+    let recovery = std::fs::read_to_string(profile_root.join("recovery-profile")).unwrap();
+    let recovery_vm_peak_kib = parse_profile_field(&recovery, "vm_peak_kib");
+    let address_space_limit_bytes = (profiled_vm_peak_kib.max(recovery_vm_peak_kib) * 1024
         + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
     let cgroup_memory_limit = linux_cgroup_visible_ancestor_min();
     eprintln!(
-        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; profile={profile}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
+        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; recovery_profile_vm_peak_kib={recovery_vm_peak_kib}; profile={profile}; recovery_profile={recovery}; RLIMIT_AS_bytes={address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
         std::env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned()),
         cgroup_memory_limit.trim(),
         32,
@@ -4423,7 +4431,15 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
     );
     let profile = std::fs::read_to_string(profile_root.join("profile-published")).unwrap();
     let profile_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
-    let address_space_limit_bytes = (profile_vm_peak_kib * 1024
+    let recovery_profile = run_p25_child(&profile_root, "p25-recover", 3, 1, None);
+    assert!(
+        recovery_profile.status.success(),
+        "unconstrained cancellation recovery profile child failed: {}",
+        String::from_utf8_lossy(&recovery_profile.stderr)
+    );
+    let recovery = std::fs::read_to_string(profile_root.join("recovery-profile")).unwrap();
+    let recovery_vm_peak_kib = parse_profile_field(&recovery, "vm_peak_kib");
+    let address_space_limit_bytes = (profile_vm_peak_kib.max(recovery_vm_peak_kib) * 1024
         + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
     std::fs::remove_dir_all(profile_root).unwrap();
