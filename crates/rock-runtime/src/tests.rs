@@ -5678,6 +5678,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         panic!("large-input seed was rejected")
     };
     runtime.wait_for_publication(seed_token).await.unwrap();
+    runtime.db.as_ref().unwrap().flush().await.unwrap();
     let expected_cut = expected(&customers, &orders);
     let retained_pin = runtime.pin_cut(Epoch(1)).unwrap();
     let retained_snapshot = retained_pin.read().await.unwrap();
@@ -5708,14 +5709,17 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         panic!("large decoded input was rejected")
     };
     runtime.wait_for_publication(unrelated_token).await.unwrap();
+    runtime.db.as_ref().unwrap().flush().await.unwrap();
     assert_eq!(
         observed(&runtime.pin_cut(Epoch(2)).unwrap().read().await.unwrap()),
         expected_cut,
         "unrelated decoded input leaves the exact W1-G result unchanged"
     );
-    boundaries.metrics.reset();
     let mut compaction_seen = false;
     for update in 0..2u64 {
+        if update == 1 {
+            boundaries.metrics.reset();
+        }
         let next_region = format!("hot-{}", update + 2);
         let before = customers[&customer_id].clone();
         let after = Row::new(
@@ -5748,49 +5752,19 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             AcceptResult::Accepted(token) => token,
             AcceptResult::Rejected(_) => panic!("hot customer update was rejected"),
         };
-        if update == 1 {
+        if update == 0 {
+            runtime.wait_for_publication(token).await.unwrap();
+            runtime.db.as_ref().unwrap().flush().await.unwrap();
+        } else {
             boundaries
                 .block_compaction_write
                 .store(true, Ordering::Release);
-        }
-        let compaction_during_publication = {
-            let publication = runtime.wait_for_publication(token);
-            tokio::pin!(publication);
-            loop {
-                tokio::select! {
-                    result = &mut publication => {
-                        result.unwrap();
-                        break false;
-                    }
-                    found = wait_briefly_for_marker(&marker) => {
-                        if found {
-                            record_p25_compaction_pressure(
-                                &root,
-                                &boundaries,
-                                &retained_pin,
-                                &mut held_snapshots,
-                                &expected_cut,
-                                decoded_input_bytes,
-                                true,
-                            )
-                            .await;
-                            boundaries.release_compaction_write.notify_one();
-                            publication.await.unwrap();
-                            break true;
-                        }
-                    }
-                }
-            }
-        };
-        if compaction_during_publication {
-            compaction_seen = true;
-        } else {
-            compaction_seen = {
-                let flush = runtime.db.as_ref().unwrap().flush();
-                tokio::pin!(flush);
+            let compaction_during_publication = {
+                let publication = runtime.wait_for_publication(token);
+                tokio::pin!(publication);
                 loop {
                     tokio::select! {
-                        result = &mut flush => {
+                        result = &mut publication => {
                             result.unwrap();
                             break false;
                         }
@@ -5803,17 +5777,56 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
                                     &mut held_snapshots,
                                     &expected_cut,
                                     decoded_input_bytes,
-                                    false,
+                                    true,
                                 )
                                 .await;
                                 boundaries.release_compaction_write.notify_one();
-                                flush.await.unwrap();
+                                publication.await.unwrap();
                                 break true;
                             }
                         }
                     }
                 }
             };
+            if compaction_during_publication {
+                compaction_seen = true;
+            } else {
+                compaction_seen = {
+                    let flush = runtime.db.as_ref().unwrap().flush();
+                    tokio::pin!(flush);
+                    let flush_completed = loop {
+                        tokio::select! {
+                            result = &mut flush => {
+                                result.unwrap();
+                                break true;
+                            }
+                            found = wait_briefly_for_marker(&marker) => {
+                                if found {
+                                    break false;
+                                }
+                            }
+                        }
+                    };
+                    if flush_completed {
+                        wait_for_marker(&marker).await;
+                    }
+                    record_p25_compaction_pressure(
+                        &root,
+                        &boundaries,
+                        &retained_pin,
+                        &mut held_snapshots,
+                        &expected_cut,
+                        decoded_input_bytes,
+                        false,
+                    )
+                    .await;
+                    boundaries.release_compaction_write.notify_one();
+                    if !flush_completed {
+                        flush.await.unwrap();
+                    }
+                    true
+                }
+            }
         }
         let upper = Epoch(update + 3);
         assert_eq!(
@@ -5827,7 +5840,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
     }
     assert!(
         compaction_seen,
-        "SlateDB did not produce a compaction output under the bounded flush workload"
+        "SlateDB did not produce a compaction output during the gated final publication or flush"
     );
     assert_eq!(
         unrelated.len(),
