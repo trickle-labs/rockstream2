@@ -17,8 +17,8 @@ spec.loader.exec_module(policy)
 
 class DependencyPolicy(unittest.TestCase):
     def test_production_paths_and_malformed_metadata(self):
-        packages = [{'id': n, 'name': n} for n in ('rock-runtime', 'w1g-oracle', 'external', 'rock-core', 'tokio')]
-        workspace = {'rock-runtime', 'w1g-oracle', 'rock-core'}
+        packages = [{'id': n, 'name': n} for n in ('rock-runtime', 'w1g-oracle', 'external', 'rock-core', 'tokio', 'future-crate', 'w1g-kernel')]
+        workspace = {'rock-runtime', 'w1g-oracle', 'rock-core', 'future-crate', 'w1g-kernel'}
 
         def graph(edges):
             return [{'id': p['id'],
@@ -31,6 +31,9 @@ class DependencyPolicy(unittest.TestCase):
             return policy.production_violation(packages, graph(edges), workspace)
 
         self.assertIsNone(check({'rock-runtime': [('w1g-oracle', ['dev'])]}))
+        self.assertIn('future-crate -[normal]-> w1g-oracle',
+                      check({'future-crate': [('w1g-oracle', [None])]}))
+        self.assertIsNone(check({'w1g-kernel': [('w1g-oracle', [None])]}))
         for kinds in ([None], ['build'], ['dev', None], ['dev', 'build']):
             with self.subTest(kinds=kinds):
                 result = check({'rock-runtime': [('w1g-oracle', kinds)]})

@@ -33,7 +33,6 @@ def valid(packages, nodes, workspace, allowed):
 
 
 # All-feature, all-target reachability is conservative: it is not a particular build.
-PRODUCTION = {"rock-core", "rock-algebra", "rock-engine", "rock-sql", "rock-meta", "rock-runtime"}
 SEMANTIC = {"rock-core", "rock-algebra", "rock-engine", "rock-sql"}
 VERIFICATION = {"g1-verify", "w1g-oracle"}
 INFRASTRUCTURE = {"slatedb", "object_store", "tokio", "pgwire"}
@@ -68,7 +67,7 @@ def production_violation(packages, nodes, workspace):
         raise ValueError("missing resolve node or package")
     for start in sorted(workspace):
         root = names[start]
-        if root not in PRODUCTION:
+        if root in VERIFICATION or root == "w1g-kernel":
             continue
         seen = {start}
         pending = [(start, root)]
