@@ -1,5 +1,8 @@
 //! PostgreSQL wire serving for one durably named result view.
 
+#[cfg(all(feature = "test-publication-gate", not(debug_assertions)))]
+compile_error!("test-publication-gate must not be enabled when debug assertions are disabled");
+
 use async_trait::async_trait;
 use futures_util::{Sink, StreamExt, stream::FuturesUnordered};
 use pgwire::{
