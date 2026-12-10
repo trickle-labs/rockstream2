@@ -89,10 +89,10 @@ This demonstrates process stop and restart while the complete local data directo
 
 ## OCI image
 
-Build the same executable in the repository's pinned Linux toolchain image:
+Build the same executable from a committed revision using only tracked source paths, so local data and credentials are not sent as the Docker context:
 
 ```sh
-docker build -t rockstream2:dev .
+git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build -t rockstream2:dev -
 ```
 
 The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or Kubernetes Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary quickstart for SQL on this host. Do not publish or expose this cleartext-password local profile to a network. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.

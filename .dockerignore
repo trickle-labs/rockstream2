@@ -3,6 +3,8 @@
 .codex
 .p2p
 evidence
+rockstream-data/
+**/rockstream-data/
 target
 **/target
 **/.env
