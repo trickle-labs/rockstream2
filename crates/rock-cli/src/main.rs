@@ -50,6 +50,7 @@ struct Config {
     data_dir: PathBuf,
     port: u16,
     max_connections: usize,
+    allow_view_drop: bool,
 }
 
 impl Config {
@@ -66,11 +67,16 @@ impl Config {
             data_dir: PathBuf::from("rockstream-data"),
             port: 55432,
             max_connections: MAX_CONNECTIONS,
+            allow_view_drop: false,
         };
         let mut args = args.into_iter().map(Into::into);
         while let Some(argument) = args.next() {
             if argument == "--help" || argument == "-h" {
                 return Ok(None);
+            }
+            if argument == "--allow-view-drop" {
+                config.allow_view_drop = true;
+                continue;
             }
             let Some(value) = args.next() else {
                 return Err("option requires a value".to_owned());
@@ -102,8 +108,9 @@ fn bounded_usize(name: &str, value: &str, minimum: usize, maximum: usize) -> Res
 fn print_help() {
     println!(
         "Rockstream local W1-G profile\n\
-         Usage: rockstream [--data-dir PATH] [--port PORT] [--max-connections N]\n\
+         Usage: rockstream [--data-dir PATH] [--port PORT] [--max-connections N] [--allow-view-drop]\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
+         View retirement is denied by default; --allow-view-drop authorizes it for the configured local principal.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
          Defaults: data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
          Bounds: connections 1..={MAX_CONNECTIONS}."
@@ -326,7 +333,12 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
 
     let listen = TcpListener::bind(("127.0.0.1", config.port)).await?;
     let address = listen.local_addr()?;
-    let pgwire_config = server_config(&schemas, scope, config.max_connections);
+    let pgwire_config = server_config(
+        &schemas,
+        scope,
+        config.max_connections,
+        config.allow_view_drop,
+    );
     let server = PgWireServer::new(
         runtime,
         pgwire_config.clone(),
@@ -453,6 +465,7 @@ fn server_config(
     schemas: &[RelationSchema; 2],
     scope: Scope,
     max_connections: usize,
+    allow_view_drop: bool,
 ) -> PgWireConfig {
     PgWireConfig {
         principal: PRINCIPAL.to_owned(),
@@ -476,6 +489,7 @@ fn server_config(
             },
         ],
         max_connections,
+        allow_view_drop,
         max_statement_bytes: 16 * 1024,
         max_transaction_changes: 32,
         max_transaction_bytes: 64 * 1024,
@@ -838,6 +852,10 @@ mod tests {
         assert_eq!(TOKIO_WORKER_THREADS, 1);
         assert_eq!(TOKIO_MAX_BLOCKING_THREADS, 1);
         assert_eq!(defaults.max_connections, MAX_CONNECTIONS);
+        assert!(!defaults.allow_view_drop);
+
+        let authorized = Config::parse_args(["--allow-view-drop"]).unwrap().unwrap();
+        assert!(authorized.allow_view_drop);
 
         let bounded = Config::parse_args(["--max-connections", "4"])
             .unwrap()
