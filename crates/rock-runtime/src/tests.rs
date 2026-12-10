@@ -4399,11 +4399,22 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
     eprintln!("fixed-delta engine work ladder: {fixed_engine_work:?}");
 }
 
-#[tokio::test]
-async fn sigkill_child() {
+#[test]
+fn sigkill_child() {
     let Ok(mode) = std::env::var("ROCKSTREAM_ISSUE448_CHILD") else {
         return;
     };
+    // Match the local executable's one-worker, one-blocking-thread profile.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .max_blocking_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(sigkill_child_mode(mode));
+}
+
+async fn sigkill_child_mode(mode: String) {
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
     if mode == "zero-view-accepted" {
