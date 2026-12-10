@@ -105,14 +105,17 @@ and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/
 
 ### Full fast baseline
 
-The hosted `fast` aggregate runs the full fast baseline, the standalone storage
-probe tests and the local Silo smoke unconditionally on every PR and `main`
-push. Its final `if: always()` step directly runs
-`tests/test_fast_workflow.py` and rejects drift in the required workflow
-layout, including zero-test or missing-test-file cases. A skipped or canceled
-Fast job remains invalid integration evidence under the development workflow.
-This replaces the former separate `fast` and `g0-2-probe` job statuses;
-qualification requirements are unchanged.
+The hosted Fast workflow always runs the selector/contract regressions and
+pinned documentation/link checks on the checked-out integration revision. On
+first-attempt PRs, only nonempty diffs modifying existing regular Markdown files
+directly under `docs/adr/` or `docs/planning/` may omit the engine baseline.
+All other changes, uncertainty, main pushes and full workflow reruns retain the
+full fast baseline, standalone storage probe and local Silo smoke. The final
+`fast` job requires a successful selection/check job and exactly the applicable
+engine outcome; missing, failed, canceled or unexpectedly skipped evidence
+cannot qualify. Reviewers can demand full evidence via **Re-run all jobs** on
+the exact current integration revision. A partial rerun is not a full override.
+Qualification and independent semantic/contract review requirements are unchanged.
 
 CI pins the official PostgreSQL 18.7 multi-platform image index to
 `sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`
@@ -153,14 +156,14 @@ on warnings, untracked or escaping paths, unsupported/text fragment formats,
 and ambiguous percent or glob paths. It limits each text file to 4 MiB, total text
 to 32 MiB, each subprocess output to 16 MiB and each subprocess to 30 seconds.
 External URLs, undefined references and semantic/contract consistency are not
-checked. It is not yet a CI selection gate.
+checked. Hosted Fast uses the same pinned checker and regression suite.
 
 After that bootstrap, run `scripts/check-all.sh` for the complete local
 baseline, with disposable PostgreSQL, Docker and Silo prerequisites as
 described below and in [the probe guide](probes/g0-2/README.md). It runs the
 documentation checks and the hosted aggregate's checks: the full fast baseline,
-the standalone probe tests and the Silo smoke. The documentation checks are
-currently local only.
+the standalone probe tests and the Silo smoke. The local command always runs
+the complete baseline, independently of hosted selection.
 
 Revalidate the current integration revision if the PR head or base changes;
 independently review material changes or reconciliation rather than repeating
