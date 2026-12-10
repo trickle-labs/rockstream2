@@ -1378,6 +1378,9 @@ impl QueryHandler<'_> {
         let status = runtime
             .status_for(self.state.config.group_id)
             .map_err(runtime_error)?;
+        let last_apply_work = runtime
+            .last_apply_work_for_group(self.state.config.group_id)
+            .map_err(runtime_error)?;
         let fields = Arc::new(progress_fields(result_format));
         let mut encoder = DataRowEncoder::new(fields.clone());
         for upper in [
@@ -1417,6 +1420,10 @@ impl QueryHandler<'_> {
         encoder.encode_field(&failed_epoch)?;
         encoder.encode_field(&replay_state)?;
         encoder.encode_field(&status.dropped)?;
+        encoder.encode_field(
+            &i64::try_from(last_apply_work)
+                .map_err(|_| user_error("22003", "apply work exceeds BIGINT"))?,
+        )?;
         let response =
             QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
         Ok(Response::Query(response))
@@ -2715,6 +2722,7 @@ fn progress_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInf
         ("failed_epoch", Type::INT8),
         ("replay_state", Type::TEXT),
         ("dropped", Type::BOOL),
+        ("last_apply_work", Type::INT8),
     ]
     .into_iter()
     .enumerate()
@@ -3522,6 +3530,7 @@ mod tests {
                     "failed_epoch",
                     "replay_state",
                     "dropped",
+                    "last_apply_work",
                 ]
             );
             assert_eq!(progress.get::<_, i64>(0), 1);
@@ -3532,6 +3541,18 @@ mod tests {
             assert_eq!(progress.get::<_, Option<i64>>(5), None);
             assert_eq!(progress.get::<_, Option<String>>(6), None);
             assert!(!progress.get::<_, bool>(7));
+            let last_apply_work = progress.get::<_, i64>(8);
+            assert!(last_apply_work > 0);
+            assert_eq!(
+                usize::try_from(last_apply_work).unwrap(),
+                server
+                    .state
+                    .runtime
+                    .lock()
+                    .await
+                    .last_apply_work_for_group(server.state.config.group_id)
+                    .unwrap()
+            );
 
             assert!(
                 client
@@ -3904,6 +3925,18 @@ mod tests {
                 ),
                 (2, 2, 1)
             );
+            let last_apply_work = progress.get::<_, i64>(8);
+            assert!(last_apply_work > 0);
+            assert_eq!(
+                usize::try_from(last_apply_work).unwrap(),
+                server
+                    .state
+                    .runtime
+                    .lock()
+                    .await
+                    .last_apply_work_for_group(server.state.config.group_id)
+                    .unwrap()
+            );
 
             let rows = client
                 .query("SELECT * FROM analytics.order_counts", &[])
@@ -3951,6 +3984,7 @@ mod tests {
                 ),
                 (2, 2, 2)
             );
+            assert_eq!(progress.get::<_, i64>(8), last_apply_work);
             assert_eq!(
                 server.state.runtime.lock().await.status().published_upper,
                 rock_core::Epoch(2)
