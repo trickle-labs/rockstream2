@@ -3042,6 +3042,17 @@ mod tests {
     const TEST_PRINCIPAL: &str = "test";
     const TEST_PASSWORD: &str = "rockstream-test-secret";
 
+    fn exact_three_row_catalog_bytes() -> usize {
+        3 * std::mem::size_of::<DataRow>()
+            + 3 * 40
+            + 2 * "schema".len()
+            + "view".len()
+            + 5 * 32
+            + 2 * "analytics".len()
+            + "retired".len()
+            + "order_counts".len()
+    }
+
     #[derive(Debug)]
     struct TestAuthSource;
 
@@ -3599,7 +3610,7 @@ mod tests {
     #[tokio::test]
     async fn postgres_catalog_function_reports_durable_names_ids_and_tombstones() {
         let (schemas, plan) = schemas_and_plan();
-        let (server, listener) = start_server(&schemas, &plan).await;
+        let (mut server, listener) = start_server(&schemas, &plan).await;
         {
             let mut runtime = server.state.runtime.lock().await;
             runtime
@@ -3611,6 +3622,9 @@ mod tests {
                 .await
                 .unwrap();
         }
+        let state = Arc::get_mut(&mut server.state).unwrap();
+        state.config.max_result_rows = 3;
+        state.config.max_result_bytes = exact_three_row_catalog_bytes();
         let address = listener.local_addr().unwrap();
         let transcript = async {
             let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
@@ -3781,8 +3795,22 @@ mod tests {
     #[tokio::test]
     async fn postgres_catalog_function_fails_when_result_exceeds_limits() {
         let (schemas, plan) = schemas_and_plan();
-        for (max_result_rows, max_result_bytes) in [(1, 64 * 1024), (128, 1)] {
+        for (max_result_rows, max_result_bytes, expected_message) in [
+            (2, exact_three_row_catalog_bytes(), "row bound"),
+            (3, exact_three_row_catalog_bytes() - 1, "byte bound"),
+        ] {
             let (mut server, listener) = start_server(&schemas, &plan).await;
+            {
+                let mut runtime = server.state.runtime.lock().await;
+                runtime
+                    .create_catalog_schema(SchemaId([7; 16]), "retired")
+                    .await
+                    .unwrap();
+                runtime
+                    .drop_catalog_schema(SchemaId([7; 16]))
+                    .await
+                    .unwrap();
+            }
             Arc::get_mut(&mut server.state)
                 .unwrap()
                 .config
@@ -3797,7 +3825,9 @@ mod tests {
                     tokio_postgres::connect(&connection_config(address), NoTls)
                         .await
                         .unwrap();
-                tokio::spawn(async move { connection.await.unwrap() });
+                tokio::spawn(async move {
+                    let _ = connection.await;
+                });
                 let error = client
                     .query("SELECT * FROM rockstream_catalog()", &[])
                     .await
@@ -3806,7 +3836,11 @@ mod tests {
                     .as_db_error()
                     .expect("catalog bounds are PostgreSQL errors");
                 assert_eq!(error.code().code(), "54000");
-                assert!(error.message().contains("catalog result exceeds"));
+                assert!(
+                    error.message().contains(expected_message),
+                    "unexpected catalog-bound error: {}",
+                    error.message()
+                );
             };
             tokio::select! {
                 result = transcript => result,
