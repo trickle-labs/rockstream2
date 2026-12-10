@@ -884,6 +884,16 @@ impl<'plan> DurableJoinCount<'plan> {
         self.admission.group_publications(group_id).len()
     }
 
+    pub fn last_published_snapshot_bytes_for_group(
+        &self,
+        group_id: PublicationGroupId,
+    ) -> Option<usize> {
+        self.admission
+            .group_publications(group_id)
+            .last()
+            .map(|publication| publication.snapshot_bytes)
+    }
+
     pub fn primary_key_image(&self, key: &PrimaryKey) -> Option<&Row> {
         self.admission.image(key)
     }
