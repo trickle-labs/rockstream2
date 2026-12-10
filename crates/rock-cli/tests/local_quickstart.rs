@@ -167,7 +167,13 @@ async fn reject_wrong_password(address: &str) {
         NoTls,
     )
     .await;
-    assert!(connection.is_err(), "incorrect password must be rejected");
+    let error = connection
+        .err()
+        .expect("incorrect password must be rejected");
+    assert!(
+        !error.to_string().contains("incorrect-local-password"),
+        "authentication error must not echo the submitted password"
+    );
 }
 
 #[derive(Default)]
