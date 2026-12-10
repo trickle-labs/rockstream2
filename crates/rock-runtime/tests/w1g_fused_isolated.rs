@@ -428,6 +428,18 @@ async fn w1g_fused_and_separate_count_sum_views_match_oracle_at_every_cut() {
         .register_generation(CLIENT, GENERATION)
         .await
         .unwrap();
+    assert!(
+        runtime
+            .reader_for_view(FUSED_GROUP, FUSED_VIEW)
+            .unwrap()
+            .is_single_view_group()
+    );
+    assert!(
+        !runtime
+            .reader_for_view(SEPARATE_GROUP, COUNT_VIEW)
+            .unwrap()
+            .is_single_view_group()
+    );
 
     assert!(
         runtime

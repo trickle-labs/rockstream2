@@ -340,11 +340,17 @@ fn validate_reconstructed_profile(
         view_name: VIEW_NAME.to_owned(),
         view_id: ViewId(scope.stream),
     };
-    if views.len() != 1
-        || views[0].group_id != PublicationGroupId(scope.stream)
-        || views[0].view_id != binding.view_id
-        || views[0].plan != *plan
-        || views[0].catalog_binding.as_ref() != Some(&binding)
+    let reconstructed_profile = match views {
+        [view] => {
+            view.group_id == PublicationGroupId(scope.stream)
+                && view.view_id == binding.view_id
+                && view.plan == *plan
+                && view.catalog_binding.as_ref() == Some(&binding)
+        }
+        [] => true,
+        _ => false,
+    };
+    if !reconstructed_profile
         || recovered_schemas != expected_schemas
         || catalog
             .schemas
@@ -365,7 +371,7 @@ fn validate_reconstructed_profile(
                 name: VIEW_NAME.to_owned(),
                 group_id: PublicationGroupId(scope.stream),
                 view_id: ViewId(scope.stream),
-                dropped: false,
+                dropped: views.is_empty(),
             })
     {
         return Err("durable catalog is outside the local W1-G support envelope".into());

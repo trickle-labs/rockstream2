@@ -522,3 +522,94 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     restarted.stop().await;
     Ok(())
 }
+
+#[tokio::test]
+async fn local_w1g_dropped_view_catalog_and_restart() -> Result<(), Box<dyn Error>> {
+    let data = LocalData::new();
+    let mut server = RunningServer::start(&data);
+    let address = server.address().await;
+    let (client, connection) = connect(&address).await;
+
+    client.simple_query("BEGIN").await?;
+    let error = client
+        .simple_query("DROP VIEW analytics.sales_by_region")
+        .await
+        .expect_err("view drop is not allowed inside a transaction");
+    assert_eq!(error.code().map(|code| code.code()), Some("25001"));
+    client.simple_query("ROLLBACK").await?;
+    client
+        .simple_query("DROP VIEW analytics.sales_by_region")
+        .await
+        .expect("drop the configured view durably");
+    let error = client
+        .simple_query("DROP VIEW analytics.sales_by_region")
+        .await
+        .expect_err("dropping an absent view fails");
+    assert_eq!(error.code().map(|code| code.code()), Some("42P01"));
+    let catalog = client
+        .query("SELECT * FROM rockstream_catalog()", &[])
+        .await
+        .expect("read the durable catalog tombstone");
+    let view = catalog
+        .iter()
+        .find(|row| row.get::<_, String>(0) == "view")
+        .expect("catalog retains the dropped view");
+    assert_eq!(view.get::<_, String>(1), "analytics");
+    assert_eq!(
+        view.get::<_, Option<String>>(2).as_deref(),
+        Some("sales_by_region")
+    );
+    assert!(view.get::<_, bool>(6));
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await
+        .expect("read dropped-view progress");
+    assert!(progress.get::<_, bool>(7));
+    let initial_owner_generation = progress.get::<_, i64>(3);
+    let error = client
+        .query("SELECT * FROM analytics.sales_by_region", &[])
+        .await
+        .expect_err("dropped view cannot be read");
+    assert_eq!(error.code().map(|code| code.code()), Some("42P01"));
+    drop(client);
+    connection.abort();
+    server.stop().await;
+
+    let mut restarted = RunningServer::start(&data);
+    let address = restarted.address().await;
+    let (client, connection) = connect(&address).await;
+    let catalog = client
+        .query("SELECT * FROM rockstream_catalog()", &[])
+        .await
+        .expect("recover the durable catalog tombstone without an active view");
+    let view = catalog
+        .iter()
+        .find(|row| row.get::<_, String>(0) == "view")
+        .expect("restarted catalog retains the dropped view");
+    assert_eq!(view.get::<_, String>(1), "analytics");
+    assert_eq!(
+        view.get::<_, Option<String>>(2).as_deref(),
+        Some("sales_by_region")
+    );
+    assert!(view.get::<_, bool>(6));
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await
+        .expect("recover dropped-view progress");
+    assert!(progress.get::<_, bool>(7));
+    assert_eq!(
+        progress.get::<_, i64>(3),
+        initial_owner_generation
+            .checked_add(1)
+            .expect("owner generation remains in BIGINT range")
+    );
+    let error = client
+        .query("SELECT * FROM analytics.sales_by_region", &[])
+        .await
+        .expect_err("restarted dropped view remains unavailable");
+    assert_eq!(error.code().map(|code| code.code()), Some("42P01"));
+    drop(client);
+    connection.abort();
+    restarted.stop().await;
+    Ok(())
+}
