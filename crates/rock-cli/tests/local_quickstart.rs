@@ -379,6 +379,17 @@ async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String 
         .to_owned()
 }
 
+async fn progress_upper(client: &tokio_postgres::Client) -> (i64, i64, i64) {
+    let row = client
+        .query_one(
+            "SELECT accepted_upper, computed_upper, published_upper FROM rockstream_progress()",
+            &[],
+        )
+        .await
+        .expect("query durable publication progress");
+    (row.get(0), row.get(1), row.get(2))
+}
+
 async fn read_rows(client: &tokio_postgres::Client) -> Vec<(String, String, String)> {
     client
         .simple_query("BEGIN READ ONLY")
@@ -500,6 +511,7 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let second = apply_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
     let second_expected = oracle_rows(&customers, &orders);
     assert_eq!(second_expected, expected_w1g_cut(2));
+    assert_eq!(progress_upper(&client).await, (2, 2, 1));
     drop(client);
     connection.abort();
     server.stop().await;
@@ -509,7 +521,9 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let (client, connection) = connect(&restart_address).await;
     let recovered_token = write_status(&client, 2).await;
     assert_eq!(recovered_token, second, "accepted token survives restart");
+    assert_eq!(progress_upper(&client).await, (2, 2, 1));
     wait_and_read(&client, &recovered_token, &second_expected).await;
+    assert_eq!(progress_upper(&client).await, (2, 2, 2));
     for (index, epoch) in history.iter().enumerate().skip(2) {
         let sequence = index as i64 + 1;
         let token = apply_w1g_epoch(&client, sequence, epoch, &mut customers, &mut orders).await;
