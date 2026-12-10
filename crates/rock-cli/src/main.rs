@@ -3,8 +3,8 @@ use fs4::fs_std::FileExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UpdateVersion,
-    azure::MicrosoftAzureBuilder, local::LocalFileSystem, path::Path,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RetryConfig,
+    UpdateVersion, azure::MicrosoftAzureBuilder, local::LocalFileSystem, path::Path,
 };
 use pgwire::api::auth::{AuthSource, LoginInfo, Password, cleartext::CleartextPasswordAuth};
 use pgwire::error::{PgWireError, PgWireResult};
@@ -253,15 +253,15 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
     } else {
         None
     };
+    let (durable_limits, runtime_limits) = local_limits();
     let password = Arc::new(LocalPassword(password));
     let store: Arc<dyn ObjectStore> = match config.backend {
         Backend::Local => Arc::new(LocalDurableStore::new(&config.data_dir)?),
-        Backend::Azure => azure_store_from_env()?,
+        Backend::Azure => azure_store_from_env(durable_limits.max_attempts)?,
     };
     let root = Path::from("metadata/root");
     let scope = local_scope();
     let (plan, schemas) = w1g_profile()?;
-    let (durable_limits, runtime_limits) = local_limits();
     let (catalog, groups) = DurableAdmission::read_catalog_and_group_plan_descriptors(
         store.clone(),
         root.clone(),
@@ -650,7 +650,16 @@ fn next_owner_fence(current: Option<Fence>) -> Result<Fence, &'static str> {
     })
 }
 
-fn azure_store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+fn azure_retry_config(max_attempts: usize) -> Result<RetryConfig, &'static str> {
+    Ok(RetryConfig {
+        max_retries: max_attempts
+            .checked_sub(1)
+            .ok_or("Azure retry bound must allow at least one attempt")?,
+        ..RetryConfig::default()
+    })
+}
+
+fn azure_store_from_env(max_attempts: usize) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let account = env::var("AZURE_STORAGE_ACCOUNT")
         .map_err(|_| "AZURE_STORAGE_ACCOUNT is required for the Azure backend")?;
     let container = env::var("AZURE_STORAGE_CONTAINER")
@@ -658,6 +667,7 @@ fn azure_store_from_env() -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let store = MicrosoftAzureBuilder::from_env()
         .with_account(account)
         .with_container_name(container)
+        .with_retry(azure_retry_config(max_attempts)?)
         .build()
         .map_err(|_| "Azure object-store configuration failed; check endpoint and credentials")?;
     Ok(Arc::new(store))
@@ -895,6 +905,17 @@ mod tests {
         assert!(Config::parse_args(["--backend", "unknown"]).is_err());
         assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
         assert!(Config::parse_args(["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn azure_request_retries_follow_the_durable_attempt_bound() {
+        let attempts = local_limits().0.max_attempts;
+        let retry = azure_retry_config(attempts).unwrap();
+        assert_eq!(retry.max_retries, attempts - 1);
+        assert!(matches!(
+            azure_retry_config(0),
+            Err("Azure retry bound must allow at least one attempt")
+        ));
     }
 
     #[tokio::test]
