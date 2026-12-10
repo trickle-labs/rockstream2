@@ -1384,6 +1384,11 @@ impl QueryHandler<'_> {
         let retained_publications =
             runtime.retained_publication_count_for_group(self.state.config.group_id);
         let durable_read_pins = runtime.read_pin_count();
+        let last_published_snapshot_bytes = runtime
+            .last_published_snapshot_bytes_for_group(self.state.config.group_id)
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| user_error("22003", "snapshot bytes exceed BIGINT"))?;
         let fields = Arc::new(progress_fields(result_format));
         let mut encoder = DataRowEncoder::new(fields.clone());
         for upper in [
@@ -1435,6 +1440,7 @@ impl QueryHandler<'_> {
             &i64::try_from(durable_read_pins)
                 .map_err(|_| user_error("22003", "durable read pin count exceeds BIGINT"))?,
         )?;
+        encoder.encode_field(&last_published_snapshot_bytes)?;
         let response =
             QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
         Ok(Response::Query(response))
@@ -2736,6 +2742,7 @@ fn progress_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInf
         ("last_apply_work", Type::INT8),
         ("retained_publications", Type::INT8),
         ("durable_read_pins", Type::INT8),
+        ("last_published_snapshot_bytes", Type::INT8),
     ]
     .into_iter()
     .enumerate()
@@ -3546,6 +3553,7 @@ mod tests {
                     "last_apply_work",
                     "retained_publications",
                     "durable_read_pins",
+                    "last_published_snapshot_bytes",
                 ]
             );
             assert_eq!(progress.get::<_, i64>(0), 1);
@@ -3570,6 +3578,8 @@ mod tests {
             );
             assert!(progress.get::<_, i64>(9) > 0);
             assert_eq!(progress.get::<_, i64>(10), 0);
+            let snapshot_bytes = progress.get::<_, Option<i64>>(11);
+            assert!(snapshot_bytes.is_some_and(|bytes| bytes > 0));
 
             assert!(
                 client
@@ -3821,6 +3831,8 @@ mod tests {
             let retained = before.get::<_, i64>(9);
             assert!(retained > 0);
             assert_eq!(before.get::<_, i64>(10), 1);
+            let snapshot_bytes = before.get::<_, Option<i64>>(11);
+            assert!(snapshot_bytes.is_some_and(|bytes| bytes > 0));
 
             manager
                 .simple_query("DROP VIEW analytics.order_counts")
@@ -3833,6 +3845,7 @@ mod tests {
             assert!(dropped.get::<_, bool>(7));
             assert_eq!(dropped.get::<_, i64>(9), retained);
             assert_eq!(dropped.get::<_, i64>(10), 1);
+            assert_eq!(dropped.get::<_, Option<i64>>(11), snapshot_bytes);
 
             let pinned_rows = reader
                 .query("SELECT * FROM analytics.order_counts", &[])
@@ -3850,6 +3863,7 @@ mod tests {
             assert!(released.get::<_, bool>(7));
             assert_eq!(released.get::<_, i64>(9), retained);
             assert_eq!(released.get::<_, i64>(10), 0);
+            assert_eq!(released.get::<_, Option<i64>>(11), snapshot_bytes);
         };
         tokio::select! {
             result = transcript => result,

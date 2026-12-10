@@ -646,6 +646,8 @@ async fn local_w1g_dropped_view_catalog_and_restart() -> Result<(), Box<dyn Erro
         .expect("read dropped-view progress");
     assert!(progress.get::<_, bool>(7));
     let initial_owner_generation = progress.get::<_, i64>(3);
+    let initial_snapshot_bytes = progress.get::<_, Option<i64>>(11);
+    assert!(initial_snapshot_bytes.is_some_and(|bytes| bytes > 0));
     let error = client
         .query("SELECT * FROM analytics.sales_by_region", &[])
         .await
@@ -682,6 +684,11 @@ async fn local_w1g_dropped_view_catalog_and_restart() -> Result<(), Box<dyn Erro
         initial_owner_generation
             .checked_add(1)
             .expect("owner generation remains in BIGINT range")
+    );
+    assert_eq!(
+        progress.get::<_, Option<i64>>(11),
+        initial_snapshot_bytes,
+        "the latest durable snapshot size survives restart"
     );
     let error = client
         .query("SELECT * FROM analytics.sales_by_region", &[])
