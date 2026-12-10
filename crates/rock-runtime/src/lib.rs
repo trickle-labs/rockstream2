@@ -880,6 +880,10 @@ impl<'plan> DurableJoinCount<'plan> {
         self.admission.read_pin_count()
     }
 
+    pub fn retained_publication_count_for_group(&self, group_id: PublicationGroupId) -> usize {
+        self.admission.group_publications(group_id).len()
+    }
+
     pub fn primary_key_image(&self, key: &PrimaryKey) -> Option<&Row> {
         self.admission.image(key)
     }

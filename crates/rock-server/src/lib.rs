@@ -1381,6 +1381,9 @@ impl QueryHandler<'_> {
         let last_apply_work = runtime
             .last_apply_work_for_group(self.state.config.group_id)
             .map_err(runtime_error)?;
+        let retained_publications =
+            runtime.retained_publication_count_for_group(self.state.config.group_id);
+        let durable_read_pins = runtime.read_pin_count();
         let fields = Arc::new(progress_fields(result_format));
         let mut encoder = DataRowEncoder::new(fields.clone());
         for upper in [
@@ -1423,6 +1426,14 @@ impl QueryHandler<'_> {
         encoder.encode_field(
             &i64::try_from(last_apply_work)
                 .map_err(|_| user_error("22003", "apply work exceeds BIGINT"))?,
+        )?;
+        encoder.encode_field(
+            &i64::try_from(retained_publications)
+                .map_err(|_| user_error("22003", "retained publication count exceeds BIGINT"))?,
+        )?;
+        encoder.encode_field(
+            &i64::try_from(durable_read_pins)
+                .map_err(|_| user_error("22003", "durable read pin count exceeds BIGINT"))?,
         )?;
         let response =
             QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
@@ -2723,6 +2734,8 @@ fn progress_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInf
         ("replay_state", Type::TEXT),
         ("dropped", Type::BOOL),
         ("last_apply_work", Type::INT8),
+        ("retained_publications", Type::INT8),
+        ("durable_read_pins", Type::INT8),
     ]
     .into_iter()
     .enumerate()
@@ -3531,6 +3544,8 @@ mod tests {
                     "replay_state",
                     "dropped",
                     "last_apply_work",
+                    "retained_publications",
+                    "durable_read_pins",
                 ]
             );
             assert_eq!(progress.get::<_, i64>(0), 1);
@@ -3553,6 +3568,8 @@ mod tests {
                     .last_apply_work_for_group(server.state.config.group_id)
                     .unwrap()
             );
+            assert!(progress.get::<_, i64>(9) > 0);
+            assert_eq!(progress.get::<_, i64>(10), 0);
 
             assert!(
                 client
@@ -3764,6 +3781,8 @@ mod tests {
                 .await
                 .unwrap();
             assert!(!progress.get::<_, bool>(7));
+            assert!(progress.get::<_, i64>(9) > 0);
+            assert_eq!(progress.get::<_, i64>(10), 0);
             let result = client
                 .query("SELECT * FROM analytics.order_counts", &[])
                 .await
@@ -3771,6 +3790,66 @@ mod tests {
             assert_eq!(result.len(), 1);
             assert_eq!(result[0].get::<_, String>(0), "north");
             assert_eq!(result[0].get::<_, i64>(1), 1);
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_progress_reports_retained_history_after_drop_until_read_pin_release() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (reader, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+            let (manager, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+
+            reader.simple_query("BEGIN READ ONLY").await.unwrap();
+            let before = manager
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert!(!before.get::<_, bool>(7));
+            let retained = before.get::<_, i64>(9);
+            assert!(retained > 0);
+            assert_eq!(before.get::<_, i64>(10), 1);
+
+            manager
+                .simple_query("DROP VIEW analytics.order_counts")
+                .await
+                .unwrap();
+            let dropped = manager
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert!(dropped.get::<_, bool>(7));
+            assert_eq!(dropped.get::<_, i64>(9), retained);
+            assert_eq!(dropped.get::<_, i64>(10), 1);
+
+            let pinned_rows = reader
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            assert_eq!(pinned_rows.len(), 1);
+            assert_eq!(pinned_rows[0].get::<_, String>(0), "north");
+            assert_eq!(pinned_rows[0].get::<_, i64>(1), 1);
+            reader.simple_query("COMMIT").await.unwrap();
+
+            let released = manager
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert!(released.get::<_, bool>(7));
+            assert_eq!(released.get::<_, i64>(9), retained);
+            assert_eq!(released.get::<_, i64>(10), 0);
         };
         tokio::select! {
             result = transcript => result,
@@ -3925,6 +4004,9 @@ mod tests {
                 ),
                 (2, 2, 1)
             );
+            let retained_publications = progress.get::<_, i64>(9);
+            assert!(retained_publications > 0);
+            assert_eq!(progress.get::<_, i64>(10), 0);
             let last_apply_work = progress.get::<_, i64>(8);
             assert!(last_apply_work > 0);
             assert_eq!(
@@ -3985,6 +4067,8 @@ mod tests {
                 (2, 2, 2)
             );
             assert_eq!(progress.get::<_, i64>(8), last_apply_work);
+            assert_eq!(progress.get::<_, i64>(9), retained_publications + 1);
+            assert_eq!(progress.get::<_, i64>(10), 0);
             assert_eq!(
                 server.state.runtime.lock().await.status().published_upper,
                 rock_core::Epoch(2)
@@ -5370,9 +5454,11 @@ mod tests {
                 ),
                 (2, 1, 1)
             );
+            assert!(progress.get::<_, i64>(9) > 0);
+            assert_eq!(progress.get::<_, i64>(10), 0);
             assert_eq!(
                 progress.columns().len(),
-                9,
+                11,
                 "diagnostic digest is not exposed"
             );
             client
