@@ -153,6 +153,8 @@ The initial `rock-server` pgwire adapter uses one server-configured client ID/ge
 
 `SELECT * FROM rockstream_catalog()` returns the bounded durable schema and view catalog from one root snapshot with `object_type`, `schema_name`, nullable `object_name`, `schema_id`, nullable `publication_group_id`, nullable `view_id`, and `dropped` columns. Run it outside transactions: catalog reads are rejected inside both input and read-only transactions because the function reads the current durable root rather than a transaction-pinned catalog snapshot. It is a Rockstream catalog function, not PostgreSQL `pg_catalog` or `information_schema` compatibility. The result omits SQL text, plan descriptors, digests, and secret values; if the complete result exceeds configured row or byte limits, the query fails without truncation.
 
+`SELECT * FROM rockstream_progress()` reports the configured publication group's accepted, computed, and published exclusive uppers; owner generation; quarantine state; dropped state; and `last_apply_work`. The latter sums the group's views' latest successful engine-apply work counters in the current process. Each counter is bounded by its configured per-view work limit; group size is bounded separately. It is not cumulative and excludes persistence and recovery cost. It may reset when the process reconstructs its engines. Use the P2.5 qualification and measured workload records for full maintenance, storage, resource, idle, and recovery costs.
+
 Conceptual token payloads are shown for implementers; clients treat the wire representation as opaque:
 
 ```text
