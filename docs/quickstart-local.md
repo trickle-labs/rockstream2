@@ -85,7 +85,17 @@ The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-post
 
 The process test acknowledges sequence 2 with `COMMIT`, closes the client, sends SIGTERM before querying its status or explicitly waiting for publication, waits for the predecessor process to exit, then restarts with the same data directory. It reads the durable acceptance status, waits for the token and checks the exact pinned result. Ctrl-C and SIGTERM stop the server after client work is complete; shutdown does not promise to drain arbitrary in-flight clients.
 
-This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, OCI or Helm installation, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
+This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
+
+## OCI image
+
+Build the same executable from a committed revision using only tracked source paths, so local data and credentials are not sent as the Docker context:
+
+```sh
+git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build -t rockstream2:dev -
+```
+
+The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or Kubernetes Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary quickstart for SQL on this host. Do not publish or expose this cleartext-password local profile to a network. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.
 
 ## Retire and recover the local view
 
