@@ -3875,13 +3875,15 @@ mod tests {
                 .query("SELECT * FROM analytics.order_counts", &[])
                 .await
                 .unwrap();
-            let exact = rows
+            let mut exact = rows
                 .iter()
                 .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
-                .collect::<BTreeMap<_, _>>();
+                .collect::<Vec<_>>();
+            exact.sort();
+            let expected = vec![("north".to_owned(), 1), ("south".to_owned(), 2)];
             assert_eq!(
-                exact,
-                BTreeMap::from([("north".to_owned(), 1), ("south".to_owned(), 2)])
+                exact, expected,
+                "read-your-writes returns the exact row bag while publication is held"
             );
             gate.resume.notify_one();
             client
@@ -3890,6 +3892,19 @@ mod tests {
                 ))
                 .await
                 .unwrap();
+            let rows = client
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            let mut exact = rows
+                .iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                .collect::<Vec<_>>();
+            exact.sort();
+            assert_eq!(
+                exact, expected,
+                "published result matches the exact row bag"
+            );
             let progress = client
                 .query_one("SELECT * FROM rockstream_progress()", &[])
                 .await
