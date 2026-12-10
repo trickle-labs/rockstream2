@@ -21,10 +21,11 @@ use rock_sql::{Relation, bind_join};
 use std::{
     env,
     error::Error,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    net::{SocketAddr, TcpStream},
     path::{Path as FsPath, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -103,6 +104,7 @@ fn print_help() {
     println!(
         "Rockstream local W1-G profile\n\
          Usage: rockstream [--data-dir PATH] [--port PORT] [--max-connections N]\n\
+         Probe: rockstream probe PORT (checks the loopback listener for up to 250 ms)\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
          Defaults: data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
@@ -111,6 +113,18 @@ fn print_help() {
 }
 
 fn main() -> ExitCode {
+    let mut arguments = env::args_os().skip(1);
+    if arguments.next().as_deref() == Some(OsStr::new("probe")) {
+        return match parse_probe_port(arguments) {
+            Ok(port) if probe_listener(port) => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("probe error: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     let config = match Config::parse() {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -186,6 +200,22 @@ fn load_local_password(
         return Err("local password must be UTF-8 without NUL bytes");
     }
     Ok(password)
+}
+
+fn parse_probe_port(mut arguments: impl Iterator<Item = OsString>) -> Result<u16, &'static str> {
+    let port = arguments.next().ok_or("usage: rockstream probe PORT")?;
+    if arguments.next().is_some() {
+        return Err("usage: rockstream probe PORT");
+    }
+    port.to_str()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or("probe port must be in 1..=65535")
+}
+
+fn probe_listener(port: u16) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok()
 }
 
 #[cfg(unix)]
@@ -848,6 +878,27 @@ mod tests {
         assert!(Config::parse_args(["--blocking-threads", "2"]).is_err());
         assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
         assert!(Config::parse_args(["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn readiness_probe_validates_port_and_checks_loopback_listener() {
+        assert_eq!(
+            parse_probe_port([OsString::from("55432")].into_iter()),
+            Ok(55432)
+        );
+        assert!(parse_probe_port(std::iter::empty()).is_err());
+        assert!(parse_probe_port([OsString::from("0")].into_iter()).is_err());
+        assert!(parse_probe_port([OsString::from("65536")].into_iter()).is_err());
+        assert!(
+            parse_probe_port([OsString::from("55432"), OsString::from("extra")].into_iter())
+                .is_err()
+        );
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(probe_listener(port));
+        drop(listener);
+        assert!(!probe_listener(port));
     }
 
     #[test]
