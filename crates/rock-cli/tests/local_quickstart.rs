@@ -3,6 +3,7 @@ use std::{
     error::Error,
     fs,
     io::{BufRead, BufReader, Read},
+    os::unix::process::ExitStatusExt,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -184,6 +185,20 @@ impl RunningServer {
             .expect("wait for local server");
         assert!(status.success(), "server did not handle SIGTERM: {status}");
     }
+
+    async fn kill(mut self) {
+        let mut child = self.child.take().expect("server process exists");
+        let signal = Command::new("/bin/kill")
+            .args(["-KILL", &child.id().to_string()])
+            .status()
+            .expect("send SIGKILL to the server");
+        assert!(signal.success(), "could not SIGKILL the local server");
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .expect("wait task did not panic")
+            .expect("wait for killed server");
+        assert_eq!(status.signal(), Some(9), "server was not killed: {status}");
+    }
 }
 
 impl Drop for RunningServer {
@@ -332,13 +347,13 @@ async fn expect_one(
     assert_eq!(changed, 1, "expected one keyed W1-G row to change");
 }
 
-async fn apply_w1g_epoch(
+async fn send_w1g_epoch(
     client: &tokio_postgres::Client,
     sequence: i64,
     epoch: &FixtureEpoch,
     customers: &mut BTreeMap<i64, String>,
     orders: &mut BTreeMap<i64, (i64, i64)>,
-) -> String {
+) {
     client
         .simple_query(&format!("SET rockstream.sequence = {sequence}; BEGIN"))
         .await
@@ -434,6 +449,16 @@ async fn apply_w1g_epoch(
         .simple_query("COMMIT")
         .await
         .expect("durably accept fixture transaction");
+}
+
+async fn apply_w1g_epoch(
+    client: &tokio_postgres::Client,
+    sequence: i64,
+    epoch: &FixtureEpoch,
+    customers: &mut BTreeMap<i64, String>,
+    orders: &mut BTreeMap<i64, (i64, i64)>,
+) -> String {
+    send_w1g_epoch(client, sequence, epoch, customers, orders).await;
     write_status(client, sequence).await
 }
 
@@ -577,18 +602,30 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     assert_eq!(first_expected, expected_w1g_cut(1));
     wait_and_read(&client, &first, &first_expected).await;
 
-    let second = apply_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
+    send_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
     let second_expected = oracle_rows(&customers, &orders);
     assert_eq!(second_expected, expected_w1g_cut(2));
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    let accepted = progress.get::<_, i64>(0);
+    let computed = progress.get::<_, i64>(1);
+    let published = progress.get::<_, i64>(2);
+    assert_eq!(
+        accepted, 2,
+        "COMMIT is durably accepted before process kill"
+    );
+    eprintln!(
+        "before SIGKILL after sequence 2 COMMIT: accepted={accepted} computed={computed} published={published}"
+    );
     drop(client);
     connection.abort();
-    server.stop().await;
+    server.kill().await;
 
     let mut restarted = RunningServer::start(&data);
     let restart_address = restarted.address().await;
     let (client, connection) = connect(&restart_address).await;
     let recovered_token = write_status(&client, 2).await;
-    assert_eq!(recovered_token, second, "accepted token survives restart");
     wait_and_read(&client, &recovered_token, &second_expected).await;
     for (index, epoch) in history.iter().enumerate().skip(2) {
         let sequence = index as i64 + 1;
