@@ -320,7 +320,12 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
             .await
             .map_err(|error| std::io::Error::other(format!("open durable admission: {error:?}")))?;
             admission
-                .create_catalog_schema(SCHEMA_ID, "analytics", owner_fence.owner_generation, 1)
+                .create_catalog_schema(
+                    SCHEMA_ID,
+                    "analytics",
+                    owner_fence.owner_generation,
+                    owner_fence.catalog_revision,
+                )
                 .await
                 .map_err(|error| {
                     std::io::Error::other(format!("create catalog schema: {error:?}"))
@@ -910,10 +915,20 @@ mod tests {
             authorization_revision: 23,
         }))
         .unwrap();
-        let first = DurableAdmission::open(store.clone(), root.clone(), scope, first_fence, limits)
+        let mut first =
+            DurableAdmission::open(store.clone(), root.clone(), scope, first_fence, limits)
+                .await
+                .unwrap();
+        assert_eq!(first.fence(), first_fence);
+        first
+            .create_catalog_schema(
+                SCHEMA_ID,
+                "analytics",
+                first_fence.owner_generation,
+                first_fence.catalog_revision,
+            )
             .await
             .unwrap();
-        assert_eq!(first.fence(), first_fence);
         drop(first);
         assert!(!data_dir.join("owner-generation").exists());
 
