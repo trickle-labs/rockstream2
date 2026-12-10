@@ -6132,6 +6132,10 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "constrained hot-key child failed: {}",
         String::from_utf8_lossy(&constrained.stderr)
     );
+    eprintln!(
+        "P2.5 constrained hot-key phase output:\n{}",
+        String::from_utf8_lossy(&constrained.stderr).trim()
+    );
     let constrained_seed_profile = std::fs::read_to_string(root.join("profile-fanout-16")).unwrap();
     let constrained_seed_vm_peak_kib =
         parse_profile_field(&constrained_seed_profile, "vm_peak_kib");
