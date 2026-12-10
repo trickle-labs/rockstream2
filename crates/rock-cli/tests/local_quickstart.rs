@@ -492,12 +492,16 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
             "0",
         ])
         .env("ROCKSTREAM_LOCAL_PASSWORD", PASSWORD)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
         .expect("attempt concurrent local owner");
     assert!(!contention.status.success());
-    assert!(String::from_utf8_lossy(&contention.stderr).contains("another local owner"));
+    let contention_stdout = String::from_utf8_lossy(&contention.stdout);
+    let contention_stderr = String::from_utf8_lossy(&contention.stderr);
+    assert!(contention_stderr.contains("another local owner"));
+    assert!(!contention_stdout.contains(PASSWORD));
+    assert!(!contention_stderr.contains(PASSWORD));
     reject_unauthorized_credentials(&address, "rockstream_local", "incorrect-local-password").await;
     reject_unauthorized_credentials(&address, "other", PASSWORD).await;
 
