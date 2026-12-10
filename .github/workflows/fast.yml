@@ -109,15 +109,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - name: Reject canceled workflow
+        if: cancelled()
+        run: exit 1
       - name: Require the selected checks
+        if: ${{ !cancelled() }}
         env:
           MODE: ${{ needs.select.outputs.mode }}
           SELECTION_RESULT: ${{ needs.select.result }}
           ENGINE_RESULT: ${{ needs.engine.result }}
-          CANCELLED: ${{ cancelled() }}
         shell: bash
         run: |
-          test "$CANCELLED" = false
           test "$SELECTION_RESULT" = success
           case "$MODE:$ENGINE_RESULT" in
             docs:skipped)

@@ -123,15 +123,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
+      - name: Reject canceled workflow
+        if: cancelled()
+        run: exit 1
       - name: Require the selected checks
+        if: ${{ !cancelled() }}
         env:
           MODE: ${{ needs.select.outputs.mode }}
           SELECTION_RESULT: ${{ needs.select.result }}
           ENGINE_RESULT: ${{ needs.engine.result }}
-          CANCELLED: ${{ cancelled() }}
         shell: bash
         run: |
-          test "$CANCELLED" = false
           test "$SELECTION_RESULT" = success
           case "$MODE:$ENGINE_RESULT" in
             docs:skipped)
@@ -159,19 +161,19 @@ jobs:
     def test_gate_result_matrix(self):
         gate = WORKFLOW.read_text().split('      - name: Require the selected checks\n', 1)[1]
         command = textwrap.dedent(gate.split('        run: |\n', 1)[1])
-        for mode, select, engine, cancelled, event, attempt in itertools.product(
+        for mode, select, engine, event, attempt in itertools.product(
                 ('docs', 'full', ''), ('success', 'failure', 'cancelled', 'skipped', ''),
-                ('success', 'failure', 'cancelled', 'skipped', ''), ('true', 'false'),
+                ('success', 'failure', 'cancelled', 'skipped', ''),
                 ('pull_request', 'push'), ('1', '2')):
             # Independent truth table: only successful selection plus exactly
             # the required job outcome counts. A partial rerun cannot certify docs.
-            expected = (not (cancelled == 'true') and select == 'success' and
+            expected = (select == 'success' and
                         ((mode == 'full' and engine == 'success') or
                          (mode == 'docs' and engine == 'skipped' and
                           event == 'pull_request' and attempt == '1')))
             env = dict(os.environ, MODE=mode, SELECTION_RESULT=select, ENGINE_RESULT=engine,
-                       CANCELLED=cancelled, GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt)
-            with self.subTest(mode=mode, select=select, engine=engine, cancelled=cancelled,
+                       GITHUB_EVENT_NAME=event, GITHUB_RUN_ATTEMPT=attempt)
+            with self.subTest(mode=mode, select=select, engine=engine,
                               event=event, attempt=attempt):
                 result = subprocess.run(['bash', '-eo', 'pipefail', '-c', command],
                                         env=env, capture_output=True, timeout=3)
