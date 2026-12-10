@@ -11,6 +11,7 @@ RUST = [
     'cargo fmt --all -- --check',
     'cargo clippy --workspace --all-targets --locked -- -D warnings',
     'cargo test --workspace --locked -- --skip p25_ --show-output',
+    'cargo test -p rock-cli --features test-publication-gate --locked --offline --test local_quickstart local_w1g_recovers_accepted_input_after_sigkill_before_publication -- --test-threads=1 --show-output',
     'cargo test -p rock-runtime --locked p25_ -- --test-threads=1 --show-output',
 ]
 FETCH = 'cargo fetch --locked'
