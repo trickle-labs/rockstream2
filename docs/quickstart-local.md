@@ -116,7 +116,8 @@ For a disposable local k3d cluster:
 
 ```sh
 k3d cluster create rockstream-g2 --servers 1 --agents 0 --wait
-git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build -t rockstream2:local -
+platform="$(docker info --format '{{.OSType}}/{{.Architecture}}')"
+git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build --platform "$platform" -t rockstream2:local -
 k3d image import rockstream2:local -c rockstream-g2
 kubectl create secret generic rockstream-local-password --from-file=password=/secure/path/rockstream-password
 helm upgrade --install rockstream deploy/helm/rockstream --wait --timeout 3m
