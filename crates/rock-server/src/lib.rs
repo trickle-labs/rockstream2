@@ -5372,7 +5372,7 @@ mod tests {
             );
             assert_eq!(
                 progress.columns().len(),
-                8,
+                9,
                 "diagnostic digest is not exposed"
             );
             client
