@@ -85,7 +85,28 @@ The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-post
 
 The process test acknowledges sequence 2 with `COMMIT`, closes the client, sends SIGTERM before querying its status or explicitly waiting for publication, waits for the predecessor process to exit, then restarts with the same data directory. It reads the durable acceptance status, waits for the token and checks the exact pinned result. Ctrl-C and SIGTERM stop the server after client work is complete; shutdown does not promise to drain arbitrary in-flight clients.
 
-This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, OCI or Helm installation, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
+This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
+
+## OCI image
+
+Build the same executable in the repository's pinned Linux toolchain image:
+
+```sh
+docker build -t rockstream2:dev .
+docker volume create rockstream-data
+```
+
+On a Linux Docker host, start the local profile with host networking so the image's loopback-only listener remains reachable only from that host:
+
+```sh
+export ROCKSTREAM_LOCAL_PASSWORD='local-development-password'
+docker run --rm --name rockstream2 --network host \
+  --mount source=rockstream-data,target=/var/lib/rockstream \
+  --env ROCKSTREAM_LOCAL_PASSWORD \
+  rockstream2:dev
+```
+
+Use the same `psql` commands above. Stop with `docker stop rockstream2`; the named volume preserves the durable directory for the next run. The image runs as UID/GID 10001 and stores all state under `/var/lib/rockstream`. The process binds to loopback inside its network namespace. Do not publish the container port or expose it through a network Service: this profile uses cleartext password authentication. Docker Desktop on macOS did not make this loopback listener reachable from the host in the local smoke; use the native quickstart there. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.
 
 ## Retire and recover the local view
 

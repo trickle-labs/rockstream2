@@ -1,0 +1,11 @@
+.git
+.aws
+.codex
+.p2p
+evidence
+target
+**/target
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
