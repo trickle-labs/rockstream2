@@ -4,7 +4,7 @@
 
 **Current milestone — G2 durable developer preview.** Start at the [owning issue #533](https://github.com/trickle-labs/rockstream2/issues/533) for live assignments, blockers, evidence and the next runnable outcome. The [internal local slice](https://github.com/trickle-labs/rockstream2/issues/448#issuecomment-7524709762) is integrated. Finish all P2.1–P2.7 obligations on the [public path](#5-g2-durable-single-node-vertical-slice), including recovery after losing local state.
 
-**Proposed next — Live PostgreSQL read model.** At G2 review, decide whether to authorize the [PostgreSQL part of P3.5](#6-g3a-real-world-single-node-sql-and-live-connectors) on the existing SQL path. The [later milestones](#incremental-build-sequence) remain open to change. G3a is the full public preview gate.
+**Proposed next — First live PostgreSQL view.** At G2 review, decide whether to authorize the first bounded [PostgreSQL CDC slice](#6-g3a-real-world-single-node-sql-and-live-connectors) of P3.5 on the existing SQL path (roughly 2–3 active development days, low confidence). Show a correct snapshot-to-WAL handoff and a recovered view. Full connector recovery, online lifecycle, broader SQL and subscriptions have their own proposed reviews; G3a remains the full public preview gate. No successor is authorized yet.
 
 ## 1. Delivery strategy
 
@@ -14,38 +14,43 @@ This is the **single roadmap authority** for work IDs, prerequisites and exit ev
 
 ### Incremental build sequence
 
-Check the [current milestone and owning issue](#implementation-plan-and-delivery-gates) before taking work. The maintainer normally authorizes one primary outcome. Each proposed milestone ends at a decision that could change what we build next. Its scope includes the full evidence for the named work or gate. The owner chooses the increments, sequence, parallelism and technical approach inside that outcome. Keep going through ordinary PRs and intermediate demos.
+Check the [current milestone and owning issue](#implementation-plan-and-delivery-gates) before taking work. The maintainer normally authorizes one primary outcome. Each proposed milestone ends at a decision that could change what we build next. Its scope includes the applicable evidence for the named work or explicitly bounded slice; incomplete work and unsupported capabilities remain visible until their full acceptance. The owner chooses the increments, sequence, parallelism and technical approach inside that outcome. Keep going through ordinary PRs and intermediate demos.
+
+**Planning horizon and size.** Define the active milestone precisely; keep the next proposal concrete and the following two or three directional. Everything beyond that is an adaptable capability map. Aim for roughly 2–4 active development days between meaningful human decisions when practical, not uniform milestone sizes or automatic pauses at a time limit. The ranges below are low-confidence planning judgments, not measured forecasts, deadlines, sample budgets, or acceptance criteria. See [capacity planning](#2-agent-first-capacity-planning-and-estimates). Split a longer milestone only at a useful independently verifiable outcome; combine adjacent ones if the intermediate evidence would not affect the next decision.
 
 #### First application
 
-Follow the same customer/orders application from a live source to a live client. This is the proposed order. The [G3a work table](#6-g3a-real-world-single-node-sql-and-live-connectors) gives the actual prerequisites and full acceptance cases.
+Use the same customer/orders application from a live source to a live client. This is the proposed sequence, not blanket authorization. The [G3a work table](#6-g3a-real-world-single-node-sql-and-live-connectors) gives the actual prerequisites and full acceptance cases. Partial work-package outcomes remain internal until the applicable capability and gate qualify.
 
-| Milestone and scope | What to show at review | What the maintainer decides |
-| --- | --- | --- |
-| **Live PostgreSQL read model** · P3.5 PostgreSQL | Keep the G2 view current through a snapshot, concurrent transactions and restart. Compare exact results at the same source cut and report lag and recovery cost. | Can we rely on this source path, or should we fix the handoff or revisit its cost before widening SQL? |
-| **Online view evolution** · P3.1a and P3.2a | Add a richer view while writes continue. Interrupt an online rebuild and show an exact cutover without disturbing other readers. | Does the SQL cover the application and can operators change plans within budget? Address the limiting gap or invest in live delivery. |
-| **Resumable application** · P3.4 and full G3a | Disconnect a subscriber during delivery, restart and resume without gaps. Show explicit expiry and the complete preview on one candidate. | Does the preview satisfy G3a? Which missing capability, cost or operating limit matters most to users? |
+| Proposed order and scope | Rough active days | What to show at review / decision |
+| --- | ---: | --- |
+| **First live PostgreSQL view** · bounded P3.5 slice | 2–3 | Export a snapshot, maintain the existing join-aggregate through concurrent source changes and a restart, and reconcile exact results at the same source cut. Is the source path viable without changing the durable protocol? |
+| **Recoverable PostgreSQL ingestion** · remaining PostgreSQL P3.5 | 2–3 | Exercise actual slot loss, controlled resnapshot, schema/source identity and failure cases; measure lag and recovery. Is the connector reliable enough to extend application behavior? |
+| **Online view lifecycle** · P3.2a | 2–4 | Backfill, replace, cancel and drop a view under concurrent writes and restart using the admitted SQL. Does exact online evolution fit the resource budget? |
+| **Broader application SQL** · P3.1a | 2–4 | Extend exact durable SQL to the required operators, including deletes and NULL/duplicate cases; exercise their online lifecycle. Does the supported language fit the application? |
+| **Resumable application** · P3.4 and full G3a | 2–4 | Deliver a snapshot and resumable committed deltas across interruption, restart and expiry. Reconcile the entire G3a preview on one candidate. Which capability or cost now limits users? |
 
 #### Choose the next outcome from evidence
 
-After G3a, test the biggest measured constraint against the [partner workload](requirements.md#1-users-and-workloads). If the single-node product already fits, consider going straight to G6-S with its selected capabilities. Pick only the outcomes the workload needs. G4.0 can also be commissioned separately after G2.
+The default direction after the first application is **economical single-node IVM before expensive distribution**. Review representative lifecycle costs as soon as the durable path can run them (including during G2 and the G3a milestones within authorized scope). Where idle storage, touched-state access or repeated work is limiting, consider a bounded storage comparison first, then first shared maintenance and its scale economics; choose factorization first instead if join intermediates dominate. Add exact history and independent maintenance only if their cost and user need justify the investment. Investigate distributed readiness early when capacity, read latency or availability is the limiting risk. This is a proposed order of investment, not an added dependency.
 
 | Signal | Milestones to consider |
 | --- | --- |
-| Similar views repeat work, or one join dominates cost | [**Shared maintenance** or **Factorized maintenance**](#7-g3b-independently-qualified-sharing-and-optimization). Test the suspected cause first. Either can stand alone. |
-| Views need different freshness or isolation while sharing state | After same-cadence sharing, test [**Reads between published versions** then **Independent maintenance**](#7-g3b-independently-qualified-sharing-and-optimization). Stop before building a scheduler if retaining history costs too much. |
-| Read load, compute capacity or availability exceeds one process | Assess [**Distributed readiness**](#8-g4-distributed-cloud). Tackle **Independent serving** or **Distributed maintenance** first according to the bottleneck. Review scale and cost before **Elastic operation**. |
-| A named profile fits its workloads | Review [**Operational readiness** before **Production qualification**](#10-g6-production-qualification-by-profile). G6-D requires the full G4 distributed preview and selected capabilities. |
+| Idle storage, cold access, compaction or request amplification dominates | [**Storage economics**](#7-g3b-independently-qualified-sharing-and-optimization); use the existing bounded comparison and storage objective before expanding mechanisms. |
+| Similar views repeat work, or one join dominates cost | [**First shared maintenance → Sharing economics** or **First factorized maintenance → Factorization economics**](#7-g3b-independently-qualified-sharing-and-optimization). Select the suspected cause first; these paths are independent. |
+| Views need different freshness or isolation while sharing state | After the applicable sharing prerequisites, test [**Exact intermediate cuts → Bounded retained history → Safe consumer isolation → Independent maintenance**](#7-g3b-independently-qualified-sharing-and-optimization). Stop before scheduling if history or isolation costs are unacceptable. |
+| Read load, compute capacity or availability exceeds one process | Assess [**Distributed readiness**](#8-g4-distributed-cloud), then **Multi-process execution → Fenced partition ownership**, followed by serving or maintenance in bottleneck order. Review provider/scale evidence before elastic operation. |
+| A named profile fits its workloads | Review [**Operational readiness → Candidate qualification → Migration and release readiness**](#10-g6-production-qualification-by-profile). G6-S can follow G3a and selected capabilities directly. G6-D requires the full G4 and selected capabilities. |
 
-**Independent tracks.** [Full recursive SQL](../adr/0017-full-recursive-sql.md) remains a committed product track. Other [G5 capabilities](#9-g5-independently-gated-advanced-capabilities), Kafka source or outbox, [Flight SQL](#independently-qualified-client-adapters) and depth-one pipelining for a measured I/O bottleneck (G3b-P) can each be authorized separately under their own prerequisites. Qualify selected combinations on the actual public path.
+**Independent tracks.** [Full recursive SQL](../adr/0017-full-recursive-sql.md) remains a committed product track; the next candidate is snapshot evaluation (P5.5b), not a requirement to wait for distribution. Other [G5 capabilities](#9-g5-independently-gated-advanced-capabilities), Kafka source or outbox, [Flight SQL](#independently-qualified-client-adapters) and depth-one pipelining for a measured I/O bottleneck (G3b-P) can each be authorized separately under their own prerequisites. G4.0 can be commissioned after G2. Keep long-term commitments visible even when not needed for a first production profile. Qualify selected combinations on the actual public path.
 
 #### Changing course
 
-Size a milestone around the next decision that needs human judgment. Split it if an earlier result could change the investment. Combine steps if neither result would change the decision alone. For example, a partner blocked by missing SQL could justify doing online view evolution on direct writes first. Live PostgreSQL evidence would still be due for G3a.
+Size a milestone around the next decision that needs human judgment. Split it if an earlier result could change the investment. Combine steps if neither result would change the decision alone. For example, a partner blocked by missing SQL could justify doing online view lifecycle and broader SQL on direct writes first. Live PostgreSQL evidence would still be due for G3a. A bounded optimization comparison may end in a reviewed negative decision; it does not qualify the capability.
 
-At [milestone review](../design/agent-development.md#milestone-review), bring independently verified evidence for the authorized outcome on the exact candidate. Mark the owning issue **awaiting review**. Hold dependent work and continue independently authorized work.
+At [milestone review](../design/agent-development.md#milestone-review), bring independently verified evidence for the authorized outcome on the exact candidate, observed delivery effort and the next recommendation. Mark the owning issue **awaiting review**. Hold dependent work and continue independently authorized work.
 
-Record the maintainer’s decision, remaining obligations and any condition for resuming deferred work there. Update the [current and proposed outcomes](#implementation-plan-and-delivery-gates), including when no successor is authorized. Link the next owning issue with its owner, scope and exit evidence once authorized. If the direction changes, revise only affected proposals and recheck their prerequisites. Acceptance alone never authorizes the next milestone.
+Record the maintainer’s decision, remaining obligations and any condition for resuming deferred work there. Update the [current and proposed outcomes](#implementation-plan-and-delivery-gates), including when no successor is authorized. Link the next owning issue with its owner, scope and exit evidence once authorized. If the direction changes, revise only affected proposals and recheck their prerequisites. Acceptance alone never authorizes the next milestone. No extra tracker, milestone issue for every future proposal, or routine per-PR sign-off is required.
 
 ### Qualification dependencies
 
@@ -110,7 +115,7 @@ Security, pure state-machine replay + real-backend crash testing, resource accou
 
 **Implementation model: primarily autonomous coding agents.** Organize work into compiler/algebra, storage/consistency, runtime/cloud, connectors/serving and independent verification responsibilities as needed, not a fixed number of people or agents. Agents implement, independently review and integrate the authorized milestone without per-PR human approval. The human maintainer reviews the completed milestone and separately authorizes releases; neither review replaces independent verification. The [agent operating model](../design/agent-development.md) defines risk tiers, authority, claims, worktree isolation and blocker handling. Parallelize independent work with one owner per coupled change; calibrate active work to observed CI and review capacity under the agent operating model. Reduce scope, especially G5, rather than omit qualification when independent review capacity is constrained.
 
-The earlier six-to-eight-engineer staffing assumption, 9–15 month calendar envelope and historical human effort ranges are **removed**: they were not forecasts for agent-led development. No delivery date, effort estimate or agent budget is established until measured. After G0, estimate each gate from actual accepted safe issue throughput, dependency/critical-path constraints, review and human decision wait, rework/reverts, and agent/CI/cloud spend. Report forecast uncertainty and include failed/abandoned work. A G0 timebox bounds scope, not a delivery date: an overrun triggers a scope review that cuts the lowest-value probe and records the cut as a risk.
+The earlier six-to-eight-engineer staffing assumption, 9–15 month calendar envelope and historical human effort ranges are **removed**: they were not forecasts for agent-led development. No committed delivery date, calibrated forecast or agent budget is established until measured. The proposed milestone ranges are deliberately coarse active development days for a milestone owner with comparable agent, independent review and CI capacity to recent work: implementation, verification, integration and ordinary rework, excluding human decision wait, unavailable infrastructure/partners and exceptional redesign. They are elapsed active delivery days under that assumption, not summed agent-days or token estimates. G1's first implementation merged on 2026-12-01 ([#173](https://github.com/trickle-labs/rockstream2/pull/173)) and G1 was accepted on 2026-12-05; this is a calendar observation, not a measured rate for these different scopes. G2 remains open. Use [#95](https://github.com/trickle-labs/rockstream2/issues/95) and [#452](https://github.com/trickle-labs/rockstream2/issues/452) for delivery and agent-cost observations; recalibrate the next proposal at each review from accepted safe issue throughput, dependency/critical-path constraints, review and human decision wait, rework/reverts, and agent/CI/cloud spend. Report forecast uncertainty and include failed/abandoned work. Do not add the ranges into a project completion date: many outcomes are selectable, overlap is possible and later estimates have greater uncertainty. A G0 timebox bounds scope, not a delivery date: an overrun triggers a scope review that cuts the lowest-value probe and records the cut as a risk.
 
 The initial production critical path is durable state/publication → lifecycle/retention → single-node operational qualification. Distributed recovery extends that path only for a distributed profile. Keep at most two experimental algorithm families active until that path is stable. Use the existing [delivery review](../../DEVELOPMENT.md#1-fast-and-safe-delivery) to name an accountable issue owner for the next runnable slice, independent verification, and performance/economics (including the next measured decision). These are responsibilities that may share staffing, not extra services or permanent agent roles; independent reviewers cannot certify their own implementation.
 
@@ -204,11 +209,15 @@ The [API contract](../reference/sql-and-apis.md#adbc-and-arrow-flight-sql) defin
 
 Deliver an immediately useful single-node streaming database for application read models and PostgreSQL CDC pipelines. The first profile uses direct writes and PostgreSQL CDC; qualify Kafka source and outbox capabilities independently when a selected workload needs them. Retain their existing work IDs and full guarantees, without making unused connectors a release prerequisite.
 
-**Live PostgreSQL read model.** Use the [PostgreSQL CDC contract](../design/runtime-and-operations.md#postgresql-cdc) with the existing G2 SQL and pinned reads. Start by exporting a snapshot while a transaction moves a customer to a new region and changes an order. Interrupt the snapshot/WAL handoff. After restart, reconcile the view with independent SQL at the same complete source cut. Show that no partial transaction appeared and replay had one logical effect. Complete the PostgreSQL portion of P3.5 below, including real slot loss and controlled resnapshot. Keep direct writes working. This review can decide the source path without waiting for wider SQL, online changes or subscriptions.
+**First live PostgreSQL view.** Use the [PostgreSQL CDC contract](../design/runtime-and-operations.md#postgresql-cdc) with existing G2 SQL and pinned reads. Start by exporting a snapshot while a transaction moves a customer to a new region and changes an order. Interrupt the snapshot/WAL handoff and restart. Reconcile at the same complete source cut: no partial transaction, one logical effect under replay, no false durable acknowledgement, and bounded admitted work. Verify the applicable failure/rejection paths of the implemented slice, keeping unsupported shapes and unqualified recovery modes disabled. Keep direct writes working. This first internal milestone asks whether the source integration and durable protocol fit, not whether P3.5 is complete.
 
-**Online view evolution.** Create and backfill a view that includes customers without orders. Exercise the first and last matching order, deletes and concurrent updates. Replace the physical plan with the same semantics at a verified cut. Show that cancellation or a crash leaves no partial view, unrelated reads continue and peak coexistence fits the budget. Cover the full SQL and lifecycle cases in P3.1a and P3.2a. These can proceed independently with their listed inputs when authorized.
+**Recoverable PostgreSQL ingestion.** Complete the PostgreSQL portion of P3.5 below, including actual slot invalidation, controlled resnapshot, additive/breaking schema changes, reincarnation, missing preimages, large transactions and declared authentication support. Review lag, resource and recovery evidence. Do not claim the connector qualified on the earlier happy path.
 
-**Resumable application.** Build on P3.2a and P2.2. Trace the snapshot and committed changes through a disconnect mid-envelope. Show safe replay with stable identities, bounded retention and explicit expiry. Reconcile the full G3a gate below on the integrated direct-write and PostgreSQL paths, including the earlier work. Independent delivery cursors need no independent maintenance schedules. The source and online view milestones provide internal evidence only.
+**Online view lifecycle.** On admitted SQL, create and backfill a view while writes continue. Replace the physical plan with the same semantics at a verified cut. Show cancellation or a crash leaves no partial view, unrelated reads continue and peak coexistence fits the budget. Complete P3.2a on the admitted path. The owner can extend SQL and lifecycle together if the maintainer commissions them together.
+
+**Broader application SQL.** Extend the view to include customers without orders. Exercise the first and last matching order, deletes and concurrent updates. Complete P3.1a, including exact crash recovery, and revalidate affected lifecycle evidence for the broader SQL. P3.1a and P3.2a can proceed independently with their listed inputs when authorized.
+
+**Resumable application.** Build on P3.2a and P2.2. Trace the snapshot and committed changes through a disconnect mid-envelope. Show safe replay with stable identities, bounded retention and explicit expiry. Reconcile the full G3a gate below on the integrated direct-write and PostgreSQL paths, including the earlier work. Independent delivery cursors need no independent maintenance schedules. Earlier milestones provide internal evidence only.
 
 | Work ID | Deliverable | Dependencies | Acceptance |
 | --- | --- | --- | --- |
@@ -226,12 +235,22 @@ Deliver an immediately useful single-node streaming database for application rea
 
 G3b is a capability family, not one cumulative release barrier. Qualify the smallest mechanism that improves the selected workload; use the same engine, semantic contract and publication kernel throughout.
 
-**Shared maintenance** (G3b-S) and **Factorized maintenance** (G3b-F) are independent choices after G3a. For repeated work, compare overlapping views in one explicit group against isolated views on W2. For large join intermediates, compare an eligible rule against first-order execution on a named shape. In each review ask which gain survives build, updates, idle storage, retention and cold recovery at equal guarantees. Keep the baseline where it wins. If storage requests dominate, target the [storage cost](requirements.md#long-term-storage-objective-p1) first. A negative result can complete a bounded comparison only when its authorized scope and acceptance allow that outcome. It leaves the capability unqualified.
+Choose between sharing and factorization after G3a according to measured costs. The first-order, isolated baseline remains usable. The following are proposed review boundaries; each slice preserves applicable contracts and full capability evidence is still due at its gate. Earlier diagnostic work and bounded comparisons may be separately authorized without promoting or bypassing a gate.
 
-For shared views that need different schedules, review two outcomes separately. For subscribers that simply reconnect at different positions, P3.4 suffices.
+| Milestone and scope | Rough active days | Review question |
+| --- | ---: | --- |
+| **Storage economics** · bounded comparison within existing P2/G3b work, #508/#509 and storage objective | 1–3 | Which cost dominates at equal guarantees: idle requests, useful update work, beyond-RAM access, amplification or recovery? Select the simplest next intervention (or retain the baseline). Not a new gate or storage rewrite authorization. |
+| **First shared maintenance** · bounded P3.1b baseline slice | 2–3 | Can two or more views in one explicit group/cadence really reuse durable state with exact signed changes, identity/security checks, lifecycle, group quarantine and crash recovery? |
+| **Sharing economics** · complete P3.1b baseline and G3b-S | 2–4 | Does sharing beat isolated views in the full W2 100/1,000-view lifecycle, including idle costs, retention and cold recovery? |
+| **First factorized maintenance** · P3.7 selected-rule contract/diagnostics and bounded P3.8 slice | 2–4 | Does one named eligible join-aggregate shape reduce work while preserving deletion, NULL/multiplicity, eligibility, EXPLAIN and exact recovery contracts? |
+| **Factorization economics** · complete selected P3.7/P3.8 and G3b-F | 2–4 | Does the benefit survive the full measured lifetime at equal guarantees? Keep first-order execution where it wins. |
+| **Exact intermediate cuts** · bounded P3.3 slice after its listed prerequisites | 2–4 | Can shared history reconstruct nonlinear results between disjoint checkpoints, including changes that cancel by the next published cut, across restart? |
+| **Bounded retained history** · complete P3.3 | 2–4 | Can we afford and protect arbitrary-cut history through compaction, GC, pins, expiry and recovery? If not, retain separate state or a common cadence. |
+| **Safe consumer isolation** · P3.2b after P3.3 | 2–4 | Can one consumer move at an exact protected cut with peak coexistence reserved and stale cutover rejected? |
+| **Independent maintenance** · P3.1b consumer extension, P3.9 schedules and full G3b-I | 2–4 | Can a fast view advance while a slow view retains bounded history, including heterogeneous W2 and W14, without unnecessary coupling? |
+| **Measured I/O pipelining** · P3.9 pipeline portion / G3b-P | 2–4 | If serialized I/O is limiting freshness, does depth-one pipelining meet the exact abort/drain and peak-state contract? |
 
-- **Reads between published versions** (P3.3 within G3b-I). Build on the P3.1b sharing baseline. Recover exact intermediate results across disjoint checkpoints, compaction and restart. Include a change that cancels out by the next publication. Can the workload afford the measured history and recovery costs? If it cannot, retain separate state or a common cadence. Keep arbitrary cuts internal until full G3b-I qualification.
-- **Independent maintenance** (P3.2b, P3.1b consumer extension and P3.9 schedules). Show a fast view advancing while a slow one falls behind, then isolate the slow one without losing protected history. Reject stale cutover. Review full G3b-I on top of qualified G3b-S, including heterogeneous W2 and W14. When do independent schedules justify the retention and isolation cost?
+Use the [long-term storage objective](requirements.md#long-term-storage-objective-p1), existing workload records and budgets. No new sample or cloud spend follows from a proposal. Storage changes need evidence and normal independent review; don't require a baseline failure or preselect a replacement. A negative result can complete a bounded comparison only when its authorized scope and acceptance allow that outcome; it leaves the capability unqualified. Keep arbitrary cuts internal until full G3b-I qualification, and keep independent maintenance behind qualified G3b-S plus P3.3, P3.2b and the remaining consumer/schedule prerequisites. Independent delivery cursor positions alone need only P3.4.
 
 | Capability | Prerequisites and work IDs | Qualification boundary |
 | --- | --- | --- |
@@ -263,16 +282,20 @@ For the selected G3a/G3b work items, use the [production-informed qualification 
 
 G4 requires G3a and only the G3b capabilities the distributed profile actually uses. Mechanisms deferred from earlier gates arrive here, each gated by the `G4.0` probe: reader leases with the grace-window GC protocol, out-of-root heartbeats, the preferred-committer hint, and the optional Embedded OpenRaft and fast-WAL profiles.
 
-**Distributed readiness** (G4.0) is a decision before committing to a distributed profile. After G2, test reader pauses during deletion and measure latency and root contention. Decide whether to proceed with that profile, narrow it or revisit coordination under the stop rule below. The probe alone qualifies no serving or distribution claim.
+Start with the readiness probe, then evaluate the common foundation before committing to either scaling path. Choose serving or maintenance first according to the limiting workload; reuse the same exchange and authoritative publication for the other. The ranges become less reliable this far out; narrow or regroup at authorization.
 
-Choose the first scaling milestone from the limiting workload. Include the shared exchange and fenced publication work (P4.1–P4.2) in whichever outcome needs it first. Reuse that path for the other outcome.
+| Milestone and scope | Rough active days | Review question |
+| --- | ---: | --- |
+| **Distributed readiness** · G4.0 (after G2) | 2–4 | Do real separate-reader/GC, pause/clock, latency and root contention evidence and the extended model justify the selected coordination profile? The probe alone qualifies no serving or distribution claim. |
+| **Multi-process execution** · P4.1 | 2–4 | Does the same engine execute across two processes with exact oracle parity, bounded exchange, attempt isolation and progress under message faults? |
+| **Fenced partition ownership** · P4.2 after G4.0/P4.1 | 2–4 | Does partitioned publication retain exact coverage when an owner or preferred committer fails and stale actors return? Is the root protocol still the right foundation? |
+| **Independent serving** · P4.3 | 3–6 | With P3.4 and protected reader leases, does independent read capacity improve without starving maintenance on W10? Imports/joins across independent result groups additionally require G3b-I. |
+| **Distributed maintenance** · P4.4 | 3–6 | Can partitions move and recover from cold state under load while rejecting stale owners? Is recovery economical? Can follow P4.2 before serving pools. |
+| **Cloud profile readiness** · P4.5 after its prerequisites | 2–5 | Do real provider faults and security/tenant quotas preserve the contract? Select only justified optional coordination or WAL mechanisms. |
+| **Integrated scaling** · P4.6 after P4.1–P4.5 | 3–5 | Does verified beyond-RAM, skew and multi-worker scale/fault evidence show useful throughput and lifecycle cost gains? If not, reconsider the profile before fleet operation. |
+| **Elastic operation** · P4.7 and full G4 | 4–7 | Can eligible pools or the fleet drain, suspend and reactivate after local-state loss, with exact obligations and fencing under competing activations? Reconcile full G4. |
 
-- **Independent serving** (P4.3). With P3.4 in place, add readers under write load. Show safe lease expiry under pauses and deletion. Does read capacity improve without starving maintenance on W10? Imports and joins across independent result groups still require G3b-I.
-- **Distributed maintenance** (P4.4). Reassign partitions under load, lose a worker and restore from cold state. Show exact publication and rejection of the returning stale owner. Can we move computation safely at an acceptable recovery cost? This work can follow P4.2 before serving pools.
-
-Plan for the second scaling milestone to bring both paths together. Include provider and security qualification (P4.5) after its prerequisites, including serving, and the scale and fault tests (P4.6) after P4.1–P4.5. Review useful throughput, interference and total cost as workers increase. If the workload still fits one node better, the maintainer can defer fleet operation.
-
-**Elastic operation** (P4.7 and full G4). Drain eligible pools or the fleet, race activators after local-state loss and fence late work. Does the distributed preview meet its capacity, recovery and idle-cost objectives? Bring all G4 evidence to this review. P4.7 can proceed independently of P4.6 under its own prerequisites and authorization.
+Full G4 still requires G3a, G4.0, P4.1–P4.7 and every selected capability; intermediate reviews do not establish a distributed preview. P4.1 can proceed after its own prerequisites under separate authorization, and P4.7 does not depend on P4.6 for implementation. If a future milestone proves too broad, review the earliest meaningful scoped result before investing further, preserving all applicable safety and full gate obligations.
 
 | Work ID | Deliverable | Dependencies | Acceptance |
 | --- | --- | --- | --- |
@@ -289,7 +312,25 @@ Plan for the second scaling milestone to bring both paths together. Include prov
 
 ## 9. G5: independently gated advanced capabilities
 
-Choose a milestone around one capability that changes what users can do, such as keeping a Top-K result correct when a leading row is deleted. Use its promotion evidence to decide whether to widen that subset. For the committed recursive SQL track, consider snapshot evaluation (P5.5b) next. Review durable maintenance, optimized maintenance, full semantic coverage and distributed execution separately as their prerequisites permit.
+Choose a milestone around one capability that changes what users can do, such as keeping a Top-K result correct when a leading row is deleted. Use its promotion evidence to decide whether to widen that subset. For the committed recursive SQL track, consider snapshot evaluation (P5.5b) next, then durable recursive views, optimized maintenance and the separate conformance claims as prerequisites and evidence permit. Distributed recursion needs G4 and its selected recursive prerequisites. Do not pre-authorize the entire track.
+
+These are coarse planning ranges for capability families, not fixed-size commissions. Select a smaller meaningful slice at authorization where a family is broad.
+
+| Candidate milestone / family | Rough active days |
+| --- | ---: |
+| Additional SQL operators and types (P5.1; select a coherent subset first) | 4–8 for family; 2–4 for first subset |
+| Broader factorization (P5.2; one selected strategy first) | 4–8 for family; 2–4 for first strategy |
+| Top-K, ranking and windows (P5.3) | 3–6 for family |
+| Temporal computation (P5.4) | 3–6 |
+| Recursive snapshot evaluation (P5.5b) | 3–5 |
+| Durable recursive views (P5.5c) | 4–8 |
+| Optimized recursive IVM (P5.5d) | 5–10 for the selected family |
+| Full recursive SQL conformance (P5.5e; snapshot and maintained separately) | 3–6 each |
+| Distributed recursive execution (P5.5f; placement first, broader execution on evidence) | 6–12 for family |
+| Monetary cost advisor and adaptive optimization (P5.6; read-only advice before activation) | 5–10 for family |
+| Optional client/connector milestones: Flight SQL (P2.9), Kafka source (P3.5), Kafka outbox (P3.6) | 3–6, 3–6, 2–4 respectively |
+
+For broad families, a first bounded implementation plus its applicable exact evidence can inform the next commission before the remaining qualification campaign. These scopes do not change the promotion requirements below or the separate qualification rules for P2.9/P3.5/P3.6.
 
 | Work ID | Capability | Prerequisites | Promotion evidence |
 | --- | --- | --- | --- |
@@ -313,10 +354,15 @@ Kubernetes is the sole supported production deployment platform ([ADR 0016](../a
 
 **G6-S** qualifies the single-node Object-Native product after G3a and its selected capabilities. **G6-D** qualifies a distributed product after G4 and its selected capabilities. Both apply the same P6.1–P6.6 assurance obligations to the exact release candidate; no automatic inheritance from a preview or another profile. A single owner does not promise uninterrupted service during owner loss. Freeze its availability and recovery envelope before comparing economics.
 
-Review each selected profile in two milestones.
+Review each selected profile in three proposed milestones; adapt their scope at authorization, especially for the distributed profile.
 
-- **Operational readiness** (P6.1–P6.3). Demonstrate restore into an empty environment, diagnosis of a stalled workload, upgrade rollback and wake from eligible suspension. Verify stale actors and tokens cannot regain access. Does this profile meet the named workloads’ operational needs well enough to justify full qualification? If a workload needs distributed availability, move that workload to the G6-D path without weakening G6-S.
-- **Production qualification** (P6.4–P6.6). Revalidate P6.1–P6.3 on the exact candidate. Review the independent qualification bundle, including the soak and partner economics, then the applicable shadow migrations, rollback rehearsals and support record. Does the candidate meet the entire profile gate below? Release requires a separate human decision.
+| Milestone | Single-node rough active days | Distributed rough active days | Review question |
+| --- | ---: | ---: | --- |
+| **Operational readiness** · P6.1–P6.3 | 3–6 | 4–8 | Can we restore into an empty environment, diagnose stalled work, roll back an upgrade and wake from eligible suspension within the named workload's limits? Verify stale actors and tokens cannot regain access. |
+| **Candidate qualification** · P6.4 | 3–6 | 4–8 | Does the exact candidate satisfy applicable safety, resource, security, soak and partner-economic requirements before investment in migration? |
+| **Migration and release readiness** · P6.5–P6.6 and full selected G6 gate | 2–4 | 2–4 | Do the applicable shadow migrations, rollback rehearsals and support record qualify the exact release candidate? Revalidate affected prior evidence. Release requires a separate human decision. |
+
+The mandatory 72-hour mixed-load soak is continuous elapsed test time; it may overlap other authorized verification but cannot be shortened to meet a size estimate. Real partner workloads, providers and migration windows can extend elapsed delivery substantially. If a workload needs distributed availability, move that workload to the G6-D path without weakening G6-S.
 
 | Work ID | Deliverable | Dependencies | Acceptance |
 | --- | --- | --- | --- |
