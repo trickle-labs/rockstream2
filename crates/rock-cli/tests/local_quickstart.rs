@@ -381,10 +381,7 @@ async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String 
 
 async fn progress_upper(client: &tokio_postgres::Client) -> (i64, i64, i64) {
     let row = client
-        .query_one(
-            "SELECT * FROM rockstream_progress()",
-            &[],
-        )
+        .query_one("SELECT * FROM rockstream_progress()", &[])
         .await
         .expect("query durable publication progress");
     (row.get(0), row.get(1), row.get(2))
