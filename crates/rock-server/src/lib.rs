@@ -94,6 +94,15 @@ pub struct PgWireServer<'plan, A> {
     startup: Arc<A>,
     pin_release_rx: Mutex<mpsc::Receiver<PendingPinRelease>>,
     operation_rx: Mutex<mpsc::Receiver<PendingOperation>>,
+    #[cfg(test)]
+    publication_gate: Option<Arc<TestPublicationGate>>,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestPublicationGate {
+    accepted: Notify,
+    resume: Notify,
 }
 
 struct ServerState<'plan> {
@@ -230,6 +239,8 @@ where
             startup: Arc::new(startup),
             pin_release_rx: Mutex::new(pin_release_rx),
             operation_rx: Mutex::new(operation_rx),
+            #[cfg(test)]
+            publication_gate: None,
         })
     }
 
@@ -256,11 +267,15 @@ where
         let mut pending_operations: FuturesUnordered<
             Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'plan>>,
         > = FuturesUnordered::new();
+        #[cfg(test)]
+        let publication_gate = self.publication_gate.clone();
         loop {
             tokio::select! {
                 request = operation_rx.recv() => {
                     if let Some(request) = request {
                         let state = self.state.clone();
+                        #[cfg(test)]
+                        let publication_gate = publication_gate.clone();
                         pending_operations.push(Box::pin(async move {
                             match request {
                                 PendingOperation::Wait(request) => {
@@ -280,6 +295,32 @@ where
                                     };
                                     let _ = request.response.send(result);
                                     if let Some(token) = accepted_token {
+                                        #[cfg(test)]
+                                        match publication_gate {
+                                            Some(gate) => {
+                                                drop(runtime);
+                                                gate.accepted.notify_one();
+                                                gate.resume.notified().await;
+                                                let mut runtime = state.runtime.lock().await;
+                                                let _ = runtime
+                                                    .wait_for_view_publication(
+                                                        state.config.group_id,
+                                                        state.config.view_id,
+                                                        token,
+                                                    )
+                                                    .await;
+                                            }
+                                            None => {
+                                                let _ = runtime
+                                                    .wait_for_view_publication(
+                                                        state.config.group_id,
+                                                        state.config.view_id,
+                                                        token,
+                                                    )
+                                                    .await;
+                                            }
+                                        }
+                                        #[cfg(not(test))]
                                         let _ = runtime
                                             .wait_for_view_publication(
                                                 state.config.group_id,
@@ -3777,58 +3818,9 @@ mod tests {
     #[tokio::test]
     async fn postgres_select_waits_for_the_session_write_token() {
         let (schemas, plan) = schemas_and_plan();
-        let (server, listener) = start_server(&schemas, &plan).await;
-        {
-            let mut runtime = server.state.runtime.lock().await;
-            let fence = runtime.fence();
-            let AcceptResult::Accepted(_) = runtime
-                .accept(InputTransaction {
-                    identity: InputIdentity {
-                        client: ClientId(44),
-                        generation: ClientGeneration(1),
-                        sequence: Sequence(1),
-                    },
-                    fence,
-                    schemas: schemas.to_vec(),
-                    changes: vec![
-                        PkChange::new(
-                            PrimaryKey::new(
-                                RelationId(1),
-                                row(&schemas[0].key, vec![Value::BigInt(2)]),
-                            ),
-                            None,
-                            Some(row(
-                                &schemas[0].image,
-                                vec![
-                                    Value::BigInt(2),
-                                    Value::Text("south".to_owned()),
-                                    Value::Null,
-                                ],
-                            )),
-                        ),
-                        PkChange::new(
-                            PrimaryKey::new(
-                                RelationId(2),
-                                row(&schemas[1].key, vec![Value::BigInt(12)]),
-                            ),
-                            None,
-                            Some(row(
-                                &schemas[1].image,
-                                vec![Value::BigInt(12), Value::BigInt(2)],
-                            )),
-                        ),
-                    ],
-                })
-                .await
-                .unwrap()
-            else {
-                panic!("read-your-writes input was rejected")
-            };
-            assert_eq!(runtime.status().accepted_upper, rock_core::Epoch(2));
-            assert_eq!(runtime.status().computed_upper, rock_core::Epoch(2));
-            assert_eq!(runtime.status().published_upper, rock_core::Epoch(1));
-        }
-
+        let (mut server, listener) = start_server(&schemas, &plan).await;
+        let gate = Arc::new(TestPublicationGate::default());
+        server.publication_gate = Some(gate.clone());
         let address = listener.local_addr().unwrap();
         let transcript = async {
             let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
@@ -3836,21 +3828,36 @@ mod tests {
                 .unwrap();
             tokio::spawn(async move { connection.await.unwrap() });
             client
-                .simple_query("SET rockstream.read_policy = 'read_your_writes'")
+                .simple_query(
+                    "SET rockstream.read_policy = 'read_your_writes'; SET rockstream.sequence = 1; BEGIN",
+                )
                 .await
                 .unwrap();
+            client
+                .simple_query("INSERT INTO customers (customer_id, region) VALUES (2, 'south')")
+                .await
+                .unwrap();
+            client
+                .simple_query("INSERT INTO orders (order_id, customer_id) VALUES (12, 2)")
+                .await
+                .unwrap();
+            client.simple_query("COMMIT").await.unwrap();
+            tokio::time::timeout(Duration::from_secs(2), gate.accepted.notified())
+                .await
+                .expect("commit was durably accepted before the held publication");
+
             let status = client
                 .prepare_typed("SELECT rockstream_write_status($1)", &[PgType::INT8])
                 .await
                 .unwrap();
-            assert!(
-                client
-                    .query_one(&status, &[&1i64])
-                    .await
-                    .unwrap()
-                    .get::<_, String>(0)
-                    .starts_with("accepted:")
-            );
+            let status = client
+                .query_one(&status, &[&1i64])
+                .await
+                .unwrap()
+                .get::<_, String>(0);
+            let token = status
+                .strip_prefix("accepted:")
+                .expect("COMMIT returned a durable accepted receipt");
             let progress = client
                 .query_one("SELECT * FROM rockstream_progress()", &[])
                 .await
@@ -3868,13 +3875,35 @@ mod tests {
                 .query("SELECT * FROM analytics.order_counts", &[])
                 .await
                 .unwrap();
-            let exact = rows
+            let mut exact = rows
                 .iter()
                 .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
-                .collect::<BTreeMap<_, _>>();
+                .collect::<Vec<_>>();
+            exact.sort();
+            let expected = vec![("north".to_owned(), 1), ("south".to_owned(), 2)];
             assert_eq!(
-                exact,
-                BTreeMap::from([("north".to_owned(), 1), ("south".to_owned(), 2)])
+                exact, expected,
+                "read-your-writes returns the exact row bag after pending status is observed"
+            );
+            gate.resume.notify_one();
+            client
+                .simple_query(&format!(
+                    "WAIT FOR PUBLICATION '{token}' IN VIEW analytics.order_counts"
+                ))
+                .await
+                .unwrap();
+            let rows = client
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            let mut exact = rows
+                .iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                .collect::<Vec<_>>();
+            exact.sort();
+            assert_eq!(
+                exact, expected,
+                "published result matches the exact row bag"
             );
             let progress = client
                 .query_one("SELECT * FROM rockstream_progress()", &[])
