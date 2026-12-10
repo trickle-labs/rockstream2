@@ -152,6 +152,39 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(unix)]
+struct ShutdownSignal(tokio::signal::unix::Signal);
+
+#[cfg(unix)]
+impl ShutdownSignal {
+    fn install() -> std::io::Result<Self> {
+        Ok(Self(tokio::signal::unix::signal(
+            tokio::signal::unix::SignalKind::terminate(),
+        )?))
+    }
+
+    async fn wait(&mut self) -> std::io::Result<()> {
+        tokio::select! {
+            signal = tokio::signal::ctrl_c() => signal,
+            _ = self.0.recv() => Ok(()),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct ShutdownSignal;
+
+#[cfg(not(unix))]
+impl ShutdownSignal {
+    fn install() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn wait(&mut self) -> std::io::Result<()> {
+        tokio::signal::ctrl_c().await
+    }
+}
+
 async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
     fs::create_dir_all(&config.data_dir)?;
     let _owner_lock = acquire_local_owner_lock(&config.data_dir)?;
@@ -265,6 +298,7 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
     )
     .await
     .map_err(|error| std::io::Error::other(format!("start local pgwire server: {error:?}")))?;
+    let mut shutdown_signal = ShutdownSignal::install()?;
     println!(
         "READY address={address} tokio_worker_threads={} tokio_max_blocking_threads={} max_connections={} max_statement_bytes={} max_transaction_changes={} max_transaction_bytes={} max_result_rows={} max_result_bytes={} max_engine_input_rows={} max_engine_state_rows={} max_engine_output_rows={} max_engine_bytes={} max_engine_work={} max_snapshot_bytes={} max_plan_descriptor_bytes={} max_input_segments={} max_attempts={} max_read_pins={} max_quarantine_retained_segments={}",
         TOKIO_WORKER_THREADS,
@@ -289,7 +323,7 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
     );
     tokio::select! {
         result = server.serve(listen) => result.map_err(Into::into),
-        signal = tokio::signal::ctrl_c() => {
+        signal = shutdown_signal.wait() => {
             signal?;
             eprintln!("stopping local server; acknowledged durable input is recovered on restart");
             Ok(())
