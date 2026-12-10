@@ -107,22 +107,15 @@ impl RunningServer {
         let result =
             tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(30)))
                 .await
-                .expect("readiness reader did not panic")
-                .expect("executable did not become ready");
+                .expect("readiness reader did not panic");
         let line = match result {
-            Some(line) => line,
-            None => {
-                let status = self
-                    .child
-                    .as_mut()
-                    .expect("server process exists")
-                    .wait()
-                    .expect("read server process exit status");
-                let diagnostic = self
-                    .stderr
-                    .recv_timeout(Duration::from_secs(1))
-                    .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
-                panic!("executable exited before readiness: {status}; stderr: {diagnostic}");
+            Ok(Some(line)) => line,
+            Ok(None) => self.fail_start("exited before readiness"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.fail_start("did not become ready within 30 seconds")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                self.fail_start("readiness reader disconnected")
             }
         };
         assert!(line.starts_with("READY "), "unexpected readiness: {line}");
@@ -156,6 +149,26 @@ impl RunningServer {
             .find_map(|part| part.strip_prefix("address="))
             .expect("readiness includes bound address")
             .to_owned()
+    }
+
+    fn fail_start(&mut self, reason: &str) -> ! {
+        let mut child = self.child.take().expect("server process exists");
+        let status = match child.try_wait().expect("inspect failed startup process") {
+            Some(status) => status,
+            None => {
+                child.kill().expect("terminate failed startup process");
+                child.wait().expect("reap failed startup process")
+            }
+        };
+        let diagnostic = self
+            .stderr
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
+        assert!(
+            !diagnostic.contains(PASSWORD),
+            "startup diagnostics leaked the fixture password"
+        );
+        panic!("executable {reason}: {status}; stderr: {diagnostic}");
     }
 
     async fn stop(mut self) {
