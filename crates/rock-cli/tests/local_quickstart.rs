@@ -170,6 +170,11 @@ async fn reject_wrong_password(address: &str) {
     let error = connection
         .err()
         .expect("incorrect password must be rejected");
+    assert_eq!(
+        error.as_db_error().map(|db_error| db_error.code().code()),
+        Some("28P01"),
+        "wrong password must produce PostgreSQL's invalid-password response"
+    );
     assert!(
         !error.to_string().contains("incorrect-local-password"),
         "authentication error must not echo the submitted password"
