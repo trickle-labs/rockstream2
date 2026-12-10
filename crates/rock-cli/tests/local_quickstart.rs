@@ -2,9 +2,10 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     path::PathBuf,
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -15,6 +16,7 @@ use tokio_postgres::{
 };
 
 const PASSWORD: &str = "rockstream-local-quickstart-password";
+static NEXT_LOCAL_DATA_ID: AtomicU64 = AtomicU64::new(0);
 
 struct LocalData(PathBuf);
 
@@ -24,8 +26,9 @@ impl LocalData {
             .duration_since(UNIX_EPOCH)
             .expect("system clock is after unix epoch")
             .as_nanos();
+        let sequence = NEXT_LOCAL_DATA_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "rockstream-local-quickstart-{}-{nonce}",
+            "rockstream-local-quickstart-{}-{nonce}-{sequence}",
             std::process::id()
         ));
         fs::create_dir(&path).expect("create isolated durable root");
@@ -42,10 +45,13 @@ impl Drop for LocalData {
 struct RunningServer {
     child: Option<Child>,
     ready: Option<Receiver<Option<String>>>,
+    stderr: Receiver<String>,
 }
 
 impl RunningServer {
     fn start(data: &LocalData) -> Self {
+        let password_file = data.0.join("local-password");
+        fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
         let mut child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
             .args([
                 "--data-dir",
@@ -55,12 +61,35 @@ impl RunningServer {
                 "--max-connections",
                 "4",
             ])
-            .env("ROCKSTREAM_LOCAL_PASSWORD", PASSWORD)
+            .env_remove("ROCKSTREAM_LOCAL_PASSWORD")
+            .env("ROCKSTREAM_LOCAL_PASSWORD_FILE", &password_file)
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("start local Rockstream executable");
         let stdout = child.stdout.take().expect("capture readiness output");
+        let mut stderr_capture = child.stderr.take().expect("capture startup diagnostics");
+        let (stderr_sender, stderr) = mpsc::channel();
+        thread::spawn(move || {
+            let mut captured = Vec::with_capacity(4096);
+            let mut buffer = [0; 512];
+            let mut truncated = false;
+            loop {
+                let read = match stderr_capture.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => read,
+                };
+                let remaining = 4096usize.saturating_sub(captured.len());
+                let keep = read.min(remaining);
+                captured.extend_from_slice(&buffer[..keep]);
+                truncated |= keep < read;
+            }
+            let mut captured = String::from_utf8_lossy(&captured).into_owned();
+            if truncated {
+                captured.push_str("\n<startup diagnostics truncated at 4096 bytes>");
+            }
+            let _ = stderr_sender.send(captured);
+        });
         let (sender, ready) = mpsc::channel();
         thread::spawn(move || {
             let line = BufReader::new(stdout).lines().next().and_then(Result::ok);
@@ -69,16 +98,33 @@ impl RunningServer {
         Self {
             child: Some(child),
             ready: Some(ready),
+            stderr,
         }
     }
 
     async fn address(&mut self) -> String {
         let ready = self.ready.take().expect("readiness checked once");
-        let line = tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(30)))
-            .await
-            .expect("readiness reader did not panic")
-            .expect("executable did not become ready")
-            .expect("executable exited before readiness");
+        let result =
+            tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(30)))
+                .await
+                .expect("readiness reader did not panic")
+                .expect("executable did not become ready");
+        let line = match result {
+            Some(line) => line,
+            None => {
+                let status = self
+                    .child
+                    .as_mut()
+                    .expect("server process exists")
+                    .wait()
+                    .expect("read server process exit status");
+                let diagnostic = self
+                    .stderr
+                    .recv_timeout(Duration::from_secs(1))
+                    .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
+                panic!("executable exited before readiness: {status}; stderr: {diagnostic}");
+            }
+        };
         assert!(line.starts_with("READY "), "unexpected readiness: {line}");
         for expected in [
             "tokio_worker_threads=1",
@@ -492,6 +538,7 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
             "0",
         ])
         .env("ROCKSTREAM_LOCAL_PASSWORD", PASSWORD)
+        .env_remove("ROCKSTREAM_LOCAL_PASSWORD_FILE")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
