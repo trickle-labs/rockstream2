@@ -115,15 +115,15 @@ impl RunningServer {
     async fn stop(mut self) {
         let mut child = self.child.take().expect("server process exists");
         let signal = Command::new("/bin/kill")
-            .args(["-INT", &child.id().to_string()])
+            .args(["-TERM", &child.id().to_string()])
             .status()
-            .expect("send clean-stop signal");
+            .expect("send SIGTERM to the server");
         assert!(signal.success(), "could not signal the local server");
         let status = tokio::task::spawn_blocking(move || child.wait())
             .await
             .expect("wait task did not panic")
             .expect("wait for local server");
-        assert!(status.success(), "server exited unsuccessfully: {status}");
+        assert!(status.success(), "server did not handle SIGTERM: {status}");
     }
 }
 
