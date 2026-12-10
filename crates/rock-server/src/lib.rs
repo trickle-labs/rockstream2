@@ -59,6 +59,8 @@ use tokio::sync::Notify;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STATEMENTS_PER_QUERY: usize = 16;
+const CATALOG_ID_HEX_BYTES: usize = 32;
+const CATALOG_ROW_FRAMING_BYTES: usize = 40;
 static NEXT_READ_PIN: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
@@ -605,6 +607,9 @@ impl QueryParser for QueryHandler<'_> {
         if is_progress_select(&statement.statement)? {
             return Ok(progress_fields(column_format));
         }
+        if is_catalog_select(&statement.statement)? {
+            return Ok(catalog_fields(column_format));
+        }
         Ok(Vec::new())
     }
 }
@@ -856,6 +861,9 @@ impl QueryHandler<'_> {
             }
             Statement::Query(query) if is_progress_select(&Statement::Query(query.clone()))? => {
                 self.select_progress(result_format).await
+            }
+            Statement::Query(query) if is_catalog_select(&Statement::Query(query.clone()))? => {
+                self.select_catalog(client, result_format).await
             }
             Statement::Insert(insert) => self.insert(client, &insert, params).await,
             Statement::Update(update) => self.update(client, &update, params).await,
@@ -1318,6 +1326,107 @@ impl QueryHandler<'_> {
         encoder.encode_field(&status.dropped)?;
         let response =
             QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
+        Ok(Response::Query(response))
+    }
+
+    async fn select_catalog<C>(
+        &self,
+        client: &C,
+        result_format: Option<&pgwire::api::portal::Format>,
+    ) -> PgWireResult<Response>
+    where
+        C: ClientInfo,
+    {
+        if session(client).lock().await.transaction.is_some() {
+            return Err(user_error(
+                "0A000",
+                "catalog reads inside transactions are unsupported",
+            ));
+        }
+        let catalog = self
+            .state
+            .reader
+            .catalog_snapshot()
+            .await
+            .map_err(|_| user_error("58000", "durable catalog read failed"))?;
+        let row_count = catalog
+            .schemas
+            .len()
+            .checked_add(catalog.views.len())
+            .ok_or_else(|| {
+                user_error("54000", "catalog result exceeds the configured row bound")
+            })?;
+        if row_count > self.state.config.max_result_rows {
+            return Err(user_error(
+                "54000",
+                "catalog result exceeds the configured row bound",
+            ));
+        }
+        let result_bytes = catalog
+            .schemas
+            .iter()
+            .try_fold(0usize, |bytes, schema| {
+                bytes
+                    .checked_add(std::mem::size_of::<DataRow>())?
+                    .checked_add(CATALOG_ROW_FRAMING_BYTES)?
+                    .checked_add("schema".len())?
+                    .checked_add(CATALOG_ID_HEX_BYTES)?
+                    .checked_add(schema.name.len())
+            })
+            .and_then(|bytes| {
+                catalog.views.iter().try_fold(bytes, |bytes, view| {
+                    bytes
+                        .checked_add(std::mem::size_of::<DataRow>())?
+                        .checked_add(CATALOG_ROW_FRAMING_BYTES)?
+                        .checked_add("view".len())?
+                        .checked_add(3 * CATALOG_ID_HEX_BYTES)?
+                        .checked_add(view.schema_name.len())?
+                        .checked_add(view.name.len())
+                })
+            })
+            .ok_or_else(|| {
+                user_error("54000", "catalog result exceeds the configured byte bound")
+            })?;
+        if result_bytes > self.state.config.max_result_bytes {
+            return Err(user_error(
+                "54000",
+                "catalog result exceeds the configured byte bound",
+            ));
+        }
+
+        let fields = Arc::new(catalog_fields(result_format));
+        let mut rows = Vec::new();
+        rows.try_reserve_exact(row_count)
+            .map_err(|_| user_error("54000", "catalog result allocation failed"))?;
+        for schema in catalog.schemas {
+            let schema_id = catalog_id(schema.id.0);
+            let mut encoder = DataRowEncoder::new(fields.clone());
+            encoder.encode_field(&"schema")?;
+            encoder.encode_field(&schema.name)?;
+            encoder.encode_field(&Option::<String>::None)?;
+            encoder.encode_field(&schema_id)?;
+            encoder.encode_field(&Option::<String>::None)?;
+            encoder.encode_field(&Option::<String>::None)?;
+            encoder.encode_field(&schema.dropped)?;
+            rows.push(encoder.take_row());
+        }
+        for view in catalog.views {
+            let schema_id = catalog_id(view.schema_id.0);
+            let group_id = catalog_id(view.group_id.0);
+            let view_id = catalog_id(view.view_id.0);
+            let mut encoder = DataRowEncoder::new(fields.clone());
+            encoder.encode_field(&"view")?;
+            encoder.encode_field(&view.schema_name)?;
+            encoder.encode_field(&Some(view.name))?;
+            encoder.encode_field(&schema_id)?;
+            encoder.encode_field(&Some(group_id))?;
+            encoder.encode_field(&Some(view_id))?;
+            encoder.encode_field(&view.dropped)?;
+            rows.push(encoder.take_row());
+        }
+        let mut response =
+            QueryResponse::new(fields, futures_util::stream::iter(rows.into_iter().map(Ok)));
+        response.set_command_tag("SELECT");
         Ok(Response::Query(response))
     }
 
@@ -2312,6 +2421,14 @@ fn is_view_select(statement: &Statement, config: &PgWireConfig) -> PgWireResult<
 }
 
 fn is_progress_select(statement: &Statement) -> PgWireResult<bool> {
+    is_table_function_select(statement, "rockstream_progress")
+}
+
+fn is_catalog_select(statement: &Statement) -> PgWireResult<bool> {
+    is_table_function_select(statement, "rockstream_catalog")
+}
+
+fn is_table_function_select(statement: &Statement, function_name: &str) -> PgWireResult<bool> {
     let Statement::Query(query) = statement else {
         return Ok(false);
     };
@@ -2329,7 +2446,7 @@ fn is_progress_select(statement: &Statement) -> PgWireResult<bool> {
     let Some(name) = plain_table_function_name(&select.from[0].relation) else {
         return Ok(false);
     };
-    Ok(object_name_matches(name, "rockstream_progress"))
+    Ok(object_name_matches(name, function_name))
 }
 
 fn plain_table_name(relation: &TableFactor) -> Option<&ObjectName> {
@@ -2487,6 +2604,40 @@ fn progress_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInf
         )
     })
     .collect()
+}
+
+fn catalog_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInfo> {
+    [
+        ("object_type", Type::TEXT),
+        ("schema_name", Type::TEXT),
+        ("object_name", Type::TEXT),
+        ("schema_id", Type::TEXT),
+        ("publication_group_id", Type::TEXT),
+        ("view_id", Type::TEXT),
+        ("dropped", Type::BOOL),
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(index, (name, datatype))| {
+        FieldInfo::new(
+            name.to_owned(),
+            None,
+            None,
+            datatype,
+            format.map_or(FieldFormat::Text, |format| format.format_for(index)),
+        )
+    })
+    .collect()
+}
+
+fn catalog_id(bytes: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut encoded = String::with_capacity(32);
+    for byte in bytes {
+        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    encoded
 }
 
 fn schema_fields(
@@ -3206,6 +3357,209 @@ mod tests {
         assert!(!is_progress_select(&view).unwrap());
         assert!(is_progress_select(&progress).unwrap());
         assert!(!is_view_select(&progress, &config).unwrap());
+    }
+
+    #[test]
+    fn catalog_table_function_is_strict_and_does_not_shadow_a_view() {
+        let (schemas, _) = schemas_and_plan();
+        let mut config = config(&schemas);
+        config.view_name = "rockstream_catalog".to_owned();
+        let view = Parser::parse_sql(
+            &PostgreSqlDialect {},
+            "SELECT * FROM analytics.rockstream_catalog",
+        )
+        .unwrap()
+        .remove(0);
+        let catalog =
+            Parser::parse_sql(&PostgreSqlDialect {}, "SELECT * FROM rockstream_catalog()")
+                .unwrap()
+                .remove(0);
+        assert!(is_view_select(&view, &config).unwrap());
+        assert!(!is_catalog_select(&view).unwrap());
+        assert!(is_catalog_select(&catalog).unwrap());
+        assert!(!is_view_select(&catalog, &config).unwrap());
+
+        for sql in [
+            "SELECT * FROM rockstream_catalog(1)",
+            "SELECT * FROM rockstream_catalog() AS catalog",
+            "SELECT * FROM public.rockstream_catalog()",
+            "SELECT * FROM rockstream_catalog() WHERE dropped = false",
+            "SELECT * FROM rockstream_catalog() JOIN analytics.order_counts ON true",
+        ] {
+            let statement = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+                .unwrap()
+                .remove(0);
+            assert!(!is_catalog_select(&statement).unwrap(), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_catalog_function_reports_durable_names_ids_and_tombstones() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        {
+            let mut runtime = server.state.runtime.lock().await;
+            runtime
+                .create_catalog_schema(SchemaId([7; 16]), "retired")
+                .await
+                .unwrap();
+            runtime
+                .drop_catalog_schema(SchemaId([7; 16]))
+                .await
+                .unwrap();
+        }
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+
+            let rows = client
+                .query("SELECT * FROM rockstream_catalog()", &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                rows[0]
+                    .columns()
+                    .iter()
+                    .map(|column| column.name())
+                    .collect::<Vec<_>>(),
+                [
+                    "object_type",
+                    "schema_name",
+                    "object_name",
+                    "schema_id",
+                    "publication_group_id",
+                    "view_id",
+                    "dropped",
+                ]
+            );
+            let mut actual = rows
+                .iter()
+                .map(|row| {
+                    (
+                        row.get::<_, String>(0),
+                        row.get::<_, String>(1),
+                        row.get::<_, Option<String>>(2),
+                        row.get::<_, String>(3),
+                        row.get::<_, Option<String>>(4),
+                        row.get::<_, Option<String>>(5),
+                        row.get::<_, bool>(6),
+                    )
+                })
+                .collect::<Vec<_>>();
+            actual.sort();
+            let schema_id = catalog_id([6; 16]);
+            let group_id = catalog_id(scope().stream);
+            let mut expected = vec![
+                (
+                    "schema".to_owned(),
+                    "analytics".to_owned(),
+                    None,
+                    schema_id.clone(),
+                    None,
+                    None,
+                    false,
+                ),
+                (
+                    "schema".to_owned(),
+                    "retired".to_owned(),
+                    None,
+                    catalog_id([7; 16]),
+                    None,
+                    None,
+                    true,
+                ),
+                (
+                    "view".to_owned(),
+                    "analytics".to_owned(),
+                    Some("order_counts".to_owned()),
+                    schema_id,
+                    Some(group_id.clone()),
+                    Some(group_id),
+                    false,
+                ),
+            ];
+            expected.sort();
+            assert_eq!(actual, expected);
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_catalog_function_rejects_transactional_reads() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+
+            for begin in ["BEGIN", "BEGIN READ ONLY"] {
+                client.simple_query(begin).await.unwrap();
+                let error = client
+                    .simple_query("SELECT * FROM rockstream_catalog()")
+                    .await
+                    .unwrap_err();
+                let error = error
+                    .as_db_error()
+                    .expect("transactional catalog reads are PostgreSQL errors");
+                assert_eq!(error.code().code(), "0A000");
+                assert!(
+                    error
+                        .message()
+                        .contains("inside transactions are unsupported")
+                );
+                client.simple_query("ROLLBACK").await.unwrap();
+            }
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_catalog_function_fails_when_result_exceeds_limits() {
+        let (schemas, plan) = schemas_and_plan();
+        for (max_result_rows, max_result_bytes) in [(1, 64 * 1024), (128, 1)] {
+            let (mut server, listener) = start_server(&schemas, &plan).await;
+            Arc::get_mut(&mut server.state)
+                .unwrap()
+                .config
+                .max_result_rows = max_result_rows;
+            Arc::get_mut(&mut server.state)
+                .unwrap()
+                .config
+                .max_result_bytes = max_result_bytes;
+            let address = listener.local_addr().unwrap();
+            let transcript = async {
+                let (client, connection) =
+                    tokio_postgres::connect(&connection_config(address), NoTls)
+                        .await
+                        .unwrap();
+                tokio::spawn(async move { connection.await.unwrap() });
+                let error = client
+                    .query("SELECT * FROM rockstream_catalog()", &[])
+                    .await
+                    .unwrap_err();
+                let error = error
+                    .as_db_error()
+                    .expect("catalog bounds are PostgreSQL errors");
+                assert_eq!(error.code().code(), "54000");
+                assert!(error.message().contains("catalog result exceeds"));
+            };
+            tokio::select! {
+                result = transcript => result,
+                result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+            }
+        }
     }
 
     #[tokio::test]

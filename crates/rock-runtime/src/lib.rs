@@ -2387,6 +2387,17 @@ pub struct DurableViewReader {
 }
 
 impl DurableViewReader {
+    /// Read the bounded durable catalog without taking the mutation runtime lock.
+    pub async fn catalog_snapshot(&self) -> Result<rock_meta::CatalogSnapshot, RuntimeError> {
+        Ok(DurableAdmission::read_catalog(
+            self.store.clone(),
+            self.root_path.clone(),
+            self.scope,
+            self.durable_limits,
+        )
+        .await?)
+    }
+
     /// Select the latest published result from one inline durable-root read.
     pub async fn pin_latest(&self) -> Result<PinnedResult, RuntimeError> {
         self.pin(None).await
