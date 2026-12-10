@@ -156,28 +156,32 @@ async fn connect(address: &str) -> (tokio_postgres::Client, tokio::task::JoinHan
     (client, connection)
 }
 
-async fn reject_wrong_password(address: &str) {
+async fn reject_unauthorized_credentials(address: &str, user: &str, password: &str) {
     let port = address
         .strip_prefix("127.0.0.1:")
         .expect("local readiness address is loopback");
     let connection = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port={port} user=rockstream_local password=incorrect-local-password dbname=rockstream sslmode=disable"
+            "host=127.0.0.1 port={port} user={user} password={password} dbname=rockstream sslmode=disable"
         ),
         NoTls,
     )
     .await;
     let error = connection
         .err()
-        .expect("incorrect password must be rejected");
+        .expect("unauthorized credentials must be rejected");
     assert_eq!(
         error.as_db_error().map(|db_error| db_error.code().code()),
         Some("28P01"),
-        "wrong password must produce PostgreSQL's invalid-password response"
+        "unauthorized credentials must produce PostgreSQL's invalid-password response"
     );
     assert!(
-        !error.to_string().contains("incorrect-local-password"),
+        !error.to_string().contains(password),
         "authentication error must not echo the submitted password"
+    );
+    assert!(
+        !format!("{error:?}").contains(password),
+        "authentication error debug output must not echo the submitted password"
     );
 }
 
@@ -494,7 +498,8 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
         .expect("attempt concurrent local owner");
     assert!(!contention.status.success());
     assert!(String::from_utf8_lossy(&contention.stderr).contains("another local owner"));
-    reject_wrong_password(&address).await;
+    reject_unauthorized_credentials(&address, "rockstream_local", "incorrect-local-password").await;
+    reject_unauthorized_credentials(&address, "other", PASSWORD).await;
 
     let history = w1g_transactions();
     let mut customers = BTreeMap::new();
