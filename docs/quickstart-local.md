@@ -6,13 +6,24 @@ The supported envelope is one process on one machine, loopback clients, the `cus
 
 ## Start
 
-Use a clean local directory and a password of at least 12 bytes:
+Use a clean local directory and configure exactly one password source. The environment-value source is convenient for the native quickstart:
 
 ```sh
 export ROCKSTREAM_LOCAL_PASSWORD='local-development-password'
 export PGPASSWORD="$ROCKSTREAM_LOCAL_PASSWORD"
 cargo run -p rock-cli -- --data-dir ./rockstream-data --port 55432
 ```
+
+For a mounted secret file, unset `ROCKSTREAM_LOCAL_PASSWORD` and set `ROCKSTREAM_LOCAL_PASSWORD_FILE` to the file path instead:
+
+```sh
+unset ROCKSTREAM_LOCAL_PASSWORD
+export ROCKSTREAM_LOCAL_PASSWORD_FILE=/run/secrets/rockstream-local-password
+unset PGPASSWORD
+cargo run -p rock-cli -- --data-dir ./rockstream-data --port 55432
+```
+
+The referenced regular file is read once at startup. Its contents are used verbatim and must be 12–1024 UTF-8 bytes without NUL; do not add a trailing newline. With the file source, `psql` prompts for the password unless a separate protected `PGPASSFILE` is configured.
 
 The server listens on `127.0.0.1` only. This initial resource profile fixes Tokio at 1 worker thread and at most 1 blocking thread. It admits at most 4 concurrent pgwire connections; `--max-connections` may lower that to 1–4. The Tokio settings are held to the low-concurrency baseline used to compare the local runtime against #483's measured profiles. This is an explicit candidate configuration, not a P2.5 resource qualification; #483's prior higher-thread reserve failures remain open.
 

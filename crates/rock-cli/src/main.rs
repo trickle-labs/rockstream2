@@ -21,9 +21,10 @@ use rock_sql::{Relation, bind_join};
 use std::{
     env,
     error::Error,
+    ffi::OsString,
     fmt,
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path as FsPath, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -33,6 +34,7 @@ use tokio::{net::TcpListener, runtime::Builder};
 
 const PRINCIPAL: &str = "rockstream_local";
 const PASSWORD_ENV: &str = "ROCKSTREAM_LOCAL_PASSWORD";
+const PASSWORD_FILE_ENV: &str = "ROCKSTREAM_LOCAL_PASSWORD_FILE";
 const LOCAL_CLIENT_GENERATION: ClientGeneration = ClientGeneration(1);
 const CUSTOMER_RELATION: RelationId = RelationId(1);
 const ORDER_RELATION: RelationId = RelationId(2);
@@ -101,7 +103,7 @@ fn print_help() {
     println!(
         "Rockstream local W1-G profile\n\
          Usage: rockstream [--data-dir PATH] [--port PORT] [--max-connections N]\n\
-         Requires {PASSWORD_ENV}; listens on 127.0.0.1 only.\n\
+         Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
          Defaults: data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
          Bounds: connections 1..={MAX_CONNECTIONS}."
@@ -120,17 +122,14 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let password = match env::var(PASSWORD_ENV) {
-        Ok(value) if (12..=1024).contains(&value.len()) => value.into_bytes(),
-        Ok(_) => {
-            eprintln!("{PASSWORD_ENV} must contain 12..=1024 bytes");
-            return ExitCode::from(2);
-        }
-        Err(_) => {
-            eprintln!("{PASSWORD_ENV} must be set");
-            return ExitCode::from(2);
-        }
-    };
+    let password =
+        match load_local_password(env::var_os(PASSWORD_ENV), env::var_os(PASSWORD_FILE_ENV)) {
+            Ok(password) => password,
+            Err(error) => {
+                eprintln!("configuration error: {error}");
+                return ExitCode::from(2);
+            }
+        };
 
     match Builder::new_multi_thread()
         .worker_threads(TOKIO_WORKER_THREADS)
@@ -150,6 +149,43 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn load_local_password(
+    password: Option<OsString>,
+    password_file: Option<OsString>,
+) -> Result<Vec<u8>, &'static str> {
+    let password = match (password, password_file) {
+        (Some(_), Some(_)) => return Err("configure only one local password source"),
+        (None, None) => return Err("configure a local password source"),
+        (Some(password), None) => password
+            .into_string()
+            .map_err(|_| "local password must be UTF-8")?
+            .into_bytes(),
+        (None, Some(path)) => {
+            let path = PathBuf::from(path);
+            let metadata = fs::metadata(&path).map_err(|_| "local password file is unavailable")?;
+            if !metadata.is_file() || metadata.len() > 1024 {
+                return Err("local password file must be a regular file of at most 1024 bytes");
+            }
+            let capacity =
+                usize::try_from(metadata.len()).map_err(|_| "local password file is too large")?;
+            let mut password = Vec::with_capacity(capacity);
+            File::open(&path)
+                .map_err(|_| "local password file is unavailable")?
+                .take(1025)
+                .read_to_end(&mut password)
+                .map_err(|_| "local password file is unavailable")?;
+            password
+        }
+    };
+    if !(12..=1024).contains(&password.len()) {
+        return Err("local password must contain 12..=1024 bytes");
+    }
+    if std::str::from_utf8(&password).is_err() || password.contains(&0) {
+        return Err("local password must be UTF-8 without NUL bytes");
+    }
+    Ok(password)
 }
 
 #[cfg(unix)]
@@ -824,5 +860,67 @@ mod tests {
         assert!(!separate.contains(secret));
         assert_eq!(inline, "option requires a value");
         assert_eq!(separate, "unknown option");
+    }
+
+    #[test]
+    fn local_password_file_reference_is_exclusive_and_bounded() {
+        let secret = "local-password-must-not-appear";
+        assert_eq!(
+            load_local_password(Some(secret.into()), None).unwrap(),
+            secret.as_bytes()
+        );
+        assert_eq!(
+            load_local_password(Some(secret.into()), Some("unused".into())),
+            Err("configure only one local password source")
+        );
+        assert_eq!(
+            load_local_password(None, None),
+            Err("configure a local password source")
+        );
+
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("rockstream-password-file-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("password");
+        fs::write(&path, secret.as_bytes()).unwrap();
+        assert_eq!(
+            load_local_password(None, Some(path.as_os_str().to_owned())).unwrap(),
+            secret.as_bytes()
+        );
+        fs::write(&path, b"12345678901").unwrap();
+        assert_eq!(
+            load_local_password(None, Some(path.as_os_str().to_owned())),
+            Err("local password must contain 12..=1024 bytes")
+        );
+        fs::write(&path, b"123456789012").unwrap();
+        assert_eq!(
+            load_local_password(None, Some(path.as_os_str().to_owned())).unwrap(),
+            b"123456789012"
+        );
+        let max_password = vec![b'x'; 1024];
+        fs::write(&path, &max_password).unwrap();
+        assert_eq!(
+            load_local_password(None, Some(path.as_os_str().to_owned())).unwrap(),
+            max_password
+        );
+        fs::write(&path, vec![b'x'; 1025]).unwrap();
+        assert_eq!(
+            load_local_password(None, Some(path.as_os_str().to_owned())),
+            Err("local password file must be a regular file of at most 1024 bytes")
+        );
+        fs::write(&path, b"12345678901\xff").unwrap();
+        assert_eq!(
+            load_local_password(None, Some(path.as_os_str().to_owned())),
+            Err("local password must be UTF-8 without NUL bytes")
+        );
+        fs::write(&path, b"12345678901\0").unwrap();
+        assert_eq!(
+            load_local_password(None, Some(path.as_os_str().to_owned())),
+            Err("local password must be UTF-8 without NUL bytes")
+        );
+        fs::remove_dir_all(root).unwrap();
     }
 }
