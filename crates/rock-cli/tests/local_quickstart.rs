@@ -382,7 +382,7 @@ async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String 
 async fn progress_upper(client: &tokio_postgres::Client) -> (i64, i64, i64) {
     let row = client
         .query_one(
-            "SELECT accepted_upper, computed_upper, published_upper FROM rockstream_progress()",
+            "SELECT * FROM rockstream_progress()",
             &[],
         )
         .await
