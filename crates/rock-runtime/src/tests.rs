@@ -4970,6 +4970,45 @@ fn run_p25_child(
     epoch_index: usize,
     address_space_limit_bytes: Option<u64>,
 ) -> std::process::Output {
+    p25_child_command(
+        root,
+        mode,
+        owner_generation,
+        epoch_index,
+        address_space_limit_bytes,
+    )
+    .output()
+    .unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn run_p25_child_with_malloc_arena_limit(
+    root: &FsPath,
+    mode: &str,
+    owner_generation: u64,
+    epoch_index: usize,
+    address_space_limit_bytes: u64,
+) -> std::process::Output {
+    let mut command = p25_child_command(
+        root,
+        mode,
+        owner_generation,
+        epoch_index,
+        Some(address_space_limit_bytes),
+    );
+    // This setting is diagnostic-only; it does not change the product profile.
+    command.env("MALLOC_ARENA_MAX", "1");
+    command.output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+fn p25_child_command(
+    root: &FsPath,
+    mode: &str,
+    owner_generation: u64,
+    epoch_index: usize,
+    address_space_limit_bytes: Option<u64>,
+) -> Command {
     let executable = std::env::current_exe().unwrap();
     let mut command;
     if let Some(limit) = address_space_limit_bytes {
@@ -4989,12 +5028,12 @@ fn run_p25_child(
         .arg("--exact")
         .arg("tests::sigkill_child")
         .arg("--nocapture")
+        .env_remove("MALLOC_ARENA_MAX")
         .env("ROCKSTREAM_ISSUE448_CHILD", mode)
         .env("ROCKSTREAM_ISSUE448_ROOT", root)
         .env("ROCKSTREAM_P25_OWNER", owner_generation.to_string())
-        .env("ROCKSTREAM_P25_EPOCH_INDEX", epoch_index.to_string())
-        .output()
-        .unwrap()
+        .env("ROCKSTREAM_P25_EPOCH_INDEX", epoch_index.to_string());
+    command
 }
 
 #[cfg(target_os = "linux")]
@@ -6119,6 +6158,27 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
     );
     std::fs::remove_dir_all(profile_root).unwrap();
 
+    let arena_root = new_dir("p25-hot-key-arena-one");
+    let arena_child = run_p25_child_with_malloc_arena_limit(
+        &arena_root,
+        "p25-hot-key-fanout",
+        2,
+        0,
+        address_space_limit_bytes,
+    );
+    let arena_profile = if arena_child.status.success() {
+        Some(std::fs::read_to_string(arena_root.join("profile-final")).unwrap())
+    } else {
+        None
+    };
+    eprintln!(
+        "P2.5 malloc-arena diagnostic child: limit=MALLOC_ARENA_MAX:1 RLIMIT_AS_bytes={address_space_limit_bytes} exit_status={:?} exact_w1g_and_negative_control={} profile={:?} stderr={}",
+        arena_child.status,
+        arena_child.status.success(),
+        arena_profile,
+        String::from_utf8_lossy(&arena_child.stderr).trim()
+    );
+
     let root = new_dir("p25-hot-key-constrained");
     let constrained = run_p25_child(
         &root,
@@ -6163,6 +6223,36 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "P2.5 hot-key constrained phase profiles: RLIMIT_AS_bytes={address_space_limit_bytes} seed={constrained_seed_profile} seed_headroom_bytes={} before_fanout={no_work_profile} before_fanout_headroom_bytes={no_work_headroom_bytes} after_no_work={after_no_work_profile} after_no_work_headroom_bytes={after_no_work_headroom_bytes} final_fanout={constrained_profile} final_fanout_headroom_bytes={headroom_bytes} negative_control={negative_profile} negative_control_headroom_bytes={negative_headroom_bytes} negative_control_bytes={negative_control_bytes}",
         address_space_limit_bytes.saturating_sub(constrained_seed_vm_peak_kib * 1024)
     );
+    if let Some(arena_profile) = &arena_profile {
+        let arena_threads = parse_profile_field(arena_profile, "threads");
+        let arena_vm_peak_kib = parse_profile_field(arena_profile, "vm_peak_kib");
+        let arena_vm_size_kib = parse_profile_field(arena_profile, "vm_size_kib");
+        let arena_headroom_bytes =
+            address_space_limit_bytes.saturating_sub(arena_vm_peak_kib * 1024);
+        eprintln!(
+            "P2.5 malloc-arena comparison: same_thread_count={} default_threads={} arena_threads={} default_vm_peak_kib={} arena_vm_peak_kib={} vm_peak_delta_kib={} default_vm_size_kib={} arena_vm_size_kib={} vm_size_delta_kib={} default_rss_anon_kib={} arena_rss_anon_kib={} default_rss_file_kib={} arena_rss_file_kib={} default_pss_kib={} arena_pss_kib={} arena_headroom_bytes={} exact_cuts=true",
+            parse_profile_field(&constrained_profile, "threads") == arena_threads,
+            parse_profile_field(&constrained_profile, "threads"),
+            arena_threads,
+            constrained_vm_peak_kib,
+            arena_vm_peak_kib,
+            constrained_vm_peak_kib.abs_diff(arena_vm_peak_kib),
+            parse_profile_field(&constrained_profile, "vm_size_kib"),
+            arena_vm_size_kib,
+            parse_profile_field(&constrained_profile, "vm_size_kib").abs_diff(arena_vm_size_kib),
+            parse_profile_field(&constrained_profile, "rss_anon_kib"),
+            parse_profile_field(arena_profile, "rss_anon_kib"),
+            parse_profile_field(&constrained_profile, "rss_file_kib"),
+            parse_profile_field(arena_profile, "rss_file_kib"),
+            parse_profile_field(&constrained_profile, "pss_kib"),
+            parse_profile_field(arena_profile, "pss_kib"),
+            arena_headroom_bytes
+        );
+    } else {
+        eprintln!(
+            "P2.5 malloc-arena comparison: inconclusive because the bounded MALLOC_ARENA_MAX=1 child did not complete; no retry"
+        );
+    }
     assert!(
         no_work_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
         "open+seed control consumed its reserve: profile={no_work_profile} limit={address_space_limit_bytes}"
@@ -6220,6 +6310,7 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
     eprintln!(
         "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} open_seed_headroom_bytes={no_work_headroom_bytes} after_no_work_headroom_bytes={after_no_work_headroom_bytes} remaining_headroom_bytes={headroom_bytes} negative_control_bytes={negative_control_bytes} negative_control_headroom_bytes={negative_headroom_bytes} profile={constrained_profile}"
     );
+    std::fs::remove_dir_all(arena_root).unwrap();
     std::fs::remove_dir_all(root).unwrap();
 }
 
