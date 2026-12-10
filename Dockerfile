@@ -12,6 +12,5 @@ COPY --from=build --chown=10001:10001 /src/target/release/rockstream /usr/local/
 USER 10001:10001
 WORKDIR /var/lib/rockstream
 VOLUME ["/var/lib/rockstream"]
-EXPOSE 55432
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/rockstream", "--data-dir", "/var/lib/rockstream", "--port", "55432"]

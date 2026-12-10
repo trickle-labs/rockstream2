@@ -93,20 +93,9 @@ Build the same executable in the repository's pinned Linux toolchain image:
 
 ```sh
 docker build -t rockstream2:dev .
-docker volume create rockstream-data
 ```
 
-On a Linux Docker host, start the local profile with host networking so the image's loopback-only listener remains reachable only from that host:
-
-```sh
-export ROCKSTREAM_LOCAL_PASSWORD='local-development-password'
-docker run --rm --name rockstream2 --network host \
-  --mount source=rockstream-data,target=/var/lib/rockstream \
-  --env ROCKSTREAM_LOCAL_PASSWORD \
-  rockstream2:dev
-```
-
-Use the same `psql` commands above. Stop with `docker stop rockstream2`; the named volume preserves the durable directory for the next run. The image runs as UID/GID 10001 and stores all state under `/var/lib/rockstream`. The process binds to loopback inside its network namespace. Do not publish the container port or expose it through a network Service: this profile uses cleartext password authentication. Docker Desktop on macOS did not make this loopback listener reachable from the host in the local smoke; use the native quickstart there. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.
+The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or Kubernetes Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary quickstart for SQL on this host. Do not publish or expose this cleartext-password local profile to a network. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.
 
 ## Retire and recover the local view
 
