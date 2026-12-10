@@ -457,6 +457,14 @@ async fn w1g_fused_and_separate_count_sum_views_match_oracle_at_every_cut() {
             panic!("W1-G input was rejected")
         };
         let upper = Epoch(index as u64 + 1);
+        let fused_work = runtime.last_apply_work_for_group(FUSED_GROUP).unwrap();
+        let isolated_work = runtime.last_apply_work_for_group(SEPARATE_GROUP).unwrap();
+        assert!(fused_work > 0, "fused engine work at cut {upper:?}");
+        assert!(isolated_work > 0, "isolated engine work at cut {upper:?}");
+        eprintln!(
+            "W1-G engine-work diagnostic cut={} fused={} isolated_total={} (engine work only)",
+            upper.0, fused_work, isolated_work
+        );
         let fused = runtime
             .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token)
             .await

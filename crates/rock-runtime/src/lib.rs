@@ -1076,6 +1076,18 @@ impl<'plan> DurableJoinCount<'plan> {
             .map_or(0, |view| view.engine.last_work())
     }
 
+    pub fn last_apply_work_for_group(
+        &self,
+        group_id: PublicationGroupId,
+    ) -> Result<usize, RuntimeError> {
+        self.views.get(&group_id).map_or(Ok(0), |group| {
+            group.views.values().try_fold(0usize, |work, view| {
+                work.checked_add(view.engine.last_work())
+                    .ok_or(RuntimeError::ResourceLimit)
+            })
+        })
+    }
+
     /// Retire one publication group while preserving its published snapshots.
     pub async fn drop_publication_group(
         &mut self,
