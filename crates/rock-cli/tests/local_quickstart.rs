@@ -576,6 +576,14 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let first_expected = oracle_rows(&customers, &orders);
     assert_eq!(first_expected, expected_w1g_cut(1));
     wait_and_read(&client, &first, &first_expected).await;
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert!(
+        progress
+            .get::<_, Option<i64>>(12)
+            .is_some_and(|micros| micros >= 0)
+    );
 
     let second = apply_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
     let second_expected = oracle_rows(&customers, &orders);
@@ -590,6 +598,10 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let recovered_token = write_status(&client, 2).await;
     assert_eq!(recovered_token, second, "accepted token survives restart");
     wait_and_read(&client, &recovered_token, &second_expected).await;
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(progress.get::<_, Option<i64>>(12), None);
     for (index, epoch) in history.iter().enumerate().skip(2) {
         let sequence = index as i64 + 1;
         let token = apply_w1g_epoch(&client, sequence, epoch, &mut customers, &mut orders).await;
