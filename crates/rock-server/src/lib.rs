@@ -3883,7 +3883,7 @@ mod tests {
             let expected = vec![("north".to_owned(), 1), ("south".to_owned(), 2)];
             assert_eq!(
                 exact, expected,
-                "read-your-writes returns the exact row bag while publication is held"
+                "read-your-writes returns the exact row bag after pending status is observed"
             );
             gate.resume.notify_one();
             client
