@@ -86,3 +86,15 @@ The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-post
 The process test acknowledges sequence 2 with `COMMIT`, sends Ctrl-C before querying its status or explicitly waiting for publication, waits for the predecessor process to exit, then restarts with the same data directory. It reads the durable acceptance status, waits for the token and checks the exact pinned result. Tokio shutdown ends the server future; it does not promise to drain arbitrary in-flight clients. Stop after client work is complete, or rely only on the tested recovery behavior for an already acknowledged commit.
 
 This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, OCI or Helm installation, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
+
+## Retire and recover the local view
+
+The executable can durably drop its configured W1-G view outside a transaction:
+
+```sql
+DROP VIEW analytics.sales_by_region;
+SELECT * FROM rockstream_catalog();
+SELECT * FROM rockstream_progress();
+```
+
+The catalog retains the view tombstone and progress reports `dropped = true`. After stopping and restarting with the same data directory, the executable serves the catalog and progress functions without an active result view; selecting the dropped view returns SQLSTATE `42P01`. This checks the selected local tombstone path only and does not claim recovery after local files are lost.

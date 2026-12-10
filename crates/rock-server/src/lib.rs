@@ -24,14 +24,15 @@ use rock_meta::{
     relation_schemas_match,
 };
 use rock_runtime::{
-    AcceptResult, DurableJoinCount, DurableViewReader, PinnedResult, RuntimeError, WriteToken,
+    AcceptResult, DurableCatalogReader, DurableJoinCount, DurableViewReader, PinnedResult,
+    RuntimeError, WriteToken,
 };
 use sqlparser::{
     ast::{
         AssignmentTarget, BinaryOperator, Expr, FromTable, FunctionArg, FunctionArgExpr,
-        FunctionArguments, GroupByExpr, Ident, Insert, ObjectName, ObjectNamePart, Query, Select,
-        SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, TransactionAccessMode,
-        TransactionMode, Update, Value as SqlValue,
+        FunctionArguments, GroupByExpr, Ident, Insert, ObjectName, ObjectNamePart, ObjectType,
+        Query, Select, SelectItem, Set, SetExpr, Statement, TableFactor, TableObject,
+        TransactionAccessMode, TransactionMode, Update, Value as SqlValue,
     },
     dialect::PostgreSqlDialect,
     parser::Parser,
@@ -97,9 +98,11 @@ pub struct PgWireServer<'plan, A> {
 
 struct ServerState<'plan> {
     runtime: Mutex<DurableJoinCount<'plan>>,
-    reader: DurableViewReader,
+    reader: Option<DurableViewReader>,
+    catalog_reader: DurableCatalogReader,
+    drop_allowed: bool,
     config: PgWireConfig,
-    view_schema: Schema,
+    view_schema: Option<Schema>,
     pin_release_tx: mpsc::Sender<PendingPinRelease>,
     operation_tx: mpsc::Sender<PendingOperation>,
     operation_slots: Arc<Semaphore>,
@@ -166,15 +169,27 @@ where
         let binding = catalog.views.iter().find(|view| {
             !view.dropped && view.schema_name == config.schema_name && view.name == config.view_name
         });
-        if !binding.is_some_and(|view| {
+        let active_view = binding.is_some_and(|view| {
             catalog
                 .schemas
                 .iter()
                 .any(|schema| schema.id == view.schema_id && !schema.dropped)
-                && binding.is_some_and(|view| {
-                    view.group_id == config.group_id && view.view_id == config.view_id
+                && view.group_id == config.group_id
+                && view.view_id == config.view_id
+        });
+        let dropped_view = catalog.views.iter().any(|view| {
+            view.dropped
+                && view.schema_name == config.schema_name
+                && view.name == config.view_name
+                && view.group_id == config.group_id
+                && view.view_id == config.view_id
+                && catalog.schemas.iter().any(|schema| {
+                    schema.id == view.schema_id
+                        && schema.name == config.schema_name
+                        && !schema.dropped
                 })
-        }) {
+        }) && catalog.views.iter().all(|view| view.dropped);
+        if !active_view && !dropped_view {
             return Err(ServerError::InvalidConfig(
                 "named view does not match the durable catalog",
             ));
@@ -182,8 +197,17 @@ where
         runtime
             .register_generation(config.client_id, config.generation)
             .await?;
-        let reader = runtime.reader_for_view(config.group_id, config.view_id)?;
-        let initial = reader.pin_latest().await?.read().await?;
+        let (reader, view_schema) = if active_view {
+            let reader = runtime.reader_for_view(config.group_id, config.view_id)?;
+            let initial = reader.pin_latest().await?.read().await?;
+            (Some(reader), Some(initial.schema))
+        } else {
+            (None, None)
+        };
+        let drop_allowed = reader
+            .as_ref()
+            .is_some_and(DurableViewReader::is_single_view_group);
+        let catalog_reader = runtime.catalog_reader();
         let (pin_release_tx, pin_release_rx) = mpsc::channel(config.max_connections);
         let (operation_tx, operation_rx) = mpsc::channel(config.max_connections);
         let operation_slots = Arc::new(Semaphore::new(config.max_connections));
@@ -192,8 +216,10 @@ where
             state: Arc::new(ServerState {
                 runtime: Mutex::new(runtime),
                 reader,
+                catalog_reader,
+                drop_allowed,
                 config,
-                view_schema: initial.schema,
+                view_schema,
                 pin_release_tx,
                 operation_tx,
                 operation_slots,
@@ -593,7 +619,12 @@ impl QueryParser for QueryHandler<'_> {
         column_format: Option<&pgwire::api::portal::Format>,
     ) -> PgWireResult<Vec<FieldInfo>> {
         if is_view_select(&statement.statement, &self.state.config)? {
-            return schema_fields(&self.state.view_schema, column_format);
+            let schema = self
+                .state
+                .view_schema
+                .as_ref()
+                .ok_or_else(|| user_error("42P01", "the named view was dropped"))?;
+            return schema_fields(schema, column_format);
         }
         if is_status_select(&statement.statement) {
             return Ok(vec![FieldInfo::new(
@@ -849,6 +880,27 @@ impl QueryHandler<'_> {
                 .eq_ignore_ascii_case("rockstream.read_policy") =>
             {
                 self.set_read_policy(client, values.first(), params).await
+            }
+            Statement::Drop {
+                object_type: ObjectType::View,
+                if_exists: false,
+                names,
+                cascade: false,
+                restrict: false,
+                purge: false,
+                temporary: false,
+                table: None,
+            } if names.len() == 1
+                && (object_name_matches(&names[0], &self.state.config.view_name)
+                    || object_name_matches(
+                        &names[0],
+                        &format!(
+                            "{}.{}",
+                            self.state.config.schema_name, self.state.config.view_name
+                        ),
+                    )) =>
+            {
+                self.drop_view(client).await
             }
             Statement::Query(query)
                 if is_view_select(&Statement::Query(query.clone()), &self.state.config)? =>
@@ -1345,7 +1397,7 @@ impl QueryHandler<'_> {
         }
         let catalog = self
             .state
-            .reader
+            .catalog_reader
             .catalog_snapshot()
             .await
             .map_err(|_| user_error("58000", "durable catalog read failed"))?;
@@ -1743,6 +1795,37 @@ impl QueryHandler<'_> {
         Ok(Response::Execution(Tag::new("SET")))
     }
 
+    async fn drop_view<C>(&self, client: &C) -> PgWireResult<Response>
+    where
+        C: ClientInfo,
+    {
+        if session(client).lock().await.transaction.is_some() {
+            return Err(user_error(
+                "25001",
+                "view lifecycle changes are not allowed inside a transaction",
+            ));
+        }
+        let mut runtime = self.state.runtime.lock().await;
+        if runtime
+            .status_for(self.state.config.group_id)
+            .map_err(runtime_error)?
+            .dropped
+        {
+            return Err(user_error("42P01", "the named view was dropped"));
+        }
+        if !self.state.drop_allowed {
+            return Err(user_error(
+                "0A000",
+                "dropping one view from a grouped publication is unsupported",
+            ));
+        }
+        runtime
+            .drop_publication_group(self.state.config.group_id)
+            .await
+            .map_err(runtime_error)?;
+        Ok(Response::Execution(Tag::new("DROP VIEW")))
+    }
+
     async fn select_view<C>(
         &self,
         client: &C,
@@ -1778,12 +1861,12 @@ impl QueryHandler<'_> {
         {
             drop(self.wait_for_token(token).await?);
         }
-        let pinned = self
+        let reader = self
             .state
             .reader
-            .pin_latest()
-            .await
-            .map_err(runtime_error)?;
+            .as_ref()
+            .ok_or_else(|| user_error("42P01", "the named view was dropped"))?;
+        let pinned = reader.pin_latest().await.map_err(runtime_error)?;
         if last_write.is_some_and(|token| {
             token
                 .position
@@ -2909,6 +2992,7 @@ mod tests {
         CatalogViewBinding, ClientGeneration, ClientId, DurableLimits, Fence, Limits,
         PublicationGroupId, RelationSchema, SchemaId, Scope, Sequence,
     };
+    use rock_runtime::DurableViewPlan;
     use rock_sql::{Relation, bind_join};
     use std::{net::SocketAddr, sync::Arc};
     use tokio_postgres::types::{Format as PgFormat, IsNull, ToSql};
@@ -3136,42 +3220,109 @@ mod tests {
         PgWireServer<'plan, CleartextPasswordAuth<TestAuthSource>>,
         TcpListener,
     ) {
+        start_server_with_grouping(schemas, plan, output_rows, state_rows, work, false).await
+    }
+
+    async fn start_grouped_server<'plan>(
+        schemas: &[RelationSchema; 2],
+        plan: &'plan Plan,
+    ) -> (
+        PgWireServer<'plan, CleartextPasswordAuth<TestAuthSource>>,
+        TcpListener,
+    ) {
+        start_server_with_grouping(schemas, plan, 128, 128, 10_000_000, true).await
+    }
+
+    async fn start_server_with_grouping<'plan>(
+        schemas: &[RelationSchema; 2],
+        plan: &'plan Plan,
+        output_rows: usize,
+        state_rows: usize,
+        work: usize,
+        grouped: bool,
+    ) -> (
+        PgWireServer<'plan, CleartextPasswordAuth<TestAuthSource>>,
+        TcpListener,
+    ) {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (durable_limits, mut runtime_limits) = limits();
         runtime_limits.engine.output_rows = output_rows;
         runtime_limits.engine.state_rows = state_rows;
         runtime_limits.engine.work = work;
-        let mut runtime = DurableJoinCount::open(
-            store,
-            Path::from("pgwire-server-test"),
-            scope(),
-            fence(1),
-            durable_limits,
-            runtime_limits,
-            schemas.clone(),
-            plan,
-        )
-        .await
-        .unwrap();
+        let group = if grouped {
+            PublicationGroupId([8; 16])
+        } else {
+            PublicationGroupId(scope().stream)
+        };
+        let view_id = ViewId(scope().stream);
+        let sibling_view_id = ViewId([9; 16]);
+        let engine_limits = runtime_limits.engine;
+        let mut runtime = if grouped {
+            DurableJoinCount::open_views(
+                store,
+                Path::from("pgwire-server-test"),
+                scope(),
+                fence(1),
+                durable_limits,
+                runtime_limits,
+                schemas.clone(),
+                &[
+                    DurableViewPlan {
+                        group_id: group,
+                        view_id,
+                        plan,
+                        engine_limits,
+                        catalog_binding: None,
+                    },
+                    DurableViewPlan {
+                        group_id: group,
+                        view_id: sibling_view_id,
+                        plan,
+                        engine_limits,
+                        catalog_binding: None,
+                    },
+                ],
+            )
+            .await
+            .unwrap()
+        } else {
+            DurableJoinCount::open(
+                store,
+                Path::from("pgwire-server-test"),
+                scope(),
+                fence(1),
+                durable_limits,
+                runtime_limits,
+                schemas.clone(),
+                plan,
+            )
+            .await
+            .unwrap()
+        };
         runtime
             .register_generation(ClientId(44), ClientGeneration(1))
             .await
             .unwrap();
-        let group = PublicationGroupId(scope().stream);
         runtime
             .create_catalog_schema(SchemaId([6; 16]), "analytics")
             .await
             .unwrap();
+        let mut catalog_views = vec![CatalogViewBinding {
+            schema_id: SchemaId([6; 16]),
+            schema_name: "analytics".to_owned(),
+            view_name: "order_counts".to_owned(),
+            view_id,
+        }];
+        if grouped {
+            catalog_views.push(CatalogViewBinding {
+                schema_id: SchemaId([6; 16]),
+                schema_name: "analytics".to_owned(),
+                view_name: "sibling_counts".to_owned(),
+                view_id: sibling_view_id,
+            });
+        }
         runtime
-            .create_catalog_views(
-                group,
-                &[CatalogViewBinding {
-                    schema_id: SchemaId([6; 16]),
-                    schema_name: "analytics".to_owned(),
-                    view_name: "order_counts".to_owned(),
-                    view_id: ViewId(scope().stream),
-                }],
-            )
+            .create_catalog_views(group, &catalog_views)
             .await
             .unwrap();
         let customers = row(
@@ -3213,10 +3364,21 @@ mod tests {
         let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
             panic!("seed write rejected")
         };
-        drop(runtime.wait_for_publication(token).await.unwrap());
+        if grouped {
+            drop(
+                runtime
+                    .wait_for_view_publication(group, view_id, token)
+                    .await
+                    .unwrap(),
+            );
+        } else {
+            drop(runtime.wait_for_publication(token).await.unwrap());
+        }
+        let mut server_config = config(schemas);
+        server_config.group_id = group;
         let server = PgWireServer::new(
             runtime,
-            config(schemas),
+            server_config,
             CleartextPasswordAuth::new(Arc::new(TestAuthSource)),
         )
         .await
@@ -3483,6 +3645,56 @@ mod tests {
             ];
             expected.sort();
             assert_eq!(actual, expected);
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn postgres_drop_view_rejects_group_member_without_retiring_publication() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_grouped_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+
+            let error = client
+                .simple_query("DROP VIEW analytics.order_counts")
+                .await
+                .expect_err("one member cannot retire its grouped publication");
+            assert_eq!(error.as_db_error().unwrap().code().code(), "0A000");
+            let catalog = client
+                .query("SELECT * FROM rockstream_catalog()", &[])
+                .await
+                .unwrap();
+            let mut names = catalog
+                .iter()
+                .filter(|row| row.get::<_, String>(0) == "view")
+                .map(|row| {
+                    assert!(!row.get::<_, bool>(6));
+                    row.get::<_, String>(2)
+                })
+                .collect::<Vec<_>>();
+            names.sort();
+            assert_eq!(names, ["order_counts", "sibling_counts"]);
+
+            let progress = client
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert!(!progress.get::<_, bool>(7));
+            let result = client
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            assert_eq!(result.len(), 1);
+            assert_eq!(result[0].get::<_, String>(0), "north");
+            assert_eq!(result[0].get::<_, i64>(1), 1);
         };
         tokio::select! {
             result = transcript => result,

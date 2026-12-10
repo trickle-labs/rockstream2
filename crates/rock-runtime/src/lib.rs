@@ -918,13 +918,17 @@ impl<'plan> DurableJoinCount<'plan> {
     }
 
     pub async fn catalog_snapshot(&self) -> Result<rock_meta::CatalogSnapshot, RuntimeError> {
-        Ok(DurableAdmission::read_catalog(
-            self.serving_store.clone(),
-            self.root_path.clone(),
-            self.scope,
-            self.durable_limits,
-        )
-        .await?)
+        self.catalog_reader().catalog_snapshot().await
+    }
+
+    /// Create a bounded catalog reader independent of the mutation runtime lock.
+    pub fn catalog_reader(&self) -> DurableCatalogReader {
+        DurableCatalogReader {
+            store: self.serving_store.clone(),
+            root_path: self.root_path.clone(),
+            scope: self.scope,
+            durable_limits: self.durable_limits,
+        }
     }
 
     pub async fn create_catalog_schema(
@@ -2386,7 +2390,14 @@ pub struct DurableViewReader {
     max_rows: usize,
 }
 
-impl DurableViewReader {
+pub struct DurableCatalogReader {
+    store: Arc<dyn ObjectStore>,
+    root_path: Path,
+    scope: Scope,
+    durable_limits: DurableLimits,
+}
+
+impl DurableCatalogReader {
     /// Read the bounded durable catalog without taking the mutation runtime lock.
     pub async fn catalog_snapshot(&self) -> Result<rock_meta::CatalogSnapshot, RuntimeError> {
         Ok(DurableAdmission::read_catalog(
@@ -2396,6 +2407,25 @@ impl DurableViewReader {
             self.durable_limits,
         )
         .await?)
+    }
+}
+
+impl DurableViewReader {
+    /// Whether dropping the configured view cannot affect sibling group members.
+    pub fn is_single_view_group(&self) -> bool {
+        self.member_ids.len() == 1
+    }
+
+    /// Read the bounded durable catalog without taking the mutation runtime lock.
+    pub async fn catalog_snapshot(&self) -> Result<rock_meta::CatalogSnapshot, RuntimeError> {
+        DurableCatalogReader {
+            store: self.store.clone(),
+            root_path: self.root_path.clone(),
+            scope: self.scope,
+            durable_limits: self.durable_limits,
+        }
+        .catalog_snapshot()
+        .await
     }
 
     /// Select the latest published result from one inline durable-root read.
