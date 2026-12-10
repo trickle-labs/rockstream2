@@ -334,6 +334,11 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
     )
     .await
     .map_err(|error| std::io::Error::other(format!("start local pgwire server: {error:?}")))?;
+    #[cfg(feature = "test-publication-gate")]
+    let server = match env::var_os("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR") {
+        Some(directory) => server.pause_publication_after_accept_for_test(PathBuf::from(directory)),
+        None => server,
+    };
     let mut shutdown_signal = ShutdownSignal::install()?;
     println!(
         "READY address={address} tokio_worker_threads={} tokio_max_blocking_threads={} max_connections={} max_statement_bytes={} max_transaction_changes={} max_transaction_bytes={} max_result_rows={} max_result_bytes={} max_engine_input_rows={} max_engine_state_rows={} max_engine_output_rows={} max_engine_bytes={} max_engine_work={} max_snapshot_bytes={} max_plan_descriptor_bytes={} max_input_segments={} max_attempts={} max_read_pins={} max_quarantine_retained_segments={}",

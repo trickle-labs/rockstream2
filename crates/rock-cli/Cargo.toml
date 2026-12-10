@@ -5,6 +5,9 @@ license = "Apache-2.0"
 edition = "2024"
 publish = false
 
+[features]
+test-publication-gate = ["rock-server/test-publication-gate"]
+
 [[bin]]
 name = "rockstream"
 path = "src/main.rs"

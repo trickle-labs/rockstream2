@@ -5,6 +5,9 @@ license = "Apache-2.0"
 edition = "2024"
 publish = false
 
+[features]
+test-publication-gate = []
+
 [dependencies]
 async-trait = "=0.1.92"
 futures-util = "=0.3.34"
