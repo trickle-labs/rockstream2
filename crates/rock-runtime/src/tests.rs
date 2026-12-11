@@ -5700,14 +5700,6 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
     ));
     assert_eq!(seed_changes.len(), 256);
 
-    // Freeze the first qualifying output upload. The test still exercises the
-    // production compactor and only pauses its object-store completion boundary.
-    boundaries
-        .block_compaction_output
-        .store(true, Ordering::Release);
-    let compaction_started = boundaries.compaction_output_started.notified();
-    tokio::pin!(compaction_started);
-
     let mut retained_pins = Vec::with_capacity(4);
     let mut held_snapshots = Vec::with_capacity(4);
     let mut expected_cuts = Vec::with_capacity(4);
@@ -5759,18 +5751,6 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         .unwrap();
         publication_millis.push(started.elapsed().as_millis());
 
-        let started = std::time::Instant::now();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            db.flush_with_options(FlushOptions {
-                flush_type: FlushType::MemTable,
-            }),
-        )
-        .await
-        .expect("forced memtable flush timed out")
-        .unwrap();
-        memtable_flush_millis.push(started.elapsed().as_millis());
-
         let pin = runtime.pin_cut(Epoch(epoch)).unwrap();
         let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), pin.read())
             .await
@@ -5785,11 +5765,53 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         retained_pins.push(pin);
         held_snapshots.push(snapshot);
         expected_cuts.push(expected_cut);
+
+        if epoch < 4 {
+            let started = std::time::Instant::now();
+            tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                db.flush_with_options(FlushOptions {
+                    flush_type: FlushType::MemTable,
+                }),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("forced memtable flush for cut {epoch} timed out"))
+            .unwrap();
+            memtable_flush_millis.push(started.elapsed().as_millis());
+        }
     }
 
-    tokio::time::timeout(std::time::Duration::from_secs(30), &mut compaction_started)
-        .await
-        .expect("SlateDB did not begin a compacted SST output within 30 seconds");
+    // Arm the output gate only after all four cuts are published and pinned.
+    // The final flush and compaction can complete in either order; if the flush
+    // is waiting on the gated output, read the retained cuts before releasing it.
+    boundaries
+        .block_compaction_output
+        .store(true, Ordering::Release);
+    let compaction_started = boundaries.compaction_output_started.notified();
+    tokio::pin!(compaction_started);
+    let flush_started = std::time::Instant::now();
+    let final_flush = db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    });
+    tokio::pin!(final_flush);
+    let flush_completed_before_compaction = tokio::select! {
+        result = &mut final_flush => {
+            result.unwrap();
+            true
+        }
+        marker = tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            &mut compaction_started,
+        ) => {
+            marker.expect("SlateDB did not begin a compacted SST output within 30 seconds");
+            false
+        }
+    };
+    if flush_completed_before_compaction {
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut compaction_started)
+            .await
+            .expect("SlateDB compaction output did not start after the final flush");
+    }
     let in_flight_profile = profile_fields(linux_memory_profile());
     let (engine_state_rows, engine_state_bytes) = runtime.views[&runtime.default_group].views
         [&ViewId(scope().stream)]
@@ -5823,6 +5845,13 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
     }
     let during_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-compaction-in-flight"), &during_profile).unwrap();
+    if !flush_completed_before_compaction {
+        tokio::time::timeout(std::time::Duration::from_secs(30), &mut final_flush)
+            .await
+            .expect("final memtable flush did not resume after compaction output release")
+            .unwrap();
+    }
+    memtable_flush_millis.push(flush_started.elapsed().as_millis());
     eprintln!(
         "P2.5 SlateDB compaction overlap: accepted_cuts=4 fanout=255 transaction_changes=256 transaction_limit={transaction_limit} transaction_byte_limit={transaction_byte_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} output_row_limit={output_row_limit} engine_byte_limit={engine_byte_limit} work_limit={work_limit} max_snapshot_bytes={max_snapshot_bytes} max_unflushed_bytes={} l0_during_output={} compacted_runs_before={} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_snapshots={} held_snapshot_backing_bytes={held_snapshot_bytes} publication_ms={publication_millis:?} forced_memtable_flush_ms={memtable_flush_millis:?} profile_before_reads={in_flight_profile} profile_after_reads={during_profile}",
         max_snapshot_bytes * 2,
