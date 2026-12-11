@@ -5649,7 +5649,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         scope(),
         fence(1),
         durable_limits,
-        limits.clone(),
+        limits,
         schemas.clone(),
         &plan,
     )
