@@ -177,7 +177,7 @@ Checker logic consumes captured input/output, source cuts, process identities, b
 | W2 | 100 and 1,000 overlapping views; common group/cadence first, heterogeneous consumers when selected | G3b-S: sharing benefit including lifecycle, metadata, retention and cold catch-up; G3b-I: additional independent schedules and slow-consumer isolation, alongside W14 |
 | W3 | Incremental TPC-H/TPC-DS-derived supported query subsets | Join/aggregate breadth with explicitly declared modifications and update generator |
 | W4 | Nexmark-derived streams and late corrections | Bursts, windows and event-time policies for promoted capabilities |
-| W5 | Live PostgreSQL CDC with large transactions/schema events | Snapshot/WAL handoff, source lag, accepted vs published state |
+| W5 | [Live PostgreSQL CDC](#w5-replay-and-repeated-changes) with large transactions/schema events | Snapshot/WAL handoff, source lag, accepted vs published state |
 | W6 | Kafka source plus subscription/sink consumers | Rebalance, retention, ambiguous commit and consumer speed mismatch |
 | W7 | Uniform versus severe hot-key skew and high output amplification | Limits of partitioning, factorization, admission and fairness |
 | W8 | State at 1×, 4× and 10× aggregate worker memory; cold/warm cache | Spill, object requests, restoration and compaction cost |
@@ -196,6 +196,27 @@ For P5.5c onward use the actual durable public path: backfill, replacement, depe
 W1-G in [implementation start](implementation-start.md) is the fixed, synthetic, tiny golden fixture within W1. Independently verify exact outputs at each of its five cuts; extend it through public SQL, crash recovery, sharing and distribution. It is not a measured benchmark or design-partner result. Retain the broad portfolio and generated histories.
 
 These are workload families, not official benchmark compliance claims. Name modified SQL, skipped queries, changed scale factors, and synthetic change generators. Reject a comparison that gives one implementation weaker numeric or durability semantics, smaller retention, or a different output query.
+
+### W5 replay and repeated changes
+
+For [MS-100](implementation-plan.md#6-g3a-real-world-single-node-sql-and-live-connectors), try to break source deduplication with three commits. Reuse the [W1-G query](../../fixtures/w1g/query.sql) and the first two [fixture epochs](../../fixtures/w1g/transactions.csv) without changing the golden workload. Use full before-images and a single source incarnation. The labels below denote source boundaries, independent of Rockstream epoch numbers. Amounts are cents.
+
+| Boundary | PostgreSQL action | Complete result as (region, count, revenue) |
+| --- | --- | --- |
+| S | Commit epoch 0 before exporting the snapshot | (North, 2, 3000), (South, 1, 700) |
+| A | Commit epoch 1 while the snapshot copy is paused after customers and before orders | (South, 3, 3900) |
+| B | Undo A in a new transaction. Restore customer 1 to North and order 102 to 2000, delete order 104 and reinsert order 103 for customer 2 at 700 | Same as S |
+| C | Commit the same four row mutations as A again, at a new source position | Same as A |
+
+Use one SQL UPDATE per changed region or amount. For this diagnostic, hold back admission of A until the connector finishes copying S from the exported snapshot, certifies the handoff and publishes S. Wait for A to publish before issuing B and for B before issuing C. This exercises four published boundaries without assuming a publication per transaction in general.
+
+Compare each pinned result with independent batch SQL at the corresponding source cut. The [frozen rows](../../fixtures/w1g/expected.csv) at fixture cuts 1, 2, 1 and 2 respectively give the expected bags. Check source lineage separately. Mixing customers from S with orders from A would yield North (2, 3500) and South (1, 400). No such cut may become visible.
+
+1. **Interrupt admission.** Kill the process immediately before the root transition accepting A. In another run, kill it immediately after that transition but before feedback for A or publication of A. Confirm each fault fired. Discard disposable state and inspect the recovered input, upstream feedback and published cut before allowing progress. In the first run A still needs acceptance. In the second the recovered input already includes A. Exercise redelivery and verify exactly one accepted A and one logical effect in both runs. Feedback must never cover unrecoverable input.
+2. **Distinguish replay from new work.** After B, deliver C and verify that it advances under its own source identity. Substitute A's position in the observed C record. The independent checker must reject this against the source transcript even though every result row agrees. In a separate control run, inject old A after B at the connector boundary. Its before-images match again. Whether rejected or recognized as a duplicate, it must never advance input or publish a change.
+3. **Reuse the distinction.** In MS-120, pause a replacement build at A while the live view advances through B and C. Require catch-up and a verified same-cut switch or safe cancellation. Equal rows at A and C cannot certify cutover. In MS-140, start the [subscription](../reference/sql-and-apis.md#5-subscriptions-and-external-delivery) at S before releasing A and disconnect during delivery of A. Resume from the last complete boundary. After deduplicating replay, the client must apply A, B and C in order, including both identical sets of signed changes at A and C.
+
+A completed S–C run has **12 unique live changes** across three transactions. Each UPDATE counts once. Charge snapshot, retry and redelivery costs without adding changes. With C accepted but unpublished, only eight live changes are complete and four are outstanding. This tiny history checks accounting and correctness only. Keep the live slot-loss and resnapshot cases in MS-110 and the full W5 workload at G3a.
 
 ### W15 branching
 
@@ -310,6 +331,14 @@ Freshness measurements separate source commit to durable input, durable input to
 Cost uses recorded cloud prices/configuration on the experiment date or an explicitly hypothetical rate card, plus measured resource consumption. Include ingestion/source test infrastructure, metadata operations and any optional consensus replicas, maintenance, serving, compaction, backup, retained history, activation infrastructure, object requests, transfer and headroom. Archive both quantities and prices so cost can be recomputed. Report cost per million unique correct durable changes at fixed freshness, not raw rows processed including replays.
 
 For suspension workloads, report active and dormant durations, actual live Rockstream process count, remaining durable/source costs, wake mechanism and its failure policy, first-correct-read latency, time to the required freshness cut and full cold catch-up cost. Compare against an always-on baseline at the same supported workload and obligations. A continuous CDC profile with a surviving ingest process may demonstrate partial pool suspension, but cannot be labeled full Rockstream scale-to-zero.
+
+### How much cost can one change remove?
+
+Use the existing [workload record](requirements.md#1-users-and-workloads) and [cost definition](requirements.md#6-measurements-that-define-better) to screen a proposed investment before a larger comparison. Match the source history, **promised publication boundaries**, read mix, failure schedule and service guarantees. For example, recomputing only C in the [W5 case](#w5-replay-and-repeated-changes) would miss the two earlier live publications. Compare a simple recompute at each promised cut where feasible. Charge it for durable results, history and serving too. An oracle timing alone cannot price that service.
+
+For a named workload, express all amounts as total cost per million verified changes. Let `B` be the comparable incumbent cost and `V` the current isolated first-order Rockstream cost. Estimate an optimistic upper bound `U` on the part of `V` one intervention can eliminate. Include all costs it could affect, including downstream I/O, recovery and any capacity that can actually be released. Count shared costs once. If `V − U > 0.70 × B`, even removing that entire cost cannot alone reach the [G6 objective](implementation-plan.md#10-g6-production-qualification-by-profile) on this workload.
+
+For example, with hypothetical costs of 100 for the incumbent and 90 for Rockstream, removing all 12 units attributable to a join would still leave 78. Investigate the remaining costs before expanding that optimization. For a combination, count overlapping savings only once. If attribution is uncertain, the baseline is missing or the comparison is unmatched, record the next measurement and leave the decision open. A favorable bound only motivates an experiment. Measure the actual combined path including new overhead and lifecycle costs, and check protected workloads for regressions. This screen changes neither capability criteria nor the two-partner release requirement.
 
 ### G0 feasibility decisions
 
