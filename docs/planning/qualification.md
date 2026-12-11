@@ -223,6 +223,37 @@ Reverse the roles so the child also exercises the simultaneous join cross-term. 
 
 Compare logical sharing, lazy clones where feasible and the replay baseline under equal guarantees. Account separately for base preparation, fork, idle time, activation, divergence, compaction and cleanup. Record logical references, physical metadata bytes, requests by operation, WAL and SST bytes, indexed probes, rows loaded, memory, latency, compaction debt and retained bytes attributable to branches. Include repeated restart, cancellation, quota exhaustion and real backend faults. Missing evidence blocks the affected claim. A cheap fork cannot offset a deferred full copy.
 
+### Same result, different next update
+
+**Proposed post-G2 diagnostic for MS-100/MS-110 and MS-200.** A correct first read can hide missing maintenance state. Use two independent runs of the [W1-G query](../../fixtures/w1g/query.sql). Keep the [golden transactions](../../fixtures/w1g/transactions.csv) unchanged on disk. In each run apply epochs 0 and 1, then use the following continuation **instead of** epochs 2 and 3. Amounts below are integer cents.
+
+- **A** uses both epochs unchanged.
+- **B** changes only the two positive order amounts in epoch 1. Set order 102 to 400 and order 104 to 2500. Keep their customer IDs and all retractions unchanged.
+- Publish, discard disposable local state and recover from the authoritative store. Read the pinned result. In a separate cold run make the update first so the read cannot warm its indexes. Move customer 1 from South to North in one transaction without touching orders.
+
+| Published result | North (count, revenue) | South (count, revenue) |
+| --- | --- | --- |
+| Before the move, either run | Absent | 3, 3900 |
+| After the move, A | 2, 3500 | 1, 400 |
+| After the move, B | 2, 1400 | 1, 2500 |
+
+The move retracts the complete South row and inserts two rows in either run. Compare independently accumulated signed changes and pinned results at each promised cut with fresh evaluation of the original SQL on the corresponding source history. Swapping the two post-move expectations must fail even though both grand totals still agree. Map CDC cuts by complete source transactions, never by matching engine epoch numbers. Repeat with the move durably accepted but unpublished at process loss and verify one logical effect after recovery.
+
+**Vary history alone.** Between epoch 1 and restart, insert pairs of separately published updates to order 101, from 1000 to 1100 and back. Each intermediate South row is `(3, 4000)`. Increase pair count at fixed final tables, update, retention policy and resource limits. With one input segment per transaction, the move needs segment 3 with zero pairs and segment 5 with one pair. The four-segment CLI profile can exercise the latter as a limit case only. Record the last admitted cut and reason if the next operation cannot fit. At exhaustion verify backpressure or explicit rejection, no acknowledgement beyond recoverable input and intact prior results. Compare within a common admitted range. A stopped run gives no sustained throughput result.
+
+**MS-200.** If a candidate claims it can keep accepting changes within fixed space, compare it with the replay baseline over repeated reclamation cycles. Hold a protected intermediate cut through compaction, release it, and observe eventual reclamation once all obligations and deletion delays permit. Interrupt before and after replacement coverage becomes authoritative. Recover accepted input including any unpublished suffix, the state needed for the next update, retained results and retry outcomes. Reject premature retirement and stale writes.
+
+Reuse the [storage evolution comparison](#8-benchmark-protocol) and [ADR 0004](../adr/0004-arrangement-storage.md#storage-evolution). Count manifest bytes and root requests, input segments replayed, result records folded, index probes, peak memory, object I/O and debt through drain. Charge work deferred to the first read or write. If replay is bounded but loading the live data dominates, vary unrelated keys at fixed history depth under W8, including state beyond RAM where supported. Measure idle requests and wake costs separately under W13 for eligible workloads. Continuous CDC retains its source obligations. [W15](#w15-branching) still requires zero inherited replay at B3.
+
+### Distinguishing sharing from factorization
+
+Use the same histories to choose a first experiment under [ADR 0006](../adr/0006-sharing-and-optimization.md). Freeze the service envelope, material benefit, protected regressions and finite budget before comparison. Change one mechanism at a time.
+
+- **MS-210 / W2.** Add a second join-aggregate replacing `c.region` in both SELECT and GROUP BY with `c.customer_id`. Customer 1 has two orders worth 3500 in A and 1400 in B. The move changes only the regional result. Compare private versus shared arrangements inside the **same** explicit group and cadence, holding publication, quarantine, security and retention constant. Check actual index builds, retained copies and update work across restart and replacement. Copies of one query or many delivery cursors can reuse an entire result without demonstrating arrangement reuse. Reject incompatible descriptors even on a digest hit.
+- **MS-230 / W7.** Use only the regional view. Before the move, add a fixed population of orders worth 100 cents each with fresh IDs. Assign them to customer 1 in the hot case and customer 2 in the control. Both cases have the same input cardinality and number of changed result rows. Only the hot move transfers the extra orders. Compare probes, matches and auxiliary state for first-order execution versus eligible per-customer aggregation. Delete the extra orders and check the original post-move rows. With no enforced unique customer key, reject the uniqueness-dependent rule even if the sample happens to be unique.
+
+These small cases diagnose what work can be avoided. Keep first-order private maintenance if the chosen alternative misses its matched lifetime-cost or safety criteria. Full W2 scale, factorization eligibility and recovery, combined-path evidence and [real partner economics](requirements.md#6-measurements-that-define-better) remain with their respective gates.
+
 ### Production-informed qualification cases
 
 Use these cases to sharpen the existing workload families and applicable work-item acceptance, not to create a new gate or require unselected capabilities. The [public research provenance](../research/sources.md) explains the motivation and independent-implementation boundary. All cases below are proposed Rockstream-native tests; none is a reproduced upstream test or executed result.
@@ -280,37 +311,6 @@ Cost uses recorded cloud prices/configuration on the experiment date or an expli
 
 For suspension workloads, report active and dormant durations, actual live Rockstream process count, remaining durable/source costs, wake mechanism and its failure policy, first-correct-read latency, time to the required freshness cut and full cold catch-up cost. Compare against an always-on baseline at the same supported workload and obligations. A continuous CDC profile with a surviving ingest process may demonstrate partial pool suspension, but cannot be labeled full Rockstream scale-to-zero.
 
-### Same result, different next update
-
-**Proposed post-G2 diagnostic for MS-100/MS-110 and MS-200.** A correct first read can hide missing maintenance state. Use two independent runs of the [W1-G query](../../fixtures/w1g/query.sql). Keep the [golden transactions](../../fixtures/w1g/transactions.csv) unchanged on disk. In each run apply epochs 0 and 1, then use the following continuation **instead of** epochs 2 and 3. Amounts below are integer cents.
-
-- **A** uses both epochs unchanged.
-- **B** changes only the two positive order amounts in epoch 1. Set order 102 to 400 and order 104 to 2500. Keep their customer IDs and all retractions unchanged.
-- Publish, discard disposable local state and recover from the authoritative store. Read the pinned result. In a separate cold run make the update first so the read cannot warm its indexes. Move customer 1 from South to North in one transaction without touching orders.
-
-| Published result | North (count, revenue) | South (count, revenue) |
-| --- | --- | --- |
-| Before the move, either run | Absent | 3, 3900 |
-| After the move, A | 2, 3500 | 1, 400 |
-| After the move, B | 2, 1400 | 1, 2500 |
-
-The move retracts the complete South row and inserts two rows in either run. Compare independently accumulated signed changes and pinned results at each promised cut with fresh evaluation of the original SQL on the corresponding source history. Swapping the two post-move expectations must fail even though both grand totals still agree. Map CDC cuts by complete source transactions, never by matching engine epoch numbers. Repeat with the move durably accepted but unpublished at process loss and verify one logical effect after recovery.
-
-**Vary history alone.** Between epoch 1 and restart, insert pairs of separately published updates to order 101, from 1000 to 1100 and back. Each intermediate South row is `(3, 4000)`. Increase pair count at fixed final tables, update, retention policy and resource limits. With one input segment per transaction, the move needs segment 3 with zero pairs and segment 5 with one pair. The four-segment CLI profile can exercise the latter as a limit case only. Record the last admitted cut and reason if the next operation cannot fit. At exhaustion verify backpressure or explicit rejection, no acknowledgement beyond recoverable input and intact prior results. Compare within a common admitted range. A stopped run gives no sustained throughput result.
-
-**MS-200.** If a candidate claims it can keep accepting changes within fixed space, compare it with the replay baseline over repeated reclamation cycles. Hold a protected intermediate cut through compaction, release it, and observe eventual reclamation once all obligations and deletion delays permit. Interrupt before and after replacement coverage becomes authoritative. Recover accepted input including any unpublished suffix, the state needed for the next update, retained results and retry outcomes. Reject premature retirement and stale writes.
-
-Reuse the [storage evolution comparison](#8-benchmark-protocol) and [ADR 0004](../adr/0004-arrangement-storage.md#storage-evolution). Count manifest bytes and root requests, input segments replayed, result records folded, index probes, peak memory, object I/O and debt through drain. Charge work deferred to the first read or write. If replay is bounded but loading the live data dominates, vary unrelated keys at fixed history depth under W8, including state beyond RAM where supported. Measure idle requests and wake costs separately under W13 for eligible workloads. Continuous CDC retains its source obligations. [W15](#w15-branching) still requires zero inherited replay at B3.
-
-### Distinguishing sharing from factorization
-
-Use the same histories to choose a first experiment under [ADR 0006](../adr/0006-sharing-and-optimization.md). Freeze the service envelope, material benefit, protected regressions and finite budget before comparison. Change one mechanism at a time.
-
-- **MS-210 / W2.** Add a second join-aggregate replacing `c.region` in both SELECT and GROUP BY with `c.customer_id`. Customer 1 has two orders worth 3500 in A and 1400 in B. The move changes only the regional result. Compare private versus shared arrangements inside the **same** explicit group and cadence, holding publication, quarantine, security and retention constant. Check actual index builds, retained copies and update work across restart and replacement. Copies of one query or many delivery cursors can reuse an entire result without demonstrating arrangement reuse. Reject incompatible descriptors even on a digest hit.
-- **MS-230 / W7.** Use only the regional view. Before the move, add a fixed population of orders worth 100 cents each with fresh IDs. Assign them to customer 1 in the hot case and customer 2 in the control. Both cases have the same input cardinality and number of changed result rows. Only the hot move transfers the extra orders. Compare probes, matches and auxiliary state for first-order execution versus eligible per-customer aggregation. Delete the extra orders and check the original post-move rows. With no enforced unique customer key, reject the uniqueness-dependent rule even if the sample happens to be unique.
-
-These small cases diagnose what work can be avoided. Keep first-order private maintenance if the chosen alternative misses its matched lifetime-cost or safety criteria. Full W2 scale, factorization eligibility and recovery, combined-path evidence and [real partner economics](requirements.md#6-measurements-that-define-better) remain with their respective gates.
-
 ### G0 feasibility decisions
 
 [ADR 0011](../adr/0011-risk-reduction-before-implementation.md) and [ADR 0012](../adr/0012-staged-mechanism-adoption.md) split G0 into two tracks; [ADR 0013](../adr/0013-minimum-mechanisms-and-independent-qualification.md) refines the storage rubric and native-feasibility scope, and [ADR 0014](../adr/0014-incremental-delivery-and-earned-complexity.md) makes serialized metadata the measured baseline: foundation (`G0.1`, `G0.4`) unlocks G1; durability physics (`G0.2`, `G0.3`) runs in parallel and unlocks G2. The 2–4 week timebox bounds probe scope, not delivery. Freeze numeric budgets before confirmatory runs; every deliverable produces **pass, fail, or inconclusive**, raw evidence, and an ADR update.
@@ -346,6 +346,48 @@ Run the G0 full-path latency/resource experiments in [implementation start](impl
 For deletion and decommissioning, exercise drop/retirement racing with valid pins, staged writes and suspended owners; distinguish logical row absence from physical reclamation and backup/external copies. Verify old actors cannot re-expose retired scopes; restore an older backup and require deletion/retirement reconciliation before reopening affected data. Report retained copies, provider versioning/retention locks, failed cleanup and unverified erasure explicitly. Do not remove protected roots to pass a cleanup target.
 
 **Native Arrow Flight SQL with upstream ADBC drivers (P2.9, W10).** For the selected profile, freeze server, driver/client versions, settings, admitted types/SQL/read policies and a named workload. Exercise the upstream Flight SQL ADBC driver's actual connection, metadata, parameter binding and retrieval path. Compare native Flight SQL / ADBC and pgwire over the same admitted maintained result/cut against the independent oracle, with equivalent read load and ongoing writes. Include schema/decimal/NULL/timestamp fidelity, authenticated metadata and result retrieval, foreign/expired/restart-invalidated tickets, concurrent publication, cancellation/disconnect, slow-reader/backpressure and resource exhaustion, and pin/reservation release on every terminal path. Never switch snapshots mid-stream or expose an unqualified write/transaction. Measure client-observed rows/bytes per second, latency, CPU, memory, allocations/copies and server maintenance/control progress, with the W10 interference obligations intact. Require measured workload benefit and full applicable profile evidence before promotion; no zero-copy claim by architecture alone.
+
+### Measuring progress toward cloud-native IVM
+
+For a named workload, ask how much correct work the system can sustain at a fixed service level, what state it must keep and what the whole service costs. Use the existing [targets and cost definition](requirements.md#6-measurements-that-define-better). Compare the incumbent, simple recomputation where feasible, isolated first-order Rockstream and the selected candidate at **equivalent guarantees**. Report offered load, rejections, timeouts, backlog and drain cost for each system. A smaller bill obtained by completing fewer promised changes fails the comparison.
+
+Use the relevant rows below in the existing workload record. The numerical targets retain their original scope. For workload-specific limits, freeze units, thresholds, observation windows and budgets before running. Record the measured baseline, candidate, uncertainty, limiting resource and next decision. A missing baseline or inconclusive result leaves the comparison open. No composite score can offset a correctness, isolation or durability failure.
+
+| Question | Measurement and interpretation |
+| --- | --- |
+| Does work follow change? | W1 at 1×/10×/100× unrelated keys. Hold true matches and output fixed. Measure probes, rows visited, bytes copied, backend requests and deferred work per update. Allow the declared index-depth cost. Reject a correct-output full scan. Separately measure source-to-publication and durable-input-to-publication tails at the frozen load. |
+| Does the database outgrow RAM safely? | W8 at 1×/4×/10× aggregate worker RAM. Fix the memory limit and working set. Lose caches. Compare first correct read, first update, catch-up, bytes fetched, peak resident and temporary bytes and compaction debt. Report the largest tested scale meeting recovery and freshness limits with bounded debt. |
+| Does reuse pay? | G3b-S targets at most half the private baseline’s maintained-state bytes on the designated 100-view W2 case. Report the required 1,000-view result separately. Include history, metadata, cold recovery and idle costs. For G3b-F, require lower lifetime cost than first-order execution on the eligible shape including skew and deletes. |
+| Does elasticity help? | For eligible workloads W13 compares full burst, drain, idle, wake and catch-up cycles against always-on service. Include retained storage, source charges and wake failures. |
+| Does distribution help? | W10 targets at most 10% maintenance throughput loss under the specified independent read load. For G4 scaling report qualified throughput at 1/2/4/8/16 workers and the target `Q16 / (16 × Q1) ≥ 0.80`. |
+| Does it win in production? | At [G6](#10-release-gates-and-regression-policy), at least 30% lower total cost per million verified durable changes on each of at least two real partner workloads, no protected regression, and a 72-hour mixed-load soak. Include migration and all other profile obligations. |
+
+For [W15](#w15-branching), count bytes copied at fork, inherited input replay and work shifted to activation. Report the storage retained solely because of the branch, even if copied data and inherited replay are both zero.
+
+### Experiments before larger investments
+
+These are proposed diagnostics within the [roadmap](implementation-plan.md#when-to-change-a-provisional-mechanism). Use the first applicable boundary and stop when the decision is clear or the budget is spent. An early failure can redirect work. A small pass cannot qualify a larger claim.
+
+**Can an online build catch up?** At MS-120, pause the build while writes advance. Measure the backlog in source mutations and the sustained replay rate with the live workload still running. For example, at a steady 500 mutations arriving and 700 replayed per second, a backlog of 6,000 takes about 30 seconds to clear before verification and switch. If replay falls to 500 per second, the backlog stops shrinking. Compare actual completion with retention headroom and time under peak coexistence. If it cannot fit, defer or cancel the build and keep the live plan. Repeat after interruption to expose forgotten reservations. Apply the [build contract](../design/runtime-and-operations.md#capacity-for-builds-and-changes).
+
+**Do the optimizations compose?** If both G3b-S and G3b-F are selected, replay the [two-view case](#distinguishing-sharing-from-factorization) on private first-order, shared first-order, private factorized and combined plans where eligible. Keep the two SQL results and group identical. Vary hot-key frequency and deletes, then cold restart. Record which indexes actually survive each rewrite. Compare the combined plan with the best admissible single change. Do not add savings from separate runs. For independent schedules, first delay one consumer across compaction and check W14 retention, recovery and isolation costs before scaling the population.
+
+**When does suspension pay?** For an eligible group, measure the cost per idle hour actually avoided and the extra cost of a drain, wake and catch-up cycle. For a fixed cycle cost and a positive saving rate, divide the cost by that rate for the break-even idle time. If catch-up grows with idle time, measure the crossover from complete cycles. Replay gaps on either side, then race simultaneous wakes under a fixed I/O budget. Decline suspension if the wake deadline, source retention or fencing cannot be met. Distinguish parking a group from a full zero-process W13 run.
+
+**Would more workers help?** At G4.0 measure singleton and contended root traffic before adding workers. Once P4.1 and P4.2 are in place, compare one and two processes with fixed input, partitions and read demand. Contrast balanced keys with one hot key. Separate exchange time, slowest partition, root wait, object throttling and unavoidable output. Kill an owner after staging and deliver its delayed attempt after ownership changes. Verify one complete publication and healthy unrelated progress. If the bottleneck stays serial, target it or narrow the profile before scaling out. If reads dominate, test P4.3. If maintenance parallelizes, test reassignment in P4.4. Preserve the full G4 scale and fault campaign.
+
+**Can an advisor beat a fixed plan after paying for change?** At [P5.6](../design/semantics-and-compiler.md#g5-multi-term-monetary-cost-advisor-and-online-adaptive-replacement), freeze predictions from earlier telemetry and evaluate read-only advice on unseen windows with stable load, skew reversal and alternating bursts. Compare with keeping the current qualified plan. At hypothetical savings of 3 cost units per hour and a one-time switch cost of 12 units, four hours only breaks even. Include build, overlapping state, retained rollback history and recovery in that estimate. A spike shorter than four hours cannot pay for this switch. Measure prediction error, net savings and unnecessary switch recommendations against predeclared limits. Stay advisory if uncertain. Before activation, test peak reservation, constraint revalidation, hysteresis, cooldown, exact-cut replacement and rollback under failure.
+
+### One failure across the selected capabilities
+
+At the first combined public path, use the [two histories](#same-result-different-next-update) to exercise interactions that isolated runs miss. For example, on a profile with online replacement, CDC and subscriptions, replay each history as follows.
+
+1. At the common South result, hold a durable read pin. Replace the plan at the same verified cut with the selected strategy. Establish a valid subscription position there. Keep source writes paused until the switch and snapshot finish. Also exercise the concurrent build separately.
+2. Move customer 1. Confirm durable acceptance and kill the owning process after staging but before publication. Verify that the fault fired. Lose disposable state, fence the predecessor and recover from authoritative storage under the profile’s handoff rules.
+3. Check the selected plan generation and source lineage. The staged result must remain invisible until publication. Reconcile the old pinned row, the correct A or B replacement rows and exactly one logical move after deduplicating transport replay. Retract order 101 next. North must contain one order worth 2500 in A or 400 in B.
+4. Release protection and account for catch-up, old-state retirement and remaining debt. In a separate run, substitute the old plan generation in the attempted publication and require rejection even when row bytes agree. Compare against the same failure on the private first-order path.
+
+Adapt the case to the capabilities actually selected. A successful run here cannot substitute for a component’s full fault suite or the exact-candidate release evidence.
 
 ## 9. Evidence bundle schema
 
