@@ -115,7 +115,7 @@ async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
         assert_eq!(cuts[3].expected, cuts[1].expected);
 
         // One series at a fixed test-only ceiling, plus the CLI ceiling.
-        for (segments, pairs) in [(10, 0), (10, 1), (10, 3), (4, 1)] {
+        for (segments, pairs) in [(10, 0), (10, 1), (10, 3), (4, 0), (4, 1)] {
             let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
             let mut runtime = open(&store, 1, segments, &plan, None).await;
             let depth = 2 + 2 * pairs;
@@ -126,6 +126,12 @@ async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
             drop(runtime);
             // No result read between recovery and the first write.
             let mut runtime = open(&store, 2, segments, &plan, None).await;
+            if segments == 4 && pairs == 0 {
+                // Check this owner's output before a second replay can mask it.
+                publish(&mut runtime, after, depth).await;
+                check(&runtime, depth, &cuts[1]).await;
+                continue;
+            }
             if segments == 4 {
                 let mut input = after.input.clone();
                 input.identity.sequence = Sequence(depth);
@@ -139,7 +145,10 @@ async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
                 let recovered = open(&store, 3, segments, &plan, None).await;
                 assert_eq!(recovered.status().accepted_upper, Epoch(depth));
                 assert_eq!(recovered.status().published_upper, Epoch(depth));
-                assert_eq!(recovered.write_receipt_for_identity(identity).unwrap(), None);
+                assert_eq!(
+                    recovered.write_receipt_for_identity(identity).unwrap(),
+                    None
+                );
                 check(&recovered, depth, &cuts[1]).await;
                 check(&recovered, depth - 1, &cuts[2]).await;
                 continue;
