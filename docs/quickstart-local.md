@@ -61,7 +61,8 @@ INSERT INTO orders (order_id, customer_id, amount) VALUES (70, 7, 1.25);
 COMMIT;
 
 SELECT rockstream_write_status(1);
--- Copy the opaque token from the status row into the quoted literal below.
+-- The status value starts with `accepted:`. Remove that prefix and use only
+-- the opaque token that follows in the quoted literal below.
 WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
 
 BEGIN READ ONLY;
@@ -83,7 +84,7 @@ Restart the server with the same `--data-dir` before querying sequence 2's statu
 
 ```sql
 SELECT rockstream_write_status(2);
--- Copy the accepted token from the status row.
+-- Remove the `accepted:` prefix and use only the opaque token that follows.
 WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
 BEGIN READ ONLY;
 SELECT * FROM analytics.sales_by_region;
