@@ -675,13 +675,19 @@ struct LocalStoreBoundaries {
     store: Arc<dyn ObjectStore>,
     block_root_put: Arc<AtomicBool>,
     block_root_before_put: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     release_root_put: Arc<tokio::sync::Notify>,
     block_slate_write: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
+    #[cfg(target_os = "linux")]
     block_compaction_output: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     compaction_output_started: Arc<tokio::sync::Notify>,
+    #[cfg(target_os = "linux")]
     release_compaction_output: Arc<tokio::sync::Notify>,
+    #[cfg(target_os = "linux")]
     compaction_output_writes: Arc<AtomicUsize>,
 }
 
@@ -715,13 +721,19 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         store,
         block_root_put,
         block_root_before_put,
+        #[cfg(target_os = "linux")]
         release_root_put,
         block_slate_write,
+        #[cfg(target_os = "linux")]
         allocate_until_failure_on_slate_write,
         skip_root_puts,
+        #[cfg(target_os = "linux")]
         block_compaction_output,
+        #[cfg(target_os = "linux")]
         compaction_output_started,
+        #[cfg(target_os = "linux")]
         release_compaction_output,
+        #[cfg(target_os = "linux")]
         compaction_output_writes,
     }
 }
