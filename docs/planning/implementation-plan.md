@@ -1,6 +1,6 @@
 # Implementation plan and delivery gates
 
-**Plan updated 2026-12-10.** G0 is complete and G1 is [accepted for its declared semantics](../../VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No later gate or production profile is qualified by that decision.
+**Plan updated 2026-12-11.** G0 is complete and G1 is [accepted for its declared semantics](../../VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No later gate or production profile is qualified by that decision.
 
 **Current milestone — MS-020 · G2 durable developer preview.** Start at the [owning issue #533](https://github.com/trickle-labs/rockstream2/issues/533) for live assignments, blockers, evidence and the next runnable outcome. The [internal local slice](https://github.com/trickle-labs/rockstream2/issues/448#issuecomment-7524709762) is integrated. Finish all P2.1–P2.7 obligations on the [public path](#5-g2-durable-single-node-vertical-slice), including recovery after losing local state.
 
@@ -39,6 +39,7 @@ The default direction after the first application is **economical single-node IV
 | Signal | Milestones to consider |
 | --- | --- |
 | Idle storage, cold access, compaction or request amplification dominates | [**MS-200 · Storage economics**](#7-g3b-independently-qualified-sharing-and-optimization); use the existing bounded comparison and storage objective before expanding mechanisms. |
+| Users need to test changes against live-scale maintained views or cold recovery requires full replay | Consider [**MS-201 · Branch feasibility**](#zero-cost-branching) after G2. Use the first cold write to test whether candidate storage can share indexed computation state. |
 | Similar views repeat work, or one join dominates cost | [**MS-210 → MS-220 (sharing)** or **MS-230 → MS-240 (factorization)**](#7-g3b-independently-qualified-sharing-and-optimization). Select the suspected cause first; these paths are independent. |
 | Views need different freshness or isolation while sharing state | After the applicable sharing prerequisites, test [**MS-250 → MS-260 → MS-270 → MS-280 (history, isolation, independent maintenance)**](#7-g3b-independently-qualified-sharing-and-optimization). Stop before scheduling if history or isolation costs are unacceptable. |
 | Read load, compute capacity or availability exceeds one process | Assess [**MS-300 · Distributed readiness**](#8-g4-distributed-cloud), then MS-310 → MS-320 (exchange/ownership), followed by MS-330/MS-340 (serving or maintenance) in bottleneck order. Review MS-350/MS-360 (provider/scale) before MS-370 (elastic operation). |
@@ -206,6 +207,22 @@ The G2 critical path remains SQL/`pgwire`, the one-binary CLI, necessary SQL/CLI
 | P2.9 | Independently qualified read-only Arrow Flight SQL with upstream ADBC driver | Qualified G2; G4 only for out-of-process/distributed serving | Named analytical workload, pinned compatible upstream libraries/driver, exact typed Arrow and independent same-cut parity, authorized expiring scoped tickets and protected streaming, cancellation/backpressure/bounded resources, restart and rejection negatives; compare with pgwire at equal cut/load for client CPU, memory, throughput, latency and serialization/copy cost. No alternate semantics, custom driver, bulk ingestion or distributed protocol prerequisite. |
 
 The [API contract](../reference/sql-and-apis.md#adbc-and-arrow-flight-sql) defines admitted scope and the [qualification plan](qualification.md#8-benchmark-protocol) defines applicable serving evidence. No PostgreSQL ADBC compatibility probe, custom driver or expanded pgwire emulation is a prerequisite. If the native adapter cannot meet its correctness/resource contract or demonstrate a workload benefit, narrow or defer it without changing the baseline. Do not add the adapter dependency before its work is selected.
+
+### Zero-cost branching
+
+**P2.10 · Independent post-G2 priority (Planned).** Fork the data **and the incremental computation state** at a retained published cut. A developer should be able to change an order in a sandbox and see its effect on the inherited revenue view without rebuilding the customer index or replaying orders. [FR-18](requirements.md#zero-cost-branching-p1) defines the goal. [ADR 0022](../adr/0022-zero-cost-branching.md) explains why a shared result alone falls short.
+
+At G2 review consider B0 alongside the proposed application work, particularly when comparing cold recovery or arrangement layouts in MS-200. Reuse [#508](https://github.com/trickle-labs/rockstream2/issues/508) instrumentation without expanding its budget. MS-100 remains the proposed next milestone. Each row below is a separate proposed review within P2.10. None changes G2, G3a or the prerequisites for a production profile that omits branching.
+
+| Milestone / stage | Requires | Runnable outcome and decision |
+| --- | --- | --- |
+| MS-201 / B0 · Feasibility | Qualified G2 | Extend the [Quint model](../../models/g0/README.md) with fork, divergence, drop and retirement. Race stale retries and GC. Trace the state needed for one cold W1-G update against the selected layout. Can one root transition protect the complete base and can we identify every required probe? |
+| MS-202 / B1 · Read-only fork | B0 | Fork one atomic publication group at a retained boundary, lose the process and read the exact inherited result without copying data or opening a child writer. Demonstrate retry, drop and pin safety. Account for any result-history fold. |
+| MS-203 / B2 · Isolated writes | B1 | Diverge one group's direct writes, catalog, admission, fencing, pending work and publications across restart. Compare both histories independently. Bounded, measured input replay is permitted **only as an internal experiment**. |
+| MS-204 / B3 · Zero-replay activation | B2 | Share durable primary-key and operator indexes. After local-state loss, retract an inherited order and update both join inputs. Compare logical sharing with lazy SlateDB cloning under equal guarantees. Reject a hidden rebuild, full load or copy deferred to first use. |
+| MS-205 / B4 · Whole database | B3 | Exercise coherent multi-group and nested forks on the public path, including historical selection, authorization, quotas, suspension, parent deletion and reclamation. Qualify only the demonstrated operator and deployment combinations. |
+
+**Exit and stop conditions.** Use [W15](qualification.md#w15-branching) at each applicable stage. Reject incomplete recovery dependencies or any isolation, oracle, fencing or retention violation. If indexed activation or idle economics fail, keep the narrower result internal, identify the dominant cost and reconsider the representation before extending scope. Only B4 with all applicable evidence can establish the whole-database claim. Selected production profiles still owe G6 evidence. Sharing an immutable past needs no live cross-group scheduler. Arbitrary cuts, independent maintenance over shared mutable state and distributed serving retain their G3b-I or G4 prerequisites where applicable.
 
 ## 6. G3a: real-world single-node SQL and live connectors
 

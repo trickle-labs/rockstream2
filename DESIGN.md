@@ -1,6 +1,6 @@
 # Rockstream 2: design for a cloud-native incremental database
 
-**Status:** Proposed architecture, updated 2026-11-27. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
+**Status:** Proposed architecture, updated 2026-12-11. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
 
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
@@ -54,6 +54,7 @@ The first stable release does not attempt general OLTP concurrency, arbitrary us
 
 - **G1:** Pure in-memory semantic kernel with exact SQL/Z-set oracle parity.
 - **G2 (developer preview):** Single-node durable MVP—one binary, 5-minute local quickstart, OCI image and minimal Helm installation, standard PostgreSQL clients, single-node object-store durability, crash recovery, view-level fault quarantine, and warm in-process reads.
+- **Independent after G2:** [Zero-cost branching](docs/planning/implementation-plan.md#zero-cost-branching) aims to fork an entire incremental database, including the state needed for its next update. Design published versions for immutable sharing and indexed recovery. [ADR 0022](docs/adr/0022-zero-cost-branching.md) proposes the contract and its limits.
 - **G3a (first public single-node preview):** Real-world SQL—outer/semi/anti joins, `DISTINCT`, delete-safe `MIN`/`MAX`—online view lifecycle, PostgreSQL CDC and resumable subscriptions; Kafka source/sink qualifies independently when selected.
 - **G3b (independent IVM capabilities):** G3b-S same-group/cadence sharing; G3b-F eligible factorization; G3b-I independent consumer schedules, arbitrary-cut logical MVCC and online isolation; G3b-P evidence-triggered depth-one pipelining.
 - **G4 (distributed preview):** Multi-node execution, reader leases and grace-window GC, serving pools, cross-domain imports, distributed suspension, optional Embedded OpenRaft.

@@ -1,6 +1,6 @@
 # Correctness, resilience, and performance qualification
 
-**Status:** Proposed test and evidence plan, updated 2026-11-27. Early G0 kernel, model and probe evidence exists; it is not production qualification. This design change can be checked for internal consistency and links and promotes no gate, storage layout, runtime profile or capability.
+**Status:** Proposed test and evidence plan, updated 2026-12-11. Early G0 kernel, model and probe evidence exists; it is not production qualification. This design change can be checked for internal consistency and links and promotes no gate, storage layout, runtime profile or capability.
 
 ## 1. What constitutes evidence
 
@@ -187,6 +187,7 @@ Checker logic consumes captured input/output, source cuts, process identities, b
 | W12 | 72-hour mixed load with the selected profile’s process/provider faults and backup; distributed scale/AZ cases where promised | Required in G6-S and G6-D: bounded long-term debt, leak detection, recovery and operational behavior; topology-specific omissions cannot weaken an advertised failure guarantee |
 | W13 | Bursty and long-idle workloads, full suspension, concurrent wake and cold reads | Zero-process eligibility, source/timer/sink obligations, activation and catch-up cost, stale-owner rejection |
 | W14 | Shared relations with disjoint checkpoint cadences and fast/slow consumers | Logical MVCC coverage, nonlinear intermediate states, common-cut reconstruction, history amplification and pin quotas |
+| W15 | [Branching](#w15-branching) at retained cuts, scaled state and dormant populations | Sharing data and computation through divergence, cold activation and reclamation |
 
 **W11 recursion qualification (P5.5a–f).** Before the post-G1 spike freeze a timeboxed small representative subset (positive set and bag iteration, nested working-table scope, deterministic demand limits, cyclic deletion via exact reevaluation, bounded exhaustion) with original SQL and independent PostgreSQL 18.7/typed working-table expectations, work/logical-resource and cancellation envelope and predeclared decision rubric. Assess pinned upstream primitives against a minimal native scoped evaluator; record gaps in semantics, error/cancellation, accounting, ownership, dependency integration, implementation complexity and cost. This is a scoped feasibility decision, not full public profile or future physical-resource qualification. Expand the corpus at each consuming gate, not all in P5.5a. The complete W11 corpus covers hierarchies/entitlements, transitive closure, bill-of-materials multiplicities, diamonds and alternate supports, bridge deletion into a cycle, self-loops and ungrounded cycles, simultaneous insert/delete/update, empty inputs and constant seeds, nested and multiple CTEs, valid/invalid forward and recursive references, UNION/UNION ALL, types/NULL/coercion, SEARCH/CYCLE and paths, and relevant relational composition. Include finite demand-limited results over non-exhaustible input, invalid optimization that treats an iteration cutoff as a SQL LIMIT, an ordering/aggregation case requiring more input, nondeterministic LIMIT rejection for maintenance where result determinism cannot be established, nonterminating/explosive recursion, overflow and insufficient budgets. Negative controls must detect retained self-supporting facts, duplicate elimination in bag recursion, accidental outer-scope capture and premature completion; after each committed epoch compare independently accumulated emitted deltas and final typed results with fresh evaluation at that exact cut.
 
@@ -195,6 +196,32 @@ For P5.5c onward use the actual durable public path: backfill, replacement, depe
 W1-G in [implementation start](implementation-start.md) is the fixed, synthetic, tiny golden fixture within W1. Independently verify exact outputs at each of its five cuts; extend it through public SQL, crash recovery, sharing and distribution. It is not a measured benchmark or design-partner result. Retain the broad portfolio and generated histories.
 
 These are workload families, not official benchmark compliance claims. Name modified SQL, skipped queries, changed scale factors, and synthetic change generators. Reject a comparison that gives one implementation weaker numeric or durability semantics, smaller retention, or a different output query.
+
+### W15 branching
+
+These are proposed [P2.10](implementation-plan.md#zero-cost-branching) tests. No branch results have been measured.
+
+**A fork that distinguishes histories.** Use the original [W1-G SQL and transactions](../../fixtures/w1g/README.md). Fork after epoch 0 at exclusive cut 1. Apply the fixture's epoch 1 to main. On the child, delete only inherited order 101. Compare the actual signed changes accumulated from the shared base and the visible typed bags against separate PostgreSQL 18.7 evaluations of the original SQL at every complete cut. Also run both branches concurrently. Expected totals below are in integer cents.
+
+| History | North (count, revenue) | South (count, revenue) |
+| --- | --- | --- |
+| Shared cut 1 | 2, 3000 | 1, 700 |
+| Main after epoch 1 | Absent | 3, 3900 |
+| Child after deleting 101 | 1, 2000 | 1, 700 |
+
+Reverse the roles so the child also exercises the simultaneous join cross-term. Check duplicate primary-key rejection, inherited preimages, retry after failure and independent use of the same client sequence. Include a wrong-parent control even when numeric uppers coincide.
+
+| Stage | Required observations and negative controls |
+| --- | --- |
+| B0 | Model fork versus compaction, retirement, drop, stale owner and ambiguous CAS. Show successful fork, divergence and cleanup. Check that reachable dependencies cannot retire and retired dependencies cannot become reachable. Remove each guard in turn and require counterexamples. Record bounds, assumptions and remaining proof obligations under [§4](#4-protocol-models-and-invariants). |
+| B1 | Replay modeled traces against actual metadata transitions. Kill before and after root CAS, lose the response and retry. A lost success must resolve to exactly one branch. A losing concurrent create must leave no partial reference. After cache loss and parent advance, read the exact base without a child writer. Reject changed request payloads and retired bases. |
+| B2 | Crash around admission, reservation, staging and publication on each side. Neither sees the other's pending or divergent changes. Reject foreign tokens, stale writers and conflicting retries. Verify catalog and quarantine isolation and count all replay. |
+| B3 | With empty caches test first read and first fixed-size write separately. Require exact results, zero inherited input replay, no rebuilding unchanged operators, no loading unrelated arrangements, no full scan or bulk copy for a fixed-size update. Detect injected scan, copy and replay controls even when results match. Vary true fanout separately. |
+| B4 | Race fork with actual compaction and GC. Test skewed group heads with and without exact common coverage, historical and nested forks, parent suspension/drop, name reuse and live pins during compaction. Reject unauthorized access, exhausted budgets and stale activation. Verify zero inherited external effects. Release the last protecting reference and observe eventual reclamation with GC running and deletion delays satisfied. |
+
+**Storage experiment.** Freeze candidate, backend, bounds, idle window, observation counters and finite comparison budget before running. Scale unrelated data through 1×, 10× and 100× at fixed change and fanout. Require zero inherited table, result or arrangement bytes copied and zero view recomputation at fork. Vary branch count independently through 1,000 dormant branches against a zero-branch baseline. Require no dedicated workers, open per-branch instances or periodic per-branch storage requests. Vary nesting depth and divergence within declared limits. Hold the final relation fixed while increasing inherited history length to expose replay hidden by a small working set.
+
+Compare logical sharing, lazy clones where feasible and the replay baseline under equal guarantees. Account separately for base preparation, fork, idle time, activation, divergence, compaction and cleanup. Record logical references, physical metadata bytes, requests by operation, WAL and SST bytes, indexed probes, rows loaded, memory, latency, compaction debt and retained bytes attributable to branches. Include repeated restart, cancellation, quota exhaustion and real backend faults. Missing evidence blocks the affected claim. A cheap fork cannot offset a deferred full copy.
 
 ### Production-informed qualification cases
 
