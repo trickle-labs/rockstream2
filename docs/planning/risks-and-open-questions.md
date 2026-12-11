@@ -81,7 +81,8 @@ The design also constrains default safety behavior. Missing source history stops
 | Broad SQL including recursion/time | Table-stakes SQL (`LEFT OUTER JOIN`, `DISTINCT`, semi/anti joins, `MIN`/`MAX`) in G3a; Top-K, windows, temporal SQL, and full recursive SQL via P5.5a–f in G5 with explicit termination, deletion and replayable clock contracts; restricted recursion is an intermediate milestone |
 | Independent serving | G4 (with cache-affinity query routing); shared object-store interference still measured |
 | Scale-to-zero behavior | G2 single-process stop/restart and G6-S production hibernation; G3b-I independent shared obligations; G4/G6-D distributed activation. Ingestion, timers, sinks, retention and wake triggers constrain eligibility/cost |
-| Cheap branches and zero-copy backup | Manifest/pin architecture permits them; independent backup and cloning qualification still required |
+| Zero-cost branching | [P2.10](implementation-plan.md#zero-cost-branching) targets shared data and computation after G2. [W15](qualification.md#w15-branching) tests for hidden replay, idle polling, retention growth and premature reclamation. |
+| Zero-copy backup | Sharing a branch base does not provide an independent backup. Qualify backup and restore separately. |
 | 100 ms freshness, 5 ms reads, 80% scale efficiency, PB scale | Named workload/profile targets and expanding qualification ladder; never claimed current measurements |
 | Better in every dimension | No safety regressions, declared protected workloads, measured cost/performance wins and honest tradeoffs |
 
