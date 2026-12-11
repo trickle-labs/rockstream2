@@ -1,6 +1,6 @@
 # Product requirements and success criteria
 
-**Status:** Proposed, updated 2026-12-11. All targets are qualification goals; none are measured Rockstream 2 results. Read with the [design](../../DESIGN.md), [SQL contract](../reference/sql-and-apis.md), and [qualification plan](qualification.md).
+**Status:** Proposed, updated 2026-12-12. All targets are qualification goals; none are measured Rockstream 2 results. Read with the [design](../../DESIGN.md), [SQL contract](../reference/sql-and-apis.md), and [qualification plan](qualification.md).
 
 ## 1. Users and workloads
 
@@ -193,6 +193,23 @@ For `N` unique durable changes whose promised results are verified complete in a
 Include source infrastructure attributable to the test, ingress, metadata, maintenance, serving, compaction, object requests and storage, cross-zone transfer, retained logs/history, backups, activation infrastructure if used, and failover headroom. Count replay work as cost, not new user changes. Idle/bursty comparisons include stop/start cycles, cold reconstruction, retained history, and the time needed to catch up to the same freshness promise. At the run boundary, report accepted-but-unpublished changes explicitly; drain and verify them with the drain time/cost included, or exclude them from completed-work throughput and fail a sustained-run claim with growing backlog. A predeclared meaningful regression on any protected workload blocks an unqualified “better” claim; report a profile-specific improvement or fix the regression.
 
 For selected delivery-heavy profiles, additionally report per-plan/arrangement/publication-group and marginal per-registration/active-delivery CPU, memory, metadata operations, physical history retained, snapshot/replay, idle/wake and actual delivery fanout/cost. Count shared physical resources once while attributing retention and quota obligations. P2.5 examines sustained maintenance/debt and cadence sensitivity as applicable; P3.4 and optional W2 consumer experiments measure bounded shared-log/cursor economics separately from maintained-view W2 sharing. Preserve the existing numerical targets and 72-hour release soak. No subscriber-count, interval or per-subscriber constant-cost guarantee is introduced.
+
+### How to judge workload optimization
+
+The product goal is to make the bill follow useful changes and actual demand, even as the database grows. Pursue [partial materialization, transparent query acceleration and adaptive maintenance](implementation-plan.md#workload-optimization-tracks) as independent long-term capabilities. Each needs a usable SQL path, an explanation of eligibility and cost, and a safe baseline when the optimization cannot apply. A feasibility result alone leaves that outcome open.
+
+The following **unmeasured experiment targets** give a team a decision to make before funding a larger implementation. They apply to the named comparisons only. They neither change the release targets above nor establish a production SLO. Freeze the workload and any justified adjustments before collecting confirmatory results. Use the [measurement protocol](qualification.md#measuring-the-optimization-tracks) for denominators, uncertainty and stop conditions.
+
+| Question | Proposed target on the specified workload | Why measure it |
+| --- | --- | --- |
+| Does unrelated work stay bounded? | W16, 10× unrelated keys at fixed useful work. At most 1.10× the arrangement probes per mutation, and zero data probes for changes proven irrelevant to that arrangement | Distinguish avoided maintenance from filtered delivery |
+| Do cold keys cost less? | W16, 1% active keys. At least 50% fewer derived-state byte-hours and 20% lower total cost than eager maintenance | Include miss handling, invalidation, rebuild and rotation of the hot set |
+| What does one more view cost? | W2, views 101–1,000. At most half the incremental cost per added view of the isolated baseline | Expose metadata and history costs after the first sharing win |
+| Does reuse help ordinary SQL? | W16, repeated eligible reads. At least 30% lower client P95, with at most 5% P95 regression on the protected ineligible mix | Include planning, fallback and misses |
+| Does adaptation pay? | W17 mixed trace. At least 10% lower total cost than the best eligible fixed strategy on the same trace | Include failed changes, verification and rollback |
+| Can idle databases stay cheap? | W13, eligible full suspension. Zero periodic Rockstream requests while dormant and at least 20% lower cycle cost than always-on at the declared idle duration | Count retained storage, external services, wake and catch-up |
+
+A good proxy result with a worse total bill does not establish savings. Preserve the existing G6 target of at least 30% lower cost per million verified changes on each of two real partner workloads. Show which measured changes contribute to that result on the combined path. Never add savings from independent runs.
 
 ## 7. Nonfunctional requirements
 
