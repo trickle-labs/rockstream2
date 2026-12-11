@@ -113,6 +113,58 @@ fn plans() -> (rock_algebra::Plan, [RelationSchema; 2]) {
     )
 }
 
+#[cfg(target_os = "linux")]
+fn p25_wide_input_plans() -> (rock_algebra::Plan, [RelationSchema; 2]) {
+    let customers = Schema::new(vec![
+        field(1, "customer_id", LogicalType::BigInt),
+        field(2, "region", LogicalType::BinaryUtf8V1),
+    ])
+    .unwrap();
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let orders = Schema::new(vec![
+        field(1, "order_id", LogicalType::BigInt),
+        field(2, "customer_id", LogicalType::BigInt),
+        field(3, "amount", LogicalType::Decimal(decimal)),
+        field(4, "payload", LogicalType::BinaryUtf8V1),
+    ])
+    .unwrap();
+    let customer_key = Schema::new(vec![field(1, "customer_id", LogicalType::BigInt)]).unwrap();
+    let order_key = Schema::new(vec![field(1, "order_id", LogicalType::BigInt)]).unwrap();
+    let plan = bind_join(
+        SQL,
+        &[
+            Relation {
+                id: CUSTOMERS,
+                name: "customers",
+                schema: &customers,
+            },
+            Relation {
+                id: ORDERS,
+                name: "orders",
+                schema: &orders,
+            },
+        ],
+    )
+    .unwrap();
+    (
+        plan,
+        [
+            RelationSchema {
+                relation: CUSTOMERS,
+                version: 1,
+                key: customer_key,
+                image: customers,
+            },
+            RelationSchema {
+                relation: ORDERS,
+                version: 1,
+                key: order_key,
+                image: orders,
+            },
+        ],
+    )
+}
+
 fn count_plan(schemas: &[RelationSchema; 2]) -> rock_algebra::Plan {
     bind_join(
         COUNT_SQL,
@@ -370,6 +422,44 @@ fn expected(
             ] = row.values()
             else {
                 panic!("bad order image")
+            };
+            (
+                *id,
+                (*customer, i64::try_from(amount.coefficient()).unwrap()),
+            )
+        })
+        .collect();
+    w1g_oracle::evaluate(&customers, &orders)
+        .into_iter()
+        .map(|(region, (count, cents))| (region, (count, format_cents(cents))))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn expected_with_unused_order_payload(
+    customers: &BTreeMap<i64, Row>,
+    orders: &BTreeMap<i64, Row>,
+) -> BTreeMap<String, (i64, String)> {
+    let customers = customers
+        .iter()
+        .map(|(id, row)| {
+            let [Value::BigInt(_), Value::Text(region)] = row.values() else {
+                panic!("bad customer image")
+            };
+            (*id, region.clone())
+        })
+        .collect();
+    let orders = orders
+        .iter()
+        .map(|(id, row)| {
+            let [
+                Value::BigInt(_),
+                Value::BigInt(customer),
+                Value::Decimal(amount),
+                ..,
+            ] = row.values()
+            else {
+                panic!("bad wide order image")
             };
             (
                 *id,
@@ -4594,10 +4684,10 @@ async fn sigkill_child_mode(mode: String) {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 hot-key profile requires Linux");
     }
-    if mode == "p25-compaction-pressure" {
+    if mode == "p25-compaction-pressure" || mode == "p25-compaction-pressure-wide-input" {
         #[cfg(target_os = "linux")]
         {
-            p25_compaction_pressure_child(root).await;
+            p25_compaction_pressure_child(root, mode == "p25-compaction-pressure-wide-input").await;
             return;
         }
         #[cfg(not(target_os = "linux"))]
@@ -5629,8 +5719,12 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
 }
 
 #[cfg(target_os = "linux")]
-async fn p25_compaction_pressure_child(root: PathBuf) {
-    let (plan, schemas) = plans();
+async fn p25_compaction_pressure_child(root: PathBuf, wide_input: bool) {
+    let (plan, schemas) = if wide_input {
+        p25_wide_input_plans()
+    } else {
+        plans()
+    };
     let (durable_limits, limits) = scaled_runtime_limits();
     let transaction_limit = durable_limits.admission.max_changes_per_transaction;
     let transaction_byte_limit = durable_limits.admission.max_transaction_bytes;
@@ -5673,21 +5767,20 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         .unwrap(),
     )]);
     let decimal = DecimalType::new(18, 2).unwrap();
+    const PAYLOAD_BYTES_PER_ORDER: usize = 1_500;
+    let payload = "p".repeat(PAYLOAD_BYTES_PER_ORDER);
     let orders: BTreeMap<_, _> = (0..255)
         .map(|index| {
             let id = 100_000 + i64::from(index);
-            (
-                id,
-                Row::new(
-                    &schemas[1].image,
-                    vec![
-                        Value::BigInt(id),
-                        Value::BigInt(customer_id),
-                        Value::Decimal(Decimal::new(decimal, 100).unwrap()),
-                    ],
-                )
-                .unwrap(),
-            )
+            let mut values = vec![
+                Value::BigInt(id),
+                Value::BigInt(customer_id),
+                Value::Decimal(Decimal::new(decimal, 100).unwrap()),
+            ];
+            if wide_input {
+                values.push(Value::Text(payload.clone()));
+            }
+            (id, Row::new(&schemas[1].image, values).unwrap())
         })
         .collect();
 
@@ -5705,6 +5798,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
     let mut expected_cuts = Vec::with_capacity(4);
     let mut publication_millis = Vec::with_capacity(4);
     let mut memtable_flush_millis = Vec::with_capacity(4);
+    let mut stage_metrics = Vec::with_capacity(4);
     for epoch in 1..=4_u64 {
         let changes = if epoch == 1 {
             seed_changes.clone()
@@ -5756,7 +5850,11 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             .await
             .expect("pinned compaction-pressure read timed out")
             .unwrap();
-        let expected_cut = expected(&customers, &orders);
+        let expected_cut = if wide_input {
+            expected_with_unused_order_payload(&customers, &orders)
+        } else {
+            expected(&customers, &orders)
+        };
         assert_eq!(
             observed(&snapshot),
             expected_cut,
@@ -5765,6 +5863,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         retained_pins.push(pin);
         held_snapshots.push(snapshot);
         expected_cuts.push(expected_cut);
+        stage_metrics.push(runtime.last_stage_metrics);
 
         if epoch < 4 {
             let started = std::time::Instant::now();
@@ -5846,7 +5945,17 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
     let during_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-compaction-in-flight"), &during_profile).unwrap();
     eprintln!(
-        "P2.5 SlateDB compaction overlap: accepted_cuts=4 fanout=255 transaction_changes=256 transaction_limit={transaction_limit} transaction_byte_limit={transaction_byte_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} output_row_limit={output_row_limit} engine_byte_limit={engine_byte_limit} work_limit={work_limit} max_snapshot_bytes={max_snapshot_bytes} max_unflushed_bytes={} l0_during_output={} compacted_runs_before={} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_snapshots={} held_snapshot_backing_bytes={held_snapshot_bytes} publication_ms={publication_millis:?} completed_memtable_flush_ms={memtable_flush_millis:?} final_flush_completed_before_compaction={flush_completed_before_compaction} profile_before_reads={in_flight_profile} profile_after_reads={during_profile}",
+        "P2.5 SlateDB compaction overlap: accepted_cuts=4 fanout=255 transaction_changes=256 transaction_limit={transaction_limit} transaction_byte_limit={transaction_byte_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} output_row_limit={output_row_limit} engine_byte_limit={engine_byte_limit} work_limit={work_limit} max_snapshot_bytes={max_snapshot_bytes} wide_input={wide_input} order_payload_bytes={} total_order_payload_bytes={} max_unflushed_bytes={} l0_during_output={} compacted_runs_before={} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_snapshots={} held_snapshot_backing_bytes={held_snapshot_bytes} stage_metrics={stage_metrics:?} publication_ms={publication_millis:?} completed_memtable_flush_ms={memtable_flush_millis:?} final_flush_completed_before_compaction={flush_completed_before_compaction} profile_before_reads={in_flight_profile} profile_after_reads={during_profile}",
+        if wide_input {
+            PAYLOAD_BYTES_PER_ORDER
+        } else {
+            0
+        },
+        if wide_input {
+            PAYLOAD_BYTES_PER_ORDER * orders.len()
+        } else {
+            0
+        },
         max_snapshot_bytes * 2,
         in_flight_manifest.l0().len(),
         in_flight_manifest.compacted().len(),
@@ -6473,17 +6582,27 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn p25_slate_compaction_overlaps_exact_retained_reads_under_frozen_cap() {
+    p25_slate_compaction_case("p25-compaction-pressure", "p25-compaction-pressure").await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+#[ignore = "one-shot #483 wide-input diagnostic; run only after freezing its exact revision and limits"]
+async fn p25_slate_wide_decoded_input_compaction_overlaps_retained_reads_under_frozen_cap() {
+    p25_slate_compaction_case(
+        "p25-compaction-pressure-wide-input",
+        "p25-wide-input-compaction-pressure",
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+async fn p25_slate_compaction_case(mode: &str, directory_name: &str) {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const FROZEN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 510_689_280;
 
-    let root = new_dir("p25-compaction-pressure");
-    let child = run_p25_child(
-        &root,
-        "p25-compaction-pressure",
-        2,
-        0,
-        Some(FROZEN_ADDRESS_SPACE_LIMIT_BYTES),
-    );
+    let root = new_dir(directory_name);
+    let child = run_p25_child(&root, mode, 2, 0, Some(FROZEN_ADDRESS_SPACE_LIMIT_BYTES));
     assert!(
         child.status.success(),
         "constrained compaction-pressure child failed: {}",
