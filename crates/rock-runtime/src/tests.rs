@@ -5845,6 +5845,17 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
     }
     let during_profile = profile_fields(linux_memory_profile());
     std::fs::write(root.join("profile-compaction-in-flight"), &during_profile).unwrap();
+    eprintln!(
+        "P2.5 SlateDB compaction overlap: accepted_cuts=4 fanout=255 transaction_changes=256 transaction_limit={transaction_limit} transaction_byte_limit={transaction_byte_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} output_row_limit={output_row_limit} engine_byte_limit={engine_byte_limit} work_limit={work_limit} max_snapshot_bytes={max_snapshot_bytes} max_unflushed_bytes={} l0_during_output={} compacted_runs_before={} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_snapshots={} held_snapshot_backing_bytes={held_snapshot_bytes} publication_ms={publication_millis:?} completed_memtable_flush_ms={memtable_flush_millis:?} final_flush_completed_before_compaction={flush_completed_before_compaction} profile_before_reads={in_flight_profile} profile_after_reads={during_profile}",
+        max_snapshot_bytes * 2,
+        in_flight_manifest.l0().len(),
+        in_flight_manifest.compacted().len(),
+        held_snapshots.len(),
+    );
+
+    // Release the object-store completion boundary before awaiting a final
+    // flush that may be waiting for this compaction to publish its output.
+    boundaries.release_compaction_output.notify_one();
     if !flush_completed_before_compaction {
         tokio::time::timeout(std::time::Duration::from_secs(30), &mut final_flush)
             .await
@@ -5852,15 +5863,6 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
             .unwrap();
     }
     memtable_flush_millis.push(flush_started.elapsed().as_millis());
-    eprintln!(
-        "P2.5 SlateDB compaction overlap: accepted_cuts=4 fanout=255 transaction_changes=256 transaction_limit={transaction_limit} transaction_byte_limit={transaction_byte_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} output_row_limit={output_row_limit} engine_byte_limit={engine_byte_limit} work_limit={work_limit} max_snapshot_bytes={max_snapshot_bytes} max_unflushed_bytes={} l0_during_output={} compacted_runs_before={} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_snapshots={} held_snapshot_backing_bytes={held_snapshot_bytes} publication_ms={publication_millis:?} forced_memtable_flush_ms={memtable_flush_millis:?} profile_before_reads={in_flight_profile} profile_after_reads={during_profile}",
-        max_snapshot_bytes * 2,
-        in_flight_manifest.l0().len(),
-        in_flight_manifest.compacted().len(),
-        held_snapshots.len(),
-    );
-
-    boundaries.release_compaction_output.notify_one();
     let compaction_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let completed_manifest = loop {
         if let Some(manifest) = admin.read_manifest(None).await.unwrap()
@@ -5890,7 +5892,7 @@ async fn p25_compaction_pressure_child(root: PathBuf) {
         );
     }
     eprintln!(
-        "P2.5 SlateDB compaction complete: compacted_output_writes={} compacted_runs={} l0_after={} slatedb_files={slatedb_files} slatedb_file_bytes={slatedb_bytes} profile={after_profile} exact_cuts_verified=4",
+        "P2.5 SlateDB compaction complete: compacted_output_writes={} compacted_runs={} l0_after={} slatedb_files={slatedb_files} slatedb_file_bytes={slatedb_bytes} forced_memtable_flush_ms={memtable_flush_millis:?} profile={after_profile} exact_cuts_verified=4",
         boundaries.compaction_output_writes.load(Ordering::Acquire),
         completed_manifest.compacted().len(),
         completed_manifest.l0().len(),
