@@ -2,8 +2,8 @@ use super::*;
 use futures_util::{TryStreamExt, stream::BoxStream};
 use object_store::{
     GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion, local::LocalFileSystem,
-    memory::InMemory,
+    PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion, UploadPart,
+    local::LocalFileSystem, memory::InMemory,
 };
 use rock_core::{
     Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
@@ -15,6 +15,10 @@ use rock_meta::{
     RelationSchema, Scope, Sequence, ViewId, publication_id, snapshot_key,
 };
 use rock_sql::{Relation, bind_join};
+#[cfg(target_os = "linux")]
+use slatedb::admin::AdminBuilder;
+#[cfg(target_os = "linux")]
+use slatedb::config::{FlushOptions, FlushType};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
@@ -585,6 +589,10 @@ struct LocalStoreBoundaries {
     block_slate_write: Arc<AtomicBool>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
+    block_compaction_output: Arc<AtomicBool>,
+    compaction_output_started: Arc<tokio::sync::Notify>,
+    release_compaction_output: Arc<tokio::sync::Notify>,
+    compaction_output_writes: Arc<AtomicUsize>,
 }
 
 fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> LocalStoreBoundaries {
@@ -594,6 +602,10 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
     let block_slate_write = Arc::new(AtomicBool::new(false));
     let allocate_until_failure_on_slate_write = Arc::new(AtomicBool::new(false));
     let skip_root_puts = Arc::new(AtomicUsize::new(0));
+    let block_compaction_output = Arc::new(AtomicBool::new(false));
+    let compaction_output_started = Arc::new(tokio::sync::Notify::new());
+    let release_compaction_output = Arc::new(tokio::sync::Notify::new());
+    let compaction_output_writes = Arc::new(AtomicUsize::new(0));
     let store = Arc::new(LocalConditionalStore {
         inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
         update_lock: tokio::sync::Mutex::new(()),
@@ -603,6 +615,10 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         block_slate_write: block_slate_write.clone(),
         allocate_until_failure_on_slate_write: allocate_until_failure_on_slate_write.clone(),
         skip_root_puts: skip_root_puts.clone(),
+        block_compaction_output: block_compaction_output.clone(),
+        compaction_output_started: compaction_output_started.clone(),
+        release_compaction_output: release_compaction_output.clone(),
+        compaction_output_writes: compaction_output_writes.clone(),
         ready_path,
     });
     LocalStoreBoundaries {
@@ -613,6 +629,10 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         block_slate_write,
         allocate_until_failure_on_slate_write,
         skip_root_puts,
+        block_compaction_output,
+        compaction_output_started,
+        release_compaction_output,
+        compaction_output_writes,
     }
 }
 
@@ -4574,6 +4594,15 @@ async fn sigkill_child_mode(mode: String) {
         #[cfg(not(target_os = "linux"))]
         panic!("P2.5 hot-key profile requires Linux");
     }
+    if mode == "p25-compaction-pressure" {
+        #[cfg(target_os = "linux")]
+        {
+            p25_compaction_pressure_child(root).await;
+            return;
+        }
+        #[cfg(not(target_os = "linux"))]
+        panic!("P2.5 compaction pressure requires Linux");
+    }
     if mode == "group-quarantined" {
         let (mut durable_limits, mut constrained) = runtime_limits();
         durable_limits.max_input_segments = 5;
@@ -5600,6 +5629,247 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
 }
 
 #[cfg(target_os = "linux")]
+async fn p25_compaction_pressure_child(root: PathBuf) {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = scaled_runtime_limits();
+    let transaction_limit = durable_limits.admission.max_changes_per_transaction;
+    let transaction_byte_limit = durable_limits.admission.max_transaction_bytes;
+    let key_image_limit = durable_limits.admission.max_primary_key_images;
+    let max_input_segments = durable_limits.max_input_segments;
+    let input_row_limit = limits.engine.input_rows;
+    let state_row_limit = limits.engine.state_rows;
+    let output_row_limit = limits.engine.output_rows;
+    let engine_byte_limit = limits.engine.bytes;
+    let work_limit = limits.engine.work;
+    let max_snapshot_bytes = limits.max_snapshot_bytes;
+    let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+    let mut runtime = DurableJoinCount::open(
+        boundaries.store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits.clone(),
+        schemas.clone(),
+        &plan,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let db = runtime.db.as_ref().expect("test runtime database").clone();
+    let db_path = slate_db_path(scope(), &object_store::path::Path::from("metadata/root"));
+    let admin = AdminBuilder::new(db_path, boundaries.store.clone()).build();
+    let customer_id = 90_001;
+    let mut customers = BTreeMap::from([(
+        customer_id,
+        Row::new(
+            &schemas[0].image,
+            vec![Value::BigInt(customer_id), Value::Text("hot".to_owned())],
+        )
+        .unwrap(),
+    )]);
+    let decimal = DecimalType::new(18, 2).unwrap();
+    let orders: BTreeMap<_, _> = (0..255)
+        .map(|index| {
+            let id = 100_000 + i64::from(index);
+            (
+                id,
+                Row::new(
+                    &schemas[1].image,
+                    vec![
+                        Value::BigInt(id),
+                        Value::BigInt(customer_id),
+                        Value::Decimal(Decimal::new(decimal, 100).unwrap()),
+                    ],
+                )
+                .unwrap(),
+            )
+        })
+        .collect();
+
+    let mut seed_changes = pk_changes(CUSTOMERS, &schemas[0].key, &BTreeMap::new(), &customers);
+    seed_changes.extend(pk_changes(
+        ORDERS,
+        &schemas[1].key,
+        &BTreeMap::new(),
+        &orders,
+    ));
+    assert_eq!(seed_changes.len(), 256);
+
+    // Freeze the first qualifying output upload. The test still exercises the
+    // production compactor and only pauses its object-store completion boundary.
+    boundaries
+        .block_compaction_output
+        .store(true, Ordering::Release);
+    let compaction_started = boundaries.compaction_output_started.notified();
+    tokio::pin!(compaction_started);
+
+    let mut retained_pins = Vec::with_capacity(4);
+    let mut held_snapshots = Vec::with_capacity(4);
+    let mut expected_cuts = Vec::with_capacity(4);
+    let mut publication_millis = Vec::with_capacity(4);
+    let mut memtable_flush_millis = Vec::with_capacity(4);
+    for epoch in 1..=4_u64 {
+        let changes = if epoch == 1 {
+            seed_changes.clone()
+        } else {
+            let previous = customers.clone();
+            customers.insert(
+                customer_id,
+                Row::new(
+                    &schemas[0].image,
+                    vec![
+                        Value::BigInt(customer_id),
+                        Value::Text(format!("region-{epoch}")),
+                    ],
+                )
+                .unwrap(),
+            );
+            pk_changes(CUSTOMERS, &schemas[0].key, &previous, &customers)
+        };
+        let input = InputTransaction {
+            identity: InputIdentity {
+                client: CLIENT,
+                generation: GENERATION,
+                sequence: Sequence(epoch),
+            },
+            fence: fence(1),
+            schemas: schemas.to_vec(),
+            changes,
+        };
+        let started = std::time::Instant::now();
+        let accepted =
+            tokio::time::timeout(std::time::Duration::from_secs(30), runtime.accept(input))
+                .await
+                .expect("compaction-pressure input admission timed out")
+                .unwrap();
+        let AcceptResult::Accepted(token) = accepted else {
+            panic!("compaction pressure input at epoch {epoch} was rejected")
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            runtime.wait_for_publication(token),
+        )
+        .await
+        .expect("compaction-pressure publication timed out")
+        .unwrap();
+        publication_millis.push(started.elapsed().as_millis());
+
+        let started = std::time::Instant::now();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            }),
+        )
+        .await
+        .expect("forced memtable flush timed out")
+        .unwrap();
+        memtable_flush_millis.push(started.elapsed().as_millis());
+
+        let pin = runtime.pin_cut(Epoch(epoch)).unwrap();
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), pin.read())
+            .await
+            .expect("pinned compaction-pressure read timed out")
+            .unwrap();
+        let expected_cut = expected(&customers, &orders);
+        assert_eq!(
+            observed(&snapshot),
+            expected_cut,
+            "exact W1-G result at compaction-pressure cut {epoch}"
+        );
+        retained_pins.push(pin);
+        held_snapshots.push(snapshot);
+        expected_cuts.push(expected_cut);
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(30), &mut compaction_started)
+        .await
+        .expect("SlateDB did not begin a compacted SST output within 30 seconds");
+    let in_flight_profile = profile_fields(linux_memory_profile());
+    let (engine_state_rows, engine_state_bytes) = runtime.views[&runtime.default_group].views
+        [&ViewId(scope().stream)]
+        .engine
+        .accounted_state()
+        .expect("engine state charge overflowed");
+    assert!(engine_state_rows > 0 && engine_state_rows <= state_row_limit);
+    assert!(engine_state_bytes > 0 && engine_state_bytes <= engine_byte_limit);
+    let held_snapshot_bytes =
+        held_snapshot_backing_bytes(&held_snapshots, held_snapshots.capacity());
+    let in_flight_manifest = admin
+        .read_manifest(None)
+        .await
+        .unwrap()
+        .expect("SlateDB manifest missing during compaction");
+
+    // Read every durable cut while the compactor is paused before publishing
+    // its output object. This checks that retained readers still resolve their
+    // exact source versions while maintenance is active.
+    for (index, (pin, expected_cut)) in retained_pins.iter().zip(&expected_cuts).enumerate() {
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), pin.read())
+            .await
+            .expect("retained pinned read timed out during compaction")
+            .unwrap();
+        assert_eq!(
+            observed(&snapshot),
+            *expected_cut,
+            "retained durable cut {} during compaction",
+            index + 1
+        );
+    }
+    let during_profile = profile_fields(linux_memory_profile());
+    std::fs::write(root.join("profile-compaction-in-flight"), &during_profile).unwrap();
+    eprintln!(
+        "P2.5 SlateDB compaction overlap: accepted_cuts=4 fanout=255 transaction_changes=256 transaction_limit={transaction_limit} transaction_byte_limit={transaction_byte_limit} key_image_limit={key_image_limit} max_input_segments={max_input_segments} input_row_limit={input_row_limit} state_row_limit={state_row_limit} output_row_limit={output_row_limit} engine_byte_limit={engine_byte_limit} work_limit={work_limit} max_snapshot_bytes={max_snapshot_bytes} max_unflushed_bytes={} l0_during_output={} compacted_runs_before={} engine_state_rows={engine_state_rows} engine_state_bytes={engine_state_bytes} held_snapshots={} held_snapshot_backing_bytes={held_snapshot_bytes} publication_ms={publication_millis:?} forced_memtable_flush_ms={memtable_flush_millis:?} profile_before_reads={in_flight_profile} profile_after_reads={during_profile}",
+        max_snapshot_bytes * 2,
+        in_flight_manifest.l0().len(),
+        in_flight_manifest.compacted().len(),
+        held_snapshots.len(),
+    );
+
+    boundaries.release_compaction_output.notify_one();
+    let compaction_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let completed_manifest = loop {
+        if let Some(manifest) = admin.read_manifest(None).await.unwrap()
+            && !manifest.compacted().is_empty()
+            && boundaries.compaction_output_writes.load(Ordering::Acquire) > 0
+        {
+            break manifest;
+        }
+        assert!(
+            tokio::time::Instant::now() < compaction_deadline,
+            "compaction output did not reach a compacted manifest within 30 seconds"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    let after_profile = profile_fields(linux_memory_profile());
+    let (slatedb_files, slatedb_bytes) = slatedb_file_bytes(&root.join("g2/db"));
+    for (index, (pin, expected_cut)) in retained_pins.iter().zip(&expected_cuts).enumerate() {
+        let snapshot = tokio::time::timeout(std::time::Duration::from_secs(30), pin.read())
+            .await
+            .expect("retained pinned read timed out after compaction")
+            .unwrap();
+        assert_eq!(
+            observed(&snapshot),
+            *expected_cut,
+            "retained durable cut {} after compaction",
+            index + 1
+        );
+    }
+    eprintln!(
+        "P2.5 SlateDB compaction complete: compacted_output_writes={} compacted_runs={} l0_after={} slatedb_files={slatedb_files} slatedb_file_bytes={slatedb_bytes} profile={after_profile} exact_cuts_verified=4",
+        boundaries.compaction_output_writes.load(Ordering::Acquire),
+        completed_manifest.compacted().len(),
+        completed_manifest.l0().len(),
+    );
+    std::fs::write(root.join("profile-compaction-complete"), &after_profile).unwrap();
+}
+
+#[cfg(target_os = "linux")]
 async fn wait_for_marker(path: &FsPath) {
     for _ in 0..500 {
         if path.exists() {
@@ -6171,6 +6441,49 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+async fn p25_slate_compaction_overlaps_exact_retained_reads_under_frozen_cap() {
+    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const FROZEN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 510_689_280;
+
+    let root = new_dir("p25-compaction-pressure");
+    let child = run_p25_child(
+        &root,
+        "p25-compaction-pressure",
+        2,
+        0,
+        Some(FROZEN_ADDRESS_SPACE_LIMIT_BYTES),
+    );
+    assert!(
+        child.status.success(),
+        "constrained compaction-pressure child failed: {}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+    eprintln!(
+        "P2.5 constrained compaction-pressure child output:\n{}",
+        String::from_utf8_lossy(&child.stderr).trim()
+    );
+    for phase in ["in-flight", "complete"] {
+        let profile =
+            std::fs::read_to_string(root.join(format!("profile-compaction-{phase}"))).unwrap();
+        let vm_peak_bytes = parse_profile_field(&profile, "vm_peak_kib")
+            .checked_mul(1024)
+            .unwrap();
+        let headroom_bytes = FROZEN_ADDRESS_SPACE_LIMIT_BYTES
+            .checked_sub(vm_peak_bytes)
+            .unwrap();
+        assert!(
+            headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
+            "compaction {phase} consumed the frozen reserve: profile={profile} limit={FROZEN_ADDRESS_SPACE_LIMIT_BYTES}"
+        );
+        eprintln!(
+            "P2.5 compaction {phase} frozen address-space reserve: headroom_bytes={headroom_bytes} profile={profile} limit_bytes={FROZEN_ADDRESS_SPACE_LIMIT_BYTES}"
+        );
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
     const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_648;
@@ -6515,7 +6828,71 @@ struct LocalConditionalStore {
     block_slate_write: Arc<AtomicBool>,
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
+    block_compaction_output: Arc<AtomicBool>,
+    compaction_output_started: Arc<tokio::sync::Notify>,
+    release_compaction_output: Arc<tokio::sync::Notify>,
+    compaction_output_writes: Arc<AtomicUsize>,
     ready_path: Option<PathBuf>,
+}
+
+#[derive(Debug)]
+struct GatedMultipartUpload {
+    inner: Box<dyn MultipartUpload>,
+    location: object_store::path::Path,
+    block_compaction_output: Arc<AtomicBool>,
+    compaction_output_started: Arc<tokio::sync::Notify>,
+    release_compaction_output: Arc<tokio::sync::Notify>,
+    compaction_output_writes: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl MultipartUpload for GatedMultipartUpload {
+    fn put_part(&mut self, data: PutPayload) -> UploadPart {
+        self.inner.put_part(data)
+    }
+
+    async fn complete(&mut self) -> object_store::Result<PutResult> {
+        gate_compaction_output(
+            &self.location,
+            &self.block_compaction_output,
+            &self.compaction_output_started,
+            &self.release_compaction_output,
+        )
+        .await;
+        let result = self.inner.complete().await?;
+        if is_compacted_sst(&self.location) {
+            self.compaction_output_writes.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(result)
+    }
+
+    async fn abort(&mut self) -> object_store::Result<()> {
+        self.inner.abort().await
+    }
+}
+
+fn is_compacted_sst(location: &object_store::path::Path) -> bool {
+    let location = location.as_ref();
+    location.starts_with("g2/db/") && location.contains("/compacted/") && location.ends_with(".sst")
+}
+
+async fn gate_compaction_output(
+    location: &object_store::path::Path,
+    block_compaction_output: &AtomicBool,
+    compaction_output_started: &tokio::sync::Notify,
+    release_compaction_output: &tokio::sync::Notify,
+) {
+    if !is_compacted_sst(location) {
+        return;
+    }
+    if block_compaction_output.swap(false, Ordering::AcqRel) {
+        eprintln!(
+            "P2.5 SlateDB compacted SST write is in flight: path={}",
+            location.as_ref()
+        );
+        compaction_output_started.notify_one();
+        release_compaction_output.notified().await;
+    }
 }
 
 impl fmt::Display for LocalConditionalStore {
@@ -6532,6 +6909,13 @@ impl ObjectStore for LocalConditionalStore {
         payload: PutPayload,
         mut options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        gate_compaction_output(
+            location,
+            &self.block_compaction_output,
+            &self.compaction_output_started,
+            &self.release_compaction_output,
+        )
+        .await;
         let _guard = self.update_lock.lock().await;
         let physical = local_path(location);
         if let PutMode::Update(expected) = &options.mode {
@@ -6561,6 +6945,9 @@ impl ObjectStore for LocalConditionalStore {
             }
         }
         let result = self.inner.put_opts(&physical, payload, options).await?;
+        if is_compacted_sst(location) {
+            self.compaction_output_writes.fetch_add(1, Ordering::AcqRel);
+        }
         let is_slate_write = location.as_ref().starts_with("g2/db/");
         if is_slate_write
             && self
@@ -6605,7 +6992,19 @@ impl ObjectStore for LocalConditionalStore {
         location: &object_store::path::Path,
         options: PutMultipartOptions,
     ) -> object_store::Result<Box<dyn MultipartUpload>> {
-        self.inner.put_multipart_opts(location, options).await
+        let inner = self.inner.put_multipart_opts(location, options).await?;
+        if is_compacted_sst(location) {
+            Ok(Box::new(GatedMultipartUpload {
+                inner,
+                location: location.clone(),
+                block_compaction_output: self.block_compaction_output.clone(),
+                compaction_output_started: self.compaction_output_started.clone(),
+                release_compaction_output: self.release_compaction_output.clone(),
+                compaction_output_writes: self.compaction_output_writes.clone(),
+            }))
+        } else {
+            Ok(inner)
+        }
     }
 
     async fn get_opts(
