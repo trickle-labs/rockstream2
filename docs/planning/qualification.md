@@ -203,6 +203,8 @@ These are workload families, not official benchmark compliance claims. Name modi
 
 ### W5 replay and repeated changes
 
+`scripts/check-fast.sh postgres` captures the four transactions below with PostgreSQL 18 `RETURNING` and feeds their before/after images into the [durable runtime tests](../../crates/rock-runtime/tests/w1g/continuations.rs). This single-writer control uses transaction ordinals for direct-write identities. Snapshot handoff, WAL feedback, process faults and delivery remain separate requirements.
+
 For [MS-100](implementation-plan.md#6-g3a-real-world-single-node-sql-and-live-connectors), try to break source deduplication with three commits. Reuse the [W1-G query](../../fixtures/w1g/query.sql) and the first two [fixture epochs](../../fixtures/w1g/transactions.csv) without changing the golden workload. Use full before-images and a single source incarnation. The labels below denote source boundaries, independent of Rockstream epoch numbers. Amounts are cents.
 
 | Boundary | PostgreSQL action | Complete result as (region, count, revenue) |
@@ -268,7 +270,7 @@ For group delivery, maintain orders and balances in one atomic group. Disconnect
 
 ### Same result, different next update
 
-**Proposed post-G2 diagnostic for MS-100/MS-110 and MS-200.** A correct first read can hide missing maintenance state. Use two independent runs of the [W1-G query](../../fixtures/w1g/query.sql). Keep the [golden transactions](../../fixtures/w1g/transactions.csv) unchanged on disk. In each run apply epochs 0 and 1, then use the following continuation **instead of** epochs 2 and 3. Amounts below are integer cents.
+**Post-G2 diagnostic for MS-100/MS-110 and MS-200.** A correct first read can hide missing maintenance state. Use two independent runs of the [W1-G query](../../fixtures/w1g/query.sql). Keep the [golden transactions](../../fixtures/w1g/transactions.csv) unchanged on disk. In each run apply epochs 0 and 1, then use the following continuation **instead of** epochs 2 and 3. Amounts below are integer cents.
 
 - **A** uses both epochs unchanged.
 - **B** changes only the two positive order amounts in epoch 1. Set order 102 to 400 and order 104 to 2500. Keep their customer IDs and all retractions unchanged.
@@ -289,6 +291,8 @@ The move retracts the complete South row and inserts two rows in either run. Com
 Reuse the [storage evolution comparison](#8-benchmark-protocol) and [ADR 0004](../adr/0004-arrangement-storage.md#storage-evolution). Count manifest bytes and root requests, input segments replayed, result records folded, index probes, peak memory, object I/O and debt through drain. Charge work deferred to the first read or write. If replay is bounded but loading the live data dominates, vary unrelated keys at fixed history depth under W8, including state beyond RAM where supported. Measure idle requests and wake costs separately under W13 for eligible workloads. Continuous CDC retains its source obligations. [W15](#w15-branching) still requires zero inherited replay at B3.
 
 ### Distinguishing sharing from factorization
+
+Run `cargo test --locked -p rock-runtime --test w1g_fused_isolated -- --show-output` for the bounded [recovery, private-view and hot-key controls](../../crates/rock-runtime/tests/w1g/continuations.rs). They reopen SlateDB over an in-memory object store and report logical engine work. The ten-segment ceiling is test-only. These controls establish no provider, sustained performance, sharing or factorization result.
 
 Use the same histories to choose a first experiment under [ADR 0006](../adr/0006-sharing-and-optimization.md). Freeze the service envelope, material benefit, protected regressions and finite budget before comparison. Change one mechanism at a time.
 
