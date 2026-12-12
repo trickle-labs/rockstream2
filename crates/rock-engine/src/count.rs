@@ -148,6 +148,10 @@ pub struct CountEngine<'a> {
 }
 
 impl<'a> CountEngine<'a> {
+    pub(super) fn accounted_state(&self) -> (usize, usize) {
+        (self.state_rows, self.state_bytes)
+    }
+
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         if contains_slot_avg(plan) {
             return Err(Error::UnsupportedPlan);

@@ -2414,10 +2414,22 @@ mod tests {
         .close()
         .await
         .unwrap();
+        let (root, _) = load_retention_root(&store, hybrid_name).await.unwrap();
+        root.validate_hybrid().unwrap();
+        let checkpoint24 = root.checkpoint24.unwrap();
+        let checkpoint32 = root.checkpoint32.unwrap();
         let hybrid_admin = slatedb::admin::AdminBuilder::new(format!("{hybrid_name}/index"), store.clone())
             .build();
         let checkpoints_after_writer_reopen = hybrid_admin.list_checkpoints(None).await.unwrap();
-        assert_eq!(checkpoints_after_writer_reopen.len(), 2);
+        let non_expiring = checkpoints_after_writer_reopen
+            .iter()
+            .filter(|checkpoint| checkpoint.expire_time.is_none())
+            .map(|checkpoint| checkpoint.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            non_expiring,
+            std::collections::HashSet::from([checkpoint24, checkpoint32])
+        );
         let (hybrid_objects, hybrid_bytes) =
             measure_bounded_retained_bytes(store.clone(), hybrid_name)
                 .await
@@ -2460,21 +2472,19 @@ mod tests {
             }
         }
 
-        let (root, _) = load_retention_root(&store, hybrid_name).await.unwrap();
-        root.validate_hybrid().unwrap();
-        let checkpoint24 = root.checkpoint24.unwrap();
-        let checkpoint32 = root.checkpoint32.unwrap();
         let admin =
             slatedb::admin::AdminBuilder::new(format!("{hybrid_name}/index"), store.clone())
                 .build();
         let checkpoints = admin.list_checkpoints(None).await.unwrap();
-        assert_eq!(checkpoints.len(), 2);
-        assert!(checkpoints
+        let non_expiring = checkpoints
             .iter()
-            .any(|checkpoint| checkpoint.id == checkpoint24));
-        assert!(checkpoints
-            .iter()
-            .any(|checkpoint| checkpoint.id == checkpoint32));
+            .filter(|checkpoint| checkpoint.expire_time.is_none())
+            .map(|checkpoint| checkpoint.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            non_expiring,
+            std::collections::HashSet::from([checkpoint24, checkpoint32])
+        );
 
         assert_bounded_hybrid_missing_delta_fails_closed(store.clone(), hybrid_name, "")
             .await

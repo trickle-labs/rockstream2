@@ -1,6 +1,6 @@
 # ADR 0002: independent publication groups with compatible logical cuts
 
-**Status:** Proposed architectural commitment; implementation unqualified. **Date:** 2026-11-25. **Owners:** storage/consistency and runtime roles.
+**Status:** Working architectural commitment; the [#448 closeout](https://github.com/trickle-labs/rockstream2/issues/448#issuecomment-7524709762) records scoped local group/publication and quarantine evidence. Full G2 and later sharing/distributed qualification remain outstanding. **Date:** 2026-11-25. **Owners:** storage/consistency and runtime roles.
 
 ## Context
 

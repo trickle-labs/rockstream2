@@ -1,0 +1,13 @@
+.git
+.aws
+.codex
+.p2p
+evidence
+rockstream-data/
+**/rockstream-data/
+target
+**/target
+**/.env
+**/.env.*
+**/*.pem
+**/*.key

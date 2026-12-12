@@ -10,13 +10,13 @@ Existing streaming databases typically force a painful trade-off between operati
 
 1. **Single binary, portable Kubernetes production:** Run locally with one command. Kubernetes is the sole supported production deployment platform, using one OCI image, a Helm chart and qualified object storage. No separately operated etcd, ZooKeeper, Redis, SQL catalog or proprietary cloud service is required by Rockstream. See [ADR 0016](docs/adr/0016-kubernetes-production-deployment.md).
 2. **Workload-wide shared and factorized IVM:** DBSP semantics over Apache Arrow and DataFusion with shared canonical arrangements and algebraically verified partial aggregation/factorization (F-IVM) where it cuts lifetime cost.
-3. **Cloud-native durability with a measured storage choice:** Object-backed authority, atomic publication and exact-parent recovery are fixed contracts. Immutable delta traces plus SlateDB working indexes and bounded overlays are the current candidate; G2 selects and qualifies one layout against the applicable correctness, recovery, resource and cost limits; the bounded G0.2 integration does not make that choice. [ADR 0015](docs/adr/0015-azure-first-object-storage.md) records the bounded Azure storage experiment and Silo for local development and routine tests; neither establishes a production provider preference or qualification.
-4. **Honest cloud latency profiles:** An **Object-Native** default (zero resident coordination, pre-allocated owner-generation namespaces, scale-to-zero eligible) and an optional G4+ **Low-Latency Cloud** profile (embedded OpenRaft metadata tier and optional cross-AZ fast WAL tier, adopted only on measured evidence). Latency targets are hypotheses until G0/G4.0 measure them: sub-5 ms warm cached reads, ~150 ms–1.5 s object-store freshness (prior S3-derived target, not an Azure prediction), `<10 ms` strict-latest and `≤100 ms` end-to-end freshness for the optional profile.
+3. **Cloud-native durability with a measured storage choice:** Object-backed authority, atomic publication and exact-parent recovery are fixed contracts. [ADR 0004](docs/adr/0004-arrangement-storage.md) selects pure SlateDB history for the initial bounded G2 profile, with signed result deltas and pending-descriptor staging. The hybrid immutable-delta/working-index/overlay layout remains unselected; full G2 qualification remains required. [ADR 0015](docs/adr/0015-azure-first-object-storage.md) records the bounded Azure storage experiment and Silo for local development and routine tests; neither establishes a production provider preference or qualification.
+4. **Honest cloud latency profiles:** An **Object-Native** default (zero resident coordination, generation-fenced staging, scale-to-zero eligible) and an optional G4+ **Low-Latency Cloud** profile (embedded OpenRaft metadata tier and optional cross-AZ fast WAL tier, adopted only on measured evidence). Latency targets remain unmeasured: sub-5 ms warm cached reads, `<10 ms` strict-latest and `≤100 ms` end-to-end freshness for the optional profile. The prior ~150 ms–1.5 s object-store freshness hypothesis assumed the earlier S3-derived namespace-only publication protocol, not the selected pending-descriptor path or Azure performance. Measure the selected path including reservation and reconciliation under [ADR 0003](docs/adr/0003-publication-and-metadata.md).
 5. **Exact, independently verified SQL semantics:** Checked widened integer/decimal arithmetic, retractions, `Q(empty)` initialization, and independent PostgreSQL/batch oracle verification from day one.
 
 **Repository status:** G0 is complete and G1 is accepted for its declared semantic envelope at [the recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. The Rust workspace, independent W1-G oracle, native-kernel spike and bounded Quint model have scoped evidence records. G1 acceptance does not qualify the G2 storage/runtime profile or public API/deployment capabilities; performance targets remain unmeasured hypotheses. Baseline audit was prepared against Rockstream commit [`d3f973a`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478) (`0.72.0`).
 
-**Immediate execution order:** G1 is accepted at the exact code baseline recorded in the [verification ledger](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). Continue with G2 under the [implementation plan](docs/planning/implementation-plan.md#5-g2-durable-single-node-vertical-slice), beginning with its prerequisite-backed durable single-node increment. PostgreSQL 18.7 remains the selected oracle baseline. This does not claim G2 qualification or production readiness.
+**Where to resume.** The [implementation plan](docs/planning/implementation-plan.md) points to the current milestone and its live issue. Agents choose how to deliver the authorized outcome. At [milestone review](docs/design/agent-development.md#milestone-review), the maintainer assesses the evidence and decides what to authorize next. PostgreSQL 18.7 remains the selected oracle baseline.
 
 ## Start here
 
@@ -37,6 +37,7 @@ For coding agents, [AGENTS.md](AGENTS.md) is the mandatory entry point. It requi
 | [Requirements](docs/planning/requirements.md) | Product thesis, guarantees, target workloads, and honest profile SLOs |
 | [Implementation plan](docs/planning/implementation-plan.md) | The single roadmap: gate ladder, work IDs, exit evidence, and stop/pivot signals (`G0 → G1 → G2 → G3a`, independent IVM capabilities, and profile-based `G6-S`/`G6-D`) |
 | [Implementation start](docs/planning/implementation-start.md) | Two-track G0 kill-switch probes, canonical `W1-G` golden workload, and initial issue seeds |
+| [Local W1-G quickstart](docs/quickstart-local.md) | Runnable single-process PostgreSQL-wire profile, supported SQL envelope, explicit resource bounds, and stop/restart recovery steps |
 | [Decision records](docs/adr/README.md) | Architectural commitments, alternatives, and decision gates (`ADR 0001`–`0014`) |
 | [Current-system audit](docs/research/current-system-audit.md) | Evidence-based comparison with Rockstream v1 |
 | [Implementation experience report](docs/research/implementation-experience-report.md) | Lessons from Rockstream v1's delivery history, verification, and CI |
@@ -59,7 +60,7 @@ For coding agents, [AGENTS.md](AGENTS.md) is the mandatory entry point. It requi
 
 Build Rockstream 2 **step by step** from one executable vertical slice. [ADR 0013](docs/adr/0013-minimum-mechanisms-and-independent-qualification.md) preserves the ambition of workload-wide cloud-native IVM while removing unrelated release dependencies: single-node production can qualify without distribution, and useful sharing/factorization can qualify without independent scheduling. Every profile keeps its full applicable correctness, recovery, security, resource and economic evidence. Each mechanism is adopted at the first gate whose acceptance needs it ([ADR 0012](docs/adr/0012-staged-mechanism-adoption.md)); every gate ends in an artifact a named audience can run. The [implementation plan](docs/planning/implementation-plan.md) is the single authority for gate contents, exit evidence, and stop/pivot signals; this is the summary.
 
-[ADR 0014](docs/adr/0014-incremental-delivery-and-earned-complexity.md) defines the next concrete simplification: a compact metadata manifest and one operation per root CAS, with batching/paging earned by measured need. Follow the [runnable increments](docs/planning/implementation-plan.md#incremental-build-sequence) from exact semantics through durable accept/publish/read/recover, complete the preview, then prove a selected shared or factorized gain. An internal demonstration does not qualify a preview, and early cost diagnostics do not replace the real-partner production gate.
+[ADR 0014](docs/adr/0014-incremental-delivery-and-earned-complexity.md) starts metadata with a compact manifest and one operation per root CAS. Batching and paging require a measured need. The [product milestones](docs/planning/implementation-plan.md#incremental-build-sequence) follow one application through durable recovery, live PostgreSQL updates and resumable subscriptions. Use workload costs to choose where to share state, factorize computation or scale reads and maintenance. The gates below define which claims need independent evidence.
 
 | Gate | Release artifact | Headline scope |
 | --- | --- | --- |
@@ -104,10 +105,17 @@ and [test pyramid issue #95](https://github.com/trickle-labs/rockstream2/issues/
 
 ### Full fast baseline
 
-The hosted `fast` aggregate runs the full fast baseline first, then the
-standalone probe except for the reviewed narrow case described below. This
-replaces the former separate `fast` and `g0-2-probe` job statuses;
-qualification requirements are unchanged.
+The hosted Fast workflow always runs the selector/contract regressions and
+pinned documentation/link checks on the checked-out integration revision. On
+first-attempt PRs, only nonempty diffs modifying existing regular Markdown files
+directly under `docs/adr/` or `docs/planning/` may omit the engine baseline.
+All other changes, uncertainty, main pushes and full workflow reruns retain the
+full fast baseline, standalone storage probe and local Silo smoke. The final
+`fast` job requires a successful selection/check job and exactly the applicable
+engine outcome; missing, failed, canceled or unexpectedly skipped evidence
+cannot qualify. Reviewers can demand full evidence via **Re-run all jobs** on
+the exact current integration revision. A partial rerun is not a full override.
+Qualification and independent semantic/contract review requirements are unchanged.
 
 CI pins the official PostgreSQL 18.7 multi-platform image index to
 `sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328`
@@ -148,25 +156,24 @@ on warnings, untracked or escaping paths, unsupported/text fragment formats,
 and ambiguous percent or glob paths. It limits each text file to 4 MiB, total text
 to 32 MiB, each subprocess output to 16 MiB and each subprocess to 30 seconds.
 External URLs, undefined references and semantic/contract consistency are not
-checked. It is not yet a CI selection gate.
+checked. Hosted Fast uses the same pinned checker and regression suite.
 
 After that bootstrap, run `scripts/check-all.sh` for the complete local
 baseline, with disposable PostgreSQL, Docker and Silo prerequisites as
 described below and in [the probe guide](probes/g0-2/README.md). It runs the
 documentation checks and the hosted aggregate's checks: the full fast baseline,
-the standalone probe tests and the Silo smoke. The documentation checks are
-currently local only.
+the standalone probe tests and the Silo smoke. The local command always runs
+the complete baseline, independently of hosted selection.
 
-For a PR whose integration diff only modifies the existing W1-G kernel source,
-CI may skip the standalone storage probe when its reviewed dependency identities
-are unchanged. Unknown changes, dependency drift, invalid label data, a missing
-override label or an unavailable label lookup run it. A reviewer can add
-the `full-probe` label to request the probe. Verify the resulting Actions run
-was created after the label was added, tested the current integration revision,
-reported `Storage probe: run`, and passed both the probe tests and Silo smoke;
-a green status from an earlier or concurrent run is insufficient. Revalidate the current integration and reviewer-requested scope if the head, base
-or label changes; independently review material changes or reconciliation rather
-than repeating unchanged review work. Main always runs the probe.
+Revalidate the current integration revision if the PR head or base changes;
+independently review material changes or reconciliation rather than repeating
+unchanged review work. A base advance or retarget need not start a new run;
+obtain fresh evidence for the current integration revision (for example, by
+updating the PR branch against main). Rerunning an older run does not test a
+newer integration tree. Reviewers can still request additional risk-specific
+checks; record their successful exact-revision evidence before integration.
+Main always runs the full fast baseline, standalone
+storage probe and local Silo smoke.
 
 With Rust 1.100.1, Python 3, PostgreSQL 18.7 and `psql` installed, start a
 local PostgreSQL instance and set the usual `PGHOST`, `PGPORT`, `PGUSER` and
@@ -177,4 +184,9 @@ cross-term negative controls, and the PostgreSQL W1-G cuts. This is not G0
 qualification; the queue-inclusive CI timing objective and broader donor inventory remain open. See the [scoped G0.1 decision](evidence/g0-1/scoped-correctness-decision.md). The dependency
 policy checks the complete all-features resolved graph for paths between
 workspace crates, including paths through external dependencies. Resolved path
-dependencies must be workspace members.
+dependencies must be workspace members. A separate normal/build-edge traversal
+prevents production crates from depending on independent verification crates
+and excludes selected infrastructure packages from the pure semantic crates.
+This all-features, all-targets graph is conservative, not the composition of a
+particular target or feature build; its package exclusions do not prove the
+absence of all I/O.

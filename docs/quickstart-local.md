@@ -1,0 +1,121 @@
+# Local W1-G quickstart
+
+This executable is a local development profile for the frozen W1-G workload. It serves one named view through PostgreSQL wire protocol and persists its catalog, accepted inputs, SlateDB working state and publications under one local data directory.
+
+The supported envelope is one process on one machine, loopback clients, the `customers` and `orders` input tables, and `analytics.sales_by_region`. This is a trusted single-user development profile: it uses cleartext password authentication over loopback (`sslmode=disable`) and is not protected from other local processes. Do not expose the listener to an untrusted network. The local owner lock rejects a second process using the same data directory. The executable reports its effective Tokio worker and blocking thread limits, SQL limits, connection limit and selected runtime bounds on its `READY` line.
+
+## Start
+
+Use a clean local directory and configure exactly one password source. The environment-value source is convenient for the native quickstart:
+
+```sh
+export ROCKSTREAM_LOCAL_PASSWORD='local-development-password'
+export PGPASSWORD="$ROCKSTREAM_LOCAL_PASSWORD"
+cargo run -p rock-cli -- --data-dir ./rockstream-data --port 55432
+```
+
+For a mounted secret file, unset `ROCKSTREAM_LOCAL_PASSWORD` and set `ROCKSTREAM_LOCAL_PASSWORD_FILE` to the file path instead:
+
+```sh
+unset ROCKSTREAM_LOCAL_PASSWORD
+export ROCKSTREAM_LOCAL_PASSWORD_FILE=/run/secrets/rockstream-local-password
+unset PGPASSWORD
+cargo run -p rock-cli -- --data-dir ./rockstream-data --port 55432
+```
+
+The referenced regular file is read once at startup. Its contents are used verbatim and must be 12–1024 UTF-8 bytes without NUL; do not add a trailing newline. With the file source, `psql` prompts for the password unless a separate protected `PGPASSFILE` is configured.
+
+The server listens on `127.0.0.1` only. This initial resource profile fixes Tokio at 1 worker thread and at most 1 blocking thread. It admits at most 4 concurrent pgwire connections; `--max-connections` may lower that to 1–4. The Tokio settings are held to the low-concurrency baseline used to compare the local runtime against #483's measured profiles. This is an explicit candidate configuration, not a P2.5 resource qualification; #483's prior higher-thread reserve failures remain open.
+
+| Option | Default | Allowed |
+| --- | ---: | ---: |
+| Tokio worker threads | 1 | fixed at 1 |
+| Tokio blocking threads | 1 | fixed at 1 |
+| `--max-connections` | 4 | 1–4 |
+| `--port` | 55432 | 0–65535 (`0` selects an ephemeral port) |
+
+`--data-dir PATH` selects the local durable root. The `READY` line prints the actual bound address and the effective thread, connection and request bounds. The local profile does not change allocator behavior or the frozen qualification caps and reserves.
+
+## Write, wait and read
+
+Connect with `psql` using the readiness address:
+
+```sh
+psql "host=127.0.0.1 port=55432 user=rockstream_local dbname=rockstream sslmode=disable"
+```
+
+The fixed W1-G tables are:
+
+```sql
+-- customers(customer_id BIGINT PRIMARY KEY, region TEXT)
+-- orders(order_id BIGINT PRIMARY KEY, customer_id BIGINT, amount DECIMAL(18, 2))
+```
+
+Use keyed SQL in a sequenced transaction. `COMMIT` reports durable acceptance; the status token can be retained and passed to the explicit publication wait:
+
+```sql
+SET rockstream.sequence = 1;
+BEGIN;
+INSERT INTO customers (customer_id, region) VALUES (7, 'north');
+INSERT INTO orders (order_id, customer_id, amount) VALUES (70, 7, 1.25);
+COMMIT;
+
+SELECT rockstream_write_status(1);
+-- Copy the opaque token from the status row into the quoted literal below.
+WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
+
+BEGIN READ ONLY;
+SELECT * FROM analytics.sales_by_region;
+COMMIT;
+```
+
+The pinned result is one row: `north | 1 | 1.25`. Apply a keyed change at the next sequence. This restart check resolves its accepted token and result after restarting:
+
+```sql
+SET rockstream.sequence = 2;
+BEGIN;
+UPDATE customers SET region = 'west' WHERE customer_id = 7;
+COMMIT;
+-- Stop the server with Ctrl-C before querying status or waiting for publication.
+```
+
+Restart the server with the same `--data-dir` before querying sequence 2's status or explicitly waiting for publication. Then reconcile and wait for the accepted token:
+
+```sql
+SELECT rockstream_write_status(2);
+-- Copy the accepted token from the status row.
+WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
+BEGIN READ ONLY;
+SELECT * FROM analytics.sales_by_region;
+COMMIT;
+```
+
+The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-postgres` with typed primary-key parameters, replays the canonical four-epoch W1-G fixture through the same binary and compares every cut against its frozen rows and the independent batch oracle.
+
+## Restart
+
+The process test acknowledges sequence 2 with `COMMIT`, closes the client, sends SIGTERM before querying its status or explicitly waiting for publication, waits for the predecessor process to exit, then restarts with the same data directory. It reads the durable acceptance status, waits for the token and checks the exact pinned result. Ctrl-C and SIGTERM stop the server after client work is complete; shutdown does not promise to drain arbitrary in-flight clients.
+
+This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
+
+## OCI image
+
+Build the same executable from a committed revision using only tracked source paths, so local data and credentials are not sent as the Docker context:
+
+```sh
+git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build -t rockstream2:dev -
+```
+
+The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or Kubernetes Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary quickstart for SQL on this host. Do not publish or expose this cleartext-password local profile to a network. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.
+
+## Retire and recover the local view
+
+The executable can durably drop its configured W1-G view outside a transaction:
+
+```sql
+DROP VIEW analytics.sales_by_region;
+SELECT * FROM rockstream_catalog();
+SELECT * FROM rockstream_progress();
+```
+
+The catalog retains the view tombstone and progress reports `dropped = true`. After stopping and restarting with the same data directory, the executable serves the catalog and progress functions without an active result view; selecting the dropped view returns SQLSTATE `42P01`. This checks the selected local tombstone path only and does not claim recovery after local files are lost.

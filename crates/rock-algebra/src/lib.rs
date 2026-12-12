@@ -1,5 +1,6 @@
 //! Typed relational meaning for complete, in-memory snapshots.
 
+mod descriptor;
 mod snapshot_weight;
 mod wide_integer;
 

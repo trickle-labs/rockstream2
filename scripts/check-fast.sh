@@ -19,10 +19,15 @@ run() {
 workspace_rust() {
     run cargo fmt --all -- --check
     run cargo clippy --workspace --all-targets --locked -- -D warnings
-    run cargo test --workspace --locked
+    # Keep process-RLIMIT profiles out of the parallel workspace test load.
+    # Show reports from these executions so CI does not rerun them for output.
+    run cargo test --workspace --locked -- --skip p25_ --show-output
+    run cargo test -p rock-runtime --locked p25_ -- --test-threads=1 --show-output
 }
 
 workspace_python() {
+    # The offline Cargo fixtures resolve dependencies for all targets.
+    run cargo fetch --locked
     run python3 -B -m unittest discover -s tests -p 'test_*.py'
 }
 
@@ -53,7 +58,7 @@ case "${1-all}" in
         postgres
         ;;
     semantic)
-        run cargo test --workspace --locked --offline
+        run cargo test --workspace --locked --offline -- --skip p25_
         run python3 scripts/check-cross-term.py
         ;;
     workspace)
