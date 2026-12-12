@@ -162,6 +162,7 @@ pub struct CatalogViewRecord {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatalogSnapshot {
+    pub root_fence: Option<Fence>,
     pub schemas: Vec<CatalogSchemaRecord>,
     pub views: Vec<CatalogViewRecord>,
 }
@@ -3346,7 +3347,10 @@ fn catalog_snapshot(
     if manifest.catalog.len() > bound || view_count > bound {
         return Err(DurableError::ResourceLimit);
     }
-    let mut snapshot = CatalogSnapshot::default();
+    let mut snapshot = CatalogSnapshot {
+        root_fence: Some(manifest.fence),
+        ..CatalogSnapshot::default()
+    };
     snapshot
         .schemas
         .try_reserve_exact(manifest.catalog.len())
