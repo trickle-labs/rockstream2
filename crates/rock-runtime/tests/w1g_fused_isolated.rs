@@ -16,6 +16,12 @@ use std::{
     sync::Arc,
 };
 
+#[path = "w1g/continuations.rs"]
+mod continuations;
+
+const TRANSACTIONS: &str = include_str!("../../../fixtures/w1g/transactions.csv");
+const QUERY: &str = include_str!("../../../fixtures/w1g/query.sql");
+
 const CUSTOMER: RelationId = RelationId(1);
 const ORDERS: RelationId = RelationId(2);
 const CLIENT: ClientId = ClientId(7);
@@ -121,9 +127,13 @@ fn scope() -> Scope {
 }
 
 fn fixture(schemas: &[RelationSchema; 2]) -> Vec<FixtureCut> {
+    replay(schemas, TRANSACTIONS)
+}
+
+fn replay(schemas: &[RelationSchema; 2], log: &str) -> Vec<FixtureCut> {
     let decimal = DecimalType::new(18, 2).unwrap();
     let mut operations: [Vec<Operation>; 4] = std::array::from_fn(|_| Vec::new());
-    for line in include_str!("../../../fixtures/w1g/transactions.csv")
+    for line in log
         .lines()
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
     {
@@ -375,7 +385,7 @@ fn durable_limits() -> (DurableLimits, RuntimeLimits) {
 #[tokio::test]
 async fn w1g_fused_and_separate_count_sum_views_match_oracle_at_every_cut() {
     let schemas = schemas();
-    let fused_plan = bind(include_str!("../../../fixtures/w1g/query.sql"), &schemas);
+    let fused_plan = bind(QUERY, &schemas);
     let count_plan = bind(COUNT_SQL, &schemas);
     let sum_plan = bind(SUM_SQL, &schemas);
     let limits = rock_engine::Limits {
