@@ -1,6 +1,6 @@
 # Rockstream development guidance
 
-Autonomous agents implement, independently review and integrate authorized milestone work. The [agent operating model](docs/design/agent-development.md) owns autonomy and review; the [implementation plan](docs/planning/implementation-plan.md) owns roadmap and gate acceptance.
+Autonomous agents implement, independently review and integrate authorized milestone work. The [agent operating model](docs/design/agent-development.md) owns autonomy, [cost-aware execution](docs/design/agent-development.md#cost-aware-execution) and review. The [implementation plan](docs/planning/implementation-plan.md) owns roadmap and gate acceptance.
 
 ## Required policy context
 
