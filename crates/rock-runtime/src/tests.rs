@@ -4150,6 +4150,82 @@ async fn lost_publication_response_resolves_after_reopen_and_later_root_advance(
 }
 
 #[tokio::test]
+async fn accept_to_publish_latency_is_process_local_and_reappears_after_new_work() {
+    let (plan, schemas) = plans();
+    let root = new_dir("accept-to-publish-latency");
+    let store = local_store(&root);
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    let group_id = PublicationGroupId(scope().stream);
+    assert_eq!(
+        runtime.last_accept_to_publish_micros_for_group(group_id),
+        None
+    );
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let first = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(first_token) = runtime.accept(first.input).await.unwrap() else {
+        panic!("W1-G seed was rejected")
+    };
+    assert_eq!(
+        runtime.last_accept_to_publish_micros_for_group(group_id),
+        None
+    );
+    drop(runtime.wait_for_publication(first_token).await.unwrap());
+    assert!(
+        runtime
+            .last_accept_to_publish_micros_for_group(group_id)
+            .is_some()
+    );
+
+    let mut second = fixture(fence(1), &schemas).remove(1).input;
+    second.identity.sequence = Sequence(2);
+    let AcceptResult::Accepted(second_token) = runtime.accept(second).await.unwrap() else {
+        panic!("W1-G update was rejected")
+    };
+    assert!(
+        runtime
+            .last_accept_to_publish_micros_for_group(group_id)
+            .is_some(),
+        "the previous completed measurement remains visible while new work is pending"
+    );
+    drop(runtime);
+
+    let mut replayed = open_runtime(store.clone(), 2, &plan, schemas.clone()).await;
+    assert_eq!(
+        replayed.last_accept_to_publish_micros_for_group(group_id),
+        None,
+        "a process-local monotonic timestamp must not be invented during recovery"
+    );
+    replayed
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    drop(replayed.wait_for_publication(second_token).await.unwrap());
+    assert_eq!(
+        replayed.last_accept_to_publish_micros_for_group(group_id),
+        None,
+        "a recovered pending publication has no in-process acceptance timestamp"
+    );
+
+    let mut third = fixture(fence(2), &schemas).remove(2).input;
+    third.identity.sequence = Sequence(3);
+    let AcceptResult::Accepted(third_token) = replayed.accept(third).await.unwrap() else {
+        panic!("later W1-G update was rejected")
+    };
+    drop(replayed.wait_for_publication(third_token).await.unwrap());
+    assert!(
+        replayed
+            .last_accept_to_publish_micros_for_group(group_id)
+            .is_some()
+    );
+    drop(replayed);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle() {
     let mut target_io = Vec::new();
     let mut cold_input_bytes = Vec::new();

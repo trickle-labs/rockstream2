@@ -23,6 +23,7 @@ use std::{
     fmt::Write as _,
     mem::size_of,
     sync::Arc,
+    time::Instant,
 };
 
 const PLAN_DESCRIPTOR_VERSION: &[u8] = b"rockstream-plan-descriptor-v1\0";
@@ -234,6 +235,8 @@ struct RuntimeGroup<'plan> {
     schema_digest: [u8; 32],
     plan_revision: u64,
     schema_revision: u64,
+    pending_accepted_at: Option<Instant>,
+    last_accept_to_publish_micros: Option<u64>,
 }
 
 struct PreparedView<'plan> {
@@ -595,6 +598,8 @@ impl<'plan> DurableJoinCount<'plan> {
                 schema_digest,
                 plan_revision,
                 schema_revision,
+                pending_accepted_at: None,
+                last_accept_to_publish_micros: None,
             };
             if views.insert(group_id, group).is_some() {
                 return Err(RuntimeError::IncompatiblePlan);
@@ -892,6 +897,17 @@ impl<'plan> DurableJoinCount<'plan> {
             .group_publications(group_id)
             .last()
             .map(|publication| publication.snapshot_bytes)
+    }
+
+    /// Elapsed time from durable acceptance to the last confirmed in-process publication.
+    /// This is `None` after open until a newly accepted input is published.
+    pub fn last_accept_to_publish_micros_for_group(
+        &self,
+        group_id: PublicationGroupId,
+    ) -> Option<u64> {
+        self.views
+            .get(&group_id)
+            .and_then(|group| group.last_accept_to_publish_micros)
     }
 
     pub fn primary_key_image(&self, key: &PrimaryKey) -> Option<&Row> {
@@ -1205,6 +1221,12 @@ impl<'plan> DurableJoinCount<'plan> {
             position,
             digest,
         };
+        let accepted_at = Instant::now();
+        for group_id in &active {
+            let group = self.views.get_mut(group_id).ok_or(RuntimeError::Corrupt)?;
+            debug_assert!(group.pending_accepted_at.is_none());
+            group.pending_accepted_at = Some(accepted_at);
+        }
         for group_id in active {
             let member_changes = changes.remove(&group_id).ok_or(RuntimeError::Corrupt)?;
             let mut failed = None;
@@ -1815,7 +1837,8 @@ impl<'plan> DurableJoinCount<'plan> {
             }
             Err(error) => return Err(error),
         };
-        self.admission
+        let publication = self
+            .admission
             .publish_group_cut(
                 group_id,
                 &self.views[&group_id].db,
@@ -1823,7 +1846,19 @@ impl<'plan> DurableJoinCount<'plan> {
                 publication,
             )
             .await
-            .map_err(Into::into)
+            .map_err(RuntimeError::from)?;
+        if self
+            .admission
+            .group_published_upper(group_id)
+            .unwrap_or(Epoch(0))
+            == self.admission.input_head()
+            && let Some(group) = self.views.get_mut(&group_id)
+            && let Some(accepted_at) = group.pending_accepted_at.take()
+        {
+            let elapsed = accepted_at.elapsed().as_micros();
+            group.last_accept_to_publish_micros = Some(u64::try_from(elapsed).unwrap_or(u64::MAX));
+        }
+        Ok(publication)
     }
 
     async fn quarantine_publication_resource_limit(
