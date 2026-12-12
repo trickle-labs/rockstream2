@@ -1,3 +1,5 @@
+mod pending;
+
 use super::*;
 use futures_util::{TryStreamExt, stream::BoxStream};
 use object_store::{
