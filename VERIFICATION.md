@@ -32,14 +32,14 @@ Keep Quint as the primary protocol specification. Increase assurance at the owni
 
 ### Kernel proof obligations
 
-These are targets for the [system invariants](DESIGN.md#3-invariants-that-organize-the-system). The [G2 checks](models/g2/README.md) cover a pairwise identity and a single publication at upper zero. The other rows and the remaining parts of those invariants are open proof obligations. Existing independent and real-dependency evidence still applies.
+These are targets for the [system invariants](DESIGN.md#3-invariants-that-organize-the-system). The [G2 checks](models/g2/README.md) cover a pairwise identity and successive exact-parent publications in one group. The other rows and the remaining parts of those invariants are open proof obligations. Existing independent and real-dependency evidence still applies.
 
 | ID | Property to establish | Method and ownership |
 | --- | --- | --- |
 | INV-01 | For every published cut C, accumulating emitted changes from Q(empty) through epochs below C yields the typed bag Q(input at C), including declared numeric and NULL semantics. | Algebra owners link [join weights](models/g2/join.qnt) to [SQL-bound histories](crates/g1-verify/tests/join_sql_histories.rs), batch and PostgreSQL comparisons. |
 | INV-02 | Every dependency reachable from a selected version is complete, durable and protected from selection through last required use. | Metadata owners check [pending publication](models/g2/pending.qnt), [replay](crates/rock-runtime/src/tests/pending.rs) and M2/M3 storage faults. |
 | INV-03 | A domain cut includes all effects of each source transaction below its upper and no effects from later transactions. All group members switch together. | M1/M2 admission and publication, complete-cut oracles. The single-slot proof covers only the visibility switch. |
-| INV-04 | At each new selection, the writer generation and expected parent equal the authority and head immediately before that CAS. | M2/M4 fencing and stale-handle replay. The initial-cut model fixes the parent. |
+| INV-04 | At each new selection, the writer generation and expected parent equal the authority and head immediately before that CAS. | M2/M4 fencing and stale-handle replay. The multi-cut proof tracks the previous selecting revision and the replay checks concrete parent IDs. |
 | INV-05 | For each stable identity, the number of committed effects is at most one. Success implies a matching durable outcome. Conflicting reuse cannot change that outcome. | M1/M2 outcome and replay-floor transitions. G2 traces cover retained publication retries. |
 | INV-06 | A valid pin keeps its exact cut and dependencies reachable until release or expiry. A successful response uses that cut. | M3/M7 pin, expiry, retirement and read-completion schedules. |
 | INV-07 | Charged use stays within each admitted budget. Failure before selection preserves the last good head and accepted obligations. | Runtime accounting laws, rejection and cancellation controls, process stress and recovery. |

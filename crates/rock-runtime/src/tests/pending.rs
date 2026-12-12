@@ -4,35 +4,36 @@ use super::*;
 
 const TRACES: &str = include_str!("../../../../models/g2/pending.traces");
 
-fn proposal(owner: u64, staging: u64, bytes: &[u8], schema_digest: [u8; 32]) -> Publication {
+fn proposal(
+    previous: Option<&Publication>,
+    owner: u64,
+    staging: u64,
+    bytes: &[u8],
+    schema_digest: [u8; 32],
+) -> Publication {
+    let parent = previous.map(|p| p.id);
+    let upper = previous.map_or(Epoch(0), |p| p.upper.checked_next().unwrap());
     let plan_digest = [20; 32];
     let digest = Sha256::digest(bytes).into();
     Publication {
         id: publication_id(
             scope(),
             owner,
-            Epoch(0),
-            None,
+            upper,
+            parent,
             plan_digest,
             schema_digest,
             digest,
         ),
-        parent: None,
-        upper: Epoch(0),
+        parent,
+        upper,
         owner_generation: owner,
         staging_owner_generation: staging,
         plan_revision: 1,
         plan_digest,
         schema_revision: 1,
         schema_digest,
-        snapshot_key: snapshot_key(
-            scope(),
-            staging,
-            Epoch(0),
-            plan_digest,
-            schema_digest,
-            digest,
-        ),
+        snapshot_key: snapshot_key(scope(), staging, upper, plan_digest, schema_digest, digest),
         snapshot_bytes: bytes.len(),
         snapshot_digest: digest,
     }
@@ -52,7 +53,7 @@ fn reply(result: Result<(), DurableError>) -> &'static str {
 #[tokio::test]
 async fn replay_pending_publication() {
     let traces: Vec<_> = TRACES.split("# ").skip(1).collect();
-    assert_eq!(traces.len(), 4);
+    assert_eq!(traces.len(), 9);
     for trace in traces {
         replay(trace).await;
     }
@@ -72,7 +73,7 @@ async fn write_stage(db: &Db, key: &str, data: &[u8]) {
 async fn replay(trace: &str) {
     let mut lines = trace.lines();
     let name = lines.next().unwrap();
-    assert_eq!(lines.next(), Some("open ok 0 1 0 0 0 0"));
+    assert_eq!(lines.next(), Some("open ok 0 1 0 0 0 0 0 0 0 0"));
     let root = Path::from("metadata/root");
     let store = Arc::new(DropRootResponseStore {
         inner: Arc::new(InMemory::new()),
@@ -84,14 +85,21 @@ async fn replay(trace: &str) {
         metrics: Arc::new(StoreMetrics::default()),
     });
     let (limits, _) = runtime_limits();
-    let (plan, _) = plans();
+    let (plan, schemas) = plans();
     let schema = encode_result_snapshot(plan.schema(), &[], limits.max_segment_bytes).unwrap();
     let bytes =
         rock_meta::encode_result_delta(plan.schema(), &[], limits.max_segment_bytes).unwrap();
     let mut corrupt = bytes.clone();
     corrupt[0] ^= 1;
-    let candidate =
-        |owner, staging| proposal(owner, staging, &bytes, Sha256::digest(&schema).into());
+    let candidate = |previous: Option<&Publication>, owner, staging| {
+        proposal(
+            previous,
+            owner,
+            staging,
+            &bytes,
+            Sha256::digest(&schema).into(),
+        )
+    };
     let db = Db::builder("g2/staging", store.clone())
         .build()
         .await
@@ -109,16 +117,30 @@ async fn replay(trace: &str) {
     assert_eq!(current.revision(), 0);
     assert!(current.publications().is_empty());
     let mut old = None;
-    let mut prepared = candidate(1, 1);
+    let mut prepared = candidate(None, 1, 1);
+    let mut history: Vec<Publication> = Vec::new();
+    let mut last_id = 0;
+    let mut last_parent = 0;
+    let mut accepted = 0usize;
     for line in lines {
         let mut fields = line.split_whitespace();
         let op = fields.next().unwrap();
         let expected = fields.next().unwrap();
-        let [revision, owner, pending, staged, publisher, key]: [u64; 6] =
-            std::array::from_fn(|_| fields.next().unwrap().parse().unwrap());
+        let [
+            revision,
+            owner,
+            pending,
+            staged,
+            publisher,
+            key,
+            effects,
+            input,
+            head,
+            parent,
+        ]: [u64; 10] = std::array::from_fn(|_| fields.next().unwrap().parse().unwrap());
         assert!(fields.next().is_none());
         let generation = current.fence().owner_generation;
-        let fresh = candidate(generation, generation);
+        let fresh = candidate(history.last(), generation, generation);
         if matches!(
             op,
             "loseReserve" | "losePublish" | "blindReserve" | "blindPublish"
@@ -131,11 +153,31 @@ async fn replay(trace: &str) {
                 .await
                 .map(|(path, stage)| {
                     assert_eq!(stage, pending, "{name}: {line}");
-                    prepared = candidate(generation, stage);
+                    prepared = candidate(history.last(), generation, stage);
                     assert_eq!(path, prepared.snapshot_key, "{name}: {line}");
                 }),
+            "accept" => {
+                if accepted == 0 {
+                    current
+                        .register_generation(CLIENT, GENERATION)
+                        .await
+                        .unwrap();
+                }
+                let transaction = fixture(fence(generation), &schemas)[accepted].input.clone();
+                let position = Epoch(u64::try_from(accepted).unwrap());
+                accepted = accepted.checked_add(1).unwrap();
+                current.accept(transaction).await.map(|result| {
+                    assert_eq!(result, Outcome::Accepted { position });
+                })
+            }
             "mismatch" => {
-                let other = proposal(generation, generation, &schema, fresh.schema_digest);
+                let other = proposal(
+                    history.last(),
+                    generation,
+                    generation,
+                    &schema,
+                    fresh.schema_digest,
+                );
                 current.reserve_publication(&other).await.map(|_| ())
             }
             "stage" | "corrupt" => {
@@ -148,7 +190,8 @@ async fn replay(trace: &str) {
                 old = Some(std::mem::replace(&mut current, next));
                 Ok(())
             }
-            "publish" | "losePublish" | "blindPublish" | "retry" | "wrongKey" => {
+            "publish" | "losePublish" | "blindPublish" | "retry" | "wrongKey" | "wrongParent"
+            | "retryFirst" => {
                 // Submit through the actual stale handle, including its cached
                 // root version. A retry uses the new handle and the old ID.
                 let handle = if op == "publish" && prepared.owner_generation != generation {
@@ -156,7 +199,9 @@ async fn replay(trace: &str) {
                 } else {
                     &mut current
                 };
-                let request = if op == "wrongKey" {
+                let request = if op == "retryFirst" {
+                    history[0].clone()
+                } else if op == "wrongKey" {
                     // Even identical durable bytes under an unreserved key
                     // cannot authorize replacing the pending descriptor.
                     assert_ne!(fresh.snapshot_key, prepared.snapshot_key);
@@ -165,8 +210,14 @@ async fn replay(trace: &str) {
                 } else {
                     prepared.clone()
                 };
+                let expected_parent = if op == "wrongParent" {
+                    assert!(request.parent.is_some());
+                    None
+                } else {
+                    request.parent
+                };
                 handle
-                    .publish_cut(&db, None, request.clone())
+                    .publish_cut(&db, expected_parent, request.clone())
                     .await
                     .map(|receipt| {
                         assert_eq!(receipt, request, "{name}: {line}");
@@ -201,17 +252,30 @@ async fn replay(trace: &str) {
             (revision, fence(owner)),
             "{name}: {line}"
         );
-        if publisher == 0 {
-            assert!(observed.publications.is_empty(), "{name}: {line}");
-        } else {
-            assert_eq!(
-                observed.publications,
-                [candidate(publisher, key)],
-                "{name}: {line}"
-            );
+        assert_eq!(observed.input_head, Epoch(input), "{name}: {line}");
+        if head != last_id {
+            assert_eq!(parent, last_id, "{name}: {line}");
+            assert_eq!(head, revision);
+            last_parent = last_id;
+            last_id = head;
+            history.push(candidate(history.last(), publisher, key));
         }
-        assert_ne!(pending == 0, key == 0, "{name}: {line}");
-        let path = candidate(owner, if pending == 0 { key } else { pending }).snapshot_key;
+        assert_eq!(last_parent, parent);
+        assert_eq!(history.len(), usize::try_from(effects).unwrap());
+        assert_eq!(observed.publications, history, "{name}: {line}");
+        for retained in &history {
+            let data = db
+                .get(retained.snapshot_key.as_str())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(data.as_ref(), bytes.as_slice(), "{name}: {line}");
+        }
+        if pending == 0 {
+            assert_eq!(staged, 1);
+            continue;
+        }
+        let path = candidate(history.last(), owner, pending).snapshot_key;
         let value = db.get(path.as_str()).await.unwrap();
         let data = match staged {
             0 => None,
