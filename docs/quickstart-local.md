@@ -61,7 +61,8 @@ INSERT INTO orders (order_id, customer_id, amount) VALUES (70, 7, 1.25);
 COMMIT;
 
 SELECT rockstream_write_status(1);
--- Copy the opaque token from the status row into the quoted literal below.
+-- The status value starts with `accepted:`. Remove that prefix and use only
+-- the opaque token that follows in the quoted literal below.
 WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
 
 BEGIN READ ONLY;
@@ -83,7 +84,7 @@ Restart the server with the same `--data-dir` before querying sequence 2's statu
 
 ```sql
 SELECT rockstream_write_status(2);
--- Copy the accepted token from the status row.
+-- Remove the `accepted:` prefix and use only the opaque token that follows.
 WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
 BEGIN READ ONLY;
 SELECT * FROM analytics.sales_by_region;
@@ -106,7 +107,25 @@ Build the same executable from a committed revision using only tracked source pa
 git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build -t rockstream2:dev -
 ```
 
-The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or Kubernetes Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary quickstart for SQL on this host. Do not publish or expose this cleartext-password local profile to a network. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.
+The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or client Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary or the local Kubernetes port-forward below for SQL on this host. Do not publish or expose this cleartext-password local profile to an untrusted network.
+
+## Local Kubernetes chart
+
+The minimal chart at `deploy/helm/rockstream` runs one owner with a local persistent volume and a pre-created Kubernetes Secret mounted as a read-only password file. It creates no client Service; connect only through `kubectl port-forward` to the loopback listener. This is a local lifecycle smoke profile, not a qualified network, object-store or production deployment. Its 512 MiB memory limit reuses the frozen #483 cgroup cap; it does not close #483's physical attribution gaps. The probes check that the initialized loopback listener is reachable; they do not measure maintenance progress.
+
+For a disposable local k3d cluster:
+
+```sh
+k3d cluster create rockstream-g2 --servers 1 --agents 0 --wait
+platform="$(docker info --format '{{.OSType}}/{{.Architecture}}')"
+git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build --platform "$platform" -t rockstream2:local -
+k3d image import rockstream2:local -c rockstream-g2
+kubectl create secret generic rockstream-local-password --from-file=password=/secure/path/rockstream-password
+helm upgrade --install rockstream deploy/helm/rockstream --wait --timeout 3m
+kubectl port-forward pod/rockstream-0 55432:55432
+```
+
+The password file must contain 12–1024 UTF-8 bytes without NUL and without a trailing newline. Reuse the SQL write/wait/read transcript above with `psql` at `127.0.0.1:55432`. To check persistence across a pod restart, stop the port-forward, run `kubectl rollout restart statefulset/rockstream`, wait with `kubectl rollout status statefulset/rockstream --timeout=3m`, then port-forward again and query the accepted token and exact result. The StatefulSet's PVC is retained when the Helm release is removed; delete it explicitly when discarding the disposable data. The single-node local-path storage and same-volume restart do not establish provider durability, recovery after losing all local files, cross-node failover, or P2.7 qualification.
 
 ## Retire and recover the local view
 
