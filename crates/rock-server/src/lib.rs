@@ -1390,6 +1390,11 @@ impl QueryHandler<'_> {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| user_error("22003", "snapshot bytes exceed BIGINT"))?;
+        let last_accept_to_publish_micros = runtime
+            .last_accept_to_publish_micros_for_group(self.state.config.group_id)
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| user_error("22003", "accept-to-publish duration exceeds BIGINT"))?;
         let fields = Arc::new(progress_fields(result_format));
         let mut encoder = DataRowEncoder::new(fields.clone());
         for upper in [
@@ -1442,6 +1447,7 @@ impl QueryHandler<'_> {
                 .map_err(|_| user_error("22003", "durable read pin count exceeds BIGINT"))?,
         )?;
         encoder.encode_field(&last_published_snapshot_bytes)?;
+        encoder.encode_field(&last_accept_to_publish_micros)?;
         let response =
             QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
         Ok(Response::Query(response))
@@ -2750,6 +2756,7 @@ fn progress_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInf
         ("retained_publications", Type::INT8),
         ("durable_read_pins", Type::INT8),
         ("last_published_snapshot_bytes", Type::INT8),
+        ("last_accept_to_publish_micros", Type::INT8),
     ]
     .into_iter()
     .enumerate()
@@ -3562,6 +3569,7 @@ mod tests {
                     "retained_publications",
                     "durable_read_pins",
                     "last_published_snapshot_bytes",
+                    "last_accept_to_publish_micros",
                 ]
             );
             assert_eq!(progress.get::<_, i64>(0), 1);
@@ -3588,6 +3596,8 @@ mod tests {
             assert_eq!(progress.get::<_, i64>(10), 0);
             let snapshot_bytes = progress.get::<_, Option<i64>>(11);
             assert!(snapshot_bytes.is_some_and(|bytes| bytes > 0));
+            let accept_to_publish_micros = progress.get::<_, Option<i64>>(12);
+            assert!(accept_to_publish_micros.is_some_and(|micros| micros >= 0));
 
             assert!(
                 client
@@ -5478,9 +5488,10 @@ mod tests {
             );
             assert!(progress.get::<_, i64>(9) > 0);
             assert_eq!(progress.get::<_, i64>(10), 0);
+            assert!(progress.get::<_, Option<i64>>(12).is_some());
             assert_eq!(
                 progress.columns().len(),
-                12,
+                13,
                 "diagnostic digest is not exposed"
             );
             client
