@@ -30,6 +30,25 @@ Keep Quint as the primary protocol specification. Increase assurance at the owni
 - At the owning implementation gate (G2 for metadata, G4 for distributed mechanisms), map modeled actions, state abstractions, linearization points, guards and failure/retry boundaries to the actual Rust transitions. Replay model-derived traces against production logic with independent state/outcome checks, deliberate negative controls and minimized counterexamples. Keep this mapping in the existing invariant ledger and PR evidence. Trace conformance is testing, not a proof of refinement; any claimed refinement proof must establish that concrete steps preserve the abstract specification, including permitted stuttering and observable outcomes. Verify storage, clock, network and other dependency assumptions at their actual boundaries using the applicable conformance and crash/fault tests.
 - Follow the risk-based proof obligations in [Qualification](docs/planning/qualification.md#4-protocol-models-and-invariants). Evaluate stronger proof or model-based testing tools only where they close a concrete gap. Preserve one authoritative Quint model, pin and validate any adopted toolchain, and identify the proof's trusted assumptions. Do not reinterpret prior bounded evidence as stronger verification.
 
+### Kernel proof obligations
+
+These are targets for the [system invariants](DESIGN.md#3-invariants-that-organize-the-system). The [G2 checks](models/g2/README.md) cover a pairwise identity and a single publication at upper zero. The other rows and the remaining parts of those invariants are open proof obligations. Existing independent and real-dependency evidence still applies.
+
+| ID | Property to establish | Method and ownership |
+| --- | --- | --- |
+| INV-01 | For every published cut C, accumulating emitted changes from Q(empty) through epochs below C yields the typed bag Q(input at C), including declared numeric and NULL semantics. | Algebra owners link [join weights](models/g2/join.qnt) to [SQL-bound histories](crates/g1-verify/tests/join_sql_histories.rs), batch and PostgreSQL comparisons. |
+| INV-02 | Every dependency reachable from a selected version is complete, durable and protected from selection through last required use. | Metadata owners check [pending publication](models/g2/pending.qnt), [replay](crates/rock-runtime/src/tests/pending.rs) and M2/M3 storage faults. |
+| INV-03 | A domain cut includes all effects of each source transaction below its upper and no effects from later transactions. All group members switch together. | M1/M2 admission and publication, complete-cut oracles. The single-slot proof covers only the visibility switch. |
+| INV-04 | At each new selection, the writer generation and expected parent equal the authority and head immediately before that CAS. | M2/M4 fencing and stale-handle replay. The initial-cut model fixes the parent. |
+| INV-05 | For each stable identity, the number of committed effects is at most one. Success implies a matching durable outcome. Conflicting reuse cannot change that outcome. | M1/M2 outcome and replay-floor transitions. G2 traces cover retained publication retries. |
+| INV-06 | A valid pin keeps its exact cut and dependencies reachable until release or expiry. A successful response uses that cut. | M3/M7 pin, expiry, retirement and read-completion schedules. |
+| INV-07 | Charged use stays within each admitted budget. Failure before selection preserves the last good head and accepted obligations. | Runtime accounting laws, rejection and cancellation controls, process stress and recovery. |
+| INV-08 | For every authorized consumer and cut, shared and isolated results agree. Incompatible identities cannot share state. | Planner equivalence under explicit side conditions and isolation controls. |
+| INV-09 | For every promised cut and recovery target, reconstruction before and after compaction gives identical typed results and lineage. | M3/M7 reachability, consolidation laws and historical reopen comparisons. |
+| INV-10 | After restore, every prior-incarnation write and token use against the new incarnation fails closed. | M6 incarnation transitions and restore drills. |
+
+Review changes to assumptions, action sets, parameter domains and expected outcomes alongside proof changes. Challenge the guards with mutations and inspect which production path actually runs. A passing solver result for a weaker property cannot close the original obligation.
+
 ## 3. Production architecture for deterministic verification
 
 - Keep semantic kernels and metadata transition functions pure where practical. Separate state transition decisions from side effects; keep one implementation of production semantics and one independently implemented oracle.

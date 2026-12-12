@@ -42,6 +42,8 @@ Reader-lease, grace-window GC under live readers, separate-process reader, cross
 
 ### Engineering principles
 
+**Design the semantic and coordination kernels for formal verification.** Specify the result at a cut, the authority to advance it and the failure behavior before optimizing the path. Keep decisions small enough to state as algebraic laws or explicit transitions. Connect each claim to production guards, independent examples and the assumptions that real storage and crash tests must challenge. The [verification ledger](VERIFICATION.md#kernel-proof-obligations) separates checked properties from open obligations.
+
 Correctness, simplicity, runtime performance, testability, maintainability, and step-by-step delivery are first-class concerns. Prefer the simplest contract-satisfying design; every abstraction, dependency, or alternate path must earn its verification cost. [RockStyle](ROCK_STYLE.md) turns these principles into executable rules: distinct domain types, checked arithmetic, release-enabled checks on internal invariants, explicit resource contracts, and a small verification stack (Rust/Clippy, Quint, `proptest`, independent PostgreSQL/batch oracles, deterministic state-machine replay for pure Rockstream transitions, and real-process/real-backend crash tests). See [testing and verification](VERIFICATION.md) and [development workflow](DEVELOPMENT.md).
 
 Autonomous coding agents are the primary implementation workforce, operating under lightweight GitHub issue/PR workflows and [risk-based governance](docs/design/agent-development.md): milestone changes integrate autonomously through independent oracles, automated checks, and separate-context review. The human maintainer reviews the completed milestone and retains release authorization.
