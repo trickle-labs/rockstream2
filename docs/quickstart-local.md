@@ -33,6 +33,7 @@ The server listens on `127.0.0.1` only. This initial resource profile fixes Toki
 | Tokio blocking threads | 1 | fixed at 1 |
 | `--max-connections` | 4 | 1–4 |
 | `--port` | 55432 | 0–65535 (`0` selects an ephemeral port) |
+| `--allow-view-drop` | disabled | explicitly authorizes `DROP VIEW` for the configured local principal |
 
 `--data-dir PATH` selects the local durable root. The `READY` line prints the actual bound address and the effective thread, connection and request bounds. The local profile does not change allocator behavior or the frozen qualification caps and reserves.
 
@@ -110,7 +111,7 @@ The image contains the same loopback-only local profile, runs as UID/GID 10001, 
 
 ## Retire and recover the local view
 
-The executable can durably drop its configured W1-G view outside a transaction:
+View retirement is denied by default. To authorize the configured local principal, restart with `--allow-view-drop`; then the executable can durably drop its W1-G view outside a transaction:
 
 ```sql
 DROP VIEW analytics.sales_by_region;

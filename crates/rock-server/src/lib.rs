@@ -81,6 +81,7 @@ pub struct PgWireConfig {
     pub generation: ClientGeneration,
     pub tables: [InputTable; 2],
     pub max_connections: usize,
+    pub allow_view_drop: bool,
     pub max_statement_bytes: usize,
     pub max_transaction_changes: usize,
     pub max_transaction_bytes: usize,
@@ -109,7 +110,7 @@ struct ServerState<'plan> {
     runtime: Mutex<DurableJoinCount<'plan>>,
     reader: Option<DurableViewReader>,
     catalog_reader: DurableCatalogReader,
-    drop_allowed: bool,
+    drop_supported: bool,
     config: PgWireConfig,
     view_schema: Option<Schema>,
     pin_release_tx: mpsc::Sender<PendingPinRelease>,
@@ -213,7 +214,7 @@ where
         } else {
             (None, None)
         };
-        let drop_allowed = reader
+        let drop_supported = reader
             .as_ref()
             .is_some_and(DurableViewReader::is_single_view_group);
         let catalog_reader = runtime.catalog_reader();
@@ -226,7 +227,7 @@ where
                 runtime: Mutex::new(runtime),
                 reader,
                 catalog_reader,
-                drop_allowed,
+                drop_supported,
                 config,
                 view_schema,
                 pin_release_tx,
@@ -1864,6 +1865,12 @@ impl QueryHandler<'_> {
     where
         C: ClientInfo,
     {
+        if !self.state.config.allow_view_drop {
+            return Err(user_error(
+                "42501",
+                "view lifecycle operation is not authorized",
+            ));
+        }
         if session(client).lock().await.transaction.is_some() {
             return Err(user_error(
                 "25001",
@@ -1878,7 +1885,7 @@ impl QueryHandler<'_> {
         {
             return Err(user_error("42P01", "the named view was dropped"));
         }
-        if !self.state.drop_allowed {
+        if !self.state.drop_supported {
             return Err(user_error(
                 "0A000",
                 "dropping one view from a grouped publication is unsupported",
@@ -3271,6 +3278,7 @@ mod tests {
                 },
             ],
             max_connections: 8,
+            allow_view_drop: true,
             max_statement_bytes: 16 * 1024,
             max_transaction_changes: 16,
             max_transaction_bytes: 64 * 1024,
