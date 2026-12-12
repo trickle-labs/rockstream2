@@ -1,0 +1,84 @@
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+  labels:
+    app.kubernetes.io/name: rockstream
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  replicas: 1
+  serviceName: ""
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: rockstream
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: rockstream
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      terminationGracePeriodSeconds: 30
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: rockstream
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: ROCKSTREAM_LOCAL_PASSWORD_FILE
+              value: /run/secrets/rockstream-local-password
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            exec:
+              command: ["/usr/local/bin/rockstream", "probe", "55432"]
+            periodSeconds: 2
+            timeoutSeconds: 1
+            failureThreshold: 90
+          readinessProbe:
+            exec:
+              command: ["/usr/local/bin/rockstream", "probe", "55432"]
+            periodSeconds: 5
+            timeoutSeconds: 1
+            failureThreshold: 3
+          livenessProbe:
+            exec:
+              command: ["/usr/local/bin/rockstream", "probe", "55432"]
+            periodSeconds: 10
+            timeoutSeconds: 1
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/rockstream
+            - name: password
+              mountPath: /run/secrets
+              readOnly: true
+      volumes:
+        - name: password
+          secret:
+            secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret | quote }}
+            defaultMode: 0440
+            items:
+              - key: {{ .Values.auth.secretKey | quote }}
+                path: rockstream-local-password
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.persistence.storageClassName }}
+        storageClassName: {{ .Values.persistence.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.persistence.size }}
