@@ -95,7 +95,7 @@ The pinned result is now `west | 1 | 1.25`. The executable test uses `tokio-post
 
 ## Restart
 
-The process test acknowledges sequence 2 with `COMMIT`, samples progress to confirm durable acceptance, closes the client, then sends SIGKILL before querying `rockstream_write_status(2)` or waiting for publication. It waits for the predecessor process to exit, restarts with the same data directory, reads the durable acceptance status, waits for the token and checks the exact pinned result. It does not require computation or publication to still be pending at the kill point. Ctrl-C and SIGTERM stop the server after client work is complete; shutdown does not promise to drain arbitrary in-flight clients.
+The process test acknowledges sequence 2 with `COMMIT`, closes the client, sends SIGTERM before querying its status or explicitly waiting for publication, waits for the predecessor process to exit, then restarts with the same data directory. It reads the durable acceptance status, waits for the token and checks the exact pinned result. Ctrl-C and SIGTERM stop the server after client work is complete; shutdown does not promise to drain arbitrary in-flight clients.
 
 This demonstrates process stop and restart while the complete local data directory remains available. It does not establish recovery after losing local files, a storage provider's durability, cold-loss recovery, Kubernetes lifecycle behavior, or the full P2.7 acceptance profile.
 
