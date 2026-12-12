@@ -50,9 +50,14 @@ struct RunningServer {
 
 impl RunningServer {
     fn start(data: &LocalData) -> Self {
+        Self::start_with_publication_gate(data, false)
+    }
+
+    fn start_with_publication_gate(data: &LocalData, pause_after_accept: bool) -> Self {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+        command
             .args([
                 "--data-dir",
                 data.0.to_str().expect("temporary path is utf-8"),
@@ -62,7 +67,18 @@ impl RunningServer {
                 "4",
             ])
             .env_remove("ROCKSTREAM_LOCAL_PASSWORD")
-            .env("ROCKSTREAM_LOCAL_PASSWORD_FILE", &password_file)
+            .env_remove("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR")
+            .env("ROCKSTREAM_LOCAL_PASSWORD_FILE", &password_file);
+        #[cfg(feature = "test-publication-gate")]
+        if pause_after_accept {
+            command.env("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR", &data.0);
+        }
+        #[cfg(not(feature = "test-publication-gate"))]
+        assert!(
+            !pause_after_accept,
+            "publication gate requires its test feature"
+        );
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -183,6 +199,20 @@ impl RunningServer {
             .expect("wait task did not panic")
             .expect("wait for local server");
         assert!(status.success(), "server did not handle SIGTERM: {status}");
+    }
+
+    #[cfg(feature = "test-publication-gate")]
+    async fn kill(mut self) {
+        let mut child = self.child.take().expect("server process exists");
+        child.kill().expect("kill the local server process");
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .expect("wait task did not panic")
+            .expect("confirm the local server process exited");
+        assert!(
+            !status.success(),
+            "SIGKILL unexpectedly exited successfully"
+        );
     }
 }
 
@@ -497,6 +527,17 @@ async fn wait_and_read(
     assert_eq!(read_rows(client).await, expected);
 }
 
+#[cfg(feature = "test-publication-gate")]
+async fn wait_for_file(path: PathBuf) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("executable did not reach the gated publication boundary");
+}
+
 fn oracle_rows(
     customers: &BTreeMap<i64, String>,
     orders: &BTreeMap<i64, (i64, i64)>,
@@ -597,6 +638,53 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
         assert_eq!(expected, expected_w1g_cut(sequence));
         wait_and_read(&client, &token, &expected).await;
     }
+    drop(client);
+    connection.abort();
+    restarted.stop().await;
+    Ok(())
+}
+
+#[cfg(feature = "test-publication-gate")]
+#[tokio::test]
+async fn local_w1g_recovers_accepted_input_after_sigkill_before_publication()
+-> Result<(), Box<dyn Error>> {
+    let data = LocalData::new();
+    let mut server = RunningServer::start_with_publication_gate(&data, true);
+    let address = server.address().await;
+    let (client, connection) = connect(&address).await;
+    let history = w1g_transactions();
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
+
+    let accepted = apply_w1g_epoch(&client, 1, &history[0], &mut customers, &mut orders).await;
+    let expected = oracle_rows(&customers, &orders);
+    assert_eq!(expected, expected_w1g_cut(1));
+    wait_for_file(data.0.join("publication-pending")).await;
+
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(
+        (
+            progress.get::<_, i64>(0),
+            progress.get::<_, i64>(1),
+            progress.get::<_, i64>(2),
+        ),
+        (1, 1, 0),
+        "the executable exposes accepted and computed input before publication"
+    );
+    assert_eq!(read_rows(&client).await, expected_w1g_cut(0));
+
+    drop(client);
+    connection.abort();
+    server.kill().await;
+
+    let mut restarted = RunningServer::start(&data);
+    let restart_address = restarted.address().await;
+    let (client, connection) = connect(&restart_address).await;
+    let recovered = write_status(&client, 1).await;
+    assert_eq!(recovered, accepted, "accepted token survives process loss");
+    wait_and_read(&client, &recovered, &expected).await;
     drop(client);
     connection.abort();
     restarted.stop().await;

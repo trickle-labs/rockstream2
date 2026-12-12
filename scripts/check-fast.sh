@@ -22,6 +22,11 @@ workspace_rust() {
     # Keep process-RLIMIT profiles out of the parallel workspace test load.
     # Show reports from these executions so CI does not rerun them for output.
     run cargo test --workspace --locked -- --skip p25_ --show-output
+    run cargo test -p rock-cli \
+        --features test-publication-gate --locked --offline \
+        --test local_quickstart \
+        local_w1g_recovers_accepted_input_after_sigkill_before_publication \
+        -- --test-threads=1 --show-output
     run cargo test -p rock-runtime --locked p25_ -- --test-threads=1 --show-output
 }
 

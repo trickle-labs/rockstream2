@@ -1,5 +1,8 @@
 //! PostgreSQL wire serving for one durably named result view.
 
+#[cfg(all(feature = "test-publication-gate", not(debug_assertions)))]
+compile_error!("test-publication-gate must not be enabled when debug assertions are disabled");
+
 use async_trait::async_trait;
 use futures_util::{Sink, StreamExt, stream::FuturesUnordered};
 use pgwire::{
@@ -55,7 +58,7 @@ use tokio::{
     time,
 };
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-publication-gate"))]
 use tokio::sync::Notify;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -94,15 +97,34 @@ pub struct PgWireServer<'plan, A> {
     startup: Arc<A>,
     pin_release_rx: Mutex<mpsc::Receiver<PendingPinRelease>>,
     operation_rx: Mutex<mpsc::Receiver<PendingOperation>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-publication-gate"))]
     publication_gate: Option<Arc<TestPublicationGate>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-publication-gate"))]
 #[derive(Default)]
 struct TestPublicationGate {
     accepted: Notify,
     resume: Notify,
+    #[cfg(feature = "test-publication-gate")]
+    directory: Option<std::path::PathBuf>,
+}
+
+#[cfg(any(test, feature = "test-publication-gate"))]
+impl TestPublicationGate {
+    async fn hold_after_accept(&self) {
+        #[cfg(feature = "test-publication-gate")]
+        if let Some(directory) = &self.directory {
+            let pending = directory.join("publication-pending");
+            let release = directory.join("publication-release");
+            std::fs::write(&pending, b"accepted").expect("write test publication-pending marker");
+            while !release.exists() {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+            return;
+        }
+        self.resume.notified().await;
+    }
 }
 
 struct ServerState<'plan> {
@@ -239,9 +261,23 @@ where
             startup: Arc::new(startup),
             pin_release_rx: Mutex::new(pin_release_rx),
             operation_rx: Mutex::new(operation_rx),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-publication-gate"))]
             publication_gate: None,
         })
+    }
+
+    /// Hold the first accepted input before publication for an executable-level recovery test.
+    #[cfg(feature = "test-publication-gate")]
+    pub fn pause_publication_after_accept_for_test(
+        mut self,
+        directory: std::path::PathBuf,
+    ) -> Self {
+        self.publication_gate = Some(Arc::new(TestPublicationGate {
+            accepted: Notify::new(),
+            resume: Notify::new(),
+            directory: Some(directory),
+        }));
+        self
     }
 
     /// Serve concurrent connections within the configured in-flight limit.
@@ -267,14 +303,14 @@ where
         let mut pending_operations: FuturesUnordered<
             Pin<Box<dyn Future<Output = io::Result<()>> + Send + 'plan>>,
         > = FuturesUnordered::new();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-publication-gate"))]
         let publication_gate = self.publication_gate.clone();
         loop {
             tokio::select! {
                 request = operation_rx.recv() => {
                     if let Some(request) = request {
                         let state = self.state.clone();
-                        #[cfg(test)]
+                        #[cfg(any(test, feature = "test-publication-gate"))]
                         let publication_gate = publication_gate.clone();
                         pending_operations.push(Box::pin(async move {
                             match request {
@@ -295,12 +331,12 @@ where
                                     };
                                     let _ = request.response.send(result);
                                     if let Some(token) = accepted_token {
-                                        #[cfg(test)]
+                                        #[cfg(any(test, feature = "test-publication-gate"))]
                                         match publication_gate {
                                             Some(gate) => {
                                                 drop(runtime);
                                                 gate.accepted.notify_one();
-                                                gate.resume.notified().await;
+                                                gate.hold_after_accept().await;
                                                 let mut runtime = state.runtime.lock().await;
                                                 let _ = runtime
                                                     .wait_for_view_publication(
@@ -320,7 +356,7 @@ where
                                                     .await;
                                             }
                                         }
-                                        #[cfg(not(test))]
+                                        #[cfg(not(any(test, feature = "test-publication-gate")))]
                                         let _ = runtime
                                             .wait_for_view_publication(
                                                 state.config.group_id,

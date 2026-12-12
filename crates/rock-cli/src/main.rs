@@ -3,8 +3,8 @@ use fs4::fs_std::FileExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, UpdateVersion,
-    local::LocalFileSystem, path::Path,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RetryConfig,
+    UpdateVersion, azure::MicrosoftAzureBuilder, local::LocalFileSystem, path::Path,
 };
 use pgwire::api::auth::{AuthSource, LoginInfo, Password, cleartext::CleartextPasswordAuth};
 use pgwire::error::{PgWireError, PgWireResult};
@@ -21,10 +21,11 @@ use rock_sql::{Relation, bind_join};
 use std::{
     env,
     error::Error,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::Read,
+    net::{SocketAddr, TcpStream},
     path::{Path as FsPath, PathBuf},
     process::ExitCode,
     sync::Arc,
@@ -47,9 +48,25 @@ const MAX_CONNECTIONS: usize = 4;
 
 #[derive(Debug)]
 struct Config {
+    backend: Backend,
     data_dir: PathBuf,
     port: u16,
     max_connections: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Backend {
+    Local,
+    Azure,
+}
+
+impl Backend {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Azure => "azure-qualification",
+        }
+    }
 }
 
 impl Config {
@@ -63,6 +80,7 @@ impl Config {
         S: Into<String>,
     {
         let mut config = Self {
+            backend: Backend::Local,
             data_dir: PathBuf::from("rockstream-data"),
             port: 55432,
             max_connections: MAX_CONNECTIONS,
@@ -76,6 +94,13 @@ impl Config {
                 return Err("option requires a value".to_owned());
             };
             match argument.as_str() {
+                "--backend" => {
+                    config.backend = match value.as_str() {
+                        "local" => Backend::Local,
+                        "azure" => Backend::Azure,
+                        _ => return Err("backend must be local or azure".to_owned()),
+                    }
+                }
                 "--data-dir" => config.data_dir = PathBuf::from(value),
                 "--port" => config.port = value.parse().map_err(|_| "invalid port".to_owned())?,
                 "--max-connections" => {
@@ -101,16 +126,30 @@ fn bounded_usize(name: &str, value: &str, minimum: usize, maximum: usize) -> Res
 
 fn print_help() {
     println!(
-        "Rockstream local W1-G profile\n\
-         Usage: rockstream [--data-dir PATH] [--port PORT] [--max-connections N]\n\
+        "Rockstream W1-G profile\n\
+         Usage: rockstream [--backend local|azure] [--data-dir PATH] [--port PORT] [--max-connections N]\n\
+         Probe: rockstream probe PORT (checks the loopback listener for up to 250 ms)\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
+         The local backend is the default; --data-dir applies only to it. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. Run one process at a time and confirm its predecessor has stopped. Azure provider behavior is not qualified by this option.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
-         Defaults: data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
+         Defaults: local data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
          Bounds: connections 1..={MAX_CONNECTIONS}."
     );
 }
 
 fn main() -> ExitCode {
+    let mut arguments = env::args_os().skip(1);
+    if arguments.next().as_deref() == Some(OsStr::new("probe")) {
+        return match parse_probe_port(arguments) {
+            Ok(port) if probe_listener(port) => ExitCode::SUCCESS,
+            Ok(_) => ExitCode::FAILURE,
+            Err(error) => {
+                eprintln!("probe error: {error}");
+                ExitCode::from(2)
+            }
+        };
+    }
+
     let config = match Config::parse() {
         Ok(Some(config)) => config,
         Ok(None) => {
@@ -188,6 +227,22 @@ fn load_local_password(
     Ok(password)
 }
 
+fn parse_probe_port(mut arguments: impl Iterator<Item = OsString>) -> Result<u16, &'static str> {
+    let port = arguments.next().ok_or("usage: rockstream probe PORT")?;
+    if arguments.next().is_some() {
+        return Err("usage: rockstream probe PORT");
+    }
+    port.to_str()
+        .and_then(|value| value.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or("probe port must be in 1..=65535")
+}
+
+fn probe_listener(port: u16) -> bool {
+    let address = SocketAddr::from(([127, 0, 0, 1], port));
+    TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok()
+}
+
 #[cfg(unix)]
 struct ShutdownSignal(tokio::signal::unix::Signal);
 
@@ -222,14 +277,21 @@ impl ShutdownSignal {
 }
 
 async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
-    fs::create_dir_all(&config.data_dir)?;
-    let _owner_lock = acquire_local_owner_lock(&config.data_dir)?;
+    let _owner_lock = if config.backend == Backend::Local {
+        fs::create_dir_all(&config.data_dir)?;
+        Some(acquire_local_owner_lock(&config.data_dir)?)
+    } else {
+        None
+    };
+    let (durable_limits, runtime_limits) = local_limits();
     let password = Arc::new(LocalPassword(password));
-    let store: Arc<dyn ObjectStore> = Arc::new(LocalDurableStore::new(&config.data_dir)?);
+    let store: Arc<dyn ObjectStore> = match config.backend {
+        Backend::Local => Arc::new(LocalDurableStore::new(&config.data_dir)?),
+        Backend::Azure => azure_store_from_env(durable_limits.max_attempts)?,
+    };
     let root = Path::from("metadata/root");
     let scope = local_scope();
     let (plan, schemas) = w1g_profile()?;
-    let (durable_limits, runtime_limits) = local_limits();
     let (catalog, groups) = DurableAdmission::read_catalog_and_group_plan_descriptors(
         store.clone(),
         root.clone(),
@@ -239,7 +301,7 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
     .await
     .map_err(|error| std::io::Error::other(format!("read durable catalog: {error:?}")))?;
 
-    let mut owner_generation = next_owner_generation(&config.data_dir)?;
+    let mut owner_fence = next_owner_fence(catalog.root_fence)?;
     let reconstructed_storage = if groups.is_empty() {
         None
     } else {
@@ -266,7 +328,7 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
             store,
             root,
             scope,
-            fence(owner_generation),
+            owner_fence,
             durable_limits,
             runtime_limits,
             recovered_schemas.clone(),
@@ -281,20 +343,25 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
                 store.clone(),
                 root.clone(),
                 scope,
-                fence(owner_generation),
+                owner_fence,
                 durable_limits,
                 Some(&schemas),
             )
             .await
             .map_err(|error| std::io::Error::other(format!("open durable admission: {error:?}")))?;
             admission
-                .create_catalog_schema(SCHEMA_ID, "analytics", owner_generation, 1)
+                .create_catalog_schema(
+                    SCHEMA_ID,
+                    "analytics",
+                    owner_fence.owner_generation,
+                    owner_fence.catalog_revision,
+                )
                 .await
                 .map_err(|error| {
-                    std::io::Error::other(format!("create local catalog schema: {error:?}"))
+                    std::io::Error::other(format!("create catalog schema: {error:?}"))
                 })?;
             drop(admission);
-            owner_generation = next_owner_generation(&config.data_dir)?;
+            owner_fence = next_owner_fence(Some(owner_fence))?;
         }
         let group_id = PublicationGroupId(scope.stream);
         let view_id = ViewId(scope.stream);
@@ -314,7 +381,7 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
             store,
             root,
             scope,
-            fence(owner_generation),
+            owner_fence,
             durable_limits,
             runtime_limits,
             schemas.clone(),
@@ -333,10 +400,16 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
         CleartextPasswordAuth::new(password),
     )
     .await
-    .map_err(|error| std::io::Error::other(format!("start local pgwire server: {error:?}")))?;
+    .map_err(|error| std::io::Error::other(format!("start pgwire server: {error:?}")))?;
+    #[cfg(feature = "test-publication-gate")]
+    let server = match env::var_os("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR") {
+        Some(directory) => server.pause_publication_after_accept_for_test(PathBuf::from(directory)),
+        None => server,
+    };
     let mut shutdown_signal = ShutdownSignal::install()?;
     println!(
-        "READY address={address} tokio_worker_threads={} tokio_max_blocking_threads={} max_connections={} max_statement_bytes={} max_transaction_changes={} max_transaction_bytes={} max_result_rows={} max_result_bytes={} max_engine_input_rows={} max_engine_state_rows={} max_engine_output_rows={} max_engine_bytes={} max_engine_work={} max_snapshot_bytes={} max_plan_descriptor_bytes={} max_input_segments={} max_attempts={} max_read_pins={} max_quarantine_retained_segments={}",
+        "READY backend={} address={address} tokio_worker_threads={} tokio_max_blocking_threads={} max_connections={} max_statement_bytes={} max_transaction_changes={} max_transaction_bytes={} max_result_rows={} max_result_bytes={} max_engine_input_rows={} max_engine_state_rows={} max_engine_output_rows={} max_engine_bytes={} max_engine_work={} max_snapshot_bytes={} max_plan_descriptor_bytes={} max_input_segments={} max_attempts={} max_read_pins={} max_quarantine_retained_segments={}",
+        config.backend.as_str(),
         TOKIO_WORKER_THREADS,
         TOKIO_MAX_BLOCKING_THREADS,
         pgwire_config.max_connections,
@@ -361,7 +434,7 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
         result = server.serve(listen) => result.map_err(Into::into),
         signal = shutdown_signal.wait() => {
             signal?;
-            eprintln!("stopping local server; acknowledged durable input is recovered on restart");
+            eprintln!("stopping server; acknowledged durable input is recovered on restart");
             Ok(())
         }
     }
@@ -377,7 +450,7 @@ fn ensure_initial_catalog(
         .filter(|schema| !schema.dropped)
         .count();
     if !catalog.views.is_empty() || active_schemas > 1 {
-        return Err("local W1-G profile found unsupported catalog state".into());
+        return Err("W1-G profile found unsupported catalog state".into());
     }
     if catalog.schemas.is_empty() {
         return Ok(());
@@ -388,10 +461,10 @@ fn ensure_initial_catalog(
             .first()
             .is_none_or(|schema| schema.id != SCHEMA_ID || schema.name != "analytics")
     {
-        return Err("local W1-G profile found an incompatible schema".into());
+        return Err("W1-G profile found an incompatible schema".into());
     }
     if schemas.len() != 2 {
-        return Err("local W1-G profile requires two input relations".into());
+        return Err("W1-G profile requires two input relations".into());
     }
     Ok(())
 }
@@ -597,32 +670,42 @@ fn local_scope() -> Scope {
     }
 }
 
-fn fence(owner_generation: u64) -> Fence {
-    Fence {
-        owner_generation,
+fn next_owner_fence(current: Option<Fence>) -> Result<Fence, &'static str> {
+    let current = current.unwrap_or(Fence {
+        owner_generation: 0,
         catalog_revision: 1,
         authorization_revision: 1,
-    }
+    });
+    Ok(Fence {
+        owner_generation: current
+            .owner_generation
+            .checked_add(1)
+            .ok_or("owner generation exhausted")?,
+        ..current
+    })
 }
 
-fn next_owner_generation(data_dir: &FsPath) -> Result<u64, Box<dyn Error>> {
-    let path = data_dir.join("owner-generation");
-    let current = match fs::read_to_string(&path) {
-        Ok(value) => value.trim().parse::<u64>()?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(error) => return Err(error.into()),
-    };
-    let next = current.checked_add(1).ok_or("owner generation exhausted")?;
-    let temporary = data_dir.join(format!("owner-generation.{}.tmp", std::process::id()));
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&temporary)?;
-    writeln!(file, "{next}")?;
-    file.sync_all()?;
-    fs::rename(&temporary, &path)?;
-    File::open(data_dir)?.sync_all()?;
-    Ok(next)
+fn azure_retry_config(max_attempts: usize) -> Result<RetryConfig, &'static str> {
+    Ok(RetryConfig {
+        max_retries: max_attempts
+            .checked_sub(1)
+            .ok_or("Azure retry bound must allow at least one attempt")?,
+        ..RetryConfig::default()
+    })
+}
+
+fn azure_store_from_env(max_attempts: usize) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+    let account = env::var("AZURE_STORAGE_ACCOUNT")
+        .map_err(|_| "AZURE_STORAGE_ACCOUNT is required for the Azure backend")?;
+    let container = env::var("AZURE_STORAGE_CONTAINER")
+        .map_err(|_| "AZURE_STORAGE_CONTAINER is required for the Azure backend")?;
+    let store = MicrosoftAzureBuilder::from_env()
+        .with_account(account)
+        .with_container_name(container)
+        .with_retry(azure_retry_config(max_attempts)?)
+        .build()
+        .map_err(|_| "Azure object-store configuration failed; check endpoint and credentials")?;
+    Ok(Arc::new(store))
 }
 
 fn acquire_local_owner_lock(data_dir: &FsPath) -> Result<File, std::io::Error> {
@@ -833,6 +916,7 @@ mod tests {
         let defaults = Config::parse_args(std::iter::empty::<String>())
             .unwrap()
             .unwrap();
+        assert_eq!(defaults.backend, Backend::Local);
         assert_eq!(defaults.data_dir, PathBuf::from("rockstream-data"));
         assert_eq!(defaults.port, 55432);
         assert_eq!(TOKIO_WORKER_THREADS, 1);
@@ -843,11 +927,144 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(bounded.max_connections, MAX_CONNECTIONS);
+        assert_eq!(
+            Config::parse_args(["--backend", "azure"])
+                .unwrap()
+                .unwrap()
+                .backend,
+            Backend::Azure
+        );
 
         assert!(Config::parse_args(["--workers", "2"]).is_err());
         assert!(Config::parse_args(["--blocking-threads", "2"]).is_err());
+        assert!(Config::parse_args(["--backend", "unknown"]).is_err());
         assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
         assert!(Config::parse_args(["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn azure_request_retries_follow_the_durable_attempt_bound() {
+        let attempts = local_limits().0.max_attempts;
+        let retry = azure_retry_config(attempts).unwrap();
+        assert_eq!(retry.max_retries, attempts - 1);
+        assert!(matches!(
+            azure_retry_config(0),
+            Err("Azure retry bound must allow at least one attempt")
+        ));
+    }
+
+    #[tokio::test]
+    async fn owner_generation_uses_root_fence_and_rejects_stale_generation() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = env::temp_dir().join(format!("rockstream-owner-root-{nonce}"));
+        fs::create_dir(&data_dir).unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(LocalDurableStore::new(&data_dir).unwrap());
+        let root = Path::from("metadata/root");
+        let scope = local_scope();
+        let limits = local_limits().0;
+        let first_fence = next_owner_fence(Some(Fence {
+            owner_generation: 8,
+            catalog_revision: 17,
+            authorization_revision: 23,
+        }))
+        .unwrap();
+        let mut first =
+            DurableAdmission::open(store.clone(), root.clone(), scope, first_fence, limits)
+                .await
+                .unwrap();
+        assert_eq!(first.fence(), first_fence);
+        first
+            .create_catalog_schema(
+                SCHEMA_ID,
+                "analytics",
+                first_fence.owner_generation,
+                first_fence.catalog_revision,
+            )
+            .await
+            .unwrap();
+        drop(first);
+        assert!(!data_dir.join("owner-generation").exists());
+
+        let catalog = DurableAdmission::read_catalog(store.clone(), root.clone(), scope, limits)
+            .await
+            .unwrap();
+        assert_eq!(catalog.root_fence, Some(first_fence));
+        let second_fence = next_owner_fence(catalog.root_fence).unwrap();
+        assert_eq!(second_fence.owner_generation, 10);
+        assert_eq!(second_fence.catalog_revision, first_fence.catalog_revision);
+        assert_eq!(
+            second_fence.authorization_revision,
+            first_fence.authorization_revision
+        );
+
+        let (second, _) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope,
+            second_fence,
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.fence(), second_fence);
+        assert!(matches!(
+            DurableAdmission::open(store.clone(), root.clone(), scope, second_fence, limits).await,
+            Err(rock_meta::DurableError::Fenced)
+        ));
+        assert!(matches!(
+            DurableAdmission::open(store, root, scope, first_fence, limits).await,
+            Err(rock_meta::DurableError::Fenced)
+        ));
+        drop(second);
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn owner_fence_increment_preserves_revisions_and_fails_closed_on_overflow() {
+        let current = Fence {
+            owner_generation: 9,
+            catalog_revision: 17,
+            authorization_revision: 23,
+        };
+        assert_eq!(
+            next_owner_fence(Some(current)),
+            Ok(Fence {
+                owner_generation: 10,
+                ..current
+            })
+        );
+        assert_eq!(
+            next_owner_fence(Some(Fence {
+                owner_generation: u64::MAX,
+                ..current
+            })),
+            Err("owner generation exhausted")
+        );
+    }
+
+    #[test]
+    fn readiness_probe_validates_port_and_checks_loopback_listener() {
+        assert_eq!(
+            parse_probe_port([OsString::from("55432")].into_iter()),
+            Ok(55432)
+        );
+        assert!(parse_probe_port(std::iter::empty()).is_err());
+        assert!(parse_probe_port([OsString::from("0")].into_iter()).is_err());
+        assert!(parse_probe_port([OsString::from("65536")].into_iter()).is_err());
+        assert!(
+            parse_probe_port([OsString::from("55432"), OsString::from("extra")].into_iter())
+                .is_err()
+        );
+
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(probe_listener(port));
+        drop(listener);
+        assert!(!probe_listener(port));
     }
 
     #[test]
