@@ -16,7 +16,7 @@ path = "src/main.rs"
 async-trait = "=0.1.92"
 fs4 = "=0.13.1"
 futures-util = "=0.3.34"
-object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }
+object_store = { version = "=0.14.2", default-features = false, features = ["azure", "fs"] }
 pgwire = { version = "=0.43.0", default-features = false, features = ["server-api"] }
 rock-algebra = { path = "../rock-algebra" }
 rock-core = { path = "../rock-core" }
