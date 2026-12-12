@@ -4790,6 +4790,76 @@ fn profile_fields(profile: LinuxMemoryProfile) -> String {
 }
 
 #[cfg(target_os = "linux")]
+fn linux_thread_name_counts() -> String {
+    let mut counts = BTreeMap::<String, usize>::new();
+    for task in std::fs::read_dir("/proc/self/task").unwrap() {
+        let name = std::fs::read_to_string(task.unwrap().path().join("comm")).unwrap();
+        *counts.entry(name.trim().to_owned()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .map(|(name, count)| format!("{count}x{name}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(target_os = "linux")]
+fn linux_virtual_map_summary() -> String {
+    const HEAP: usize = 0;
+    const STACK: usize = 1;
+    const ANONYMOUS: usize = 2;
+    const FILE_BACKED: usize = 3;
+    const SPECIAL: usize = 4;
+
+    let mappings = std::fs::read_to_string("/proc/self/maps").unwrap();
+    let mut counts = [0usize; 5];
+    let mut bytes = [0u64; 5];
+    for line in mappings.lines() {
+        let mut fields = line.split_whitespace();
+        let range = fields.next().expect("mapping address range");
+        let (start, end) = range.split_once('-').expect("mapping address separator");
+        let size = u64::from_str_radix(end, 16)
+            .unwrap()
+            .checked_sub(u64::from_str_radix(start, 16).unwrap())
+            .expect("mapping range is ordered");
+        let path = line
+            .splitn(6, char::is_whitespace)
+            .nth(5)
+            .unwrap_or_default()
+            .trim();
+        let class = if path == "[heap]" {
+            HEAP
+        } else if path.starts_with("[stack") {
+            STACK
+        } else if path.starts_with('[') {
+            SPECIAL
+        } else if path.starts_with('/') {
+            FILE_BACKED
+        } else {
+            ANONYMOUS
+        };
+        counts[class] += 1;
+        bytes[class] = bytes[class]
+            .checked_add(size)
+            .expect("mapping bytes overflow");
+    }
+    format!(
+        "vmas={} heap_vmas={} heap_bytes={} stack_vmas={} stack_bytes={} anonymous_vmas={} anonymous_bytes={} file_vmas={} file_bytes={} special_vmas={} special_bytes={}",
+        counts.iter().sum::<usize>(),
+        counts[HEAP],
+        bytes[HEAP],
+        counts[STACK],
+        bytes[STACK],
+        counts[ANONYMOUS],
+        bytes[ANONYMOUS],
+        counts[FILE_BACKED],
+        bytes[FILE_BACKED],
+        counts[SPECIAL],
+        bytes[SPECIAL],
+    )
+}
+
+#[cfg(target_os = "linux")]
 // shortcut: v1 hierarchy flags are not read, so report the visible ancestor minimum; inspect them before claiming an effective v1 cap.
 fn linux_cgroup_visible_ancestor_min_at(membership: &str, mountinfo: &str) -> Option<String> {
     let memberships: Vec<_> = membership
@@ -5518,6 +5588,17 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             "P2.5 hot-key negative control: extra_mapping_bytes={negative_control_bytes} pre_control_headroom_bytes={pre_control_headroom_bytes} profile={negative_profile} RLIMIT_AS_bytes={limit}"
         );
     }
+    let captured_profile = std::fs::read_to_string(root.join("profile-fanout-255")).unwrap();
+    let phase = if std::env::var_os("ROCKSTREAM_P25_ADDRESS_SPACE_LIMIT_BYTES").is_some() {
+        "constrained-after-negative-control"
+    } else {
+        "unconstrained-after-fanout"
+    };
+    eprintln!(
+        "P2.5 hot-key virtual-map observation: phase={phase} captured_profile={captured_profile} thread_names={} maps={} (reported after all reserved profiles were captured)",
+        linux_thread_name_counts(),
+        linux_virtual_map_summary(),
+    );
 }
 
 #[cfg(target_os = "linux")]
