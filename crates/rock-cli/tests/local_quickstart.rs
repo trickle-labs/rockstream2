@@ -61,15 +61,14 @@ impl RunningServer {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
         let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
-        command
-            .args([
-                "--data-dir",
-                data.0.to_str().expect("temporary path is utf-8"),
-                "--port",
-                "0",
-                "--max-connections",
-                "4",
-            ]);
+        command.args([
+            "--data-dir",
+            data.0.to_str().expect("temporary path is utf-8"),
+            "--port",
+            "0",
+            "--max-connections",
+            "4",
+        ]);
         if allow_view_drop {
             command.arg("--allow-view-drop");
         }
