@@ -30,6 +30,8 @@ The [long-term storage objective](../planning/requirements.md#long-term-storage-
 
 Use [#508](https://github.com/trickle-labs/rockstream2/issues/508) and its [research record](https://github.com/trickle-labs/rockstream2/issues/508#issuecomment-7566856785) for conditional experiments. Start from supported SlateDB tuning, safe parking and compatible shared physical storage when justified. Independently consider direct immutable-object result history or specialized immutable indexed weighted arrangement batches if a named workload shows an unmet need or credible material lifetime benefit; these address different problems and neither is selected. Compare each with the simplest safe baseline, including cold and warm behavior, all applicable correctness/retention/resource bounds and migration/maintenance costs. Record regressions, unresolved dimensions and the next decision rather than treating lower idle requests alone as architectural success. This direction neither mandates a replacement storage engine nor a new abstraction, placement optimizer, gate or immediate implementation.
 
+For [post-G2 branching](0022-zero-cost-branching.md), test whether the same indexed recovery state can serve a cold restart and an independently writable child. Measure the first divergent write and retained history alongside fork cost. This is a future comparison within the storage objective. The bounded G2 choice and #508 scope stand.
+
 ## Consequences and boundaries
 
 - Keep one SlateDB instance per result publication group in the initial profile.

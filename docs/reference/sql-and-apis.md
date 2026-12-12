@@ -1,6 +1,6 @@
 # Proposed SQL and API contracts
 
-**Status:** design proposal, not runnable product documentation. Every capability in this document is **Planned**. No SQL extension or protocol shown here exists in Rockstream 2 yet. **Date:** 2026-11-30. The semantic authority is [semantics and compilation](../design/semantics-and-compiler.md); the release sequence is the [implementation plan](../planning/implementation-plan.md).
+**Status:** design proposal, not runnable product documentation. Every capability in this document is **Planned**. No SQL extension or protocol shown here exists in Rockstream 2 yet. **Date:** 2026-12-11. The semantic authority is [semantics and compilation](../design/semantics-and-compiler.md); the release sequence is the [implementation plan](../planning/implementation-plan.md).
 
 ## 1. A deliberately explicit compatibility surface
 
@@ -25,6 +25,7 @@ In G0/G1, maintain the declared capability table and ordinary executable conform
 | Full recursive SQL | P5.5a–f; post-G1, separately promoted | PostgreSQL 18.7 read-only recursive CTE semantics and durable maintained views; exact set/bag results and retractions; resource-admitted fallback, qualified optimized IVM, and separately qualified distribution. Restricted subsets are intermediate, not the final target. |
 | Broader higher-order IVM, monetary cost advisor & adaptive plans | G5 feature gates | Shape-specific higher-order strategies, whole-workload monetary cost advisory over measured telemetry, and automated plan replacement with hysteresis/rollback. |
 | CLI, core diagnostics and management operations | G2 onward | Single binary; SQL and CLI expose required catalog, lifecycle, consistency and request-identity operations. Basic system relations, metrics and structured errors from G2; richer diagnostics with their owning capabilities. |
+| [Database branches](#database-branches) | Independent P2.10 after G2 | Planned. Fork a certified version, select an isolated connection, inspect lineage and retained cost, suspend or drop. No merge contract. |
 | Arrow Flight SQL / ADBC | Independent P2.9 after G2 | Initially read-only Arrow record-batch query results through the upstream Flight SQL ADBC driver; no G4 dependency for in-process serving. |
 | Stronger destination-marker sink protocols | Independent adapter gates | Separate destination-side recovery and qualification. |
 | Suspension and activation | G2, G6-S; G4/G6-D for distribution | Durable single-process stop/restart and ownership fencing (G2), eligible hibernation and competing-launch qualification (G6-S); independent shared-consumer retention (G3b-I), fleet-wide drain/activation (G4/G6-D). |
@@ -248,6 +249,30 @@ View creation does not expose a partially populated result. Replacement keeps th
 The versioned control service contract contains operations for catalog inspection, idempotent mutation, operation status/cancellation, snapshot acquisition/release, publication waiting, lease renewal, source pause/resume, and administrative recovery. Read-only query traffic and administrative mutation have separate authorization scopes. Expose operations required by each gate through SQL/pgwire and the CLI first; add a dedicated public network API or SDK only for a demonstrated consumer. PostgreSQL wire and independently qualified Arrow Flight SQL adapters call the same service contracts; they cannot bypass capability checks or publication rules. A read-only Flight SQL adapter does not implicitly expose administrative mutation.
 
 System relations should include `relations`, `domains`, `source_progress`, `view_progress`, `arrangements`, `retention_pins`, `operations`, `leases`, `query_costs`, `delivery_cursors` and `deployment_lifecycle`. Each reports actual versus target state and units, including computed versus published uppers, `publication_group`, `quarantine_status`, `failed_epoch`, `replay_state` (`IncrementalRetained` vs. `BackfillRequired`), supported logical history, consumer cursors, sleep eligibility/blockers, activation status and cold-start/catch-up cost. `EXPLAIN INCREMENTAL` shows maintained state, sharing, expected fanout, resource bounds, semantics, and uncertainty. Proposed `SHOW FRESHNESS FOR view` identifies source, queue, compute, exchange, persistence, publication, and delivery contributions; it does not sum overlapping intervals as if they were sequential.
+
+### Database branches
+
+[Zero-cost branching](../planning/implementation-plan.md#zero-cost-branching) is a proposed workflow. Syntax and connection selection are illustrative. No branch command is supported today.
+
+```sql
+CREATE BRANCH experiment FROM main;
+-- On a new connection explicitly bound to experiment at W1-G cut 1
+SET rockstream.sequence = 1;
+BEGIN;
+DELETE FROM orders WHERE order_id = 101;
+COMMIT;
+SELECT rockstream_write_status(1);
+WAIT FOR PUBLICATION '<child-token>' IN VIEW analytics.sales_by_region;
+BEGIN READ ONLY;
+SELECT * FROM analytics.sales_by_region;
+COMMIT;
+-- From an authorized management connection
+DROP BRANCH experiment;
+```
+
+For the [W1-G example](../planning/qualification.md#w15-branching), start with main at cut 1 and substitute the child's returned write token. When the caller omits a version, select the latest eligible coherent published version of the source branch. Return the resolved [fork version and cut](../design/consistency-and-storage.md#branch-versions-and-retention) to the caller. Allow explicit retained-version selection for reproducible simulations. Fail if the requested cut cannot be protected. Report publication progress so the caller can wait for the child write before reading its effect. An unknown, dropped or unauthorized branch MUST fail closed without falling back to the parent.
+
+Check source data access and branch creation rights before sharing, then enforce branch grants, tenant isolation, revocation and quotas on every path. Reject foreign write and snapshot tokens. Forking MUST NOT start CDC, subscriptions or sinks, copy credentials or reuse external cursors. External effects require separate explicit configuration and authorization. Expose branch identity, base, head, lifecycle state and retention charges to authorized operators.
 
 ### Optimizer decisions and `EXPLAIN INCREMENTAL`
 

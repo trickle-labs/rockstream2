@@ -1,6 +1,6 @@
 # Rockstream 2: design for a cloud-native incremental database
 
-**Status:** Proposed architecture, updated 2026-11-27. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
+**Status:** Proposed architecture, updated 2026-12-11. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
 
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
@@ -42,6 +42,8 @@ Reader-lease, grace-window GC under live readers, separate-process reader, cross
 
 ### Engineering principles
 
+**Design the semantic and coordination kernels for formal verification.** Specify the result at a cut, the authority to advance it and the failure behavior before optimizing the path. Keep decisions small enough to state as algebraic laws or explicit transitions. Connect each claim to production guards, independent examples and the assumptions that real storage and crash tests must challenge. The [verification ledger](VERIFICATION.md#kernel-proof-obligations) separates checked properties from open obligations.
+
 Correctness, simplicity, runtime performance, testability, maintainability, and step-by-step delivery are first-class concerns. Prefer the simplest contract-satisfying design; every abstraction, dependency, or alternate path must earn its verification cost. [RockStyle](ROCK_STYLE.md) turns these principles into executable rules: distinct domain types, checked arithmetic, release-enabled checks on internal invariants, explicit resource contracts, and a small verification stack (Rust/Clippy, Quint, `proptest`, independent PostgreSQL/batch oracles, deterministic state-machine replay for pure Rockstream transitions, and real-process/real-backend crash tests). See [testing and verification](VERIFICATION.md) and [development workflow](DEVELOPMENT.md).
 
 Autonomous coding agents are the primary implementation workforce, operating under lightweight GitHub issue/PR workflows and [risk-based governance](docs/design/agent-development.md): milestone changes integrate autonomously through independent oracles, automated checks, and separate-context review. The human maintainer reviews the completed milestone and retains release authorization.
@@ -54,6 +56,7 @@ The first stable release does not attempt general OLTP concurrency, arbitrary us
 
 - **G1:** Pure in-memory semantic kernel with exact SQL/Z-set oracle parity.
 - **G2 (developer preview):** Single-node durable MVP—one binary, 5-minute local quickstart, OCI image and minimal Helm installation, standard PostgreSQL clients, single-node object-store durability, crash recovery, view-level fault quarantine, and warm in-process reads.
+- **Independent after G2:** [Zero-cost branching](docs/planning/implementation-plan.md#zero-cost-branching) aims to fork an entire incremental database, including the state needed for its next update. Design published versions for immutable sharing and indexed recovery. [ADR 0022](docs/adr/0022-zero-cost-branching.md) proposes the contract and its limits.
 - **G3a (first public single-node preview):** Real-world SQL—outer/semi/anti joins, `DISTINCT`, delete-safe `MIN`/`MAX`—online view lifecycle, PostgreSQL CDC and resumable subscriptions; Kafka source/sink qualifies independently when selected.
 - **G3b (independent IVM capabilities):** G3b-S same-group/cadence sharing; G3b-F eligible factorization; G3b-I independent consumer schedules, arbitrary-cut logical MVCC and online isolation; G3b-P evidence-triggered depth-one pipelining.
 - **G4 (distributed preview):** Multi-node execution, reader leases and grace-window GC, serving pools, cross-domain imports, distributed suspension, optional Embedded OpenRaft.
