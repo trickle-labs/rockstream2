@@ -1,0 +1,16 @@
+image:
+  repository: rockstream2
+  tag: local
+  pullPolicy: IfNotPresent
+
+auth:
+  existingSecret: rockstream-local-password
+  secretKey: password
+
+persistence:
+  storageClassName: ""
+  size: 1Gi
+
+resources:
+  limits:
+    memory: 512Mi
