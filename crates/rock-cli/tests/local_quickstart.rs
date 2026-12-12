@@ -50,17 +50,25 @@ struct RunningServer {
 
 impl RunningServer {
     fn start(data: &LocalData) -> Self {
+        Self::start_with_view_drop(data, false)
+    }
+
+    fn start_with_view_drop(data: &LocalData, allow_view_drop: bool) -> Self {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
-            .args([
-                "--data-dir",
-                data.0.to_str().expect("temporary path is utf-8"),
-                "--port",
-                "0",
-                "--max-connections",
-                "4",
-            ])
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+        command.args([
+            "--data-dir",
+            data.0.to_str().expect("temporary path is utf-8"),
+            "--port",
+            "0",
+            "--max-connections",
+            "4",
+        ]);
+        if allow_view_drop {
+            command.arg("--allow-view-drop");
+        }
+        let mut child = command
             .env_remove("ROCKSTREAM_LOCAL_PASSWORD")
             .env("ROCKSTREAM_LOCAL_PASSWORD_FILE", &password_file)
             .stdout(Stdio::piped())
@@ -576,6 +584,14 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let first_expected = oracle_rows(&customers, &orders);
     assert_eq!(first_expected, expected_w1g_cut(1));
     wait_and_read(&client, &first, &first_expected).await;
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert!(
+        progress
+            .get::<_, Option<i64>>(12)
+            .is_some_and(|micros| micros >= 0)
+    );
 
     let second = apply_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
     let second_expected = oracle_rows(&customers, &orders);
@@ -590,6 +606,10 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let recovered_token = write_status(&client, 2).await;
     assert_eq!(recovered_token, second, "accepted token survives restart");
     wait_and_read(&client, &recovered_token, &second_expected).await;
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(progress.get::<_, Option<i64>>(12), None);
     for (index, epoch) in history.iter().enumerate().skip(2) {
         let sequence = index as i64 + 1;
         let token = apply_w1g_epoch(&client, sequence, epoch, &mut customers, &mut orders).await;
@@ -607,6 +627,31 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
 async fn local_w1g_dropped_view_catalog_and_restart() -> Result<(), Box<dyn Error>> {
     let data = LocalData::new();
     let mut server = RunningServer::start(&data);
+    let address = server.address().await;
+    let (client, connection) = connect(&address).await;
+    let rows_before_denied_drop = read_rows(&client).await;
+
+    let denied = client
+        .simple_query("DROP VIEW analytics.sales_by_region")
+        .await
+        .expect_err("view drop is denied by default");
+    assert_eq!(denied.code().map(|code| code.code()), Some("42501"));
+    let catalog = client
+        .query("SELECT * FROM rockstream_catalog()", &[])
+        .await
+        .expect("read the active catalog after denied drop");
+    let active_view = catalog
+        .iter()
+        .find(|row| row.get::<_, String>(0) == "view")
+        .expect("catalog contains the view");
+    assert!(!active_view.get::<_, bool>(6));
+    let rows = read_rows(&client).await;
+    assert_eq!(rows, rows_before_denied_drop);
+    drop(client);
+    connection.abort();
+    server.stop().await;
+
+    let mut server = RunningServer::start_with_view_drop(&data, true);
     let address = server.address().await;
     let (client, connection) = connect(&address).await;
 

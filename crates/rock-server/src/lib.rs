@@ -81,6 +81,7 @@ pub struct PgWireConfig {
     pub generation: ClientGeneration,
     pub tables: [InputTable; 2],
     pub max_connections: usize,
+    pub allow_view_drop: bool,
     pub max_statement_bytes: usize,
     pub max_transaction_changes: usize,
     pub max_transaction_bytes: usize,
@@ -109,7 +110,7 @@ struct ServerState<'plan> {
     runtime: Mutex<DurableJoinCount<'plan>>,
     reader: Option<DurableViewReader>,
     catalog_reader: DurableCatalogReader,
-    drop_allowed: bool,
+    drop_supported: bool,
     config: PgWireConfig,
     view_schema: Option<Schema>,
     pin_release_tx: mpsc::Sender<PendingPinRelease>,
@@ -213,7 +214,7 @@ where
         } else {
             (None, None)
         };
-        let drop_allowed = reader
+        let drop_supported = reader
             .as_ref()
             .is_some_and(DurableViewReader::is_single_view_group);
         let catalog_reader = runtime.catalog_reader();
@@ -226,7 +227,7 @@ where
                 runtime: Mutex::new(runtime),
                 reader,
                 catalog_reader,
-                drop_allowed,
+                drop_supported,
                 config,
                 view_schema,
                 pin_release_tx,
@@ -1389,6 +1390,11 @@ impl QueryHandler<'_> {
             .map(i64::try_from)
             .transpose()
             .map_err(|_| user_error("22003", "snapshot bytes exceed BIGINT"))?;
+        let last_accept_to_publish_micros = runtime
+            .last_accept_to_publish_micros_for_group(self.state.config.group_id)
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| user_error("22003", "accept-to-publish duration exceeds BIGINT"))?;
         let fields = Arc::new(progress_fields(result_format));
         let mut encoder = DataRowEncoder::new(fields.clone());
         for upper in [
@@ -1441,6 +1447,7 @@ impl QueryHandler<'_> {
                 .map_err(|_| user_error("22003", "durable read pin count exceeds BIGINT"))?,
         )?;
         encoder.encode_field(&last_published_snapshot_bytes)?;
+        encoder.encode_field(&last_accept_to_publish_micros)?;
         let response =
             QueryResponse::new(fields, futures_util::stream::iter([Ok(encoder.take_row())]));
         Ok(Response::Query(response))
@@ -1864,6 +1871,12 @@ impl QueryHandler<'_> {
     where
         C: ClientInfo,
     {
+        if !self.state.config.allow_view_drop {
+            return Err(user_error(
+                "42501",
+                "view lifecycle operation is not authorized",
+            ));
+        }
         if session(client).lock().await.transaction.is_some() {
             return Err(user_error(
                 "25001",
@@ -1878,7 +1891,7 @@ impl QueryHandler<'_> {
         {
             return Err(user_error("42P01", "the named view was dropped"));
         }
-        if !self.state.drop_allowed {
+        if !self.state.drop_supported {
             return Err(user_error(
                 "0A000",
                 "dropping one view from a grouped publication is unsupported",
@@ -2743,6 +2756,7 @@ fn progress_fields(format: Option<&pgwire::api::portal::Format>) -> Vec<FieldInf
         ("retained_publications", Type::INT8),
         ("durable_read_pins", Type::INT8),
         ("last_published_snapshot_bytes", Type::INT8),
+        ("last_accept_to_publish_micros", Type::INT8),
     ]
     .into_iter()
     .enumerate()
@@ -3271,6 +3285,7 @@ mod tests {
                 },
             ],
             max_connections: 8,
+            allow_view_drop: true,
             max_statement_bytes: 16 * 1024,
             max_transaction_changes: 16,
             max_transaction_bytes: 64 * 1024,
@@ -3554,6 +3569,7 @@ mod tests {
                     "retained_publications",
                     "durable_read_pins",
                     "last_published_snapshot_bytes",
+                    "last_accept_to_publish_micros",
                 ]
             );
             assert_eq!(progress.get::<_, i64>(0), 1);
@@ -3580,6 +3596,8 @@ mod tests {
             assert_eq!(progress.get::<_, i64>(10), 0);
             let snapshot_bytes = progress.get::<_, Option<i64>>(11);
             assert!(snapshot_bytes.is_some_and(|bytes| bytes > 0));
+            let accept_to_publish_micros = progress.get::<_, Option<i64>>(12);
+            assert!(accept_to_publish_micros.is_some_and(|micros| micros >= 0));
 
             assert!(
                 client
@@ -5470,9 +5488,10 @@ mod tests {
             );
             assert!(progress.get::<_, i64>(9) > 0);
             assert_eq!(progress.get::<_, i64>(10), 0);
+            assert!(progress.get::<_, Option<i64>>(12).is_some());
             assert_eq!(
                 progress.columns().len(),
-                12,
+                13,
                 "diagnostic digest is not exposed"
             );
             client
