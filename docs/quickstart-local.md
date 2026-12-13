@@ -128,6 +128,8 @@ The image contains the same loopback-only local profile, runs as UID/GID 10001, 
 
 The minimal chart at `deploy/helm/rockstream` runs one owner with a local persistent volume and a pre-created Kubernetes Secret mounted as a read-only password file. It creates no client Service; connect only through `kubectl port-forward` to the loopback listener. This is a local lifecycle smoke profile, not a qualified network, object-store or production deployment. Its 512 MiB memory limit reuses the frozen #483 cgroup cap; it does not close #483's physical attribution gaps. The probes check that the initialized loopback listener is reachable; they do not measure maintenance progress.
 
+The chart keeps `backend: local` by default. Its opt-in `backend: azure` mode passes the existing CLI's Azure backend settings and references a pre-created Kubernetes Secret containing `AZURE_STORAGE_SAS_TOKEN`; set `azure.account`, `azure.container`, and `azure.sasTokenSecret.name`/`key`. Keep the token out of Helm values and rendered manifests. Use a narrowly scoped, expiring token for a dedicated test container. This configuration only wires the existing CLI path; Azure provider and deployment behavior remain unqualified until the applicable #483 and #507 evidence passes.
+
 For a disposable local k3d cluster:
 
 ```sh

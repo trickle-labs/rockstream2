@@ -29,9 +29,30 @@ spec:
         - name: rockstream
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{ if and (ne .Values.backend "local") (ne .Values.backend "azure") }}
+          {{ fail "backend must be local or azure" }}
+          {{ end }}
+          {{ if eq .Values.backend "azure" }}
+          args:
+            - --backend
+            - azure
+          {{ end }}
           env:
             - name: ROCKSTREAM_LOCAL_PASSWORD_FILE
               value: /run/secrets/rockstream-local-password
+            {{ if eq .Values.backend "azure" }}
+            - name: AZURE_STORAGE_ACCOUNT
+              value: {{ required "azure.account is required when backend=azure" .Values.azure.account | quote }}
+            - name: AZURE_STORAGE_CONTAINER
+              value: {{ required "azure.container is required when backend=azure" .Values.azure.container | quote }}
+            - name: AZURE_STORAGE_SAS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "azure.sasTokenSecret.name is required when backend=azure" .Values.azure.sasTokenSecret.name | quote }}
+                  key: {{ required "azure.sasTokenSecret.key is required when backend=azure" .Values.azure.sasTokenSecret.key | quote }}
+            - name: AZURE_CREDENTIAL_TYPE
+              value: sas_token
+            {{ end }}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
