@@ -7,18 +7,20 @@ use object_store::{
     UpdateVersion, azure::MicrosoftAzureBuilder, local::LocalFileSystem, path::Path,
 };
 use pgwire::api::auth::{AuthSource, LoginInfo, Password, cleartext::CleartextPasswordAuth};
-use pgwire::error::{PgWireError, PgWireResult};
+use pgwire::error::PgWireResult;
 use rock_algebra::Plan;
 use rock_core::{Field, FieldId, LogicalType, RelationId, Schema, decimal::DecimalType};
 use rock_engine::Limits as EngineLimits;
 use rock_meta::{
-    CatalogViewBinding, ClientGeneration, ClientId, DurableAdmission, DurableLimits, Fence,
-    Limits as AdmissionLimits, PublicationGroupId, RelationSchema, SchemaId, Scope, ViewId,
+    AuthorizationPolicy, CatalogGrant, CatalogPrincipal, CatalogPrivilege, CatalogViewBinding,
+    ClientGeneration, ClientId, DurableAdmission, DurableLimits, Fence, Limits as AdmissionLimits,
+    PublicationGroupId, RelationSchema, SchemaId, Scope, SecretReference, ViewId,
 };
 use rock_runtime::{DurableJoinCount, DurableViewPlan, ReconstructedView, RuntimeLimits};
 use rock_server::{InputTable, PgWireConfig, PgWireServer};
 use rock_sql::{Relation, bind_join};
 use std::{
+    collections::BTreeMap,
     env,
     error::Error,
     ffi::{OsStr, OsString},
@@ -45,6 +47,7 @@ const VIEW_SQL: &str = include_str!("../../../fixtures/w1g/query.sql");
 const TOKIO_WORKER_THREADS: usize = 1;
 const TOKIO_MAX_BLOCKING_THREADS: usize = 1;
 const MAX_CONNECTIONS: usize = 4;
+const MAX_QUERY_IDENTITIES: usize = 15;
 
 #[derive(Debug)]
 struct Config {
@@ -53,6 +56,14 @@ struct Config {
     port: u16,
     max_connections: usize,
     allow_view_drop: bool,
+    query_identities: Vec<ConfiguredPrincipal>,
+    select_grants: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+struct ConfiguredPrincipal {
+    name: String,
+    secret_reference: SecretReference,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +97,8 @@ impl Config {
             port: 55432,
             max_connections: MAX_CONNECTIONS,
             allow_view_drop: false,
+            query_identities: Vec::new(),
+            select_grants: Vec::new(),
         };
         let mut args = args.into_iter().map(Into::into);
         while let Some(argument) = args.next() {
@@ -100,6 +113,31 @@ impl Config {
                 return Err("option requires a value".to_owned());
             };
             match argument.as_str() {
+                "--query-identity" => {
+                    let principal = parse_query_identity(&value)?;
+                    if principal.name == PRINCIPAL
+                        || config
+                            .query_identities
+                            .iter()
+                            .any(|current| current.name == principal.name)
+                        || config.query_identities.len() >= MAX_QUERY_IDENTITIES
+                    {
+                        return Err(
+                            "query identity is duplicate or exceeds the configured limit"
+                                .to_owned(),
+                        );
+                    }
+                    config.query_identities.push(principal);
+                }
+                "--grant-select" => {
+                    if config.select_grants.len() >= 64
+                        || !valid_principal(&value)
+                        || config.select_grants.iter().any(|current| current == &value)
+                    {
+                        return Err("invalid or duplicate SELECT grant principal".to_owned());
+                    }
+                    config.select_grants.push(value);
+                }
                 "--backend" => {
                     config.backend = match value.as_str() {
                         "local" => Backend::Local,
@@ -116,8 +154,41 @@ impl Config {
                 _ => return Err("unknown option".to_owned()),
             }
         }
+        if config.select_grants.iter().any(|principal| {
+            !config
+                .query_identities
+                .iter()
+                .any(|identity| identity.name == *principal)
+        }) {
+            return Err("SELECT grants must name a configured query identity".to_owned());
+        }
         Ok(Some(config))
     }
+}
+
+fn parse_query_identity(value: &str) -> Result<ConfiguredPrincipal, String> {
+    let (name, reference) = value.split_once('=').ok_or_else(|| {
+        "query identity must use name=env:NAME or name=file:/absolute/path".to_owned()
+    })?;
+    if !valid_principal(name) {
+        return Err("invalid query identity".to_owned());
+    }
+    let secret_reference = SecretReference::new(reference.to_owned())
+        .map_err(|_| "invalid query identity secret reference".to_owned())?;
+    Ok(ConfiguredPrincipal {
+        name: name.to_owned(),
+        secret_reference,
+    })
+}
+
+fn valid_principal(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|byte| byte == b'_' || byte.is_ascii_lowercase())
+        && bytes.all(|byte| byte == b'_' || byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && !name.is_empty()
+        && name.len() <= 63
 }
 
 fn bounded_usize(name: &str, value: &str, minimum: usize, maximum: usize) -> Result<usize, String> {
@@ -134,6 +205,7 @@ fn print_help() {
     println!(
         "Rockstream W1-G profile\n\
          Usage: rockstream [--backend local|azure] [--data-dir PATH] [--port PORT] [--max-connections N] [--allow-view-drop]\n\
+         Optional query roles: repeat --query-identity name=env:NAME or name=file:/absolute/path and --grant-select name.\n\
          Probe: rockstream probe PORT (checks the loopback listener for up to 250 ms)\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
          The local backend is the default; --data-dir applies only to it. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. Run one process at a time and confirm its predecessor has stopped. Azure provider behavior is not qualified by this option.\n\
@@ -168,14 +240,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let password =
-        match load_local_password(env::var_os(PASSWORD_ENV), env::var_os(PASSWORD_FILE_ENV)) {
-            Ok(password) => password,
-            Err(error) => {
-                eprintln!("configuration error: {error}");
-                return ExitCode::from(2);
-            }
-        };
+    let (owner_secret_reference, credential_values) = match load_configured_credentials(&config) {
+        Ok(credentials) => credentials,
+        Err(error) => {
+            eprintln!("configuration error: {error}");
+            return ExitCode::from(2);
+        }
+    };
 
     match Builder::new_multi_thread()
         .worker_threads(TOKIO_WORKER_THREADS)
@@ -183,13 +254,15 @@ fn main() -> ExitCode {
         .enable_all()
         .build()
     {
-        Ok(runtime) => match runtime.block_on(run(config, password)) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("rockstream stopped: {error}");
-                ExitCode::FAILURE
+        Ok(runtime) => {
+            match runtime.block_on(run(config, owner_secret_reference, credential_values)) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("rockstream stopped: {error}");
+                    ExitCode::FAILURE
+                }
             }
-        },
+        }
         Err(error) => {
             eprintln!("could not create Tokio runtime: {error}");
             ExitCode::FAILURE
@@ -197,6 +270,7 @@ fn main() -> ExitCode {
     }
 }
 
+#[cfg(test)]
 fn load_local_password(
     password: Option<OsString>,
     password_file: Option<OsString>,
@@ -225,13 +299,95 @@ fn load_local_password(
             password
         }
     };
+    validate_local_password(password)
+}
+
+#[cfg(test)]
+fn validate_local_password(password: Vec<u8>) -> Result<Vec<u8>, &'static str> {
+    validate_password(password).map_err(|error| match error {
+        "password must contain 12..=1024 bytes" => "local password must contain 12..=1024 bytes",
+        "password must be UTF-8 without NUL bytes" => {
+            "local password must be UTF-8 without NUL bytes"
+        }
+        _ => "local password is invalid",
+    })
+}
+
+fn validate_password(password: Vec<u8>) -> Result<Vec<u8>, &'static str> {
     if !(12..=1024).contains(&password.len()) {
-        return Err("local password must contain 12..=1024 bytes");
+        return Err("password must contain 12..=1024 bytes");
     }
     if std::str::from_utf8(&password).is_err() || password.contains(&0) {
-        return Err("local password must be UTF-8 without NUL bytes");
+        return Err("password must be UTF-8 without NUL bytes");
     }
     Ok(password)
+}
+
+fn load_configured_credentials(
+    config: &Config,
+) -> Result<(SecretReference, BTreeMap<String, Vec<u8>>), &'static str> {
+    let owner_reference = match (env::var_os(PASSWORD_ENV), env::var_os(PASSWORD_FILE_ENV)) {
+        (Some(_), Some(_)) => return Err("configure only one local password source"),
+        (None, None) => return Err("configure a local password source"),
+        (Some(_), None) => SecretReference::new(format!("env:{PASSWORD_ENV}"))
+            .map_err(|_| "invalid local password source")?,
+        (None, Some(path)) => {
+            let path = PathBuf::from(path);
+            let absolute = if path.is_absolute() {
+                fs::canonicalize(path).map_err(|_| "local password file is unavailable")?
+            } else {
+                fs::canonicalize(
+                    env::current_dir()
+                        .map_err(|_| "current directory is unavailable")?
+                        .join(path),
+                )
+                .map_err(|_| "local password file is unavailable")?
+            };
+            let path = absolute
+                .to_str()
+                .ok_or("local password file path must be UTF-8")?;
+            SecretReference::new(format!("file:{path}"))
+                .map_err(|_| "invalid local password source")?
+        }
+    };
+    let mut credentials = BTreeMap::new();
+    credentials.insert(
+        PRINCIPAL.to_owned(),
+        load_secret_reference(&owner_reference)?,
+    );
+    for principal in &config.query_identities {
+        credentials.insert(
+            principal.name.clone(),
+            load_secret_reference(&principal.secret_reference)?,
+        );
+    }
+    Ok((owner_reference, credentials))
+}
+
+fn load_secret_reference(reference: &SecretReference) -> Result<Vec<u8>, &'static str> {
+    let raw = reference.as_str();
+    if let Some(variable) = raw.strip_prefix("env:") {
+        let value = env::var_os(variable).ok_or("configured credential is unavailable")?;
+        let value = value
+            .into_string()
+            .map_err(|_| "configured credential must be UTF-8")?;
+        return validate_password(value.into_bytes());
+    }
+    let path = raw
+        .strip_prefix("file:")
+        .ok_or("invalid credential reference")?;
+    let metadata = fs::metadata(path).map_err(|_| "configured credential is unavailable")?;
+    if !metadata.is_file() || metadata.len() > 1024 {
+        return Err("credential file must be a regular file of at most 1024 bytes");
+    }
+    let capacity = usize::try_from(metadata.len()).map_err(|_| "credential file is too large")?;
+    let mut password = Vec::with_capacity(capacity);
+    File::open(path)
+        .map_err(|_| "configured credential is unavailable")?
+        .take(1025)
+        .read_to_end(&mut password)
+        .map_err(|_| "configured credential is unavailable")?;
+    validate_password(password)
 }
 
 fn parse_probe_port(mut arguments: impl Iterator<Item = OsString>) -> Result<u16, &'static str> {
@@ -283,7 +439,11 @@ impl ShutdownSignal {
     }
 }
 
-async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
+async fn run(
+    config: Config,
+    owner_secret_reference: SecretReference,
+    credential_values: BTreeMap<String, Vec<u8>>,
+) -> Result<(), Box<dyn Error>> {
     let _owner_lock = if config.backend == Backend::Local {
         fs::create_dir_all(&config.data_dir)?;
         Some(acquire_local_owner_lock(&config.data_dir)?)
@@ -291,7 +451,7 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
         None
     };
     let (durable_limits, runtime_limits) = local_limits();
-    let password = Arc::new(LocalPassword(password));
+    let credentials = Arc::new(LocalCredentials(credential_values));
     let store: Arc<dyn ObjectStore> = match config.backend {
         Backend::Local => Arc::new(LocalDurableStore::new(&config.data_dir)?),
         Backend::Azure => azure_store_from_env(durable_limits.max_attempts)?,
@@ -400,16 +560,52 @@ async fn run(config: Config, password: Vec<u8>) -> Result<(), Box<dyn Error>> {
 
     let listen = TcpListener::bind(("127.0.0.1", config.port)).await?;
     let address = listen.local_addr()?;
+    let authorization_catalog = runtime.catalog_snapshot().await?;
+    let authorization = AuthorizationPolicy {
+        owner_principal: PRINCIPAL.to_owned(),
+        principals: std::iter::once(CatalogPrincipal {
+            name: PRINCIPAL.to_owned(),
+            secret_reference: owner_secret_reference,
+        })
+        .chain(
+            config
+                .query_identities
+                .iter()
+                .map(|principal| CatalogPrincipal {
+                    name: principal.name.clone(),
+                    secret_reference: principal.secret_reference.clone(),
+                }),
+        )
+        .collect(),
+        grants: config
+            .select_grants
+            .iter()
+            .filter(|_| {
+                authorization_catalog.views.iter().any(|view| {
+                    !view.dropped
+                        && view.schema_id == SCHEMA_ID
+                        && view.view_id == ViewId(scope.stream)
+                })
+            })
+            .map(|principal| CatalogGrant {
+                principal: principal.clone(),
+                schema_id: SCHEMA_ID,
+                view_id: ViewId(scope.stream),
+                privilege: CatalogPrivilege::Select,
+            })
+            .collect(),
+    };
     let pgwire_config = server_config(
         &schemas,
         scope,
         config.max_connections,
         config.allow_view_drop,
+        authorization,
     );
     let server = PgWireServer::new(
         runtime,
         pgwire_config.clone(),
-        CleartextPasswordAuth::new(password),
+        CleartextPasswordAuth::new(credentials),
     )
     .await
     .map_err(|error| std::io::Error::other(format!("start pgwire server: {error:?}")))?;
@@ -539,9 +735,12 @@ fn server_config(
     scope: Scope,
     max_connections: usize,
     allow_view_drop: bool,
+    authorization: AuthorizationPolicy,
 ) -> PgWireConfig {
     PgWireConfig {
         principal: PRINCIPAL.to_owned(),
+        schema_id: SCHEMA_ID,
+        authorization,
         schema_name: "analytics".to_owned(),
         view_name: VIEW_NAME.to_owned(),
         group_id: PublicationGroupId(scope.stream),
@@ -893,17 +1092,16 @@ fn local_precondition(path: &Path) -> object_store::Error {
     }
 }
 
-#[derive(Clone)]
-struct LocalPassword(Vec<u8>);
+struct LocalCredentials(BTreeMap<String, Vec<u8>>);
 
-impl fmt::Debug for LocalPassword {
+impl fmt::Debug for LocalCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("LocalPassword([redacted])")
+        f.write_str("LocalCredentials([redacted])")
     }
 }
 
 #[async_trait]
-impl AuthSource<String> for LocalPassword {
+impl AuthSource<String> for LocalCredentials {
     async fn get_password(&self, _login: &LoginInfo) -> PgWireResult<Password> {
         Ok(Password::new(None, Vec::new()))
     }
@@ -913,11 +1111,14 @@ impl AuthSource<String> for LocalPassword {
         login: &LoginInfo,
         presented_password: &[u8],
     ) -> PgWireResult<Option<String>> {
-        if login.user() == Some(PRINCIPAL) && presented_password == self.0 {
-            Ok(Some(PRINCIPAL.to_owned()))
-        } else {
-            Err(PgWireError::InvalidPassword(PRINCIPAL.to_owned()))
-        }
+        let Some(principal) = login.user() else {
+            return Ok(None);
+        };
+        Ok(self
+            .0
+            .get(principal)
+            .filter(|expected| expected.as_slice() == presented_password)
+            .map(|_| principal.to_owned()))
     }
 }
 
@@ -958,6 +1159,54 @@ mod tests {
         assert!(Config::parse_args(["--backend", "unknown"]).is_err());
         assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
         assert!(Config::parse_args(["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn query_identity_references_and_grants_are_bounded_and_redacted() {
+        let config = Config::parse_args([
+            "--query-identity",
+            "reports_reader=env:ROCKSTREAM_REPORTS_PASSWORD",
+            "--query-identity",
+            "audit_reader=file:/run/secrets/audit-password",
+            "--grant-select",
+            "reports_reader",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(config.query_identities.len(), 2);
+        assert_eq!(config.select_grants, ["reports_reader"]);
+        assert!(format!("{config:?}").contains("SecretReference([redacted])"));
+        let sentinel = "reader-password-value-must-not-be-logged";
+        let credentials = LocalCredentials(BTreeMap::from([(
+            "reports_reader".to_owned(),
+            sentinel.as_bytes().to_vec(),
+        )]));
+        assert!(!format!("{credentials:?}").contains(sentinel));
+        assert!(
+            Config::parse_args([
+                "--query-identity",
+                "Reports=env:ROCKSTREAM_REPORTS_PASSWORD"
+            ])
+            .is_err()
+        );
+        assert!(
+            Config::parse_args([
+                "--query-identity",
+                "reports_reader=env:ROCKSTREAM_REPORTS_PASSWORD",
+                "--grant-select",
+                "missing_reader"
+            ])
+            .is_err()
+        );
+        assert!(
+            Config::parse_args([
+                "--query-identity",
+                "reports_reader=env:ROCKSTREAM_REPORTS_PASSWORD",
+                "--query-identity",
+                "reports_reader=env:OTHER_PASSWORD"
+            ])
+            .is_err()
+        );
     }
 
     #[test]
