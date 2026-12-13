@@ -364,6 +364,16 @@ async fn reject_unauthorized_credentials(address: &str, user: &str, password: &s
     );
 }
 
+fn assert_sql_error_excludes_configured_passwords(error: &tokio_postgres::Error) {
+    let rendered = format!("{error}\n{error:?}");
+    for secret in [PASSWORD, READER_PASSWORD] {
+        assert!(
+            !rendered.contains(secret),
+            "SQL error output leaked a configured password"
+        );
+    }
+}
+
 #[derive(Default)]
 struct RowChange<T> {
     before: Option<T>,
@@ -782,15 +792,12 @@ async fn local_query_grant_is_durable_and_removed_when_bootstrap_policy_changes(
         catalog[1].get::<_, Option<String>>(2).as_deref(),
         Some("sales_by_region")
     );
-    assert_eq!(
-        reader
-            .query("SELECT rockstream_write_status(1)", &[])
-            .await
-            .unwrap_err()
-            .code()
-            .map(|code| code.code()),
-        Some("42501")
-    );
+    let status_error = reader
+        .query("SELECT rockstream_write_status(1)", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(status_error.code().map(|code| code.code()), Some("42501"));
+    assert_sql_error_excludes_configured_passwords(&status_error);
     let denied_wait = reader
         .simple_query(&format!(
             "WAIT FOR PUBLICATION '{token}' IN VIEW analytics.sales_by_region"
@@ -798,15 +805,13 @@ async fn local_query_grant_is_durable_and_removed_when_bootstrap_policy_changes(
         .await
         .expect_err("query principal cannot wait on an owner token");
     assert_eq!(denied_wait.code().map(|code| code.code()), Some("42501"));
-    assert_eq!(
-        reader
-            .simple_query("INSERT INTO orders (order_id, customer_id, amount) VALUES (99, 1, 1.00)")
-            .await
-            .unwrap_err()
-            .code()
-            .map(|code| code.code()),
-        Some("42501")
-    );
+    assert_sql_error_excludes_configured_passwords(&denied_wait);
+    let write_error = reader
+        .simple_query("INSERT INTO orders (order_id, customer_id, amount) VALUES (99, 1, 1.00)")
+        .await
+        .unwrap_err();
+    assert_eq!(write_error.code().map(|code| code.code()), Some("42501"));
+    assert_sql_error_excludes_configured_passwords(&write_error);
     drop(reader);
     reader_connection.abort();
     drop(owner);
