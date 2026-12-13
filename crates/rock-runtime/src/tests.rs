@@ -4922,7 +4922,7 @@ async fn sigkill_child_mode(mode: String) {
         .build()
         .await
         .unwrap();
-        write_ready_marker(&root.join("ready"), mode);
+        write_ready_marker(&root.join("ready"), &mode);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
@@ -4975,7 +4975,7 @@ async fn sigkill_child_mode(mode: String) {
         boundaries.block_root_put.store(true, Ordering::Release);
         runtime.wait_for_publication(token).await.unwrap();
     }
-    write_ready_marker(&root.join("ready"), mode);
+    write_ready_marker(&root.join("ready"), &mode);
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
