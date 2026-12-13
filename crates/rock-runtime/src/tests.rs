@@ -5,8 +5,7 @@ use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
     GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
     ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
-    UploadPart,
-    local::LocalFileSystem, memory::InMemory,
+    UploadPart, local::LocalFileSystem, memory::InMemory,
 };
 use rock_core::{
     Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
