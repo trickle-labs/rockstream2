@@ -907,6 +907,55 @@ fn azure_retry_config(max_attempts: usize) -> Result<RetryConfig, &'static str> 
     })
 }
 
+/// Return only an allowlisted Azure builder error category.
+///
+/// `object_store` 0.14.2 keeps several Azure builder error types private and wraps them in
+/// `object_store::Error::Generic`. Inspect the pinned error text only to select a static
+/// category; never forward the error text, which can include configuration values.
+fn azure_builder_error_category(error: &object_store::Error) -> &'static str {
+    match error {
+        object_store::Error::UnknownConfigurationKey {
+            store: "MicrosoftAzure",
+            ..
+        } => "unknown_configuration_key",
+        object_store::Error::Generic {
+            store: "Config", ..
+        } => "invalid_configuration",
+        object_store::Error::Generic {
+            store: "MicrosoftAzure",
+            source,
+        } => {
+            let message = source.to_string();
+            if message.starts_with("Unable parse source url.")
+                || message.starts_with("Unable parse emulator url ")
+                || message.starts_with("Unknown url scheme")
+                || message.starts_with("URL did not match any known pattern")
+            {
+                "invalid_endpoint"
+            } else if message == "Account must be specified" {
+                "missing_account"
+            } else if message == "Container name must be specified" {
+                "missing_container"
+            } else if message == "Failed parsing an SAS key"
+                || message == "Missing component in SAS query pair"
+            {
+                "invalid_sas_token"
+            } else if message.starts_with("Unknown credential type:") {
+                "unknown_credential_type"
+            } else if message.starts_with("Credential type '")
+                && message.ends_with("was requested but required configuration is missing")
+            {
+                "missing_credential_config"
+            } else if message.starts_with("Invalid encryption key:") {
+                "invalid_encryption_key"
+            } else {
+                "unclassified"
+            }
+        }
+        _ => "unclassified",
+    }
+}
+
 fn azure_store_from_env(max_attempts: usize) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
     let account = env::var("AZURE_STORAGE_ACCOUNT")
         .map_err(|_| "AZURE_STORAGE_ACCOUNT is required for the Azure backend")?;
@@ -917,7 +966,15 @@ fn azure_store_from_env(max_attempts: usize) -> Result<Arc<dyn ObjectStore>, Box
         .with_container_name(container)
         .with_retry(azure_retry_config(max_attempts)?)
         .build()
-        .map_err(|_| "Azure object-store configuration failed; check endpoint and credentials")?;
+        .map_err(|error| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "Azure object-store configuration failed ({})",
+                    azure_builder_error_category(&error)
+                ),
+            )
+        })?;
     Ok(Arc::new(store))
 }
 
@@ -1344,6 +1401,100 @@ mod tests {
         assert!(!separate.contains(secret));
         assert_eq!(inline, "option requires a value");
         assert_eq!(separate, "unknown option");
+    }
+
+    #[test]
+    fn azure_builder_diagnostics_are_allowlisted_and_redacted() {
+        let cases = [
+            (
+                "Unable parse source url. Url: http://user:secret@example.test, Error: invalid",
+                "invalid_endpoint",
+            ),
+            ("Missing component in SAS query pair", "invalid_sas_token"),
+            (
+                "Missing component in SAS query pair; token=secret-value",
+                "unclassified",
+            ),
+            (
+                "Unknown credential type: secret-value",
+                "unknown_credential_type",
+            ),
+            ("unrecognized error with token=secret-value", "unclassified"),
+        ];
+
+        for (message, expected_category) in cases {
+            let error = object_store::Error::Generic {
+                store: "MicrosoftAzure",
+                source: Box::new(std::io::Error::other(message)),
+            };
+            let category = azure_builder_error_category(&error);
+            assert_eq!(category, expected_category);
+            assert!(!category.contains("secret"));
+        }
+
+        let unknown_key = object_store::Error::UnknownConfigurationKey {
+            store: "MicrosoftAzure",
+            key: "secret-value".to_owned(),
+        };
+        assert_eq!(
+            azure_builder_error_category(&unknown_key),
+            "unknown_configuration_key"
+        );
+    }
+
+    #[test]
+    fn azure_builder_diagnostics_classify_pinned_errors_without_external_calls() {
+        let configured_builder = || {
+            MicrosoftAzureBuilder::new()
+                .with_account("test-account")
+                .with_container_name("test-container")
+        };
+
+        let invalid_endpoint = configured_builder()
+            .with_endpoint("not a URL".to_owned())
+            .build()
+            .expect_err("invalid endpoint must fail builder construction");
+        assert_eq!(
+            azure_builder_error_category(&invalid_endpoint),
+            "invalid_endpoint"
+        );
+
+        let missing_sas = configured_builder()
+            .with_config(
+                object_store::azure::AzureConfigKey::CredentialType,
+                "sas_token",
+            )
+            .build()
+            .expect_err("missing SAS token must fail builder construction");
+        assert_eq!(
+            azure_builder_error_category(&missing_sas),
+            "missing_credential_config"
+        );
+
+        let malformed_sas = configured_builder()
+            .with_config(
+                object_store::azure::AzureConfigKey::CredentialType,
+                "sas_token",
+            )
+            .with_config(object_store::azure::AzureConfigKey::SasKey, "malformed")
+            .build()
+            .expect_err("malformed SAS token must fail builder construction");
+        assert_eq!(
+            azure_builder_error_category(&malformed_sas),
+            "invalid_sas_token"
+        );
+
+        let invalid_configuration = configured_builder()
+            .with_config(
+                object_store::azure::AzureConfigKey::UseEmulator,
+                "secret-value",
+            )
+            .build()
+            .expect_err("invalid boolean configuration must fail builder construction");
+        assert_eq!(
+            azure_builder_error_category(&invalid_configuration),
+            "invalid_configuration"
+        );
     }
 
     #[test]
