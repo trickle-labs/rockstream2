@@ -41,6 +41,7 @@ const ORDERS: RelationId = RelationId(2);
 const CLIENT: ClientId = ClientId(44);
 const GENERATION: ClientGeneration = ClientGeneration(1);
 static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
+static NEXT_READY_MARKER: AtomicU64 = AtomicU64::new(0);
 
 struct ChildGuard(Child);
 
@@ -671,6 +672,18 @@ fn new_dir(label: &str) -> PathBuf {
 
 fn local_store(path: &FsPath) -> Arc<dyn ObjectStore> {
     local_store_with_boundaries(path, None).store
+}
+
+fn write_ready_marker(path: &FsPath, contents: &str) {
+    // The parent treats path existence as readiness; publish only after the complete marker is written.
+    let name = path
+        .file_name()
+        .expect("ready marker file name")
+        .to_string_lossy();
+    let sequence = NEXT_READY_MARKER.fetch_add(1, Ordering::Relaxed);
+    let temporary = path.with_file_name(format!(".{name}.{}.{}.tmp", std::process::id(), sequence));
+    std::fs::write(&temporary, contents).unwrap();
+    std::fs::rename(temporary, path).unwrap();
 }
 
 struct LocalStoreBoundaries {
@@ -4850,7 +4863,7 @@ async fn sigkill_child_mode(mode: String) {
             .wait_for_group_publication(PublicationGroupId(scope().stream), token)
             .await
             .unwrap();
-        std::fs::write(root.join("ready"), "group-quarantined").unwrap();
+        write_ready_marker(&root.join("ready"), "group-quarantined");
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
@@ -4909,7 +4922,7 @@ async fn sigkill_child_mode(mode: String) {
         .build()
         .await
         .unwrap();
-        std::fs::write(root.join("ready"), mode).unwrap();
+        write_ready_marker(&root.join("ready"), &mode);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
         }
@@ -4962,7 +4975,7 @@ async fn sigkill_child_mode(mode: String) {
         boundaries.block_root_put.store(true, Ordering::Release);
         runtime.wait_for_publication(token).await.unwrap();
     }
-    std::fs::write(root.join("ready"), mode).unwrap();
+    write_ready_marker(&root.join("ready"), &mode);
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(60)).await;
     }
@@ -7224,7 +7237,7 @@ impl ObjectStore for LocalConditionalStore {
             && self.block_root_before_put.swap(false, Ordering::AcqRel)
         {
             if let Some(path) = &self.ready_path {
-                std::fs::write(path, format!("before:{}", location.as_ref())).unwrap();
+                write_ready_marker(path, &format!("before:{}", location.as_ref()));
             }
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(60));
@@ -7241,7 +7254,7 @@ impl ObjectStore for LocalConditionalStore {
                 .swap(false, Ordering::AcqRel)
         {
             if let Some(path) = &self.ready_path {
-                std::fs::write(path, format!("allocator-pressure:{}", location.as_ref())).unwrap();
+                write_ready_marker(path, &format!("allocator-pressure:{}", location.as_ref()));
             }
             let mut pressure = Vec::new();
             loop {
@@ -7260,13 +7273,13 @@ impl ObjectStore for LocalConditionalStore {
             && self.block_root_put.swap(false, Ordering::AcqRel)
         {
             if let Some(path) = &self.ready_path {
-                std::fs::write(path, location.as_ref()).unwrap();
+                write_ready_marker(path, location.as_ref());
             }
             self.release_root_put.notified().await;
         }
         if is_slate_write && self.block_slate_write.swap(false, Ordering::AcqRel) {
             if let Some(path) = &self.ready_path {
-                std::fs::write(path, location.as_ref()).unwrap();
+                write_ready_marker(path, location.as_ref());
             }
             std::future::pending::<()>().await;
         }
