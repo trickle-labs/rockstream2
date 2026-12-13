@@ -3,7 +3,7 @@ use std::{
     error::Error,
     fs,
     io::{BufRead, BufReader, Read},
-    path::PathBuf,
+    path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::{self, Receiver},
@@ -16,6 +16,7 @@ use tokio_postgres::{
 };
 
 const PASSWORD: &str = "rockstream-local-quickstart-password";
+const READER_PASSWORD: &str = "rockstream-query-reader-password";
 static NEXT_LOCAL_DATA_ID: AtomicU64 = AtomicU64::new(0);
 
 struct LocalData(PathBuf);
@@ -42,6 +43,30 @@ impl Drop for LocalData {
     }
 }
 
+fn assert_metadata_excludes_configured_passwords(metadata_root: &FsPath) {
+    let mut directories = vec![metadata_root.to_path_buf()];
+    let mut files = 0usize;
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).expect("read local metadata directory") {
+            let entry = entry.expect("read local metadata entry");
+            let file_type = entry.file_type().expect("inspect local metadata entry");
+            if file_type.is_dir() {
+                directories.push(entry.path());
+            } else if file_type.is_file() {
+                files += 1;
+                let bytes = fs::read(entry.path()).expect("read local metadata file");
+                for secret in [PASSWORD.as_bytes(), READER_PASSWORD.as_bytes()] {
+                    assert!(
+                        !bytes.windows(secret.len()).any(|window| window == secret),
+                        "durable metadata contains a configured password"
+                    );
+                }
+            }
+        }
+    }
+    assert!(files > 0, "server wrote no durable metadata to inspect");
+}
+
 struct RunningServer {
     child: Option<Child>,
     ready: Option<Receiver<Option<String>>>,
@@ -50,19 +75,74 @@ struct RunningServer {
 
 impl RunningServer {
     fn start(data: &LocalData) -> Self {
+        Self::start_with_options(data, false, false)
+    }
+
+    fn start_with_options(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+    ) -> Self {
+        Self::start_with_query_options(data, allow_view_drop, pause_after_accept, false)
+    }
+
+    fn start_with_query_role(data: &LocalData, grant_select: bool) -> Self {
+        Self::start_with_query_options(data, false, false, grant_select)
+    }
+
+    fn start_with_query_options(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+        grant_select: bool,
+    ) -> Self {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
-        let mut child = Command::new(env!("CARGO_BIN_EXE_rockstream"))
-            .args([
-                "--data-dir",
-                data.0.to_str().expect("temporary path is utf-8"),
-                "--port",
-                "0",
-                "--max-connections",
-                "4",
-            ])
+        let reader_password_file = data.0.join("reader-password");
+        if grant_select {
+            fs::write(&reader_password_file, READER_PASSWORD.as_bytes())
+                .expect("write reader password fixture");
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rockstream"));
+        command.args([
+            "--data-dir",
+            data.0.to_str().expect("temporary path is utf-8"),
+            "--port",
+            "0",
+            "--max-connections",
+            "4",
+        ]);
+        if allow_view_drop {
+            command.arg("--allow-view-drop");
+        }
+        if grant_select {
+            let identity = format!(
+                "reports_reader=file:{}",
+                reader_password_file
+                    .to_str()
+                    .expect("temporary path is utf-8")
+            );
+            command.args([
+                "--query-identity",
+                &identity,
+                "--grant-select",
+                "reports_reader",
+            ]);
+        }
+        command
             .env_remove("ROCKSTREAM_LOCAL_PASSWORD")
-            .env("ROCKSTREAM_LOCAL_PASSWORD_FILE", &password_file)
+            .env_remove("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR")
+            .env("ROCKSTREAM_LOCAL_PASSWORD_FILE", &password_file);
+        #[cfg(feature = "test-publication-gate")]
+        if pause_after_accept {
+            command.env("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR", &data.0);
+        }
+        #[cfg(not(feature = "test-publication-gate"))]
+        assert!(
+            !pause_after_accept,
+            "publication gate requires its test feature"
+        );
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -119,6 +199,12 @@ impl RunningServer {
             }
         };
         assert!(line.starts_with("READY "), "unexpected readiness: {line}");
+        for secret in [PASSWORD, READER_PASSWORD] {
+            assert!(
+                !line.contains(secret),
+                "CLI readiness output leaked a configured secret"
+            );
+        }
         for expected in [
             "tokio_worker_threads=1",
             "tokio_max_blocking_threads=1",
@@ -164,10 +250,12 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
-        assert!(
-            !diagnostic.contains(PASSWORD),
-            "startup diagnostics leaked the fixture password"
-        );
+        for secret in [PASSWORD, READER_PASSWORD] {
+            assert!(
+                !diagnostic.contains(secret),
+                "startup diagnostics leaked a configured secret"
+            );
+        }
         panic!("executable {reason}: {status}; stderr: {diagnostic}");
     }
 
@@ -183,6 +271,30 @@ impl RunningServer {
             .expect("wait task did not panic")
             .expect("wait for local server");
         assert!(status.success(), "server did not handle SIGTERM: {status}");
+        let diagnostic = self
+            .stderr
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
+        for secret in [PASSWORD, READER_PASSWORD] {
+            assert!(
+                !diagnostic.contains(secret),
+                "CLI diagnostics leaked a configured secret"
+            );
+        }
+    }
+
+    #[cfg(feature = "test-publication-gate")]
+    async fn kill(mut self) {
+        let mut child = self.child.take().expect("server process exists");
+        child.kill().expect("kill the local server process");
+        let status = tokio::task::spawn_blocking(move || child.wait())
+            .await
+            .expect("wait task did not panic")
+            .expect("confirm the local server process exited");
+        assert!(
+            !status.success(),
+            "SIGKILL unexpectedly exited successfully"
+        );
     }
 }
 
@@ -198,12 +310,20 @@ impl Drop for RunningServer {
 }
 
 async fn connect(address: &str) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
+    connect_as(address, "rockstream_local", PASSWORD).await
+}
+
+async fn connect_as(
+    address: &str,
+    user: &str,
+    password: &str,
+) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
     let port = address
         .strip_prefix("127.0.0.1:")
         .expect("local readiness address is loopback");
     let (client, connection) = tokio_postgres::connect(
         &format!(
-            "host=127.0.0.1 port={port} user=rockstream_local password={PASSWORD} dbname=rockstream sslmode=disable"
+            "host=127.0.0.1 port={port} user={user} password={password} dbname=rockstream sslmode=disable"
         ),
         NoTls,
     )
@@ -242,6 +362,16 @@ async fn reject_unauthorized_credentials(address: &str, user: &str, password: &s
         !format!("{error:?}").contains(password),
         "authentication error debug output must not echo the submitted password"
     );
+}
+
+fn assert_sql_error_excludes_configured_passwords(error: &tokio_postgres::Error) {
+    let rendered = format!("{error}\n{error:?}");
+    for secret in [PASSWORD, READER_PASSWORD] {
+        assert!(
+            !rendered.contains(secret),
+            "SQL error output leaked a configured password"
+        );
+    }
 }
 
 #[derive(Default)]
@@ -497,6 +627,17 @@ async fn wait_and_read(
     assert_eq!(read_rows(client).await, expected);
 }
 
+#[cfg(feature = "test-publication-gate")]
+async fn wait_for_file(path: PathBuf) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("executable did not reach the gated publication boundary");
+}
+
 fn oracle_rows(
     customers: &BTreeMap<i64, String>,
     orders: &BTreeMap<i64, (i64, i64)>,
@@ -576,6 +717,14 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let first_expected = oracle_rows(&customers, &orders);
     assert_eq!(first_expected, expected_w1g_cut(1));
     wait_and_read(&client, &first, &first_expected).await;
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert!(
+        progress
+            .get::<_, Option<i64>>(12)
+            .is_some_and(|micros| micros >= 0)
+    );
 
     let second = apply_w1g_epoch(&client, 2, &history[1], &mut customers, &mut orders).await;
     let second_expected = oracle_rows(&customers, &orders);
@@ -590,6 +739,10 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
     let recovered_token = write_status(&client, 2).await;
     assert_eq!(recovered_token, second, "accepted token survives restart");
     wait_and_read(&client, &recovered_token, &second_expected).await;
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(progress.get::<_, Option<i64>>(12), None);
     for (index, epoch) in history.iter().enumerate().skip(2) {
         let sequence = index as i64 + 1;
         let token = apply_w1g_epoch(&client, sequence, epoch, &mut customers, &mut orders).await;
@@ -604,9 +757,159 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
 }
 
 #[tokio::test]
+async fn local_query_grant_is_durable_and_removed_when_bootstrap_policy_changes()
+-> Result<(), Box<dyn Error>> {
+    let data = LocalData::new();
+    let mut server = RunningServer::start_with_query_role(&data, true);
+    let address = server.address().await;
+    assert_metadata_excludes_configured_passwords(&data.0.join("metadata"));
+    reject_unauthorized_credentials(&address, "reports_reader", "wrong-reader-password").await;
+    let (owner, owner_connection) = connect(&address).await;
+    let history = w1g_transactions();
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
+    let token = apply_w1g_epoch(&owner, 1, &history[0], &mut customers, &mut orders).await;
+    let expected = oracle_rows(&customers, &orders);
+    wait_and_read(&owner, &token, &expected).await;
+
+    let (reader, reader_connection) = connect_as(&address, "reports_reader", READER_PASSWORD).await;
+    assert_eq!(read_rows(&reader).await, expected);
+    let progress = reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    let metric_row = format!("{progress:?}");
+    for secret in [PASSWORD, READER_PASSWORD] {
+        assert!(
+            !metric_row.contains(secret),
+            "progress diagnostics leaked a configured secret"
+        );
+    }
+    let catalog = reader
+        .query("SELECT * FROM rockstream_catalog()", &[])
+        .await?;
+    assert_eq!(catalog.len(), 2);
+    assert_eq!(
+        catalog[1].get::<_, Option<String>>(2).as_deref(),
+        Some("sales_by_region")
+    );
+    let status_error = reader
+        .query("SELECT rockstream_write_status(1)", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(status_error.code().map(|code| code.code()), Some("42501"));
+    assert_sql_error_excludes_configured_passwords(&status_error);
+    let denied_wait = reader
+        .simple_query(&format!(
+            "WAIT FOR PUBLICATION '{token}' IN VIEW analytics.sales_by_region"
+        ))
+        .await
+        .expect_err("query principal cannot wait on an owner token");
+    assert_eq!(denied_wait.code().map(|code| code.code()), Some("42501"));
+    assert_sql_error_excludes_configured_passwords(&denied_wait);
+    let write_error = reader
+        .simple_query("INSERT INTO orders (order_id, customer_id, amount) VALUES (99, 1, 1.00)")
+        .await
+        .unwrap_err();
+    assert_eq!(write_error.code().map(|code| code.code()), Some("42501"));
+    assert_sql_error_excludes_configured_passwords(&write_error);
+    drop(reader);
+    reader_connection.abort();
+    drop(owner);
+    owner_connection.abort();
+    server.stop().await;
+
+    let mut restarted = RunningServer::start_with_query_role(&data, true);
+    let restart_address = restarted.address().await;
+    let (reader, reader_connection) =
+        connect_as(&restart_address, "reports_reader", READER_PASSWORD).await;
+    assert_eq!(read_rows(&reader).await, expected);
+    drop(reader);
+    reader_connection.abort();
+    restarted.stop().await;
+
+    let mut owner_only = RunningServer::start(&data);
+    let owner_only_address = owner_only.address().await;
+    reject_unauthorized_credentials(&owner_only_address, "reports_reader", READER_PASSWORD).await;
+    owner_only.stop().await;
+    Ok(())
+}
+
+#[cfg(feature = "test-publication-gate")]
+#[tokio::test]
+async fn local_w1g_recovers_accepted_input_after_sigkill_before_publication()
+-> Result<(), Box<dyn Error>> {
+    let data = LocalData::new();
+    let mut server = RunningServer::start_with_options(&data, false, true);
+    let address = server.address().await;
+    let (client, connection) = connect(&address).await;
+    let history = w1g_transactions();
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
+
+    let accepted = apply_w1g_epoch(&client, 1, &history[0], &mut customers, &mut orders).await;
+    let expected = oracle_rows(&customers, &orders);
+    assert_eq!(expected, expected_w1g_cut(1));
+    wait_for_file(data.0.join("publication-pending")).await;
+
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(
+        (
+            progress.get::<_, i64>(0),
+            progress.get::<_, i64>(1),
+            progress.get::<_, i64>(2),
+        ),
+        (1, 1, 0),
+        "the executable exposes accepted and computed input before publication"
+    );
+    assert_eq!(read_rows(&client).await, expected_w1g_cut(0));
+
+    drop(client);
+    connection.abort();
+    server.kill().await;
+
+    let mut restarted = RunningServer::start(&data);
+    let restart_address = restarted.address().await;
+    let (client, connection) = connect(&restart_address).await;
+    let recovered = write_status(&client, 1).await;
+    assert_eq!(recovered, accepted, "accepted token survives process loss");
+    wait_and_read(&client, &recovered, &expected).await;
+    drop(client);
+    connection.abort();
+    restarted.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_w1g_dropped_view_catalog_and_restart() -> Result<(), Box<dyn Error>> {
     let data = LocalData::new();
     let mut server = RunningServer::start(&data);
+    let address = server.address().await;
+    let (client, connection) = connect(&address).await;
+    let rows_before_denied_drop = read_rows(&client).await;
+
+    let denied = client
+        .simple_query("DROP VIEW analytics.sales_by_region")
+        .await
+        .expect_err("view drop is denied by default");
+    assert_eq!(denied.code().map(|code| code.code()), Some("42501"));
+    let catalog = client
+        .query("SELECT * FROM rockstream_catalog()", &[])
+        .await
+        .expect("read the active catalog after denied drop");
+    let active_view = catalog
+        .iter()
+        .find(|row| row.get::<_, String>(0) == "view")
+        .expect("catalog contains the view");
+    assert!(!active_view.get::<_, bool>(6));
+    let rows = read_rows(&client).await;
+    assert_eq!(rows, rows_before_denied_drop);
+    drop(client);
+    connection.abort();
+    server.stop().await;
+
+    let mut server = RunningServer::start_with_options(&data, true, false);
     let address = server.address().await;
     let (client, connection) = connect(&address).await;
 
