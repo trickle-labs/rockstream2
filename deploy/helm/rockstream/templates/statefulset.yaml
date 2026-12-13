@@ -45,6 +45,10 @@ spec:
               value: {{ required "azure.account is required when backend=azure" .Values.azure.account | quote }}
             - name: AZURE_STORAGE_CONTAINER
               value: {{ required "azure.container is required when backend=azure" .Values.azure.container | quote }}
+            {{- if .Values.azure.endpoint }}
+            - name: AZURE_STORAGE_ENDPOINT
+              value: {{ .Values.azure.endpoint | quote }}
+            {{- end }}
             - name: AZURE_STORAGE_SAS_TOKEN
               valueFrom:
                 secretKeyRef:
