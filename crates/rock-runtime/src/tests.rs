@@ -1,9 +1,11 @@
+mod pending;
+
 use super::*;
-use futures_util::{TryStreamExt, stream::BoxStream};
+use futures_util::{StreamExt, TryStreamExt, stream::BoxStream};
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStoreExt, PutMode,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion, UploadPart,
-    local::LocalFileSystem, memory::InMemory,
+    GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
+    UploadPart, local::LocalFileSystem, memory::InMemory,
 };
 use rock_core::{
     Field, FieldId, LogicalType, RelationId, Row, Schema, Value,
@@ -4270,6 +4272,118 @@ async fn lost_publication_response_resolves_after_reopen_and_later_root_advance(
 }
 
 #[tokio::test]
+async fn accept_to_publish_latency_is_process_local_and_reappears_after_new_work() {
+    let (plan, schemas) = plans();
+    let root = new_dir("accept-to-publish-latency");
+    let store = local_store(&root);
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    let group_id = PublicationGroupId(scope().stream);
+    assert_eq!(
+        runtime.last_accept_to_publish_micros_for_group(group_id),
+        None
+    );
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+
+    let first = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(first_token) = runtime.accept(first.input).await.unwrap() else {
+        panic!("W1-G seed was rejected")
+    };
+    assert_eq!(
+        runtime.last_accept_to_publish_micros_for_group(group_id),
+        None
+    );
+    drop(runtime.wait_for_publication(first_token).await.unwrap());
+    assert!(
+        runtime
+            .last_accept_to_publish_micros_for_group(group_id)
+            .is_some()
+    );
+
+    let mut second = fixture(fence(1), &schemas).remove(1).input;
+    second.identity.sequence = Sequence(2);
+    let AcceptResult::Accepted(second_token) = runtime.accept(second).await.unwrap() else {
+        panic!("W1-G update was rejected")
+    };
+    assert!(
+        runtime
+            .last_accept_to_publish_micros_for_group(group_id)
+            .is_some(),
+        "the previous completed measurement remains visible while new work is pending"
+    );
+    drop(runtime);
+
+    let mut replayed = open_runtime(store.clone(), 2, &plan, schemas.clone()).await;
+    assert_eq!(
+        replayed.last_accept_to_publish_micros_for_group(group_id),
+        None,
+        "a process-local monotonic timestamp must not be invented during recovery"
+    );
+    replayed
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    drop(replayed.wait_for_publication(second_token).await.unwrap());
+    assert_eq!(
+        replayed.last_accept_to_publish_micros_for_group(group_id),
+        None,
+        "a recovered pending publication has no in-process acceptance timestamp"
+    );
+
+    let mut third = fixture(fence(2), &schemas).remove(2).input;
+    third.identity.sequence = Sequence(3);
+    let AcceptResult::Accepted(third_token) = replayed.accept(third).await.unwrap() else {
+        panic!("later W1-G update was rejected")
+    };
+    drop(replayed.wait_for_publication(third_token).await.unwrap());
+    assert!(
+        replayed
+            .last_accept_to_publish_micros_for_group(group_id)
+            .is_some()
+    );
+    drop(replayed);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn ranged_get_metrics_separate_object_size_from_streamed_bytes() {
+    let inner = Arc::new(InMemory::new());
+    let location = object_store::path::Path::from("g2/db/ranged-object");
+    inner
+        .put(&location, b"abcdef".to_vec().into())
+        .await
+        .unwrap();
+    let metrics = Arc::new(StoreMetrics::default());
+    let store = DropRootResponseStore {
+        inner,
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: false,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: metrics.clone(),
+    };
+
+    let result = store
+        .get_opts(
+            &location,
+            GetOptions::new().with_range(Some(GetRange::Bounded(2..4))),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.meta.size, 6);
+    assert_eq!(result.range, 2..4);
+    assert_eq!(result.bytes().await.unwrap().as_ref(), b"cd");
+
+    let slate = metrics.snapshot().slate;
+    assert_eq!(slate.gets, 1);
+    assert_eq!(slate.get_object_bytes, 6);
+    assert_eq!(slate.get_body_bytes, 2);
+}
+
+#[tokio::test]
 async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle() {
     let mut target_io = Vec::new();
     let mut cold_input_bytes = Vec::new();
@@ -4442,7 +4556,8 @@ async fn durable_fixed_delta_io_is_separate_from_population_rebuild_and_oracle()
         .unwrap();
         assert_eq!(recovered.status().published_upper, Epoch(3));
         let cold = metrics.snapshot();
-        cold_input_bytes.push(cold.input.get_bytes);
+        assert!(cold.slate.get_body_bytes > 0);
+        cold_input_bytes.push(cold.input.get_object_bytes);
         for (upper, expected_result) in [
             (Epoch(0), BTreeMap::new()),
             (
@@ -6862,7 +6977,8 @@ struct StoreMetrics {
 #[derive(Debug, Default)]
 struct RequestMeter {
     gets: AtomicUsize,
-    get_bytes: AtomicUsize,
+    get_object_bytes: AtomicUsize,
+    get_body_bytes: AtomicUsize,
     puts: AtomicUsize,
     put_bytes: AtomicUsize,
     lists: AtomicUsize,
@@ -6872,7 +6988,8 @@ struct RequestMeter {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct MeterSnapshot {
     gets: usize,
-    get_bytes: usize,
+    get_object_bytes: usize,
+    get_body_bytes: usize,
     puts: usize,
     put_bytes: usize,
     lists: usize,
@@ -6890,7 +7007,8 @@ impl RequestMeter {
     fn snapshot(&self) -> MeterSnapshot {
         MeterSnapshot {
             gets: self.gets.load(Ordering::Relaxed),
-            get_bytes: self.get_bytes.load(Ordering::Relaxed),
+            get_object_bytes: self.get_object_bytes.load(Ordering::Relaxed),
+            get_body_bytes: self.get_body_bytes.load(Ordering::Relaxed),
             puts: self.puts.load(Ordering::Relaxed),
             put_bytes: self.put_bytes.load(Ordering::Relaxed),
             lists: self.lists.load(Ordering::Relaxed),
@@ -6900,7 +7018,8 @@ impl RequestMeter {
 
     fn reset(&self) {
         self.gets.store(0, Ordering::Relaxed);
-        self.get_bytes.store(0, Ordering::Relaxed);
+        self.get_object_bytes.store(0, Ordering::Relaxed);
+        self.get_body_bytes.store(0, Ordering::Relaxed);
         self.puts.store(0, Ordering::Relaxed);
         self.put_bytes.store(0, Ordering::Relaxed);
         self.lists.store(0, Ordering::Relaxed);
@@ -6911,8 +7030,12 @@ impl RequestMeter {
         self.gets.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn note_get_bytes(&self, bytes: usize) {
-        self.get_bytes.fetch_add(bytes, Ordering::Relaxed);
+    fn note_get_object_bytes(&self, bytes: usize) {
+        self.get_object_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn note_get_body_bytes(&self, bytes: usize) {
+        self.get_body_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     fn note_put(&self, bytes: usize) {
@@ -6961,7 +7084,8 @@ impl MeterSnapshot {
     fn delta(self, before: Self) -> Self {
         Self {
             gets: self.gets - before.gets,
-            get_bytes: self.get_bytes - before.get_bytes,
+            get_object_bytes: self.get_object_bytes - before.get_object_bytes,
+            get_body_bytes: self.get_body_bytes - before.get_body_bytes,
             puts: self.puts - before.puts,
             put_bytes: self.put_bytes - before.put_bytes,
             lists: self.lists - before.lists,
@@ -7291,10 +7415,27 @@ impl ObjectStore for DropRootResponseStore {
                 source: Box::new(std::io::Error::other("injected reconciliation read loss")),
             });
         }
-        let result = self.inner.get_opts(location, options).await?;
+        let mut result = self.inner.get_opts(location, options).await?;
         if let Some(meter) = meter {
-            meter.note_get_bytes(usize::try_from(result.meta.size).unwrap());
+            meter.note_get_object_bytes(usize::try_from(result.meta.size).unwrap());
         }
+        let metrics = Arc::clone(&self.metrics);
+        let path = location.to_string();
+        result.payload = match result.payload {
+            GetResultPayload::Stream(stream) => GetResultPayload::Stream(
+                stream
+                    .inspect(move |chunk| {
+                        if let Ok(bytes) = chunk
+                            && let Some(meter) = metrics.meter(&path)
+                        {
+                            meter.note_get_body_bytes(bytes.len());
+                        }
+                    })
+                    .boxed(),
+            ),
+            // shortcut: Counts consumed stream chunks, not provider transfer; instrument file reads if needed.
+            payload => payload,
+        };
         Ok(result)
     }
 

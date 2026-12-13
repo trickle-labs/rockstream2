@@ -98,6 +98,16 @@ Record reviewer identity, exact revisions, findings and actual CI links in the P
 
 Use the existing [delivery objectives](../../DEVELOPMENT.md#1-fast-and-safe-delivery) and run history to find actual bottlenecks. Change capacity, scheduling, review or verification topology only when the benefit justifies the recurring cost. No new mandatory timing report for each PR; record useful observations in existing evidence and compare classified samples.
 
+### Cost-aware execution
+
+For the next step, weigh uncertainty, the consequence of error and how reliably an independent check can detect that error. Prefer deterministic tools for mechanical work. Before delegating, compare the cost of continuing with current context against starting a worker, loading [required policies](../../AGENTS.md#required-policy-context), coordinating, reviewing and correcting the result. Prefer the model and reasoning effort with the lowest expected total delivery cost within budget. Allocation MUST NOT weaken required reading, [risk-based review](#3-risk-based-autonomy), checks or acceptance.
+
+If a contract is unclear, a check fails unexpectedly or repeated attempts add no evidence, isolate the unresolved question. Broaden the investigation or increase reasoning effort where useful, within the [existing stop and reassessment rules](#autonomous-technical-adaptation). Once the question is settled, lower the effort or hand off routine work when that saves time or cost. A missing independent result still blocks the affected decision.
+
+For example, running a weighted AVG regression is routine. Deciding whether it detects ignored weights takes judgment. Equal weights can hide that defect ([prior review](https://github.com/trickle-labs/rockstream2/issues/332#issuecomment-7417888179)). With values 2 and 8 and weights 2 and 1, the expected average is 4 and an unweighted implementation returns 5. When the same reasoning recurs, consider encoding the distinction in a reusable check or simplifying the contract's implementation.
+
+At [delivery review](../../DEVELOPMENT.md#1-fast-and-safe-delivery), compare total effort per independently accepted outcome at like scope and assurance. Include failed attempts and review follow-ups. Where available, distinguish effective model and effort, cached and uncached input, output and billed cost. When attributing usage, count each response once across owner and delegates. Treat missing attribution as unknown. Retain the baseline when savings are unclear or assurance suffers.
+
 ### Decision traces and learning
 
 Make material technical decisions recoverable and comparable across sessions. The milestone owner owns the trace, not a new role or service. Use the existing owning issue or PR and link its stable comment/record from related work; record the investigation and evidence once. Link consequential dispositions through the [ADR maintenance rule](../adr/README.md#maintaining-the-decision-record). Include material human course corrections, missed signals discovered later, retained baselines, rejected alternatives and blocked/abandoned investigations, not just successful pivots. Routine known fixes and ordinary review comments need no separate trace. A correction to product scope or a legitimate authorization boundary is not an autonomy failure.

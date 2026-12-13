@@ -1,0 +1,7 @@
+This chart runs the trusted, loopback-only local profile. It creates no client Service.
+Use port-forwarding from the machine running kubectl:
+
+  kubectl port-forward pod/{{ .Release.Name }}-0 55432:55432
+
+Connect with the local PostgreSQL client at 127.0.0.1:55432. Do not expose the pod
+listener to an untrusted network. The PVC is retained after Helm release deletion.

@@ -21,8 +21,9 @@ for row in expected:
         raise ValueError('invalid expected region')
     if int(row[0]) not in range(5):
         raise ValueError('invalid expected cut')
-sql = ['CREATE TEMP TABLE customers (customer_id bigint primary key, region text COLLATE "C" NOT NULL);',
+w1_tables = ['CREATE TEMP TABLE customers (customer_id bigint primary key, region text COLLATE "C" NOT NULL);',
        'CREATE TEMP TABLE orders (order_id bigint primary key, customer_id bigint NOT NULL, amount numeric(18,2) NOT NULL);']
+sql = list(w1_tables)
 query = (root / 'fixtures' / 'w1g' / 'query.sql').read_text().strip().removesuffix(';')
 # Retain #275's W1-specific wrong-key control on the original SQL.
 wrong_key = query.replace('c.customer_id = o.customer_id', 'c.customer_id = o.order_id')
@@ -106,6 +107,72 @@ w1_general = subprocess.run(
 if len(w1_postgres) != 5 or w1_general != w1_postgres:
     raise AssertionError(f'W1-G complete cuts differ: G1={w1_general!r}, PostgreSQL={w1_postgres!r}')
 print('PostgreSQL original W1-G SQL matches all five G1 and frozen cuts')
+
+# W5, single writer. Capture the actual row images from PostgreSQL 18 DML.
+# Buffer until psql has committed all four transactions. No slot or WAL feedback.
+def check_repeated_changes():
+    customer = """RETURNING pg_current_xact_id(), 'customer',
+        old.customer_id, old.region, NULL, new.customer_id, new.region, NULL;"""
+    order = """RETURNING pg_current_xact_id(), 'order',
+        old.order_id, old.customer_id, (old.amount*100)::bigint,
+        new.order_id, new.customer_id, (new.amount*100)::bigint;"""
+    seed = f"""
+        INSERT INTO customers VALUES (1,'North'),(2,'South') {customer}
+        INSERT INTO orders VALUES (101,1,10),(102,1,20),(103,2,7) {order}"""
+    forward = f"""
+        UPDATE customers SET region='South' WHERE customer_id=1 {customer}
+        UPDATE orders SET amount=25 WHERE order_id=102 {order}
+        DELETE FROM orders WHERE order_id=103 {order}
+        INSERT INTO orders VALUES (104,2,4) {order}"""
+    reverse = f"""
+        UPDATE customers SET region='North' WHERE customer_id=1 {customer}
+        UPDATE orders SET amount=20 WHERE order_id=102 {order}
+        DELETE FROM orders WHERE order_id=104 {order}
+        INSERT INTO orders VALUES (103,2,7) {order}"""
+    capture = list(w1_tables)
+    for statement in (seed, forward, reverse, forward):
+        capture.extend(['BEGIN;', statement, 'COMMIT;', f"""
+            SELECT 'cut', string_agg(region || ':' || order_count::text || ':' ||
+                (revenue*100)::bigint::text, ',' ORDER BY region COLLATE "C")
+            FROM ({query}) AS results;"""])
+    output = subprocess.run(
+        ['psql', '-X', '-v', 'ON_ERROR_STOP=1', '-qAt', '-d', 'postgres'],
+        input='\n'.join(capture), text=True, stdout=subprocess.PIPE, check=True, timeout=30,
+    ).stdout.splitlines()
+    if len(output) != 21:
+        raise AssertionError('expected 17 PostgreSQL mutations and four result bags')
+
+    images = []
+    xids = set()
+    records = iter(output)
+    for epoch, count in enumerate((5, 4, 4, 4)):
+        transaction = set()
+        for _ in range(count):
+            xid, table, old_id, old_value, old_cents, new_id, new_value, new_cents = next(records).split('|')
+            transaction.add(int(xid))
+            if old_id:
+                images.append(f'{epoch},{table},-1,{old_id},{old_value},{old_cents}')
+            if new_id:
+                images.append(f'{epoch},{table},1,{new_id},{new_value},{new_cents}')
+        if len(transaction) != 1 or transaction & xids:
+            raise AssertionError(f'wrong transaction boundary at W5 ordinal {epoch}')
+        xids.update(transaction)
+        expected_bag = w1_postgres[1 + epoch % 2].split('|', 1)[1]
+        if next(records) != f'cut|{expected_bag}':
+            raise AssertionError(f'PostgreSQL W5 result mismatch at ordinal {epoch}')
+
+    result = subprocess.run(
+        ['cargo', 'test', '--locked', '-p', 'rock-runtime', '--test', 'w1g_fused_isolated',
+         '--', '--ignored', '--exact', 'continuations::postgres_repeated_changes', '--nocapture'],
+        cwd=root, env=dict(os.environ, ROCKSTREAM_W5_IMAGES='\n'.join(images)),
+        text=True, stdout=subprocess.PIPE,
+    )
+    print(result.stdout, end='')
+    result.check_returncode()
+    if 'W5 verified four committed cuts and replay' not in result.stdout:
+        raise AssertionError('W5 runtime replay did not complete')
+
+check_repeated_changes()
 
 # Same-source typed UNION ALL reference compared with original SQL.
 union_query = 'SELECT a AS v FROM union_items UNION ALL SELECT b AS v FROM union_items'

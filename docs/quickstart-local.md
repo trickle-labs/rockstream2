@@ -2,7 +2,7 @@
 
 This executable is a local development profile for the frozen W1-G workload. It serves one named view through PostgreSQL wire protocol and persists its catalog, accepted inputs, SlateDB working state and publications under one local data directory.
 
-The supported envelope is one process on one machine, loopback clients, the `customers` and `orders` input tables, and `analytics.sales_by_region`. This is a trusted single-user development profile: it uses cleartext password authentication over loopback (`sslmode=disable`) and is not protected from other local processes. Do not expose the listener to an untrusted network. The local owner lock rejects a second process using the same data directory. The executable reports its effective Tokio worker and blocking thread limits, SQL limits, connection limit and selected runtime bounds on its `READY` line.
+The supported envelope is one process on one machine, loopback clients, the `customers` and `orders` input tables, and `analytics.sales_by_region`. It uses cleartext password authentication over loopback (`sslmode=disable`) and is not protected from other local processes. Do not expose the listener to an untrusted network. By default, only the local owner principal is configured; optional query-only principals can receive explicit view `SELECT` grants. The local owner lock rejects a second process using the same data directory. The executable reports its effective Tokio worker and blocking thread limits, SQL limits, connection limit and selected runtime bounds on its `READY` line.
 
 ## Start
 
@@ -25,6 +25,17 @@ cargo run -p rock-cli -- --data-dir ./rockstream-data --port 55432
 
 The referenced regular file is read once at startup. Its contents are used verbatim and must be 12–1024 UTF-8 bytes without NUL; do not add a trailing newline. With the file source, `psql` prompts for the password unless a separate protected `PGPASSFILE` is configured.
 
+To add a query-only role, keep its password in a separate environment variable or absolute file path and pass only the external reference plus a per-view grant:
+
+```sh
+export ROCKSTREAM_REPORTS_PASSWORD='separate-query-password'
+cargo run -p rock-cli -- --data-dir ./rockstream-data --port 55432 \
+  --query-identity reports_reader=env:ROCKSTREAM_REPORTS_PASSWORD \
+  --grant-select reports_reader
+```
+
+Connect with `user=reports_reader` and that role's password. Configure the same principal and grant on later starts to retain access; changing the bootstrap policy advances its durable authorization revision. The metadata root stores the owner, principal names, credential references, and grants, never password bytes. The owner alone can perform DML, query write status or wait on write tokens, and change view lifecycle. A reader's catalog lists only granted objects; progress is exposed only for a grant to the configured single-view group. The CLI does not expose SQL `GRANT` or `REVOKE`, row policies, or immediate revocation of cached reads.
+
 The server listens on `127.0.0.1` only. This initial resource profile fixes Tokio at 1 worker thread and at most 1 blocking thread. It admits at most 4 concurrent pgwire connections; `--max-connections` may lower that to 1–4. The Tokio settings are held to the low-concurrency baseline used to compare the local runtime against #483's measured profiles. This is an explicit candidate configuration, not a P2.5 resource qualification; #483's prior higher-thread reserve failures remain open.
 
 | Option | Default | Allowed |
@@ -33,6 +44,10 @@ The server listens on `127.0.0.1` only. This initial resource profile fixes Toki
 | Tokio blocking threads | 1 | fixed at 1 |
 | `--max-connections` | 4 | 1–4 |
 | `--port` | 55432 | 0–65535 (`0` selects an ephemeral port) |
+| `--allow-view-drop` | disabled | explicitly authorizes `DROP VIEW` for the configured local principal |
+| `--query-identity name=env:VARIABLE` | none | configures a query principal using an environment secret reference; repeatable |
+| `--query-identity name=file:/absolute/path` | none | configures a query principal using an absolute secret-file reference; repeatable |
+| `--grant-select name` | none | grants the named query principal `SELECT` on the configured W1-G view; repeatable |
 
 `--data-dir PATH` selects the local durable root. The `READY` line prints the actual bound address and the effective thread, connection and request bounds. The local profile does not change allocator behavior or the frozen qualification caps and reserves.
 
@@ -61,7 +76,8 @@ INSERT INTO orders (order_id, customer_id, amount) VALUES (70, 7, 1.25);
 COMMIT;
 
 SELECT rockstream_write_status(1);
--- Copy the opaque token from the status row into the quoted literal below.
+-- The status value starts with `accepted:`. Remove that prefix and use only
+-- the opaque token that follows in the quoted literal below.
 WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
 
 BEGIN READ ONLY;
@@ -83,7 +99,7 @@ Restart the server with the same `--data-dir` before querying sequence 2's statu
 
 ```sql
 SELECT rockstream_write_status(2);
--- Copy the accepted token from the status row.
+-- Remove the `accepted:` prefix and use only the opaque token that follows.
 WAIT FOR PUBLICATION '<token>' IN VIEW analytics.sales_by_region;
 BEGIN READ ONLY;
 SELECT * FROM analytics.sales_by_region;
@@ -106,11 +122,29 @@ Build the same executable from a committed revision using only tracked source pa
 git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build -t rockstream2:dev -
 ```
 
-The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or Kubernetes Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary quickstart for SQL on this host. Do not publish or expose this cleartext-password local profile to a network. The Kubernetes chart and named-cluster lifecycle smoke are still outstanding.
+The image contains the same loopback-only local profile, runs as UID/GID 10001, and stores state under `/var/lib/rockstream`. No container port or client Service is declared. A direct Docker Desktop connection from macOS to the container's loopback listener failed in the local smoke, so use the native binary or the local Kubernetes port-forward below for SQL on this host. Do not publish or expose this cleartext-password local profile to an untrusted network.
+
+## Local Kubernetes chart
+
+The minimal chart at `deploy/helm/rockstream` runs one owner with a local persistent volume and a pre-created Kubernetes Secret mounted as a read-only password file. It creates no client Service; connect only through `kubectl port-forward` to the loopback listener. This is a local lifecycle smoke profile, not a qualified network, object-store or production deployment. Its 512 MiB memory limit reuses the frozen #483 cgroup cap; it does not close #483's physical attribution gaps. The probes check that the initialized loopback listener is reachable; they do not measure maintenance progress.
+
+For a disposable local k3d cluster:
+
+```sh
+k3d cluster create rockstream-g2 --servers 1 --agents 0 --wait
+platform="$(docker info --format '{{.OSType}}/{{.Architecture}}')"
+git archive --format=tar HEAD .dockerignore Cargo.toml Cargo.lock Dockerfile rust-toolchain.toml crates fixtures | docker build --platform "$platform" -t rockstream2:local -
+k3d image import rockstream2:local -c rockstream-g2
+kubectl create secret generic rockstream-local-password --from-file=password=/secure/path/rockstream-password
+helm upgrade --install rockstream deploy/helm/rockstream --wait --timeout 3m
+kubectl port-forward pod/rockstream-0 55432:55432
+```
+
+The password file must contain 12–1024 UTF-8 bytes without NUL and without a trailing newline. Reuse the SQL write/wait/read transcript above with `psql` at `127.0.0.1:55432`. To check persistence across a pod restart, stop the port-forward, run `kubectl rollout restart statefulset/rockstream`, wait with `kubectl rollout status statefulset/rockstream --timeout=3m`, then port-forward again and query the accepted token and exact result. The StatefulSet's PVC is retained when the Helm release is removed; delete it explicitly when discarding the disposable data. The single-node local-path storage and same-volume restart do not establish provider durability, recovery after losing all local files, cross-node failover, or P2.7 qualification.
 
 ## Retire and recover the local view
 
-The executable can durably drop its configured W1-G view outside a transaction:
+View retirement is denied by default. To authorize the configured local principal, restart with `--allow-view-drop`; then the executable can durably drop its W1-G view outside a transaction:
 
 ```sql
 DROP VIEW analytics.sales_by_region;
