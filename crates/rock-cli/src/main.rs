@@ -1453,8 +1453,7 @@ mod tests {
         let invalid_endpoint = configured_builder()
             .with_endpoint("not a URL".to_owned())
             .build()
-            .err()
-            .expect("invalid endpoint must fail builder construction");
+            .expect_err("invalid endpoint must fail builder construction");
         assert_eq!(
             azure_builder_error_category(&invalid_endpoint),
             "invalid_endpoint"
@@ -1466,8 +1465,7 @@ mod tests {
                 "sas_token",
             )
             .build()
-            .err()
-            .expect("missing SAS token must fail builder construction");
+            .expect_err("missing SAS token must fail builder construction");
         assert_eq!(
             azure_builder_error_category(&missing_sas),
             "missing_credential_config"
@@ -1480,8 +1478,7 @@ mod tests {
             )
             .with_config(object_store::azure::AzureConfigKey::SasKey, "malformed")
             .build()
-            .err()
-            .expect("malformed SAS token must fail builder construction");
+            .expect_err("malformed SAS token must fail builder construction");
         assert_eq!(
             azure_builder_error_category(&malformed_sas),
             "invalid_sas_token"
@@ -1493,8 +1490,7 @@ mod tests {
                 "secret-value",
             )
             .build()
-            .err()
-            .expect("invalid boolean configuration must fail builder construction");
+            .expect_err("invalid boolean configuration must fail builder construction");
         assert_eq!(
             azure_builder_error_category(&invalid_configuration),
             "invalid_configuration"
