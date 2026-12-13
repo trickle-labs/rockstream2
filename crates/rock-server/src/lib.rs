@@ -22,9 +22,9 @@ use pgwire::{
 };
 use rock_core::{Field, FieldId, LogicalType, Row, Schema, Value};
 use rock_meta::{
-    ClientGeneration, ClientId, DurableError, InputIdentity, InputTransaction, Outcome, PkChange,
-    PrimaryKey, QuarantineCode, ReadPinId, RelationSchema, ReplayState, Sequence, ViewId,
-    relation_schemas_match,
+    AuthorizationPolicy, CatalogPrivilege, ClientGeneration, ClientId, DurableError, InputIdentity,
+    InputTransaction, Outcome, PkChange, PrimaryKey, QuarantineCode, ReadPinId, RelationSchema,
+    ReplayState, Sequence, ViewId, relation_schemas_match,
 };
 use rock_runtime::{
     AcceptResult, DurableCatalogReader, DurableJoinCount, DurableViewReader, PinnedResult,
@@ -76,6 +76,8 @@ pub struct InputTable {
 #[derive(Clone, Debug)]
 pub struct PgWireConfig {
     pub principal: String,
+    pub authorization: AuthorizationPolicy,
+    pub schema_id: rock_meta::SchemaId,
     pub schema_name: String,
     pub view_name: String,
     pub group_id: rock_meta::PublicationGroupId,
@@ -134,6 +136,7 @@ struct ServerState<'plan> {
     catalog_reader: DurableCatalogReader,
     drop_supported: bool,
     config: PgWireConfig,
+    authorization: AuthorizationPolicy,
     view_schema: Option<Schema>,
     pin_release_tx: mpsc::Sender<PendingPinRelease>,
     operation_tx: mpsc::Sender<PendingOperation>,
@@ -199,7 +202,10 @@ where
         }
         let catalog = runtime.catalog_snapshot().await?;
         let binding = catalog.views.iter().find(|view| {
-            !view.dropped && view.schema_name == config.schema_name && view.name == config.view_name
+            !view.dropped
+                && view.schema_id == config.schema_id
+                && view.schema_name == config.schema_name
+                && view.name == config.view_name
         });
         let active_view = binding.is_some_and(|view| {
             catalog
@@ -208,6 +214,7 @@ where
                 .any(|schema| schema.id == view.schema_id && !schema.dropped)
                 && view.group_id == config.group_id
                 && view.view_id == config.view_id
+                && view.schema_id == config.schema_id
         });
         let dropped_view = catalog.views.iter().any(|view| {
             view.dropped
@@ -215,6 +222,7 @@ where
                 && view.name == config.view_name
                 && view.group_id == config.group_id
                 && view.view_id == config.view_id
+                && view.schema_id == config.schema_id
                 && catalog.schemas.iter().any(|schema| {
                     schema.id == view.schema_id
                         && schema.name == config.schema_name
@@ -226,6 +234,9 @@ where
                 "named view does not match the durable catalog",
             ));
         }
+        let authorization = runtime
+            .configure_authorization(&config.authorization)
+            .await?;
         runtime
             .register_generation(config.client_id, config.generation)
             .await?;
@@ -251,6 +262,7 @@ where
                 catalog_reader,
                 drop_supported,
                 config,
+                authorization: authorization.policy,
                 view_schema,
                 pin_release_tx,
                 operation_tx,
@@ -286,7 +298,14 @@ where
         let manager = Arc::new(ConnectionManager::new());
         let startup = Arc::new(ServerStartup {
             auth: self.startup.clone(),
-            principal: self.state.config.principal.clone(),
+            principals: self
+                .state
+                .authorization
+                .principals
+                .iter()
+                .map(|principal| principal.name.clone())
+                .collect(),
+            owner_principal: self.state.authorization.owner_principal.clone(),
             client_id: self.state.config.client_id,
             generation: self.state.config.generation,
             driver: AuthDriver::new(DefaultServerParameterProvider::default())
@@ -445,10 +464,16 @@ where
 
 fn validate_config(config: &PgWireConfig) -> Result<(), ServerError> {
     if config.principal.is_empty()
+        || config.principal != config.authorization.owner_principal
         || config.schema_name.is_empty()
         || config.view_name.is_empty()
         || config.tables.iter().any(|table| table.name.is_empty())
         || config.tables[0].name == config.tables[1].name
+        || config
+            .authorization
+            .grants
+            .iter()
+            .any(|grant| grant.schema_id != config.schema_id || grant.view_id != config.view_id)
         || config.max_connections == 0
         || config.max_statement_bytes == 0
         || config.max_transaction_changes == 0
@@ -542,7 +567,8 @@ where
 
 struct ServerStartup<A> {
     auth: Arc<A>,
-    principal: String,
+    principals: BTreeSet<String>,
+    owner_principal: String,
     client_id: ClientId,
     generation: ClientGeneration,
     driver: AuthDriver<DefaultServerParameterProvider, String>,
@@ -552,6 +578,7 @@ struct AuthenticatedPgWireClient {
     principal: String,
     client_id: ClientId,
     generation: ClientGeneration,
+    owner: bool,
 }
 
 #[async_trait]
@@ -619,16 +646,18 @@ impl<A> ServerStartup<A> {
         PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
     {
         let Some(principal) = identity.filter(|identity| {
-            identity == &self.principal && client.metadata().get("user") == Some(&self.principal)
+            self.principals.contains(identity) && client.metadata().get("user") == Some(identity)
         }) else {
             return Err(self.authentication_failed());
         };
+        let owner = principal == self.owner_principal;
         client
             .session_extensions()
             .insert(AuthenticatedPgWireClient {
                 principal,
                 client_id: self.client_id,
                 generation: self.generation,
+                owner,
             });
         self.driver
             .complete_authentication(client, final_message)
@@ -644,6 +673,7 @@ struct QueryHandler<'plan> {
 struct ParsedStatement {
     statement: Statement,
     parameter_types: Vec<Option<Type>>,
+    principal: String,
 }
 
 #[async_trait]
@@ -680,6 +710,7 @@ impl QueryParser for QueryHandler<'_> {
         Ok(Some(ParsedStatement {
             statement: statements.remove(0),
             parameter_types: parameter_types.to_vec(),
+            principal: self.authenticated(client)?.principal.clone(),
         }))
     }
 
@@ -697,6 +728,7 @@ impl QueryParser for QueryHandler<'_> {
         column_format: Option<&pgwire::api::portal::Format>,
     ) -> PgWireResult<Vec<FieldInfo>> {
         if is_view_select(&statement.statement, &self.state.config)? {
+            self.require_select_principal(&statement.principal)?;
             let schema = self
                 .state
                 .view_schema
@@ -705,6 +737,7 @@ impl QueryParser for QueryHandler<'_> {
             return schema_fields(schema, column_format);
         }
         if is_status_select(&statement.statement) {
+            self.require_owner_principal(&statement.principal)?;
             return Ok(vec![FieldInfo::new(
                 "status".to_owned(),
                 None,
@@ -714,6 +747,7 @@ impl QueryParser for QueryHandler<'_> {
             )]);
         }
         if is_progress_select(&statement.statement)? {
+            self.require_progress_principal(&statement.principal)?;
             return Ok(progress_fields(column_format));
         }
         if is_catalog_select(&statement.statement)? {
@@ -801,9 +835,15 @@ impl QueryHandler<'_> {
             .session_extensions()
             .get::<AuthenticatedPgWireClient>()
             .is_some_and(|identity| {
-                identity.principal == self.state.config.principal
+                self.state
+                    .authorization
+                    .principals
+                    .iter()
+                    .any(|principal| principal.name == identity.principal)
                     && identity.client_id == self.state.config.client_id
                     && identity.generation == self.state.config.generation
+                    && identity.owner
+                        == (identity.principal == self.state.authorization.owner_principal)
             })
         {
             Ok(())
@@ -812,10 +852,63 @@ impl QueryHandler<'_> {
         }
     }
 
+    fn authenticated<C: ClientInfo>(
+        &self,
+        client: &C,
+    ) -> PgWireResult<Arc<AuthenticatedPgWireClient>> {
+        self.ensure_authenticated(client)?;
+        client
+            .session_extensions()
+            .get::<AuthenticatedPgWireClient>()
+            .ok_or_else(|| user_error("28000", "authenticated pgwire session required"))
+    }
+
+    fn require_owner<C: ClientInfo>(&self, client: &C) -> PgWireResult<()> {
+        self.require_owner_principal(&self.authenticated(client)?.principal)
+    }
+
+    fn require_owner_principal(&self, principal: &str) -> PgWireResult<()> {
+        if principal == self.state.authorization.owner_principal.as_str() {
+            Ok(())
+        } else {
+            Err(user_error("42501", "insufficient privilege"))
+        }
+    }
+
+    fn require_select<C: ClientInfo>(&self, client: &C) -> PgWireResult<()> {
+        self.require_select_principal(&self.authenticated(client)?.principal)
+    }
+
+    fn require_select_principal(&self, principal: &str) -> PgWireResult<()> {
+        if principal == self.state.authorization.owner_principal.as_str()
+            || self.state.authorization.grants.iter().any(|grant| {
+                grant.principal == principal
+                    && grant.schema_id == self.state.config.schema_id
+                    && grant.view_id == self.state.config.view_id
+                    && grant.privilege == CatalogPrivilege::Select
+            })
+        {
+            Ok(())
+        } else {
+            Err(user_error("42501", "insufficient privilege"))
+        }
+    }
+
+    fn require_progress_principal(&self, principal: &str) -> PgWireResult<()> {
+        if principal == self.state.authorization.owner_principal {
+            Ok(())
+        } else if self.state.drop_supported {
+            self.require_select_principal(principal)
+        } else {
+            Err(user_error("42501", "insufficient privilege"))
+        }
+    }
+
     async fn execute_wait<C>(&self, client: &C, wait: WaitRequest) -> PgWireResult<Response>
     where
         C: ClientInfo,
     {
+        self.require_owner(client)?;
         let session = session(client);
         if session.lock().await.transaction.is_some() {
             return Err(user_error(
@@ -946,6 +1039,7 @@ impl QueryHandler<'_> {
                 .to_string()
                 .eq_ignore_ascii_case("rockstream.sequence") =>
             {
+                self.require_owner(client)?;
                 self.set_sequence(client, values.first(), params).await
             }
             Statement::Set(Set::SingleAssignment {
@@ -957,6 +1051,7 @@ impl QueryHandler<'_> {
                 .to_string()
                 .eq_ignore_ascii_case("rockstream.read_policy") =>
             {
+                self.require_select(client)?;
                 self.set_read_policy(client, values.first(), params).await
             }
             Statement::Drop {
@@ -978,26 +1073,39 @@ impl QueryHandler<'_> {
                         ),
                     )) =>
             {
+                self.require_owner(client)?;
                 self.drop_view(client).await
             }
             Statement::Query(query)
                 if is_view_select(&Statement::Query(query.clone()), &self.state.config)? =>
             {
+                self.require_select(client)?;
                 self.select_view(client, result_format).await
             }
             Statement::Query(query) if is_status_select(&Statement::Query(query.clone())) => {
+                self.require_owner(client)?;
                 self.select_status(client, &query, params, result_format)
                     .await
             }
             Statement::Query(query) if is_progress_select(&Statement::Query(query.clone()))? => {
-                self.select_progress(result_format).await
+                self.require_progress_principal(&self.authenticated(client)?.principal)?;
+                self.select_progress(client, result_format).await
             }
             Statement::Query(query) if is_catalog_select(&Statement::Query(query.clone()))? => {
                 self.select_catalog(client, result_format).await
             }
-            Statement::Insert(insert) => self.insert(client, &insert, params).await,
-            Statement::Update(update) => self.update(client, &update, params).await,
-            Statement::Delete(delete) => self.delete(client, &delete, params).await,
+            Statement::Insert(insert) => {
+                self.require_owner(client)?;
+                self.insert(client, &insert, params).await
+            }
+            Statement::Update(update) => {
+                self.require_owner(client)?;
+                self.update(client, &update, params).await
+            }
+            Statement::Delete(delete) => {
+                self.require_owner(client)?;
+                self.delete(client, &delete, params).await
+            }
             _ => Err(user_error(
                 "0A000",
                 "SQL statement or transaction shape is unsupported",
@@ -1409,18 +1517,30 @@ impl QueryHandler<'_> {
 
     async fn select_progress(
         &self,
+        client: &impl ClientInfo,
         result_format: Option<&pgwire::api::portal::Format>,
     ) -> PgWireResult<Response> {
+        let is_owner = self.authenticated(client)?.owner;
         let runtime = self.state.runtime.lock().await;
         let status = runtime
             .status_for(self.state.config.group_id)
             .map_err(runtime_error)?;
+        if status.dropped && !is_owner {
+            return Err(user_error("42501", "insufficient privilege"));
+        }
         let last_apply_work = runtime
             .last_apply_work_for_group(self.state.config.group_id)
             .map_err(runtime_error)?;
         let retained_publications =
             runtime.retained_publication_count_for_group(self.state.config.group_id);
-        let durable_read_pins = runtime.read_pin_count();
+        let durable_read_pins = if is_owner {
+            Some(
+                i64::try_from(runtime.read_pin_count())
+                    .map_err(|_| user_error("22003", "durable read pin count exceeds BIGINT"))?,
+            )
+        } else {
+            None
+        };
         let last_published_snapshot_bytes = runtime
             .last_published_snapshot_bytes_for_group(self.state.config.group_id)
             .map(i64::try_from)
@@ -1478,10 +1598,7 @@ impl QueryHandler<'_> {
             &i64::try_from(retained_publications)
                 .map_err(|_| user_error("22003", "retained publication count exceeds BIGINT"))?,
         )?;
-        encoder.encode_field(
-            &i64::try_from(durable_read_pins)
-                .map_err(|_| user_error("22003", "durable read pin count exceeds BIGINT"))?,
-        )?;
+        encoder.encode_field(&durable_read_pins)?;
         encoder.encode_field(&last_published_snapshot_bytes)?;
         encoder.encode_field(&last_accept_to_publish_micros)?;
         let response =
@@ -1503,12 +1620,33 @@ impl QueryHandler<'_> {
                 "catalog reads inside transactions are unsupported",
             ));
         }
-        let catalog = self
+        let mut catalog = self
             .state
             .catalog_reader
             .catalog_snapshot()
             .await
             .map_err(|_| user_error("58000", "durable catalog read failed"))?;
+        let identity = self.authenticated(client)?;
+        if !identity.owner {
+            let principal = identity.principal.clone();
+            catalog.views.retain(|view| {
+                !view.dropped
+                    && self.state.authorization.grants.iter().any(|grant| {
+                        grant.principal == principal
+                            && grant.schema_id == view.schema_id
+                            && grant.view_id == view.view_id
+                            && grant.privilege == CatalogPrivilege::Select
+                    })
+            });
+            let visible_schema_ids = catalog
+                .views
+                .iter()
+                .map(|view| view.schema_id)
+                .collect::<BTreeSet<_>>();
+            catalog
+                .schemas
+                .retain(|schema| visible_schema_ids.contains(&schema.id));
+        }
         let row_count = catalog
             .schemas
             .len()
@@ -1600,6 +1738,9 @@ impl QueryHandler<'_> {
                 TransactionMode::AccessMode(TransactionAccessMode::ReadOnly)
             )
         });
+        if !read_only {
+            self.require_owner(client)?;
+        }
         if modes.iter().any(|mode| {
             !matches!(
                 mode,
@@ -1849,6 +1990,7 @@ impl QueryHandler<'_> {
     where
         C: ClientInfo,
     {
+        self.require_select(client)?;
         let expression =
             expression.ok_or_else(|| user_error("22023", "sequence value is required"))?;
         let value = expression_value(expression, params)?;
@@ -3304,6 +3446,39 @@ mod tests {
     fn config(schemas: &[RelationSchema; 2]) -> PgWireConfig {
         PgWireConfig {
             principal: TEST_PRINCIPAL.to_owned(),
+            schema_id: SchemaId([6; 16]),
+            authorization: AuthorizationPolicy {
+                owner_principal: TEST_PRINCIPAL.to_owned(),
+                principals: vec![
+                    rock_meta::CatalogPrincipal {
+                        name: TEST_PRINCIPAL.to_owned(),
+                        secret_reference: rock_meta::SecretReference::new(
+                            "env:ROCKSTREAM_TEST_PASSWORD",
+                        )
+                        .unwrap(),
+                    },
+                    rock_meta::CatalogPrincipal {
+                        name: "reports_reader".to_owned(),
+                        secret_reference: rock_meta::SecretReference::new(
+                            "env:ROCKSTREAM_READER_PASSWORD",
+                        )
+                        .unwrap(),
+                    },
+                    rock_meta::CatalogPrincipal {
+                        name: "ungranted_reader".to_owned(),
+                        secret_reference: rock_meta::SecretReference::new(
+                            "env:ROCKSTREAM_UNGRANTED_PASSWORD",
+                        )
+                        .unwrap(),
+                    },
+                ],
+                grants: vec![rock_meta::CatalogGrant {
+                    principal: "reports_reader".to_owned(),
+                    schema_id: SchemaId([6; 16]),
+                    view_id: ViewId(scope().stream),
+                    privilege: CatalogPrivilege::Select,
+                }],
+            },
             schema_name: "analytics".to_owned(),
             view_name: "order_counts".to_owned(),
             group_id: PublicationGroupId(scope().stream),
@@ -3518,6 +3693,136 @@ mod tests {
         (server, listener)
     }
 
+    async fn start_server_with_unrelated_group<'plan>(
+        schemas: &[RelationSchema; 2],
+        plan: &'plan Plan,
+    ) -> (
+        PgWireServer<'plan, CleartextPasswordAuth<TestAuthSource>>,
+        TcpListener,
+        PublicationGroupId,
+        ViewId,
+    ) {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (durable_limits, runtime_limits) = limits();
+        let target_group = PublicationGroupId(scope().stream);
+        let target_view = ViewId(scope().stream);
+        let unrelated_group = PublicationGroupId([8; 16]);
+        let unrelated_view = ViewId([9; 16]);
+        let mut runtime = DurableJoinCount::open_views(
+            store,
+            Path::from("pgwire-server-multi-group-test"),
+            scope(),
+            fence(1),
+            durable_limits,
+            runtime_limits,
+            schemas.clone(),
+            &[
+                DurableViewPlan {
+                    group_id: target_group,
+                    view_id: target_view,
+                    plan,
+                    engine_limits: runtime_limits.engine,
+                    catalog_binding: None,
+                },
+                DurableViewPlan {
+                    group_id: unrelated_group,
+                    view_id: unrelated_view,
+                    plan,
+                    engine_limits: runtime_limits.engine,
+                    catalog_binding: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        runtime
+            .register_generation(ClientId(44), ClientGeneration(1))
+            .await
+            .unwrap();
+        runtime
+            .create_catalog_schema(SchemaId([6; 16]), "analytics")
+            .await
+            .unwrap();
+        runtime
+            .create_catalog_views(
+                target_group,
+                &[CatalogViewBinding {
+                    schema_id: SchemaId([6; 16]),
+                    schema_name: "analytics".to_owned(),
+                    view_name: "order_counts".to_owned(),
+                    view_id: target_view,
+                }],
+            )
+            .await
+            .unwrap();
+        runtime
+            .create_catalog_views(
+                unrelated_group,
+                &[CatalogViewBinding {
+                    schema_id: SchemaId([6; 16]),
+                    schema_name: "analytics".to_owned(),
+                    view_name: "unrelated_counts".to_owned(),
+                    view_id: unrelated_view,
+                }],
+            )
+            .await
+            .unwrap();
+        let customers = row(
+            &schemas[0].image,
+            vec![
+                Value::BigInt(1),
+                Value::Text("north".to_owned()),
+                Value::Null,
+            ],
+        );
+        let order = row(&schemas[1].image, vec![Value::BigInt(10), Value::BigInt(1)]);
+        let input = InputTransaction {
+            identity: InputIdentity {
+                client: ClientId(44),
+                generation: ClientGeneration(1),
+                sequence: Sequence(0),
+            },
+            fence: fence(1),
+            schemas: schemas.to_vec(),
+            changes: vec![
+                PkChange::new(
+                    PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(1)])),
+                    None,
+                    Some(customers),
+                ),
+                PkChange::new(
+                    PrimaryKey::new(RelationId(2), row(&schemas[1].key, vec![Value::BigInt(10)])),
+                    None,
+                    Some(order),
+                ),
+            ],
+        };
+        let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
+            panic!("seed write rejected")
+        };
+        drop(
+            runtime
+                .wait_for_view_publication(target_group, target_view, token)
+                .await
+                .unwrap(),
+        );
+        drop(
+            runtime
+                .wait_for_view_publication(unrelated_group, unrelated_view, token)
+                .await
+                .unwrap(),
+        );
+        let server = PgWireServer::new(
+            runtime,
+            config(schemas),
+            CleartextPasswordAuth::new(Arc::new(TestAuthSource)),
+        )
+        .await
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        (server, listener, unrelated_group, unrelated_view)
+    }
+
     fn connection_config(address: SocketAddr) -> String {
         connection_config_for(address, TEST_PRINCIPAL, TEST_PASSWORD)
     }
@@ -3569,6 +3874,186 @@ mod tests {
             result = transcript => result,
             result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn query_roles_are_grant_scoped_and_catalog_hides_ungranted_views() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_grouped_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript =
+            async {
+                let (reader, connection) = tokio_postgres::connect(
+                    &connection_config_for(address, "reports_reader", TEST_PASSWORD),
+                    NoTls,
+                )
+                .await
+                .unwrap();
+                tokio::spawn(async move { connection.await.unwrap() });
+
+                let rows = reader
+                    .query("SELECT * FROM analytics.order_counts", &[])
+                    .await
+                    .unwrap();
+                assert!(!rows.is_empty());
+                let catalog = reader
+                    .query("SELECT * FROM rockstream_catalog()", &[])
+                    .await
+                    .unwrap();
+                assert_eq!(catalog.len(), 2);
+                assert!(catalog.iter().any(|row| {
+                    row.get::<_, Option<String>>(2).as_deref() == Some("order_counts")
+                }));
+                assert!(!catalog.iter().any(|row| {
+                    row.get::<_, Option<String>>(2).as_deref() == Some("sibling_counts")
+                }));
+                assert_sqlstate(
+                    reader
+                        .query("SELECT rockstream_write_status(0)", &[])
+                        .await
+                        .unwrap_err(),
+                    "42501",
+                );
+                assert_sqlstate(
+                    reader
+                        .simple_query("INSERT INTO orders (order_id, customer_id) VALUES (99, 1)")
+                        .await
+                        .unwrap_err(),
+                    "42501",
+                );
+                assert_sqlstate(
+                    reader
+                        .simple_query("DROP VIEW analytics.order_counts")
+                        .await
+                        .unwrap_err(),
+                    "42501",
+                );
+
+                let (ungranted, connection) = tokio_postgres::connect(
+                    &connection_config_for(address, "ungranted_reader", TEST_PASSWORD),
+                    NoTls,
+                )
+                .await
+                .unwrap();
+                tokio::spawn(async move { connection.await.unwrap() });
+                assert_sqlstate(
+                    ungranted
+                        .query("SELECT * FROM analytics.order_counts", &[])
+                        .await
+                        .unwrap_err(),
+                    "42501",
+                );
+                assert!(
+                    ungranted
+                        .query("SELECT * FROM rockstream_catalog()", &[])
+                        .await
+                        .unwrap()
+                        .is_empty()
+                );
+                assert_sqlstate(
+                    ungranted
+                        .query("SELECT * FROM rockstream_progress()", &[])
+                        .await
+                        .unwrap_err(),
+                    "42501",
+                );
+            };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[test]
+    fn server_rejects_grants_outside_its_routed_view() {
+        let (schemas, _) = schemas_and_plan();
+        let mut config = config(&schemas);
+        config.authorization.grants[0].view_id = ViewId([99; 16]);
+        assert!(matches!(
+            validate_config(&config),
+            Err(ServerError::InvalidConfig(_))
+        ));
+    }
+
+    fn assert_sqlstate(error: tokio_postgres::Error, expected: &str) {
+        let actual = error
+            .as_db_error()
+            .expect("expected a PostgreSQL server error")
+            .code()
+            .code();
+        assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn select_grant_can_read_progress_for_its_single_view() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (reader, connection) = tokio_postgres::connect(
+                &connection_config_for(address, "reports_reader", TEST_PASSWORD),
+                NoTls,
+            )
+            .await
+            .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+            let progress = reader
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert_eq!(progress.get::<_, i64>(2), 1);
+            assert_eq!(progress.get::<_, Option<i64>>(10), None);
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn query_progress_hides_root_wide_pins_from_ungranted_groups() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener, unrelated_group, unrelated_view) =
+            start_server_with_unrelated_group(&schemas, &plan).await;
+        let sibling_pin = {
+            let mut runtime = server.state.runtime.lock().await;
+            let (pin, _) = runtime
+                .pin_view_latest_durably(unrelated_group, unrelated_view, ReadPinId([77; 16]))
+                .await
+                .unwrap();
+            assert_eq!(runtime.read_pin_count(), 1);
+            pin
+        };
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (reader, connection) = tokio_postgres::connect(
+                &connection_config_for(address, "reports_reader", TEST_PASSWORD),
+                NoTls,
+            )
+            .await
+            .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+            let progress = reader
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert_eq!(progress.get::<_, Option<i64>>(10), None);
+
+            let (owner, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+            let owner_progress = owner
+                .query_one("SELECT * FROM rockstream_progress()", &[])
+                .await
+                .unwrap();
+            assert_eq!(owner_progress.get::<_, Option<i64>>(10), Some(1));
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+        drop(sibling_pin);
     }
 
     #[tokio::test]
@@ -4611,13 +5096,14 @@ mod tests {
                 client.execute(&update, &[&"stale", &2i64]).await.unwrap(),
                 1
             );
+            let current_fence = server.state.runtime.lock().await.fence();
             let external = InputTransaction {
                 identity: InputIdentity {
                     client: ClientId(44),
                     generation: ClientGeneration(1),
                     sequence: Sequence(5),
                 },
-                fence: fence(1),
+                fence: current_fence,
                 schemas: schemas.to_vec(),
                 changes: vec![PkChange::new(
                     PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)])),
@@ -4640,6 +5126,25 @@ mod tests {
                 )],
             };
             let mut runtime = server.state.runtime.lock().await;
+            let prior_accepted_upper = runtime
+                .status_for(PublicationGroupId(scope().stream))
+                .unwrap()
+                .accepted_upper;
+            let mut stale_authorization = external.clone();
+            stale_authorization.fence.authorization_revision -= 1;
+            assert!(matches!(
+                runtime.accept(stale_authorization).await,
+                Err(RuntimeError::Metadata(error))
+                    if matches!(error.as_ref(), DurableError::Fenced)
+            ));
+            assert_eq!(
+                runtime
+                    .status_for(PublicationGroupId(scope().stream))
+                    .unwrap()
+                    .accepted_upper,
+                prior_accepted_upper,
+                "a stale authorization revision does not advance durable input"
+            );
             let AcceptResult::Accepted(token) = runtime.accept(external).await.unwrap() else {
                 panic!("concurrent input was rejected")
             };

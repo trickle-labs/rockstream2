@@ -10,7 +10,11 @@ use rock_core::{
 };
 use sha2::{Digest, Sha256};
 use slatedb::Db;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    sync::Arc,
+};
 
 const FORMAT_VERSION: u16 = 1;
 const MANIFEST_FORMAT_WITH_PUBLICATIONS: u16 = 2;
@@ -22,9 +26,13 @@ const MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS: u16 = 7;
 const MANIFEST_FORMAT_WITH_DROPPED_GROUPS: u16 = 8;
 const MANIFEST_FORMAT_WITH_NAMED_CATALOG: u16 = 9;
 const MANIFEST_FORMAT_WITH_DURABLE_READ_PINS: u16 = 10;
-const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_DURABLE_READ_PINS;
+const MANIFEST_FORMAT_WITH_AUTHORIZATION: u16 = 11;
+const MANIFEST_FORMAT_VERSION: u16 = MANIFEST_FORMAT_WITH_AUTHORIZATION;
 const CHECKSUM_BYTES: usize = 32;
 const MAX_CATALOG_NAME_BYTES: usize = 63;
+const MAX_AUTHORIZATION_PRINCIPALS: usize = 16;
+const MAX_AUTHORIZATION_GRANTS: usize = 64;
+const MAX_SECRET_REFERENCE_BYTES: usize = 1024;
 const ROOT_MAGIC: &[u8; 4] = b"RSRT";
 const MANIFEST_MAGIC: &[u8; 4] = b"RSMF";
 const SEGMENT_MAGIC: &[u8; 4] = b"RSIN";
@@ -165,6 +173,63 @@ pub struct CatalogSnapshot {
     pub root_fence: Option<Fence>,
     pub schemas: Vec<CatalogSchemaRecord>,
     pub views: Vec<CatalogViewRecord>,
+}
+
+/// External reference used to resolve a credential. The value itself is never
+/// persisted in the durable catalog.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SecretReference(String);
+
+impl SecretReference {
+    pub fn new(reference: impl Into<String>) -> Result<Self, DurableError> {
+        let reference = reference.into();
+        validate_secret_reference(&reference)?;
+        Ok(Self(reference))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for SecretReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("SecretReference([redacted])")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogPrincipal {
+    pub name: String,
+    pub secret_reference: SecretReference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CatalogPrivilege {
+    Select,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CatalogGrant {
+    pub principal: String,
+    pub schema_id: SchemaId,
+    pub view_id: ViewId,
+    pub privilege: CatalogPrivilege,
+}
+
+/// Bootstrap authorization for the single-process G2 profile. The owner is
+/// the control role; other configured principals receive only explicit grants.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizationPolicy {
+    pub owner_principal: String,
+    pub principals: Vec<CatalogPrincipal>,
+    pub grants: Vec<CatalogGrant>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuthorizationSnapshot {
+    pub fence: Fence,
+    pub policy: AuthorizationPolicy,
 }
 
 /// Immutable plan and schema binding for one publication-group member.
@@ -536,6 +601,7 @@ struct Manifest {
     publication_groups: BTreeMap<PublicationGroupId, PublicationGroup>,
     catalog: BTreeMap<String, CatalogSchema>,
     read_pins: BTreeMap<ReadPinId, ReadPinRecord>,
+    authorization: Option<AuthorizationState>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -557,6 +623,13 @@ struct CatalogView {
     group_id: PublicationGroupId,
     view_id: ViewId,
     dropped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthorizationState {
+    owner_principal: String,
+    principals: BTreeMap<String, SecretReference>,
+    grants: BTreeSet<CatalogGrant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1312,6 +1385,92 @@ impl DurableAdmission {
         }
     }
 
+    /// Persist the bounded bootstrap identity and grant policy in the same
+    /// fenced root as the named catalog. Credentials are supplied only as
+    /// external references; secret values never enter the manifest.
+    pub async fn configure_authorization(
+        &mut self,
+        expected_fence: Fence,
+        policy: &AuthorizationPolicy,
+    ) -> Result<AuthorizationSnapshot, DurableError> {
+        self.ensure_healthy()?;
+        let state = authorization_state_from_policy(policy, &self.manifest, self.limits)?;
+        self.check_authorization_fence(expected_fence)?;
+        if let Some(current) = &self.manifest.authorization {
+            if current.owner_principal != state.owner_principal {
+                return Err(DurableError::Conflict);
+            }
+            if current == &state {
+                return Ok(authorization_snapshot(self.manifest.fence, current));
+            }
+        }
+        if self.manifest.fence.authorization_revision != expected_fence.authorization_revision {
+            return Err(DurableError::Conflict);
+        }
+        let next_authorization_revision = self
+            .manifest
+            .fence
+            .authorization_revision
+            .checked_add(1)
+            .ok_or(DurableError::ResourceLimit)?;
+        let mut next = self.manifest.clone();
+        next.authorization = Some(state.clone());
+        next.fence.authorization_revision = next_authorization_revision;
+        match self.commit_manifest(next).await {
+            Ok(()) => Ok(authorization_snapshot(
+                self.manifest.fence,
+                self.manifest
+                    .authorization
+                    .as_ref()
+                    .ok_or(DurableError::Corrupt)?,
+            )),
+            Err(CommitError::Conflict) => {
+                self.refresh().await?;
+                self.check_authorization_fence(expected_fence)?;
+                if self.manifest.authorization.as_ref() == Some(&state) {
+                    Ok(authorization_snapshot(
+                        self.manifest.fence,
+                        self.manifest
+                            .authorization
+                            .as_ref()
+                            .ok_or(DurableError::Corrupt)?,
+                    ))
+                } else {
+                    Err(DurableError::Conflict)
+                }
+            }
+            Err(CommitError::Unknown) => {
+                if self.refresh().await.is_err() {
+                    self.poisoned = true;
+                    return Err(DurableError::OutcomeUnknown);
+                }
+                self.check_authorization_fence(expected_fence)?;
+                if self.manifest.authorization.as_ref() == Some(&state) {
+                    Ok(authorization_snapshot(
+                        self.manifest.fence,
+                        self.manifest
+                            .authorization
+                            .as_ref()
+                            .ok_or(DurableError::Corrupt)?,
+                    ))
+                } else {
+                    Err(DurableError::OutcomeUnknown)
+                }
+            }
+            Err(CommitError::Failed(error)) => Err(error),
+        }
+    }
+
+    fn check_authorization_fence(&self, expected: Fence) -> Result<(), DurableError> {
+        if self.manifest.fence.owner_generation != expected.owner_generation {
+            return Err(DurableError::Fenced);
+        }
+        if self.manifest.fence.catalog_revision != expected.catalog_revision {
+            return Err(DurableError::Conflict);
+        }
+        Ok(())
+    }
+
     fn check_catalog_fence(
         &self,
         owner_generation: u64,
@@ -1555,6 +1714,30 @@ impl DurableAdmission {
             for schema in next.catalog.values_mut() {
                 for view in schema.views.values_mut().filter(|view| view.group_id == id) {
                     view.dropped = true;
+                }
+            }
+            let dropped_views = next
+                .catalog
+                .values()
+                .flat_map(|schema| {
+                    schema
+                        .views
+                        .values()
+                        .filter(|view| view.group_id == id)
+                        .map(|view| (schema.id, view.view_id))
+                })
+                .collect::<BTreeSet<_>>();
+            if let Some(authorization) = next.authorization.as_mut() {
+                let previous_grant_count = authorization.grants.len();
+                authorization
+                    .grants
+                    .retain(|grant| !dropped_views.contains(&(grant.schema_id, grant.view_id)));
+                if authorization.grants.len() != previous_grant_count {
+                    next.fence.authorization_revision = next
+                        .fence
+                        .authorization_revision
+                        .checked_add(1)
+                        .ok_or(DurableError::ResourceLimit)?;
                 }
             }
             match self.commit_manifest(next).await {
@@ -2452,6 +2635,10 @@ impl DurableAdmission {
             return Err(CommitError::Failed(DurableError::Fenced));
         }
         validate_publication_history(&next, self.limits).map_err(CommitError::Failed)?;
+        if let Some(authorization) = &next.authorization {
+            validate_authorization_state(authorization, &next, self.limits)
+                .map_err(CommitError::Failed)?;
+        }
         let (manifest_path, manifest_digest, manifest_bytes) =
             self.encode_manifest(&next).map_err(CommitError::Failed)?;
         self.put_immutable(&Path::from(manifest_path.clone()), &manifest_bytes)
@@ -2901,6 +3088,7 @@ fn empty_manifest(scope: Scope, fence: Fence) -> Manifest {
         )]),
         catalog: BTreeMap::new(),
         read_pins: BTreeMap::new(),
+        authorization: None,
     }
 }
 
@@ -3113,6 +3301,160 @@ fn validate_catalog_name(name: &str) -> Result<(), DurableError> {
         return Err(DurableError::IncompatiblePlan);
     }
     Ok(())
+}
+
+fn validate_principal(name: &str) -> Result<(), DurableError> {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return Err(DurableError::IncompatiblePlan);
+    };
+    if name.len() > MAX_CATALOG_NAME_BYTES
+        || !(first == b'_' || first.is_ascii_lowercase())
+        || bytes.any(|byte| !(byte == b'_' || byte.is_ascii_lowercase() || byte.is_ascii_digit()))
+    {
+        return Err(DurableError::IncompatiblePlan);
+    }
+    Ok(())
+}
+
+fn validate_secret_reference(reference: &str) -> Result<(), DurableError> {
+    if reference.is_empty()
+        || reference.len() > MAX_SECRET_REFERENCE_BYTES
+        || reference
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        return Err(DurableError::IncompatiblePlan);
+    }
+    if let Some(variable) = reference.strip_prefix("env:") {
+        let mut bytes = variable.bytes();
+        let Some(first) = bytes.next() else {
+            return Err(DurableError::IncompatiblePlan);
+        };
+        if !(first == b'_' || first.is_ascii_uppercase())
+            || bytes
+                .any(|byte| !(byte == b'_' || byte.is_ascii_uppercase() || byte.is_ascii_digit()))
+        {
+            return Err(DurableError::IncompatiblePlan);
+        }
+        return Ok(());
+    }
+    if reference
+        .strip_prefix("file:")
+        .is_some_and(|path| path.starts_with('/') && path.len() > 1)
+    {
+        return Ok(());
+    }
+    Err(DurableError::IncompatiblePlan)
+}
+
+fn authorization_state_from_policy(
+    policy: &AuthorizationPolicy,
+    manifest: &Manifest,
+    limits: DurableLimits,
+) -> Result<AuthorizationState, DurableError> {
+    validate_principal(&policy.owner_principal)?;
+    if policy.principals.is_empty()
+        || policy.principals.len() > MAX_AUTHORIZATION_PRINCIPALS
+        || policy.grants.len() > MAX_AUTHORIZATION_GRANTS
+    {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut principals = BTreeMap::new();
+    for principal in &policy.principals {
+        validate_principal(&principal.name)?;
+        validate_secret_reference(principal.secret_reference.as_str())?;
+        if principals
+            .insert(principal.name.clone(), principal.secret_reference.clone())
+            .is_some()
+        {
+            return Err(DurableError::IncompatiblePlan);
+        }
+    }
+    if !principals.contains_key(&policy.owner_principal) {
+        return Err(DurableError::IncompatiblePlan);
+    }
+
+    let mut grants = BTreeSet::new();
+    for grant in &policy.grants {
+        validate_principal(&grant.principal)?;
+        if grant.principal == policy.owner_principal
+            || !principals.contains_key(&grant.principal)
+            || !catalog_view_is_active(manifest, grant.schema_id, grant.view_id)
+            || !grants.insert(grant.clone())
+        {
+            return Err(DurableError::IncompatiblePlan);
+        }
+    }
+    let state = AuthorizationState {
+        owner_principal: policy.owner_principal.clone(),
+        principals,
+        grants,
+    };
+    validate_authorization_state(&state, manifest, limits)?;
+    Ok(state)
+}
+
+fn validate_authorization_state(
+    state: &AuthorizationState,
+    manifest: &Manifest,
+    _limits: DurableLimits,
+) -> Result<(), DurableError> {
+    validate_principal(&state.owner_principal)?;
+    if state.principals.is_empty()
+        || state.principals.len() > MAX_AUTHORIZATION_PRINCIPALS
+        || state.grants.len() > MAX_AUTHORIZATION_GRANTS
+        || !state.principals.contains_key(&state.owner_principal)
+    {
+        return Err(DurableError::Corrupt);
+    }
+    for (principal, reference) in &state.principals {
+        validate_principal(principal).map_err(|_| DurableError::Corrupt)?;
+        validate_secret_reference(reference.as_str()).map_err(|_| DurableError::Corrupt)?;
+    }
+    for grant in &state.grants {
+        validate_principal(&grant.principal).map_err(|_| DurableError::Corrupt)?;
+        if grant.principal == state.owner_principal
+            || !state.principals.contains_key(&grant.principal)
+            || !catalog_view_is_active(manifest, grant.schema_id, grant.view_id)
+        {
+            return Err(DurableError::Corrupt);
+        }
+    }
+    Ok(())
+}
+
+fn catalog_view_is_active(manifest: &Manifest, schema_id: SchemaId, view_id: ViewId) -> bool {
+    manifest.catalog.values().any(|schema| {
+        schema.id == schema_id
+            && !schema.dropped
+            && schema
+                .views
+                .values()
+                .any(|view| view.view_id == view_id && !view.dropped)
+    })
+}
+
+fn authorization_policy(state: &AuthorizationState) -> AuthorizationPolicy {
+    AuthorizationPolicy {
+        owner_principal: state.owner_principal.clone(),
+        principals: state
+            .principals
+            .iter()
+            .map(|(name, secret_reference)| CatalogPrincipal {
+                name: name.clone(),
+                secret_reference: secret_reference.clone(),
+            })
+            .collect(),
+        grants: state.grants.iter().cloned().collect(),
+    }
+}
+
+fn authorization_snapshot(fence: Fence, state: &AuthorizationState) -> AuthorizationSnapshot {
+    AuthorizationSnapshot {
+        fence,
+        policy: authorization_policy(state),
+    }
 }
 
 fn copy_catalog_name(name: &str) -> Result<String, DurableError> {
@@ -4859,10 +5201,14 @@ fn encode_manifest_with_version(
             | MANIFEST_FORMAT_WITH_DROPPED_GROUPS
             | MANIFEST_FORMAT_WITH_NAMED_CATALOG
             | MANIFEST_FORMAT_WITH_DURABLE_READ_PINS
+            | MANIFEST_FORMAT_WITH_AUTHORIZATION
     ) {
         return Err(DurableError::Corrupt);
     }
     if format_version < MANIFEST_FORMAT_WITH_NAMED_CATALOG && !manifest.catalog.is_empty() {
+        return Err(DurableError::Corrupt);
+    }
+    if format_version < MANIFEST_FORMAT_WITH_AUTHORIZATION && manifest.authorization.is_some() {
         return Err(DurableError::Corrupt);
     }
     let mut encoder = Encoder::new(limit);
@@ -5025,7 +5371,49 @@ fn encode_manifest_with_version(
     } else if !manifest.read_pins.is_empty() {
         return Err(DurableError::Corrupt);
     }
+    if format_version >= MANIFEST_FORMAT_WITH_AUTHORIZATION {
+        match &manifest.authorization {
+            Some(authorization) => {
+                encoder.u8(1)?;
+                encode_authorization(&mut encoder, authorization)?;
+            }
+            None => encoder.u8(0)?,
+        }
+    }
     encoder.sealed()
+}
+
+fn encode_authorization(
+    encoder: &mut Encoder,
+    authorization: &AuthorizationState,
+) -> Result<(), DurableError> {
+    validate_principal(&authorization.owner_principal)?;
+    if authorization.principals.len() > MAX_AUTHORIZATION_PRINCIPALS
+        || authorization.grants.len() > MAX_AUTHORIZATION_GRANTS
+    {
+        return Err(DurableError::ResourceLimit);
+    }
+    encoder.string(&authorization.owner_principal)?;
+    encoder.u32(
+        u32::try_from(authorization.principals.len()).map_err(|_| DurableError::ResourceLimit)?,
+    )?;
+    for (principal, reference) in &authorization.principals {
+        validate_principal(principal)?;
+        validate_secret_reference(reference.as_str())?;
+        encoder.string(principal)?;
+        encoder.string(reference.as_str())?;
+    }
+    encoder
+        .u32(u32::try_from(authorization.grants.len()).map_err(|_| DurableError::ResourceLimit)?)?;
+    for grant in &authorization.grants {
+        encoder.string(&grant.principal)?;
+        encoder.raw(&grant.schema_id.0)?;
+        encoder.raw(&grant.view_id.0)?;
+        encoder.u8(match grant.privilege {
+            CatalogPrivilege::Select => 1,
+        })?;
+    }
+    Ok(())
 }
 
 fn encode_catalog(
@@ -5149,6 +5537,7 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             MANIFEST_FORMAT_WITH_DROPPED_GROUPS,
             MANIFEST_FORMAT_WITH_NAMED_CATALOG,
             MANIFEST_FORMAT_WITH_DURABLE_READ_PINS,
+            MANIFEST_FORMAT_WITH_AUTHORIZATION,
         ],
     )?;
     let manifest_format = decoder.format_version;
@@ -5516,6 +5905,15 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
             }
         }
     }
+    let authorization = if manifest_format >= MANIFEST_FORMAT_WITH_AUTHORIZATION {
+        match decoder.u8()? {
+            0 => None,
+            1 => Some(decode_authorization(&mut decoder)?),
+            _ => return Err(DurableError::Corrupt),
+        }
+    } else {
+        None
+    };
     decoder.finish()?;
     let mut manifest = Manifest {
         scope,
@@ -5528,12 +5926,88 @@ fn decode_manifest(bytes: &[u8], limits: DurableLimits) -> Result<Manifest, Dura
         publication_groups,
         catalog,
         read_pins,
+        authorization,
     };
     if manifest_format < MANIFEST_FORMAT_WITH_GROUP_MEMBERS_AND_REPLAY_FLOORS {
         release_expired_group_floors(&mut manifest);
     }
     validate_publication_history(&manifest, limits)?;
+    if let Some(authorization) = &manifest.authorization {
+        validate_authorization_state(authorization, &manifest, limits)
+            .map_err(|_| DurableError::Corrupt)?;
+    }
     Ok(manifest)
+}
+
+fn decode_authorization(decoder: &mut Decoder<'_>) -> Result<AuthorizationState, DurableError> {
+    let owner_principal = decoder.string(MAX_CATALOG_NAME_BYTES)?;
+    validate_principal(&owner_principal).map_err(|_| DurableError::Corrupt)?;
+    let principal_count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+    if principal_count == 0 || principal_count > MAX_AUTHORIZATION_PRINCIPALS {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut principals = BTreeMap::new();
+    let mut previous_principal: Option<String> = None;
+    for _ in 0..principal_count {
+        let principal = decoder.string(MAX_CATALOG_NAME_BYTES)?;
+        validate_principal(&principal).map_err(|_| DurableError::Corrupt)?;
+        if previous_principal
+            .as_ref()
+            .is_some_and(|previous| previous >= &principal)
+        {
+            return Err(DurableError::Corrupt);
+        }
+        let reference = decoder.string(MAX_SECRET_REFERENCE_BYTES)?;
+        let reference = SecretReference::new(reference).map_err(|_| DurableError::Corrupt)?;
+        principals.insert(principal.clone(), reference);
+        previous_principal = Some(principal);
+    }
+
+    let grant_count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
+    if grant_count > MAX_AUTHORIZATION_GRANTS {
+        return Err(DurableError::ResourceLimit);
+    }
+    let mut grants = BTreeSet::new();
+    let mut previous_grant: Option<CatalogGrant> = None;
+    for _ in 0..grant_count {
+        let principal = decoder.string(MAX_CATALOG_NAME_BYTES)?;
+        validate_principal(&principal).map_err(|_| DurableError::Corrupt)?;
+        let schema_id = SchemaId(
+            decoder
+                .raw(16)?
+                .try_into()
+                .map_err(|_| DurableError::Corrupt)?,
+        );
+        let view_id = ViewId(
+            decoder
+                .raw(16)?
+                .try_into()
+                .map_err(|_| DurableError::Corrupt)?,
+        );
+        let privilege = match decoder.u8()? {
+            1 => CatalogPrivilege::Select,
+            _ => return Err(DurableError::Corrupt),
+        };
+        let grant = CatalogGrant {
+            principal,
+            schema_id,
+            view_id,
+            privilege,
+        };
+        if previous_grant
+            .as_ref()
+            .is_some_and(|previous| previous >= &grant)
+            || !grants.insert(grant.clone())
+        {
+            return Err(DurableError::Corrupt);
+        }
+        previous_grant = Some(grant);
+    }
+    Ok(AuthorizationState {
+        owner_principal,
+        principals,
+        grants,
+    })
 }
 
 fn encode_group_status(
@@ -7241,6 +7715,293 @@ mod codec_tests {
             decode_manifest(&encoded, bounded),
             Err(DurableError::ResourceLimit)
         ));
+    }
+
+    #[tokio::test]
+    async fn authorization_policy_is_versioned_bounded_and_root_fenced() {
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let root = Path::from("g2/authorization-policy-root");
+        let limits = DurableLimits {
+            max_manifest_bytes: 8192,
+            ..durable_limits()
+        };
+        let schema_id = SchemaId([33; 16]);
+        let group_id = default_publication_group(scope());
+        let view_id = ViewId(group_id.0);
+        let (mut bootstrap, _) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        bootstrap
+            .create_catalog_schema(
+                schema_id,
+                "analytics",
+                fence().owner_generation,
+                fence().catalog_revision,
+            )
+            .await
+            .unwrap();
+        drop(bootstrap);
+
+        let proposal = publication(10, None, 0, 1);
+        let member = view_descriptor(
+            group_id,
+            &proposal,
+            binding_digest(),
+            &plan_descriptor_bytes(),
+        );
+        let request = PublicationGroupRequest {
+            group_id,
+            members: vec![member.clone()],
+            catalog_bindings: vec![CatalogViewBinding {
+                schema_id,
+                schema_name: "analytics".to_owned(),
+                view_name: "sales_by_region".to_owned(),
+                view_id,
+            }],
+        };
+        let next_fence = Fence {
+            owner_generation: fence().owner_generation + 1,
+            ..fence()
+        };
+        let (mut state, _) = DurableAdmission::open_with_replay_and_groups(
+            store.clone(),
+            root.clone(),
+            scope(),
+            next_fence,
+            limits,
+            &[request],
+        )
+        .await
+        .unwrap();
+        state
+            .register_publication_group(group_id, next_fence.owner_generation, &[member])
+            .await
+            .unwrap();
+
+        let policy = AuthorizationPolicy {
+            owner_principal: "rockstream_local".to_owned(),
+            principals: vec![
+                CatalogPrincipal {
+                    name: "rockstream_local".to_owned(),
+                    secret_reference: SecretReference::new("file:/run/secrets/local-password")
+                        .unwrap(),
+                },
+                CatalogPrincipal {
+                    name: "reports_reader".to_owned(),
+                    secret_reference: SecretReference::new("env:ROCKSTREAM_READER_PASSWORD")
+                        .unwrap(),
+                },
+            ],
+            grants: vec![CatalogGrant {
+                principal: "reports_reader".to_owned(),
+                schema_id,
+                view_id,
+                privilege: CatalogPrivilege::Select,
+            }],
+        };
+        let expected = state.manifest.fence;
+        let prior_manifest_revision = state.manifest.revision;
+        let configured = state
+            .configure_authorization(expected, &policy)
+            .await
+            .unwrap();
+        assert_eq!(
+            configured.fence.authorization_revision,
+            expected.authorization_revision + 1
+        );
+        assert_eq!(configured.fence.owner_generation, expected.owner_generation);
+        assert_eq!(state.manifest.revision, prior_manifest_revision + 1);
+        assert_eq!(configured.policy.owner_principal, policy.owner_principal);
+        assert_eq!(configured.policy.grants, policy.grants);
+        assert_eq!(
+            configured
+                .policy
+                .principals
+                .iter()
+                .map(|principal| principal.name.as_str())
+                .collect::<Vec<_>>(),
+            ["reports_reader", "rockstream_local"]
+        );
+
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            persisted.authorization.as_ref().unwrap().owner_principal,
+            "rockstream_local"
+        );
+        assert_eq!(
+            persisted.authorization.as_ref().unwrap().principals["reports_reader"].as_str(),
+            "env:ROCKSTREAM_READER_PASSWORD"
+        );
+        let current_bytes = encode_manifest(&persisted, limits.max_manifest_bytes).unwrap();
+        assert!(!format!("{policy:?}").contains("/run/secrets/local-password"));
+
+        let mut v10 = persisted.clone();
+        v10.authorization = None;
+        let legacy_bytes = encode_manifest_with_version(
+            &v10,
+            limits.max_manifest_bytes,
+            MANIFEST_FORMAT_WITH_DURABLE_READ_PINS,
+        )
+        .unwrap();
+        let migrated = decode_manifest(&legacy_bytes, limits).unwrap();
+        assert!(migrated.authorization.is_none());
+        assert_eq!(migrated.catalog, persisted.catalog);
+        assert_eq!(
+            decode_manifest(&current_bytes, limits)
+                .unwrap()
+                .authorization
+                .as_ref()
+                .unwrap()
+                .grants,
+            persisted.authorization.as_ref().unwrap().grants
+        );
+
+        let mut revoked = policy.clone();
+        revoked.grants.clear();
+        let stale = state.configure_authorization(expected, &revoked).await;
+        assert!(matches!(stale, Err(DurableError::Conflict)));
+        assert_eq!(state.manifest.revision, persisted.revision);
+        assert_eq!(state.manifest.fence, configured.fence);
+        assert_eq!(
+            DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            persisted.revision
+        );
+
+        let mut too_many = policy.clone();
+        for index in 0..MAX_AUTHORIZATION_PRINCIPALS {
+            too_many.principals.push(CatalogPrincipal {
+                name: format!("extra{index}"),
+                secret_reference: SecretReference::new("env:EXTRA_SECRET").unwrap(),
+            });
+        }
+        let over_bound = state
+            .configure_authorization(configured.fence, &too_many)
+            .await;
+        assert!(matches!(over_bound, Err(DurableError::ResourceLimit)));
+        assert_eq!(state.manifest.revision, persisted.revision);
+        assert_eq!(state.manifest.fence, configured.fence);
+        assert_eq!(
+            DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            persisted.revision
+        );
+
+        let mut over_bytes = policy.clone();
+        for index in 0..(MAX_AUTHORIZATION_PRINCIPALS - 2) {
+            over_bytes.principals.push(CatalogPrincipal {
+                name: format!("large{index}"),
+                secret_reference: SecretReference::new(format!("file:/{}", "x".repeat(1000)))
+                    .unwrap(),
+            });
+        }
+        let over_manifest = state
+            .configure_authorization(configured.fence, &over_bytes)
+            .await;
+        assert!(matches!(over_manifest, Err(DurableError::ResourceLimit)));
+        assert_eq!(state.manifest.revision, persisted.revision);
+        assert_eq!(state.manifest.fence, configured.fence);
+        assert_eq!(
+            DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+                .await
+                .unwrap()
+                .unwrap()
+                .revision,
+            persisted.revision
+        );
+
+        state
+            .drop_publication_group(
+                group_id,
+                configured.fence.owner_generation,
+                configured.fence.catalog_revision,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            state
+                .manifest
+                .authorization
+                .as_ref()
+                .unwrap()
+                .grants
+                .is_empty()
+        );
+        assert_eq!(
+            state.manifest.fence.authorization_revision,
+            configured.fence.authorization_revision + 1
+        );
+
+        let mut malformed = current_bytes.clone();
+        let grant_principal = b"reports_reader";
+        let body_end = malformed.len() - CHECKSUM_BYTES;
+        let principal_offset = malformed[..body_end]
+            .windows(grant_principal.len())
+            .rposition(|window| window == grant_principal)
+            .unwrap();
+        let privilege_offset = principal_offset + grant_principal.len() + 16 + 16;
+        assert_eq!(malformed[privilege_offset], 1);
+        malformed[privilege_offset] = 2;
+        let manifest_checksum: [u8; CHECKSUM_BYTES] = Sha256::digest(&malformed[..body_end]).into();
+        malformed[body_end..].copy_from_slice(&manifest_checksum);
+        let digest = checksum(&malformed).unwrap();
+        let malformed_path = manifest_path(&root, persisted.revision, digest);
+        store
+            .put_opts(
+                &Path::from(malformed_path.clone()),
+                malformed.into(),
+                PutMode::Create.into(),
+            )
+            .await
+            .unwrap();
+        let malformed_root = Root {
+            scope: scope(),
+            revision: persisted.revision,
+            manifest_path: malformed_path,
+            manifest_digest: digest,
+        };
+        store
+            .put_opts(
+                &root,
+                encode_root(&malformed_root, root_limit(limits))
+                    .unwrap()
+                    .into(),
+                PutMode::Update(state.root_version.clone()).into(),
+            )
+            .await
+            .unwrap();
+        let root_before = decode_root(
+            &store.get(&root).await.unwrap().bytes().await.unwrap(),
+            root_limit(limits),
+        )
+        .unwrap();
+        assert!(matches!(
+            DurableAdmission::load_manifest_only(&store, &root, scope(), limits).await,
+            Err(DurableError::Corrupt)
+        ));
+        let root_after = decode_root(
+            &store.get(&root).await.unwrap().bytes().await.unwrap(),
+            root_limit(limits),
+        )
+        .unwrap();
+        assert_eq!(root_after.revision, root_before.revision);
     }
 
     #[test]

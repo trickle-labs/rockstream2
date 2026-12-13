@@ -583,8 +583,10 @@ struct LocalStoreBoundaries {
     store: Arc<dyn ObjectStore>,
     block_root_put: Arc<AtomicBool>,
     block_root_before_put: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     release_root_put: Arc<tokio::sync::Notify>,
     block_slate_write: Arc<AtomicBool>,
+    #[cfg(target_os = "linux")]
     allocate_until_failure_on_slate_write: Arc<AtomicBool>,
     skip_root_puts: Arc<AtomicUsize>,
 }
@@ -611,8 +613,10 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
         store,
         block_root_put,
         block_root_before_put,
+        #[cfg(target_os = "linux")]
         release_root_put,
         block_slate_write,
+        #[cfg(target_os = "linux")]
         allocate_until_failure_on_slate_write,
         skip_root_puts,
     }
