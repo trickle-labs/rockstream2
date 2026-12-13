@@ -1,6 +1,6 @@
 # Proposed SQL and API contracts
 
-**Status:** design proposal, not runnable product documentation. Every capability in this document is **Planned**. No SQL extension or protocol shown here exists in Rockstream 2 yet. **Date:** 2026-11-30. The semantic authority is [semantics and compilation](../design/semantics-and-compiler.md); the release sequence is the [implementation plan](../planning/implementation-plan.md).
+**Status:** design proposal, not runnable product documentation. Every capability in this document is **Planned**. No SQL extension or protocol shown here exists in Rockstream 2 yet. **Date:** 2026-12-11. The semantic authority is [semantics and compilation](../design/semantics-and-compiler.md); the release sequence is the [implementation plan](../planning/implementation-plan.md).
 
 ## 1. A deliberately explicit compatibility surface
 
@@ -25,6 +25,7 @@ In G0/G1, maintain the declared capability table and ordinary executable conform
 | Full recursive SQL | P5.5a–f; post-G1, separately promoted | PostgreSQL 18.7 read-only recursive CTE semantics and durable maintained views; exact set/bag results and retractions; resource-admitted fallback, qualified optimized IVM, and separately qualified distribution. Restricted subsets are intermediate, not the final target. |
 | Broader higher-order IVM, monetary cost advisor & adaptive plans | G5 feature gates | Shape-specific higher-order strategies, whole-workload monetary cost advisory over measured telemetry, and automated plan replacement with hysteresis/rollback. |
 | CLI, core diagnostics and management operations | G2 onward | Single binary; SQL and CLI expose required catalog, lifecycle, consistency and request-identity operations. Basic system relations, metrics and structured errors from G2; richer diagnostics with their owning capabilities. |
+| [Database branches](#database-branches) | Independent P2.10 after G2 | Planned. Fork a certified version, select an isolated connection, inspect lineage and retained cost, suspend or drop. No merge contract. |
 | Arrow Flight SQL / ADBC | Independent P2.9 after G2 | Initially read-only Arrow record-batch query results through the upstream Flight SQL ADBC driver; no G4 dependency for in-process serving. |
 | Stronger destination-marker sink protocols | Independent adapter gates | Separate destination-side recovery and qualification. |
 | Suspension and activation | G2, G6-S; G4/G6-D for distribution | Durable single-process stop/restart and ownership fencing (G2), eligible hibernation and competing-launch qualification (G6-S); independent shared-consumer retention (G3b-I), fleet-wide drain/activation (G4/G6-D). |
@@ -153,7 +154,9 @@ The initial `rock-server` pgwire adapter uses one server-configured client ID/ge
 
 `SELECT * FROM rockstream_catalog()` returns the bounded durable schema and view catalog from one root snapshot with `object_type`, `schema_name`, nullable `object_name`, `schema_id`, nullable `publication_group_id`, nullable `view_id`, and `dropped` columns. Run it outside transactions: catalog reads are rejected inside both input and read-only transactions because the function reads the current durable root rather than a transaction-pinned catalog snapshot. It is a Rockstream catalog function, not PostgreSQL `pg_catalog` or `information_schema` compatibility. The result omits SQL text, plan descriptors, digests, and secret values; if the complete result exceeds configured row or byte limits, the query fails without truncation.
 
-`SELECT * FROM rockstream_progress()` reports the configured publication group's accepted, computed, and published exclusive uppers; owner generation; quarantine state; dropped state; `last_apply_work`; `retained_publications`; `durable_read_pins`; and `last_published_snapshot_bytes`. `last_apply_work` sums the group's views' latest successful engine-apply work counters in the current process. Each counter is bounded by its configured per-view work limit; group size is bounded separately. It is not cumulative and excludes persistence and recovery cost. It may reset when the process reconstructs its engines. `last_published_snapshot_bytes` is the serialized byte count recorded for the group's latest durable result snapshot, or `NULL` when no publication history is available for the configured group; it is not total storage request or compaction I/O. `retained_publications` counts the publication boundaries still present in the durable group history, including after `DROP VIEW`; `durable_read_pins` counts the root-wide durable metadata pins still protecting history. These counts expose outstanding history/pin obligations, not physical reclamation. Use the P2.5 qualification and measured workload records for full maintenance, storage, resource, idle, and recovery costs.
+`SELECT * FROM rockstream_progress()` reports the configured publication group's accepted, computed, and published exclusive uppers; owner generation; quarantine state; dropped state; `last_apply_work`; `retained_publications`; `durable_read_pins`; `last_published_snapshot_bytes`; and `last_accept_to_publish_micros`. `last_apply_work` sums the group's views' latest successful engine-apply work counters in the current process. Each counter is bounded by its configured per-view work limit; group size is bounded separately. It is not cumulative and excludes persistence and recovery cost. It may reset when the process reconstructs its engines. `last_published_snapshot_bytes` is the serialized byte count recorded for the group's latest durable result snapshot, or `NULL` when no publication history is available for the configured group; it is not total storage request or compaction I/O. `last_accept_to_publish_micros` is the monotonic elapsed time from a durable acceptance in the current process until its confirmed durable publication. It includes any in-process delay between acceptance and publication and resets to `NULL` on process open because the original monotonic start time is not durable. Recovered publications therefore do not receive an invented duration. It is one observed cycle, not a percentile or a sustained latency guarantee. `retained_publications` counts the publication boundaries still present in the durable group history, including after `DROP VIEW`; `durable_read_pins` counts the root-wide durable metadata pins still protecting history. These counts expose outstanding history/pin obligations, not physical reclamation. Use the P2.5 qualification and measured workload records for full maintenance, storage, resource, idle, and recovery costs.
+
+In the local W1-G bootstrap profile, the configured owner can query status and progress and retains write and lifecycle controls. Other configured principals authenticate independently and receive only explicitly granted view `SELECT`; `rockstream_catalog()` omits ungranted schemas and views. Progress is available to a granted principal only when its grant covers the configured single-view group; the root-wide `durable_read_pins` count is `NULL` for query principals. A reader without a grant receives SQLSTATE `42501` for the view and progress query, and an empty filtered catalog. Query principals cannot use write-status/token waits, DML, or lifecycle operations. The CLI accepts repeated `--query-identity name=env:VARIABLE` or `name=file:/absolute/path` options and `--grant-select name`; secret values stay in the environment or referenced file. The policy is reconciled on startup through the durable authorization fence. These bootstrap options do not provide SQL `GRANT`/`REVOKE`, row-level policies, multi-view routing, or immediate revocation guarantees.
 
 Conceptual token payloads are shown for implementers; clients treat the wire representation as opaque:
 
@@ -248,6 +251,30 @@ View creation does not expose a partially populated result. Replacement keeps th
 The versioned control service contract contains operations for catalog inspection, idempotent mutation, operation status/cancellation, snapshot acquisition/release, publication waiting, lease renewal, source pause/resume, and administrative recovery. Read-only query traffic and administrative mutation have separate authorization scopes. Expose operations required by each gate through SQL/pgwire and the CLI first; add a dedicated public network API or SDK only for a demonstrated consumer. PostgreSQL wire and independently qualified Arrow Flight SQL adapters call the same service contracts; they cannot bypass capability checks or publication rules. A read-only Flight SQL adapter does not implicitly expose administrative mutation.
 
 System relations should include `relations`, `domains`, `source_progress`, `view_progress`, `arrangements`, `retention_pins`, `operations`, `leases`, `query_costs`, `delivery_cursors` and `deployment_lifecycle`. Each reports actual versus target state and units, including computed versus published uppers, `publication_group`, `quarantine_status`, `failed_epoch`, `replay_state` (`IncrementalRetained` vs. `BackfillRequired`), supported logical history, consumer cursors, sleep eligibility/blockers, activation status and cold-start/catch-up cost. `EXPLAIN INCREMENTAL` shows maintained state, sharing, expected fanout, resource bounds, semantics, and uncertainty. Proposed `SHOW FRESHNESS FOR view` identifies source, queue, compute, exchange, persistence, publication, and delivery contributions; it does not sum overlapping intervals as if they were sequential.
+
+### Database branches
+
+[Zero-cost branching](../planning/implementation-plan.md#zero-cost-branching) is a proposed workflow. Syntax and connection selection are illustrative. No branch command is supported today.
+
+```sql
+CREATE BRANCH experiment FROM main;
+-- On a new connection explicitly bound to experiment at W1-G cut 1
+SET rockstream.sequence = 1;
+BEGIN;
+DELETE FROM orders WHERE order_id = 101;
+COMMIT;
+SELECT rockstream_write_status(1);
+WAIT FOR PUBLICATION '<child-token>' IN VIEW analytics.sales_by_region;
+BEGIN READ ONLY;
+SELECT * FROM analytics.sales_by_region;
+COMMIT;
+-- From an authorized management connection
+DROP BRANCH experiment;
+```
+
+For the [W1-G example](../planning/qualification.md#w15-branching), start with main at cut 1 and substitute the child's returned write token. When the caller omits a version, select the latest eligible coherent published version of the source branch. Return the resolved [fork version and cut](../design/consistency-and-storage.md#branch-versions-and-retention) to the caller. Allow explicit retained-version selection for reproducible simulations. Fail if the requested cut cannot be protected. Report publication progress so the caller can wait for the child write before reading its effect. An unknown, dropped or unauthorized branch MUST fail closed without falling back to the parent.
+
+Check source data access and branch creation rights before sharing, then enforce branch grants, tenant isolation, revocation and quotas on every path. Reject foreign write and snapshot tokens. Forking MUST NOT start CDC, subscriptions or sinks, copy credentials or reuse external cursors. External effects require separate explicit configuration and authorization. Expose branch identity, base, head, lifecycle state and retention charges to authorized operators.
 
 ### Optimizer decisions and `EXPLAIN INCREMENTAL`
 

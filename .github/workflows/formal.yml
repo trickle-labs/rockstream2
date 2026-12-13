@@ -1,0 +1,36 @@
+name: Formal verification
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && format('pr-{0}', github.event.pull_request.number) || format('run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
+jobs:
+  proofs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install locked Quint and verify Apalache
+        working-directory: models/g2
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          archive="$RUNNER_TEMP/apalache.tgz"
+          curl -fsSL --max-time 90 --max-filesize 200000000 -o "$archive" https://github.com/apalache-mc/apalache/releases/download/v0.62.4/apalache.tgz
+          echo "8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2  $archive" | sha256sum -c -
+          dest="$RUNNER_TEMP/quint/apalache-dist-0.62.4"
+          mkdir -p "$dest"
+          tar -xzf "$archive" -C "$dest"
+          test -x "$dest/apalache/bin/apalache-mc"
+      - name: Check induction, algebra, controls and replay fixtures
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          export PATH="$JAVA_HOME/bin:$PWD/models/g2/node_modules/.bin:$PATH"
+          export QUINT_HOME="$RUNNER_TEMP/quint"
+          models/g2/check.sh --proofs-only

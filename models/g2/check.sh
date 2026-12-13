@@ -1,0 +1,45 @@
+#!/bin/sh
+# Focused proof lane. Cargo replays the committed witnesses in ordinary CI.
+set -eu
+cd "$(dirname "$0")"
+models=$PWD
+quint=${QUINT:-quint}
+test "$("$quint" --version)" = "0.34.0" || {
+    echo "expected Quint 0.34.0" >&2
+    exit 1
+}
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+(
+    cd "$work"
+    "$quint" test "$models/pending.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
+    for control in fork skip stale missing replace wrongKey duplicate falseAck noPoison; do
+        test -s "${control}Test.json" || { echo "missing control: $control" >&2; exit 1; }
+    done
+    for seed in 558 559 560; do
+        "$quint" test "$models/pending.qnt" --backend typescript --match generatedTest \
+            --seed "$seed" --out-itf "seed$seed.json"
+    done
+    python3 "$models/project.py" . > pending.traces
+    diff -u "$models/pending.traces" pending.traces
+    "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety
+    "$quint" test "$models/join.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
+    test -s omittedTest.json
+    "$quint" verify "$models/join.qnt" --invariant deltaLaw --max-steps 0
+)
+case "${1-}" in
+    --proofs-only) exit 0 ;;
+    "") ;;
+    *) echo "usage: $0 [--proofs-only]" >&2; exit 2 ;;
+esac
+replay=tests::pending::replay_pending_publication
+cargo test --locked --offline -p rock-runtime --lib "$replay" -- --exact --format pretty > "$work/replay.log" || {
+    cat "$work/replay.log"
+    exit 1
+}
+cat "$work/replay.log"
+grep -Fxq "test $replay ... ok" "$work/replay.log" || {
+    echo "missing successful Rust replay" >&2
+    exit 1
+}
+cargo test --locked --offline -p g1-verify --test join_sql_histories
