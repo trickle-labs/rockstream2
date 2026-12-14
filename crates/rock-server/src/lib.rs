@@ -17,7 +17,9 @@ use pgwire::{
         stmt::QueryParser,
     },
     error::{ErrorInfo, PgWireError, PgWireResult, SEVERITY_ERROR, SEVERITY_FATAL},
-    messages::{PgWireBackendMessage, PgWireFrontendMessage, data::DataRow},
+    messages::{
+        PgWireBackendMessage, PgWireFrontendMessage, data::DataRow, extendedquery::Execute,
+    },
     tokio::server::{negotiate_tls, process_error, process_message},
 };
 use rock_core::{Field, FieldId, LogicalType, Row, Schema, Value};
@@ -805,6 +807,17 @@ impl<'plan> ExtendedQueryHandler for QueryHandler<'plan> {
         })
     }
 
+    async fn on_execute<C>(&self, client: &mut C, mut message: Execute) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: pgwire::api::store::PortalStore<Statement = Self::Statement>,
+        C::Error: fmt::Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        message.max_rows = bounded_execute_rows(message.max_rows, &self.state.config);
+        self._on_execute(client, message).await
+    }
+
     async fn do_query<C>(
         &self,
         client: &mut C,
@@ -826,6 +839,19 @@ impl<'plan> ExtendedQueryHandler for QueryHandler<'plan> {
             Some(&portal.result_column_format),
         )
         .await
+    }
+}
+
+fn bounded_execute_rows(rows: i32, config: &PgWireConfig) -> i32 {
+    // View and catalog results charge at least this much per row; status has one row.
+    let min_row_bytes = std::mem::size_of::<Row>().min(std::mem::size_of::<DataRow>());
+    let max_possible = config
+        .max_result_rows
+        .min((config.max_result_bytes / min_row_bytes).max(1));
+    match usize::try_from(rows) {
+        Err(_) => 0,
+        Ok(requested) if requested > max_possible => 0,
+        Ok(_) => rows,
     }
 }
 
@@ -3506,6 +3532,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn execute_row_hint_uses_existing_result_bounds() {
+        let (schemas, _) = schemas_and_plan();
+        let mut config = config(&schemas);
+        let row_bytes = std::mem::size_of::<Row>().min(std::mem::size_of::<DataRow>());
+        config.max_result_rows = 5;
+        config.max_result_bytes = row_bytes * 3;
+        assert_eq!(bounded_execute_rows(0, &config), 0);
+        for rows in 1..=3 {
+            assert_eq!(bounded_execute_rows(rows, &config), rows);
+        }
+        assert_eq!(bounded_execute_rows(4, &config), 0);
+
+        config.max_result_rows = 1;
+        assert_eq!(bounded_execute_rows(1, &config), 1);
+        assert_eq!(bounded_execute_rows(2, &config), 0);
+
+        config.max_result_rows = 5;
+        config.max_result_bytes = 1;
+        assert_eq!(bounded_execute_rows(1, &config), 1);
+        assert_eq!(bounded_execute_rows(2, &config), 0);
+    }
+
     async fn start_server<'plan>(
         schemas: &[RelationSchema; 2],
         plan: &'plan Plan,
@@ -3872,6 +3921,191 @@ mod tests {
         };
         tokio::select! {
             result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn pgwire_execute_row_hint_is_bounded_and_preserves_portal_results() {
+        let (schemas, plan) = schemas_and_plan();
+        let (mut server, listener) = start_server(&schemas, &plan).await;
+        Arc::get_mut(&mut server.state)
+            .unwrap()
+            .config
+            .max_result_rows = 2;
+        {
+            let mut runtime = server.state.runtime.lock().await;
+            let input = InputTransaction {
+                identity: InputIdentity {
+                    client: ClientId(44),
+                    generation: ClientGeneration(1),
+                    sequence: Sequence(1),
+                },
+                fence: runtime.fence(),
+                schemas: schemas.to_vec(),
+                changes: vec![PkChange::new(
+                    PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)])),
+                    None,
+                    Some(row(
+                        &schemas[0].image,
+                        vec![
+                            Value::BigInt(2),
+                            Value::Text("south".to_owned()),
+                            Value::Null,
+                        ],
+                    )),
+                )],
+            };
+            let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
+                panic!("input rejected");
+            };
+            drop(runtime.wait_for_publication(token).await.unwrap());
+        }
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpStream;
+
+            fn frame(tag: u8, body: &[u8]) -> Vec<u8> {
+                let mut frame = vec![tag];
+                frame.extend_from_slice(&i32::try_from(body.len() + 4).unwrap().to_be_bytes());
+                frame.extend_from_slice(body);
+                frame
+            }
+            async fn read_frame(socket: &mut TcpStream) -> (u8, Vec<u8>) {
+                let tag = socket.read_u8().await.unwrap();
+                let length = socket.read_i32().await.unwrap();
+                assert!((4..=65536).contains(&length));
+                let mut body = vec![0; usize::try_from(length - 4).unwrap()];
+                socket.read_exact(&mut body).await.unwrap();
+                (tag, body)
+            }
+            async fn cycle(socket: &mut TcpStream, frames: &[u8]) -> Vec<(u8, Vec<u8>)> {
+                socket.write_all(frames).await.unwrap();
+                let mut received = Vec::new();
+                loop {
+                    let message = read_frame(socket).await;
+                    let ready = message.0 == b'Z';
+                    received.push(message);
+                    if ready {
+                        return received;
+                    }
+                }
+            }
+            fn parse(name: &str, sql: &str) -> Vec<u8> {
+                let mut body = Vec::new();
+                body.extend_from_slice(name.as_bytes());
+                body.push(0);
+                body.extend_from_slice(sql.as_bytes());
+                body.push(0);
+                body.extend_from_slice(&0i16.to_be_bytes());
+                frame(b'P', &body)
+            }
+            fn bind(portal: &str, statement: &str) -> Vec<u8> {
+                let mut body = Vec::new();
+                body.extend_from_slice(portal.as_bytes());
+                body.push(0);
+                body.extend_from_slice(statement.as_bytes());
+                body.push(0);
+                body.extend_from_slice(&[0; 6]);
+                frame(b'B', &body)
+            }
+            fn execute(portal: &str, limit: i32) -> Vec<u8> {
+                let mut body = portal.as_bytes().to_vec();
+                body.push(0);
+                body.extend_from_slice(&limit.to_be_bytes());
+                frame(b'E', &body)
+            }
+            fn rows(messages: &[(u8, Vec<u8>)]) -> Vec<(String, String)> {
+                messages
+                    .iter()
+                    .filter(|message| message.0 == b'D')
+                    .map(|(_, body)| {
+                        assert_eq!(&body[..2], &2i16.to_be_bytes());
+                        let first =
+                            usize::try_from(i32::from_be_bytes(body[2..6].try_into().unwrap()))
+                                .unwrap();
+                        let second_start = 6 + first;
+                        let second = usize::try_from(i32::from_be_bytes(
+                            body[second_start..second_start + 4].try_into().unwrap(),
+                        ))
+                        .unwrap();
+                        assert_eq!(body.len(), second_start + 4 + second);
+                        (
+                            String::from_utf8(body[6..second_start].to_vec()).unwrap(),
+                            String::from_utf8(body[second_start + 4..].to_vec()).unwrap(),
+                        )
+                    })
+                    .collect()
+            }
+
+            let mut socket = TcpStream::connect(address).await.unwrap();
+            let mut startup = b"\0\x03\0\0user\0test\0database\0test\0\0".to_vec();
+            let mut packet = i32::try_from(startup.len() + 4)
+                .unwrap()
+                .to_be_bytes()
+                .to_vec();
+            packet.append(&mut startup);
+            socket.write_all(&packet).await.unwrap();
+            let auth = read_frame(&mut socket).await;
+            assert_eq!(
+                (auth.0, auth.1.as_slice()),
+                (b'R', 3i32.to_be_bytes().as_slice())
+            );
+            let mut password = TEST_PASSWORD.as_bytes().to_vec();
+            password.push(0);
+            let messages = cycle(&mut socket, &frame(b'p', &password)).await;
+            assert!(messages.iter().all(|message| message.0 != b'E'));
+
+            let mut command = parse("cmd", "SET rockstream.read_policy = 'latest_committed'");
+            command.extend(bind("cmdportal", "cmd"));
+            command.extend(execute("cmdportal", i32::MAX));
+            command.extend(frame(b'S', &[]));
+            let messages = cycle(&mut socket, &command).await;
+            assert!(messages.iter().any(|message| message.0 == b'C'));
+            assert!(messages.iter().all(|message| message.0 != b'E'));
+            let messages = cycle(&mut socket, &frame(b'Q', b"BEGIN READ ONLY\0")).await;
+            assert!(messages.iter().all(|message| message.0 != b'E'));
+
+            let mut partial = parse("stmt", "SELECT * FROM analytics.order_counts");
+            partial.extend(bind("partial", "stmt"));
+            partial.extend(execute("partial", 1));
+            partial.extend(frame(b'S', &[]));
+            let messages = cycle(&mut socket, &partial).await;
+            assert_eq!(rows(&messages), [("north".to_owned(), "1".to_owned())]);
+            assert!(messages.iter().any(|message| message.0 == b's'));
+            let mut rest = execute("partial", 3);
+            rest.extend(frame(b'S', &[]));
+            let messages = cycle(&mut socket, &rest).await;
+            assert_eq!(rows(&messages), [("south".to_owned(), "1".to_owned())]);
+            assert!(messages.iter().any(|message| message.0 == b'C'));
+            for (index, limit) in [-1, i32::MIN, 0, i32::MAX].into_iter().enumerate() {
+                let portal = format!("portal{index}");
+                let mut request = bind(&portal, "stmt");
+                request.extend(execute(&portal, limit));
+                request.extend(frame(b'S', &[]));
+                let messages = cycle(&mut socket, &request).await;
+                assert_eq!(
+                    rows(&messages),
+                    [
+                        ("north".to_owned(), "1".to_owned()),
+                        ("south".to_owned(), "1".to_owned())
+                    ]
+                );
+                assert!(messages.iter().any(|message| message.0 == b'C'));
+                assert!(messages.iter().all(|message| message.0 != b'E'));
+            }
+            let messages = cycle(&mut socket, &frame(b'Q', b"COMMIT\0")).await;
+            assert!(messages.iter().all(|message| message.0 != b'E'));
+            let messages = cycle(
+                &mut socket,
+                &frame(b'Q', b"SELECT * FROM analytics.order_counts\0"),
+            )
+            .await;
+            assert_eq!(rows(&messages).len(), 2);
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(5), transcript) => result.unwrap(),
             result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
         }
     }
