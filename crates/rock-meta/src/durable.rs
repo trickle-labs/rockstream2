@@ -4176,9 +4176,21 @@ async fn collect_bounded(
         return Err(oversized);
     }
     let mut bytes = Vec::new();
-    reserve_read_bytes(&mut bytes, size_hint.max(initial), limit)?;
-    bytes.extend_from_slice(&first);
-    bytes.extend_from_slice(&second);
+    bytes
+        .try_reserve_exact(size_hint)
+        .map_err(|_| DurableError::ResourceLimit)?;
+    if bytes.capacity() > limit {
+        return Err(DurableError::ResourceLimit);
+    }
+    for chunk in [&first, &second] {
+        let Some(next) = bytes.len().checked_add(chunk.len()) else {
+            return Err(oversized);
+        };
+        if next > bytes.capacity() {
+            reserve_read_bytes(&mut bytes, next, limit)?;
+        }
+        bytes.extend_from_slice(chunk);
+    }
     drop(first);
     drop(second);
     let mut chunks = 2usize;
@@ -4207,7 +4219,13 @@ async fn collect_bounded(
 }
 
 fn reserve_read_bytes(bytes: &mut Vec<u8>, next: usize, limit: usize) -> Result<(), DurableError> {
-    let target = bytes.capacity().saturating_mul(2).max(next).min(limit);
+    // shortcut: matches pinned Vec<u8> growth, recheck allocation controls on toolchain upgrade.
+    let target = bytes
+        .capacity()
+        .saturating_mul(2)
+        .max(next)
+        .max(8)
+        .min(limit);
     bytes
         .try_reserve_exact(target - bytes.len())
         .map_err(|_| DurableError::ResourceLimit)?;
@@ -7331,6 +7349,53 @@ mod codec_tests {
         });
         eprintln!("multichunk previous={old:?} bounded={new:?}");
         assert!(new.bytes_max <= old.bytes_max);
+    }
+
+    #[test]
+    fn underreported_range_preserves_allocation_growth() {
+        static SMALL: [u8; 50] = [7; 50];
+        static LARGE: [u8; 25_000] = [7; 25_000];
+        static ONE: [u8; 1] = [8];
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("short-range-growth");
+        futures_executor::block_on(store.put(&path, vec![1].into())).unwrap();
+        let template = futures_executor::block_on(store.get(&path)).unwrap();
+        for (first, hint, limit) in [(&SMALL[..], 40u64, 200usize), (&LARGE[..], 20_000, 65_536)] {
+            let make = || GetResult {
+                payload: GetResultPayload::Stream(
+                    stream::iter(vec![
+                        Ok(Bytes::from_static(first)),
+                        Ok(Bytes::from_static(&ONE)),
+                        Ok(Bytes::from_static(&ONE)),
+                    ])
+                    .boxed(),
+                ),
+                meta: template.meta.clone(),
+                range: 0..hint,
+                attributes: Default::default(),
+                extensions: Default::default(),
+            };
+            let old = allocation_counter::measure(|| {
+                assert_eq!(
+                    futures_executor::block_on(make().bytes()).unwrap().len(),
+                    first.len() + 2
+                );
+            });
+            let new = allocation_counter::measure(|| {
+                assert_eq!(
+                    futures_executor::block_on(collect_bounded(
+                        make(),
+                        limit,
+                        DurableError::ResourceLimit
+                    ))
+                    .unwrap()
+                    .len(),
+                    first.len() + 2
+                );
+            });
+            eprintln!("underreported hint={hint} previous={old:?} bounded={new:?}");
+            assert!(new.bytes_max <= old.bytes_max);
+        }
     }
 
     #[tokio::test]
