@@ -12,9 +12,10 @@ They mock DNS, sockets, timers and the monotonic clock; they are not evidence of
 Kubernetes policy enforcement or actual networking.
 
 For a separately authorized and independently reviewed local method, the
-consumer is `isolation-probe-pod.yaml`. Before using it, verify the task-owned
-namespace, pod and ConfigMap names do not already exist. Bind the script and
-the target values into a fresh task-owned ConfigMap, for example:
+consumer is `isolation-probe-pod.yaml`. The method must verify the namespace
+name was absent before creating its task-owned namespace. Before the commands
+below, verify the pod and ConfigMap names are absent in that namespace. Bind the
+script and target values into a fresh task-owned ConfigMap, for example:
 
 ```sh
 set -eu

@@ -12,7 +12,7 @@ function run(scenario) {
   socket.connecting = scenario !== 'timeout-not-connecting';
   socket.setTimeout = (ms, callback) => { assert.equal(ms, 3000); socket.timeout = callback; };
   socket.destroy = () => { socket.destroyed = true; };
-  let watchdog, lookup, output = '', connects = 0, clock = 0n;
+  let watchdog, lookup, output = '', lookups = 0, connects = 0, clock = 0n;
   const exited = {};
   const env = {
     PROBE_ISOLATED: scenario === 'not-isolated' ? '' : '1',
@@ -25,6 +25,7 @@ function run(scenario) {
       if (name === 'node:dns') return { lookup(host, options, callback) {
         assert.equal(host, 'azurite.example');
         assert.deepEqual({ ...options }, { all: true, family: 4 });
+        lookups++;
         lookup = callback;
       } };
       if (name === 'node:net') return {
@@ -67,22 +68,22 @@ function run(scenario) {
   } catch (error) {
     if (error !== exited) throw error;
   }
-  return { code: exited.code, output: output.trim(), connects, destroyed: !!socket.destroyed };
+  return { code: exited.code, output: output.trim(), lookups, connects, destroyed: !!socket.destroyed };
 }
 
-for (const [scenario, code, output, connects, destroyed] of [
-  ['not-isolated', 2, 'BAD_CONFIG', 0, false],
-  ['bad-address', 2, 'BAD_CONFIG', 0, false],
-  ['watchdog', 2, 'WATCHDOG', 0, false],
-  ['dns-error', 2, 'DNS_ERROR', 0, false],
-  ['dns-mismatch', 2, 'DNS_MISMATCH', 0, false],
-  ['dns-multiple', 2, 'DNS_MISMATCH', 0, false],
-  ['connected', 1, 'CONNECTED', 1, false],
-  ['socket-error', 2, 'SOCKET_ERROR', 1, false],
-  ['timeout-not-connecting', 2, 'TIMEOUT_NOT_CONNECTING', 1, false],
-  ['early-timeout', 2, 'EARLY_TIMEOUT', 1, false],
-  ['timeout', 0, 'CONNECT_TIMEOUT', 1, true],
-]) assert.deepEqual(run(scenario), { code, output, connects, destroyed });
+for (const [scenario, code, output, lookups, connects, destroyed] of [
+  ['not-isolated', 2, 'BAD_CONFIG', 0, 0, false],
+  ['bad-address', 2, 'BAD_CONFIG', 0, 0, false],
+  ['watchdog', 2, 'WATCHDOG', 1, 0, false],
+  ['dns-error', 2, 'DNS_ERROR', 1, 0, false],
+  ['dns-mismatch', 2, 'DNS_MISMATCH', 1, 0, false],
+  ['dns-multiple', 2, 'DNS_MISMATCH', 1, 0, false],
+  ['connected', 1, 'CONNECTED', 1, 1, false],
+  ['socket-error', 2, 'SOCKET_ERROR', 1, 1, false],
+  ['timeout-not-connecting', 2, 'TIMEOUT_NOT_CONNECTING', 1, 1, false],
+  ['early-timeout', 2, 'EARLY_TIMEOUT', 1, 1, false],
+  ['timeout', 0, 'CONNECT_TIMEOUT', 1, 1, true],
+]) assert.deepEqual(run(scenario), { code, output, lookups, connects, destroyed });
 
 const pod = fs.readFileSync(`${__dirname}/isolation-probe-pod.yaml`, 'utf8');
 for (const required of [
