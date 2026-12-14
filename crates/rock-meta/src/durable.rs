@@ -4,6 +4,8 @@ use crate::{
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
+#[cfg(not(target_arch = "wasm32"))]
+use object_store::GetResultPayload;
 use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
@@ -4139,13 +4141,19 @@ async fn collect_bounded(
     limit: usize,
     oversized: DurableError,
 ) -> Result<Bytes, DurableError> {
-    let size_hint = result
+    let range_size = result
         .range
         .end
         .checked_sub(result.range.start)
-        .and_then(|size| usize::try_from(size).ok())
-        .unwrap_or(limit)
-        .min(limit);
+        .and_then(|size| usize::try_from(size).ok());
+    #[cfg(not(target_arch = "wasm32"))]
+    if matches!(&result.payload, GetResultPayload::File(..)) {
+        if range_size.is_none_or(|size| size > limit) {
+            return Err(oversized);
+        }
+        return result.bytes().await.map_err(DurableError::Storage);
+    }
+    let size_hint = range_size.unwrap_or(limit).min(limit);
     let mut stream = result.into_stream();
     let Some(first) = stream.next().await else {
         return Ok(Bytes::new());
@@ -7239,6 +7247,52 @@ mod codec_tests {
         assert_eq!(old_bytes, owned_bytes);
         assert_eq!(old_bytes.as_ptr(), owned_bytes.as_ptr());
         assert_eq!(new.bytes_total, old.bytes_total);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn local_file_read_overlap() {
+        const SIZE: usize = 256 * 1024;
+        let directory =
+            std::env::temp_dir().join(format!("rock-meta-bounded-file-{}", std::process::id()));
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::write(directory.join("input"), vec![7; SIZE]).unwrap();
+        let store = object_store::local::LocalFileSystem::new_with_prefix(&directory).unwrap();
+        let path = Path::from("input");
+        let baseline = futures_executor::block_on(store.get(&path)).unwrap();
+        let candidate = futures_executor::block_on(store.get(&path)).unwrap();
+        assert!(matches!(&baseline.payload, GetResultPayload::File(..)));
+        let old = allocation_counter::measure(|| {
+            assert_eq!(
+                futures_executor::block_on(baseline.bytes()).unwrap().len(),
+                SIZE
+            );
+        });
+        let new = allocation_counter::measure(|| {
+            assert_eq!(
+                futures_executor::block_on(collect_bounded(
+                    candidate,
+                    SIZE,
+                    DurableError::ResourceLimit
+                ))
+                .unwrap()
+                .len(),
+                SIZE
+            );
+        });
+        eprintln!("local-file previous={old:?} bounded={new:?}");
+        assert!(new.bytes_max <= old.bytes_max);
+        let mut oversized = futures_executor::block_on(store.get(&path)).unwrap();
+        oversized.range = 0..(SIZE as u64 + 1);
+        assert!(matches!(
+            futures_executor::block_on(collect_bounded(
+                oversized,
+                SIZE,
+                DurableError::ResourceLimit
+            )),
+            Err(DurableError::ResourceLimit)
+        ));
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

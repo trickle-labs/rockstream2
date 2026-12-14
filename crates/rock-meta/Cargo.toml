@@ -8,7 +8,7 @@ publish = false
 [dependencies]
 bytes = "=1.12.2"
 futures-util = "=0.3.34"
-object_store = { version = "=0.14.2", default-features = false }
+object_store = { version = "=0.14.2", default-features = false, features = ["fs"] }
 rock-core = { path = "../rock-core" }
 sha2 = "=0.10.9"
 slatedb = { version = "=0.18.1", default-features = false }
@@ -17,6 +17,7 @@ tokio = { version = "1", features = ["rt"] }
 [dev-dependencies]
 allocation-counter = "=0.8.1"
 async-trait = "=0.1.92"
+futures-executor = "=0.3.34"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints.rust]

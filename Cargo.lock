@@ -2151,6 +2151,7 @@ dependencies = [
  "allocation-counter",
  "async-trait",
  "bytes",
+ "futures-executor",
  "futures-util",
  "object_store",
  "rock-core",
