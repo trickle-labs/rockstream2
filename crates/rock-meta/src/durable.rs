@@ -2,7 +2,8 @@ use crate::{
     Admission, ClientGeneration, ClientId, Error as AdmissionError, Outcome, PayloadDigest,
     PrepareResult, PrimaryKey, Rejection, RequestId, Sequence, Transaction, transaction_bytes,
 };
-use object_store::{ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
+use futures_util::StreamExt;
+use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use rock_core::{
     Epoch, Field, FieldId, LogicalType, NumericInteger, RelationId, Row, Schema, Value,
     decimal::{Decimal, DecimalType},
@@ -2712,11 +2713,7 @@ impl DurableAdmission {
         if usize::try_from(result.meta.size).map_or(true, |size| size > limit) {
             return Err(DurableError::ResourceLimit);
         }
-        let bytes = result.bytes().await.map_err(DurableError::Storage)?;
-        if bytes.len() > limit {
-            return Err(DurableError::ResourceLimit);
-        }
-        Ok(bytes.to_vec())
+        collect_bounded(result, limit, DurableError::ResourceLimit).await
     }
 
     async fn refresh(&mut self) -> Result<(), DurableError> {
@@ -2760,7 +2757,10 @@ impl DurableAdmission {
         if root_version.e_tag.is_none() && root_version.version.is_none() {
             return Err(LoadError::Invalid(DurableError::Corrupt));
         }
-        let root_bytes = root_result.bytes().await.map_err(LoadError::Storage)?;
+        let root_bytes =
+            collect_bounded(root_result, root_limit(limits), DurableError::ResourceLimit)
+                .await
+                .map_err(load_error)?;
         let root = decode_root(&root_bytes, root_limit(limits)).map_err(LoadError::Invalid)?;
         if root.scope != expected_scope {
             return Err(LoadError::Invalid(DurableError::WrongScope));
@@ -2778,7 +2778,13 @@ impl DurableAdmission {
         {
             return Err(LoadError::Invalid(DurableError::ResourceLimit));
         }
-        let manifest_bytes = manifest_result.bytes().await.map_err(LoadError::Storage)?;
+        let manifest_bytes = collect_bounded(
+            manifest_result,
+            limits.max_manifest_bytes,
+            DurableError::ResourceLimit,
+        )
+        .await
+        .map_err(load_error)?;
         if checksum(&manifest_bytes).map_err(LoadError::Invalid)? != root.manifest_digest {
             return Err(LoadError::Invalid(DurableError::Corrupt));
         }
@@ -2843,7 +2849,8 @@ impl DurableAdmission {
         if root_result.meta.e_tag.is_none() && root_result.meta.version.is_none() {
             return Err(DurableError::Corrupt);
         }
-        let root_bytes = root_result.bytes().await.map_err(DurableError::Storage)?;
+        let root_bytes =
+            collect_bounded(root_result, root_limit(limits), DurableError::ResourceLimit).await?;
         let root = decode_root(&root_bytes, root_limit(limits))?;
         if root.scope != expected_scope {
             return Err(DurableError::WrongScope);
@@ -2856,7 +2863,12 @@ impl DurableAdmission {
         if usize::try_from(result.meta.size).map_or(true, |size| size > limits.max_manifest_bytes) {
             return Err(DurableError::ResourceLimit);
         }
-        let bytes = result.bytes().await.map_err(DurableError::Storage)?;
+        let bytes = collect_bounded(
+            result,
+            limits.max_manifest_bytes,
+            DurableError::ResourceLimit,
+        )
+        .await?;
         if checksum(&bytes)? != root.manifest_digest {
             return Err(DurableError::Corrupt);
         }
@@ -4110,6 +4122,56 @@ enum LoadError {
     Invalid(DurableError),
 }
 
+fn load_error(error: DurableError) -> LoadError {
+    match error {
+        DurableError::Storage(error) => LoadError::Storage(error),
+        error => LoadError::Invalid(error),
+    }
+}
+
+async fn collect_bounded(
+    result: GetResult,
+    limit: usize,
+    oversized: DurableError,
+) -> Result<Vec<u8>, DurableError> {
+    let mut stream = result.into_stream();
+    let mut bytes = Vec::new();
+    let mut chunks = 0usize;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(DurableError::Storage)?;
+        chunks = chunks.checked_add(1).ok_or(DurableError::ResourceLimit)?;
+        // Permit one chunk per admitted byte plus an empty framing chunk.
+        if chunks > limit.saturating_add(1) {
+            return Err(DurableError::ResourceLimit);
+        }
+        let Some(next) = bytes.len().checked_add(chunk.len()) else {
+            return Err(oversized);
+        };
+        if next > limit {
+            return Err(oversized);
+        }
+        if next > bytes.capacity() {
+            reserve_read_bytes(&mut bytes, next, limit)?;
+        }
+        bytes.extend_from_slice(&chunk);
+        if chunks.is_multiple_of(64) {
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(bytes)
+}
+
+fn reserve_read_bytes(bytes: &mut Vec<u8>, next: usize, limit: usize) -> Result<(), DurableError> {
+    let target = bytes.capacity().saturating_mul(2).max(next).min(limit);
+    bytes
+        .try_reserve_exact(target - bytes.len())
+        .map_err(|_| DurableError::ResourceLimit)?;
+    if bytes.capacity() > limit {
+        return Err(DurableError::ResourceLimit);
+    }
+    Ok(())
+}
+
 enum CommitError {
     Conflict,
     Unknown,
@@ -4141,7 +4203,7 @@ async fn read_segment_reference(
     if usize::try_from(result.meta.size).ok() != Some(reference.size) {
         return Err(DurableError::Corrupt);
     }
-    let bytes = result.bytes().await.map_err(DurableError::Storage)?;
+    let bytes = collect_bounded(result, reference.size, DurableError::Corrupt).await?;
     if bytes.len() != reference.size || checksum(&bytes)? != reference.checksum {
         return Err(DurableError::Corrupt);
     }
@@ -6987,7 +7049,329 @@ fn copy_bounded(bytes: &[u8]) -> Result<Vec<u8>, DurableError> {
 #[cfg(test)]
 mod codec_tests {
     use super::*;
+    use futures_util::stream;
+    use object_store::GetResultPayload;
     use slatedb::WriteBatch;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[derive(Debug)]
+    struct LyingStore {
+        inner: object_store::memory::InMemory,
+        emitted: usize,
+    }
+    impl std::fmt::Display for LyingStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("lying-store")
+        }
+    }
+    #[async_trait::async_trait]
+    impl ObjectStore for LyingStore {
+        async fn put_opts(
+            &self,
+            path: &Path,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(path, payload, opts).await
+        }
+        async fn put_multipart_opts(
+            &self,
+            path: &Path,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(path, opts).await
+        }
+        async fn get_opts(
+            &self,
+            path: &Path,
+            opts: object_store::GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let mut result = self.inner.get_opts(path, opts).await?;
+            result.payload = GetResultPayload::Stream(
+                stream::iter(vec![Ok(vec![1; self.emitted].into())]).boxed(),
+            );
+            Ok(result)
+        }
+        fn delete_stream(
+            &self,
+            paths: futures_util::stream::BoxStream<'static, object_store::Result<Path>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<Path>> {
+            self.inner.delete_stream(paths)
+        }
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Path>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+        async fn copy_opts(
+            &self,
+            from: &Path,
+            to: &Path,
+            opts: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, opts).await
+        }
+    }
+
+    #[tokio::test]
+    async fn lying_object_size_is_bounded_at_root_and_segment() {
+        let path = Path::from("bounded-fake");
+        let fake = LyingStore {
+            inner: object_store::memory::InMemory::new(),
+            emitted: 4097,
+        };
+        fake.inner.put(&path, vec![1].into()).await.unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(fake);
+        assert!(matches!(
+            DurableAdmission::load_manifest_only(&store, &path, scope(), durable_limits()).await,
+            Err(DurableError::ResourceLimit)
+        ));
+        assert!(matches!(
+            DurableAdmission::load(&store, &path, scope(), durable_limits()).await,
+            Err(LoadError::Invalid(DurableError::ResourceLimit))
+        ));
+        let reference = SegmentRef {
+            path: path.to_string(),
+            size: 1,
+            attempt_revision: 0,
+            position: Epoch(0),
+            identity: InputIdentity {
+                client: ClientId(1),
+                generation: ClientGeneration(1),
+                sequence: Sequence(1),
+            },
+            digest: PayloadDigest([0; 32]),
+            checksum: [0; 32],
+        };
+        assert!(matches!(
+            read_segment_reference(
+                &store,
+                &path,
+                scope(),
+                fence(),
+                durable_limits(),
+                0,
+                &reference
+            )
+            .await,
+            Err(DurableError::Corrupt)
+        ));
+    }
+
+    #[test]
+    fn bounded_single_chunk_copy_cost() {
+        const SIZE: usize = 256 * 1024;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("single-chunk-copy");
+        runtime
+            .block_on(store.put(&path, vec![7; SIZE].into()))
+            .unwrap();
+        let baseline = runtime.block_on(store.get(&path)).unwrap();
+        let candidate = runtime.block_on(store.get(&path)).unwrap();
+        let mut old_bytes = None;
+        let old = allocation_counter::measure(|| {
+            old_bytes = Some(runtime.block_on(baseline.bytes()).unwrap())
+        });
+        let mut owned_bytes = None;
+        let new = allocation_counter::measure(|| {
+            owned_bytes = Some(
+                runtime
+                    .block_on(collect_bounded(
+                        candidate,
+                        SIZE,
+                        DurableError::ResourceLimit,
+                    ))
+                    .unwrap(),
+            )
+        });
+        eprintln!("single-chunk previous={old:?} bounded={new:?}");
+        assert_eq!(old_bytes.unwrap().as_ref(), owned_bytes.unwrap());
+        assert!(new.bytes_total >= SIZE as u64);
+        assert!(new.bytes_total >= old.bytes_total + SIZE as u64);
+    }
+
+    #[tokio::test]
+    async fn streamed_reads_bound_backing_and_release_on_cancellation() {
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("bounded-read");
+        store.put(&path, vec![1].into()).await.unwrap();
+
+        let mut result = store.get(&path).await.unwrap();
+        result.payload = GetResultPayload::Stream(
+            stream::iter(vec![Ok(vec![1, 2].into()), Ok(vec![3, 4].into())]).boxed(),
+        );
+        assert_eq!(
+            collect_bounded(result, 4, DurableError::ResourceLimit)
+                .await
+                .unwrap(),
+            vec![1, 2, 3, 4]
+        );
+
+        let observed = Arc::new(AtomicUsize::new(0));
+        let count = observed.clone();
+        let mut result = store.get(&path).await.unwrap();
+        result.payload = GetResultPayload::Stream(
+            stream::iter(vec![
+                Ok(vec![0; 3].into()),
+                Ok(vec![0; 2].into()),
+                Ok(vec![0; 1].into()),
+            ])
+            .inspect(move |_| {
+                count.fetch_add(1, Ordering::SeqCst);
+            })
+            .boxed(),
+        );
+        assert!(matches!(
+            collect_bounded(result, 4, DurableError::ResourceLimit).await,
+            Err(DurableError::ResourceLimit)
+        ));
+        assert_eq!(observed.load(Ordering::SeqCst), 2);
+
+        let mut result = store.get(&path).await.unwrap();
+        result.payload =
+            GetResultPayload::Stream(stream::iter(vec![Ok(vec![0; 5].into())]).boxed());
+        assert!(matches!(
+            collect_bounded(result, 4, DurableError::Corrupt).await,
+            Err(DurableError::Corrupt)
+        ));
+        assert!(matches!(
+            reserve_read_bytes(&mut Vec::new(), usize::MAX, usize::MAX),
+            Err(DurableError::ResourceLimit)
+        ));
+
+        let mut result = store.get(&path).await.unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        result.payload = GetResultPayload::Stream(
+            stream::repeat_with(|| Ok(bytes::Bytes::new()))
+                .inspect(move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                })
+                .boxed(),
+        );
+        assert!(matches!(
+            collect_bounded(result, 4, DurableError::ResourceLimit).await,
+            Err(DurableError::ResourceLimit)
+        ));
+        assert_eq!(count.load(Ordering::SeqCst), 6);
+
+        let mut result = store.get(&path).await.unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        result.payload = GetResultPayload::Stream(
+            stream::repeat_with(|| Ok(bytes::Bytes::new()))
+                .inspect(move |_| {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                })
+                .boxed(),
+        );
+        let mut read = Box::pin(collect_bounded(result, 128, DurableError::ResourceLimit));
+        assert!(futures_util::poll!(read.as_mut()).is_pending());
+        assert_eq!(count.load(Ordering::SeqCst), 64);
+        drop(read);
+
+        let mut result = store.get(&path).await.unwrap();
+        result.payload = GetResultPayload::Stream(
+            stream::iter(vec![
+                Ok(vec![1].into()),
+                Err(object_store::Error::Generic {
+                    store: "test",
+                    source: Box::new(std::io::Error::other("fault")),
+                }),
+            ])
+            .boxed(),
+        );
+        assert!(matches!(
+            collect_bounded(result, 4, DurableError::ResourceLimit).await,
+            Err(DurableError::Storage(_))
+        ));
+
+        let mut result = store.get(&path).await.unwrap();
+        result.payload =
+            GetResultPayload::Stream(stream::iter(vec![Ok(vec![0; 5].into())]).boxed());
+        assert!(matches!(
+            collect_bounded(result, 4, DurableError::ResourceLimit).await,
+            Err(DurableError::ResourceLimit)
+        ));
+
+        struct Backing {
+            bytes: Vec<u8>,
+            dropped: Arc<AtomicBool>,
+        }
+        impl AsRef<[u8]> for Backing {
+            fn as_ref(&self) -> &[u8] {
+                &self.bytes
+            }
+        }
+        impl Drop for Backing {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+        let backing_dropped = Arc::new(AtomicBool::new(false));
+        let owner = bytes::Bytes::from_owner(Backing {
+            bytes: vec![7; 1024],
+            dropped: backing_dropped.clone(),
+        });
+        let alias = owner.slice(..4);
+        drop(owner);
+        let mut result = store.get(&path).await.unwrap();
+        result.payload = GetResultPayload::Stream(stream::iter(vec![Ok(alias.clone())]).boxed());
+        let returned = collect_bounded(result, 4, DurableError::ResourceLimit)
+            .await
+            .unwrap();
+        assert!(returned.capacity() <= 4);
+        assert!(!backing_dropped.load(Ordering::SeqCst));
+        drop(alias);
+        assert!(backing_dropped.load(Ordering::SeqCst));
+        assert_eq!(returned, vec![7; 4]);
+
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let released = Arc::new(AtomicBool::new(false));
+        let template = store.get(&path).await.unwrap();
+        let allocation = allocation_counter::measure(|| {
+            let guard = DropFlag(released.clone());
+            let result = GetResult {
+                payload: GetResultPayload::Stream(
+                    stream::iter(vec![Ok(vec![1, 2].into())])
+                        .chain(stream::pending())
+                        .map(move |value| {
+                            let _ = &guard;
+                            value
+                        })
+                        .boxed(),
+                ),
+                meta: template.meta.clone(),
+                range: 0..1,
+                attributes: Default::default(),
+                extensions: Default::default(),
+            };
+            let mut read = Box::pin(collect_bounded(result, 4, DurableError::ResourceLimit));
+            let waker = futures_util::task::noop_waker();
+            let mut context = std::task::Context::from_waker(&waker);
+            assert!(std::future::Future::poll(read.as_mut(), &mut context).is_pending());
+            drop(read);
+        });
+        assert!(allocation.bytes_total >= 2);
+        assert_eq!(allocation.bytes_current, 0);
+        assert!(released.load(Ordering::SeqCst));
+    }
 
     fn schema() -> RelationSchema {
         RelationSchema {
