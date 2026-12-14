@@ -239,6 +239,8 @@ These are proposed [P2.10](implementation-plan.md#zero-cost-branching) tests. No
 
 Reverse the roles so the child also exercises the simultaneous join cross-term. Check duplicate primary-key rejection, inherited preimages, retry after failure and independent use of the same client sequence. Include a wrong-parent control even when numeric uppers coincide.
 
+**Optional state sufficiency control.** In a second copy of epoch 0, swap the amounts of orders 101 and 102. At cut 1 both histories agree on every regional result and even on each customer's order count and sum. In each child, move customer 1 to South and delete order 101 by key in one transaction. Only South remains, with two orders worth 2700 cents in the original history and 1700 in the swapped history. The inherited order image distinguishes the two. A parent deletion of 101 accepted after the fork cut but still unpublished must not invalidate the child's deletion.
+
 | Stage | Required observations and negative controls |
 | --- | --- |
 | B0 | Model fork versus compaction, retirement, drop, stale owner and ambiguous CAS. Show successful fork, divergence and cleanup. Check that reachable dependencies cannot retire and retired dependencies cannot become reachable. Remove each guard in turn and require counterexamples. Record bounds, assumptions and remaining proof obligations under [§4](#4-protocol-models-and-invariants). |
