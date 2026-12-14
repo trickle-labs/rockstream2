@@ -150,7 +150,7 @@ For a typed COUNT over an admitted join, including the bounded left-root UNION-r
 
 Semi joins retain left multiplicity when right support is positive. Anti joins retain it when support is zero. `NOT IN` is not a synonym for an anti equi-join: NULL on the right can make the result UNKNOWN. Decorrelation therefore carries null-aware existence state rather than applying a blanket rewrite. Nonlinear threshold decisions wait for complete input changes at the relevant epoch.
 
-A candidate for reuse is the comparison of exact support before and after the complete change. When a deletion and insertion leave support positive, the row never becomes absent at a visible cut. DISTINCT tests row presence, semi/anti and outer joins test match presence, and grouped aggregates test group presence separately from non-NULL argument counts. Each operator still owns its multiplicities, payload changes, NULL rules and fanout.
+A candidate for reuse is the comparison of exact support before and after the complete change. For example, replacing the last match for a retained left row with another match in one epoch must never emit a spurious NULL-extended row. DISTINCT tests row presence, semi/anti and outer joins test match presence, and grouped aggregates test group presence separately from non-NULL argument counts. Each operator still owns its multiplicities, payload changes, NULL rules and fanout.
 
 ### Aggregation and ordered state
 
