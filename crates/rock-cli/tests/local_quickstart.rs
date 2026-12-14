@@ -816,33 +816,127 @@ async fn chart_w1g_winner(client: &tokio_postgres::Client, tokens: &FsPath) {
 }
 
 #[cfg(unix)]
+fn run_chart_driver(data: &LocalData, address: &str, phase: &str, isolated: &str) -> String {
+    let port = address
+        .strip_prefix("127.0.0.1:")
+        .expect("loopback address");
+    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "chart_w1g_task_driver",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("ROCKSTREAM_G2_ISOLATED", isolated)
+        .env("ROCKSTREAM_G2_PORT", port)
+        .env("ROCKSTREAM_G2_PASSWORD_FILE", data.0.join("local-password"))
+        .env("ROCKSTREAM_G2_TOKENS_FILE", data.0.join("chart-tokens"))
+        .env("ROCKSTREAM_G2_PHASE", phase)
+        .env("RUST_BACKTRACE", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start chart driver subprocess");
+    let deadline = std::time::Instant::now() + Duration::from_secs(125);
+    loop {
+        if child.try_wait().expect("inspect chart driver").is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("terminate chart driver");
+            child.wait().expect("reap chart driver");
+            panic!("chart driver subprocess exceeded its timeout");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("collect chart driver output");
+    assert_eq!(
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "driver exit status disagrees with test result"
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.contains(PASSWORD), "driver exposed the password");
+    output
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn chart_w1g_driver_checks_nonempty_recovery_and_continuation() {
-    tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(Duration::from_secs(420), async {
         let data = LocalData::new();
         let tokens = data.0.join("chart-tokens");
         let mut server = RunningServer::start(&data);
-        let (client, connection) = connect(&server.address().await).await;
-        chart_w1g_write(&client, &tokens).await;
+        let address = server.address().await;
+        let output = run_chart_driver(&data, &address, "write", "0");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "missing opt-in must fail"
+        );
+        assert!(output.contains("assertion `left == right` failed"));
+        assert!(!tokens.exists());
+        let output = run_chart_driver(&data, &address, "invalid", "1");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "invalid phase must fail"
+        );
+        assert!(output.contains("phase == \"write\""));
+        assert!(!tokens.exists());
+        fs::write(data.0.join("local-password"), b"incorrect-task-password").unwrap();
+        let output = run_chart_driver(&data, &address, "write", "1");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "incorrect password must fail"
+        );
+        assert!(output.contains("connect to task deployment"));
+        assert!(!output.contains("incorrect-task-password"));
+        assert!(!tokens.exists());
+        fs::write(data.0.join("local-password"), PASSWORD).unwrap();
+        let write_output = run_chart_driver(&data, &address, "write", "1");
+        assert!(
+            write_output.contains("1 passed; 0 failed"),
+            "write phase failed"
+        );
         let saved = fs::read_to_string(&tokens).unwrap();
         assert!(saved.lines().all(|token| token.len() == 314));
         assert!(
             rock_runtime::WriteToken::from_hex("00000000-0000-0000-0000-000000000000").is_err()
         );
-        drop(client);
-        connection.abort();
+        let output = run_chart_driver(&data, &address, "write", "1");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "existing tokens must fail"
+        );
+        assert!(output.contains("create new task token file"));
+        assert_eq!(fs::read_to_string(&tokens).unwrap(), saved);
+        for token in saved.lines() {
+            assert!(!write_output.contains(token));
+            assert!(!output.contains(token));
+        }
         server.stop().await;
         let mut server = RunningServer::start(&data);
-        let (client, connection) = connect(&server.address().await).await;
-        chart_w1g_recover(&client, &tokens).await;
-        drop(client);
-        connection.abort();
+        let output = run_chart_driver(&data, &server.address().await, "recover", "1");
+        assert!(
+            output.contains("1 passed; 0 failed"),
+            "recover phase failed"
+        );
+        let saved = fs::read_to_string(&tokens).unwrap();
+        for token in saved.lines() {
+            assert!(!output.contains(token));
+        }
         server.stop().await;
         let mut server = RunningServer::start(&data);
-        let (client, connection) = connect(&server.address().await).await;
-        chart_w1g_winner(&client, &tokens).await;
-        drop(client);
-        connection.abort();
+        let output = run_chart_driver(&data, &server.address().await, "winner", "1");
+        assert!(output.contains("1 passed; 0 failed"), "winner phase failed");
+        for token in saved.lines() {
+            assert!(!output.contains(token));
+        }
         server.stop().await;
     })
     .await
