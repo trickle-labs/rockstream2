@@ -370,7 +370,7 @@ These FR-29 proposals extend the [branch lifecycle](../adr/0022-zero-cost-branch
 
 ## 6. G3a: real-world single-node SQL and live connectors
 
-**G3a entry:** Install the G2 image and minimal Helm chart on a named conformant Kubernetes test configuration and run the single-owner restart/recovery lifecycle smoke. Use standard Kubernetes APIs and a configurable qualified object-store endpoint. Direct-process or container evidence does not establish the chart or Kubernetes lifecycle behavior; retain actual Kubernetes results and failures separately.
+**G3a entry:** Install the G2 image and minimal Helm chart on a named conformant Kubernetes test configuration and run the single-owner restart/recovery lifecycle smoke. Check recovery after losing all local state, competing activation, fencing and confirmed predecessor termination before replacement serving/GC; fail closed if termination is uncertain. Use standard Kubernetes APIs and a configurable qualified object-store endpoint. Direct-process or container evidence does not establish the chart or Kubernetes lifecycle behavior; retain actual Kubernetes results and failures separately.
 
 Deliver an immediately useful single-node streaming database for application read models and PostgreSQL CDC pipelines. The first profile uses direct writes and PostgreSQL CDC; qualify Kafka source and outbox capabilities independently when a selected workload needs them. Retain their existing work IDs and full guarantees, without making unused connectors a release prerequisite.
 

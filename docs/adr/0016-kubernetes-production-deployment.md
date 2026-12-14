@@ -21,7 +21,7 @@ Rockstream 2 currently specifies a portable single binary, qualified object-back
 | --- | --- |
 | G0/G1 | Existing local probes and pure tests remain unchanged. No cluster required to start or complete semantic implementation. |
 | G2 | Standalone quickstart, pinned OCI image and minimal Helm chart. Qualify the actual object backend, storage layout, database correctness, recovery and resource contracts under existing G2 criteria using direct processes or containers where appropriate. |
-| G3a | At entry, install the chart and run the single-owner restart/recovery smoke on a named conformant Kubernetes test configuration before extending the installation for the supported SQL, lifecycle and connector preview; no separate launcher. |
+| G3a | At entry, install the chart and run the single-owner restart/recovery smoke on a named conformant Kubernetes test configuration before extending the installation for the supported SQL, lifecycle and connector preview; check recovery after losing local state, competing activation, fencing and confirmed predecessor termination before replacement serving/GC. Fail closed if termination is uncertain. No separate launcher. |
 | G4 | Extend the chart for distributed roles and controlled scaling/drain only with qualified distributed semantics. |
 | G6-S / G6-D | Run applicable P6.1–P6.6 on the actual Kubernetes profile, including chart install, upgrades/rollback, graceful and abrupt pod/node loss, resource exhaustion, backup/restore, competing starts, uncertain predecessor termination, readiness, eligible suspension and activation failures, 72-hour soak and two-partner economics. Include platform costs and exact versions/configuration. |
 
