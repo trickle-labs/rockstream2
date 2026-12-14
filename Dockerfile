@@ -8,7 +8,12 @@ RUN cargo build --locked --release --package rock-cli --bin rockstream
 
 FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 
-RUN mkdir -p /var/lib/rockstream && chown 10001:10001 /var/lib/rockstream
+# The pinned Rust build image supplies the CA bundle used by reqwest/rustls.
+# Keep it in the slim runtime image so Azure client construction and HTTPS work.
+COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
+RUN test -s /etc/ssl/certs/ca-certificates.crt \
+    && mkdir -p /var/lib/rockstream \
+    && chown 10001:10001 /var/lib/rockstream
 COPY --from=build --chown=10001:10001 /src/target/release/rockstream /usr/local/bin/rockstream
 
 USER 10001:10001
