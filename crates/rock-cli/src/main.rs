@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use fs4::fs_std::FileExt;
 use futures_util::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
@@ -985,13 +984,14 @@ fn acquire_local_owner_lock(data_dir: &FsPath) -> Result<File, std::io::Error> {
         .read(true)
         .write(true)
         .open(data_dir.join("owner.lock"))?;
-    if !lock.try_lock_exclusive()? {
-        return Err(std::io::Error::new(
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
             "another local owner already holds this data directory",
-        ));
+        )),
+        Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
-    Ok(lock)
 }
 
 #[derive(Debug)]
