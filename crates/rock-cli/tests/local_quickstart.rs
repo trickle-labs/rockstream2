@@ -1412,8 +1412,38 @@ async fn local_query_grant_is_durable_and_removed_when_bootstrap_policy_changes(
 #[tokio::test]
 async fn local_w1g_recovers_accepted_input_after_sigkill_before_publication()
 -> Result<(), Box<dyn Error>> {
+    w1g_recovers_accepted_input_after_sigkill_before_publication(None).await
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+#[tokio::test]
+#[ignore = "requires an explicitly prepared disposable local Silo bucket"]
+async fn silo_w1g_recovers_accepted_input_after_sigkill_before_publication()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        std::env::var("ROCKSTREAM_SILO_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let port = std::env::var("ROCKSTREAM_SILO_PORT")?;
+    let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET")?;
+    let trap = std::net::TcpListener::bind("127.0.0.1:0")?;
+    trap.set_nonblocking(true)?;
+    let proxy = format!("http://{}", trap.local_addr()?);
+    w1g_recovers_accepted_input_after_sigkill_before_publication(Some((&port, &bucket, &proxy)))
+        .await?;
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[cfg(feature = "test-publication-gate")]
+async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
+    silo: Option<(&str, &str, &str)>,
+) -> Result<(), Box<dyn Error>> {
     let data = LocalData::new();
-    let mut server = RunningServer::start_with_options(&data, false, true);
+    let mut server = RunningServer::start_with_store(&data, false, true, false, silo);
     let address = server.address().await;
     let (client, connection) = connect(&address).await;
     let history = w1g_transactions();
@@ -1443,7 +1473,7 @@ async fn local_w1g_recovers_accepted_input_after_sigkill_before_publication()
     connection.abort();
     server.kill().await;
 
-    let mut restarted = RunningServer::start(&data);
+    let mut restarted = RunningServer::start_with_store(&data, false, false, false, silo);
     let restart_address = restarted.address().await;
     let (client, connection) = connect(&restart_address).await;
     let recovered = write_status(&client, 1).await;

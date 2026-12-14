@@ -64,8 +64,8 @@ def expect(actual, expected, label):
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
-def validate_cli_smoke_output(output):
-    if (b"test silo_w1g_accepts_publishes_and_recovers ... ok\n" not in output
+def validate_cli_smoke_output(output, test="silo_w1g_accepts_publishes_and_recovers"):
+    if (f"test {test} ... ok\n".encode() not in output
             or b"test result: ok. 1 passed; 0 failed;" not in output):
         raise AssertionError("CLI Silo test did not report exactly one passing test")
 
@@ -705,11 +705,25 @@ def main():
                 raise AssertionError(f"CLI Silo test exited {cli_result.returncode}; run the ignored test "
                                      "with --nocapture against a disposable Silo for diagnostics")
             validate_cli_smoke_output(cli_result.stdout)
+            crash_bucket = "g2-cli-crash"
+            created = request("PUT", base=f"http://127.0.0.1:{PORT}/{crash_bucket}")
+            expect(created[0], 200, "create isolated CLI crash bucket")
+            cli_env["ROCKSTREAM_SILO_BUCKET"] = crash_bucket
+            crash_test = "silo_w1g_recovers_accepted_input_after_sigkill_before_publication"
+            crash_result = subprocess.run(["cargo", "test", "-p", "rock-cli", "--locked", "--features",
+                                           "test-publication-gate", "--test", "local_quickstart", crash_test,
+                                           "--", "--ignored", "--exact"],
+                                          timeout=460, env=cli_env, capture_output=True)
+            if crash_result.returncode:
+                raise AssertionError(f"CLI Silo crash test exited {crash_result.returncode}; run the ignored "
+                                     "test with --nocapture against a disposable Silo for diagnostics")
+            validate_cli_smoke_output(crash_result.stdout, crash_test)
         elif len(sys.argv) > 2:
             raise ValueError("usage: silo_smoke.py [slate-probe-binary]")
         print(json.dumps({"result": "pass", "image": IMAGE,
                           "slatedb_recovery": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_w1g": "pass" if len(sys.argv) == 2 else "not run",
+                          "cli_silo_pending_crash": "pass" if len(sys.argv) == 2 else "not run",
                           "lost_response_transport": "pass",
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],

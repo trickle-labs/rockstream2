@@ -29,6 +29,13 @@ class CliEvidenceTests(unittest.TestCase):
             with self.subTest(output=output), self.assertRaises(AssertionError):
                 validate_cli_smoke_output(output)
 
+    def test_requires_the_crash_test_not_another_success(self):
+        name = "silo_w1g_recovers_accepted_input_after_sigkill_before_publication"
+        validate_cli_smoke_output(f"test {name} ... ok\ntest result: ok. 1 passed; 0 failed;".encode(), name)
+        with self.assertRaises(AssertionError):
+            validate_cli_smoke_output(b"test silo_w1g_accepts_publishes_and_recovers ... ok\n"
+                                      b"test result: ok. 1 passed; 0 failed;", name)
+
 
 class SerializedEvidenceTests(unittest.TestCase):
     def fixture(self):
