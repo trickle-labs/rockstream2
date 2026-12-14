@@ -2027,8 +2027,7 @@ impl<'plan> DurableJoinCount<'plan> {
             Some(existing) if existing == bytes => {}
             Some(_) => return Err(RuntimeError::Corrupt),
             None => {
-                let mut batch = WriteBatch::new();
-                batch.put(publication.snapshot_key.as_str(), bytes.as_slice());
+                let batch = snapshot_write_batch(publication.snapshot_key.as_str(), bytes);
                 self.views[&group_id]
                     .db
                     .write(batch)
@@ -2225,6 +2224,12 @@ fn quarantine_digest(error: &EngineError) -> [u8; 32] {
     };
     digest.update(label);
     digest.finalize().into()
+}
+
+fn snapshot_write_batch(key: &str, bytes: Vec<u8>) -> WriteBatch {
+    let mut batch = WriteBatch::new();
+    batch.put(key, bytes.as_slice());
+    batch
 }
 
 fn stage_group_record(
