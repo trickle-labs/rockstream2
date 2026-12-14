@@ -54,6 +54,10 @@ Reactive application workloads are a variant of the transactional application pr
 
 **P1: lower total cost at a declared freshness SLO, shared-state efficiency, independent serving, usable SQL, observability, and safe lifecycle changes.** Improvements must be measured against the pinned original engine on supported common workloads. Measure useful correct incremental computation and full lifecycle cost under equivalent service guarantees, independent of which storage engine, execution library or physical representation provides it. A technology is a means to these outcomes, not a product requirement in itself; use complementary mechanisms where a named workload demonstrates a material benefit.
 
+### Adjacent application capabilities (P1)
+
+The [adjacent integrity and serving extensions](implementation-plan.md#adjacent-integrity-and-serving-extensions) develop the existing application read-model workload: independently selected row CHECK and conflict writes (P2.13), same-domain referential integrity (P2.14), richer P2.11 access paths, P3.4 keyed result encoding, and proven facts in P3.7/P3.8. Existing schema nullability and primary-key admission remain baseline obligations. Prefer composite equality and small accepted-head operations before broader ordered access or workload-specific index representations; select foreign keys for a demonstrated direct-write need. These are Planned extensions, not additions to MS-020, proposed MS-100, G2/G3a or unselected G6 exit criteria. Preserve the distinction between authoritative integrity, optional serving coverage and operator recovery; an index or a declaration alone supplies no semantic proof.
+
 ### Long-term storage objective (P1)
 
 Rockstream pursues a technology-independent IVM storage architecture in which operating cost and resource consumption track useful incremental work, touched state and declared service obligations, rather than unnecessarily scaling with total stored state or the number of registered logical views. Optimize the following dimensions together, subject to P0:
@@ -64,6 +68,14 @@ Rockstream pursues a technology-independent IVM storage architecture in which op
 - **Lifetime operation:** account for metadata growth, cache churn and concurrent activations, backfill, retention, migration, rollback and recovery in addition to warm throughput and storage/request charges.
 
 Use comparable named workloads and existing qualification evidence to judge the combined outcome, distinguishing inherent query/output work from avoidable storage work. This is an enduring product objective, not a promise of constant work, zero total dormant cost or a universal cold-start latency; numerical targets and selected mechanisms remain scoped to measured workload profiles. See [ADR 0004](../adr/0004-arrangement-storage.md#storage-evolution).
+
+### Secondary indexes (P1)
+
+Provide independently qualified secondary indexes on maintained relations after G2, initially non-unique equality lookup. Make selective reads follow matching keys rather than unrelated rows; reuse compatible arrangements where justified. Preserve exact bags, protected cuts, bounded maintenance/recovery and retirement. [P2.11](implementation-plan.md#secondary-indexes) stages selective serving and independently qualified extensions.
+
+### Unique constraints (P1)
+
+Provide explicit secondary uniqueness for direct-write tables at the accepted-input head and independently qualified opt-in derived keys at declared published cuts. Data integrity is valuable independently of optimizer savings. Use only enforced, appropriately certified or proven facts for correctness-sensitive rewrites, within their actual cut and state coverage. [P2.12](implementation-plan.md#unique-constraints) stages integrity, lifecycle and optimization independently of secondary indexing and the existing base gates.
 
 ### Zero-cost branching (P1)
 
