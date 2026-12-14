@@ -525,3 +525,54 @@ async fn w1g_fused_and_separate_count_sum_views_match_oracle_at_every_cut() {
         );
     }
 }
+
+#[tokio::test]
+async fn durable_join_rejects_union_roles_before_registration() {
+    use object_store::ObjectStoreExt;
+    let schemas = schemas();
+    let plan = bind(
+        "SELECT u.region, COUNT(*) FROM (SELECT customer_id, region FROM customers
+         UNION ALL SELECT customer_id, region FROM customers) u
+         JOIN orders o ON u.customer_id = o.customer_id GROUP BY u.region",
+        &schemas,
+    );
+    let (durable, limits) = durable_limits();
+    let mut engine = rock_engine::JoinCountEngine::new(&plan, limits.engine).unwrap();
+    assert_eq!(engine.sources(), (CUSTOMER, ORDERS));
+    let input = replay(&schemas, "0,customer,1,1,North,\n0,order,1,101,1,1000")
+        .remove(0)
+        .input;
+    let customers = vec![(input.changes[0].after.clone().unwrap(), 1)];
+    let orders = vec![(input.changes[1].after.clone().unwrap(), 1)];
+    let delta = engine
+        .apply_sources(Epoch(0), &[(CUSTOMER, &customers), (ORDERS, &orders)])
+        .unwrap();
+    assert_eq!(delta.len(), 1);
+    assert_eq!(delta[0].1, 1);
+    assert_eq!(
+        delta[0].0.values(),
+        &[Value::Text("North".into()), Value::BigInt(2)]
+    );
+
+    let store = Arc::new(InMemory::new());
+    let root = ObjectPath::from("metadata/root");
+    let opened = DurableJoinCount::open(
+        store.clone(),
+        root.clone(),
+        scope(),
+        fence(),
+        durable,
+        limits,
+        schemas,
+        &plan,
+    )
+    .await;
+    assert!(matches!(
+        opened,
+        Err(rock_runtime::RuntimeError::IncompatiblePlan)
+    ));
+    assert!(matches!(
+        store.head(&root).await,
+        Err(object_store::Error::NotFound { .. })
+    ));
+}
