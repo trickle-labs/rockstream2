@@ -757,6 +757,93 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
 }
 
 #[tokio::test]
+async fn local_connection_limit_releases_after_disconnect_and_canceled_waiter()
+-> Result<(), Box<dyn Error>> {
+    let data = LocalData::new();
+    let mut server = RunningServer::start(&data);
+    let address = server.address().await;
+    let mut connections = Vec::new();
+    for _ in 0..4 {
+        connections.push(connect(&address).await);
+    }
+    let port = address.strip_prefix("127.0.0.1:").unwrap();
+    let params = format!(
+        "host=127.0.0.1 port={port} user=rockstream_local password={PASSWORD} dbname=rockstream sslmode=disable"
+    );
+    let config: tokio_postgres::Config = params.parse()?;
+    let socket = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(&address),
+    )
+    .await??;
+    let mut waiting = Box::pin(config.connect_raw(socket, NoTls));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), waiting.as_mut())
+            .await
+            .is_err()
+    );
+    let (client, connection) = connections.pop().unwrap();
+    drop(client);
+    connection.abort();
+    let (client, connection) = tokio::time::timeout(Duration::from_secs(10), waiting).await??;
+    connections.push((
+        client,
+        tokio::spawn(async move {
+            let _ = connection.await;
+        }),
+    ));
+
+    let socket = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(&address),
+    )
+    .await??;
+    let mut canceled = Box::pin(config.connect_raw(socket, NoTls));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(250), canceled.as_mut())
+            .await
+            .is_err()
+    );
+    drop(canceled);
+    let (client, connection) = connections.pop().unwrap();
+    drop(client);
+    connection.abort();
+    let (client, connection) =
+        tokio::time::timeout(Duration::from_secs(10), connect(&address)).await?;
+
+    let mut customers = BTreeMap::new();
+    let mut orders = BTreeMap::new();
+    let accepted = apply_w1g_epoch(
+        &client,
+        1,
+        &w1g_transactions()[0],
+        &mut customers,
+        &mut orders,
+    )
+    .await;
+    let expected = expected_w1g_cut(1);
+    assert_eq!(oracle_rows(&customers, &orders), expected);
+    wait_and_read(&client, &accepted, &expected).await;
+    drop(client);
+    connection.abort();
+    for (client, connection) in connections {
+        drop(client);
+        connection.abort();
+    }
+    server.stop().await;
+
+    let mut restarted = RunningServer::start(&data);
+    let address = restarted.address().await;
+    let (client, connection) = connect(&address).await;
+    assert_eq!(write_status(&client, 1).await, accepted);
+    wait_and_read(&client, &accepted, &expected).await;
+    drop(client);
+    connection.abort();
+    restarted.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_transaction_limit_rejects_without_acceptance_retries_and_recovers()
 -> Result<(), Box<dyn Error>> {
     let data = LocalData::new();
