@@ -1844,6 +1844,96 @@ fn shared_batches_reduce_accept_staging_overlap() {
 }
 
 #[tokio::test]
+async fn opposite_source_orientations_publish_and_recover() {
+    let (forward, schemas) = plans();
+    let reverse = bind_join(
+        "SELECT c.region, COUNT(*) AS order_count, SUM(o.amount) AS revenue FROM orders o JOIN customers c ON o.customer_id = c.customer_id GROUP BY c.region;",
+        &[
+            Relation { id: CUSTOMERS, name: "customers", schema: &schemas[0].image },
+            Relation { id: ORDERS, name: "orders", schema: &schemas[1].image },
+        ],
+    ).unwrap();
+    let (durable_limits, limits) = runtime_limits();
+    let mut views = quarantine_views(&forward, limits.engine, limits.engine);
+    views[1].plan = &reverse;
+    let root = new_dir("opposite-source-orientations");
+    let store = local_store(&root);
+    let path = object_store::path::Path::from("metadata/root");
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        runtime.views[&BAD_QUARANTINE_GROUP]
+            .views
+            .values()
+            .next()
+            .unwrap()
+            .sources,
+        (CUSTOMERS, ORDERS)
+    );
+    assert_eq!(
+        runtime.views[&PublicationGroupId(scope().stream)]
+            .views
+            .values()
+            .next()
+            .unwrap()
+            .sources,
+        (ORDERS, CUSTOMERS)
+    );
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cuts = fixture(fence(1), &schemas);
+    for cut in &cuts[..2] {
+        let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+            panic!("valid input rejected")
+        };
+        for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+            let publication = runtime
+                .wait_for_group_publication(group, token)
+                .await
+                .unwrap();
+            assert_eq!(
+                observed(&publication.read().await.unwrap()),
+                expected(&cut.customers, &cut.orders)
+            );
+        }
+    }
+    drop(runtime);
+    let recovered = DurableJoinCount::open_views(
+        store,
+        path,
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let publication = recovered.pin_group_cut(group, Epoch(2)).unwrap();
+        assert_eq!(
+            observed(&publication.read().await.unwrap()),
+            expected(&cuts[1].customers, &cuts[1].orders)
+        );
+    }
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn shared_source_batch_preserves_each_groups_input_limit() {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = runtime_limits();
