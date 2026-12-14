@@ -53,7 +53,7 @@ The server listens on `127.0.0.1` only. This initial resource profile fixes Toki
 
 ### Disposable Silo integration
 
-Run `scripts/check-silo.sh` to start a disposable local Silo and exercise the actual CLI through authentication, W1-G writes, publication, exact reads, and recovery after process termination alongside the existing Silo/SlateDB probe. Docker and a cached or downloadable pinned Silo image are required. The script removes its own Silo container when it exits. The CLI test kills the process after publication; it does not establish recovery from an accepted but unpublished write.
+Run `scripts/check-silo.sh` to start a disposable local Silo and exercise the actual CLI through authentication, W1-G writes, publication, exact reads, and recovery after process termination alongside the existing Silo/SlateDB probe. Docker and a cached or downloadable pinned Silo image are required. The script removes its own Silo container when it exits. Separate CLI tests kill the process after publication and after acceptance but before publication; they do not establish competing-owner fencing or physical resource qualification.
 
 For a separately prepared local Silo, use `--backend silo --silo-port PORT --silo-bucket BUCKET`. The port selects `127.0.0.1` only; the bucket must already exist and be dedicated to this installation, because Rockstream writes a fixed metadata root. The CLI uses the local test credentials from the Silo probe. Silo evidence does not qualify an external provider, and this path does not establish physical resource containment.
 
