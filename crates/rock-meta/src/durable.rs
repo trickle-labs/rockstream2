@@ -2,6 +2,7 @@ use crate::{
     Admission, ClientGeneration, ClientId, Error as AdmissionError, Outcome, PayloadDigest,
     PrepareResult, PrimaryKey, Rejection, RequestId, Sequence, Transaction, transaction_bytes,
 };
+use bytes::Bytes;
 use futures_util::StreamExt;
 use object_store::{GetResult, ObjectStore, ObjectStoreExt, PutMode, UpdateVersion, path::Path};
 use rock_core::{
@@ -2708,7 +2709,7 @@ impl DurableAdmission {
         }
     }
 
-    async fn read_bounded(&self, path: &Path, limit: usize) -> Result<Vec<u8>, DurableError> {
+    async fn read_bounded(&self, path: &Path, limit: usize) -> Result<Bytes, DurableError> {
         let result = self.store.get(path).await.map_err(DurableError::Storage)?;
         if usize::try_from(result.meta.size).map_or(true, |size| size > limit) {
             return Err(DurableError::ResourceLimit);
@@ -2762,6 +2763,7 @@ impl DurableAdmission {
                 .await
                 .map_err(load_error)?;
         let root = decode_root(&root_bytes, root_limit(limits)).map_err(LoadError::Invalid)?;
+        drop(root_bytes);
         if root.scope != expected_scope {
             return Err(LoadError::Invalid(DurableError::WrongScope));
         }
@@ -2789,6 +2791,7 @@ impl DurableAdmission {
             return Err(LoadError::Invalid(DurableError::Corrupt));
         }
         let manifest = decode_manifest(&manifest_bytes, limits).map_err(LoadError::Invalid)?;
+        drop(manifest_bytes);
         if manifest.scope != expected_scope || manifest.revision != root.revision {
             return Err(LoadError::Invalid(DurableError::Corrupt));
         }
@@ -2852,6 +2855,7 @@ impl DurableAdmission {
         let root_bytes =
             collect_bounded(root_result, root_limit(limits), DurableError::ResourceLimit).await?;
         let root = decode_root(&root_bytes, root_limit(limits))?;
+        drop(root_bytes);
         if root.scope != expected_scope {
             return Err(DurableError::WrongScope);
         }
@@ -2873,6 +2877,7 @@ impl DurableAdmission {
             return Err(DurableError::Corrupt);
         }
         let manifest = decode_manifest(&bytes, limits)?;
+        drop(bytes);
         if manifest.scope != expected_scope || manifest.revision != root.revision {
             return Err(DurableError::Corrupt);
         }
@@ -4133,10 +4138,42 @@ async fn collect_bounded(
     result: GetResult,
     limit: usize,
     oversized: DurableError,
-) -> Result<Vec<u8>, DurableError> {
+) -> Result<Bytes, DurableError> {
+    let size_hint = result
+        .range
+        .end
+        .checked_sub(result.range.start)
+        .and_then(|size| usize::try_from(size).ok())
+        .unwrap_or(limit)
+        .min(limit);
     let mut stream = result.into_stream();
+    let Some(first) = stream.next().await else {
+        return Ok(Bytes::new());
+    };
+    let first = first.map_err(DurableError::Storage)?;
+    if first.len() > limit {
+        return Err(oversized);
+    }
+    let Some(second) = stream.next().await else {
+        return Ok(first);
+    };
+    let second = second.map_err(DurableError::Storage)?;
+    if limit == 0 {
+        return Err(DurableError::ResourceLimit);
+    }
+    let Some(initial) = first.len().checked_add(second.len()) else {
+        return Err(oversized);
+    };
+    if initial > limit {
+        return Err(oversized);
+    }
     let mut bytes = Vec::new();
-    let mut chunks = 0usize;
+    reserve_read_bytes(&mut bytes, size_hint.max(initial), limit)?;
+    bytes.extend_from_slice(&first);
+    bytes.extend_from_slice(&second);
+    drop(first);
+    drop(second);
+    let mut chunks = 2usize;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(DurableError::Storage)?;
         chunks = chunks.checked_add(1).ok_or(DurableError::ResourceLimit)?;
@@ -4158,7 +4195,7 @@ async fn collect_bounded(
             tokio::task::yield_now().await;
         }
     }
-    Ok(bytes)
+    Ok(bytes.into())
 }
 
 fn reserve_read_bytes(bytes: &mut Vec<u8>, next: usize, limit: usize) -> Result<(), DurableError> {
@@ -4208,6 +4245,7 @@ async fn read_segment_reference(
         return Err(DurableError::Corrupt);
     }
     let segment = decode_segment(&bytes, scope, limits.max_segment_bytes)?;
+    drop(bytes);
     if segment.identity != reference.identity
         || segment.position != reference.position
         || segment.digest != reference.digest
@@ -7167,7 +7205,7 @@ mod codec_tests {
     }
 
     #[test]
-    fn bounded_single_chunk_copy_cost() {
+    fn bounded_single_chunk_preserves_zero_copy() {
         const SIZE: usize = 256 * 1024;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -7196,9 +7234,73 @@ mod codec_tests {
             )
         });
         eprintln!("single-chunk previous={old:?} bounded={new:?}");
-        assert_eq!(old_bytes.unwrap().as_ref(), owned_bytes.unwrap());
-        assert!(new.bytes_total >= SIZE as u64);
-        assert!(new.bytes_total >= old.bytes_total + SIZE as u64);
+        let old_bytes = old_bytes.unwrap();
+        let owned_bytes = owned_bytes.unwrap();
+        assert_eq!(old_bytes, owned_bytes);
+        assert_eq!(old_bytes.as_ptr(), owned_bytes.as_ptr());
+        assert_eq!(new.bytes_total, old.bytes_total);
+    }
+
+    #[test]
+    fn bounded_multichunk_read_does_not_increase_overlap() {
+        const SIZE: usize = 256 * 1024;
+        const CHUNK: usize = SIZE / 4;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("multichunk");
+        runtime.block_on(store.put(&path, vec![1].into())).unwrap();
+        let template = runtime.block_on(store.get(&path)).unwrap();
+        let make = || GetResult {
+            payload: GetResultPayload::Stream(
+                stream::iter(0..4)
+                    .map(|_| Ok(vec![7; CHUNK].into()))
+                    .boxed(),
+            ),
+            meta: template.meta.clone(),
+            range: 0..SIZE as u64,
+            attributes: Default::default(),
+            extensions: Default::default(),
+        };
+        let old = allocation_counter::measure(|| {
+            assert_eq!(runtime.block_on(make().bytes()).unwrap().len(), SIZE);
+        });
+        let new = allocation_counter::measure(|| {
+            assert_eq!(
+                runtime
+                    .block_on(collect_bounded(make(), SIZE, DurableError::ResourceLimit))
+                    .unwrap()
+                    .len(),
+                SIZE
+            );
+        });
+        eprintln!("multichunk previous={old:?} bounded={new:?}");
+        assert!(new.bytes_max <= old.bytes_max);
+    }
+
+    #[tokio::test]
+    async fn bounded_read_accepts_empty_chunks_and_underreported_range() {
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("short-hint");
+        store.put(&path, vec![1].into()).await.unwrap();
+        let mut result = store.get(&path).await.unwrap();
+        result.payload = GetResultPayload::Stream(
+            stream::iter(vec![
+                Ok(Bytes::new()),
+                Ok(Bytes::new()),
+                Ok(vec![3; 64 * 1024].into()),
+                Ok(vec![4; 64 * 1024].into()),
+            ])
+            .boxed(),
+        );
+        assert_eq!(result.range, 0..1);
+        let bytes = collect_bounded(result, 128 * 1024, DurableError::ResourceLimit)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), 128 * 1024);
+        assert!(bytes[..64 * 1024].iter().all(|byte| *byte == 3));
+        assert!(bytes[64 * 1024..].iter().all(|byte| *byte == 4));
     }
 
     #[tokio::test]
@@ -7331,11 +7433,12 @@ mod codec_tests {
         let returned = collect_bounded(result, 4, DurableError::ResourceLimit)
             .await
             .unwrap();
-        assert!(returned.capacity() <= 4);
         assert!(!backing_dropped.load(Ordering::SeqCst));
         drop(alias);
+        assert!(!backing_dropped.load(Ordering::SeqCst));
+        assert_eq!(returned.as_ref(), &[7; 4]);
+        drop(returned);
         assert!(backing_dropped.load(Ordering::SeqCst));
-        assert_eq!(returned, vec![7; 4]);
 
         struct DropFlag(Arc<AtomicBool>);
         impl Drop for DropFlag {
@@ -7349,7 +7452,7 @@ mod codec_tests {
             let guard = DropFlag(released.clone());
             let result = GetResult {
                 payload: GetResultPayload::Stream(
-                    stream::iter(vec![Ok(vec![1, 2].into())])
+                    stream::iter(vec![Ok(vec![1].into()), Ok(vec![2].into())])
                         .chain(stream::pending())
                         .map(move |value| {
                             let _ = &guard;
