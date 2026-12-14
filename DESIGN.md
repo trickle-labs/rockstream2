@@ -23,7 +23,7 @@ The original latency envelopes were motivated by S3; they are not Azure predicti
 
 ### End-to-end incrementality
 
-**Make the entire relational computation lifecycle incremental.** Applications declare the required result, freshness, retention and serving contract; Rockstream should minimize the attributable lifecycle cost of satisfying it exactly. Five complementary dimensions organize the long-term direction:
+**Make the entire relational computation lifecycle incremental.** Applications declare the required result, freshness, retention and serving contract; Rockstream should minimize the attributable lifecycle cost of satisfying it exactly. Where the algebra and service obligations permit, make physical work follow relevant change, actual demand and necessary output rather than the total size of unrelated state. Five complementary dimensions organize the long-term direction:
 
 | Dimension | Desired behavior |
 | --- | --- |
