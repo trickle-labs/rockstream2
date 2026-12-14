@@ -26,6 +26,8 @@ In G0/G1, maintain the declared capability table and ordinary executable conform
 | Broader higher-order IVM, monetary cost advisor & adaptive plans | G5 feature gates | Shape-specific higher-order strategies, whole-workload monetary cost advisory over measured telemetry, and automated plan replacement with hysteresis/rollback. |
 | CLI, core diagnostics and management operations | G2 onward | Single binary; SQL and CLI expose required catalog, lifecycle, consistency and request-identity operations. Basic system relations, metrics and structured errors from G2; richer diagnostics with their owning capabilities. |
 | [Database branches](#database-branches) | Independent P2.10 after G2 | Planned. Fork a certified version, select an isolated connection, inspect lineage and retained cost, suspend or drop. No merge contract. |
+| [Secondary indexes](../planning/implementation-plan.md#secondary-indexes) | Independent P2.11 after G2 | Planned. Initially non-unique equality lookup on maintained relations at protected cuts; online lifecycle and extensions qualify separately. |
+| [Unique constraints](../planning/implementation-plan.md#unique-constraints) | Independent P2.12 after G2 | Planned. Direct-write secondary uniqueness at the accepted head; separately qualified existing-table lifecycle, opt-in derived published-boundary uniqueness and constraint-aware IVM. |
 | Arrow Flight SQL / ADBC | Independent P2.9 after G2 | Initially read-only Arrow record-batch query results through the upstream Flight SQL ADBC driver; no G4 dependency for in-process serving. |
 | Stronger destination-marker sink protocols | Independent adapter gates | Separate destination-side recovery and qualification. |
 | Suspension and activation | G2, G6-S; G4/G6-D for distribution | Durable single-process stop/restart and ownership fencing (G2), eligible hibernation and competing-launch qualification (G6-S); independent shared-consumer retention (G3b-I), fleet-wide drain/activation (G4/G6-D). |
@@ -94,7 +96,7 @@ Separate full snapshot recursive SQL (including supported historical cuts) from 
 
 ## 2. Declarative objects and proposed syntax
 
-The following is illustrative syntax to validate during G0/G2/G3. Names and options are proposed; they are not current commands.
+The following is illustrative syntax to validate at the owning gates and independently qualified work packages. Names and options are proposed; they are not current commands.
 
 ```sql
 CREATE TABLE orders (
@@ -116,6 +118,8 @@ AS SELECT customer_id, COUNT(*) AS order_count, SUM(amount) AS total
 
 CREATE INDEX spend_lookup ON spend_by_customer (customer_id);
 ```
+
+The `CREATE INDEX` example is Planned [P2.11](../planning/implementation-plan.md#secondary-indexes), not a G2/G3a requirement or current support claim. [P2.12](../planning/implementation-plan.md#unique-constraints) independently plans direct-write `UNIQUE` and opt-in derived keys (illustrative `CREATE UNIQUE INDEX`); grammar, lifecycle and error surfaces require qualification. A derived key initially asserts uniqueness only at its declared required publication targets, not every input epoch. An ordinary access index is not an integrity assertion.
 
 `maintenance` selects only modes qualified by the deployment profile: continuous/freshness-batched initially, with independent shared-consumer schedules in G3b-I; exact syntax and defaults remain to be qualified. Omitting `publication_group` gives the view its own independent publication head (and fault-quarantine scope) consuming its ingestion domain; naming a shared `publication_group` places participating views under one joint atomic visibility and quarantine boundary. A policy does not change the query result or authorize gaps in source transactions.
 
