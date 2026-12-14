@@ -1701,6 +1701,85 @@ async fn canceled_input_staging_retries_and_publishes_both_groups() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn canceled_accept_after_root_commit_recovers_both_groups() {
+    let (plan, schemas) = plans();
+    let root = new_dir("shared-batch-post-cas-cancel");
+    let ready = root.join("root-committed");
+    let boundaries = local_store_with_boundaries(&root, Some(ready.clone()));
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let root_path = object_store::path::Path::from("metadata/root");
+    let mut runtime = DurableJoinCount::open_views(
+        boundaries.store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let identity = cut.input.identity;
+    boundaries.block_root_put.store(true, Ordering::Release);
+    let mut pending = Box::pin(runtime.accept(cut.input.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut pending => panic!("accept returned before the committed response was blocked: {result:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                    if ready.exists() { break; }
+                }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&ready).unwrap(), "metadata/root");
+    drop(pending);
+    drop(runtime);
+
+    let mut recovered = DurableJoinCount::open_views(
+        boundaries.store.clone(),
+        root_path,
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    let token = recovered
+        .write_token_for_identity(identity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered.accept(cut.input).await.unwrap(),
+        AcceptResult::Accepted(token)
+    );
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let result = recovered
+            .wait_for_group_publication(group, token)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed(&result.read().await.unwrap()),
+            expected(&cut.customers, &cut.orders)
+        );
+    }
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn shared_batches_reduce_accept_staging_overlap() {
     let executor = tokio::runtime::Builder::new_current_thread()
