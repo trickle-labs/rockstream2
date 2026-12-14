@@ -394,16 +394,16 @@ impl<'plan> DurableJoinCount<'plan> {
                 return Err(RuntimeError::IncompatiblePlan);
             }
             let engine = JoinCountEngine::new(config.plan, config.engine_limits)?;
-            let sources = engine.sources();
+            // Live maintenance and replay both use positional apply.
+            let sources = engine
+                .positional_sources()
+                .ok_or(RuntimeError::IncompatiblePlan)?;
             let source_schemas = engine.source_schemas();
-            if sources.0 == sources.1
-                || !input_schemas.iter().any(|input| {
-                    input.relation == source_schemas.0.0 && input.image == *source_schemas.0.1
-                })
-                || !input_schemas.iter().any(|input| {
-                    input.relation == source_schemas.1.0 && input.image == *source_schemas.1.1
-                })
-            {
+            if !input_schemas.iter().any(|input| {
+                input.relation == source_schemas.0.0 && input.image == *source_schemas.0.1
+            }) || !input_schemas.iter().any(|input| {
+                input.relation == source_schemas.1.0 && input.image == *source_schemas.1.1
+            }) {
                 return Err(RuntimeError::IncompatiblePlan);
             }
             let plan_digest = plan_digest(config.plan, limits.max_plan_descriptor_bytes)?;
@@ -844,6 +844,9 @@ impl<'plan> DurableJoinCount<'plan> {
                 }
                 group_input_schemas.get_or_insert(reconstructed);
                 if !matches!(descriptor.status, GroupStatus::Dropped { .. }) {
+                    if engine.positional_sources().is_none() {
+                        return Err(RuntimeError::IncompatiblePlan);
+                    }
                     let catalog_binding = catalog_bindings.remove(&(descriptor.group_id, view_id));
                     views.push(ReconstructedView {
                         group_id: descriptor.group_id,
