@@ -96,7 +96,7 @@ The [pre-G1 dependency refresh (#148)](https://github.com/trickle-labs/rockstrea
 
 Enforce the dependency direction in [DESIGN.md](DESIGN.md) with an executable crate-graph rule in G0, including transitive/prohibited dependencies and cycle checks; extend to important module/visibility boundaries as warranted. Add negative controls for violations. An exception is scoped, justified, recorded and reviewed; do not add a general dependency to make a local test convenient. Track meaningful dependency growth, duplicate paths, review/rework time and build graph cost as signals, not arbitrary line-count or crate-count quotas.
 
-Keep main integrated through narrow vertical slices; retire unused scaffolding. Independent work proceeds in parallel, bounded by observed integration/review/CI capacity rather than fixed quotas. Simplify within the scope of a change when safe; propose larger simplifications as separate issues with regression evidence. The project values useful behavior and sustainable complexity, not generated code volume.
+Keep main integrated through narrow vertical slices; retire unused scaffolding. Independent work proceeds in parallel, bounded by observed integration/review/CI capacity rather than fixed quotas. During implementation and PR review, look for decisions, coupling and paths the change can remove safely under [RockStyle](ROCK_STYLE.md#3-simplicity-and-dependencies). Make justified local simplifications within scope. Route larger findings through [autonomous technical adaptation](docs/design/agent-development.md#autonomous-technical-adaptation). Speculative refactoring MUST NOT block an otherwise correct capability.
 
 ## 8. Compatibility and sources of truth
 

@@ -24,6 +24,8 @@ Inspired by [TigerStyle](https://github.com/tigerbeetle/tigerbeetle/blob/main/do
 
 ## 3. Simplicity and dependencies
 
+**Simplify continuously.** Look for capabilities that can emerge by composing existing logical operations and physical state. Prefer eliminating a mechanism to adding a layer that manages it.
+
 **Preserve optionality without implementing speculation.** Build the simplest complete mechanism that satisfies the current contract. Preserve semantic identity and algebraic structure, applicable enforced facts (or derive them from existing validated contracts), explicit ownership and dependencies, logical cuts and progress, and the distinction between logical meaning and physical representation. Preserve required key-local work bounds and accurate resource attribution; avoid unnecessary coupling, hardcoded physical assumptions, copying and materialization.
 
 Do not retain redundant metadata or introduce frameworks, extension points, additional representations or execution modes solely for hypothetical future requirements. Prefer natural implementation boundaries and localized replacement where practical; concrete internals may evolve when evidence warrants it.
