@@ -243,7 +243,7 @@ Keep the existing W1-G fixture, independent expectations, fast commands and nega
 
 **Accepted G1 baseline:** `64201b4111a945e0ae772444475fe1fa1a7f43b9` (tree `98673b263a9e237409fe3418bd805bad92035f4a`). G2 preserves this semantic contract and support envelope; later documentation-only closeout commits do not change the accepted G1 code tree.
 
-Under [ADR 0016](../adr/0016-kubernetes-production-deployment.md), deliver the standalone local quickstart, one OCI image and a minimal Helm chart on a named conformant Kubernetes test cluster. Use standard Kubernetes APIs and a configurable, qualified object-store endpoint; no proprietary cloud service or separate orchestration runtime. Run the P2.7 lifecycle smoke through the actual chart in addition to the existing direct-process tests. Preserve the existing G0/G1 sequencing and all G2 correctness and resource obligations.
+Under [ADR 0016](../adr/0016-kubernetes-production-deployment.md), deliver the standalone local quickstart, one OCI image and a minimal Helm chart. Exercise G2 database correctness, durability, recovery and resource requirements through the actual binary using direct processes or containers as appropriate. Qualify the actual object-store endpoint and layout; no proprietary cloud service or separate orchestration runtime. The named Kubernetes chart installation and single-owner restart/recovery smoke is required at G3a entry, not G2 exit. Preserve all G2 database correctness and resource obligations.
 
 | Work ID | Deliverable | Dependencies | Acceptance |
 | --- | --- | --- | --- |
@@ -369,6 +369,8 @@ These FR-29 proposals extend the [branch lifecycle](../adr/0022-zero-cost-branch
 **Scope of both tracks.** Each stage requires authorization and applicable qualification. P2.11 and P2.12 are independent (including U1 and U3); U4 may use existing qualified facts. Keep MS-020, proposed MS-100, G2/G3a and unselected G6 exits unchanged. No new physical format, storage instance per index/constraint, generic subsystem, automatic optimizer, distribution, cloud campaign or new SLO is selected.
 
 ## 6. G3a: real-world single-node SQL and live connectors
+
+**G3a entry:** Install the G2 image and minimal Helm chart on a named conformant Kubernetes test configuration and run the single-owner restart/recovery lifecycle smoke. Use standard Kubernetes APIs and a configurable qualified object-store endpoint. Direct-process or container evidence does not establish the chart or Kubernetes lifecycle behavior; retain actual Kubernetes results and failures separately.
 
 Deliver an immediately useful single-node streaming database for application read models and PostgreSQL CDC pipelines. The first profile uses direct writes and PostgreSQL CDC; qualify Kafka source and outbox capabilities independently when a selected workload needs them. Retain their existing work IDs and full guarantees, without making unused connectors a release prerequisite.
 
