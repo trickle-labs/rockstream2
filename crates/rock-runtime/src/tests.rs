@@ -1585,6 +1585,82 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
 }
 
 #[tokio::test]
+async fn staged_record_enforces_remaining_encoding_budget() {
+    let (sum_plan, schemas) = plans();
+    let count_plan = count_plan(&schemas);
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (durable_limits, limits) = runtime_limits();
+    let views = coupled_quarantine_views(&count_plan, &sum_plan, limits.engine, limits.engine);
+    let mut runtime = DurableJoinCount::open_views(
+        store,
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let AcceptResult::Accepted(token) = runtime.accept(cut.input).await.unwrap() else {
+        panic!("W1-G input rejected");
+    };
+    runtime.wait_for_publication(token).await.unwrap();
+    runtime
+        .wait_for_view_publication(COUPLED_QUARANTINE_GROUP, COUPLED_GOOD_VIEW, token)
+        .await
+        .unwrap();
+    let mut early_rejections = Vec::new();
+    for group_id in [PublicationGroupId(scope().stream), COUPLED_QUARANTINE_GROUP] {
+        let group = &runtime.views[&group_id];
+        let (expected, _, materialized) =
+            stage_group_record(group, limits.max_snapshot_bytes, runtime.max_group_members)
+                .unwrap();
+        eprintln!(
+            "stage group members={} materialized={} serialized={}",
+            group.views.len(),
+            materialized,
+            expected.len()
+        );
+        assert!(materialized + 1 >= expected.len());
+        let rejected = allocation_counter::measure(|| {
+            assert!(matches!(
+                stage_group_record(group, materialized + 1, runtime.max_group_members),
+                Err(RuntimeError::ResourceLimit)
+            ));
+        });
+        let complete = allocation_counter::measure(|| {
+            std::hint::black_box(
+                stage_group_record(group, limits.max_snapshot_bytes, runtime.max_group_members)
+                    .unwrap(),
+            );
+        });
+        eprintln!(
+            "encoding allocation rejected={} complete={}",
+            rejected.bytes_total, complete.bytes_total
+        );
+        early_rejections
+            .push(rejected.bytes_total < complete.bytes_total - complete.bytes_total / 4);
+        let exact = materialized + expected.len();
+        let (retried, _, _) = stage_group_record(group, exact, runtime.max_group_members).unwrap();
+        assert_eq!(retried, expected);
+        assert!(matches!(
+            stage_group_record(group, exact - 1, runtime.max_group_members),
+            Err(RuntimeError::ResourceLimit)
+        ));
+        let (after, _, _) = stage_group_record(group, exact, runtime.max_group_members).unwrap();
+        assert_eq!(after, expected);
+    }
+    assert_eq!(early_rejections, [true, true]);
+}
+
+#[tokio::test]
 async fn explicit_only_group_opens_publishes_and_reconstructs_without_legacy_group() {
     let (sum_plan, schemas) = plans();
     let count_plan = count_plan(&schemas);
