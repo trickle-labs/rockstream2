@@ -1102,22 +1102,20 @@ impl QueryHandler<'_> {
                 self.require_owner(client)?;
                 self.drop_view(client).await
             }
-            Statement::Query(query)
-                if is_view_select(&Statement::Query(query.clone()), &self.state.config)? =>
-            {
+            Statement::Query(_) if is_view_select(&statement, &self.state.config)? => {
                 self.require_select(client)?;
                 self.select_view(client, result_format).await
             }
-            Statement::Query(query) if is_status_select(&Statement::Query(query.clone())) => {
+            Statement::Query(ref query) if is_status_select(&statement) => {
                 self.require_owner(client)?;
-                self.select_status(client, &query, params, result_format)
+                self.select_status(client, query, params, result_format)
                     .await
             }
-            Statement::Query(query) if is_progress_select(&Statement::Query(query.clone()))? => {
+            Statement::Query(_) if is_progress_select(&statement)? => {
                 self.require_progress_principal(&self.authenticated(client)?.principal)?;
                 self.select_progress(client, result_format).await
             }
-            Statement::Query(query) if is_catalog_select(&Statement::Query(query.clone()))? => {
+            Statement::Query(_) if is_catalog_select(&statement)? => {
                 self.select_catalog(client, result_format).await
             }
             Statement::Insert(insert) => {
