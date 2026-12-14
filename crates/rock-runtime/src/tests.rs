@@ -390,6 +390,62 @@ fn projected_output_delta_narrows_only_after_duplicate_rows_cancel() {
 }
 
 #[test]
+fn canonical_delta_rejects_vector_budget_before_allocation_and_retries() {
+    let schema = Schema::new(vec![field(100, "value", LogicalType::BigInt)]).unwrap();
+    let row = Row::new(&schema, vec![Value::BigInt(1)]).unwrap();
+    let input = vec![(row.clone(), 1); 1024];
+    let rejected = allocation_counter::measure(|| {
+        assert!(matches!(
+            canonical_result_delta(&input, input.len(), 1),
+            Err(RuntimeError::ResourceLimit)
+        ));
+    });
+    assert_eq!(rejected.bytes_total, 0);
+
+    let exact = size_of::<(Row, i64)>() + row.allocated_bytes().unwrap();
+    assert!(matches!(
+        canonical_result_delta(&input[..1], 1, exact - 1),
+        Err(RuntimeError::ResourceLimit)
+    ));
+    let (retried, bytes) = canonical_result_delta(&input[..1], 1, exact).unwrap();
+    assert_eq!(retried, vec![(row, 1)]);
+    assert!(bytes <= exact);
+}
+
+#[test]
+fn canonical_delta_charges_source_and_copied_row_capacity() {
+    let schema = Schema::new(vec![
+        field(100, "text", LogicalType::BinaryUtf8V1),
+        field(101, "numeric", LogicalType::Numeric),
+    ])
+    .unwrap();
+    let mut text = String::with_capacity(4096);
+    text.push('x');
+    let numeric =
+        rock_core::scaled_numeric::ScaledNumeric::try_from_limbs(&[1; 12], false, 0).unwrap();
+    assert!(numeric.wide_coefficient().is_some());
+    let mut values = Vec::with_capacity(8);
+    values.push(Value::Text(text));
+    values.push(Value::Numeric(numeric));
+    let row = Row::new(&schema, values).unwrap();
+    let source_bytes = row.allocated_bytes().unwrap();
+    let exact = size_of::<(Row, i64)>() + source_bytes;
+    let input = [(row, 1)];
+    assert!(matches!(
+        canonical_result_delta(&input, 1, exact - 1),
+        Err(RuntimeError::ResourceLimit)
+    ));
+    let (copied, bytes) = canonical_result_delta(&input, 1, exact).unwrap();
+    assert_eq!(copied, input);
+    let copied_bytes = copied[0].0.allocated_bytes().unwrap();
+    assert!(copied_bytes < source_bytes);
+    assert_eq!(
+        bytes,
+        copied.capacity() * size_of::<(Row, i64)>() + copied_bytes
+    );
+}
+
+#[test]
 fn pinned_delta_merge_respects_exact_output_byte_budget() {
     let schema = Schema::new(vec![field(100, "value", LogicalType::BigInt)]).unwrap();
     let row = Row::new(&schema, vec![Value::BigInt(1)]).unwrap();
