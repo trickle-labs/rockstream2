@@ -238,6 +238,26 @@ For selected delivery-heavy profiles, additionally report per-plan/arrangement/p
 
 The product goal is to make the bill follow useful changes and actual demand, even as the database grows. Pursue [partial materialization, transparent query acceleration and adaptive maintenance](implementation-plan.md#workload-optimization-tracks) as independent long-term capabilities. Each needs a usable SQL path, an explanation of eligibility and cost, and a safe baseline when the optimization cannot apply. A feasibility result alone leaves that outcome open.
 
+#### Useful work and object-native economics
+
+The long-term optimization objective is the minimum **total attributable lifecycle cost** of a correct workload at its declared service contract, not maximum throughput in isolation. Where the algebra permits, make work follow affected keys, eligible dependencies, signed output changes and authorized demand rather than unrelated rows, inactive views, registrations or cold state. Global constraints, unavoidable fanout, accepted-input validation, atomic progress and protection still have costs even when a result delta is empty. Do not promise constant work for arbitrary SQL.
+
+Use the existing [benchmark protocol](qualification.md#8-benchmark-protocol) and [IVM research directions](../research/ivm-opportunities.md) to distinguish five forms of physical amplification when relevant to the selected experiment:
+
+| Dimension | Diagnostic (freeze units and scope before comparison) |
+| --- | --- |
+| Read | Backend requests/bytes, decoded bytes and state entries inspected per affected key or declared read |
+| Write | Physical writes/bytes, including log, metadata, compaction and deferred work, per unique durable input mutation and separately per signed output change |
+| Request | Attempts, successful operations, retries and charged provider operations by role, including necessary authoritative publication and protection |
+| Recovery | Bytes, requests, replayed input and operator work to the first correct operation and separately to full admitted service |
+| Retention | Physical byte-hours of the union of live, historical, rollback, backup and branch-protected state, with the obligation responsible for retaining it |
+
+Report absolute totals and the relevant denominators separately; a zero denominator does not imply zero cost. Keep initial build, accepted live work, deferred debt/drain, cold activation, idle and recovery visible. For idle/read-only intervals with no completed changes, report absolute cost per database or workload over the interval and per successful read/activation where applicable, not a fabricated cost per million changes. Attribute shared resources once and include external activation, ingestion, source retention, protection and other mandatory resident infrastructure. Hibernation eligibility and the distinction between warm, allowed-stale, strict-latest and cold reads remain governed by the selected profile.
+
+When a selected workload combines sharing, factorization, demand-driven materialization, indexed recovery or maintenance cadence, use a common workload trace to compare the best eligible simple strategy with the selected combination. Measure saved work and new obligations together, including peak transition capacity, protected history, unsuccessful attempts, recovery and rollback. An improvement in one counter cannot justify a worse overall service or cost outcome. No optimizer or automated policy is required to perform this comparison. The eventual product experience should explain the eligible trade-offs and binding constraints through the existing diagnostics and workload-advisor tracks.
+
+This is a measurement and design direction, not a new mandatory benchmark matrix, gate, threshold, storage decision, or cloud-service commitment. Apply it to the relevant existing evidence at its owning gate; retain the simplest correct path when the measured trade-off does not justify a change.
+
 The following **unmeasured experiment targets** give a team a decision to make before funding a larger implementation. They apply to the named comparisons only. They neither change the release targets above nor establish a production SLO. Freeze the workload and any justified adjustments before collecting confirmatory results. Use the [measurement protocol](qualification.md#measuring-the-optimization-tracks) for denominators, uncertainty and stop conditions.
 
 | Question | Proposed target on the specified workload | Why measure it |
