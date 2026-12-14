@@ -65,6 +65,10 @@ Rockstream pursues a technology-independent IVM storage architecture in which op
 
 Use comparable named workloads and existing qualification evidence to judge the combined outcome, distinguishing inherent query/output work from avoidable storage work. This is an enduring product objective, not a promise of constant work, zero total dormant cost or a universal cold-start latency; numerical targets and selected mechanisms remain scoped to measured workload profiles. See [ADR 0004](../adr/0004-arrangement-storage.md#storage-evolution).
 
+### Secondary indexes (P1)
+
+Provide explicit, independently qualified secondary indexes on maintained relations after G2, initially non-unique equality lookup on a materialized view. Selective reads should follow matching keys and necessary output rather than reconstructing unrelated rows. Reuse compatible versioned arrangements for computation and serving where measured lifetime benefit and the existing sharing/security contracts permit. Preserve exact SQL bags (including duplicates, NULLs and retractions), protected published cuts, bounded build/maintenance/recovery, and safe retirement; an unavailable index must not produce an incomplete answer. Keyed delivery and branch inheritance are separately qualified uses of indexed state, not implied guarantees. [P2.11](implementation-plan.md#secondary-indexes) defines the staged roadmap; this does not change G2/G3a exits or select a storage layout, new uniqueness constraint or latency target.
+
 ### Zero-cost branching (P1)
 
 Make every published database version a potential shared base for independent incremental work. A team should be able to fork a retained version for a pricing simulation, a migration rehearsal or an isolated development or agent sandbox. Existing tables, SQL definitions, materialized views, maintained aggregates and their indexes come along. Production keeps advancing independently. A new or changed computation may still need backfill.
