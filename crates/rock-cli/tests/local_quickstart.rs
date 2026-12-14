@@ -616,12 +616,15 @@ async fn wait_and_read(
     token: &str,
     expected: &[(String, String, String)],
 ) {
-    client
-        .simple_query(&format!(
-            "WAIT FOR PUBLICATION '{token}' IN VIEW analytics.sales_by_region"
-        ))
-        .await
-        .expect("wait for the exact accepted token to publish");
+    assert!(
+        client
+            .simple_query(&format!(
+                "WAIT FOR PUBLICATION '{token}' IN VIEW analytics.sales_by_region"
+            ))
+            .await
+            .is_ok(),
+        "wait for the exact accepted token to publish"
+    );
     let mut expected = expected.to_vec();
     expected.sort();
     assert_eq!(read_rows(client).await, expected);
@@ -674,6 +677,247 @@ fn expected_w1g_cut(cut: i64) -> Vec<(String, String, String)> {
             })
         })
         .collect()
+}
+
+#[cfg(unix)]
+fn checked_smoke_token(token: &str) {
+    assert!(
+        rock_runtime::WriteToken::from_hex(token).is_ok(),
+        "malformed accepted token"
+    );
+}
+
+#[cfg(unix)]
+async fn chart_w1g_write(client: &tokio_postgres::Client, tokens: &FsPath) {
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(tokens)
+        .expect("create new task token file");
+    assert_eq!(read_rows(client).await, Vec::new());
+    let status_query = client
+        .prepare_typed("SELECT rockstream_write_status($1)", &[Type::INT8])
+        .await
+        .expect("prepare initial write status");
+    for sequence in 1..=2_i64 {
+        let status = client
+            .query_one(&status_query, &[&sequence])
+            .await
+            .expect("read initial write status")
+            .get::<_, String>(0);
+        assert!(status == "not_found", "task sequence already exists");
+    }
+    let (mut customers, mut orders) = (BTreeMap::new(), BTreeMap::new());
+    for (index, epoch) in w1g_transactions().iter().take(2).enumerate() {
+        let sequence = i64::try_from(index + 1).unwrap();
+        let token = apply_w1g_epoch(client, sequence, epoch, &mut customers, &mut orders).await;
+        checked_smoke_token(&token);
+        writeln!(file, "{token}").expect("write task token");
+        file.sync_all().expect("persist task token");
+        let expected = oracle_rows(&customers, &orders);
+        assert_eq!(expected, expected_w1g_cut(sequence));
+        wait_and_read(client, &token, &expected).await;
+    }
+}
+
+#[cfg(unix)]
+fn chart_read_tokens(file: &mut fs::File, expected: usize) -> Vec<String> {
+    let mut saved = String::new();
+    file.take(16_389)
+        .read_to_string(&mut saved)
+        .expect("read task tokens");
+    assert!(saved.len() <= 16_388, "task token record exceeds its bound");
+    let saved = saved.lines().map(str::to_owned).collect::<Vec<_>>();
+    assert_eq!(saved.len(), expected, "unexpected task token count");
+    for token in &saved {
+        checked_smoke_token(token);
+    }
+    saved
+}
+
+#[cfg(unix)]
+async fn chart_verify_tokens(client: &tokio_postgres::Client, saved: &[String]) {
+    for (index, token) in saved.iter().enumerate() {
+        assert!(
+            write_status(client, i64::try_from(index + 1).unwrap()).await == *token,
+            "accepted token changed after recovery"
+        );
+    }
+}
+
+#[cfg(unix)]
+fn chart_fixture_state(
+    history: &[FixtureEpoch],
+) -> (BTreeMap<i64, String>, BTreeMap<i64, (i64, i64)>) {
+    let (mut customers, mut orders) = (BTreeMap::new(), BTreeMap::new());
+    for epoch in history {
+        for (&id, change) in &epoch.customers {
+            assert_eq!(customers.get(&id), change.before.as_ref());
+            if let Some(region) = &change.after {
+                customers.insert(id, region.clone());
+            } else {
+                customers.remove(&id);
+            }
+        }
+        for (&id, change) in &epoch.orders {
+            assert_eq!(orders.get(&id), change.before.as_ref());
+            if let Some(order) = change.after {
+                orders.insert(id, order);
+            } else {
+                orders.remove(&id);
+            }
+        }
+    }
+    (customers, orders)
+}
+
+#[cfg(unix)]
+async fn chart_w1g_recover(client: &tokio_postgres::Client, tokens: &FsPath) {
+    use std::io::Write;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open(tokens)
+        .expect("open task tokens");
+    let saved = chart_read_tokens(&mut file, 2);
+    chart_verify_tokens(client, &saved).await;
+    let history = w1g_transactions();
+    let (mut customers, mut orders) = chart_fixture_state(&history[..2]);
+    let recovered = oracle_rows(&customers, &orders);
+    assert!(
+        !recovered.is_empty(),
+        "recovery control must be distinguishable from empty state"
+    );
+    assert_eq!(recovered, expected_w1g_cut(2));
+    wait_and_read(client, &saved[1], &recovered).await;
+    for (index, epoch) in history.iter().enumerate().skip(2) {
+        let sequence = i64::try_from(index + 1).unwrap();
+        let token = apply_w1g_epoch(client, sequence, epoch, &mut customers, &mut orders).await;
+        checked_smoke_token(&token);
+        writeln!(file, "{token}").expect("write task token");
+        file.sync_all().expect("persist task token");
+        let expected = oracle_rows(&customers, &orders);
+        assert_eq!(expected, expected_w1g_cut(sequence));
+        wait_and_read(client, &token, &expected).await;
+    }
+}
+
+#[cfg(unix)]
+async fn chart_w1g_winner(client: &tokio_postgres::Client, tokens: &FsPath) {
+    let mut file = fs::File::open(tokens).expect("open task tokens");
+    let saved = chart_read_tokens(&mut file, 4);
+    chart_verify_tokens(client, &saved).await;
+    let (customers, orders) = chart_fixture_state(&w1g_transactions());
+    let expected = oracle_rows(&customers, &orders);
+    assert_eq!(expected, expected_w1g_cut(4));
+    wait_and_read(client, &saved[3], &expected).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn chart_w1g_driver_checks_nonempty_recovery_and_continuation() {
+    tokio::time::timeout(Duration::from_secs(120), async {
+        let data = LocalData::new();
+        let tokens = data.0.join("chart-tokens");
+        let mut server = RunningServer::start(&data);
+        let (client, connection) = connect(&server.address().await).await;
+        chart_w1g_write(&client, &tokens).await;
+        let saved = fs::read_to_string(&tokens).unwrap();
+        assert!(saved.lines().all(|token| token.len() == 314));
+        assert!(
+            rock_runtime::WriteToken::from_hex("00000000-0000-0000-0000-000000000000").is_err()
+        );
+        drop(client);
+        connection.abort();
+        server.stop().await;
+        let mut server = RunningServer::start(&data);
+        let (client, connection) = connect(&server.address().await).await;
+        chart_w1g_recover(&client, &tokens).await;
+        drop(client);
+        connection.abort();
+        server.stop().await;
+        let mut server = RunningServer::start(&data);
+        let (client, connection) = connect(&server.address().await).await;
+        chart_w1g_winner(&client, &tokens).await;
+        drop(client);
+        connection.abort();
+        server.stop().await;
+    })
+    .await
+    .expect("local chart driver regression exceeded its timeout");
+}
+
+// Explicit task-only port-forward; never runs during the ordinary test suite.
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an explicitly prepared isolated local chart deployment"]
+async fn chart_w1g_task_driver() {
+    assert_eq!(std::env::var("ROCKSTREAM_G2_ISOLATED").as_deref(), Ok("1"));
+    let port: u16 = std::env::var("ROCKSTREAM_G2_PORT")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(port, 0);
+    let mut password = String::new();
+    fs::File::open(std::env::var_os("ROCKSTREAM_G2_PASSWORD_FILE").unwrap())
+        .unwrap()
+        .take(4097)
+        .read_to_string(&mut password)
+        .unwrap();
+    assert!(password.len() <= 4096, "task password exceeds its bound");
+    let password = password.trim_end_matches(['\r', '\n']);
+    assert!(!password.is_empty());
+    let tokens = PathBuf::from(std::env::var_os("ROCKSTREAM_G2_TOKENS_FILE").unwrap());
+    let phase = std::env::var("ROCKSTREAM_G2_PHASE").unwrap();
+    assert!(phase == "write" || phase == "recover" || phase == "winner");
+    let mut config = tokio_postgres::Config::new();
+    config
+        .host("127.0.0.1")
+        .port(port)
+        .user("rockstream_local")
+        .password(password)
+        .dbname("rockstream");
+    tokio::time::timeout(Duration::from_secs(120), async {
+        if phase == "write" {
+            assert_ne!(password, "g2-invalid-password-control");
+            let error = config
+                .clone()
+                .password("g2-invalid-password-control")
+                .connect(NoTls)
+                .await
+                .err()
+                .expect("bad password must be rejected");
+            assert_eq!(
+                error.as_db_error().map(|error| error.code().code()),
+                Some("28P01")
+            );
+            let rendered = format!("{error}\n{error:?}");
+            assert!(
+                !rendered.contains(password) && !rendered.contains("g2-invalid-password-control"),
+                "authentication error exposed a password"
+            );
+        }
+        let (client, connection) = config
+            .connect(NoTls)
+            .await
+            .unwrap_or_else(|_| panic!("connect to task deployment"));
+        let connection = tokio::spawn(async move {
+            let _ = connection.await;
+        });
+        if phase == "write" {
+            chart_w1g_write(&client, &tokens).await;
+        } else if phase == "recover" {
+            chart_w1g_recover(&client, &tokens).await;
+        } else {
+            chart_w1g_winner(&client, &tokens).await;
+        }
+        drop(client);
+        connection.abort();
+    })
+    .await
+    .expect("task driver exceeded its timeout");
 }
 
 #[tokio::test]
