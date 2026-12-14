@@ -258,6 +258,10 @@ impl<'a> JoinCountEngine<'a> {
     pub fn sources(&self) -> (RelationId, RelationId) {
         self.join.sources()
     }
+    /// Physical inputs in `apply` order, only when two positional batches suffice.
+    pub fn positional_sources(&self) -> Option<(RelationId, RelationId)> {
+        self.join.positional_reducer_sources()
+    }
     pub fn source_schemas(
         &self,
     ) -> (
@@ -300,9 +304,6 @@ impl<'a> JoinCountEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
-        if self.join.has_upstream() {
-            return Err(Error::UnsupportedPlan);
-        }
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
             remaining_work: self.limits.work,

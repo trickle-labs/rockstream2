@@ -757,10 +757,15 @@ impl<'a> JoinEngine<'a> {
         right: &Vec<(Row, i64)>,
         budget: &mut Budget,
     ) -> Result<JoinEpoch, Error> {
-        if !self.role_state.is_empty() || self.left_id == self.right_id {
+        if self.positional_reducer_sources().is_none() {
             return Err(Error::UnsupportedPlan);
         }
         self.prepare_epoch_inner(epoch, left, right, budget, InputMode::Direct, true)
+    }
+
+    pub(super) fn positional_reducer_sources(&self) -> Option<(RelationId, RelationId)> {
+        (self.upstream.is_none() && self.role_state.is_empty() && self.left_id != self.right_id)
+            .then_some(self.sources())
     }
 
     pub(super) fn has_upstream(&self) -> bool {

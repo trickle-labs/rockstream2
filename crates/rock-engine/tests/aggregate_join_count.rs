@@ -1078,6 +1078,7 @@ fn grouped_count_child_feeds_join_and_downstream_count_atomically() {
     let plan = Plan::count(join, vec![], None, FieldId(30), "total".into()).unwrap();
 
     let mut engine = JoinCountEngine::new(&plan, limits).unwrap();
+    assert_eq!(engine.positional_sources(), None);
     let mut observed = bag(engine.output());
     let zero = row(plan.schema(), &[0]);
     assert_eq!(observed, BTreeMap::from([(zero.clone(), 1)]));
