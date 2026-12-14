@@ -4526,6 +4526,80 @@ async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sigkill_after_shared_batch_accept_commit_recovers_both_groups() {
+    let root = new_dir("shared-batch-post-accept-cas");
+    assert_eq!(
+        sigkill_child_at(&root, "shared-accept-inflight"),
+        "metadata/root"
+    );
+
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let store = local_store(&root);
+    let path = object_store::path::Path::from("metadata/root");
+    let mut recovered = DurableJoinCount::open_views(
+        store.clone(),
+        path.clone(),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    let cuts = fixture(fence(1), &schemas);
+    let identity = cuts[0].input.identity;
+    let token = recovered
+        .write_token_for_identity(identity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(token.position, Epoch(0));
+    assert_eq!(
+        recovered.accept(cuts[0].input.clone()).await.unwrap(),
+        AcceptResult::Accepted(token)
+    );
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    let expected_first = expected(&cuts[0].customers, &cuts[0].orders);
+    assert!(!expected_first.is_empty());
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let result = recovered
+            .wait_for_group_publication(group, token)
+            .await
+            .unwrap();
+        assert_eq!(result.publication().upper, Epoch(1));
+        assert_eq!(observed(&result.read().await.unwrap()), expected_first);
+    }
+
+    assert!(matches!(
+        DurableJoinCount::open_views(store, path, scope(), fence(1), durable_limits, limits, schemas.clone(), &views).await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Fenced)
+    ));
+    let next = fixture(fence(2), &schemas).remove(1);
+    let AcceptResult::Accepted(next_token) = recovered.accept(next.input).await.unwrap() else {
+        panic!("successor rejected next W1-G transaction");
+    };
+    assert_eq!(next_token.position, Epoch(1));
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let result = recovered
+            .wait_for_group_publication(group, next_token)
+            .await
+            .unwrap();
+        assert_eq!(result.publication().upper, Epoch(2));
+        assert_eq!(
+            observed(&result.read().await.unwrap()),
+            expected(&next.customers, &next.orders)
+        );
+    }
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sigkill_before_or_after_group_retirement_commit_recovers_exact_status() {
     let (plan, schemas) = plans();
     let group_id = PublicationGroupId(scope().stream);
@@ -5333,6 +5407,31 @@ fn sigkill_child() {
 async fn sigkill_child_mode(mode: String) {
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
+    if mode == "shared-accept-inflight" {
+        let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let (durable_limits, limits) = runtime_limits();
+        let views = quarantine_views(&plan, limits.engine, limits.engine);
+        let mut runtime = DurableJoinCount::open_views(
+            boundaries.store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &views,
+        )
+        .await
+        .unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let cut = fixture(fence(1), &schemas).remove(0);
+        boundaries.block_root_put.store(true, Ordering::Release);
+        runtime.accept(cut.input).await.unwrap();
+        panic!("child returned after the successful root CAS boundary");
+    }
     if mode == "zero-view-accepted" {
         let (durable_limits, _) = runtime_limits();
         let mut admission = DurableAdmission::open(
