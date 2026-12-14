@@ -821,7 +821,12 @@ fn run_chart_driver(data: &LocalData, address: &str, phase: &str, isolated: &str
         .strip_prefix("127.0.0.1:")
         .expect("loopback address");
     let mut child = Command::new(std::env::current_exe().expect("test executable"))
-        .args(["chart_w1g_task_driver", "--ignored", "--exact"])
+        .args([
+            "chart_w1g_task_driver",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ])
         .env("ROCKSTREAM_G2_ISOLATED", isolated)
         .env("ROCKSTREAM_G2_PORT", port)
         .env("ROCKSTREAM_G2_PASSWORD_FILE", data.0.join("local-password"))
