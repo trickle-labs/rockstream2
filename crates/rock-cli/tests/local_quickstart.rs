@@ -770,7 +770,13 @@ async fn local_connection_limit_releases_after_disconnect_and_canceled_waiter()
     let params = format!(
         "host=127.0.0.1 port={port} user=rockstream_local password={PASSWORD} dbname=rockstream sslmode=disable"
     );
-    let mut waiting = Box::pin(tokio_postgres::connect(&params, NoTls));
+    let config: tokio_postgres::Config = params.parse()?;
+    let socket = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(&address),
+    )
+    .await??;
+    let mut waiting = Box::pin(config.connect_raw(socket, NoTls));
     assert!(
         tokio::time::timeout(Duration::from_millis(250), waiting.as_mut())
             .await
@@ -787,7 +793,12 @@ async fn local_connection_limit_releases_after_disconnect_and_canceled_waiter()
         }),
     ));
 
-    let mut canceled = Box::pin(tokio_postgres::connect(&params, NoTls));
+    let socket = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect(&address),
+    )
+    .await??;
+    let mut canceled = Box::pin(config.connect_raw(socket, NoTls));
     assert!(
         tokio::time::timeout(Duration::from_millis(250), canceled.as_mut())
             .await
