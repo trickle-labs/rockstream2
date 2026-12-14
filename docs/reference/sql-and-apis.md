@@ -102,24 +102,25 @@ The following is illustrative syntax to validate at the owning gates and indepen
 CREATE TABLE orders (
     order_id BIGINT PRIMARY KEY,
     customer_id BIGINT NOT NULL,
+    order_day BIGINT NOT NULL, -- application-supplied day number
     amount DECIMAL(18, 2) NOT NULL
 );
 
-CREATE MATERIALIZED VIEW spend_by_customer
+CREATE MATERIALIZED VIEW spend_by_customer_day
 WITH (
     freshness_target = '1 second',
     history_retention = '7 days',
     maintenance = 'continuous',
     publication_group = 'billing_views' -- optional; omit for default per-view publication head
 )
-AS SELECT customer_id, COUNT(*) AS order_count, SUM(amount) AS total
+AS SELECT customer_id, order_day, COUNT(*) AS order_count, SUM(amount) AS total
    FROM orders
-   GROUP BY customer_id;
+   GROUP BY customer_id, order_day;
 
-CREATE INDEX spend_lookup ON spend_by_customer (customer_id);
+CREATE INDEX spend_lookup ON spend_by_customer_day (customer_id);
 ```
 
-The `CREATE INDEX` example is Planned [P2.11](../planning/implementation-plan.md#secondary-indexes), not a G2/G3a requirement or current support claim. [P2.12](../planning/implementation-plan.md#unique-constraints) independently plans direct-write `UNIQUE` and opt-in derived keys (illustrative `CREATE UNIQUE INDEX`); grammar, lifecycle and error surfaces require qualification. A derived key initially asserts uniqueness only at its declared required publication targets, not every input epoch. An ordinary access index is not an integrity assertion.
+The index key is deliberately non-unique: one customer can have several daily aggregate rows. The day number is an ordinary direct column, not a new temporal expression requirement. The `CREATE INDEX` example is Planned [P2.11](../planning/implementation-plan.md#secondary-indexes), not a G2/G3a requirement or current support claim. [P2.12](../planning/implementation-plan.md#unique-constraints) independently plans direct-write `UNIQUE` and opt-in derived keys (illustrative `CREATE UNIQUE INDEX`); grammar, lifecycle and error surfaces require qualification. A derived key initially asserts uniqueness only at its declared required publication targets, not every input epoch. An ordinary access index is not an integrity assertion.
 
 `maintenance` selects only modes qualified by the deployment profile: continuous/freshness-batched initially, with independent shared-consumer schedules in G3b-I; exact syntax and defaults remain to be qualified. Omitting `publication_group` gives the view its own independent publication head (and fault-quarantine scope) consuming its ingestion domain; naming a shared `publication_group` places participating views under one joint atomic visibility and quarantine boundary. A policy does not change the query result or authorize gaps in source transactions.
 
