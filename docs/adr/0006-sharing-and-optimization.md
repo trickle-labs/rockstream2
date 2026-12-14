@@ -23,6 +23,12 @@ First-order IVM is the semantic and performance baseline. In **G3b-F**, qualify 
 
 Depth-one pipelining is the independent **G3b-P** optimization in [ADR 0005](0005-runtime-selection.md). It is not a prerequisite for sharing or factorization.
 
+### Constraint-aware IVM
+
+**Proposed post-G2 direction (P2.12), 2026-12-14.** [Unique constraints](../planning/implementation-plan.md#unique-constraints) provide integrity and potentially stronger eligibility facts than non-unique access indexes. For correctness-sensitive rewrites, distinguish facts enforced by Rockstream at the applicable accepted or published cut, certified from a trusted upstream contract with verified continuity, proven by the typed relational expression, and merely observed in statistics. Only the first three may justify a rewrite, and only when the fact proves the actual required side condition (including NULL behavior, equality/collation, multiplicity, match existence where required, and error scope). A declared key, physical index or sampled result alone does not prove all of these.
+
+Bind used facts to the applicable relation, schema/plan/constraint generation, source lineage and cut coverage. Revalidate on constraint change/drop, connector certification loss, restore or plan replacement before affected execution; keep older protected plans and facts valid for their promised cuts, or reject affected access explicitly under the existing contract. Use the qualified first-order strategy where safe, otherwise stop/quarantine the affected path. Compare an eligible rule against independent batch evaluation and first-order IVM across deletes, duplicates, NULLs, unmatched rows, concurrent changes and recovery, including rejected proof conditions. Do not require P2.12 for already qualified facts or G3b-F's existing eligibility path; broader constraint inference, automated selection and any new enforcement mechanism earn independent qualification.
+
 ### Autonomous workload optimization
 
 **Proposed direction for P5.6, 2026-12-12.** [FR-28](../planning/requirements.md#long-term-application-and-workload-requirements) asks whether one workload can meet freshness, latency and spend objectives together. Extend the [existing advisor](../design/semantics-and-compiler.md#g5-multi-term-monetary-cost-advisor-and-online-adaptive-replacement) in stages. A fixed plan remains available. Neither G3b nor the [three optimization tracks](../planning/implementation-plan.md#workload-optimization-tracks) requires an always-running controller. This proposal grants no new authority.
