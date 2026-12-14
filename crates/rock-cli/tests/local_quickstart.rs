@@ -757,6 +757,81 @@ async fn local_w1g_quickstart_accepts_publishes_reads_and_recovers_after_restart
 }
 
 #[tokio::test]
+async fn local_transaction_limit_rejects_without_acceptance_retries_and_recovers()
+-> Result<(), Box<dyn Error>> {
+    let data = LocalData::new();
+    let mut server = RunningServer::start(&data);
+    let address = server.address().await;
+    reject_unauthorized_credentials(&address, "rockstream_local", "wrong-password").await;
+    let (client, connection) = connect(&address).await;
+
+    client
+        .simple_query("SET rockstream.sequence = 1; BEGIN")
+        .await?;
+    for id in 1..=31 {
+        client
+            .simple_query(&format!(
+                "INSERT INTO customers (customer_id, region) VALUES ({id}, 'north')"
+            ))
+            .await?;
+    }
+    client
+        .simple_query("INSERT INTO orders (order_id, customer_id, amount) VALUES (1, 1, 7.00)")
+        .await?;
+    let error = client
+        .simple_query("INSERT INTO customers (customer_id, region) VALUES (32, 'north')")
+        .await
+        .expect_err("the thirty-third distinct change exceeds the configured limit");
+    assert_eq!(error.code().map(|code| code.code()), Some("54000"));
+    let error = client
+        .simple_query("COMMIT")
+        .await
+        .expect_err("a rejected transaction cannot commit");
+    assert_eq!(error.code().map(|code| code.code()), Some("25P02"));
+    client.simple_query("ROLLBACK").await?;
+    let status = client
+        .query_one("SELECT rockstream_write_status(1)", &[])
+        .await?
+        .get::<_, String>(0);
+    assert_eq!(
+        status, "not_found",
+        "rejected input was not durably accepted"
+    );
+    assert_eq!(read_rows(&client).await, Vec::new());
+
+    client
+        .simple_query("SET rockstream.sequence = 1; BEGIN")
+        .await?;
+    for id in 1..=31 {
+        client
+            .simple_query(&format!(
+                "INSERT INTO customers (customer_id, region) VALUES ({id}, 'north')"
+            ))
+            .await?;
+    }
+    client
+        .simple_query("INSERT INTO orders (order_id, customer_id, amount) VALUES (1, 1, 7.00)")
+        .await?;
+    client.simple_query("COMMIT").await?;
+    let accepted = write_status(&client, 1).await;
+    let expected = vec![("north".to_owned(), "1".to_owned(), "7.00".to_owned())];
+    wait_and_read(&client, &accepted, &expected).await;
+    drop(client);
+    connection.abort();
+    server.stop().await;
+
+    let mut restarted = RunningServer::start(&data);
+    let address = restarted.address().await;
+    let (client, connection) = connect(&address).await;
+    assert_eq!(write_status(&client, 1).await, accepted);
+    wait_and_read(&client, &accepted, &expected).await;
+    drop(client);
+    connection.abort();
+    restarted.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn local_query_grant_is_durable_and_removed_when_bootstrap_policy_changes()
 -> Result<(), Box<dyn Error>> {
     let data = LocalData::new();
