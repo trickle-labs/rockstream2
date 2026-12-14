@@ -65,6 +65,14 @@ Rockstream pursues a technology-independent IVM storage architecture in which op
 
 Use comparable named workloads and existing qualification evidence to judge the combined outcome, distinguishing inherent query/output work from avoidable storage work. This is an enduring product objective, not a promise of constant work, zero total dormant cost or a universal cold-start latency; numerical targets and selected mechanisms remain scoped to measured workload profiles. See [ADR 0004](../adr/0004-arrangement-storage.md#storage-evolution).
 
+### Secondary indexes (P1)
+
+Provide independently qualified secondary indexes on maintained relations after G2, initially non-unique equality lookup. Make selective reads follow matching keys rather than unrelated rows; reuse compatible arrangements where justified. Preserve exact bags, protected cuts, bounded maintenance/recovery and retirement. [P2.11](implementation-plan.md#secondary-indexes) stages selective serving and independently qualified extensions.
+
+### Unique constraints (P1)
+
+Provide explicit secondary uniqueness for direct-write tables at the accepted-input head and independently qualified opt-in derived keys at declared published cuts. Data integrity is valuable independently of optimizer savings. Use only enforced, appropriately certified or proven facts for correctness-sensitive rewrites, within their actual cut and state coverage. [P2.12](implementation-plan.md#unique-constraints) stages integrity, lifecycle and optimization independently of secondary indexing and the existing base gates.
+
 ### Zero-cost branching (P1)
 
 Make every published database version a potential shared base for independent incremental work. A team should be able to fork a retained version for a pricing simulation, a migration rehearsal or an isolated development or agent sandbox. Existing tables, SQL definitions, materialized views, maintained aggregates and their indexes come along. Production keeps advancing independently. A new or changed computation may still need backfill.

@@ -23,6 +23,14 @@ First-order IVM is the semantic and performance baseline. In **G3b-F**, qualify 
 
 Depth-one pipelining is the independent **G3b-P** optimization in [ADR 0005](0005-runtime-selection.md). It is not a prerequisite for sharing or factorization.
 
+### Constraint-aware IVM
+
+**Proposed post-G2 direction (P2.12), 2026-12-14.** Use enforced, trusted-source certified or algebraically proven facts only when they establish the exact required side condition (including NULLs, equality/collation, multiplicity, match existence and errors). Statistics, declarations and physical indexes alone are not proof. Bind facts to applicable relation, schema/plan/constraint generation, lineage and cut coverage. Proof MUST cover every logical state and probe on which the rule relies, including pre/post and intermediate cuts when used; uniqueness at two published endpoints does not establish it between them.
+
+When a fact changes or is lost (drop, schema/lineage change, restore, failed certification), do not merely replan against potentially incomplete operator state. Before affected execution uses the weaker facts, verify compatible state reuse or rebuild/replay to complete replacement state at a protected cut and atomically switch using the existing fenced lifecycle; otherwise stop/quarantine. Preserve the old generation and facts for protected cuts, or apply the existing explicit error/expiry contract. Test same-cut results **and the next update**, including the first duplicate-bearing update after dropping a key, against independent SQL and first-order execution across restart.
+
+Use existing qualified facts without waiting for [P2.12](../planning/implementation-plan.md#unique-constraints). A new optimization must earn measured benefit; enforcement of integrity need only meet its declared correctness/resource/service envelope. No new inference or state framework is selected.
+
 ### Autonomous workload optimization
 
 **Proposed direction for P5.6, 2026-12-12.** [FR-28](../planning/requirements.md#long-term-application-and-workload-requirements) asks whether one workload can meet freshness, latency and spend objectives together. Extend the [existing advisor](../design/semantics-and-compiler.md#g5-multi-term-monetary-cost-advisor-and-online-adaptive-replacement) in stages. A fixed plan remains available. Neither G3b nor the [three optimization tracks](../planning/implementation-plan.md#workload-optimization-tracks) requires an always-running controller. This proposal grants no new authority.
