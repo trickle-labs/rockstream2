@@ -2272,14 +2272,16 @@ fn stage_group_record(
     } else {
         ResultRecord::Group(ResultGroupRecord { members })
     };
-    let bytes = encode_result_record(&record, max_bytes, max_group_members)?;
-    if materialized_bytes
-        .checked_add(bytes.len())
-        .filter(|staging_bytes| *staging_bytes <= max_bytes)
-        .is_none()
-    {
-        return Err(RuntimeError::ResourceLimit);
-    }
+    let remaining = max_bytes
+        .checked_sub(materialized_bytes)
+        .ok_or(RuntimeError::ResourceLimit)?;
+    let bytes = encode_result_record(&record, remaining, max_group_members).map_err(|error| {
+        if matches!(error, DurableError::ResourceLimit) {
+            RuntimeError::ResourceLimit
+        } else {
+            error.into()
+        }
+    })?;
     Ok((bytes, materialized_rows, materialized_bytes))
 }
 
