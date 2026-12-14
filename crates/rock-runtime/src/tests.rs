@@ -1077,6 +1077,57 @@ fn slate_database_path_is_stable_and_scoped() {
 }
 
 #[tokio::test]
+async fn snapshot_batch_releases_serialization_before_write() {
+    const LEN: usize = 256 * 1024;
+    const CAPACITY: usize = LEN * 2;
+    let mut batch = None;
+    let released = allocation_counter::measure(|| {
+        let mut bytes = Vec::with_capacity(CAPACITY);
+        bytes.resize(LEN, 0x5a);
+        batch = Some(snapshot_write_batch("snapshot", bytes));
+    });
+    assert!(released.bytes_max >= (CAPACITY + LEN) as u64);
+    assert!(released.bytes_current >= LEN as i64);
+    assert!(released.bytes_current < CAPACITY as i64);
+
+    let mut old_batch = None;
+    let mut held_bytes = None;
+    let retained = allocation_counter::measure(|| {
+        let mut bytes = Vec::with_capacity(CAPACITY);
+        bytes.resize(LEN, 0x5a);
+        let mut batch = WriteBatch::new();
+        batch.put("snapshot", bytes.as_slice());
+        held_bytes = Some(bytes);
+        old_batch = Some(batch);
+    });
+    assert!(retained.bytes_current >= (CAPACITY + LEN) as i64);
+    drop((held_bytes, old_batch));
+    let dropped = allocation_counter::measure(|| {
+        let mut bytes = Vec::with_capacity(CAPACITY);
+        bytes.resize(LEN, 0x5a);
+        drop(snapshot_write_batch("snapshot", bytes));
+    });
+    assert_eq!(dropped.bytes_current, 0);
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let db = Db::builder(object_store::path::Path::from("batch-transfer"), store)
+        .build()
+        .await
+        .unwrap();
+    db.write(batch.take().unwrap())
+        .await
+        .unwrap()
+        .await_durable()
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get("snapshot").await.unwrap().unwrap().as_ref(),
+        vec![0x5a; LEN]
+    );
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn writer_epoch_probe_limit_fails_closed_and_raised_bound_recovers() {
     let root = object_store::path::Path::from("metadata/root");
     let path = slate_db_path(scope(), &root);
