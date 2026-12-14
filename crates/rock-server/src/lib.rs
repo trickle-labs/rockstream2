@@ -65,6 +65,8 @@ use tokio::sync::Notify;
 
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_STATEMENTS_PER_QUERY: usize = 16;
+const MAX_RESULT_ROWS: usize = 128;
+const MAX_RESULT_BYTES: usize = 64 * 1024;
 const CATALOG_ID_HEX_BYTES: usize = 32;
 const CATALOG_ROW_FRAMING_BYTES: usize = 40;
 static NEXT_READ_PIN: AtomicU64 = AtomicU64::new(1);
@@ -92,7 +94,9 @@ pub struct PgWireConfig {
     pub max_statement_bytes: usize,
     pub max_transaction_changes: usize,
     pub max_transaction_bytes: usize,
+    /// Must be between 1 and 128, inclusive.
     pub max_result_rows: usize,
+    /// Must be between 1 and 64 KiB, inclusive.
     pub max_result_bytes: usize,
     pub statement_timeout: Duration,
 }
@@ -481,7 +485,9 @@ fn validate_config(config: &PgWireConfig) -> Result<(), ServerError> {
         || config.max_transaction_changes == 0
         || config.max_transaction_bytes == 0
         || config.max_result_rows == 0
+        || config.max_result_rows > MAX_RESULT_ROWS
         || config.max_result_bytes == 0
+        || config.max_result_bytes > MAX_RESULT_BYTES
         || config.statement_timeout.is_zero()
         || config.tables.iter().any(|table| {
             table.schema.key.fields().is_empty()
@@ -3544,6 +3550,8 @@ mod tests {
             assert_eq!(bounded_execute_rows(rows, &config), rows);
         }
         assert_eq!(bounded_execute_rows(4, &config), 0);
+        assert_eq!(bounded_execute_rows(-1, &config), 0);
+        assert_eq!(bounded_execute_rows(i32::MAX, &config), 0);
 
         config.max_result_rows = 1;
         assert_eq!(bounded_execute_rows(1, &config), 1);
@@ -3553,6 +3561,28 @@ mod tests {
         config.max_result_bytes = 1;
         assert_eq!(bounded_execute_rows(1, &config), 1);
         assert_eq!(bounded_execute_rows(2, &config), 0);
+    }
+
+    #[test]
+    fn server_result_limits_fail_closed_at_supported_ceiling() {
+        let (schemas, _) = schemas_and_plan();
+        let mut config = config(&schemas);
+        assert!(validate_config(&config).is_ok());
+
+        config.max_result_rows = MAX_RESULT_ROWS + 1;
+        assert!(matches!(
+            validate_config(&config),
+            Err(ServerError::InvalidConfig(_))
+        ));
+        config.max_result_rows = MAX_RESULT_ROWS;
+        config.max_result_bytes = MAX_RESULT_BYTES + 1;
+        assert!(matches!(
+            validate_config(&config),
+            Err(ServerError::InvalidConfig(_))
+        ));
+        config.max_result_bytes = 1;
+        config.max_result_rows = 1;
+        assert!(validate_config(&config).is_ok());
     }
 
     async fn start_server<'plan>(
