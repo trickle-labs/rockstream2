@@ -64,6 +64,12 @@ def expect(actual, expected, label):
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
+def validate_cli_smoke_output(output):
+    if (b"test silo_w1g_accepts_publishes_and_recovers ... ok\n" not in output
+            or b"test result: ok. 1 passed; 0 failed;" not in output):
+        raise AssertionError("CLI Silo test did not report exactly one passing test")
+
+
 def expect_negative(result, marker, label):
     if result.returncode == 0 or marker not in result.stderr:
         raise AssertionError(f"{label}: {result.stderr!r}")
@@ -686,10 +692,24 @@ def main():
         transport_reconciliation()
         if len(sys.argv) == 2:
             slate_recovery(sys.argv[1])
+            cli_bucket = "g2-cli-smoke"
+            created = request("PUT", base=f"http://127.0.0.1:{PORT}/{cli_bucket}")
+            expect(created[0], 200, "create isolated CLI bucket")
+            cli_env = silo_environment()
+            cli_env.update(ROCKSTREAM_SILO_ISOLATED="1", ROCKSTREAM_SILO_PORT=str(PORT),
+                           ROCKSTREAM_SILO_BUCKET=cli_bucket)
+            cli_result = subprocess.run(["cargo", "test", "-p", "rock-cli", "--locked", "--test", "local_quickstart",
+                                         "silo_w1g_accepts_publishes_and_recovers", "--", "--ignored", "--exact"],
+                                        timeout=460, env=cli_env, capture_output=True)
+            if cli_result.returncode:
+                raise AssertionError(f"CLI Silo test exited {cli_result.returncode}; run the ignored test "
+                                     "with --nocapture against a disposable Silo for diagnostics")
+            validate_cli_smoke_output(cli_result.stdout)
         elif len(sys.argv) > 2:
             raise ValueError("usage: silo_smoke.py [slate-probe-binary]")
         print(json.dumps({"result": "pass", "image": IMAGE,
                           "slatedb_recovery": "pass" if len(sys.argv) == 2 else "not run",
+                          "cli_silo_w1g": "pass" if len(sys.argv) == 2 else "not run",
                           "lost_response_transport": "pass",
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],

@@ -3,7 +3,8 @@ use futures_util::{StreamExt, stream::BoxStream};
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
     PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, RenameOptions, RetryConfig,
-    UpdateVersion, azure::MicrosoftAzureBuilder, local::LocalFileSystem, path::Path,
+    UpdateVersion, aws::AmazonS3Builder, azure::MicrosoftAzureBuilder, local::LocalFileSystem,
+    path::Path,
 };
 use pgwire::api::auth::{AuthSource, LoginInfo, Password, cleartext::CleartextPasswordAuth};
 use pgwire::error::PgWireResult;
@@ -51,6 +52,8 @@ const MAX_QUERY_IDENTITIES: usize = 15;
 #[derive(Debug)]
 struct Config {
     backend: Backend,
+    silo_port: Option<u16>,
+    silo_bucket: Option<String>,
     data_dir: PathBuf,
     port: u16,
     max_connections: usize,
@@ -68,6 +71,7 @@ struct ConfiguredPrincipal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Backend {
     Local,
+    Silo,
     Azure,
 }
 
@@ -75,6 +79,7 @@ impl Backend {
     fn as_str(self) -> &'static str {
         match self {
             Self::Local => "local",
+            Self::Silo => "silo-local",
             Self::Azure => "azure-qualification",
         }
     }
@@ -92,6 +97,8 @@ impl Config {
     {
         let mut config = Self {
             backend: Backend::Local,
+            silo_port: None,
+            silo_bucket: None,
             data_dir: PathBuf::from("rockstream-data"),
             port: 55432,
             max_connections: MAX_CONNECTIONS,
@@ -140,11 +147,31 @@ impl Config {
                 "--backend" => {
                     config.backend = match value.as_str() {
                         "local" => Backend::Local,
+                        "silo" => Backend::Silo,
                         "azure" => Backend::Azure,
-                        _ => return Err("backend must be local or azure".to_owned()),
+                        _ => return Err("backend must be local, silo or azure".to_owned()),
                     }
                 }
                 "--data-dir" => config.data_dir = PathBuf::from(value),
+                "--silo-port" => {
+                    let port: u16 = value.parse().map_err(|_| "invalid Silo port".to_owned())?;
+                    if port == 0 {
+                        return Err("invalid Silo port".to_owned());
+                    }
+                    config.silo_port = Some(port);
+                }
+                "--silo-bucket" => {
+                    if !(3..=63).contains(&value.len())
+                        || !value
+                            .bytes()
+                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                        || value.starts_with('-')
+                        || value.ends_with('-')
+                    {
+                        return Err("invalid Silo bucket".to_owned());
+                    }
+                    config.silo_bucket = Some(value);
+                }
                 "--port" => config.port = value.parse().map_err(|_| "invalid port".to_owned())?,
                 "--max-connections" => {
                     config.max_connections =
@@ -152,6 +179,15 @@ impl Config {
                 }
                 _ => return Err("unknown option".to_owned()),
             }
+        }
+        if (config.backend == Backend::Silo)
+            != (config.silo_port.is_some() && config.silo_bucket.is_some())
+            || (config.backend != Backend::Silo
+                && (config.silo_port.is_some() || config.silo_bucket.is_some()))
+        {
+            return Err(
+                "Silo requires --silo-port and --silo-bucket only with --backend silo".to_owned(),
+            );
         }
         if config.select_grants.iter().any(|principal| {
             !config
@@ -203,11 +239,11 @@ fn bounded_usize(name: &str, value: &str, minimum: usize, maximum: usize) -> Res
 fn print_help() {
     println!(
         "Rockstream W1-G profile\n\
-         Usage: rockstream [--backend local|azure] [--data-dir PATH] [--port PORT] [--max-connections N] [--allow-view-drop]\n\
+         Usage: rockstream [--backend local|silo|azure] [--silo-port PORT --silo-bucket NAME] [--data-dir PATH] [--port PORT] [--max-connections N] [--allow-view-drop]\n\
          Optional query roles: repeat --query-identity name=env:NAME or name=file:/absolute/path and --grant-select name.\n\
          Probe: rockstream probe PORT (checks the loopback listener for up to 250 ms)\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
-         The local backend is the default; --data-dir applies only to it. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. Run one process at a time and confirm its predecessor has stopped. Azure provider behavior is not qualified by this option.\n\
+         The local backend is the default; --data-dir applies only to it. Silo is for local development and requires a pre-created isolated bucket and loopback port; use the existing local Silo test credentials. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. Run one process at a time and confirm its predecessor has stopped. Provider behavior is not qualified by these options.\n\
          View retirement is denied by default; --allow-view-drop authorizes it for the configured local principal.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
          Defaults: local data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
@@ -453,6 +489,14 @@ async fn run(
     let credentials = Arc::new(LocalCredentials(credential_values));
     let store: Arc<dyn ObjectStore> = match config.backend {
         Backend::Local => Arc::new(LocalDurableStore::new(&config.data_dir)?),
+        Backend::Silo => silo_store(
+            config.silo_port.expect("validated Silo port"),
+            config
+                .silo_bucket
+                .as_deref()
+                .expect("validated Silo bucket"),
+            durable_limits.max_attempts,
+        )?,
         Backend::Azure => azure_store_from_env(durable_limits.max_attempts)?,
     };
     let root = Path::from("metadata/root");
@@ -906,6 +950,27 @@ fn azure_retry_config(max_attempts: usize) -> Result<RetryConfig, &'static str> 
     })
 }
 
+fn silo_store(
+    port: u16,
+    bucket: &str,
+    max_attempts: usize,
+) -> Result<Arc<dyn ObjectStore>, Box<dyn Error>> {
+    // An explicit excluded proxy disables reqwest's ambient system proxy for this loopback-only store.
+    let store = AmazonS3Builder::new()
+        .with_bucket_name(bucket)
+        .with_region("us-east-1")
+        .with_endpoint(format!("http://127.0.0.1:{port}"))
+        .with_access_key_id("rockstream-local")
+        .with_secret_access_key("rockstream-local-test-only")
+        .with_allow_http(true)
+        .with_proxy_url("http://127.0.0.1:9")
+        .with_proxy_excludes("127.0.0.1")
+        .with_retry(azure_retry_config(max_attempts)?)
+        .build()
+        .map_err(|_| "Silo object-store configuration failed")?;
+    Ok(Arc::new(store))
+}
+
 /// Return only an allowlisted Azure builder error category.
 ///
 /// `object_store` 0.14.2 keeps several Azure builder error types private and wraps them in
@@ -1214,6 +1279,44 @@ mod tests {
         assert!(Config::parse_args(["--workers", "2"]).is_err());
         assert!(Config::parse_args(["--blocking-threads", "2"]).is_err());
         assert!(Config::parse_args(["--backend", "unknown"]).is_err());
+        assert!(Config::parse_args(["--backend", "silo"]).is_err());
+        assert!(Config::parse_args(["--silo-port", "19020"]).is_err());
+        assert!(
+            Config::parse_args([
+                "--backend",
+                "silo",
+                "--silo-port",
+                "0",
+                "--silo-bucket",
+                "test-bucket"
+            ])
+            .is_err()
+        );
+        assert!(
+            Config::parse_args([
+                "--backend",
+                "silo",
+                "--silo-port",
+                "19020",
+                "--silo-bucket",
+                "bad.bucket"
+            ])
+            .is_err()
+        );
+        let silo = Config::parse_args([
+            "--backend",
+            "silo",
+            "--silo-port",
+            "19020",
+            "--silo-bucket",
+            "test-bucket",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (silo.backend, silo.silo_port, silo.silo_bucket.as_deref()),
+            (Backend::Silo, Some(19020), Some("test-bucket"))
+        );
         assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
         assert!(Config::parse_args(["--help"]).unwrap().is_none());
     }

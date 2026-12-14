@@ -16,8 +16,18 @@ from unittest.mock import MagicMock, patch
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
                         run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
                         validate_layout_idle, validate_paired_read, validate_paired_write, validate_serialized,
-                        validate_synthetic_baselines, wait_for_ready)
+                        validate_synthetic_baselines, validate_cli_smoke_output, wait_for_ready)
 from transport_fault import SingleFaultProxy
+
+
+class CliEvidenceTests(unittest.TestCase):
+    def test_requires_the_named_test_to_pass(self):
+        validate_cli_smoke_output(b"test silo_w1g_accepts_publishes_and_recovers ... ok\n"
+                                  b"test result: ok. 1 passed; 0 failed; 0 ignored\n")
+        for output in (b"test result: ok. 0 passed; 0 failed;\n",
+                       b"test result: ok. 1 passed; 0 failed;\n"):
+            with self.subTest(output=output), self.assertRaises(AssertionError):
+                validate_cli_smoke_output(output)
 
 
 class SerializedEvidenceTests(unittest.TestCase):

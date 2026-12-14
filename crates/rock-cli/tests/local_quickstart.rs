@@ -96,6 +96,22 @@ impl RunningServer {
         pause_after_accept: bool,
         grant_select: bool,
     ) -> Self {
+        Self::start_with_store(
+            data,
+            allow_view_drop,
+            pause_after_accept,
+            grant_select,
+            None,
+        )
+    }
+
+    fn start_with_store(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+        grant_select: bool,
+        silo: Option<(&str, &str, &str)>,
+    ) -> Self {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
         let reader_password_file = data.0.join("reader-password");
@@ -112,6 +128,20 @@ impl RunningServer {
             "--max-connections",
             "4",
         ]);
+        if let Some((port, bucket, proxy)) = silo {
+            command.args([
+                "--backend",
+                "silo",
+                "--silo-port",
+                port,
+                "--silo-bucket",
+                bucket,
+            ]);
+            command
+                .env("HTTP_PROXY", proxy)
+                .env("ALL_PROXY", proxy)
+                .env("NO_PROXY", "");
+        }
         if allow_view_drop {
             command.arg("--allow-view-drop");
         }
@@ -283,7 +313,7 @@ impl RunningServer {
         }
     }
 
-    #[cfg(feature = "test-publication-gate")]
+    #[cfg(any(unix, feature = "test-publication-gate"))]
     async fn kill(mut self) {
         let mut child = self.child.take().expect("server process exists");
         child.kill().expect("kill the local server process");
@@ -296,6 +326,50 @@ impl RunningServer {
             "SIGKILL unexpectedly exited successfully"
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an explicitly prepared disposable local Silo bucket"]
+async fn silo_w1g_accepts_publishes_and_recovers() {
+    assert_eq!(
+        std::env::var("ROCKSTREAM_SILO_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let port = std::env::var("ROCKSTREAM_SILO_PORT").expect("Silo port");
+    let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET").expect("isolated Silo bucket");
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy trap");
+    proxy.set_nonblocking(true).expect("nonblocking proxy trap");
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    tokio::time::timeout(Duration::from_secs(420), async {
+        let data = LocalData::new();
+        for phase in ["write", "recover", "winner"] {
+            let mut server = RunningServer::start_with_store(
+                &data,
+                false,
+                false,
+                false,
+                Some((&port, &bucket, &proxy_url)),
+            );
+            let output = run_chart_driver(&data, &server.address().await, phase, "1");
+            assert!(
+                output.contains("1 passed; 0 failed"),
+                "Silo {phase} failed: {output}"
+            );
+            if phase == "write" {
+                server.kill().await;
+            } else {
+                server.stop().await;
+            }
+        }
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "Silo requests reached the ambient proxy"
+        );
+    })
+    .await
+    .expect("Silo driver exceeded timeout");
 }
 
 impl Drop for RunningServer {
