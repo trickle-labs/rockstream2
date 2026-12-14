@@ -1,11 +1,21 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
 const source = fs.readFileSync(`${__dirname}/isolation-probe.js`, 'utf8');
+
+const processResult = spawnSync(process.execPath, [`${__dirname}/isolation-probe.js`], {
+  env: {}, encoding: 'utf8', timeout: 10000,
+});
+assert.equal(processResult.error, undefined);
+assert.equal(processResult.signal, null);
+assert.equal(processResult.status, 2);
+assert.equal(processResult.stdout, 'BAD_CONFIG\n');
+assert.equal(processResult.stderr, '');
 
 function run(scenario) {
   const socket = new EventEmitter();
