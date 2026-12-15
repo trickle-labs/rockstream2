@@ -1,4 +1,9 @@
+{{ if eq .Values.backend "silo" }}
+This test-only profile uses a loopback Silo sidecar and retains only its object-data PVC.
+It is for the single-node lifecycle smoke; it is not provider or cross-Pod fencing evidence.
+{{ else }}
 This chart runs the trusted, loopback-only local profile. It creates no client Service.
+{{ end }}
 Use port-forwarding from the machine running kubectl:
 
   kubectl port-forward pod/{{ .Release.Name }}-0 55432:55432

@@ -29,17 +29,30 @@ spec:
         - name: rockstream
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{ if and (ne .Values.backend "local") (ne .Values.backend "azure") }}
-          {{ fail "backend must be local or azure" }}
+          {{ if and (ne .Values.backend "local") (ne .Values.backend "azure") (ne .Values.backend "silo") }}
+          {{ fail "backend must be local, azure or silo (test-only)" }}
           {{ end }}
           {{ if eq .Values.backend "azure" }}
           args:
             - --backend
             - azure
           {{ end }}
+          {{ if eq .Values.backend "silo" }}
+          args:
+            - --backend
+            - silo
+            - --silo-port
+            - "9000"
+            - --silo-bucket
+            - {{ printf "rs-%s" .Release.Name | quote }}
+          {{ end }}
           env:
             - name: ROCKSTREAM_LOCAL_PASSWORD_FILE
               value: /run/secrets/rockstream-local-password
+            {{ if eq .Values.backend "silo" }}
+            - name: HOME
+              value: /tmp
+            {{ end }}
             {{ if eq .Values.backend "azure" }}
             - name: AZURE_STORAGE_ACCOUNT
               value: {{ required "azure.account is required when backend=azure" .Values.azure.account | quote }}
@@ -83,12 +96,99 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            {{ if ne .Values.backend "silo" }}
             - name: data
               mountPath: /var/lib/rockstream
+            {{ end }}
+            {{ if eq .Values.backend "silo" }}
+            - name: tmp
+              mountPath: /tmp
+            {{ end }}
             - name: password
               mountPath: /run/secrets
               readOnly: true
+      {{ if eq .Values.backend "silo" }}
+      initContainers:
+        - name: silo
+          image: pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329
+          imagePullPolicy: IfNotPresent
+          restartPolicy: Always
+          command: ["/usr/bin/silo"]
+          args: ["server", "--address", "127.0.0.1:9000", "--console-address", "127.0.0.1:9001", "/data"]
+          env:
+            - name: MINIO_ROOT_USER
+              value: rockstream-local
+            - name: MINIO_ROOT_PASSWORD
+              value: rockstream-local-test-only
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          startupProbe:
+            exec:
+              command: ["/usr/bin/silo", "healthcheck", "--address", "127.0.0.1:9000", "live"]
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
+          readinessProbe:
+            exec:
+              command: ["/usr/bin/silo", "healthcheck", "--address", "127.0.0.1:9000", "live"]
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          resources:
+            requests:
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          volumeMounts:
+            - name: silo-data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+        - name: silo-bucket
+          image: curlimages/curl@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6
+          imagePullPolicy: IfNotPresent
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              status=$(curl --silent --show-error --max-time 5 --aws-sigv4 aws:amz:us-east-1:s3 \
+                --user "$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD" --request PUT \
+                --output /dev/null --write-out '%{http_code}' \
+                "http://127.0.0.1:9000/rs-{{ .Release.Name }}")
+              case "$status" in
+                200) ;;
+                409)
+                  existing=$(curl --silent --show-error --max-time 5 --aws-sigv4 aws:amz:us-east-1:s3 \
+                    --user "$MINIO_ROOT_USER:$MINIO_ROOT_PASSWORD" --request GET \
+                    --output /dev/null --write-out '%{http_code}' \
+                    "http://127.0.0.1:9000/rs-{{ .Release.Name }}?location")
+                  test "$existing" = 200
+                  ;;
+                *) exit 1 ;;
+              esac
+          env:
+            - name: MINIO_ROOT_USER
+              value: rockstream-local
+            - name: MINIO_ROOT_PASSWORD
+              value: rockstream-local-test-only
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests:
+              memory: 16Mi
+            limits:
+              memory: 64Mi
+      {{ end }}
       volumes:
+        {{ if eq .Values.backend "silo" }}
+        - name: tmp
+          emptyDir: {}
+        {{ end }}
         - name: password
           secret:
             secretName: {{ required "auth.existingSecret is required" .Values.auth.existingSecret | quote }}
@@ -98,7 +198,7 @@ spec:
                 path: rockstream-local-password
   volumeClaimTemplates:
     - metadata:
-        name: data
+        name: {{ if eq .Values.backend "silo" }}silo-data{{ else }}data{{ end }}
       spec:
         accessModes: ["ReadWriteOnce"]
         {{- if .Values.persistence.storageClassName }}
