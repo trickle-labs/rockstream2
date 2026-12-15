@@ -16,7 +16,8 @@ from unittest.mock import MagicMock, patch
 from silo_smoke import (expect_http_metrics, expect_negative, expect_probe_isolation, request,
                         run_freshness, slate_recovery, validate_freshness_output, validate_layout_cold,
                         validate_layout_idle, validate_paired_read, validate_paired_write, validate_serialized,
-                        validate_synthetic_baselines, validate_cli_smoke_output, wait_for_ready)
+                        validate_synthetic_baselines, validate_cli_smoke_output,
+                        validate_cli_smoke_result, wait_for_ready)
 from transport_fault import SingleFaultProxy
 
 
@@ -35,6 +36,20 @@ class CliEvidenceTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             validate_cli_smoke_output(b"test silo_w1g_accepts_publishes_and_recovers ... ok\n"
                                       b"test result: ok. 1 passed; 0 failed;", name)
+
+    def test_failure_includes_bounded_captured_diagnostics(self):
+        result = SimpleNamespace(
+            returncode=1,
+            stdout=b"stdout-head" + b"x" * 9000 + b"stdout-tail",
+            stderr=b"stderr-head" + b"y" * 9000 + b"stderr-tail",
+        )
+        with self.assertRaisesRegex(AssertionError, "exited 1") as failure:
+            validate_cli_smoke_result(result)
+        diagnostic = str(failure.exception)
+        self.assertNotIn("stdout-head", diagnostic)
+        self.assertNotIn("stderr-head", diagnostic)
+        self.assertIn("stdout-tail", diagnostic)
+        self.assertIn("stderr-tail", diagnostic)
 
 
 class SerializedEvidenceTests(unittest.TestCase):

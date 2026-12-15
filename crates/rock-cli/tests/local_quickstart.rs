@@ -105,13 +105,13 @@ impl RunningServer {
         )
     }
 
-    fn start_with_store(
+    fn command(
         data: &LocalData,
         allow_view_drop: bool,
         pause_after_accept: bool,
         grant_select: bool,
         silo: Option<(&str, &str, &str)>,
-    ) -> Self {
+    ) -> Command {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
         let reader_password_file = data.0.join("reader-password");
@@ -172,11 +172,27 @@ impl RunningServer {
             !pause_after_accept,
             "publication gate requires its test feature"
         );
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start local Rockstream executable");
+        command
+    }
+
+    fn start_with_store(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+        grant_select: bool,
+        silo: Option<(&str, &str, &str)>,
+    ) -> Self {
+        let mut child = Self::command(
+            data,
+            allow_view_drop,
+            pause_after_accept,
+            grant_select,
+            silo,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start local Rockstream executable");
         let stdout = child.stdout.take().expect("capture readiness output");
         let mut stderr_capture = child.stderr.take().expect("capture startup diagnostics");
         let (stderr_sender, stderr) = mpsc::channel();
@@ -328,6 +344,39 @@ impl RunningServer {
     }
 }
 
+fn expect_silo_owner_lock(data: &LocalData, port: &str, bucket: &str, proxy: &str) {
+    let mut child = RunningServer::command(data, false, false, false, Some((port, bucket, proxy)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start competing Silo CLI process");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if child
+            .try_wait()
+            .expect("inspect competing Silo process")
+            .is_some()
+        {
+            let output = child
+                .wait_with_output()
+                .expect("collect competing Silo diagnostics");
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "competing Silo owner started");
+            assert!(
+                diagnostic.contains("another Silo owner already holds the per-user lock"),
+                "unexpected competing-owner failure: {diagnostic}"
+            );
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("stop unexpected competing Silo owner");
+            let status = child.wait().expect("reap competing Silo process");
+            panic!("competing Silo owner remained active: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
 #[cfg(unix)]
 #[tokio::test]
 #[ignore = "requires an explicitly prepared disposable local Silo bucket"]
@@ -351,12 +400,23 @@ async fn silo_w1g_accepts_publishes_and_recovers() {
                 false,
                 Some((&port, &bucket, &proxy_url)),
             );
-            let output = run_chart_driver(&data, &server.address().await, phase, "1");
+            let address = server.address().await;
+            let output = run_chart_driver(&data, &address, phase, "1");
             assert!(
                 output.contains("1 passed; 0 failed"),
                 "Silo {phase} failed: {output}"
             );
             if phase == "write" {
+                let competing_data = LocalData::new();
+                expect_silo_owner_lock(&competing_data, &port, &bucket, &proxy_url);
+                let (client, connection) = connect(&address).await;
+                assert_eq!(
+                    read_rows(&client).await,
+                    expected_w1g_cut(2),
+                    "the active owner still serves the exact cut after two writes and a rejected competitor"
+                );
+                drop(client);
+                connection.abort();
                 server.kill().await;
             } else {
                 server.stop().await;

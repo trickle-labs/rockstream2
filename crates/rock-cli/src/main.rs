@@ -243,7 +243,7 @@ fn print_help() {
          Optional query roles: repeat --query-identity name=env:NAME or name=file:/absolute/path and --grant-select name.\n\
          Probe: rockstream probe PORT (checks the loopback listener for up to 250 ms)\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
-         The local backend is the default; --data-dir applies only to it. Silo is for local development and requires a pre-created isolated bucket and loopback port; use the existing local Silo test credentials. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. Run one process at a time and confirm its predecessor has stopped. Provider behavior is not qualified by these options.\n\
+         The local backend is the default; --data-dir applies only to it. Silo is for local development and requires a pre-created isolated bucket and loopback port; it serializes Silo CLI owners sharing this home directory. Use the existing local Silo test credentials. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. Run one process at a time and confirm its predecessor has stopped. Provider behavior is not qualified by these options.\n\
          View retirement is denied by default; --allow-view-drop authorizes it for the configured local principal.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
          Defaults: local data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
@@ -283,6 +283,15 @@ fn main() -> ExitCode {
         }
     };
 
+    let owner_lock = match acquire_backend_owner_lock(&config) {
+        Ok(lock) => lock,
+        Err(error) => {
+            eprintln!("rockstream owner lock failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Keep predecessor exclusion through unwind; the OS releases the lock at process exit.
+    std::mem::forget(owner_lock);
     match Builder::new_multi_thread()
         .worker_threads(TOKIO_WORKER_THREADS)
         .max_blocking_threads(TOKIO_MAX_BLOCKING_THREADS)
@@ -479,12 +488,6 @@ async fn run(
     owner_secret_reference: SecretReference,
     credential_values: BTreeMap<String, Vec<u8>>,
 ) -> Result<(), Box<dyn Error>> {
-    let _owner_lock = if config.backend == Backend::Local {
-        fs::create_dir_all(&config.data_dir)?;
-        Some(acquire_local_owner_lock(&config.data_dir)?)
-    } else {
-        None
-    };
     let (durable_limits, runtime_limits) = local_limits();
     let credentials = Arc::new(LocalCredentials(credential_values));
     let store: Arc<dyn ObjectStore> = match config.backend {
@@ -1042,18 +1045,52 @@ fn azure_store_from_env(max_attempts: usize) -> Result<Arc<dyn ObjectStore>, Box
     Ok(Arc::new(store))
 }
 
+fn acquire_backend_owner_lock(config: &Config) -> Result<Option<File>, std::io::Error> {
+    match config.backend {
+        Backend::Local => {
+            fs::create_dir_all(&config.data_dir)?;
+            acquire_local_owner_lock(&config.data_dir).map(Some)
+        }
+        Backend::Silo => acquire_silo_owner_lock().map(Some),
+        Backend::Azure => Ok(None),
+    }
+}
+
 fn acquire_local_owner_lock(data_dir: &FsPath) -> Result<File, std::io::Error> {
+    acquire_owner_lock(
+        &data_dir.join("owner.lock"),
+        "another local owner already holds this data directory",
+    )
+}
+
+fn acquire_silo_owner_lock() -> Result<File, std::io::Error> {
+    let home = env::home_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "home directory is required for the per-user Silo owner lock",
+        )
+    })?;
+    let lock_dir = home.join(".rockstream");
+    fs::create_dir_all(&lock_dir)?;
+    acquire_owner_lock(
+        &lock_dir.join("silo-owner.lock"),
+        "another Silo owner already holds the per-user lock",
+    )
+}
+
+fn acquire_owner_lock(path: &FsPath, conflict: &'static str) -> Result<File, std::io::Error> {
+    // shortcut: serializes CLIs sharing one home directory; broaden only for a supported multi-home/user/container profile.
     let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(data_dir.join("owner.lock"))?;
+        .open(path)?;
     match lock.try_lock() {
         Ok(()) => Ok(lock),
         Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
             std::io::ErrorKind::AlreadyExists,
-            "another local owner already holds this data directory",
+            conflict,
         )),
         Err(std::fs::TryLockError::Error(error)) => Err(error),
     }
@@ -1319,6 +1356,27 @@ mod tests {
         );
         assert!(bounded_usize("max-connections", "5", 1, MAX_CONNECTIONS).is_err());
         assert!(Config::parse_args(["--help"]).unwrap().is_none());
+    }
+
+    #[test]
+    fn owner_lock_rejects_a_competitor_until_the_owner_releases_it() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!("rockstream-owner-lock-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("owner.lock");
+
+        let owner = acquire_owner_lock(&path, "another owner holds the lock").unwrap();
+        let error = acquire_owner_lock(&path, "another owner holds the lock").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(error.to_string(), "another owner holds the lock");
+
+        drop(owner);
+        let replacement = acquire_owner_lock(&path, "another owner holds the lock").unwrap();
+        drop(replacement);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -70,6 +70,16 @@ def validate_cli_smoke_output(output, test="silo_w1g_accepts_publishes_and_recov
         raise AssertionError("CLI Silo test did not report exactly one passing test")
 
 
+def validate_cli_smoke_result(result, test="silo_w1g_accepts_publishes_and_recovers"):
+    if result.returncode:
+        stdout = result.stdout[-8192:].decode("utf-8", errors="replace")
+        stderr = result.stderr[-8192:].decode("utf-8", errors="replace")
+        raise AssertionError(
+            f"CLI Silo test exited {result.returncode}; stdout tail={stdout!r}; stderr tail={stderr!r}"
+        )
+    validate_cli_smoke_output(result.stdout, test)
+
+
 def expect_negative(result, marker, label):
     if result.returncode == 0 or marker not in result.stderr:
         raise AssertionError(f"{label}: {result.stderr!r}")
@@ -701,10 +711,7 @@ def main():
             cli_result = subprocess.run(["cargo", "test", "-p", "rock-cli", "--locked", "--test", "local_quickstart",
                                          "silo_w1g_accepts_publishes_and_recovers", "--", "--ignored", "--exact"],
                                         timeout=460, env=cli_env, capture_output=True)
-            if cli_result.returncode:
-                raise AssertionError(f"CLI Silo test exited {cli_result.returncode}; run the ignored test "
-                                     "with --nocapture against a disposable Silo for diagnostics")
-            validate_cli_smoke_output(cli_result.stdout)
+            validate_cli_smoke_result(cli_result)
             crash_bucket = "g2-cli-crash"
             created = request("PUT", base=f"http://127.0.0.1:{PORT}/{crash_bucket}")
             expect(created[0], 200, "create isolated CLI crash bucket")
@@ -714,10 +721,7 @@ def main():
                                            "test-publication-gate", "--test", "local_quickstart", crash_test,
                                            "--", "--ignored", "--exact"],
                                           timeout=460, env=cli_env, capture_output=True)
-            if crash_result.returncode:
-                raise AssertionError(f"CLI Silo crash test exited {crash_result.returncode}; run the ignored "
-                                     "test with --nocapture against a disposable Silo for diagnostics")
-            validate_cli_smoke_output(crash_result.stdout, crash_test)
+            validate_cli_smoke_result(crash_result, crash_test)
         elif len(sys.argv) > 2:
             raise ValueError("usage: silo_smoke.py [slate-probe-binary]")
         print(json.dumps({"result": "pass", "image": IMAGE,
