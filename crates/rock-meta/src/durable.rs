@@ -2423,8 +2423,8 @@ impl DurableAdmission {
         {
             return Err(DurableError::ResourceLimit);
         }
-        validate_source_identity(&input)?;
-        let payload = encode_payload(&input, self.limits.max_segment_bytes)?;
+        validate_source_identity(input)?;
+        let payload = encode_payload(input, self.limits.max_segment_bytes)?;
         let digest = PayloadDigest(Sha256::digest(payload).into());
         match self.recorded(input.identity, digest)? {
             Some(outcome) => Ok(Some(DurableInputReceipt {
@@ -6898,17 +6898,13 @@ fn encode_payload_refs(
     encoder.sealed()
 }
 
-fn decode_payload(
-    bytes: &[u8],
-    limit: usize,
-) -> Result<
-    (
-        Vec<RelationSchema>,
-        Vec<crate::PkChange>,
-        Option<SourceTransactionIdentity>,
-    ),
-    DurableError,
-> {
+type DecodedPayload = (
+    Vec<RelationSchema>,
+    Vec<crate::PkChange>,
+    Option<SourceTransactionIdentity>,
+);
+
+fn decode_payload(bytes: &[u8], limit: usize) -> Result<DecodedPayload, DurableError> {
     let mut decoder = Decoder::new_with_versions(
         bytes,
         limit,
