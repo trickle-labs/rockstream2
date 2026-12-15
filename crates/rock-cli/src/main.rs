@@ -604,7 +604,12 @@ async fn run(
         .map_err(|error| std::io::Error::other(format!("open initial durable view: {error:?}")))?
     };
 
-    let listen = TcpListener::bind(("127.0.0.1", config.port)).await?;
+    #[cfg(feature = "test-publication-gate")]
+    let listen_address = env::var("ROCKSTREAM_TEST_LISTEN_ADDRESS")
+        .unwrap_or_else(|_| format!("127.0.0.1:{}", config.port));
+    #[cfg(not(feature = "test-publication-gate"))]
+    let listen_address = format!("127.0.0.1:{}", config.port);
+    let listen = TcpListener::bind(&listen_address).await?;
     let address = listen.local_addr()?;
     let authorization_catalog = runtime.catalog_snapshot().await?;
     let authorization = AuthorizationPolicy {
@@ -658,6 +663,11 @@ async fn run(
     #[cfg(feature = "test-publication-gate")]
     let server = match env::var_os("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR") {
         Some(directory) => server.pause_publication_after_accept_for_test(PathBuf::from(directory)),
+        None => server,
+    };
+    #[cfg(feature = "test-publication-gate")]
+    let server = match env::var_os("ROCKSTREAM_TEST_CGROUP_OOM_AFTER_ACCEPT_DIR") {
+        Some(directory) => server.exhaust_cgroup_after_accept_for_test(PathBuf::from(directory))?,
         None => server,
     };
     let mut shutdown_signal = ShutdownSignal::install()?;
