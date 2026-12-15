@@ -413,7 +413,7 @@ fn canonical_delta_rejects_vector_budget_before_allocation_and_retries() {
 }
 
 #[test]
-fn canonical_delta_charges_source_and_copied_row_capacity() {
+fn canonical_delta_checks_source_and_materialized_row_capacity() {
     let schema = Schema::new(vec![
         field(100, "text", LogicalType::BinaryUtf8V1),
         field(101, "numeric", LogicalType::Numeric),
