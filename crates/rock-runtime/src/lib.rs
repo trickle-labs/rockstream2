@@ -2307,6 +2307,7 @@ fn stage_group_record(
     Ok((bytes, materialized_rows, materialized_bytes))
 }
 
+// shortcut: this is a logical per-view budget; revisit when physical ownership of aliases and dependencies is enforceable.
 fn canonical_result_delta(
     rows: &[(Row, i64)],
     max_rows: usize,
@@ -2315,6 +2316,11 @@ fn canonical_result_delta(
     if rows.len() > max_rows {
         return Err(RuntimeError::ResourceLimit);
     }
+    let requested_bytes = rows
+        .len()
+        .checked_mul(size_of::<(Row, i64)>())
+        .filter(|bytes| *bytes <= max_bytes)
+        .ok_or(RuntimeError::ResourceLimit)?;
     let mut canonical = Vec::new();
     canonical
         .try_reserve_exact(rows.len())
@@ -2322,8 +2328,10 @@ fn canonical_result_delta(
     let mut bytes = canonical
         .capacity()
         .checked_mul(size_of::<(Row, i64)>())
+        .filter(|bytes| *bytes <= max_bytes && *bytes >= requested_bytes)
         .ok_or(RuntimeError::ResourceLimit)?;
     for (row, weight) in rows {
+        let bytes_before_row = bytes;
         let next_bytes = bytes
             .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
             .ok_or(RuntimeError::ResourceLimit)?;
@@ -2332,7 +2340,19 @@ fn canonical_result_delta(
         }
         bytes = next_bytes;
         if *weight != 0 {
-            canonical.push((row.clone(), *weight));
+            let copied = row.try_clone().map_err(|_| RuntimeError::ResourceLimit)?;
+            let copied_bytes = bytes_before_row
+                .checked_add(
+                    copied
+                        .allocated_bytes()
+                        .ok_or(RuntimeError::ResourceLimit)?,
+                )
+                .ok_or(RuntimeError::ResourceLimit)?;
+            bytes = bytes.max(copied_bytes);
+            if bytes > max_bytes {
+                return Err(RuntimeError::ResourceLimit);
+            }
+            canonical.push((copied, *weight));
         }
     }
     // Projection can merge distinct aggregate groups, so normalize only this epoch's delta.
