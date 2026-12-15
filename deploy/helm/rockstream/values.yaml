@@ -4,7 +4,7 @@ image:
   pullPolicy: IfNotPresent
 
 # local remains the default. `azure` is a configuration path, not a provider
-# qualification claim.
+# qualification claim. `silo` is a test-only single-node lifecycle profile.
 backend: local
 
 azure:
