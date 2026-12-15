@@ -2356,6 +2356,27 @@ async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
     assert_eq!(expected, expected_w1g_cut(1));
     wait_for_file(data.0.join("publication-pending"), Duration::from_secs(10)).await;
 
+    let (wait_client, wait_connection) = connect(&address).await;
+    let wait_token = accepted.clone();
+    let mut waiting = tokio::spawn(async move {
+        wait_client
+            .simple_query(&format!(
+                "WAIT FOR PUBLICATION '{wait_token}' IN VIEW analytics.sales_by_region"
+            ))
+            .await
+    });
+    wait_for_file(
+        data.0.join("publication-wait-pending"),
+        Duration::from_secs(10),
+    )
+    .await;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), &mut waiting)
+            .await
+            .is_err(),
+        "an external publication waiter must not bypass the closed test gate"
+    );
+
     let progress = client
         .query_one("SELECT * FROM rockstream_progress()", &[])
         .await?;
@@ -2373,6 +2394,11 @@ async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
     drop(client);
     connection.abort();
     server.kill().await;
+    assert!(
+        waiting.await?.is_err(),
+        "the planned SIGKILL interrupts the waiting client"
+    );
+    wait_connection.abort();
 
     if silo.is_some() {
         fs::remove_dir_all(&data.0).expect("remove local state after confirmed Silo owner exit");
