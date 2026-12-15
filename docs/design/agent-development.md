@@ -74,6 +74,8 @@ Integrate independently reviewed and checked changes throughout the milestone. W
 
 When preparing each review, the owner MUST use the [reassessment skill](../../.agents/skills/reassess-architecture/SKILL.md) to seek simplifications in material changes since the last relevant assessment, even when delivery is going well. At a major qualification gate transition, also consider a broader independent assessment of fitness for upcoming capabilities. Combine overlapping reviews. Scale effort to architectural change, upcoming work, available evidence and likely benefit. Reuse prior conclusions where little has changed. This adds no gate or authority for refactoring, successor work or spending.
 
+Apply earned complexity to the engineering process itself. During this reassessment, the owner MUST weigh the recurring cost of discretionary policies, verification techniques and agent workflows affected by the work against demonstrated gains in correctness, simplicity, delivery time or user outcomes. Prefer small executable improvements. Where evidence supports simplifying or retiring a practice, use the existing decision trace and independent review. Preserve required checks, safety guarantees and qualification obligations.
+
 In the owning issue, show what a user can run and link the exact evidence. State the gaps and risks. Explain what changed in the workload economics, complexity or delivery effort where known, what the team learned and which outcome to pursue next. Use the existing [decision traces](#decision-traces-and-learning) and [workload record](../planning/requirements.md#1-users-and-workloads). Identify what evidence would change the recommendation.
 
 The maintainer makes two distinct decisions at this boundary.
