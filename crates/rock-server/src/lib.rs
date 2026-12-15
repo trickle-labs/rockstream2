@@ -394,6 +394,32 @@ where
                         pending_operations.push(Box::pin(async move {
                             match request {
                                 PendingOperation::Wait(request) => {
+                                    #[cfg(feature = "test-publication-gate")]
+                                    if let Some(gate) = publication_gate.clone() {
+                                        let unpublished = {
+                                            let runtime = state.runtime.lock().await;
+                                            request
+                                                .token
+                                                .position
+                                                .checked_next()
+                                                .zip(runtime.status_for(request.group_id).ok())
+                                                .is_some_and(|(requested, status)| {
+                                                    status.computed_upper >= requested
+                                                        && status.published_upper < requested
+                                                })
+                                        };
+                                        if unpublished {
+                                            if let Some(directory) = &gate.directory {
+                                                std::fs::write(
+                                                    directory.join("publication-wait-pending"),
+                                                    b"waiting",
+                                                )
+                                                .expect("write test publication-wait-pending marker");
+                                            }
+                                            gate.accepted.notify_one();
+                                            gate.hold_after_accept().await;
+                                        }
+                                    }
                                     let result = state.runtime.lock().await.wait_for_view_publication(
                                         request.group_id,
                                         request.view_id,
