@@ -2307,6 +2307,7 @@ fn stage_group_record(
     Ok((bytes, materialized_rows, materialized_bytes))
 }
 
+// shortcut: this is a logical per-view budget; revisit when physical ownership of aliases and dependencies is enforceable.
 fn canonical_result_delta(
     rows: &[(Row, i64)],
     max_rows: usize,
