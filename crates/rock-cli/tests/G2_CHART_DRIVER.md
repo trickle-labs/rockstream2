@@ -36,3 +36,7 @@ network isolation, cluster lifecycle, fencing or evidence collection. A local
 qualification method must independently provide and review those controls,
 including exact executable and fixture identities, before any workload. A
 passing driver alone does not qualify P2.7, a provider or G2.
+
+The optional [isolation preflight component](../../../probes/g2-local/README.md)
+provides a diagnostic TCP-only negative probe for a separately reviewed local
+method; it does not provide the request or cleanup controls.

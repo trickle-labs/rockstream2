@@ -658,6 +658,117 @@ const COUPLED_QUARANTINE_GROUP: PublicationGroupId = PublicationGroupId([2; 16])
 const COUPLED_GOOD_VIEW: ViewId = ViewId([1; 16]);
 const COUPLED_BAD_VIEW: ViewId = ViewId([2; 16]);
 
+#[test]
+fn compatible_source_batches_share_until_last_owner_or_cancellation() {
+    let (_, schemas) = plans();
+    let mut input = fixture(fence(1), &schemas).remove(0).input;
+    let change = input
+        .changes
+        .iter_mut()
+        .find(|change| change.key.relation == CUSTOMERS && change.after.is_some())
+        .unwrap();
+    let Some(Value::BigInt(id)) = change.after.as_ref().unwrap().values().first() else {
+        panic!("expected customer id");
+    };
+    change.after = Some(
+        Row::new(
+            &schemas[0].image,
+            vec![Value::BigInt(*id), Value::Text("x".repeat(65_536))],
+        )
+        .unwrap(),
+    );
+    let sources = (CUSTOMERS, ORDERS);
+    let expected = source_changes(&input, &schemas, sources, 128).unwrap();
+    let mut batches = Vec::new();
+    assert!(matches!(
+        shared_source_changes(&mut batches, &input, &schemas, sources, 0),
+        Err(EngineError::InputLimit)
+    ));
+    assert!(batches.is_empty());
+    let first = shared_source_changes(&mut batches, &input, &schemas, sources, 128).unwrap();
+    let second = shared_source_changes(&mut batches, &input, &schemas, sources, 128).unwrap();
+    assert!(matches!(
+        shared_source_changes(&mut batches, &input, &schemas, sources, 0),
+        Err(EngineError::InputLimit)
+    ));
+    assert_eq!(first, second);
+    assert_eq!(batches[first].rows.as_ref(), Some(&expected));
+    let different = shared_source_changes(&mut batches, &input, &schemas, sources, 129).unwrap();
+    assert_eq!(first, different);
+    let reversed =
+        shared_source_changes(&mut batches, &input, &schemas, (ORDERS, CUSTOMERS), 128).unwrap();
+    let reversed_rows = batches[reversed].rows.as_ref().unwrap();
+    assert_eq!(reversed_rows.0, expected.1);
+    assert_eq!(reversed_rows.1, expected.0);
+    release_source_batch(&mut batches, first).unwrap();
+    assert!(batches[first].rows.is_some());
+    release_source_batch(&mut batches, second).unwrap();
+    assert!(batches[first].rows.is_some());
+    release_source_batch(&mut batches, different).unwrap();
+    assert!(batches[different].rows.is_none());
+    release_source_batch(&mut batches, reversed).unwrap();
+    assert!(batches[reversed].rows.is_none());
+
+    let canceled = allocation_counter::measure(|| {
+        let mut batches = Vec::new();
+        shared_source_changes(&mut batches, &input, &schemas, sources, 128).unwrap();
+        shared_source_changes(&mut batches, &input, &schemas, sources, 128).unwrap();
+        let mut future = Box::pin(async move {
+            let _owned = batches;
+            std::future::pending::<()>().await;
+        });
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(std::future::Future::poll(future.as_mut(), &mut context).is_pending());
+        drop(future);
+    });
+    assert_eq!(canceled.bytes_current, 0);
+
+    let old = allocation_counter::measure(|| {
+        let left = source_changes(&input, &schemas, sources, 128).unwrap();
+        let right = source_changes(&input, &schemas, sources, 128).unwrap();
+        std::hint::black_box((&left, &right));
+    });
+    let shared = allocation_counter::measure(|| {
+        let mut batches = Vec::new();
+        let left = shared_source_changes(&mut batches, &input, &schemas, sources, 128).unwrap();
+        let right = shared_source_changes(&mut batches, &input, &schemas, sources, 128).unwrap();
+        std::hint::black_box((&batches[left], &batches[right]));
+    });
+    let single_old = allocation_counter::measure(|| {
+        let batch = source_changes(&input, &schemas, sources, 128).unwrap();
+        std::hint::black_box(&batch);
+    });
+    let single_shared = allocation_counter::measure(|| {
+        let mut batches = Vec::new();
+        let index = shared_source_changes(&mut batches, &input, &schemas, sources, 128).unwrap();
+        std::hint::black_box(&batches[index]);
+    });
+    eprintln!(
+        "source batches old/shared peak: single={}/{}, two={}/{}",
+        single_old.bytes_max, single_shared.bytes_max, old.bytes_max, shared.bytes_max
+    );
+    assert!(old.bytes_max >= shared.bytes_max + 65_536);
+    assert_eq!(old.bytes_current, 0);
+    assert_eq!(shared.bytes_current, 0);
+
+    let small = fixture(fence(1), &schemas).remove(0).input;
+    let small_old = allocation_counter::measure(|| {
+        let left = source_changes(&small, &schemas, sources, 128).unwrap();
+        let right = source_changes(&small, &schemas, sources, 128).unwrap();
+        std::hint::black_box((&left, &right));
+    });
+    let small_shared = allocation_counter::measure(|| {
+        let mut batches = Vec::new();
+        let left = shared_source_changes(&mut batches, &small, &schemas, sources, 128).unwrap();
+        let right = shared_source_changes(&mut batches, &small, &schemas, sources, 128).unwrap();
+        std::hint::black_box((&batches[left], &batches[right]));
+    });
+    eprintln!(
+        "small W1-G two-view old/shared peak: {}/{}",
+        small_old.bytes_max, small_shared.bytes_max
+    );
+}
+
 fn quarantine_views(
     plan: &rock_algebra::Plan,
     bad_limits: EngineLimits,
@@ -744,6 +855,8 @@ fn write_ready_marker(path: &FsPath, contents: &str) {
 
 struct LocalStoreBoundaries {
     store: Arc<dyn ObjectStore>,
+    block_input_put: Arc<AtomicBool>,
+    input_put_started: Arc<tokio::sync::Notify>,
     block_root_put: Arc<AtomicBool>,
     block_root_before_put: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
@@ -763,6 +876,8 @@ struct LocalStoreBoundaries {
 }
 
 fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> LocalStoreBoundaries {
+    let block_input_put = Arc::new(AtomicBool::new(false));
+    let input_put_started = Arc::new(tokio::sync::Notify::new());
     let block_root_put = Arc::new(AtomicBool::new(false));
     let block_root_before_put = Arc::new(AtomicBool::new(false));
     let release_root_put = Arc::new(tokio::sync::Notify::new());
@@ -776,6 +891,8 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
     let store = Arc::new(LocalConditionalStore {
         inner: Arc::new(LocalFileSystem::new_with_prefix(path).unwrap()),
         update_lock: tokio::sync::Mutex::new(()),
+        block_input_put: block_input_put.clone(),
+        input_put_started: input_put_started.clone(),
         block_root_put: block_root_put.clone(),
         block_root_before_put: block_root_before_put.clone(),
         release_root_put: release_root_put.clone(),
@@ -790,6 +907,8 @@ fn local_store_with_boundaries(path: &FsPath, ready_path: Option<PathBuf>) -> Lo
     });
     LocalStoreBoundaries {
         store,
+        block_input_put,
+        input_put_started,
         block_root_put,
         block_root_before_put,
         #[cfg(target_os = "linux")]
@@ -1582,6 +1701,426 @@ async fn resource_failure_quarantines_one_group_and_healthy_sibling_recovers() {
     );
     drop(recovered);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn canceled_input_staging_retries_and_publishes_both_groups() {
+    let (plan, schemas) = plans();
+    let root = new_dir("shared-batch-cancel");
+    let boundaries = local_store_with_boundaries(&root, None);
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let mut runtime = DurableJoinCount::open_views(
+        boundaries.store.clone(),
+        object_store::path::Path::from("metadata/root"),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    boundaries.block_input_put.store(true, Ordering::Release);
+    let mut pending = Box::pin(runtime.accept(cut.input.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            () = boundaries.input_put_started.notified() => {}
+            result = &mut pending => panic!("input staging did not block: {result:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    drop(pending);
+    assert_eq!(runtime.status().accepted_upper, Epoch(0));
+
+    let AcceptResult::Accepted(token) = runtime.accept(cut.input).await.unwrap() else {
+        panic!("retry rejected");
+    };
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let result = runtime
+            .wait_for_group_publication(group, token)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed(&result.read().await.unwrap()),
+            expected(&cut.customers, &cut.orders)
+        );
+    }
+    drop(runtime);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn canceled_accept_after_root_commit_recovers_both_groups() {
+    let (plan, schemas) = plans();
+    let root = new_dir("shared-batch-post-cas-cancel");
+    let ready = root.join("root-committed");
+    let boundaries = local_store_with_boundaries(&root, Some(ready.clone()));
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let root_path = object_store::path::Path::from("metadata/root");
+    let mut runtime = DurableJoinCount::open_views(
+        boundaries.store.clone(),
+        root_path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    let identity = cut.input.identity;
+    boundaries.block_root_put.store(true, Ordering::Release);
+    let mut pending = Box::pin(runtime.accept(cut.input.clone()));
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut pending => panic!("accept returned before the committed response was blocked: {result:?}"),
+                () = tokio::time::sleep(std::time::Duration::from_millis(10)) => {
+                    if ready.exists() { break; }
+                }
+            }
+        }
+    }).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&ready).unwrap(), "metadata/root");
+    drop(pending);
+    drop(runtime);
+
+    let mut recovered = DurableJoinCount::open_views(
+        boundaries.store.clone(),
+        root_path,
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    let token = recovered
+        .write_token_for_identity(identity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        recovered.accept(cut.input).await.unwrap(),
+        AcceptResult::Accepted(token)
+    );
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let result = recovered
+            .wait_for_group_publication(group, token)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed(&result.read().await.unwrap()),
+            expected(&cut.customers, &cut.orders)
+        );
+    }
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn shared_batches_reduce_accept_staging_overlap() {
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    for spare in [true, false] {
+        for view_count in [1, 2] {
+            let root = new_dir("shared-batch-live");
+            let boundaries = local_store_with_boundaries(&root, None);
+            let mut runtime = executor.block_on(async {
+                let mut runtime = DurableJoinCount::open_views(
+                    boundaries.store.clone(),
+                    object_store::path::Path::from("metadata/root"),
+                    scope(),
+                    fence(1),
+                    durable_limits,
+                    limits,
+                    schemas.clone(),
+                    &views[views.len() - view_count..],
+                )
+                .await
+                .unwrap();
+                runtime
+                    .register_generation(CLIENT, GENERATION)
+                    .await
+                    .unwrap();
+                runtime
+            });
+            let make_input = || {
+                let mut input = fixture(fence(1), &schemas).remove(0).input;
+                let change = input
+                    .changes
+                    .iter_mut()
+                    .find(|change| change.key.relation == CUSTOMERS && change.after.is_some())
+                    .unwrap();
+                let Some(Value::BigInt(id)) = change.after.as_ref().unwrap().values().first()
+                else {
+                    panic!("expected customer id");
+                };
+                let mut text = String::with_capacity(if spare { 32_768 } else { 16_384 });
+                text.push_str(&"x".repeat(16_384));
+                let capacity = text.capacity();
+                change.after = Some(
+                    Row::new(
+                        &schemas[0].image,
+                        vec![Value::BigInt(*id), Value::Text(text)],
+                    )
+                    .unwrap(),
+                );
+                (input, capacity)
+            };
+            let (baseline_input, baseline_capacity) = make_input();
+            let (candidate_input, candidate_capacity) = make_input();
+            assert_eq!(baseline_capacity, candidate_capacity);
+            if spare {
+                assert!(baseline_capacity >= 32_768);
+            }
+
+            let baseline = allocation_counter::measure(|| {
+                executor.block_on(async {
+                    assert!(
+                        runtime
+                            .admission
+                            .check_replay(&baseline_input)
+                            .unwrap()
+                            .is_none()
+                    );
+                    validate_input_domain(&baseline_input, &schemas).unwrap();
+                    let mut active = Vec::new();
+                    active.try_reserve_exact(runtime.views.len()).unwrap();
+                    active.extend(runtime.views.keys().copied());
+                    let mut old_batches = BTreeMap::new();
+                    for group_id in &active {
+                        let mut member_changes = BTreeMap::new();
+                        for (&view_id, view) in &runtime.views[group_id].views {
+                            member_changes.insert(
+                                view_id,
+                                source_changes(
+                                    &baseline_input,
+                                    &schemas,
+                                    view.sources,
+                                    view.engine_limits.input_rows,
+                                ),
+                            );
+                        }
+                        old_batches.insert(*group_id, member_changes);
+                    }
+                    assert!(
+                        old_batches
+                            .values()
+                            .all(|members| members.values().all(Result::is_ok))
+                    );
+                    boundaries.block_input_put.store(true, Ordering::Release);
+                    let mut pending =
+                        Box::pin(runtime.admission.accept_with_receipt(baseline_input));
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    () = boundaries.input_put_started.notified() => {}
+                    result = &mut pending => panic!("baseline staging did not block: {result:?}"),
+                }
+            })
+            .await
+            .unwrap();
+                    std::hint::black_box(&old_batches);
+                    drop(pending);
+                });
+            });
+            let candidate = allocation_counter::measure(|| {
+                executor.block_on(async {
+                    boundaries.block_input_put.store(true, Ordering::Release);
+                    let mut pending = Box::pin(runtime.accept(candidate_input));
+                    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::select! {
+                    () = boundaries.input_put_started.notified() => {}
+                    result = &mut pending => panic!("candidate staging did not block: {result:?}"),
+                }
+            })
+            .await
+            .unwrap();
+                    drop(pending);
+                });
+            });
+            eprintln!(
+                "{view_count}-view accept staging caller-thread peak old/new (spare={spare}): {}/{}",
+                baseline.bytes_max, candidate.bytes_max,
+            );
+            if view_count == 2 {
+                assert!(baseline.bytes_max >= candidate.bytes_max + 8_192);
+            } else {
+                assert!(candidate.bytes_max <= baseline.bytes_max + 4_096);
+            }
+            assert_eq!(runtime.status().accepted_upper, Epoch(0));
+            drop(runtime);
+            std::fs::remove_dir_all(root).unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn opposite_source_orientations_publish_and_recover() {
+    let (forward, schemas) = plans();
+    let reverse = bind_join(
+        "SELECT c.region, COUNT(*) AS order_count, SUM(o.amount) AS revenue FROM orders o JOIN customers c ON o.customer_id = c.customer_id GROUP BY c.region;",
+        &[
+            Relation { id: CUSTOMERS, name: "customers", schema: &schemas[0].image },
+            Relation { id: ORDERS, name: "orders", schema: &schemas[1].image },
+        ],
+    ).unwrap();
+    let (durable_limits, limits) = runtime_limits();
+    let mut views = quarantine_views(&forward, limits.engine, limits.engine);
+    views[1].plan = &reverse;
+    let root = new_dir("opposite-source-orientations");
+    let store = local_store(&root);
+    let path = object_store::path::Path::from("metadata/root");
+    let mut runtime = DurableJoinCount::open_views(
+        store.clone(),
+        path.clone(),
+        scope(),
+        fence(1),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        runtime.views[&BAD_QUARANTINE_GROUP]
+            .views
+            .values()
+            .next()
+            .unwrap()
+            .sources,
+        (CUSTOMERS, ORDERS)
+    );
+    assert_eq!(
+        runtime.views[&PublicationGroupId(scope().stream)]
+            .views
+            .values()
+            .next()
+            .unwrap()
+            .sources,
+        (ORDERS, CUSTOMERS)
+    );
+    runtime
+        .register_generation(CLIENT, GENERATION)
+        .await
+        .unwrap();
+    let cuts = fixture(fence(1), &schemas);
+    for cut in &cuts[..2] {
+        let AcceptResult::Accepted(token) = runtime.accept(cut.input.clone()).await.unwrap() else {
+            panic!("valid input rejected")
+        };
+        for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+            let publication = runtime
+                .wait_for_group_publication(group, token)
+                .await
+                .unwrap();
+            assert_eq!(
+                observed(&publication.read().await.unwrap()),
+                expected(&cut.customers, &cut.orders)
+            );
+        }
+    }
+    drop(runtime);
+    let recovered = DurableJoinCount::open_views(
+        store,
+        path,
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas,
+        &views,
+    )
+    .await
+    .unwrap();
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let publication = recovered.pin_group_cut(group, Epoch(2)).unwrap();
+        assert_eq!(
+            observed(&publication.read().await.unwrap()),
+            expected(&cuts[1].customers, &cuts[1].orders)
+        );
+    }
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn shared_source_batch_preserves_each_groups_input_limit() {
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let default_group = PublicationGroupId(scope().stream);
+    for bad_first in [true, false] {
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut bad_limits = limits.engine;
+        bad_limits.input_rows = 1;
+        let (first, second) = if bad_first {
+            (bad_limits, limits.engine)
+        } else {
+            (limits.engine, bad_limits)
+        };
+        let views = quarantine_views(&plan, first, second);
+        let mut runtime = DurableJoinCount::open_views(
+            store,
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &views,
+        )
+        .await
+        .unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let cut = fixture(fence(1), &schemas).remove(0);
+        let AcceptResult::Accepted(token) = runtime.accept(cut.input).await.unwrap() else {
+            panic!("valid input rejected");
+        };
+        let (bad, good) = if bad_first {
+            (BAD_QUARANTINE_GROUP, default_group)
+        } else {
+            (default_group, BAD_QUARANTINE_GROUP)
+        };
+        assert_eq!(
+            runtime.status_for(bad).unwrap().quarantine.unwrap().code,
+            QuarantineCode::ResourceLimit
+        );
+        let result = runtime
+            .wait_for_group_publication(good, token)
+            .await
+            .unwrap();
+        assert_eq!(
+            observed(&result.read().await.unwrap()),
+            expected(&cut.customers, &cut.orders)
+        );
+    }
 }
 
 #[tokio::test]
@@ -4043,6 +4582,80 @@ async fn sigkill_at_accept_stage_or_after_publish_recovers_exact_w1g_cut() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sigkill_after_shared_batch_accept_commit_recovers_both_groups() {
+    let root = new_dir("shared-batch-post-accept-cas");
+    assert_eq!(
+        sigkill_child_at(&root, "shared-accept-inflight"),
+        "metadata/root"
+    );
+
+    let (plan, schemas) = plans();
+    let (durable_limits, limits) = runtime_limits();
+    let views = quarantine_views(&plan, limits.engine, limits.engine);
+    let store = local_store(&root);
+    let path = object_store::path::Path::from("metadata/root");
+    let mut recovered = DurableJoinCount::open_views(
+        store.clone(),
+        path.clone(),
+        scope(),
+        fence(2),
+        durable_limits,
+        limits,
+        schemas.clone(),
+        &views,
+    )
+    .await
+    .unwrap();
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    let cuts = fixture(fence(1), &schemas);
+    let identity = cuts[0].input.identity;
+    let token = recovered
+        .write_token_for_identity(identity)
+        .unwrap()
+        .unwrap();
+    assert_eq!(token.position, Epoch(0));
+    assert_eq!(
+        recovered.accept(cuts[0].input.clone()).await.unwrap(),
+        AcceptResult::Accepted(token)
+    );
+    assert_eq!(recovered.status().accepted_upper, Epoch(1));
+    let expected_first = expected(&cuts[0].customers, &cuts[0].orders);
+    assert!(!expected_first.is_empty());
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let result = recovered
+            .wait_for_group_publication(group, token)
+            .await
+            .unwrap();
+        assert_eq!(result.publication().upper, Epoch(1));
+        assert_eq!(observed(&result.read().await.unwrap()), expected_first);
+    }
+
+    assert!(matches!(
+        DurableJoinCount::open_views(store, path, scope(), fence(1), durable_limits, limits, schemas.clone(), &views).await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Fenced)
+    ));
+    let next = fixture(fence(2), &schemas).remove(1);
+    let AcceptResult::Accepted(next_token) = recovered.accept(next.input).await.unwrap() else {
+        panic!("successor rejected next W1-G transaction");
+    };
+    assert_eq!(next_token.position, Epoch(1));
+    for group in [BAD_QUARANTINE_GROUP, PublicationGroupId(scope().stream)] {
+        let result = recovered
+            .wait_for_group_publication(group, next_token)
+            .await
+            .unwrap();
+        assert_eq!(result.publication().upper, Epoch(2));
+        assert_eq!(
+            observed(&result.read().await.unwrap()),
+            expected(&next.customers, &next.orders)
+        );
+    }
+    drop(recovered);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sigkill_before_or_after_group_retirement_commit_recovers_exact_status() {
     let (plan, schemas) = plans();
     let group_id = PublicationGroupId(scope().stream);
@@ -4850,6 +5463,31 @@ fn sigkill_child() {
 async fn sigkill_child_mode(mode: String) {
     let root = PathBuf::from(std::env::var_os("ROCKSTREAM_ISSUE448_ROOT").unwrap());
     let (plan, schemas) = plans();
+    if mode == "shared-accept-inflight" {
+        let boundaries = local_store_with_boundaries(&root, Some(root.join("ready")));
+        let (durable_limits, limits) = runtime_limits();
+        let views = quarantine_views(&plan, limits.engine, limits.engine);
+        let mut runtime = DurableJoinCount::open_views(
+            boundaries.store.clone(),
+            object_store::path::Path::from("metadata/root"),
+            scope(),
+            fence(1),
+            durable_limits,
+            limits,
+            schemas.clone(),
+            &views,
+        )
+        .await
+        .unwrap();
+        runtime
+            .register_generation(CLIENT, GENERATION)
+            .await
+            .unwrap();
+        let cut = fixture(fence(1), &schemas).remove(0);
+        boundaries.block_root_put.store(true, Ordering::Release);
+        runtime.accept(cut.input).await.unwrap();
+        panic!("child returned after the successful root CAS boundary");
+    }
     if mode == "zero-view-accepted" {
         let (durable_limits, _) = runtime_limits();
         let mut admission = DurableAdmission::open(
@@ -7304,6 +7942,8 @@ impl StoreSnapshot {
 struct LocalConditionalStore {
     inner: Arc<LocalFileSystem>,
     update_lock: tokio::sync::Mutex<()>,
+    block_input_put: Arc<AtomicBool>,
+    input_put_started: Arc<tokio::sync::Notify>,
     block_root_put: Arc<AtomicBool>,
     block_root_before_put: Arc<AtomicBool>,
     release_root_put: Arc<tokio::sync::Notify>,
@@ -7391,6 +8031,12 @@ impl ObjectStore for LocalConditionalStore {
         payload: PutPayload,
         mut options: PutOptions,
     ) -> object_store::Result<PutResult> {
+        if location.as_ref().starts_with("metadata/root/attempts/")
+            && self.block_input_put.swap(false, Ordering::AcqRel)
+        {
+            self.input_put_started.notify_one();
+            std::future::pending::<()>().await;
+        }
         gate_compaction_output(
             location,
             &self.block_compaction_output,

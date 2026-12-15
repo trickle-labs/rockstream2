@@ -1,0 +1,32 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: g2-isolation-negative
+  labels:
+    app: g2-isolation-negative
+spec:
+  restartPolicy: Never
+  automountServiceAccountToken: false
+  containers:
+    - name: probe
+      image: mcr.microsoft.com/azure-storage/azurite:3.38.0
+      imagePullPolicy: Never
+      command: ["node", "/probe/isolation-probe.js"]
+      env:
+        - name: PROBE_ISOLATED
+          valueFrom:
+            configMapKeyRef: {name: g2-isolation-probe, key: isolated}
+        - name: PROBE_HOST
+          valueFrom:
+            configMapKeyRef: {name: g2-isolation-probe, key: host}
+        - name: PROBE_EXPECTED_IPV4
+          valueFrom:
+            configMapKeyRef: {name: g2-isolation-probe, key: expected-ipv4}
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+        limits: {cpu: 100m, memory: 64Mi}
+      volumeMounts:
+        - {name: probe, mountPath: /probe, readOnly: true}
+  volumes:
+    - name: probe
+      configMap: {name: g2-isolation-probe}
