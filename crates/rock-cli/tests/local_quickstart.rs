@@ -2127,8 +2127,9 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         "Rockstream READY exposed the password"
     );
     assert!(
-        ready.starts_with("READY backend=silo address=0.0.0.0:55432 "),
-        "unexpected Rockstream READY line: {ready}"
+        ready.starts_with("READY backend=silo-local address=0.0.0.0:55432 "),
+        "unexpected Rockstream READY line: {ready}; {}",
+        docker_diagnostics(&oom_name)
     );
 
     assert_eq!(docker_cgroup_value(&oom_name, "memory.max"), MEMORY_LIMIT);
@@ -2236,8 +2237,9 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         "recovery READY exposed the password"
     );
     assert!(
-        recovery_ready.starts_with("READY backend=silo address=0.0.0.0:55432 "),
-        "unexpected recovery READY line: {recovery_ready}"
+        recovery_ready.starts_with("READY backend=silo-local address=0.0.0.0:55432 "),
+        "unexpected recovery READY line: {recovery_ready}; {}",
+        docker_diagnostics(&recovery_name)
     );
     let (client, connection) = connect_docker(&host_address, &recovery_name).await;
     tokio::time::timeout(
