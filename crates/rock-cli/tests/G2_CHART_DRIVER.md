@@ -23,9 +23,11 @@ The write phase checks bad-password rejection and an empty result, durably
 accepts two complete W1-G transactions, stores their tokens and checks each
 published cut. After the separately controlled stop, local-state loss and
 recovery of the same deployment, set `ROCKSTREAM_G2_PHASE=recover` and run the
-same command. Recovery checks both original durable tokens and the nonempty
-second cut, then applies and checks the two remaining fixture transactions.
-It appends and syncs those tokens to the same file. Once the deployment method
+same command. Recovery checks the durable tokens and exact recovered cut, then
+applies and checks each remaining fixture transaction. If sequence 3 was
+accepted before the crash, its preserved token is checked and recovery starts
+from cut 3, applying only sequence 4. The driver appends and syncs new tokens
+to the same file. Once the deployment method
 has selected a winner and confirmed the predecessor is stopped, set
 `ROCKSTREAM_G2_PHASE=winner` and run the same command for a read-only check of
 all four durable tokens and the final published cut. Preserve token-file
