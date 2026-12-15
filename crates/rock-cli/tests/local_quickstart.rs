@@ -1,8 +1,10 @@
 use std::{
     collections::BTreeMap,
     error::Error,
+    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Read},
+    net::{SocketAddr, TcpStream},
     path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
@@ -35,12 +37,135 @@ impl LocalData {
         fs::create_dir(&path).expect("create isolated durable root");
         Self(path)
     }
+
+    fn docker() -> Self {
+        let parent = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&parent).expect("create workspace target directory");
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after unix epoch")
+            .as_nanos();
+        let path = parent.join(format!(
+            "rockstream-p25-docker-{}-{nonce}",
+            std::process::id()
+        ));
+        fs::create_dir(&path).expect("create isolated Docker test directory");
+        Self(path)
+    }
 }
 
 impl Drop for LocalData {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+struct DockerResources {
+    containers: Vec<String>,
+    images: Vec<String>,
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+impl DockerResources {
+    fn new() -> Self {
+        Self {
+            containers: Vec::new(),
+            images: Vec::new(),
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+impl Drop for DockerResources {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            for name in &self.containers {
+                if let Ok(output) = Command::new("docker").args(["logs", name]).output() {
+                    eprintln!(
+                        "P25 Docker diagnostics for {name}:\n{}\n{}",
+                        String::from_utf8_lossy(&output.stdout),
+                        String::from_utf8_lossy(&output.stderr)
+                    );
+                }
+            }
+        }
+        for name in self.containers.iter().rev() {
+            let _ = Command::new("docker")
+                .args(["container", "rm", "--force", "--volumes", name])
+                .output();
+        }
+        for tag in &self.images {
+            let _ = Command::new("docker")
+                .args(["image", "rm", "--force", tag])
+                .output();
+        }
+    }
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+fn docker_output<S: AsRef<OsStr>>(args: &[S]) -> std::process::Output {
+    Command::new("docker")
+        .args(args)
+        .output()
+        .expect("Docker CLI is installed and reachable")
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+fn docker_text<S: AsRef<OsStr>>(args: &[S]) -> String {
+    let output = docker_output(args);
+    assert!(
+        output.status.success(),
+        "Docker command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_owned()
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+fn docker_local_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("reserve a local test port");
+    listener.local_addr().unwrap().port()
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+fn docker_cgroup_value(container: &str, name: &str) -> u64 {
+    let path = format!("/sys/fs/cgroup/{name}");
+    docker_text(&["exec", container, "cat", &path])
+        .parse()
+        .expect("read numeric cgroup value")
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+fn docker_logs(container: &str) -> String {
+    let output = docker_output(&["logs", container]);
+    format!(
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+async fn connect_docker(
+    address: &str,
+    container: &str,
+) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
+    let port = address
+        .strip_prefix("127.0.0.1:")
+        .expect("Docker pgwire test uses the loopback-published port");
+    let (client, connection) = tokio_postgres::connect(
+        &format!(
+            "host=127.0.0.1 port={port} user=rockstream_local password={PASSWORD} dbname=rockstream sslmode=disable"
+        ),
+        NoTls,
+    )
+    .await
+    .unwrap_or_else(|error| panic!("connect to Docker Rockstream: {error}; {}", docker_logs(container)));
+    let connection = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    (client, connection)
 }
 
 fn assert_metadata_excludes_configured_passwords(metadata_root: &FsPath) {
@@ -603,6 +728,21 @@ async fn apply_w1g_epoch(
     customers: &mut BTreeMap<i64, String>,
     orders: &mut BTreeMap<i64, (i64, i64)>,
 ) -> String {
+    stage_w1g_epoch(client, sequence, epoch, customers, orders).await;
+    client
+        .simple_query("COMMIT")
+        .await
+        .expect("durably accept fixture transaction");
+    write_status(client, sequence).await
+}
+
+async fn stage_w1g_epoch(
+    client: &tokio_postgres::Client,
+    sequence: i64,
+    epoch: &FixtureEpoch,
+    customers: &mut BTreeMap<i64, String>,
+    orders: &mut BTreeMap<i64, (i64, i64)>,
+) {
     client
         .simple_query(&format!("SET rockstream.sequence = {sequence}; BEGIN"))
         .await
@@ -694,11 +834,6 @@ async fn apply_w1g_epoch(
             orders.remove(&id);
         }
     }
-    client
-        .simple_query("COMMIT")
-        .await
-        .expect("durably accept fixture transaction");
-    write_status(client, sequence).await
 }
 
 async fn write_status(client: &tokio_postgres::Client, sequence: i64) -> String {
@@ -765,8 +900,8 @@ async fn wait_and_read(
 }
 
 #[cfg(feature = "test-publication-gate")]
-async fn wait_for_file(path: PathBuf) {
-    tokio::time::timeout(Duration::from_secs(10), async {
+async fn wait_for_file(path: PathBuf, timeout: Duration) {
+    tokio::time::timeout(timeout, async {
         while !path.is_file() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -1498,6 +1633,603 @@ async fn silo_w1g_recovers_accepted_input_after_sigkill_before_publication()
     Ok(())
 }
 
+#[cfg(all(unix, feature = "test-publication-gate"))]
+#[tokio::test]
+#[ignore = "requires Docker Desktop cgroup v2 and the pinned local images"]
+async fn docker_cgroup_oom_recovers_durable_w1g() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const RUST_IMAGE: &str = "rust:1.100.1-slim-bookworm";
+    const RUST_DIGEST: &str = "e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc";
+    const DEBIAN_IMAGE: &str = "debian:bookworm-slim";
+    const DEBIAN_DIGEST: &str = "e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e";
+    const SILO_IMAGE: &str =
+        "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329";
+    const SILO_USER: &str = "rockstream-local";
+    const SILO_PASSWORD: &str = "rockstream-local-test-only";
+    const MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+    const RECOVERY_HEADROOM: u64 = 128 * 1024 * 1024;
+
+    let suffix = format!(
+        "{}-{:x}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock is after unix epoch")
+            .as_nanos()
+    );
+    let builder_tag = format!("rockstream:p25-builder-{suffix}");
+    let runtime_tag = format!("rockstream:p25-runtime-{suffix}");
+    let silo_name = format!("rockstream-p25-silo-{suffix}");
+    let oom_name = format!("rockstream-p25-oom-{suffix}");
+    let recovery_name = format!("rockstream-p25-recovery-{suffix}");
+    let silo_port = docker_local_port();
+    let pg_port = loop {
+        let port = docker_local_port();
+        if port != silo_port {
+            break port;
+        }
+    };
+    let bucket = format!("g2-oom-{}", suffix.replace('-', ""));
+    let root = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let data = LocalData::docker();
+    let gate = data.0.join("gate");
+    fs::create_dir(&gate).expect("create test-only OOM gate");
+    fs::set_permissions(&gate, fs::Permissions::from_mode(0o777))
+        .expect("allow the unprivileged container to write test markers");
+    fs::write(data.0.join("local-password"), PASSWORD).expect("write test-only password fixture");
+    let mut resources = DockerResources::new();
+    for name in [&silo_name, &oom_name, &recovery_name] {
+        assert!(
+            !docker_output(&["container", "inspect", name])
+                .status
+                .success(),
+            "generated Docker container name already exists"
+        );
+    }
+    for tag in [&builder_tag, &runtime_tag] {
+        assert!(
+            !docker_output(&["image", "inspect", tag]).status.success(),
+            "generated Docker image tag already exists"
+        );
+    }
+    resources
+        .images
+        .extend([builder_tag.clone(), runtime_tag.clone()]);
+
+    let info = docker_text(&["info", "--format", "{{.CgroupVersion}} {{.MemTotal}}"]);
+    let mut fields = info.split_whitespace();
+    assert_eq!(fields.next(), Some("2"), "Docker must expose cgroup v2");
+    let docker_memory = fields
+        .next()
+        .expect("Docker reports memory capacity")
+        .parse::<u64>()
+        .expect("Docker memory capacity is numeric");
+    assert!(
+        docker_memory >= 8 * 1024 * 1024 * 1024,
+        "Docker has less than 8 GiB total memory"
+    );
+    let docker_meminfo = docker_text(&[
+        "run",
+        "--pull=never",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "cat",
+        DEBIAN_IMAGE,
+        "/proc/meminfo",
+    ]);
+    let docker_available = docker_meminfo
+        .lines()
+        .find_map(|line| {
+            let mut fields = line.split_whitespace();
+            (fields.next() == Some("MemAvailable:"))
+                .then(|| fields.next()?.parse::<u64>().ok())
+                .flatten()
+        })
+        .expect("Docker reports available memory");
+    assert!(
+        docker_available >= 8 * 1024 * 1024,
+        "Docker has less than 8 GiB of available memory"
+    );
+
+    for (image, digest) in [(RUST_IMAGE, RUST_DIGEST), (DEBIAN_IMAGE, DEBIAN_DIGEST)] {
+        let repositories = docker_text(&[
+            "image",
+            "inspect",
+            "--format",
+            "{{join .RepoDigests \" \"}}",
+            image,
+        ]);
+        assert!(
+            repositories.contains(digest),
+            "{image} is not the pinned local image"
+        );
+    }
+    let silo_repositories = docker_text(&[
+        "image",
+        "ls",
+        "--digests",
+        "--format",
+        "{{.Repository}}@{{.Digest}}",
+        "pgsty/silo",
+    ]);
+    assert!(
+        silo_repositories.lines().any(|image| image == SILO_IMAGE),
+        "the pinned Silo image is not present locally"
+    );
+
+    let host_disk = Command::new("df")
+        .args(["-Pk", root.to_str().expect("workspace path is UTF-8")])
+        .output()
+        .expect("df is available for the host disk check");
+    assert!(host_disk.status.success(), "host disk check failed");
+    let host_available = String::from_utf8_lossy(&host_disk.stdout)
+        .lines()
+        .last()
+        .and_then(|line| line.split_whitespace().nth(3))
+        .expect("df reports host available space")
+        .parse::<u64>()
+        .expect("host available space is numeric");
+    assert!(
+        host_available >= 10 * 1024 * 1024,
+        "host disk headroom is below 10 GiB"
+    );
+    let docker_disk = docker_text(&[
+        "run",
+        "--pull=never",
+        "--rm",
+        "--network",
+        "none",
+        "--entrypoint",
+        "df",
+        DEBIAN_IMAGE,
+        "-Pk",
+        "/",
+    ]);
+    let docker_available = docker_disk
+        .lines()
+        .last()
+        .and_then(|line| line.split_whitespace().nth(3))
+        .expect("Docker df reports available space")
+        .parse::<u64>()
+        .expect("Docker available space is numeric");
+    assert!(
+        docker_available >= 10 * 1024 * 1024,
+        "Docker disk headroom is below 10 GiB"
+    );
+    let curl = Command::new("curl")
+        .arg("--version")
+        .output()
+        .expect("curl is available for local Silo setup");
+    assert!(curl.status.success(), "curl preflight failed");
+
+    let builder = Command::new("docker")
+        .args([
+            "build",
+            "--progress=plain",
+            "--resource",
+            "memory=6g",
+            "--resource",
+            "cpu-quota=400000",
+            "--target",
+            "build",
+            "--tag",
+            &builder_tag,
+        ])
+        .arg(&root)
+        .output()
+        .expect("start the pinned Linux build image");
+    assert!(
+        builder.status.success(),
+        "pinned Linux image build failed:\n{}\n{}",
+        String::from_utf8_lossy(&builder.stdout),
+        String::from_utf8_lossy(&builder.stderr)
+    );
+
+    let build_cli = Command::new("docker")
+        .args([
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "--memory=4g",
+            "--memory-swap=4g",
+            "--cpus=4",
+            "--mount",
+        ])
+        .arg(format!("type=bind,source={},target=/out", data.0.display()))
+        .args([
+            "--entrypoint",
+            "/bin/sh",
+            &builder_tag,
+            "-ec",
+            "cargo build --locked --offline --features test-publication-gate --package rock-cli --bin rockstream && install -m 755 target/debug/rockstream /out/rockstream",
+        ])
+        .output()
+        .expect("build the test-gated Rockstream executable");
+    assert!(
+        build_cli.status.success(),
+        "test-gated executable build failed:\n{}\n{}",
+        String::from_utf8_lossy(&build_cli.stdout),
+        String::from_utf8_lossy(&build_cli.stderr)
+    );
+
+    let runtime = Command::new("docker")
+        .args([
+            "build",
+            "--progress=plain",
+            "--resource",
+            "memory=6g",
+            "--resource",
+            "cpu-quota=400000",
+            "--tag",
+            &runtime_tag,
+        ])
+        .arg(&root)
+        .output()
+        .expect("build the pinned runtime image");
+    assert!(
+        runtime.status.success(),
+        "pinned runtime image build failed:\n{}\n{}",
+        String::from_utf8_lossy(&runtime.stdout),
+        String::from_utf8_lossy(&runtime.stderr)
+    );
+
+    let silo_start = vec![
+        "run".to_owned(),
+        "--detach".to_owned(),
+        "--name".to_owned(),
+        silo_name.clone(),
+        "--memory=512m".to_owned(),
+        "--memory-swap=512m".to_owned(),
+        "--cpus=1".to_owned(),
+        "--publish".to_owned(),
+        format!("127.0.0.1:{silo_port}:9000"),
+        "--publish".to_owned(),
+        format!("127.0.0.1:{pg_port}:55432"),
+        "--env".to_owned(),
+        format!("MINIO_ROOT_USER={SILO_USER}"),
+        "--env".to_owned(),
+        format!("MINIO_ROOT_PASSWORD={SILO_PASSWORD}"),
+        SILO_IMAGE.to_owned(),
+        "server".to_owned(),
+        "/data".to_owned(),
+    ];
+    resources.containers.push(silo_name.clone());
+    docker_text(&silo_start);
+    let silo_bindings = docker_text(&[
+        "inspect",
+        "--format",
+        "{{json .HostConfig.PortBindings}}",
+        &silo_name,
+    ]);
+    assert_eq!(
+        silo_bindings.matches("127.0.0.1").count(),
+        2,
+        "Silo and pgwire ports are published only on loopback"
+    );
+
+    let health_url = format!("http://127.0.0.1:{silo_port}/minio/health/cluster");
+    let mut silo_ready = false;
+    for _ in 0..60 {
+        let response = Command::new("curl")
+            .args([
+                "--noproxy",
+                "*",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "1",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}",
+                &health_url,
+            ])
+            .output()
+            .expect("curl Silo health check");
+        if response.status.success() && response.stdout == b"200" {
+            silo_ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(
+        silo_ready,
+        "Silo did not become ready: {}",
+        docker_logs(&silo_name)
+    );
+
+    let bucket_url = format!("http://127.0.0.1:{silo_port}/{bucket}");
+    let bucket_create = Command::new("curl")
+        .args([
+            "--noproxy",
+            "*",
+            "--silent",
+            "--show-error",
+            "--max-time",
+            "10",
+            "--http1.1",
+            "--aws-sigv4",
+            "aws:amz:us-east-1:s3",
+            "--user",
+            &format!("{SILO_USER}:{SILO_PASSWORD}"),
+            "--request",
+            "PUT",
+            "--output",
+            "/dev/null",
+            "--write-out",
+            "%{http_code}",
+            &bucket_url,
+        ])
+        .output()
+        .expect("create the unique Silo bucket");
+    assert!(
+        bucket_create.status.success() && bucket_create.stdout == b"200",
+        "create isolated Silo bucket failed: {} {}",
+        String::from_utf8_lossy(&bucket_create.stdout),
+        String::from_utf8_lossy(&bucket_create.stderr)
+    );
+
+    let gate_dir = "/test/gate";
+    let mut start_server = |name: &str, inject_oom: bool| {
+        let mut command = Command::new("docker");
+        command.args([
+            "run",
+            "--detach",
+            "--name",
+            name,
+            "--network",
+            &format!("container:{silo_name}"),
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--cpus=2",
+            "--mount",
+        ]);
+        command
+            .arg(format!(
+                "type=bind,source={},target=/test",
+                data.0.display()
+            ))
+            .args([
+                "--env",
+                "HOME=/tmp",
+                "--env",
+                "ROCKSTREAM_LOCAL_PASSWORD_FILE=/test/local-password",
+                "--env",
+                "ROCKSTREAM_TEST_LISTEN_ADDRESS=0.0.0.0:55432",
+            ]);
+        if inject_oom {
+            command.args([
+                "--env",
+                &format!("ROCKSTREAM_TEST_CGROUP_OOM_AFTER_ACCEPT_DIR={gate_dir}"),
+            ]);
+        }
+        command.args([
+            "--entrypoint",
+            "/test/rockstream",
+            &runtime_tag,
+            "--data-dir",
+            "/tmp/rockstream",
+            "--backend",
+            "silo",
+            "--silo-port",
+            "9000",
+            "--silo-bucket",
+            &bucket,
+            "--port",
+            "55432",
+        ]);
+        resources.containers.push(name.to_owned());
+        let output = command.output().expect("start the Rockstream cgroup");
+        assert!(
+            output.status.success(),
+            "Rockstream container failed to start: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_owned()
+    };
+
+    start_server(&oom_name, true);
+    let silo_id = docker_text(&["inspect", "--format", "{{.Id}}", &silo_name]);
+    assert_eq!(
+        docker_text(&[
+            "inspect",
+            "--format",
+            "{{.HostConfig.NetworkMode}}",
+            &oom_name,
+        ]),
+        format!("container:{silo_id}"),
+        "Rockstream shares only the task-owned Silo network namespace"
+    );
+    docker_text(&[
+        "exec",
+        "--user",
+        "10001:10001",
+        &oom_name,
+        "sh",
+        "-c",
+        "test -w /test/gate && test -r /test/local-password && test -x /test/rockstream",
+    ]);
+    let host_address = format!("127.0.0.1:{pg_port}");
+    let socket_address = SocketAddr::from(([127, 0, 0, 1], pg_port));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while TcpStream::connect_timeout(&socket_address, Duration::from_millis(100)).is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "Rockstream did not bind the loopback-published pgwire port: {}",
+            docker_logs(&oom_name)
+        )
+    });
+
+    assert_eq!(docker_cgroup_value(&oom_name, "memory.max"), MEMORY_LIMIT);
+    let initial_memory = docker_cgroup_value(&oom_name, "memory.current");
+    assert!(
+        initial_memory < MEMORY_LIMIT,
+        "Rockstream reached its process memory limit before the workload"
+    );
+    let (client, connection) = connect_docker(&host_address, &oom_name).await;
+    assert_eq!(
+        client
+            .query_one("SELECT rockstream_write_status(1)", &[])
+            .await
+            .expect("authenticated status preflight")
+            .get::<_, String>(0),
+        "not_found",
+        "the isolated bucket starts without accepted input"
+    );
+    let initial_progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await
+        .expect("read pre-workload owner generation");
+    let initial_generation = initial_progress.get::<_, i64>(3);
+
+    let history = w1g_transactions();
+    let (mut customers, mut orders) = (BTreeMap::new(), BTreeMap::new());
+    stage_w1g_epoch(&client, 1, &history[0], &mut customers, &mut orders).await;
+    let first_expected = oracle_rows(&customers, &orders);
+    assert_eq!(first_expected, expected_w1g_cut(1));
+    let lost_response = {
+        let commit = client.simple_query("COMMIT");
+        tokio::pin!(commit);
+        let marker = gate.join("accepted-before-response");
+        tokio::select! {
+            result = &mut commit => panic!("COMMIT unexpectedly returned before cgroup OOM: {result:?}"),
+            _ = wait_for_file(marker.clone(), Duration::from_secs(60)) => {}
+        }
+        let before_oom = docker_cgroup_value(&oom_name, "memory.current");
+        assert!(
+            before_oom < MEMORY_LIMIT,
+            "normal accepted write reached the cgroup limit"
+        );
+        fs::write(gate.join("exhaust-memory"), b"start")
+            .expect("trigger test-only cgroup memory pressure");
+        tokio::time::timeout(Duration::from_secs(30), &mut commit)
+            .await
+            .expect("the client did not observe the OOM disconnect")
+            .expect_err("the OOM process must not acknowledge the accepted transaction")
+            .to_string()
+    };
+    assert!(
+        !lost_response.is_empty(),
+        "the client reports the unacknowledged COMMIT outcome"
+    );
+    drop(client);
+    connection.abort();
+
+    let oom_exit = docker_text(&["wait", &oom_name]);
+    let oom_state = docker_text(&[
+        "inspect",
+        "--format",
+        "{{.State.Status}} {{.State.OOMKilled}} {{.State.ExitCode}}",
+        &oom_name,
+    ]);
+    assert_eq!(
+        oom_state,
+        "exited true 137",
+        "Rockstream was not terminated by the bounded cgroup OOM: {oom_exit}; {}",
+        docker_logs(&oom_name)
+    );
+
+    start_server(&recovery_name, false);
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while TcpStream::connect_timeout(&socket_address, Duration::from_millis(100)).is_err() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "replacement Rockstream owner did not become ready: {}",
+            docker_logs(&recovery_name)
+        )
+    });
+    let (client, connection) = connect_docker(&host_address, &recovery_name).await;
+    let accepted = write_status(&client, 1).await;
+    checked_smoke_token(&accepted);
+    wait_and_read(&client, &accepted, &first_expected).await;
+    let recovered_progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await
+        .expect("read recovered owner progress");
+    assert_eq!(
+        (
+            recovered_progress.get::<_, i64>(0),
+            recovered_progress.get::<_, i64>(1),
+            recovered_progress.get::<_, i64>(2),
+        ),
+        (1, 1, 1),
+        "the durable input is recovered and published once"
+    );
+    assert!(
+        recovered_progress.get::<_, i64>(3) > initial_generation,
+        "the replacement owner has a newer durable fence"
+    );
+    client
+        .simple_query("SET rockstream.sequence = 1; BEGIN; COMMIT")
+        .await
+        .expect("retry the same accepted identity after losing its response");
+    assert_eq!(write_status(&client, 1).await, accepted);
+
+    for (index, epoch) in history.iter().enumerate().skip(1) {
+        let sequence = i64::try_from(index + 1).expect("fixture sequence fits i64");
+        let token = apply_w1g_epoch(&client, sequence, epoch, &mut customers, &mut orders).await;
+        let expected = oracle_rows(&customers, &orders);
+        assert_eq!(expected, expected_w1g_cut(sequence));
+        wait_and_read(&client, &token, &expected).await;
+    }
+    let progress = client
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await
+        .expect("read completed W1-G progress");
+    assert_eq!(
+        (
+            progress.get::<_, i64>(0),
+            progress.get::<_, i64>(1),
+            progress.get::<_, i64>(2),
+        ),
+        (4, 4, 4),
+        "incremental maintenance publishes the complete history"
+    );
+    assert_eq!(
+        docker_text(&[
+            "inspect",
+            "--format",
+            "{{.State.Status}} {{.State.OOMKilled}}",
+            &recovery_name,
+        ]),
+        "running false",
+        "the successful recovery workload is the non-OOM control"
+    );
+    let final_expected = oracle_rows(&customers, &orders);
+    assert_eq!(final_expected, expected_w1g_cut(4));
+    assert_eq!(read_rows(&client).await, final_expected);
+
+    let recovery_peak = docker_cgroup_value(&recovery_name, "memory.peak");
+    assert_eq!(
+        docker_cgroup_value(&recovery_name, "memory.max"),
+        MEMORY_LIMIT
+    );
+    assert!(
+        recovery_peak <= MEMORY_LIMIT - RECOVERY_HEADROOM,
+        "recovery peak {recovery_peak} leaves less than the required 128 MiB"
+    );
+    println!(
+        "P25_CGROUP_RECOVERY oom_killed=true accepted_lost_response=true recovered_and_retried=true owner_generation={initial_generation}->{} accepted/computed/published=4/4/4 memory_max={MEMORY_LIMIT} recovery_peak={recovery_peak} recovery_headroom={}",
+        progress.get::<_, i64>(3),
+        MEMORY_LIMIT - recovery_peak
+    );
+    drop(client);
+    connection.abort();
+    docker_text(&["stop", &recovery_name]);
+}
+
 #[cfg(feature = "test-publication-gate")]
 async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
     silo: Option<(&str, &str, &str)>,
@@ -1513,7 +2245,7 @@ async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
     let accepted = apply_w1g_epoch(&client, 1, &history[0], &mut customers, &mut orders).await;
     let expected = oracle_rows(&customers, &orders);
     assert_eq!(expected, expected_w1g_cut(1));
-    wait_for_file(data.0.join("publication-pending")).await;
+    wait_for_file(data.0.join("publication-pending"), Duration::from_secs(10)).await;
 
     let progress = client
         .query_one("SELECT * FROM rockstream_progress()", &[])
@@ -1538,6 +2270,11 @@ async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
     let (client, connection) = connect(&restart_address).await;
     let recovered = write_status(&client, 1).await;
     assert_eq!(recovered, accepted, "accepted token survives process loss");
+    client
+        .simple_query("SET rockstream.sequence = 1; BEGIN; COMMIT")
+        .await
+        .expect("retry the same accepted input after process loss");
+    assert_eq!(write_status(&client, 1).await, recovered);
     wait_and_read(&client, &recovered, &expected).await;
     drop(client);
     connection.abort();

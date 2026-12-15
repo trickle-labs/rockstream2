@@ -108,6 +108,8 @@ pub struct PgWireServer<'plan, A> {
     operation_rx: Mutex<mpsc::Receiver<PendingOperation>>,
     #[cfg(any(test, feature = "test-publication-gate"))]
     publication_gate: Option<Arc<TestPublicationGate>>,
+    #[cfg(feature = "test-publication-gate")]
+    cgroup_oom_gate: Option<Arc<TestCgroupOomGate>>,
 }
 
 #[cfg(any(test, feature = "test-publication-gate"))]
@@ -133,6 +135,35 @@ impl TestPublicationGate {
             return;
         }
         self.resume.notified().await;
+    }
+}
+
+#[cfg(feature = "test-publication-gate")]
+struct TestCgroupOomGate {
+    directory: std::path::PathBuf,
+}
+
+#[cfg(feature = "test-publication-gate")]
+impl TestCgroupOomGate {
+    async fn exhaust_after_accept(&self) -> ! {
+        use std::time::Duration;
+
+        std::fs::write(self.directory.join("accepted-before-response"), b"accepted")
+            .expect("write cgroup OOM acceptance marker");
+        let trigger = self.directory.join("exhaust-memory");
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while !trigger.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cgroup OOM test was not triggered");
+
+        let mut retained = Vec::new();
+        loop {
+            retained.push(vec![0xa5; 8 * 1024 * 1024]);
+            std::hint::black_box(&retained);
+        }
     }
 }
 
@@ -282,6 +313,8 @@ where
             operation_rx: Mutex::new(operation_rx),
             #[cfg(any(test, feature = "test-publication-gate"))]
             publication_gate: None,
+            #[cfg(feature = "test-publication-gate")]
+            cgroup_oom_gate: None,
         })
     }
 
@@ -297,6 +330,22 @@ where
             directory: Some(directory),
         }));
         self
+    }
+
+    /// Force the configured cgroup to terminate this executable after durable admission.
+    #[cfg(feature = "test-publication-gate")]
+    pub fn exhaust_cgroup_after_accept_for_test(
+        mut self,
+        directory: std::path::PathBuf,
+    ) -> io::Result<Self> {
+        let limit = std::fs::read_to_string("/sys/fs/cgroup/memory.max")?;
+        if limit.trim() == "max" || limit.trim().parse::<u64>().unwrap_or_default() == 0 {
+            return Err(io::Error::other(
+                "cgroup OOM test requires a finite memory.max",
+            ));
+        }
+        self.cgroup_oom_gate = Some(Arc::new(TestCgroupOomGate { directory }));
+        Ok(self)
     }
 
     /// Serve concurrent connections within the configured in-flight limit.
@@ -331,6 +380,8 @@ where
         > = FuturesUnordered::new();
         #[cfg(any(test, feature = "test-publication-gate"))]
         let publication_gate = self.publication_gate.clone();
+        #[cfg(feature = "test-publication-gate")]
+        let cgroup_oom_gate = self.cgroup_oom_gate.clone();
         loop {
             tokio::select! {
                 request = operation_rx.recv() => {
@@ -338,6 +389,8 @@ where
                         let state = self.state.clone();
                         #[cfg(any(test, feature = "test-publication-gate"))]
                         let publication_gate = publication_gate.clone();
+                        #[cfg(feature = "test-publication-gate")]
+                        let cgroup_oom_gate = cgroup_oom_gate.clone();
                         pending_operations.push(Box::pin(async move {
                             match request {
                                 PendingOperation::Wait(request) => {
@@ -355,6 +408,13 @@ where
                                         Ok(AcceptResult::Accepted(token)) => Some(*token),
                                         Ok(AcceptResult::Rejected(_)) | Err(_) => None,
                                     };
+                                    #[cfg(feature = "test-publication-gate")]
+                                    if accepted_token.is_some()
+                                        && let Some(gate) = cgroup_oom_gate
+                                    {
+                                        drop(runtime);
+                                        gate.exhaust_after_accept().await;
+                                    }
                                     let _ = request.response.send(result);
                                     if let Some(token) = accepted_token {
                                         #[cfg(any(test, feature = "test-publication-gate"))]

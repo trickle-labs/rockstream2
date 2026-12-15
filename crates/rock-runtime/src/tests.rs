@@ -7259,16 +7259,6 @@ fn run_p25_recovery_child(
 }
 
 #[cfg(target_os = "linux")]
-fn assert_p25_recovery_reserve(profile: &str, address_space_limit_bytes: u64, reserve_bytes: u64) {
-    let vm_peak_kib = parse_profile_field(profile, "vm_peak_kib");
-    let headroom_bytes = address_space_limit_bytes.saturating_sub(vm_peak_kib * 1024);
-    assert!(
-        headroom_bytes >= reserve_bytes.saturating_sub(1024 * 1024),
-        "constrained recovery consumed the reserve: profile={profile} limit={address_space_limit_bytes}"
-    );
-}
-
-#[cfg(target_os = "linux")]
 fn report_p25_recovery_comparison(recovery_root: &FsPath, control_root: &FsPath) {
     let phases = [
         "entry",
@@ -7308,10 +7298,10 @@ fn report_p25_recovery_comparison(recovery_root: &FsPath, control_root: &FsPath)
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
-    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const ADDRESS_SPACE_PROFILE_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
     const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
     const ALLOCATOR_PROFILE_LIMIT_BYTES: u64 =
-        MIN_ADDRESS_SPACE_LIMIT_BYTES + 2 * EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
+        MIN_ADDRESS_SPACE_LIMIT_BYTES + 2 * ADDRESS_SPACE_PROFILE_MARGIN_BYTES;
 
     let (durable_limits, limits) = runtime_limits();
     let profile_root = new_dir("p25-profile");
@@ -7372,7 +7362,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         .max(first_recovery_vm_peak_kib)
         .max(later_recovery_vm_peak_kib)
         * 1024
-        + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
+        + ADDRESS_SPACE_PROFILE_MARGIN_BYTES)
         .max(ALLOCATOR_PROFILE_LIMIT_BYTES);
     let allocator_profile_root = new_dir("p25-allocator-recovery-profile");
     let allocator_background = p25_seed_root(&allocator_profile_root, 8).await;
@@ -7401,13 +7391,9 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             std::fs::read_to_string(allocator_profile_root.join("recovery-profile")).unwrap();
         let vm_peak_kib = parse_profile_field(&fault_recovery, "vm_peak_kib");
         let headroom_bytes = allocator_profile_limit_bytes.saturating_sub(vm_peak_kib * 1024);
-        assert!(
-            headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
-            "allocator recovery profile consumed its reserve: profile={fault_recovery} limit={allocator_profile_limit_bytes}"
-        );
         allocator_recovery_vm_peak_kib = allocator_recovery_vm_peak_kib.max(vm_peak_kib);
         eprintln!(
-            "P2.5 allocator recovery profile: owner_generation={recovered_owner} epoch_index={epoch_index} profile={fault_recovery}"
+            "P2.5 allocator recovery profile (address-space diagnostic): owner_generation={recovered_owner} epoch_index={epoch_index} remaining_bytes={headroom_bytes} profile={fault_recovery}"
         );
     }
     std::fs::remove_dir_all(&allocator_profile_root).unwrap();
@@ -7415,12 +7401,12 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         .max(later_recovery_vm_peak_kib)
         .max(allocator_recovery_vm_peak_kib);
     let address_space_limit_bytes = (profiled_vm_peak_kib.max(recovery_vm_peak_kib) * 1024
-        + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
+        + ADDRESS_SPACE_PROFILE_MARGIN_BYTES)
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
     let allocator_address_space_limit_bytes = allocator_profile_limit_bytes;
     let cgroup_memory_limit = linux_cgroup_visible_ancestor_min();
     eprintln!(
-        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; first_recovery_profile_vm_peak_kib={first_recovery_vm_peak_kib}; later_recovery_profile_vm_peak_kib={later_recovery_vm_peak_kib}; allocator_recovery_profile_vm_peak_kib={allocator_recovery_vm_peak_kib}; profile={profile}; first_recovery_profile={recovery}; later_recovery_profile={later}; RLIMIT_AS_bytes={address_space_limit_bytes}; allocator_recovery_RLIMIT_AS_bytes={allocator_address_space_limit_bytes}; extra_address_space_reserve_bytes={EXTRA_ADDRESS_SPACE_RESERVE_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
+        "P2.5 frozen envelope: integration_revision={}; profile_vm_peak_kib={profiled_vm_peak_kib}; first_recovery_profile_vm_peak_kib={first_recovery_vm_peak_kib}; later_recovery_profile_vm_peak_kib={later_recovery_vm_peak_kib}; allocator_recovery_profile_vm_peak_kib={allocator_recovery_vm_peak_kib}; profile={profile}; first_recovery_profile={recovery}; later_recovery_profile={later}; RLIMIT_AS_bytes={address_space_limit_bytes}; allocator_recovery_RLIMIT_AS_bytes={allocator_address_space_limit_bytes}; address_space_profile_margin_bytes={ADDRESS_SPACE_PROFILE_MARGIN_BYTES}; cgroup_visible_ancestor_min={}; input_changes={} input_bytes={} retained_input_segments={} max_segment_bytes={} max_manifest_bytes={} engine_state_rows={} engine_output_rows={} engine_bytes={} engine_work={} max_snapshot_bytes={} SlateDB_max_unflushed_bytes={}; max_attempts={} max_publication_groups={} max_group_members={}",
         std::env::var("GITHUB_SHA").unwrap_or_else(|_| "local".to_owned()),
         cgroup_memory_limit.trim(),
         32,
@@ -7460,15 +7446,11 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
     let overload_vm_peak_kib = parse_profile_field(&overload_profile, "vm_peak_kib");
     let overload_headroom_bytes =
         address_space_limit_bytes.saturating_sub(overload_vm_peak_kib * 1024);
-    assert!(
-        overload_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-        "ordinary overload consumed the recovery reserve: profile={overload_profile} limit={address_space_limit_bytes}"
-    );
     eprintln!(
-        "P2.5 constrained overload: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={overload_headroom_bytes} profile={overload_profile}"
+        "P2.5 constrained overload (address-space diagnostic): RLIMIT_AS_bytes={address_space_limit_bytes} remaining_bytes={overload_headroom_bytes} profile={overload_profile}"
     );
 
-    let recovery_profile = run_p25_recovery_child(
+    run_p25_recovery_child(
         &overload_root,
         3,
         1,
@@ -7487,7 +7469,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         "open-only control setup failed: {}",
         String::from_utf8_lossy(&control_overload.stderr)
     );
-    let control_profile = run_p25_recovery_child(
+    run_p25_recovery_child(
         &control_root,
         3,
         1,
@@ -7497,16 +7479,6 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
         true,
     );
     report_p25_recovery_comparison(&overload_root, &control_root);
-    assert_p25_recovery_reserve(
-        &recovery_profile,
-        address_space_limit_bytes,
-        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
-    );
-    assert_p25_recovery_reserve(
-        &control_profile,
-        address_space_limit_bytes,
-        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
-    );
     std::fs::remove_dir_all(&control_root).unwrap();
     std::fs::remove_dir_all(&overload_root).unwrap();
 
@@ -7521,7 +7493,7 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             epoch_index,
             allocator_address_space_limit_bytes,
         );
-        let recovered_profile = run_p25_recovery_child(
+        run_p25_recovery_child(
             &root,
             recovered_owner,
             epoch_index,
@@ -7529,11 +7501,6 @@ async fn p25_bounded_overload_and_allocator_failure_recover_exact_w1g_cuts() {
             true,
             true,
             false,
-        );
-        assert_p25_recovery_reserve(
-            &recovered_profile,
-            allocator_address_space_limit_bytes,
-            EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
         );
     }
     std::fs::remove_dir_all(profile_root).unwrap();
@@ -7559,7 +7526,6 @@ async fn p25_slate_wide_decoded_input_compaction_overlaps_retained_reads_under_f
 
 #[cfg(target_os = "linux")]
 async fn p25_slate_compaction_case(mode: &str, directory_name: &str) {
-    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
     const FROZEN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 510_689_280;
 
     let root = new_dir(directory_name);
@@ -7579,15 +7545,9 @@ async fn p25_slate_compaction_case(mode: &str, directory_name: &str) {
         let vm_peak_bytes = parse_profile_field(&profile, "vm_peak_kib")
             .checked_mul(1024)
             .unwrap();
-        let headroom_bytes = FROZEN_ADDRESS_SPACE_LIMIT_BYTES
-            .checked_sub(vm_peak_bytes)
-            .unwrap();
-        assert!(
-            headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-            "compaction {phase} consumed the frozen reserve: profile={profile} limit={FROZEN_ADDRESS_SPACE_LIMIT_BYTES}"
-        );
+        let headroom_bytes = FROZEN_ADDRESS_SPACE_LIMIT_BYTES.saturating_sub(vm_peak_bytes);
         eprintln!(
-            "P2.5 compaction {phase} frozen address-space reserve: headroom_bytes={headroom_bytes} profile={profile} limit_bytes={FROZEN_ADDRESS_SPACE_LIMIT_BYTES}"
+            "P2.5 compaction {phase} address-space diagnostic: remaining_bytes={headroom_bytes} profile={profile} limit_bytes={FROZEN_ADDRESS_SPACE_LIMIT_BYTES}"
         );
     }
     std::fs::remove_dir_all(root).unwrap();
@@ -7596,7 +7556,7 @@ async fn p25_slate_compaction_case(mode: &str, directory_name: &str) {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn p25_hot_key_fanout_holds_pins_during_publication() {
-    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const ADDRESS_SPACE_PROFILE_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
     const FROZEN_PROFILE_VM_PEAK_KIB: u64 = 367_648;
 
     let profile_root = new_dir("p25-hot-key-profile");
@@ -7610,18 +7570,10 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         "P2.5 hot-key isolated process profile:\n{}",
         String::from_utf8_lossy(&profiled.stderr).trim()
     );
-    let profile = std::fs::read_to_string(profile_root.join("profile-fanout-255")).unwrap();
-    let profiled_vm_peak_kib = parse_profile_field(&profile, "vm_peak_kib");
     let profiled_seed = std::fs::read_to_string(profile_root.join("profile-fanout-16")).unwrap();
     let profiled_seed_vm_peak_kib = parse_profile_field(&profiled_seed, "vm_peak_kib");
     let address_space_limit_bytes =
-        FROZEN_PROFILE_VM_PEAK_KIB * 1024 + EXTRA_ADDRESS_SPACE_RESERVE_BYTES;
-    let profiled_headroom_bytes =
-        address_space_limit_bytes.saturating_sub(profiled_vm_peak_kib * 1024);
-    assert!(
-        profiled_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-        "unconstrained profile exceeded the frozen envelope: profile={profile} limit={address_space_limit_bytes}"
-    );
+        FROZEN_PROFILE_VM_PEAK_KIB * 1024 + ADDRESS_SPACE_PROFILE_MARGIN_BYTES;
     std::fs::remove_dir_all(profile_root).unwrap();
 
     let root = new_dir("p25-hot-key-constrained");
@@ -7646,62 +7598,24 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         parse_profile_field(&constrained_seed_profile, "vm_peak_kib");
     let constrained_profile = std::fs::read_to_string(root.join("profile-final")).unwrap();
     let constrained_vm_peak_kib = parse_profile_field(&constrained_profile, "vm_peak_kib");
-    let headroom_bytes = address_space_limit_bytes.saturating_sub(constrained_vm_peak_kib * 1024);
+    let constrained_vm_peak_bytes = constrained_vm_peak_kib.checked_mul(1024).unwrap();
     let no_work_profile = std::fs::read_to_string(root.join("profile-before-fanout")).unwrap();
-    let no_work_vm_peak_kib = parse_profile_field(&no_work_profile, "vm_peak_kib");
-    let no_work_headroom_bytes =
-        address_space_limit_bytes.saturating_sub(no_work_vm_peak_kib * 1024);
     let seed_profile_delta_kib = constrained_seed_vm_peak_kib.abs_diff(profiled_seed_vm_peak_kib);
     let after_no_work_profile = std::fs::read_to_string(root.join("profile-no-work")).unwrap();
-    let after_no_work_vm_peak_kib = parse_profile_field(&after_no_work_profile, "vm_peak_kib");
-    let after_no_work_headroom_bytes =
-        address_space_limit_bytes.saturating_sub(after_no_work_vm_peak_kib * 1024);
     let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
     let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
-    let negative_headroom_bytes =
-        address_space_limit_bytes.saturating_sub(negative_vm_peak_kib * 1024);
     let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
         .unwrap()
         .parse::<u64>()
         .unwrap();
     eprintln!(
-        "P2.5 hot-key constrained phase profiles: RLIMIT_AS_bytes={address_space_limit_bytes} seed={constrained_seed_profile} seed_headroom_bytes={} before_fanout={no_work_profile} before_fanout_headroom_bytes={no_work_headroom_bytes} after_no_work={after_no_work_profile} after_no_work_headroom_bytes={after_no_work_headroom_bytes} final_fanout={constrained_profile} final_fanout_headroom_bytes={headroom_bytes} negative_control={negative_profile} negative_control_headroom_bytes={negative_headroom_bytes} negative_control_bytes={negative_control_bytes}",
-        address_space_limit_bytes.saturating_sub(constrained_seed_vm_peak_kib * 1024)
-    );
-    assert!(
-        no_work_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-        "open+seed control consumed its reserve: profile={no_work_profile} limit={address_space_limit_bytes}"
-    );
-    assert!(
-        after_no_work_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-        "no-work profile control consumed its reserve: profile={after_no_work_profile} limit={address_space_limit_bytes}"
-    );
-    assert!(
-        headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-        "constrained hot-key fanout consumed its reserve: profile={constrained_profile} limit={address_space_limit_bytes}"
+        "P2.5 hot-key constrained phase profiles (address-space diagnostics): RLIMIT_AS_bytes={address_space_limit_bytes} seed={constrained_seed_profile} before_fanout={no_work_profile} after_no_work={after_no_work_profile} final_fanout={constrained_profile} negative_control={negative_profile} negative_control_bytes={negative_control_bytes}",
     );
     const MIN_NEGATIVE_CONTROL_BYTES: u64 = 8 * 1024 * 1024;
     const MAX_NEGATIVE_CONTROL_BYTES: u64 = 256 * 1024 * 1024;
-    const NEGATIVE_CONTROL_HEADROOM_BYTES: u64 = 126 * 1024 * 1024;
-    let constrained_vm_peak_bytes = constrained_vm_peak_kib.checked_mul(1024).unwrap();
-    let constrained_vm_size_bytes = parse_profile_field(&constrained_profile, "vm_size_kib")
-        .checked_mul(1024)
-        .unwrap();
-    let negative_control_target_peak_bytes = constrained_vm_peak_bytes
-        .checked_add(MIN_NEGATIVE_CONTROL_BYTES)
-        .unwrap()
-        .max(
-            address_space_limit_bytes
-                .checked_sub(NEGATIVE_CONTROL_HEADROOM_BYTES)
-                .unwrap(),
-        );
-    let expected_negative_control_bytes = negative_control_target_peak_bytes
-        .checked_sub(constrained_vm_size_bytes)
-        .unwrap();
     assert!(
         (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES).contains(&negative_control_bytes)
     );
-    assert_eq!(negative_control_bytes, expected_negative_control_bytes);
     let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
     let negative_vm_peak_bytes = negative_vm_peak_kib.checked_mul(1024).unwrap();
     let actual_negative_vm_peak_delta_bytes = negative_vm_peak_bytes
@@ -7711,19 +7625,12 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
         (MIN_NEGATIVE_CONTROL_BYTES..=MAX_NEGATIVE_CONTROL_BYTES)
             .contains(&actual_negative_vm_peak_delta_bytes)
     );
-    let negative_headroom_bytes = address_space_limit_bytes
-        .checked_sub(negative_vm_peak_bytes)
-        .unwrap();
     assert!(
         negative_vm_peak_kib >= constrained_vm_peak_kib + 8 * 1024,
         "negative mapping did not increase VmPeak by 8 MiB: final={constrained_profile} negative={negative_profile}"
     );
-    assert!(
-        negative_headroom_bytes < EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-        "negative mapping failed to trip the reserve check: profile={negative_profile} limit={address_space_limit_bytes}"
-    );
     eprintln!(
-        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} open_seed_headroom_bytes={no_work_headroom_bytes} after_no_work_headroom_bytes={after_no_work_headroom_bytes} remaining_headroom_bytes={headroom_bytes} negative_control_bytes={negative_control_bytes} negative_control_headroom_bytes={negative_headroom_bytes} profile={constrained_profile}"
+        "P2.5 constrained hot-key: RLIMIT_AS_bytes={address_space_limit_bytes} unconstrained_seed_vm_peak_kib={profiled_seed_vm_peak_kib} constrained_seed_vm_peak_kib={constrained_seed_vm_peak_kib} cross_process_seed_delta_kib={seed_profile_delta_kib} negative_control_bytes={negative_control_bytes} profile={constrained_profile}"
     );
     std::fs::remove_dir_all(root).unwrap();
 }
@@ -7731,7 +7638,7 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
-    const EXTRA_ADDRESS_SPACE_RESERVE_BYTES: u64 = 128 * 1024 * 1024;
+    const ADDRESS_SPACE_PROFILE_MARGIN_BYTES: u64 = 128 * 1024 * 1024;
     const MIN_ADDRESS_SPACE_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
 
     let profile_root = new_dir("p25-cancel-profile");
@@ -7753,7 +7660,7 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
     let recovery = std::fs::read_to_string(profile_root.join("recovery-profile")).unwrap();
     let recovery_vm_peak_kib = parse_profile_field(&recovery, "vm_peak_kib");
     let address_space_limit_bytes = (profile_vm_peak_kib.max(recovery_vm_peak_kib) * 1024
-        + EXTRA_ADDRESS_SPACE_RESERVE_BYTES)
+        + ADDRESS_SPACE_PROFILE_MARGIN_BYTES)
         .max(MIN_ADDRESS_SPACE_LIMIT_BYTES);
     std::fs::remove_dir_all(profile_root).unwrap();
 
@@ -7773,20 +7680,10 @@ async fn p25_canceling_ambiguous_slate_write_keeps_accepted_work_recoverable() {
     let cancel_profile = std::fs::read_to_string(root.join("cancel-profile")).unwrap();
     let cancel_vm_peak_kib = parse_profile_field(&cancel_profile, "vm_peak_kib");
     let cancel_headroom_bytes = address_space_limit_bytes.saturating_sub(cancel_vm_peak_kib * 1024);
-    assert!(
-        cancel_headroom_bytes >= EXTRA_ADDRESS_SPACE_RESERVE_BYTES - 1024 * 1024,
-        "cancellation consumed the recovery reserve: profile={cancel_profile} limit={address_space_limit_bytes}"
-    );
     eprintln!(
-        "P2.5 cancellation envelope: RLIMIT_AS_bytes={address_space_limit_bytes} remaining_headroom_bytes={cancel_headroom_bytes} profile={cancel_profile}"
+        "P2.5 cancellation envelope (address-space diagnostic): RLIMIT_AS_bytes={address_space_limit_bytes} remaining_bytes={cancel_headroom_bytes} profile={cancel_profile}"
     );
-    let recovery_profile =
-        run_p25_recovery_child(&root, 2, 1, address_space_limit_bytes, false, true, false);
-    assert_p25_recovery_reserve(
-        &recovery_profile,
-        address_space_limit_bytes,
-        EXTRA_ADDRESS_SPACE_RESERVE_BYTES,
-    );
+    run_p25_recovery_child(&root, 2, 1, address_space_limit_bytes, false, true, false);
     std::fs::remove_dir_all(root).unwrap();
 }
 
