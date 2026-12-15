@@ -1057,14 +1057,20 @@ async fn chart_w1g_write(client: &tokio_postgres::Client, tokens: &FsPath) {
 }
 
 #[cfg(unix)]
-fn chart_read_tokens(file: &mut fs::File, expected: usize) -> Vec<String> {
+fn chart_read_tokens(
+    file: &mut fs::File,
+    expected: std::ops::RangeInclusive<usize>,
+) -> Vec<String> {
     let mut saved = String::new();
     file.take(16_389)
         .read_to_string(&mut saved)
         .expect("read task tokens");
     assert!(saved.len() <= 16_388, "task token record exceeds its bound");
     let saved = saved.lines().map(str::to_owned).collect::<Vec<_>>();
-    assert_eq!(saved.len(), expected, "unexpected task token count");
+    assert!(
+        expected.contains(&saved.len()),
+        "unexpected task token count"
+    );
     for token in &saved {
         checked_smoke_token(token);
     }
@@ -1115,18 +1121,21 @@ async fn chart_w1g_recover(client: &tokio_postgres::Client, tokens: &FsPath) {
         .append(true)
         .open(tokens)
         .expect("open task tokens");
-    let saved = chart_read_tokens(&mut file, 2);
+    let saved = chart_read_tokens(&mut file, 2..=3);
     chart_verify_tokens(client, &saved).await;
     let history = w1g_transactions();
-    let (mut customers, mut orders) = chart_fixture_state(&history[..2]);
+    let (mut customers, mut orders) = chart_fixture_state(&history[..saved.len()]);
     let recovered = oracle_rows(&customers, &orders);
     assert!(
         !recovered.is_empty(),
         "recovery control must be distinguishable from empty state"
     );
-    assert_eq!(recovered, expected_w1g_cut(2));
-    wait_and_read(client, &saved[1], &recovered).await;
-    for (index, epoch) in history.iter().enumerate().skip(2) {
+    assert_eq!(
+        recovered,
+        expected_w1g_cut(i64::try_from(saved.len()).unwrap())
+    );
+    wait_and_read(client, saved.last().unwrap(), &recovered).await;
+    for (index, epoch) in history.iter().enumerate().skip(saved.len()) {
         let sequence = i64::try_from(index + 1).unwrap();
         let token = apply_w1g_epoch(client, sequence, epoch, &mut customers, &mut orders).await;
         checked_smoke_token(&token);
@@ -1141,7 +1150,7 @@ async fn chart_w1g_recover(client: &tokio_postgres::Client, tokens: &FsPath) {
 #[cfg(unix)]
 async fn chart_w1g_winner(client: &tokio_postgres::Client, tokens: &FsPath) {
     let mut file = fs::File::open(tokens).expect("open task tokens");
-    let saved = chart_read_tokens(&mut file, 4);
+    let saved = chart_read_tokens(&mut file, 4..=4);
     chart_verify_tokens(client, &saved).await;
     let (customers, orders) = chart_fixture_state(&w1g_transactions());
     let expected = oracle_rows(&customers, &orders);
@@ -1253,6 +1262,19 @@ async fn chart_w1g_driver_checks_nonempty_recovery_and_continuation() {
             assert!(!write_output.contains(token));
             assert!(!output.contains(token));
         }
+        use std::io::Write;
+        let (client, connection) = connect(&address).await;
+        let history = w1g_transactions();
+        let (mut customers, mut orders) = chart_fixture_state(&history[..2]);
+        let third = apply_w1g_epoch(&client, 3, &history[2], &mut customers, &mut orders).await;
+        let third_expected = oracle_rows(&customers, &orders);
+        assert_eq!(third_expected, expected_w1g_cut(3));
+        wait_and_read(&client, &third, &third_expected).await;
+        let mut token_file = fs::OpenOptions::new().append(true).open(&tokens).unwrap();
+        writeln!(token_file, "{third}").unwrap();
+        token_file.sync_all().unwrap();
+        drop(client);
+        connection.abort();
         server.stop().await;
         let mut server = RunningServer::start(&data);
         let output = run_chart_driver(&data, &server.address().await, "recover", "1");
