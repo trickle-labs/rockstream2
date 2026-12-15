@@ -1,16 +1,19 @@
 use std::{
     collections::BTreeMap,
     error::Error,
-    ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Read},
-    net::{SocketAddr, TcpStream},
     path::{Path as FsPath, PathBuf},
     process::{Child, Command, Stdio},
     sync::atomic::{AtomicU64, Ordering},
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
+};
+#[cfg(all(unix, feature = "test-publication-gate"))]
+use std::{
+    ffi::OsStr,
+    net::{SocketAddr, TcpStream},
 };
 use tokio_postgres::{
     NoTls, SimpleQueryMessage,
@@ -38,6 +41,7 @@ impl LocalData {
         Self(path)
     }
 
+    #[cfg(all(unix, feature = "test-publication-gate"))]
     fn docker() -> Self {
         let parent = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
         fs::create_dir_all(&parent).expect("create workspace target directory");
