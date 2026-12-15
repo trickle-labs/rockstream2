@@ -277,6 +277,7 @@ fn fixture(fence: Fence, schemas: &[RelationSchema; 2]) -> Vec<FixtureCut> {
                 },
                 fence,
                 schemas: schemas.to_vec(),
+                source_transaction: None,
                 changes,
             },
             customers: customers_now.clone(),
@@ -362,6 +363,7 @@ fn unrelated_populated_groups(
             },
             fence,
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes,
         },
         customers,
@@ -3188,6 +3190,7 @@ async fn quarantine_replay_quota_expires_on_accepted_segment_boundary() {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: Vec::new(),
     };
     let AcceptResult::Accepted(at_quota) = runtime.accept(empty_input(1)).await.unwrap() else {
@@ -3344,6 +3347,7 @@ async fn dropped_quarantine_releases_replay_floor_at_retention_boundary() {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: Vec::new(),
     };
     let AcceptResult::Accepted(next_token) = runtime.accept(next).await.unwrap() else {
@@ -3489,6 +3493,7 @@ async fn covered_quarantine_wait_uses_published_upper_before_failure_epoch() {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: Vec::new(),
     };
     let mut runtime = DurableJoinCount::open_views(
@@ -6465,6 +6470,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: seed_changes,
     };
     let AcceptResult::Accepted(token) = runtime.accept(seed).await.unwrap() else {
@@ -6534,6 +6540,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             },
             fence: fence(1),
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes: pk_changes(ORDERS, &schemas[1].key, &previous_orders, &orders),
         };
         let overlap_read = target_fanout == 255;
@@ -6786,6 +6793,7 @@ async fn p25_compaction_pressure_child(root: PathBuf, wide_input: bool) {
             },
             fence: fence(1),
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes,
         };
         let started = std::time::Instant::now();
