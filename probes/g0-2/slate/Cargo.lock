@@ -1943,10 +1943,13 @@ dependencies = [
 name = "rock-meta"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "futures-util",
  "object_store",
  "rock-core",
  "sha2",
  "slatedb",
+ "tokio",
 ]
 
 [[package]]
