@@ -2374,6 +2374,18 @@ async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
     connection.abort();
     server.kill().await;
 
+    if silo.is_some() {
+        fs::remove_dir_all(&data.0).expect("remove local state after confirmed Silo owner exit");
+        fs::create_dir(&data.0).expect("recreate empty local directory for restart credentials");
+        assert!(
+            fs::read_dir(&data.0)
+                .expect("inspect the recreated local directory")
+                .next()
+                .is_none(),
+            "the Silo owner restarts without prior local files"
+        );
+    }
+
     let mut restarted = RunningServer::start_with_store(&data, false, false, false, silo);
     let restart_address = restarted.address().await;
     let (client, connection) = connect(&restart_address).await;
