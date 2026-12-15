@@ -1,3 +1,5 @@
+#[cfg(all(unix, feature = "test-publication-gate"))]
+use std::ffi::OsStr;
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -9,11 +11,6 @@ use std::{
     sync::mpsc::{self, Receiver},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
-};
-#[cfg(all(unix, feature = "test-publication-gate"))]
-use std::{
-    ffi::OsStr,
-    net::{SocketAddr, TcpStream},
 };
 use tokio_postgres::{
     NoTls, SimpleQueryMessage,
@@ -87,7 +84,7 @@ impl Drop for DockerResources {
             for name in &self.containers {
                 if let Ok(output) = Command::new("docker").args(["logs", name]).output() {
                     eprintln!(
-                        "P25 Docker diagnostics for {name}:\n{}\n{}",
+                        "P25 Docker logs for {name}:\n{}{}",
                         String::from_utf8_lossy(&output.stdout),
                         String::from_utf8_lossy(&output.stderr)
                     );
@@ -151,6 +148,56 @@ fn docker_logs(container: &str) -> String {
 }
 
 #[cfg(all(unix, feature = "test-publication-gate"))]
+fn docker_diagnostics(container: &str) -> String {
+    let state = docker_output(&[
+        "inspect",
+        "--format",
+        "status={{.State.Status}} running={{.State.Running}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}} network={{.HostConfig.NetworkMode}}",
+        container,
+    ]);
+    let cgroup = docker_output(&[
+        "exec",
+        container,
+        "sh",
+        "-c",
+        "for name in memory.max memory.current memory.peak memory.events; do echo \"$name\"; cat \"/sys/fs/cgroup/$name\"; done",
+    ]);
+    format!(
+        "state:\n{}{}\ncgroup:\n{}{}\n{}",
+        String::from_utf8_lossy(&state.stdout),
+        String::from_utf8_lossy(&state.stderr),
+        String::from_utf8_lossy(&cgroup.stdout),
+        String::from_utf8_lossy(&cgroup.stderr),
+        docker_logs(container)
+    )
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+async fn wait_for_docker_ready(container: &str) -> String {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let logs = docker_logs(container);
+        if let Some(ready) = logs.lines().find(|line| line.starts_with("READY ")) {
+            return ready.to_owned();
+        }
+        let state = docker_output(&["inspect", "--format", "{{.State.Running}}", container]);
+        if !state.status.success() || String::from_utf8_lossy(&state.stdout).trim() != "true" {
+            panic!(
+                "Rockstream exited before READY: {}",
+                docker_diagnostics(container)
+            );
+        }
+        if std::time::Instant::now() >= deadline {
+            panic!(
+                "Rockstream did not emit READY within 30 seconds: {}",
+                docker_diagnostics(container)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
 async fn connect_docker(
     address: &str,
     container: &str,
@@ -158,14 +205,28 @@ async fn connect_docker(
     let port = address
         .strip_prefix("127.0.0.1:")
         .expect("Docker pgwire test uses the loopback-published port");
-    let (client, connection) = tokio_postgres::connect(
-        &format!(
-            "host=127.0.0.1 port={port} user=rockstream_local password={PASSWORD} dbname=rockstream sslmode=disable"
-        ),
-        NoTls,
-    )
+    let connection_string = format!(
+        "host=127.0.0.1 port={port} user=rockstream_local password={PASSWORD} dbname=rockstream sslmode=disable"
+    );
+    let mut last_error = None;
+    let (client, connection) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match tokio_postgres::connect(&connection_string, NoTls).await {
+                Ok(connection) => break connection,
+                Err(error) => {
+                    last_error = Some(error.to_string());
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                }
+            }
+        }
+    })
     .await
-    .unwrap_or_else(|error| panic!("connect to Docker Rockstream: {error}; {}", docker_logs(container)));
+    .unwrap_or_else(|_| {
+        panic!(
+            "connect to Docker Rockstream timed out; last error: {last_error:?}; {}",
+            docker_diagnostics(container)
+        )
+    });
     let connection = tokio::spawn(async move {
         let _ = connection.await;
     });
@@ -1724,7 +1785,7 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         DEBIAN_IMAGE,
         "/proc/meminfo",
     ]);
-    let docker_available = docker_meminfo
+    let docker_available_memory_kib = docker_meminfo
         .lines()
         .find_map(|line| {
             let mut fields = line.split_whitespace();
@@ -1734,7 +1795,7 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         })
         .expect("Docker reports available memory");
     assert!(
-        docker_available >= 8 * 1024 * 1024,
+        docker_available_memory_kib >= 8 * 1024 * 1024,
         "Docker has less than 8 GiB of available memory"
     );
 
@@ -1792,7 +1853,7 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         "-Pk",
         "/",
     ]);
-    let docker_available = docker_disk
+    let docker_available_disk_kib = docker_disk
         .lines()
         .last()
         .and_then(|line| line.split_whitespace().nth(3))
@@ -1800,8 +1861,11 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         .parse::<u64>()
         .expect("Docker available space is numeric");
     assert!(
-        docker_available >= 10 * 1024 * 1024,
+        docker_available_disk_kib >= 10 * 1024 * 1024,
         "Docker disk headroom is below 10 GiB"
+    );
+    println!(
+        "P25_DOCKER_PREFLIGHT cgroup_v2=true docker_memory_bytes={docker_memory} docker_available_memory_kib={docker_available_memory_kib} host_disk_available_kib={host_available} docker_disk_available_kib={docker_available_disk_kib}"
     );
     let curl = Command::new("curl")
         .arg("--version")
@@ -2057,20 +2121,15 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         "-c",
         "test -w /test/gate && test -r /test/local-password && test -x /test/rockstream",
     ]);
-    let host_address = format!("127.0.0.1:{pg_port}");
-    let socket_address = SocketAddr::from(([127, 0, 0, 1], pg_port));
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while TcpStream::connect_timeout(&socket_address, Duration::from_millis(100)).is_err() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "Rockstream did not bind the loopback-published pgwire port: {}",
-            docker_logs(&oom_name)
-        )
-    });
+    let ready = wait_for_docker_ready(&oom_name).await;
+    assert!(
+        !ready.contains(PASSWORD),
+        "Rockstream READY exposed the password"
+    );
+    assert!(
+        ready.starts_with("READY backend=silo address=0.0.0.0:55432 "),
+        "unexpected Rockstream READY line: {ready}"
+    );
 
     assert_eq!(docker_cgroup_value(&oom_name, "memory.max"), MEMORY_LIMIT);
     let initial_memory = docker_cgroup_value(&oom_name, "memory.current");
@@ -2078,20 +2137,49 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         initial_memory < MEMORY_LIMIT,
         "Rockstream reached its process memory limit before the workload"
     );
+    println!("P25_DOCKER_READY {ready} memory_max={MEMORY_LIMIT} initial_memory={initial_memory}");
+    let host_address = format!("127.0.0.1:{pg_port}");
     let (client, connection) = connect_docker(&host_address, &oom_name).await;
+    let status = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.query_one("SELECT rockstream_write_status(1)", &[]),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "authenticated startup SQL timed out: {}",
+            docker_diagnostics(&oom_name)
+        )
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "authenticated startup SQL failed: {error}; {}",
+            docker_diagnostics(&oom_name)
+        )
+    });
     assert_eq!(
-        client
-            .query_one("SELECT rockstream_write_status(1)", &[])
-            .await
-            .expect("authenticated status preflight")
-            .get::<_, String>(0),
+        status.get::<_, String>(0),
         "not_found",
         "the isolated bucket starts without accepted input"
     );
-    let initial_progress = client
-        .query_one("SELECT * FROM rockstream_progress()", &[])
-        .await
-        .expect("read pre-workload owner generation");
+    println!("P25_DOCKER_STARTUP_READY authenticated_status=not_found");
+    let initial_progress = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.query_one("SELECT * FROM rockstream_progress()", &[]),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "pre-workload progress SQL timed out: {}",
+            docker_diagnostics(&oom_name)
+        )
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "pre-workload progress SQL failed: {error}; {}",
+            docker_diagnostics(&oom_name)
+        )
+    });
     let initial_generation = initial_progress.get::<_, i64>(3);
 
     let history = w1g_transactions();
@@ -2138,23 +2226,38 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         oom_state,
         "exited true 137",
         "Rockstream was not terminated by the bounded cgroup OOM: {oom_exit}; {}",
-        docker_logs(&oom_name)
+        docker_diagnostics(&oom_name)
     );
 
     start_server(&recovery_name, false);
-    tokio::time::timeout(Duration::from_secs(60), async {
-        while TcpStream::connect_timeout(&socket_address, Duration::from_millis(100)).is_err() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    })
+    let recovery_ready = wait_for_docker_ready(&recovery_name).await;
+    assert!(
+        !recovery_ready.contains(PASSWORD),
+        "recovery READY exposed the password"
+    );
+    assert!(
+        recovery_ready.starts_with("READY backend=silo address=0.0.0.0:55432 "),
+        "unexpected recovery READY line: {recovery_ready}"
+    );
+    let (client, connection) = connect_docker(&host_address, &recovery_name).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        client.query_one("SELECT rockstream_write_status(1)", &[]),
+    )
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "replacement Rockstream owner did not become ready: {}",
-            docker_logs(&recovery_name)
+            "authenticated recovery SQL timed out: {}",
+            docker_diagnostics(&recovery_name)
+        )
+    })
+    .unwrap_or_else(|error| {
+        panic!(
+            "authenticated recovery SQL failed: {error}; {}",
+            docker_diagnostics(&recovery_name)
         )
     });
-    let (client, connection) = connect_docker(&host_address, &recovery_name).await;
+    println!("P25_DOCKER_RECOVERY_READY {recovery_ready} authenticated_status_sql=true");
     let accepted = write_status(&client, 1).await;
     checked_smoke_token(&accepted);
     wait_and_read(&client, &accepted, &first_expected).await;
