@@ -64,6 +64,22 @@ def expect(actual, expected, label):
         raise AssertionError(f"{label}: expected {expected!r}, got {actual!r}")
 
 
+def validate_cli_smoke_output(output, test="silo_w1g_accepts_publishes_and_recovers"):
+    if (f"test {test} ... ok\n".encode() not in output
+            or b"test result: ok. 1 passed; 0 failed;" not in output):
+        raise AssertionError("CLI Silo test did not report exactly one passing test")
+
+
+def validate_cli_smoke_result(result, test="silo_w1g_accepts_publishes_and_recovers"):
+    if result.returncode:
+        stdout = result.stdout[-8192:].decode("utf-8", errors="replace")
+        stderr = result.stderr[-8192:].decode("utf-8", errors="replace")
+        raise AssertionError(
+            f"CLI Silo test exited {result.returncode}; stdout tail={stdout!r}; stderr tail={stderr!r}"
+        )
+    validate_cli_smoke_output(result.stdout, test)
+
+
 def expect_negative(result, marker, label):
     if result.returncode == 0 or marker not in result.stderr:
         raise AssertionError(f"{label}: {result.stderr!r}")
@@ -686,10 +702,32 @@ def main():
         transport_reconciliation()
         if len(sys.argv) == 2:
             slate_recovery(sys.argv[1])
+            cli_bucket = "g2-cli-smoke"
+            created = request("PUT", base=f"http://127.0.0.1:{PORT}/{cli_bucket}")
+            expect(created[0], 200, "create isolated CLI bucket")
+            cli_env = silo_environment()
+            cli_env.update(ROCKSTREAM_SILO_ISOLATED="1", ROCKSTREAM_SILO_PORT=str(PORT),
+                           ROCKSTREAM_SILO_BUCKET=cli_bucket)
+            cli_result = subprocess.run(["cargo", "test", "-p", "rock-cli", "--locked", "--test", "local_quickstart",
+                                         "silo_w1g_accepts_publishes_and_recovers", "--", "--ignored", "--exact"],
+                                        timeout=460, env=cli_env, capture_output=True)
+            validate_cli_smoke_result(cli_result)
+            crash_bucket = "g2-cli-crash"
+            created = request("PUT", base=f"http://127.0.0.1:{PORT}/{crash_bucket}")
+            expect(created[0], 200, "create isolated CLI crash bucket")
+            cli_env["ROCKSTREAM_SILO_BUCKET"] = crash_bucket
+            crash_test = "silo_w1g_recovers_accepted_input_after_sigkill_before_publication"
+            crash_result = subprocess.run(["cargo", "test", "-p", "rock-cli", "--locked", "--features",
+                                           "test-publication-gate", "--test", "local_quickstart", crash_test,
+                                           "--", "--ignored", "--exact"],
+                                          timeout=460, env=cli_env, capture_output=True)
+            validate_cli_smoke_result(crash_result, crash_test)
         elif len(sys.argv) > 2:
             raise ValueError("usage: silo_smoke.py [slate-probe-binary]")
         print(json.dumps({"result": "pass", "image": IMAGE,
                           "slatedb_recovery": "pass" if len(sys.argv) == 2 else "not run",
+                          "cli_silo_w1g": "pass" if len(sys.argv) == 2 else "not run",
+                          "cli_silo_pending_crash": "pass" if len(sys.argv) == 2 else "not run",
                           "lost_response_transport": "pass",
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],
