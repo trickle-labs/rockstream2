@@ -7603,7 +7603,6 @@ async fn p25_hot_key_fanout_holds_pins_during_publication() {
     let seed_profile_delta_kib = constrained_seed_vm_peak_kib.abs_diff(profiled_seed_vm_peak_kib);
     let after_no_work_profile = std::fs::read_to_string(root.join("profile-no-work")).unwrap();
     let negative_profile = std::fs::read_to_string(root.join("profile-negative-control")).unwrap();
-    let negative_vm_peak_kib = parse_profile_field(&negative_profile, "vm_peak_kib");
     let negative_control_bytes = std::fs::read_to_string(root.join("negative-control-bytes"))
         .unwrap()
         .parse::<u64>()
