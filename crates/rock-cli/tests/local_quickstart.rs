@@ -96,6 +96,22 @@ impl RunningServer {
         pause_after_accept: bool,
         grant_select: bool,
     ) -> Self {
+        Self::start_with_store(
+            data,
+            allow_view_drop,
+            pause_after_accept,
+            grant_select,
+            None,
+        )
+    }
+
+    fn command(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+        grant_select: bool,
+        silo: Option<(&str, &str, &str)>,
+    ) -> Command {
         let password_file = data.0.join("local-password");
         fs::write(&password_file, PASSWORD.as_bytes()).expect("write mounted password fixture");
         let reader_password_file = data.0.join("reader-password");
@@ -112,6 +128,20 @@ impl RunningServer {
             "--max-connections",
             "4",
         ]);
+        if let Some((port, bucket, proxy)) = silo {
+            command.args([
+                "--backend",
+                "silo",
+                "--silo-port",
+                port,
+                "--silo-bucket",
+                bucket,
+            ]);
+            command
+                .env("HTTP_PROXY", proxy)
+                .env("ALL_PROXY", proxy)
+                .env("NO_PROXY", "");
+        }
         if allow_view_drop {
             command.arg("--allow-view-drop");
         }
@@ -142,11 +172,27 @@ impl RunningServer {
             !pause_after_accept,
             "publication gate requires its test feature"
         );
-        let mut child = command
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("start local Rockstream executable");
+        command
+    }
+
+    fn start_with_store(
+        data: &LocalData,
+        allow_view_drop: bool,
+        pause_after_accept: bool,
+        grant_select: bool,
+        silo: Option<(&str, &str, &str)>,
+    ) -> Self {
+        let mut child = Self::command(
+            data,
+            allow_view_drop,
+            pause_after_accept,
+            grant_select,
+            silo,
+        )
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start local Rockstream executable");
         let stdout = child.stdout.take().expect("capture readiness output");
         let mut stderr_capture = child.stderr.take().expect("capture startup diagnostics");
         let (stderr_sender, stderr) = mpsc::channel();
@@ -283,7 +329,7 @@ impl RunningServer {
         }
     }
 
-    #[cfg(feature = "test-publication-gate")]
+    #[cfg(any(unix, feature = "test-publication-gate"))]
     async fn kill(mut self) {
         let mut child = self.child.take().expect("server process exists");
         child.kill().expect("kill the local server process");
@@ -296,6 +342,94 @@ impl RunningServer {
             "SIGKILL unexpectedly exited successfully"
         );
     }
+}
+
+fn expect_silo_owner_lock(data: &LocalData, port: &str, bucket: &str, proxy: &str) {
+    let mut child = RunningServer::command(data, false, false, false, Some((port, bucket, proxy)))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start competing Silo CLI process");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if child
+            .try_wait()
+            .expect("inspect competing Silo process")
+            .is_some()
+        {
+            let output = child
+                .wait_with_output()
+                .expect("collect competing Silo diagnostics");
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success(), "competing Silo owner started");
+            assert!(
+                diagnostic.contains("another Silo owner already holds the per-user lock"),
+                "unexpected competing-owner failure: {diagnostic}"
+            );
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("stop unexpected competing Silo owner");
+            let status = child.wait().expect("reap competing Silo process");
+            panic!("competing Silo owner remained active: {status}");
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires an explicitly prepared disposable local Silo bucket"]
+async fn silo_w1g_accepts_publishes_and_recovers() {
+    assert_eq!(
+        std::env::var("ROCKSTREAM_SILO_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let port = std::env::var("ROCKSTREAM_SILO_PORT").expect("Silo port");
+    let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET").expect("isolated Silo bucket");
+    let proxy = std::net::TcpListener::bind("127.0.0.1:0").expect("bind proxy trap");
+    proxy.set_nonblocking(true).expect("nonblocking proxy trap");
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    tokio::time::timeout(Duration::from_secs(420), async {
+        let data = LocalData::new();
+        for phase in ["write", "recover", "winner"] {
+            let mut server = RunningServer::start_with_store(
+                &data,
+                false,
+                false,
+                false,
+                Some((&port, &bucket, &proxy_url)),
+            );
+            let address = server.address().await;
+            let output = run_chart_driver(&data, &address, phase, "1");
+            assert!(
+                output.contains("1 passed; 0 failed"),
+                "Silo {phase} failed: {output}"
+            );
+            if phase == "write" {
+                let competing_data = LocalData::new();
+                expect_silo_owner_lock(&competing_data, &port, &bucket, &proxy_url);
+                let (client, connection) = connect(&address).await;
+                assert_eq!(
+                    read_rows(&client).await,
+                    expected_w1g_cut(2),
+                    "the active owner still serves the exact cut after two writes and a rejected competitor"
+                );
+                drop(client);
+                connection.abort();
+                server.kill().await;
+            } else {
+                server.stop().await;
+            }
+        }
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock,
+            "Silo requests reached the ambient proxy"
+        );
+    })
+    .await
+    .expect("Silo driver exceeded timeout");
 }
 
 impl Drop for RunningServer {
@@ -816,33 +950,127 @@ async fn chart_w1g_winner(client: &tokio_postgres::Client, tokens: &FsPath) {
 }
 
 #[cfg(unix)]
+fn run_chart_driver(data: &LocalData, address: &str, phase: &str, isolated: &str) -> String {
+    let port = address
+        .strip_prefix("127.0.0.1:")
+        .expect("loopback address");
+    let mut child = Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "chart_w1g_task_driver",
+            "--ignored",
+            "--exact",
+            "--nocapture",
+        ])
+        .env("ROCKSTREAM_G2_ISOLATED", isolated)
+        .env("ROCKSTREAM_G2_PORT", port)
+        .env("ROCKSTREAM_G2_PASSWORD_FILE", data.0.join("local-password"))
+        .env("ROCKSTREAM_G2_TOKENS_FILE", data.0.join("chart-tokens"))
+        .env("ROCKSTREAM_G2_PHASE", phase)
+        .env("RUST_BACKTRACE", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start chart driver subprocess");
+    let deadline = std::time::Instant::now() + Duration::from_secs(125);
+    loop {
+        if child.try_wait().expect("inspect chart driver").is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("terminate chart driver");
+            child.wait().expect("reap chart driver");
+            panic!("chart driver subprocess exceeded its timeout");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let output = child
+        .wait_with_output()
+        .expect("collect chart driver output");
+    assert_eq!(
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+        "driver exit status disagrees with test result"
+    );
+    let output = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.contains(PASSWORD), "driver exposed the password");
+    output
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn chart_w1g_driver_checks_nonempty_recovery_and_continuation() {
-    tokio::time::timeout(Duration::from_secs(120), async {
+    tokio::time::timeout(Duration::from_secs(420), async {
         let data = LocalData::new();
         let tokens = data.0.join("chart-tokens");
         let mut server = RunningServer::start(&data);
-        let (client, connection) = connect(&server.address().await).await;
-        chart_w1g_write(&client, &tokens).await;
+        let address = server.address().await;
+        let output = run_chart_driver(&data, &address, "write", "0");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "missing opt-in must fail"
+        );
+        assert!(output.contains("assertion `left == right` failed"));
+        assert!(!tokens.exists());
+        let output = run_chart_driver(&data, &address, "invalid", "1");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "invalid phase must fail"
+        );
+        assert!(output.contains("phase == \"write\""));
+        assert!(!tokens.exists());
+        fs::write(data.0.join("local-password"), b"incorrect-task-password").unwrap();
+        let output = run_chart_driver(&data, &address, "write", "1");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "incorrect password must fail"
+        );
+        assert!(output.contains("connect to task deployment"));
+        assert!(!output.contains("incorrect-task-password"));
+        assert!(!tokens.exists());
+        fs::write(data.0.join("local-password"), PASSWORD).unwrap();
+        let write_output = run_chart_driver(&data, &address, "write", "1");
+        assert!(
+            write_output.contains("1 passed; 0 failed"),
+            "write phase failed"
+        );
         let saved = fs::read_to_string(&tokens).unwrap();
         assert!(saved.lines().all(|token| token.len() == 314));
         assert!(
             rock_runtime::WriteToken::from_hex("00000000-0000-0000-0000-000000000000").is_err()
         );
-        drop(client);
-        connection.abort();
+        let output = run_chart_driver(&data, &address, "write", "1");
+        assert!(
+            output.contains("0 passed; 1 failed"),
+            "existing tokens must fail"
+        );
+        assert!(output.contains("create new task token file"));
+        assert_eq!(fs::read_to_string(&tokens).unwrap(), saved);
+        for token in saved.lines() {
+            assert!(!write_output.contains(token));
+            assert!(!output.contains(token));
+        }
         server.stop().await;
         let mut server = RunningServer::start(&data);
-        let (client, connection) = connect(&server.address().await).await;
-        chart_w1g_recover(&client, &tokens).await;
-        drop(client);
-        connection.abort();
+        let output = run_chart_driver(&data, &server.address().await, "recover", "1");
+        assert!(
+            output.contains("1 passed; 0 failed"),
+            "recover phase failed"
+        );
+        let saved = fs::read_to_string(&tokens).unwrap();
+        for token in saved.lines() {
+            assert!(!output.contains(token));
+        }
         server.stop().await;
         let mut server = RunningServer::start(&data);
-        let (client, connection) = connect(&server.address().await).await;
-        chart_w1g_winner(&client, &tokens).await;
-        drop(client);
-        connection.abort();
+        let output = run_chart_driver(&data, &server.address().await, "winner", "1");
+        assert!(output.contains("1 passed; 0 failed"), "winner phase failed");
+        for token in saved.lines() {
+            assert!(!output.contains(token));
+        }
         server.stop().await;
     })
     .await
@@ -1244,8 +1472,38 @@ async fn local_query_grant_is_durable_and_removed_when_bootstrap_policy_changes(
 #[tokio::test]
 async fn local_w1g_recovers_accepted_input_after_sigkill_before_publication()
 -> Result<(), Box<dyn Error>> {
+    w1g_recovers_accepted_input_after_sigkill_before_publication(None).await
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+#[tokio::test]
+#[ignore = "requires an explicitly prepared disposable local Silo bucket"]
+async fn silo_w1g_recovers_accepted_input_after_sigkill_before_publication()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        std::env::var("ROCKSTREAM_SILO_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let port = std::env::var("ROCKSTREAM_SILO_PORT")?;
+    let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET")?;
+    let trap = std::net::TcpListener::bind("127.0.0.1:0")?;
+    trap.set_nonblocking(true)?;
+    let proxy = format!("http://{}", trap.local_addr()?);
+    w1g_recovers_accepted_input_after_sigkill_before_publication(Some((&port, &bucket, &proxy)))
+        .await?;
+    assert_eq!(
+        trap.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[cfg(feature = "test-publication-gate")]
+async fn w1g_recovers_accepted_input_after_sigkill_before_publication(
+    silo: Option<(&str, &str, &str)>,
+) -> Result<(), Box<dyn Error>> {
     let data = LocalData::new();
-    let mut server = RunningServer::start_with_options(&data, false, true);
+    let mut server = RunningServer::start_with_store(&data, false, true, false, silo);
     let address = server.address().await;
     let (client, connection) = connect(&address).await;
     let history = w1g_transactions();
@@ -1275,7 +1533,7 @@ async fn local_w1g_recovers_accepted_input_after_sigkill_before_publication()
     connection.abort();
     server.kill().await;
 
-    let mut restarted = RunningServer::start(&data);
+    let mut restarted = RunningServer::start_with_store(&data, false, false, false, silo);
     let restart_address = restarted.address().await;
     let (client, connection) = connect(&restart_address).await;
     let recovered = write_status(&client, 1).await;

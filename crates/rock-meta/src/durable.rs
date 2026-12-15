@@ -9651,7 +9651,7 @@ mod codec_tests {
         ));
         let (mut recovered, replay) = DurableAdmission::open_with_replay(
             store.clone(),
-            root,
+            root.clone(),
             scope(),
             Fence {
                 owner_generation: 10,
@@ -9663,6 +9663,28 @@ mod codec_tests {
         .await
         .unwrap();
         assert_eq!(recovered.input_head(), Epoch(1));
+        let mut stale_input = input(crate::PkChange::new(
+            PrimaryKey::new(RelationId(7), row(1, 100)),
+            None,
+            Some(row(2, 124)),
+        ));
+        stale_input.identity.sequence = Sequence(17);
+        assert!(matches!(
+            state.accept(stale_input.clone()).await,
+            Err(DurableError::Fenced)
+        ));
+        assert_eq!(
+            recovered.lookup_receipt(stale_input.identity).unwrap(),
+            None
+        );
+        assert_eq!(recovered.input_head(), Epoch(1));
+        let persisted = DurableAdmission::load_manifest_only(&store, &root, scope(), limits)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(persisted.fence.owner_generation, 10);
+        assert_eq!(persisted.input_head, Epoch(1));
+        assert_eq!(persisted.segments.len(), 1);
         assert_eq!(replay.len(), 1);
         assert_eq!(replay[0].position, Epoch(0));
         assert_eq!(
