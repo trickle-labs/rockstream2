@@ -243,7 +243,7 @@ fn print_help() {
          Optional query roles: repeat --query-identity name=env:NAME or name=file:/absolute/path and --grant-select name.\n\
          Probe: rockstream probe PORT (checks the loopback listener for up to 250 ms)\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
-         The local backend is the default; --data-dir applies only to it. Silo is for local development and requires a pre-created isolated bucket and loopback port; it serializes Silo CLI owners sharing this home directory. Use the existing local Silo test credentials. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. Run one process at a time and confirm its predecessor has stopped. Provider behavior is not qualified by these options.\n\
+         The local backend is the default; --data-dir applies only to it. Silo is for local development and requires a pre-created isolated bucket and loopback port; it serializes Silo CLI owners sharing this home directory. Use the existing local Silo test credentials. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. It serializes Azure CLI owners sharing this home directory. Different homes are not excluded, so confirm predecessor termination before starting a replacement. Provider behavior is not qualified by these options.\n\
          View retirement is denied by default; --allow-view-drop authorizes it for the configured local principal.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
          Defaults: local data-dir rockstream-data, port 55432, connections {MAX_CONNECTIONS}.\n\
@@ -1062,7 +1062,7 @@ fn acquire_backend_owner_lock(config: &Config) -> Result<Option<File>, std::io::
             acquire_local_owner_lock(&config.data_dir).map(Some)
         }
         Backend::Silo => acquire_silo_owner_lock().map(Some),
-        Backend::Azure => Ok(None),
+        Backend::Azure => acquire_azure_owner_lock().map(Some),
     }
 }
 
@@ -1074,18 +1074,40 @@ fn acquire_local_owner_lock(data_dir: &FsPath) -> Result<File, std::io::Error> {
 }
 
 fn acquire_silo_owner_lock() -> Result<File, std::io::Error> {
+    acquire_per_user_remote_owner_lock(
+        "silo-owner.lock",
+        "another Silo owner already holds the per-user lock",
+    )
+}
+
+fn acquire_azure_owner_lock() -> Result<File, std::io::Error> {
+    acquire_per_user_remote_owner_lock(
+        "azure-owner.lock",
+        "another Azure owner already holds the per-user lock",
+    )
+}
+
+fn acquire_per_user_remote_owner_lock(
+    lock_name: &'static str,
+    conflict: &'static str,
+) -> Result<File, std::io::Error> {
     let home = env::home_dir().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "home directory is required for the per-user Silo owner lock",
+            "home directory is required for the per-user object-store owner lock",
         )
     })?;
+    acquire_per_user_remote_owner_lock_at(&home, lock_name, conflict)
+}
+
+fn acquire_per_user_remote_owner_lock_at(
+    home: &FsPath,
+    lock_name: &'static str,
+    conflict: &'static str,
+) -> Result<File, std::io::Error> {
     let lock_dir = home.join(".rockstream");
     fs::create_dir_all(&lock_dir)?;
-    acquire_owner_lock(
-        &lock_dir.join("silo-owner.lock"),
-        "another Silo owner already holds the per-user lock",
-    )
+    acquire_owner_lock(&lock_dir.join(lock_name), conflict)
 }
 
 fn acquire_owner_lock(path: &FsPath, conflict: &'static str) -> Result<File, std::io::Error> {
@@ -1387,6 +1409,44 @@ mod tests {
         let replacement = acquire_owner_lock(&path, "another owner holds the lock").unwrap();
         drop(replacement);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn per_user_azure_owner_lock_rejects_a_competitor_until_release() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let home = env::temp_dir().join(format!("rockstream-azure-owner-{nonce}"));
+        fs::create_dir(&home).unwrap();
+
+        let owner = acquire_per_user_remote_owner_lock_at(
+            &home,
+            "azure-owner.lock",
+            "another Azure owner already holds the per-user lock",
+        )
+        .unwrap();
+        let error = acquire_per_user_remote_owner_lock_at(
+            &home,
+            "azure-owner.lock",
+            "another Azure owner already holds the per-user lock",
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            error.to_string(),
+            "another Azure owner already holds the per-user lock"
+        );
+
+        drop(owner);
+        let replacement = acquire_per_user_remote_owner_lock_at(
+            &home,
+            "azure-owner.lock",
+            "another Azure owner already holds the per-user lock",
+        )
+        .unwrap();
+        drop(replacement);
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[test]
