@@ -177,9 +177,11 @@ fn g3a_oracle_covers_first_last_matches_duplicate_delete_and_null_keys() {
     let actual = history().iter().map(evaluate).collect::<Vec<_>>();
     assert_eq!(actual, expected);
     assert!(actual[0].left_join.contains_key(&row(4, "Unknown", None)));
-    assert!(!actual[0]
-        .left_join
-        .contains_key(&row(4, "Unknown", Some(41))));
+    assert!(
+        !actual[0]
+            .left_join
+            .contains_key(&row(4, "Unknown", Some(41)))
+    );
     assert_eq!(actual[0].left_join[&row(1, "North", Some(1))], 3);
     assert!(actual[3].left_join.contains_key(&row(1, "North", Some(1))));
     assert!(!actual[3].left_join.contains_key(&row(1, "North", None)));
