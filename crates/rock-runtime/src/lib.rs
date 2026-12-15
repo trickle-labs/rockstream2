@@ -1203,13 +1203,15 @@ impl<'plan> DurableJoinCount<'plan> {
             }
         }
         let mut changes = BTreeMap::new();
+        let mut batches = Vec::new();
         for group_id in &active {
             let group = self.views.get(group_id).ok_or(RuntimeError::Corrupt)?;
             let mut member_changes = BTreeMap::new();
             for (&view_id, view) in &group.views {
                 member_changes.insert(
                     view_id,
-                    source_changes(
+                    shared_source_changes(
+                        &mut batches,
                         &input,
                         &self.input_schemas,
                         view.sources,
@@ -1253,12 +1255,29 @@ impl<'plan> DurableJoinCount<'plan> {
                 for (&view_id, view) in &mut group.views {
                     let result = match member_changes.get(&view_id).ok_or(RuntimeError::Corrupt)? {
                         Err(error) => Err(error.clone()),
-                        Ok((left, right)) => view.engine.apply(position, left, right).map(|_| ()),
+                        Ok(index) => {
+                            let Some(batch) =
+                                batches.get(*index).and_then(|entry| entry.rows.as_ref())
+                            else {
+                                self.poisoned = true;
+                                return Err(RuntimeError::Corrupt);
+                            };
+                            view.engine.apply(position, &batch.0, &batch.1).map(|_| ())
+                        }
                     };
                     if let Err(error) = result {
                         failed = Some(error);
                         break;
                     }
+                }
+            }
+            for index in member_changes
+                .values()
+                .filter_map(|result| result.as_ref().ok())
+            {
+                if release_source_batch(&mut batches, *index).is_err() {
+                    self.poisoned = true;
+                    return Err(RuntimeError::Corrupt);
                 }
             }
             if let Some(error) = failed {
@@ -2288,6 +2307,7 @@ fn stage_group_record(
     Ok((bytes, materialized_rows, materialized_bytes))
 }
 
+// shortcut: this is a logical per-view budget; revisit when physical ownership of aliases and dependencies is enforceable.
 fn canonical_result_delta(
     rows: &[(Row, i64)],
     max_rows: usize,
@@ -2296,6 +2316,11 @@ fn canonical_result_delta(
     if rows.len() > max_rows {
         return Err(RuntimeError::ResourceLimit);
     }
+    let requested_bytes = rows
+        .len()
+        .checked_mul(size_of::<(Row, i64)>())
+        .filter(|bytes| *bytes <= max_bytes)
+        .ok_or(RuntimeError::ResourceLimit)?;
     let mut canonical = Vec::new();
     canonical
         .try_reserve_exact(rows.len())
@@ -2303,8 +2328,10 @@ fn canonical_result_delta(
     let mut bytes = canonical
         .capacity()
         .checked_mul(size_of::<(Row, i64)>())
+        .filter(|bytes| *bytes <= max_bytes && *bytes >= requested_bytes)
         .ok_or(RuntimeError::ResourceLimit)?;
     for (row, weight) in rows {
+        let bytes_before_row = bytes;
         let next_bytes = bytes
             .checked_add(row.allocated_bytes().ok_or(RuntimeError::ResourceLimit)?)
             .ok_or(RuntimeError::ResourceLimit)?;
@@ -2313,7 +2340,19 @@ fn canonical_result_delta(
         }
         bytes = next_bytes;
         if *weight != 0 {
-            canonical.push((row.clone(), *weight));
+            let copied = row.try_clone().map_err(|_| RuntimeError::ResourceLimit)?;
+            let copied_bytes = bytes_before_row
+                .checked_add(
+                    copied
+                        .allocated_bytes()
+                        .ok_or(RuntimeError::ResourceLimit)?,
+                )
+                .ok_or(RuntimeError::ResourceLimit)?;
+            bytes = bytes.max(copied_bytes);
+            if bytes > max_bytes {
+                return Err(RuntimeError::ResourceLimit);
+            }
+            canonical.push((copied, *weight));
         }
     }
     // Projection can merge distinct aggregate groups, so normalize only this epoch's delta.
@@ -2948,6 +2987,64 @@ async fn open_fenced_db(
 }
 
 type WeightedRows = Vec<(Row, i64)>;
+type SourceBatches = (WeightedRows, WeightedRows);
+
+struct SharedSourceBatch {
+    sources: (RelationId, RelationId),
+    rows: Option<SourceBatches>,
+    remaining: usize,
+}
+
+fn shared_source_changes(
+    batches: &mut Vec<SharedSourceBatch>,
+    input: &InputTransaction,
+    input_schemas: &[RelationSchema; 2],
+    sources: (RelationId, RelationId),
+    max_input_rows: usize,
+) -> Result<usize, EngineError> {
+    // Opened views use the same two distinct sources, in either order.
+    if let Some((index, entry)) = batches
+        .iter_mut()
+        .enumerate()
+        .find(|(_, entry)| entry.sources == sources)
+    {
+        let rows = entry.rows.as_ref().ok_or(EngineError::WrongEpoch)?;
+        if rows.0.len() > max_input_rows || rows.1.len() > max_input_rows {
+            return Err(EngineError::InputLimit);
+        }
+        entry.remaining = entry
+            .remaining
+            .checked_add(1)
+            .ok_or(EngineError::Allocation)?;
+        return Ok(index);
+    }
+    let rows = source_changes(input, input_schemas, sources, max_input_rows)?;
+    batches
+        .try_reserve_exact(1)
+        .map_err(|_| EngineError::Allocation)?;
+    let index = batches.len();
+    batches.push(SharedSourceBatch {
+        sources,
+        rows: Some(rows),
+        remaining: 1,
+    });
+    Ok(index)
+}
+
+fn release_source_batch(
+    batches: &mut [SharedSourceBatch],
+    index: usize,
+) -> Result<(), RuntimeError> {
+    let entry = batches.get_mut(index).ok_or(RuntimeError::Corrupt)?;
+    entry.remaining = entry
+        .remaining
+        .checked_sub(1)
+        .ok_or(RuntimeError::Corrupt)?;
+    if entry.remaining == 0 {
+        entry.rows.take().ok_or(RuntimeError::Corrupt)?;
+    }
+    Ok(())
+}
 
 fn validate_input_domain(
     input: &InputTransaction,

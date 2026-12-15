@@ -51,6 +51,12 @@ The server listens on `127.0.0.1` only. This initial resource profile fixes Toki
 
 `--data-dir PATH` selects the local durable root. The `READY` line prints the actual bound address and the effective thread, connection and request bounds. The local profile does not change allocator behavior or the frozen qualification caps and reserves.
 
+### Disposable Silo integration
+
+Run `scripts/check-silo.sh` to start a disposable local Silo and exercise the actual CLI through authentication, W1-G writes, publication, exact reads, and recovery after process termination alongside the existing Silo/SlateDB probe. Docker and a cached or downloadable pinned Silo image are required. The script removes its own Silo container when it exits. Separate CLI tests kill the process after publication and after acceptance but before publication; they do not establish competing-owner fencing or physical resource qualification.
+
+For a separately prepared local Silo, use `--backend silo --silo-port PORT --silo-bucket BUCKET`. The port selects `127.0.0.1` only; the bucket must already exist and be dedicated to this installation, because Rockstream writes a fixed metadata root. The CLI uses the local test credentials from the Silo probe. Silo evidence does not qualify an external provider, and this path does not establish physical resource containment.
+
 ## Write, wait and read
 
 Connect with `psql` using the readiness address:
