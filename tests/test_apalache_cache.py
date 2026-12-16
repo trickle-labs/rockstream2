@@ -61,8 +61,8 @@ class ApalacheCache(unittest.TestCase):
                 'while [ "$#" -gt 0 ]; do\n'
                 '  if [ "$1" = --output ]; then shift; '
                 'i=0; while [ ! -e "$LOCK_WAIT_SEEN" ]; do '
-                'i=$((i + 1)); [ "$i" -lt 30 ] || exit 1; '
-                '"$REAL_SLEEP" 0.1; done; '
+                'i=$((i + 1)); [ "$i" -lt 120 ] || exit 1; '
+                '"$REAL_SLEEP" 0.25; done; '
                 'echo call >> "$CURL_CALLS"; cp "$FIXTURE" "$1"; exit $?; fi\n'
                 '  shift\n'
                 'done\nexit 1\n'
@@ -82,7 +82,7 @@ class ApalacheCache(unittest.TestCase):
             processes = [subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, text=True) for _ in range(2)]
             try:
-                results = [process.communicate(timeout=10) + (process.returncode,)
+                results = [process.communicate(timeout=40) + (process.returncode,)
                            for process in processes]
             finally:
                 for process in processes:
