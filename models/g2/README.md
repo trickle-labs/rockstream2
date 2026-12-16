@@ -169,6 +169,7 @@ Each negative control must reach `not(safe)`:
 | `collectUnretiredTest`, `collectCasTest` | Collect without retirement or with a stale candidate | An unretired object is deleted or collection uses an obsolete root revision. |
 | `staleCompactionCasTest` | Install a compacted replacement from a candidate captured before parent expiry while skipping the root revision check | A stale candidate restores a parent reference after the parent was released. |
 | `compactionRetiredTargetTest` | Install a compacted replacement whose token was retired while skipping the target availability guard | The parent reaches an already retired dependency. |
+| `compactionOutcomeGuardTest` | Lose the committed outcome while preserving its effect count | The state has outcome 0 and one compaction effect. |
 | `badDropTest` | Drop the child and clear parent references together | The parent loses its retained base. |
 | `duplicateForkTest`, `duplicateDivergenceTest` | Apply a retry as a second effect | The operation effect count exceeds one. |
 | `divergenceRetiredLocalTest` | Reuse a retired local dependency | The diverged child reaches a retired identity. |

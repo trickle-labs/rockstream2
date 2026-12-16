@@ -167,6 +167,7 @@ module branch {
     gcEffects <= 1,
     compactionOutcome == 0 or (compactionOutcome == 1 and compactionEffects == 1 and
       compactionSource == base and compactionSelectedAt == compactionExpectedAt + 1),
+    compactionOutcome != 0 or compactionEffects == 0,
     compactionEffects <= 1,
     deleted.subseteq(retired),
     reachableSafe
@@ -336,7 +337,7 @@ module branch {
       "unpin", "advanceParent", "expireParent", "observeGc", "refreshGc", "protectedRetire",
       "retire", "staleCollect", "unretiredCollect", "collect", "observeCompaction",
       "compactionAlreadySelected", "staleCompaction", "invalidCompactionSource",
-      "retiredCompactionTarget", "compactionRetry", "compact")),
+      "retiredCompactionTarget", "compactionRetry", "compact", "loseCompactionOutcome")),
     reply.in(Set("ok", "conflict", "stale", "lost", "retry", "unknown")), safe
   }
   action step = if (divergenceUnresolved) any {
@@ -444,6 +445,8 @@ module branch {
   action duplicateForkEffect = move({ ...s, forkEffects: forkEffects + 1 }, "forkRetry", "ok")
   action duplicateDivergenceEffect = move({ ...s, divergeEffects: divergeEffects + 1 }, "divergeRetry", "ok")
   action falseAcknowledgeUnknownDivergence = move(s, event, "ok")
+  action loseCompactionOutcome = move({ ...s, compactionOutcome: 0 },
+    "loseCompactionOutcome", "unknown")
   // One-guard mutants: every run must reach a named safety violation.
   run missingClosureTest = init.then(captureFork)
     .then(fork(false, false, false, true))
@@ -464,6 +467,9 @@ module branch {
   run compactionRetiredTargetTest = init.then(retire(compacted, false))
     .then(observeCompaction).then(compactObserved(false, true))
     .expect(not(safe) and retired.contains(compacted) and parentRefs == compactBase)
+  run compactionOutcomeGuardTest = init.then(observeCompaction)
+    .then(compactObserved(false, false)).then(loseCompactionOutcome)
+    .expect(not(safe) and compactionOutcome == 0 and compactionEffects == 1)
   run compactionPinOnlyRetireTest = init.then(captureFork)
     .then(fork(false, false, false, false)).then(pinBase)
     .then(observeCompaction).then(compactObserved(false, false)).then(drop)

@@ -38,7 +38,7 @@ trap 'rm -rf "$work"' EXIT
         missingClosure staleCas unretainedBase resurrection retireReachable pinOnlyRetire \
         collectUnretired collectCas badDrop duplicateFork duplicateDivergence \
         divergenceCas divergenceRetiredLocal falseAckDivergence staleCompactionCas \
-        compactionPinOnlyRetire compactionRetiredTarget; do
+        compactionPinOnlyRetire compactionRetiredTarget compactionOutcomeGuard; do
         test -s "${control}Test.json" || { echo "missing B0 control: $control" >&2; exit 1; }
     done
     "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe
