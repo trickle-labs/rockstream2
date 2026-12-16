@@ -3856,6 +3856,52 @@ async fn lost_schema_create_retry_resolves_after_a_later_drop() {
 }
 
 #[tokio::test]
+async fn source_cursor_fails_closed_after_ambiguous_source_admission() {
+    let (plan, schemas) = plans();
+    let store = Arc::new(DropRootResponseStore {
+        inner: Arc::new(InMemory::new()),
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: true,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let source = ClientId(0x5352_4303);
+    let incarnation = ClientGeneration(1);
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(source, incarnation)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    store.armed.store(true, Ordering::Release);
+
+    assert!(matches!(
+        runtime
+            .accept_source_transaction(
+                rock_meta::SourceTransactionIdentity {
+                    source,
+                    incarnation,
+                    commit_position: rock_meta::SourcePosition(100),
+                },
+                cut.input.schemas,
+                cut.input.changes,
+            )
+            .await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::OutcomeUnknown)
+    ));
+    assert!(matches!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::OutcomeUnknown)
+    ));
+}
+
+#[tokio::test]
 async fn lost_view_create_retry_resolves_after_group_retirement() {
     let (plan, schemas) = plans();
     let (durable_limits, limits) = runtime_limits();
