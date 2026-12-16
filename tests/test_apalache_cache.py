@@ -53,8 +53,11 @@ class ApalacheCache(unittest.TestCase):
             tools = root / 'bin'
             tools.mkdir()
             curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
+            ready_dir = root / 'ready'
+            ready_dir.mkdir()
             lock_wait_seen = root / 'lock-wait-seen'
             quint_home = root / 'quint-home'
+            lock = quint_home / '.apalache-dist-0.62.4.lock'
             curl = tools / 'curl'
             # Hold the mock download until a competing mkdir attempt fails.
             curl.write_text(
@@ -62,7 +65,8 @@ class ApalacheCache(unittest.TestCase):
                 'while [ "$#" -gt 0 ]; do\n'
                 '  if [ "$1" = --output ]; then shift; '
                 'i=0; while [ ! -e "$LOCK_WAIT_SEEN" ]; do '
-                'i=$((i + 1)); [ "$i" -lt 120 ] || exit 1; '
+                'i=$((i + 1)); [ "$i" -lt 120 ] || '
+                '{ echo "mock download timed out waiting for a competing cache-lock mkdir" >&2; exit 1; }; '
                 '"$REAL_SLEEP" 0.25; done; '
                 'echo call >> "$CURL_CALLS"; cp "$FIXTURE" "$1"; exit $?; fi\n'
                 '  shift\n'
@@ -72,9 +76,19 @@ class ApalacheCache(unittest.TestCase):
             mkdir = tools / 'mkdir'
             mkdir.write_text(
                 '#!/bin/sh\n'
+                'if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR" ]; then\n'
+                '  touch "$READY_DIR/$HELPER_ID" || { echo "could not record cache-lock contender" >&2; exit 1; }\n'
+                '  i=0; while [ ! -e "$READY_DIR/first" ] || [ ! -e "$READY_DIR/second" ]; do\n'
+                '    i=$((i + 1)); [ "$i" -lt 120 ] || '
+                '{ echo "timed out waiting for both cache helpers at the lock-acquisition barrier" >&2; exit 1; }; '
+                '    "$REAL_SLEEP" 0.25\n'
+                '  done\n'
+                'fi\n'
                 '"$REAL_MKDIR" "$@"\n'
                 'status=$?\n'
-                'if [ "$status" -ne 0 ]; then touch "$LOCK_WAIT_SEEN"; fi\n'
+                'if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR" ] && [ "$status" -ne 0 ]; then\n'
+                '  touch "$LOCK_WAIT_SEEN" || { echo "could not signal failed cache-lock mkdir" >&2; exit 1; }\n'
+                'fi\n'
                 'exit "$status"\n'
             )
             mkdir.chmod(0o755)
@@ -84,11 +98,15 @@ class ApalacheCache(unittest.TestCase):
             env = dict(os.environ, QUINT_HOME=str(quint_home),
                        FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
                        TAR_CALLS=str(tar_calls), LOCK_WAIT_SEEN=str(lock_wait_seen),
+                       READY_DIR=str(ready_dir), LOCK_DIR=str(lock),
                        REAL_MKDIR=shutil.which('mkdir'), REAL_SLEEP=shutil.which('sleep'),
                        REAL_TAR=shutil.which('tar'),
                        PATH=str(tools) + os.pathsep + os.environ['PATH'])
-            processes = [subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            processes = [
+                subprocess.Popen([str(helper)], env=dict(env, HELPER_ID=helper_id),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+                for helper_id in ('first', 'second')
+            ]
             try:
                 results = [process.communicate(timeout=40) + (process.returncode,)
                            for process in processes]
