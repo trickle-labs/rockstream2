@@ -54,6 +54,7 @@ class ApalacheCache(unittest.TestCase):
             tools = root / 'bin'
             tools.mkdir()
             curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
+            curl_blocked = root / 'curl-blocked'
             lock_wait_seen = root / 'lock-wait-seen'
             quint_home = root / 'quint-home'
             lock = quint_home / '.apalache-dist-0.62.4.lock'
@@ -64,6 +65,8 @@ class ApalacheCache(unittest.TestCase):
                 'while [ "$#" -gt 0 ]; do\n'
                 '  if [ "$1" = --output ]; then shift; '
                 'i=0; while [ ! -e "$LOCK_WAIT_SEEN" ]; do '
+                '[ -e "$CURL_BLOCKED" ] || touch "$CURL_BLOCKED" || '
+                '{ echo "could not record blocked mock download" >&2; exit 1; }; '
                 'i=$((i + 1)); [ "$i" -lt 120 ] || '
                 '{ echo "mock download timed out waiting for a competing cache-lock mkdir" >&2; exit 1; }; '
                 '"$REAL_SLEEP" 0.25; done; '
@@ -91,8 +94,10 @@ class ApalacheCache(unittest.TestCase):
             tar.chmod(0o755)
             env = dict(os.environ, QUINT_HOME=str(quint_home),
                        FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
-                       TAR_CALLS=str(tar_calls), LOCK_WAIT_SEEN=str(lock_wait_seen),
+                       TAR_CALLS=str(tar_calls), CURL_BLOCKED=str(curl_blocked),
+                       LOCK_WAIT_SEEN=str(lock_wait_seen),
                        LOCK_DIR=str(lock), REAL_MKDIR=shutil.which('mkdir'),
+                       REAL_SLEEP=shutil.which('sleep'),
                        REAL_TAR=shutil.which('tar'),
                        PATH=str(tools) + os.pathsep + os.environ['PATH'])
             processes = [
@@ -101,13 +106,16 @@ class ApalacheCache(unittest.TestCase):
             ]
             try:
                 owner = processes[0]
-                # Start the contender only after the first process holds the lock.
+                # Start the contender after the owner blocks in the mock download.
                 for _ in range(400):
-                    if lock.is_dir() or owner.poll() is not None:
+                    if curl_blocked.is_file() or owner.poll() is not None:
                         break
                     time.sleep(0.1)
-                if not lock.is_dir():
-                    self.fail(f'cache-lock owner did not acquire its lock: {owner.communicate()}')
+                owner_status = owner.poll()
+                if (not curl_blocked.is_file() or not lock.is_dir()
+                        or lock_wait_seen.exists() or owner_status is not None):
+                    owner_output = owner.communicate() if owner_status is not None else 'owner still running'
+                    self.fail(f'cache-lock owner did not block in mock curl while holding the lock: {owner_output}')
                 processes.append(subprocess.Popen(
                     [str(helper)], env=env, stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE, text=True,
