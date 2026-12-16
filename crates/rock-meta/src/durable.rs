@@ -4386,15 +4386,8 @@ async fn collect_bounded(
     if bytes.capacity() > limit {
         return Err(DurableError::ResourceLimit);
     }
-    for chunk in [&first, &second] {
-        let Some(next) = bytes.len().checked_add(chunk.len()) else {
-            return Err(DurableError::Corrupt);
-        };
-        if next > bytes.capacity() {
-            reserve_read_bytes(&mut bytes, next, limit)?;
-        }
-        bytes.extend_from_slice(chunk);
-    }
+    bytes.extend_from_slice(&first);
+    bytes.extend_from_slice(&second);
     drop(first);
     drop(second);
     let mut chunks = 2usize;
@@ -4411,9 +4404,6 @@ async fn collect_bounded(
         if next > expected_len {
             return Err(DurableError::Corrupt);
         }
-        if next > bytes.capacity() {
-            reserve_read_bytes(&mut bytes, next, limit)?;
-        }
         bytes.extend_from_slice(&chunk);
         if chunks.is_multiple_of(64) {
             tokio::task::yield_now().await;
@@ -4423,23 +4413,6 @@ async fn collect_bounded(
         return Err(DurableError::Corrupt);
     }
     Ok(bytes.into())
-}
-
-fn reserve_read_bytes(bytes: &mut Vec<u8>, next: usize, limit: usize) -> Result<(), DurableError> {
-    // shortcut: matches pinned Vec<u8> growth, recheck allocation controls on toolchain upgrade.
-    let target = bytes
-        .capacity()
-        .saturating_mul(2)
-        .max(next)
-        .max(8)
-        .min(limit);
-    bytes
-        .try_reserve_exact(target - bytes.len())
-        .map_err(|_| DurableError::ResourceLimit)?;
-    if bytes.capacity() > limit {
-        return Err(DurableError::ResourceLimit);
-    }
-    Ok(())
 }
 
 enum CommitError {
@@ -7731,7 +7704,7 @@ mod codec_tests {
     }
 
     #[test]
-    fn exact_range_preserves_bounded_allocation_growth() {
+    fn exact_range_preserves_bounded_allocation() {
         static SMALL: [u8; 50] = [7; 50];
         static LARGE: [u8; 25_000] = [7; 25_000];
         static ONE: [u8; 1] = [8];
@@ -7879,11 +7852,6 @@ mod codec_tests {
             collect_bounded(result, 4, DurableError::Corrupt).await,
             Err(DurableError::Corrupt)
         ));
-        assert!(matches!(
-            reserve_read_bytes(&mut Vec::new(), usize::MAX, usize::MAX),
-            Err(DurableError::ResourceLimit)
-        ));
-
         let mut result = store.get(&path).await.unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let observed = count.clone();
