@@ -4,6 +4,10 @@ set -eu
 cd "$(dirname "$0")"
 models=$PWD
 quint=${QUINT:-quint}
+repo=$(CDPATH= cd -- "$models/../.." && pwd)
+QUINT_HOME=${QUINT_HOME:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rockstream/quint}
+export QUINT_HOME
+"$repo/scripts/ensure-apalache-cache.sh"
 test "$("$quint" --version)" = "0.34.0" || {
     echo "expected Quint 0.34.0" >&2
     exit 1
