@@ -43,20 +43,17 @@ NPM_TAR_ADVISORIES = {
 EXCEPTIONS = {
     'Cargo.lock': {
         ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
-        ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
         ('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11'),
     },
     'probes/g0-2/slate/Cargo.lock': {
         ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
         ('RUSTSEC-2025-0141', 'bincode', '1.3.3'),
-        ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
         ('RUSTSEC-2024-0436', 'paste', '1.0.15'),
         ('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11'),
     },
     'probes/p55a/datafusion/Cargo.lock': {
         ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
         ('RUSTSEC-2026-0555', 'chrono-tz', '0.10.4'),
-        ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
     },
 }
 

@@ -108,11 +108,14 @@ class AdvisoryWorkflow(unittest.TestCase):
         known = report()
         known['warnings'] = {'unmaintained': [warning()]}
         audit.validate(known, 'Cargo.lock', current)
-        storage_dependency = report()
-        storage_dependency['warnings'] = {
+        removed_dependency = report()
+        removed_dependency['warnings'] = {
             'unmaintained': [warning('RUSTSEC-2026-0542', 'humantime', '2.4.0')],
         }
-        audit.validate(storage_dependency, 'Cargo.lock', current)
+        for lockfile in audit.EXCEPTIONS:
+            with self.subTest(lockfile=lockfile), self.assertRaisesRegex(
+                    ValueError, 'unreviewed advisory'):
+                audit.validate(removed_dependency, lockfile, current)
         yaml_warning = warning('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11')
         for lockfile in ('Cargo.lock', 'probes/g0-2/slate/Cargo.lock'):
             report_with_yaml = report()
@@ -122,7 +125,6 @@ class AdvisoryWorkflow(unittest.TestCase):
         datafusion['warnings'] = {'unmaintained': [
             warning(),
             warning('RUSTSEC-2026-0555', 'chrono-tz', '0.10.4'),
-            warning('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
         ]}
         audit.validate(datafusion, 'probes/p55a/datafusion/Cargo.lock', current)
         for item in (warning('RUSTSEC-2026-0555', 'chrono-tz', '0.10.5'),
@@ -144,6 +146,7 @@ class AdvisoryWorkflow(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit.validate(changed, 'Cargo.lock', current)
         for item in (warning(version='0.4.46'), warning('RUSTSEC-2025-0141', 'bincode', '1.3.3'),
+                     warning('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
                      warning('RUSTSEC-2026-0542', 'humantime', '2.4.1')):
             changed = report()
             changed['warnings'] = {'unmaintained': [item]}

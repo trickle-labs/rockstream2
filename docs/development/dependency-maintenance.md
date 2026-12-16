@@ -37,11 +37,15 @@ the checker fails if an applicable disposition is used after that date. This
 short review window avoids silently carrying an unmaintained dependency into G1
 or G2 qualification. Reassess sooner if new security evidence appears.
 
+The prior `RUSTSEC-2026-0542` exception for `humantime 2.4.0` was removed on
+2026-12-16 after `object_store 0.14.3` removed `humantime` from all three Cargo
+lockfiles audited here. The exact-candidate RustSec check verifies the updated
+graphs.
+
 | Advisory | Dependency | Lockfile | Interim reason and follow-up |
 | --- | --- | --- | --- |
 | RUSTSEC-2026-0543 | chrono 0.4.45 | Root, Storage, DataFusion | Required transitively by Arrow and by object_store/SlateDB; assess compatible upstream replacements before changing either graph. |
 | RUSTSEC-2025-0141 | bincode 1.3.3 | Storage | Foyer depends on it; assess upstream replacement and any serialized-format effects before changing it. |
-| RUSTSEC-2026-0542 | humantime 2.4.0 | Root, Storage, DataFusion | object_store depends on it; assess an upstream replacement and compatibility. |
 | RUSTSEC-2026-0555 | chrono-tz 0.10.4 | DataFusion | Arrow and DataFusion functions depend on it; assess an upstream replacement and timezone behavior before changing it. |
 | RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Foyer uses this procedural macro; assess its upstream replacement rather than patching it blindly. |
 | RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Root, Storage | SlateDB depends on it through figment/serde_yaml in both dependency graphs; assess an upstream replacement and configuration semantics. |
