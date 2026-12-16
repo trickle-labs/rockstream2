@@ -161,6 +161,29 @@ impl SourceAdmissionHandle {
             .map_err(ServerError::Runtime)
     }
 
+    /// Read the latest accepted position for this source from the bounded durable input log.
+    pub async fn latest_accepted_source_transaction(
+        &self,
+        source: ClientId,
+        incarnation: ClientGeneration,
+    ) -> Result<Option<SourceTransactionIdentity>, ServerError> {
+        let permit = self.reserve_operation()?;
+        let (response, receiver) = oneshot::channel();
+        self.operation_tx
+            .send(PendingOperation::SourceProgress(PendingSourceProgress {
+                source,
+                incarnation,
+                response,
+                _permit: permit,
+            }))
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?;
+        receiver
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?
+            .map_err(ServerError::Runtime)
+    }
+
     /// Durably admit one complete transaction without waiting for view publication.
     /// The source may acknowledge upstream only after this returns `Accepted`.
     /// Serialize source positions and bound decoded changes before calling.
@@ -292,6 +315,7 @@ enum PendingOperation {
     Commit(PendingCommit),
     SourceCommit(PendingSourceCommit),
     SourceRegister(PendingSourceRegister),
+    SourceProgress(PendingSourceProgress),
     Pin(PendingPin),
 }
 
@@ -321,6 +345,13 @@ struct PendingSourceRegister {
     source: ClientId,
     incarnation: ClientGeneration,
     response: oneshot::Sender<Result<(), RuntimeError>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+struct PendingSourceProgress {
+    source: ClientId,
+    incarnation: ClientGeneration,
+    response: oneshot::Sender<Result<Option<SourceTransactionIdentity>, RuntimeError>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -620,6 +651,13 @@ where
                                 }
                                 PendingOperation::SourceRegister(request) => {
                                     let result = state.runtime.lock().await.register_generation(
+                                        request.source,
+                                        request.incarnation,
+                                    ).await;
+                                    let _ = request.response.send(result);
+                                }
+                                PendingOperation::SourceProgress(request) => {
+                                    let result = state.runtime.lock().await.latest_source_transaction(
                                         request.source,
                                         request.incarnation,
                                     ).await;
@@ -4675,6 +4713,13 @@ mod tests {
                 .register_generation(ClientId(45), ClientGeneration(1))
                 .await
                 .unwrap();
+            assert_eq!(
+                source
+                    .latest_accepted_source_transaction(ClientId(45), ClientGeneration(1))
+                    .await
+                    .unwrap(),
+                None
+            );
 
             let customer_key =
                 PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)]));
@@ -4701,6 +4746,17 @@ mod tests {
             else {
                 panic!("source insert was rejected")
             };
+            assert_eq!(
+                source
+                    .latest_accepted_source_transaction(ClientId(45), ClientGeneration(1))
+                    .await
+                    .unwrap(),
+                Some(SourceTransactionIdentity {
+                    source: ClientId(45),
+                    incarnation: ClientGeneration(1),
+                    commit_position: rock_meta::SourcePosition(100),
+                })
+            );
             source.wait_for_publication(token).await.unwrap();
             let rows = client
                 .query("SELECT * FROM analytics.order_counts", &[])
@@ -4742,6 +4798,17 @@ mod tests {
                 panic!("source delete was rejected")
             };
             source.wait_for_publication(delete_token).await.unwrap();
+            assert_eq!(
+                source
+                    .latest_accepted_source_transaction(ClientId(45), ClientGeneration(1))
+                    .await
+                    .unwrap(),
+                Some(SourceTransactionIdentity {
+                    source: ClientId(45),
+                    incarnation: ClientGeneration(1),
+                    commit_position: rock_meta::SourcePosition(200),
+                })
+            );
             let rows = client
                 .query("SELECT * FROM analytics.order_counts", &[])
                 .await

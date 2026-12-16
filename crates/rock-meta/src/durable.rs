@@ -2384,16 +2384,60 @@ impl DurableAdmission {
         &self,
         source_transaction: SourceTransactionIdentity,
     ) -> Result<InputIdentity, DurableError> {
+        let transactions = self
+            .source_transactions(source_transaction.source, source_transaction.incarnation)
+            .await?;
+        if let Some((_, identity)) = transactions
+            .iter()
+            .find(|(previous, _)| *previous == source_transaction)
+        {
+            return Ok(*identity);
+        }
+        if transactions.last().is_some_and(|(previous, _)| {
+            source_transaction.commit_position <= previous.commit_position
+        }) {
+            return Err(DurableError::SourcePositionOutOfOrder);
+        }
+        Ok(InputIdentity {
+            client: source_transaction.source,
+            generation: source_transaction.incarnation,
+            sequence: Sequence(
+                u64::try_from(transactions.len()).map_err(|_| DurableError::ResourceLimit)?,
+            ),
+        })
+    }
+
+    /// Return the last accepted source position retained in the bounded input log.
+    pub async fn latest_source_transaction(
+        &self,
+        source: ClientId,
+        incarnation: ClientGeneration,
+    ) -> Result<Option<SourceTransactionIdentity>, DurableError> {
+        Ok(self
+            .source_transactions(source, incarnation)
+            .await?
+            .last()
+            .map(|(transaction, _)| *transaction))
+    }
+
+    async fn source_transactions(
+        &self,
+        source: ClientId,
+        incarnation: ClientGeneration,
+    ) -> Result<Vec<(SourceTransactionIdentity, InputIdentity)>, DurableError> {
+        self.ensure_healthy()?;
         let client = self
             .manifest
             .clients
-            .get(&source_transaction.source)
+            .get(&source)
             .ok_or(DurableError::Admission(AdmissionError::UnknownClient))?;
-        check_generation(client, source_transaction.incarnation)?;
+        check_generation(client, incarnation)?;
         // shortcut: scan the bounded input log; persist a source cursor before raising its cap.
-        let mut next_sequence = 0_u64;
+        let mut transactions = Vec::new();
+        transactions
+            .try_reserve_exact(self.manifest.segments.len())
+            .map_err(|_| DurableError::ResourceLimit)?;
         let mut last_position = None;
-        let mut identity = None;
         for reference in &self.manifest.segments {
             let expected_position =
                 usize::try_from(reference.position.0).map_err(|_| DurableError::ResourceLimit)?;
@@ -2411,34 +2455,21 @@ impl DurableAdmission {
             let Some(previous) = input.source_transaction else {
                 continue;
             };
-            if previous.source != source_transaction.source
-                || previous.incarnation != source_transaction.incarnation
-            {
+            if previous.source != source || previous.incarnation != incarnation {
                 continue;
             }
-            if input.identity.sequence != Sequence(next_sequence)
+            if input.identity.sequence
+                != Sequence(
+                    u64::try_from(transactions.len()).map_err(|_| DurableError::ResourceLimit)?,
+                )
                 || last_position.is_some_and(|position| previous.commit_position <= position)
             {
                 return Err(DurableError::Corrupt);
             }
-            if previous == source_transaction {
-                identity = Some(input.identity);
-            }
-            next_sequence = next_sequence
-                .checked_add(1)
-                .ok_or(DurableError::ResourceLimit)?;
             last_position = Some(previous.commit_position);
+            transactions.push((previous, input.identity));
         }
-        if identity.is_none()
-            && last_position.is_some_and(|position| source_transaction.commit_position <= position)
-        {
-            return Err(DurableError::SourcePositionOutOfOrder);
-        }
-        Ok(identity.unwrap_or(InputIdentity {
-            client: source_transaction.source,
-            generation: source_transaction.incarnation,
-            sequence: Sequence(next_sequence),
-        }))
+        Ok(transactions)
     }
 
     /// Return a previously recorded outcome without modifying metadata. This
