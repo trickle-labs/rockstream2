@@ -8,16 +8,43 @@ archive_url="https://github.com/apalache-mc/apalache/releases/download/v$version
 dest="$home/apalache-dist-$version"
 marker="$home/.apalache-dist-$version.archive-sha256"
 executable="$dest/apalache/bin/apalache-mc"
+lock="$home/.apalache-dist-$version.lock"
+work=
+owns_lock=0
 
-if [ -f "$marker" ] && [ "$(cat "$marker")" = "$sha256" ] && [ -x "$executable" ]; then
+cache_valid() {
+    [ -f "$marker" ] && [ "$(cat "$marker")" = "$sha256" ] && [ -x "$executable" ]
+}
+
+cleanup() {
+    [ -z "$work" ] || rm -rf "$work"
+    [ "$owns_lock" -eq 0 ] || rm -rf "$lock"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+
+if cache_valid; then
     exit 0
 fi
 
 mkdir -p "$home"
+attempt=0
+while ! mkdir "$lock" 2>/dev/null; do
+    if cache_valid; then
+        exit 0
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -ge 180 ]; then
+        echo "timed out waiting for Apalache cache lock; remove $lock if no check is running" >&2
+        exit 1
+    fi
+    sleep 1
+done
+owns_lock=1
+if cache_valid; then
+    exit 0
+fi
 work=$(mktemp -d "$home/.apalache-install.XXXXXXXX")
-cleanup() { rm -rf "$work"; }
-trap cleanup EXIT
-trap 'exit 1' HUP INT TERM
 archive="$work/apalache.tgz"
 curl --fail --location --silent --show-error --max-time 90 --max-filesize 200000000 \
     --output "$archive" "$archive_url"

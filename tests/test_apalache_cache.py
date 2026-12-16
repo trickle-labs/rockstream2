@@ -1,7 +1,10 @@
 """Guard the supported Quint entrypoints against unverified cold-cache extraction."""
+import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
@@ -32,6 +35,52 @@ class ApalacheCache(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_concurrent_cold_starts_install_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'apalache-mc'
+            source.write_text('#!/bin/sh\nexit 0\n')
+            source.chmod(0o755)
+            archive = root / 'apalache.tgz'
+            with tarfile.open(archive, 'w:gz') as package:
+                package.add(source, arcname='apalache/bin/apalache-mc')
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            helper = root / 'ensure-apalache-cache.sh'
+            helper.write_text(HELPER.read_text().replace(SHA256, digest))
+            helper.chmod(0o755)
+
+            tools = root / 'bin'
+            tools.mkdir()
+            curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
+            curl = tools / 'curl'
+            curl.write_text(
+                '#!/bin/sh\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  if [ "$1" = --output ]; then shift; sleep 0.2; '
+                'echo call >> "$CURL_CALLS"; cp "$FIXTURE" "$1"; exit $?; fi\n'
+                '  shift\n'
+                'done\nexit 1\n'
+            )
+            curl.chmod(0o755)
+            tar = tools / 'tar'
+            tar.write_text('#!/bin/sh\necho call >> "$TAR_CALLS"\nexec "$REAL_TAR" "$@"\n')
+            tar.chmod(0o755)
+            env = dict(os.environ, QUINT_HOME=str(root / 'quint-home'),
+                       FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
+                       TAR_CALLS=str(tar_calls), REAL_TAR=shutil.which('tar'),
+                       PATH=str(tools) + os.pathsep + os.environ['PATH'])
+            processes = [subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            results = [process.communicate(timeout=10) + (process.returncode,)
+                       for process in processes]
+            self.assertTrue(all(status == 0 for _, stderr, status in results), results)
+            self.assertEqual(curl_calls.read_text().splitlines(), ['call'])
+            self.assertEqual(tar_calls.read_text().splitlines(), ['call'])
+            home = Path(env['QUINT_HOME'])
+            self.assertEqual((home / '.apalache-dist-0.62.4.archive-sha256').read_text(), digest + '\n')
+            self.assertTrue((home / 'apalache-dist-0.62.4/apalache/bin/apalache-mc').is_file())
+            self.assertFalse((home / '.apalache-dist-0.62.4.lock').exists())
 
     def test_bad_download_stops_each_supported_entrypoint_before_quint_or_tar(self):
         for script in ('models/g0/check.sh', 'models/g0/count-states.sh', 'models/g2/check.sh'):
