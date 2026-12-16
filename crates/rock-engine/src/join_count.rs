@@ -40,6 +40,51 @@ impl<'a> JoinCountEngine<'a> {
     pub fn new(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         Self::new_inner(plan, limits, false)
     }
+
+    /// Start at cut 1 from a complete primary-key image captured at the snapshot fence.
+    /// The caller must bind that fence to the source cursor and supply one row per key;
+    /// durable admission establishes key uniqueness.
+    pub fn from_primary_key_image(
+        plan: &'a Plan,
+        limits: Limits,
+        batches: &[(RelationId, &Vec<(Row, i64)>)],
+    ) -> Result<Self, Error> {
+        let mut engine = Self::new(plan, limits)?;
+        let (left_id, right_id) = engine.positional_sources().ok_or(Error::UnsupportedPlan)?;
+        let mut left = None;
+        let mut right = None;
+        for (source, rows) in batches {
+            let slot = if *source == left_id {
+                &mut left
+            } else if *source == right_id {
+                &mut right
+            } else {
+                return Err(Error::WrongSource);
+            };
+            if slot.replace(*rows).is_some() {
+                return Err(Error::WrongSource);
+            }
+        }
+        let (Some(left), Some(right)) = (left, right) else {
+            return Err(Error::WrongSource);
+        };
+        let input_rows = left
+            .len()
+            .checked_add(right.len())
+            .ok_or(Error::InputLimit)?;
+        if input_rows > limits.input_rows {
+            return Err(Error::InputLimit);
+        }
+        if input_rows > limits.work {
+            return Err(Error::WorkLimit);
+        }
+        if left.iter().chain(right).any(|(_, weight)| *weight != 1) {
+            return Err(Error::InvalidMultiplicity);
+        }
+        engine.apply_with_precharged_work(Epoch(0), left, right, input_rows)?;
+        Ok(engine)
+    }
+
     pub(super) fn new_for_avg(plan: &'a Plan, limits: Limits) -> Result<Self, Error> {
         Self::new_inner(plan, limits, true)
     }
@@ -304,9 +349,22 @@ impl<'a> JoinCountEngine<'a> {
         left: &Vec<(Row, i64)>,
         right: &Vec<(Row, i64)>,
     ) -> Result<&[(Row, i64)], Error> {
+        self.apply_with_precharged_work(epoch, left, right, 0)
+    }
+    fn apply_with_precharged_work(
+        &mut self,
+        epoch: Epoch,
+        left: &Vec<(Row, i64)>,
+        right: &Vec<(Row, i64)>,
+        precharged_work: usize,
+    ) -> Result<&[(Row, i64)], Error> {
         let mut budget = Budget {
             remaining_bytes: self.limits.bytes,
-            remaining_work: self.limits.work,
+            remaining_work: self
+                .limits
+                .work
+                .checked_sub(precharged_work)
+                .ok_or(Error::WorkLimit)?,
         };
         let joined = self
             .join

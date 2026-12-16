@@ -201,6 +201,7 @@ fn replay(schemas: &[RelationSchema; 2], log: &str) -> Vec<FixtureCut> {
                 },
                 fence: fence(),
                 schemas: schemas.to_vec(),
+                source_transaction: None,
                 changes,
             },
             expected: expected(&customers, &orders),

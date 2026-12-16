@@ -277,6 +277,7 @@ fn fixture(fence: Fence, schemas: &[RelationSchema; 2]) -> Vec<FixtureCut> {
                 },
                 fence,
                 schemas: schemas.to_vec(),
+                source_transaction: None,
                 changes,
             },
             customers: customers_now.clone(),
@@ -362,6 +363,7 @@ fn unrelated_populated_groups(
             },
             fence,
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes,
         },
         customers,
@@ -3188,6 +3190,7 @@ async fn quarantine_replay_quota_expires_on_accepted_segment_boundary() {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: Vec::new(),
     };
     let AcceptResult::Accepted(at_quota) = runtime.accept(empty_input(1)).await.unwrap() else {
@@ -3344,6 +3347,7 @@ async fn dropped_quarantine_releases_replay_floor_at_retention_boundary() {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: Vec::new(),
     };
     let AcceptResult::Accepted(next_token) = runtime.accept(next).await.unwrap() else {
@@ -3489,6 +3493,7 @@ async fn covered_quarantine_wait_uses_published_upper_before_failure_epoch() {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: Vec::new(),
     };
     let mut runtime = DurableJoinCount::open_views(
@@ -3848,6 +3853,52 @@ async fn lost_schema_create_retry_resolves_after_a_later_drop() {
         Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Conflict)
     ));
     drop(current);
+}
+
+#[tokio::test]
+async fn source_cursor_fails_closed_after_ambiguous_source_admission() {
+    let (plan, schemas) = plans();
+    let store = Arc::new(DropRootResponseStore {
+        inner: Arc::new(InMemory::new()),
+        root: "metadata/root".to_owned(),
+        armed: AtomicBool::new(false),
+        skip_root_puts: AtomicUsize::new(0),
+        fail_reconcile_read: true,
+        fail_next_root_read: AtomicBool::new(false),
+        metrics: Arc::new(StoreMetrics::default()),
+    });
+    let source = ClientId(0x5352_4303);
+    let incarnation = ClientGeneration(1);
+    let mut runtime = open_runtime(store.clone(), 1, &plan, schemas.clone()).await;
+    runtime
+        .register_generation(source, incarnation)
+        .await
+        .unwrap();
+    let cut = fixture(fence(1), &schemas).remove(0);
+    store.armed.store(true, Ordering::Release);
+
+    assert!(matches!(
+        runtime
+            .accept_source_transaction(
+                rock_meta::SourceTransactionIdentity {
+                    source,
+                    incarnation,
+                    commit_position: rock_meta::SourcePosition(100),
+                },
+                cut.input.schemas,
+                cut.input.changes,
+            )
+            .await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::OutcomeUnknown)
+    ));
+    assert!(matches!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::OutcomeUnknown)
+    ));
 }
 
 #[tokio::test]
@@ -6465,6 +6516,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
         },
         fence: fence(1),
         schemas: schemas.to_vec(),
+        source_transaction: None,
         changes: seed_changes,
     };
     let AcceptResult::Accepted(token) = runtime.accept(seed).await.unwrap() else {
@@ -6534,6 +6586,7 @@ async fn p25_hot_key_fanout_child(root: PathBuf) {
             },
             fence: fence(1),
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes: pk_changes(ORDERS, &schemas[1].key, &previous_orders, &orders),
         };
         let overlap_read = target_fanout == 255;
@@ -6786,6 +6839,7 @@ async fn p25_compaction_pressure_child(root: PathBuf, wide_input: bool) {
             },
             fence: fence(1),
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes,
         };
         let started = std::time::Instant::now();

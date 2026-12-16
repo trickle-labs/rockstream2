@@ -11,9 +11,10 @@ use rock_meta::{
     InputIdentity, InputTransaction, Outcome, PayloadDigest, PrimaryKey, Publication,
     PublicationGroupId, PublicationGroupRequest, PublicationViewDescriptor, Quarantine,
     QuarantineCode, ReadPinId, RelationSchema, ResultGroupRecord, ResultRecord, ResultSnapshot,
-    Scope, ViewId, decode_result_record, encode_result_record, encode_result_snapshot,
-    input_schema_digest, publication_group_plan_digest, publication_group_schema_digest,
-    publication_id_for_group, relation_schemas_match, snapshot_key_for_group,
+    Scope, Sequence, SourceTransactionIdentity, ViewId, decode_result_record, encode_result_record,
+    encode_result_snapshot, input_schema_digest, publication_group_plan_digest,
+    publication_group_schema_digest, publication_id_for_group, relation_schemas_match,
+    snapshot_key_for_group,
 };
 use sha2::{Digest, Sha256};
 use slatedb::{CloseReason, Db, Error as SlateError, ErrorKind, Settings, WriteBatch};
@@ -950,6 +951,18 @@ impl<'plan> DurableJoinCount<'plan> {
         Ok(self.admission.accepted_input_for_identity(identity).await?)
     }
 
+    /// Return the last source transaction retained in the bounded input log.
+    pub async fn latest_source_transaction(
+        &self,
+        source: rock_meta::ClientId,
+        incarnation: rock_meta::ClientGeneration,
+    ) -> Result<Option<rock_meta::SourceTransactionIdentity>, RuntimeError> {
+        Ok(self
+            .admission
+            .latest_source_transaction(source, incarnation)
+            .await?)
+    }
+
     pub async fn catalog_snapshot(&self) -> Result<rock_meta::CatalogSnapshot, RuntimeError> {
         self.catalog_reader().catalog_snapshot().await
     }
@@ -1170,8 +1183,53 @@ impl<'plan> DurableJoinCount<'plan> {
 
     /// Persist the input once, then apply it to every active publication group.
     pub async fn accept(&mut self, input: InputTransaction) -> Result<AcceptResult, RuntimeError> {
+        self.accept_inner(input, None).await
+    }
+
+    /// Admit one complete source transaction using its ordered source position.
+    pub async fn accept_source_transaction(
+        &mut self,
+        source_transaction: SourceTransactionIdentity,
+        schemas: Vec<RelationSchema>,
+        changes: Vec<rock_meta::PkChange>,
+    ) -> Result<AcceptResult, RuntimeError> {
+        self.accept_inner(
+            InputTransaction {
+                identity: InputIdentity {
+                    client: source_transaction.source,
+                    generation: source_transaction.incarnation,
+                    sequence: Sequence(0),
+                },
+                fence: self.fence,
+                schemas,
+                changes,
+                source_transaction: Some(source_transaction),
+            },
+            Some(source_transaction),
+        )
+        .await
+    }
+
+    async fn accept_inner(
+        &mut self,
+        input: InputTransaction,
+        source_transaction: Option<SourceTransactionIdentity>,
+    ) -> Result<AcceptResult, RuntimeError> {
         self.ensure_healthy()?;
-        if let Some(receipt) = self.admission.check_replay(&input)? {
+        if source_transaction != input.source_transaction {
+            return Err(RuntimeError::Metadata(Box::new(
+                if source_transaction.is_some() {
+                    DurableError::SourceIdentityMismatch
+                } else {
+                    DurableError::SourceIdentityRequiresOrderedAdmission
+                },
+            )));
+        }
+        let replay = match source_transaction {
+            Some(_) => self.admission.check_source_replay(&input).await?,
+            None => self.admission.check_replay(&input)?,
+        };
+        if let Some(receipt) = replay {
             return self.accept_replay(receipt);
         }
         validate_input_domain(&input, &self.input_schemas)?;
@@ -1221,14 +1279,30 @@ impl<'plan> DurableJoinCount<'plan> {
             }
             changes.insert(*group_id, member_changes);
         }
+        let accepted = match source_transaction {
+            Some(source_transaction) => {
+                self.admission
+                    .accept_source_with_receipt(
+                        source_transaction,
+                        input.fence,
+                        input.schemas,
+                        input.changes,
+                    )
+                    .await
+            }
+            None => self.admission.accept_with_receipt(input).await,
+        };
         let DurableInputReceipt {
             identity,
             digest,
             outcome,
-        } = match self.admission.accept_with_receipt(input).await {
+        } = match accepted {
             Ok(receipt) => receipt,
             Err(error) => {
-                self.poisoned = true;
+                // A cap rejection is pre-CAS; keep the last certified cut readable unless admission state is uncertain.
+                if !matches!(&error, DurableError::ResourceLimit) || self.admission.is_poisoned() {
+                    self.poisoned = true;
+                }
                 return Err(RuntimeError::Metadata(Box::new(error)));
             }
         };

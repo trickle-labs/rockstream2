@@ -21,6 +21,7 @@ use std::{
 };
 
 const FORMAT_VERSION: u16 = 1;
+const PAYLOAD_FORMAT_WITH_SOURCE_POSITION: u16 = 2;
 const MANIFEST_FORMAT_WITH_PUBLICATIONS: u16 = 2;
 const MANIFEST_FORMAT_WITH_PENDING: u16 = 3;
 const MANIFEST_FORMAT_WITH_PLAN_DESCRIPTOR: u16 = 4;
@@ -112,6 +113,22 @@ pub struct InputTransaction {
     pub fence: Fence,
     pub schemas: Vec<RelationSchema>,
     pub changes: Vec<crate::PkChange>,
+    pub source_transaction: Option<SourceTransactionIdentity>,
+}
+
+/// Source commit position, distinct from Rockstream's assigned `Epoch`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct SourcePosition(pub u64);
+
+/// Identity of one complete committed transaction from one source incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SourceTransactionIdentity {
+    /// Stable source client identity allocated through the existing client registry.
+    pub source: ClientId,
+    /// The registered source generation; a resnapshot uses a new generation.
+    pub incarnation: ClientGeneration,
+    /// Connector-specific commit position (PostgreSQL uses the commit/end LSN).
+    pub commit_position: SourcePosition,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,6 +385,9 @@ pub enum DurableError {
     GroupDropped,
     Fenced,
     Conflict,
+    SourceIdentityMismatch,
+    SourceIdentityRequiresOrderedAdmission,
+    SourcePositionOutOfOrder,
     Quarantined,
     Corrupt,
     OutcomeUnknown,
@@ -1177,6 +1197,11 @@ impl DurableAdmission {
 
     pub fn fence(&self) -> Fence {
         self.manifest.fence
+    }
+
+    /// Whether this admission instance must be reopened after uncertain metadata state.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
     }
 
     pub fn published_upper(&self) -> Option<Epoch> {
@@ -2316,6 +2341,137 @@ impl DurableAdmission {
             .map(|receipt| receipt.outcome)
     }
 
+    /// Accept one complete source transaction using the existing per-client outcome window.
+    pub async fn accept_source_with_receipt(
+        &mut self,
+        source_transaction: SourceTransactionIdentity,
+        fence: Fence,
+        schemas: Vec<RelationSchema>,
+        changes: Vec<crate::PkChange>,
+    ) -> Result<DurableInputReceipt, DurableError> {
+        self.ensure_healthy()?;
+        let identity = self.source_input_identity(source_transaction).await?;
+        let input = InputTransaction {
+            identity,
+            fence,
+            schemas,
+            changes,
+            source_transaction: Some(source_transaction),
+        };
+        self.accept_with_receipt_inner(input).await
+    }
+
+    /// Check an ordered source retry without assigning or accepting new input.
+    pub async fn check_source_replay(
+        &self,
+        input: &InputTransaction,
+    ) -> Result<Option<DurableInputReceipt>, DurableError> {
+        self.ensure_healthy()?;
+        let Some(source_transaction) = input.source_transaction else {
+            return Err(DurableError::SourceIdentityMismatch);
+        };
+        if input.identity.client != source_transaction.source
+            || input.identity.generation != source_transaction.incarnation
+        {
+            return Err(DurableError::SourceIdentityMismatch);
+        }
+        self.check_replay_size(input)?;
+        let identity = self.source_input_identity(source_transaction).await?;
+        self.check_replay_with_identity(input, identity)
+    }
+
+    async fn source_input_identity(
+        &self,
+        source_transaction: SourceTransactionIdentity,
+    ) -> Result<InputIdentity, DurableError> {
+        let transactions = self
+            .source_transactions(source_transaction.source, source_transaction.incarnation)
+            .await?;
+        if let Some((_, identity)) = transactions
+            .iter()
+            .find(|(previous, _)| *previous == source_transaction)
+        {
+            return Ok(*identity);
+        }
+        if transactions.last().is_some_and(|(previous, _)| {
+            source_transaction.commit_position <= previous.commit_position
+        }) {
+            return Err(DurableError::SourcePositionOutOfOrder);
+        }
+        Ok(InputIdentity {
+            client: source_transaction.source,
+            generation: source_transaction.incarnation,
+            sequence: Sequence(
+                u64::try_from(transactions.len()).map_err(|_| DurableError::ResourceLimit)?,
+            ),
+        })
+    }
+
+    /// Return the last accepted source position retained in the bounded input log.
+    pub async fn latest_source_transaction(
+        &self,
+        source: ClientId,
+        incarnation: ClientGeneration,
+    ) -> Result<Option<SourceTransactionIdentity>, DurableError> {
+        Ok(self
+            .source_transactions(source, incarnation)
+            .await?
+            .last()
+            .map(|(transaction, _)| *transaction))
+    }
+
+    async fn source_transactions(
+        &self,
+        source: ClientId,
+        incarnation: ClientGeneration,
+    ) -> Result<Vec<(SourceTransactionIdentity, InputIdentity)>, DurableError> {
+        self.ensure_healthy()?;
+        let client = self
+            .manifest
+            .clients
+            .get(&source)
+            .ok_or(DurableError::Admission(AdmissionError::UnknownClient))?;
+        check_generation(client, incarnation)?;
+        // shortcut: scan the bounded input log; persist a source cursor before raising its cap.
+        let mut transactions = Vec::new();
+        transactions
+            .try_reserve_exact(self.manifest.segments.len())
+            .map_err(|_| DurableError::ResourceLimit)?;
+        let mut last_position = None;
+        for reference in &self.manifest.segments {
+            let expected_position =
+                usize::try_from(reference.position.0).map_err(|_| DurableError::ResourceLimit)?;
+            let input = read_segment_reference(
+                &self.store,
+                &self.root_path,
+                self.scope,
+                self.manifest.fence,
+                self.limits,
+                expected_position,
+                reference,
+            )
+            .await?
+            .input;
+            let Some(previous) = input.source_transaction else {
+                continue;
+            };
+            if previous.source != source || previous.incarnation != incarnation {
+                continue;
+            }
+            if input.identity.sequence
+                != Sequence(
+                    u64::try_from(transactions.len()).map_err(|_| DurableError::ResourceLimit)?,
+                )
+                || last_position.is_some_and(|position| previous.commit_position <= position)
+            {
+                return Err(DurableError::Corrupt);
+            }
+            last_position = Some(previous.commit_position);
+            transactions.push((previous, input.identity));
+        }
+        Ok(transactions)
+    }
+
     /// Return a previously recorded outcome without modifying metadata. This
     /// lets the runtime avoid preparing an epoch for an identity replay.
     pub fn check_replay(
@@ -2323,27 +2479,37 @@ impl DurableAdmission {
         input: &InputTransaction,
     ) -> Result<Option<DurableInputReceipt>, DurableError> {
         self.ensure_healthy()?;
-        if input.changes.len() > self.limits.admission.max_changes_per_transaction
-            || transaction_bytes(&input.changes, input.changes.capacity())
-                .is_none_or(|bytes| bytes > self.limits.admission.max_transaction_bytes)
-        {
-            return Err(DurableError::ResourceLimit);
-        }
-        let payload = encode_payload_parts(
-            &input.schemas,
-            &input.changes,
-            self.limits.max_segment_bytes,
-        )?;
+        self.check_replay_with_identity(input, input.identity)
+    }
+
+    fn check_replay_with_identity(
+        &self,
+        input: &InputTransaction,
+        identity: InputIdentity,
+    ) -> Result<Option<DurableInputReceipt>, DurableError> {
+        self.check_replay_size(input)?;
+        validate_source_identity(input)?;
+        let payload = encode_payload(input, self.limits.max_segment_bytes)?;
         let digest = PayloadDigest(Sha256::digest(payload).into());
-        match self.recorded(input.identity, digest)? {
+        match self.recorded(identity, digest)? {
             Some(outcome) => Ok(Some(DurableInputReceipt {
-                identity: input.identity,
+                identity,
                 digest,
                 outcome,
             })),
             None if input.fence != self.manifest.fence => Err(DurableError::Fenced),
             None => Ok(None),
         }
+    }
+
+    fn check_replay_size(&self, input: &InputTransaction) -> Result<(), DurableError> {
+        if input.changes.len() > self.limits.admission.max_changes_per_transaction
+            || transaction_bytes(&input.changes, input.changes.capacity())
+                .is_none_or(|bytes| bytes > self.limits.admission.max_transaction_bytes)
+        {
+            return Err(DurableError::ResourceLimit);
+        }
+        Ok(())
     }
 
     /// Look up one still-retained durable outcome without resubmitting its payload.
@@ -2409,7 +2575,19 @@ impl DurableAdmission {
         Ok(Some(segment.input))
     }
 
+    /// Accept a caller-sequenced transaction; source-tagged inputs use the ordered source path.
     pub async fn accept_with_receipt(
+        &mut self,
+        input: InputTransaction,
+    ) -> Result<DurableInputReceipt, DurableError> {
+        if input.source_transaction.is_some() {
+            validate_source_identity(&input)?;
+            return Err(DurableError::SourceIdentityRequiresOrderedAdmission);
+        }
+        self.accept_with_receipt_inner(input).await
+    }
+
+    async fn accept_with_receipt_inner(
         &mut self,
         mut input: InputTransaction,
     ) -> Result<DurableInputReceipt, DurableError> {
@@ -2420,6 +2598,7 @@ impl DurableAdmission {
         {
             return Err(DurableError::ResourceLimit);
         }
+        validate_source_identity(&input)?;
         input.schemas.sort_by_key(|schema| schema.relation);
         input.changes.sort_by(|a, b| {
             a.key
@@ -2517,7 +2696,10 @@ impl DurableAdmission {
                     });
                 }
                 Err(CommitError::Conflict) => {
-                    self.refresh().await?;
+                    if let Err(error) = self.refresh().await {
+                        self.poisoned = true;
+                        return Err(error);
+                    }
                     last_commit_unknown = false;
                 }
                 Err(CommitError::Unknown) => {
@@ -4994,6 +5176,15 @@ fn validate_input(input: &InputTransaction) -> Result<(), Rejection> {
     Ok(())
 }
 
+fn validate_source_identity(input: &InputTransaction) -> Result<(), DurableError> {
+    if input.source_transaction.is_some_and(|source| {
+        input.identity.client != source.source || input.identity.generation != source.incarnation
+    }) {
+        return Err(DurableError::SourceIdentityMismatch);
+    }
+    Ok(())
+}
+
 fn manifest_path(root: &Path, revision: u64, digest: [u8; 32]) -> String {
     format!("{}/manifests/{revision}-{}", root.as_ref(), hex(&digest))
 }
@@ -6687,12 +6878,18 @@ fn decode_value(decoder: &mut Decoder<'_>, limit: usize) -> Result<Value, Durabl
 }
 
 fn encode_payload(input: &InputTransaction, limit: usize) -> Result<Vec<u8>, DurableError> {
-    encode_payload_parts(&input.schemas, &input.changes, limit)
+    encode_payload_values(
+        &input.schemas,
+        &input.changes,
+        input.source_transaction,
+        limit,
+    )
 }
 
-fn encode_payload_parts(
+fn encode_payload_values(
     schemas: &[RelationSchema],
     changes: &[crate::PkChange],
+    source_transaction: Option<SourceTransactionIdentity>,
     limit: usize,
 ) -> Result<Vec<u8>, DurableError> {
     let mut schema_refs = Vec::new();
@@ -6712,7 +6909,15 @@ fn encode_payload_parts(
             .then_with(|| a.before.cmp(&b.before))
             .then_with(|| a.after.cmp(&b.after))
     });
-    encode_payload_refs(&schema_refs, &change_refs, limit)
+    encode_payload_refs(&schema_refs, &change_refs, source_transaction, limit)
+}
+
+fn encode_payload_parts(
+    schemas: &[RelationSchema],
+    changes: &[crate::PkChange],
+    limit: usize,
+) -> Result<Vec<u8>, DurableError> {
+    encode_payload_values(schemas, changes, None, limit)
 }
 
 /// Hash a canonical input schema set using the bounded payload codec.
@@ -6727,11 +6932,21 @@ pub fn input_schema_digest(
 fn encode_payload_refs(
     schemas: &[&RelationSchema],
     changes: &[&crate::PkChange],
+    source_transaction: Option<SourceTransactionIdentity>,
     limit: usize,
 ) -> Result<Vec<u8>, DurableError> {
     let mut encoder = Encoder::new(limit);
     encoder.raw(PAYLOAD_MAGIC)?;
-    encoder.u16(FORMAT_VERSION)?;
+    encoder.u16(if source_transaction.is_some() {
+        PAYLOAD_FORMAT_WITH_SOURCE_POSITION
+    } else {
+        FORMAT_VERSION
+    })?;
+    if let Some(source) = source_transaction {
+        encoder.u128(source.source.0)?;
+        encoder.u64(source.incarnation.0)?;
+        encoder.u64(source.commit_position.0)?;
+    }
     encoder.u32(u32::try_from(schemas.len()).map_err(|_| DurableError::ResourceLimit)?)?;
     for schema in schemas {
         encoder.u64(schema.relation.0)?;
@@ -6761,11 +6976,28 @@ fn encode_payload_refs(
     encoder.sealed()
 }
 
-fn decode_payload(
-    bytes: &[u8],
-    limit: usize,
-) -> Result<(Vec<RelationSchema>, Vec<crate::PkChange>), DurableError> {
-    let mut decoder = Decoder::new(bytes, limit, PAYLOAD_MAGIC)?;
+type DecodedPayload = (
+    Vec<RelationSchema>,
+    Vec<crate::PkChange>,
+    Option<SourceTransactionIdentity>,
+);
+
+fn decode_payload(bytes: &[u8], limit: usize) -> Result<DecodedPayload, DurableError> {
+    let mut decoder = Decoder::new_with_versions(
+        bytes,
+        limit,
+        PAYLOAD_MAGIC,
+        &[FORMAT_VERSION, PAYLOAD_FORMAT_WITH_SOURCE_POSITION],
+    )?;
+    let source_transaction = if decoder.format_version == PAYLOAD_FORMAT_WITH_SOURCE_POSITION {
+        Some(SourceTransactionIdentity {
+            source: ClientId(decoder.u128()?),
+            incarnation: ClientGeneration(decoder.u64()?),
+            commit_position: SourcePosition(decoder.u64()?),
+        })
+    } else {
+        None
+    };
     let schema_count = usize::try_from(decoder.u32()?).map_err(|_| DurableError::Corrupt)?;
     if schema_count > limit / 20 {
         return Err(DurableError::ResourceLimit);
@@ -6814,10 +7046,10 @@ fn decode_payload(
         ));
     }
     decoder.finish()?;
-    if encode_payload_parts(&schemas, &changes, limit)? != bytes {
+    if encode_payload_values(&schemas, &changes, source_transaction, limit)? != bytes {
         return Err(DurableError::Corrupt);
     }
-    Ok((schemas, changes))
+    Ok((schemas, changes, source_transaction))
 }
 
 pub fn encode_result_snapshot(
@@ -7087,17 +7319,22 @@ fn decode_segment(bytes: &[u8], scope: Scope, limit: usize) -> Result<Segment, D
     );
     let payload = copy_bounded(decoder.bytes(limit)?)?;
     decoder.finish()?;
-    let (schemas, changes) = decode_payload(&payload, limit)?;
+    let (schemas, changes, source_transaction) = decode_payload(&payload, limit)?;
+    let input = InputTransaction {
+        identity,
+        fence,
+        schemas,
+        changes,
+        source_transaction,
+    };
+    if validate_source_identity(&input).is_err() {
+        return Err(DurableError::Corrupt);
+    }
     Ok(Segment {
         identity,
         position,
         digest,
-        input: InputTransaction {
-            identity,
-            fence,
-            schemas,
-            changes,
-        },
+        input,
     })
 }
 
@@ -7648,6 +7885,7 @@ mod codec_tests {
                 authorization_revision: 11,
             },
             schemas: vec![schema()],
+            source_transaction: None,
             changes: vec![change],
         }
     }
@@ -7672,6 +7910,276 @@ mod codec_tests {
             max_read_pins: 16,
             max_quarantine_retained_segments: 3,
         }
+    }
+
+    #[tokio::test]
+    async fn source_position_replay_is_distinct_from_identical_later_changes_and_stops_at_cap() {
+        async fn accept_source(
+            state: &mut DurableAdmission,
+            source: ClientId,
+            incarnation: ClientGeneration,
+            position: u64,
+            changes: Vec<crate::PkChange>,
+            fence: Fence,
+        ) -> Result<DurableInputReceipt, DurableError> {
+            state
+                .accept_source_with_receipt(
+                    SourceTransactionIdentity {
+                        source,
+                        incarnation,
+                        commit_position: SourcePosition(position),
+                    },
+                    fence,
+                    vec![schema()],
+                    changes,
+                )
+                .await
+        }
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let root = Path::from("g2/source-replay-root");
+        let limits = durable_limits();
+        let source = ClientId(0x5352_4301);
+        let incarnation = ClientGeneration(1);
+        let (mut state, _) = DurableAdmission::open_with_replay(
+            store.clone(),
+            root.clone(),
+            scope(),
+            fence(),
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        state
+            .register_generation(ClientId(42), ClientGeneration(8))
+            .await
+            .unwrap();
+        state
+            .register_generation(source, incarnation)
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            state
+                .accept_with_receipt(InputTransaction {
+                    identity: InputIdentity {
+                        client: ClientId(99),
+                        generation: incarnation,
+                        sequence: Sequence(0),
+                    },
+                    fence: fence(),
+                    schemas: vec![schema()],
+                    changes: Vec::new(),
+                    source_transaction: Some(SourceTransactionIdentity {
+                        source,
+                        incarnation,
+                        commit_position: SourcePosition(100),
+                    }),
+                })
+                .await,
+            Err(DurableError::SourceIdentityMismatch)
+        ));
+        let revision_before = state.manifest.revision;
+        assert!(matches!(
+            state
+                .accept_with_receipt(InputTransaction {
+                    identity: InputIdentity {
+                        client: source,
+                        generation: incarnation,
+                        sequence: Sequence(0),
+                    },
+                    fence: fence(),
+                    schemas: vec![schema()],
+                    changes: Vec::new(),
+                    source_transaction: Some(SourceTransactionIdentity {
+                        source,
+                        incarnation,
+                        commit_position: SourcePosition(200),
+                    }),
+                })
+                .await,
+            Err(DurableError::SourceIdentityRequiresOrderedAdmission)
+        ));
+        assert_eq!(state.manifest.revision, revision_before);
+        assert_eq!(state.input_head(), Epoch(0));
+
+        let base = row(2, 10);
+        let changed = row(2, 20);
+        let key = PrimaryKey::new(RelationId(7), row(1, 1));
+        assert_eq!(
+            state
+                .accept(input(crate::PkChange::new(
+                    key.clone(),
+                    None,
+                    Some(base.clone()),
+                )))
+                .await
+                .unwrap(),
+            Outcome::Accepted { position: Epoch(0) }
+        );
+        state
+            .advance_replay_floor(ClientId(42), ClientGeneration(8), Sequence(16))
+            .await
+            .unwrap();
+        let a_changes = vec![crate::PkChange::new(
+            key.clone(),
+            Some(base.clone()),
+            Some(changed.clone()),
+        )];
+        let a = accept_source(
+            &mut state,
+            source,
+            incarnation,
+            100,
+            a_changes.clone(),
+            fence(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(a.outcome, Outcome::Accepted { position: Epoch(1) });
+        let b = accept_source(
+            &mut state,
+            source,
+            incarnation,
+            200,
+            vec![crate::PkChange::new(
+                key.clone(),
+                Some(changed.clone()),
+                Some(base.clone()),
+            )],
+            fence(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(b.outcome, Outcome::Accepted { position: Epoch(2) });
+
+        assert!(matches!(
+            accept_source(
+                &mut state,
+                source,
+                incarnation,
+                150,
+                vec![crate::PkChange::new(
+                    key.clone(),
+                    Some(base.clone()),
+                    Some(changed.clone()),
+                )],
+                fence(),
+            )
+            .await,
+            Err(DurableError::SourcePositionOutOfOrder)
+        ));
+
+        let c_changes = a_changes.clone();
+        let c = accept_source(
+            &mut state,
+            source,
+            incarnation,
+            300,
+            c_changes.clone(),
+            fence(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(c.outcome, Outcome::Accepted { position: Epoch(3) });
+        assert_eq!(a_changes, c_changes);
+        assert_ne!(a.digest, c.digest);
+        assert_ne!(a.identity, c.identity);
+
+        assert!(matches!(
+            accept_source(
+                &mut state,
+                source,
+                incarnation,
+                100,
+                vec![crate::PkChange::new(
+                    key.clone(),
+                    Some(base.clone()),
+                    Some(row(2, 99)),
+                )],
+                fence(),
+            )
+            .await,
+            Err(DurableError::Admission(AdmissionError::IdentityConflict))
+        ));
+
+        assert_eq!(state.input_head(), Epoch(4));
+        assert!(matches!(
+            accept_source(&mut state, source, incarnation, 400, Vec::new(), fence(),).await,
+            Err(DurableError::ResourceLimit)
+        ));
+        assert_eq!(state.input_head(), Epoch(4));
+        drop(state);
+
+        let (mut recovered, accepted) = DurableAdmission::open_with_replay(
+            store,
+            root,
+            scope(),
+            Fence {
+                owner_generation: 10,
+                ..fence()
+            },
+            limits,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.len(), 4);
+        assert_eq!(
+            accepted[1]
+                .input
+                .source_transaction
+                .unwrap()
+                .commit_position,
+            SourcePosition(100)
+        );
+        assert_eq!(
+            accepted[3]
+                .input
+                .source_transaction
+                .unwrap()
+                .commit_position,
+            SourcePosition(300)
+        );
+        let replayed_a = recovered
+            .accept_source_with_receipt(
+                SourceTransactionIdentity {
+                    source,
+                    incarnation,
+                    commit_position: SourcePosition(100),
+                },
+                Fence {
+                    owner_generation: 10,
+                    ..fence()
+                },
+                vec![schema()],
+                vec![crate::PkChange::new(key, Some(base), Some(changed))],
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed_a.identity, a.identity);
+        assert_eq!(replayed_a.outcome, a.outcome);
+        assert_eq!(recovered.input_head(), Epoch(4));
+        assert!(matches!(
+            recovered
+                .accept_source_with_receipt(
+                    SourceTransactionIdentity {
+                        source,
+                        incarnation,
+                        commit_position: SourcePosition(400),
+                    },
+                    Fence {
+                        owner_generation: 10,
+                        ..fence()
+                    },
+                    vec![schema()],
+                    Vec::new(),
+                )
+                .await,
+            Err(DurableError::ResourceLimit)
+        ));
+        assert_eq!(recovered.input_head(), Epoch(4));
     }
 
     fn scope() -> Scope {
@@ -10426,9 +10934,14 @@ mod codec_tests {
             Some(row(2, 2)),
         ));
         let payload = encode_payload(&input, 4096).unwrap();
-        let (schemas, changes) = decode_payload(&payload, 4096).unwrap();
+        let (schemas, changes, source) = decode_payload(&payload, 4096).unwrap();
         assert_eq!(schemas, input.schemas);
         assert_eq!(changes, input.changes);
+        assert_eq!(source, None);
+        assert_eq!(
+            u16::from_le_bytes(payload[4..6].try_into().unwrap()),
+            FORMAT_VERSION
+        );
         assert!(decode_payload(&payload[..payload.len() - 1], 4096).is_err());
 
         let scope = Scope {
@@ -10574,6 +11087,7 @@ mod codec_tests {
                 key,
                 image,
             }],
+            source_transaction: None,
             changes: vec![crate::PkChange::new(
                 PrimaryKey::new(RelationId(8), row(1, 9)),
                 None,
@@ -10581,9 +11095,10 @@ mod codec_tests {
             )],
         };
         let payload = encode_payload(&input, 4096).unwrap();
-        let (schemas, changes) = decode_payload(&payload, 4096).unwrap();
+        let (schemas, changes, source) = decode_payload(&payload, 4096).unwrap();
         assert_eq!(schemas, input.schemas);
         assert_eq!(changes, input.changes);
+        assert_eq!(source, None);
         assert!(validate_input(&input).is_ok());
     }
 

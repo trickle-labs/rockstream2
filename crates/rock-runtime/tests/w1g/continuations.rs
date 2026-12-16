@@ -1,11 +1,14 @@
 //! Small counterexamples from the post-G2 qualification cases. Every run owns
 //! its store. Reopen drops runtime state but does not simulate a provider crash.
 use super::*;
+use rock_engine::{Error as EngineError, JoinCountEngine};
 use rock_meta::DurableError;
 use rock_runtime::{RuntimeError, WriteToken};
 
 const BY_CUSTOMER: ViewId = ViewId([12; 16]);
 const MOVE: &str = "2,customer,-1,1,South,\n2,customer,1,1,North,\n";
+const MOVE_BACK: &str = "3,customer,-1,1,North,\n3,customer,1,1,South,\n";
+const SNAPSHOT: &str = "0,customer,1,1,South,\n0,customer,1,2,South,\n0,order,1,101,1,1000\n0,order,1,102,1,2500\n0,order,1,104,2,400\n";
 const PAIR: &str = "2,order,-1,101,1,1000
 2,order,1,101,1,1100
 3,order,-1,101,1,1100
@@ -99,6 +102,26 @@ async fn publish(runtime: &mut DurableJoinCount<'_>, cut: &FixtureCut, epoch: u6
     token
 }
 
+async fn accept_source(
+    runtime: &mut DurableJoinCount<'_>,
+    source: rock_meta::ClientId,
+    incarnation: ClientGeneration,
+    position: u64,
+    cut: &FixtureCut,
+) -> Result<AcceptResult, RuntimeError> {
+    runtime
+        .accept_source_transaction(
+            rock_meta::SourceTransactionIdentity {
+                source,
+                incarnation,
+                commit_position: rock_meta::SourcePosition(position),
+            },
+            schemas().to_vec(),
+            cut.input.changes.clone(),
+        )
+        .await
+}
+
 #[tokio::test]
 async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
     let plan = bind(QUERY, &schemas());
@@ -168,6 +191,455 @@ async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
             eprintln!("W1-G swap={swap} depth={depth} retained={retained} move_work={work}");
         }
     }
+}
+
+#[tokio::test]
+async fn w15_cold_recovery_keeps_row_images_needed_for_first_source_update() {
+    let plan = bind(QUERY, &schemas());
+    let schemas = schemas();
+    let source = rock_meta::ClientId(0x5352_4302);
+    let incarnation = ClientGeneration(1);
+    let histories = [("A", 1000, 2000, 2700), ("B", 2000, 1000, 1700)];
+    let mut initial_outputs = Vec::new();
+    let (_, runtime_limits) = durable_limits();
+    let mut image_a = None;
+    let mut image_b = None;
+    let mut update_a = None;
+
+    for (label, order_101, order_102, expected_south) in histories {
+        let log = format!(
+            "0,customer,1,1,North,\n\
+             0,customer,1,2,South,\n\
+             0,order,1,101,1,{order_101}\n\
+             0,order,1,102,1,{order_102}\n\
+             0,order,1,103,2,700\n\
+             1,customer,-1,1,North,\n\
+             1,customer,1,1,South,\n\
+             1,order,-1,101,1,{order_101}\n"
+        );
+        let cuts = replay(&schemas, &log);
+        let initial = &cuts[0];
+        let after_move = &cuts[1];
+        assert_eq!(
+            initial.expected,
+            BTreeMap::from([
+                ("North".to_owned(), (2, 3000)),
+                ("South".to_owned(), (1, 700)),
+            ])
+        );
+        assert_eq!(after_move.expected.get("North"), None);
+        assert_eq!(after_move.expected.get("South"), Some(&(2, expected_south)));
+        initial_outputs.push(initial.expected.clone());
+
+        let source_image = |relation| {
+            initial
+                .input
+                .changes
+                .iter()
+                .filter(|change| change.key.relation == relation)
+                .map(|change| (change.after.clone().expect("snapshot inserts row"), 1))
+                .collect::<Vec<_>>()
+        };
+        let customer_image = source_image(CUSTOMER);
+        let order_image = source_image(ORDERS);
+        let image_batches = [(CUSTOMER, &customer_image), (ORDERS, &order_image)];
+        for weight in [-1, 0, 2] {
+            let mut invalid_customer_image = customer_image.clone();
+            invalid_customer_image[0].1 = weight;
+            let invalid_image = [(CUSTOMER, &invalid_customer_image), (ORDERS, &order_image)];
+            assert!(matches!(
+                JoinCountEngine::from_primary_key_image(
+                    &plan,
+                    runtime_limits.engine,
+                    &invalid_image,
+                ),
+                Err(EngineError::InvalidMultiplicity)
+            ));
+        }
+        let mut engine =
+            JoinCountEngine::from_primary_key_image(&plan, runtime_limits.engine, &image_batches)
+                .unwrap();
+        let image_result = rock_meta::ResultSnapshot {
+            schema: plan.schema().clone(),
+            rows: engine.current_results().unwrap(),
+        };
+        assert_eq!(observe_fused(&image_result), initial.expected);
+        assert_eq!(engine.epoch(), Epoch(1));
+
+        let source_delta = |relation| {
+            after_move
+                .input
+                .changes
+                .iter()
+                .filter(|change| change.key.relation == relation)
+                .flat_map(|change| {
+                    change
+                        .before
+                        .iter()
+                        .cloned()
+                        .map(|row| (row, -1))
+                        .chain(change.after.iter().cloned().map(|row| (row, 1)))
+                })
+                .collect::<Vec<_>>()
+        };
+        let customer_delta = source_delta(CUSTOMER);
+        let order_delta = source_delta(ORDERS);
+        engine
+            .apply(Epoch(1), &customer_delta, &order_delta)
+            .unwrap();
+        let updated_result = rock_meta::ResultSnapshot {
+            schema: plan.schema().clone(),
+            rows: engine.current_results().unwrap(),
+        };
+        assert_eq!(observe_fused(&updated_result), after_move.expected);
+        if label == "A" {
+            image_a = Some((customer_image, order_image));
+            update_a = Some((customer_delta, order_delta));
+        } else {
+            image_b = Some((customer_image, order_image));
+        }
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut owner = open(&store, 1, 4, &plan, None).await;
+        owner
+            .register_generation(source, incarnation)
+            .await
+            .unwrap();
+        let AcceptResult::Accepted(snapshot_token) =
+            accept_source(&mut owner, source, incarnation, 100, initial)
+                .await
+                .unwrap()
+        else {
+            panic!("source snapshot was rejected")
+        };
+        owner
+            .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, snapshot_token)
+            .await
+            .unwrap();
+        check(&owner, 1, initial).await;
+        drop(owner);
+
+        let mut recovered = open(&store, 2, 4, &plan, None).await;
+        assert_eq!(recovered.status().accepted_upper, Epoch(1));
+        assert_eq!(recovered.status().published_upper, Epoch(1));
+        check(&recovered, 1, initial).await;
+        let snapshot_identity = InputIdentity {
+            client: source,
+            generation: incarnation,
+            sequence: Sequence(0),
+        };
+        let snapshot_input = recovered
+            .accepted_input_for_identity(snapshot_identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot_input.source_transaction.unwrap().commit_position,
+            rock_meta::SourcePosition(100)
+        );
+        let customer_key = PrimaryKey::new(
+            CUSTOMER,
+            Row::new(&schemas[0].key, vec![Value::BigInt(1)]).unwrap(),
+        );
+        let order_101_key = PrimaryKey::new(
+            ORDERS,
+            Row::new(&schemas[1].key, vec![Value::BigInt(101)]).unwrap(),
+        );
+        let order_102_key = PrimaryKey::new(
+            ORDERS,
+            Row::new(&schemas[1].key, vec![Value::BigInt(102)]).unwrap(),
+        );
+        assert_eq!(
+            recovered.primary_key_image(&customer_key).unwrap().values(),
+            &[Value::BigInt(1), Value::Text("North".to_owned())]
+        );
+        assert_eq!(
+            recovered
+                .primary_key_image(&order_101_key)
+                .unwrap()
+                .values(),
+            &[
+                Value::BigInt(101),
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(DecimalType::new(18, 2).unwrap(), order_101).unwrap()),
+            ]
+        );
+        assert_eq!(
+            recovered
+                .primary_key_image(&order_102_key)
+                .unwrap()
+                .values(),
+            &[
+                Value::BigInt(102),
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(DecimalType::new(18, 2).unwrap(), order_102).unwrap()),
+            ]
+        );
+
+        let AcceptResult::Accepted(update_token) =
+            accept_source(&mut recovered, source, incarnation, 200, after_move)
+                .await
+                .unwrap()
+        else {
+            panic!("post-recovery source transaction was rejected")
+        };
+        recovered
+            .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, update_token)
+            .await
+            .unwrap();
+        check(&recovered, 2, after_move).await;
+        assert_eq!(recovered.status().accepted_upper, Epoch(2));
+        assert_eq!(recovered.status().published_upper, Epoch(2));
+        assert_eq!(
+            accept_source(&mut recovered, source, incarnation, 200, after_move)
+                .await
+                .unwrap(),
+            AcceptResult::Accepted(update_token)
+        );
+        assert_eq!(recovered.status().accepted_upper, Epoch(2));
+        assert_eq!(recovered.status().published_upper, Epoch(2));
+        check(&recovered, 2, after_move).await;
+        eprintln!(
+            "W15 cold first update history={label} probed_key_images=3 accepted_source_transactions=2"
+        );
+    }
+
+    assert_eq!(initial_outputs[0], initial_outputs[1]);
+    assert_ne!(histories[0].3, histories[1].3);
+
+    let (customer_a, order_a) = image_a.unwrap();
+    let (customer_b, order_b) = image_b.unwrap();
+    let (customer_update_a, order_update_a) = update_a.unwrap();
+    let wrong_image = [(CUSTOMER, &customer_b), (ORDERS, &order_b)];
+    let mut wrong_engine =
+        JoinCountEngine::from_primary_key_image(&plan, runtime_limits.engine, &wrong_image)
+            .unwrap();
+    assert_eq!(customer_a, customer_b);
+    assert_ne!(order_a, order_b);
+    assert!(matches!(
+        wrong_engine.apply(Epoch(1), &customer_update_a, &order_update_a),
+        Err(EngineError::InvalidMultiplicity)
+    ));
+    assert_eq!(wrong_engine.epoch(), Epoch(1));
+    let unchanged = rock_meta::ResultSnapshot {
+        schema: plan.schema().clone(),
+        rows: wrong_engine.current_results().unwrap(),
+    };
+    assert_eq!(observe_fused(&unchanged), initial_outputs[1]);
+}
+
+#[tokio::test]
+async fn source_identity_replay_and_first_post_restart_update_are_exact() {
+    let plan = bind(QUERY, &schemas());
+    let snapshot = replay(&schemas(), SNAPSHOT);
+    let move_a = replay(&schemas(), &format!("{SNAPSHOT}{MOVE}"));
+    let move_back = replay(&schemas(), &format!("{SNAPSHOT}{MOVE}{MOVE_BACK}"));
+    let a = &move_a[2];
+    let b = &move_back[3];
+    assert_eq!(b.expected, snapshot[0].expected);
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = rock_meta::ClientId(0x5352_4301);
+    let incarnation = ClientGeneration(1);
+    let mut runtime = open(&store, 1, 4, &plan, None).await;
+    runtime
+        .register_generation(source, incarnation)
+        .await
+        .unwrap();
+    let mut unordered = snapshot[0].input.clone();
+    unordered.identity.client = source;
+    unordered.identity.generation = incarnation;
+    unordered.fence = runtime.fence();
+    unordered.source_transaction = Some(rock_meta::SourceTransactionIdentity {
+        source,
+        incarnation,
+        commit_position: rock_meta::SourcePosition(100),
+    });
+    assert!(matches!(
+        runtime.accept(unordered).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::SourceIdentityRequiresOrderedAdmission)
+    ));
+    assert_eq!(runtime.status().accepted_upper, Epoch(0));
+    for (sequence, cut) in snapshot.iter().take(1).enumerate() {
+        let mut input = cut.input.clone();
+        input.identity.sequence = Sequence(sequence as u64);
+        input.fence = runtime.fence();
+        let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
+            panic!("direct seed transaction was rejected")
+        };
+        runtime
+            .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token)
+            .await
+            .unwrap();
+    }
+    assert_eq!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap(),
+        None
+    );
+
+    let AcceptResult::Accepted(token_a) = accept_source(&mut runtime, source, incarnation, 100, a)
+        .await
+        .unwrap()
+    else {
+        panic!("source transaction A was rejected")
+    };
+    runtime
+        .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token_a)
+        .await
+        .unwrap();
+    check(&runtime, token_a.position.0 + 1, a).await;
+    assert_eq!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(100)
+    );
+
+    let AcceptResult::Accepted(token_b) = accept_source(&mut runtime, source, incarnation, 200, b)
+        .await
+        .unwrap()
+    else {
+        panic!("source transaction B was rejected")
+    };
+    runtime
+        .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token_b)
+        .await
+        .unwrap();
+    check(&runtime, token_b.position.0 + 1, b).await;
+    assert_eq!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(200)
+    );
+    let head = runtime.status().accepted_upper;
+    assert!(matches!(
+        accept_source(&mut runtime, source, incarnation, 100, b).await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Admission(_))
+    ));
+    assert!(matches!(
+        accept_source(&mut runtime, source, incarnation, 150, a).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::SourcePositionOutOfOrder)
+    ));
+    assert_eq!(runtime.status().accepted_upper, head);
+    drop(runtime);
+
+    let mut recovered = open(&store, 2, 4, &plan, None).await;
+    assert_eq!(
+        recovered
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(200)
+    );
+    let AcceptResult::Accepted(replayed_a) =
+        accept_source(&mut recovered, source, incarnation, 100, a)
+            .await
+            .unwrap()
+    else {
+        panic!("replayed source transaction A was rejected")
+    };
+    assert_eq!(replayed_a, token_a);
+    let AcceptResult::Accepted(replayed_b) =
+        accept_source(&mut recovered, source, incarnation, 200, b)
+            .await
+            .unwrap()
+    else {
+        panic!("replayed source transaction B was rejected")
+    };
+    assert_eq!(replayed_b, token_b);
+    assert_eq!(
+        recovered.status().accepted_upper,
+        token_b.position.checked_next().unwrap()
+    );
+    assert_eq!(
+        recovered.status().published_upper,
+        token_b.position.checked_next().unwrap()
+    );
+
+    let AcceptResult::Accepted(token_c) =
+        accept_source(&mut recovered, source, incarnation, 300, a)
+            .await
+            .unwrap()
+    else {
+        panic!("later identical source transaction C was rejected")
+    };
+    assert_ne!(token_c.identity, token_a.identity);
+    assert_ne!(token_c.position, token_a.position);
+    assert_eq!(recovered.status().accepted_upper, Epoch(4));
+    assert_eq!(
+        recovered
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(300)
+    );
+    recovered
+        .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token_c)
+        .await
+        .unwrap();
+    check(&recovered, token_c.position.0 + 1, a).await;
+
+    let before_limit = recovered.status();
+    let at_limit = accept_source(&mut recovered, source, incarnation, 400, b).await;
+    assert!(
+        matches!(
+            &at_limit,
+            Err(RuntimeError::Metadata(error))
+                if matches!(**error, DurableError::ResourceLimit)
+        ),
+        "source admission at cap returned {at_limit:?}"
+    );
+    assert!(matches!(
+        accept_source(&mut recovered, source, incarnation, 400, b).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::ResourceLimit)
+    ));
+    assert_eq!(recovered.status(), before_limit);
+    assert_eq!(
+        recovered
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(300)
+    );
+    check(&recovered, token_c.position.0 + 1, a).await;
+    drop(recovered);
+
+    let mut capped = open(&store, 3, 4, &plan, None).await;
+    assert_eq!(capped.status().accepted_upper, Epoch(4));
+    assert_eq!(capped.status().published_upper, Epoch(4));
+    assert_eq!(
+        accept_source(&mut capped, source, incarnation, 300, a)
+            .await
+            .unwrap(),
+        AcceptResult::Accepted(token_c)
+    );
+    assert!(matches!(
+        accept_source(&mut capped, source, incarnation, 400, b).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::ResourceLimit)
+    ));
+    assert_eq!(capped.status().accepted_upper, Epoch(4));
+    assert_eq!(capped.status().published_upper, Epoch(4));
+    check(&capped, token_c.position.0 + 1, a).await;
 }
 
 #[tokio::test]

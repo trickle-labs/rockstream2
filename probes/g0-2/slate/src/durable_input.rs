@@ -126,6 +126,7 @@ fn transaction_at_fence(
         fence,
         schemas: vec![relation_schema()],
         changes,
+        source_transaction: None,
     }
 }
 
@@ -656,6 +657,7 @@ mod tests {
                 None,
                 Some(text),
             )],
+            source_transaction: None,
         };
         assert_eq!(
             state.accept(malformed.clone()).await.unwrap(),
