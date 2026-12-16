@@ -2425,6 +2425,7 @@ impl DurableAdmission {
         source: ClientId,
         incarnation: ClientGeneration,
     ) -> Result<Vec<(SourceTransactionIdentity, InputIdentity)>, DurableError> {
+        self.ensure_healthy()?;
         let client = self
             .manifest
             .clients
