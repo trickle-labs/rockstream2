@@ -180,6 +180,11 @@ module branch {
       divergeExpectedAt: divergeExpected, divergeSelectedAt: rev + 1
     }, "diverge", if (lost) "lost" else "ok")
   }
+  action resolveDivergence(readable) = all {
+    if (reply != "lost") move(s, event, reply)
+    else if (readable and divergeOutcome == 1) move(s, "resolveDivergence", "ok")
+    else move(s, "unknownDivergence", "unknown")
+  }
   action drop = all {
     if (child == 1) move({ ...s, rev: rev + 1, child: 2, childCut: 0,
       childRefs: empty, diverged: false
@@ -238,7 +243,8 @@ module branch {
     gcExpectedAt.in(Int), gcSelectedAt.in(Int),
     event.in(Set("init", "readBase", "refreshFork", "forkRetry", "staleFork", "unretainedFork",
       "fork", "resolveFork", "unknownFork", "readChild", "refreshChild",
-      "divergeRetry", "staleDivergence", "blockedDivergence", "diverge", "drop", "pin",
+      "divergeRetry", "staleDivergence", "blockedDivergence", "diverge",
+      "resolveDivergence", "unknownDivergence", "drop", "pin",
       "unpin", "advanceParent", "expireParent", "observeGc", "refreshGc", "protectedRetire",
       "retire", "staleCollect", "unretiredCollect", "collect")),
     reply.in(Set("ok", "conflict", "stale", "lost", "unknown")), safe
@@ -246,6 +252,7 @@ module branch {
   action step = any {
     captureFork, refreshFork, fork(false, false, false, false),
     resolveFork(true), captureDivergence, refreshDivergence, diverge(false, false, false),
+    resolveDivergence(true),
     drop, pinBase, unpin, advanceParent, expireParent,
     retire(1, false), retire(2, false), retire(3, false),
     retire(4, false), retire(5, false), retire(local, false),
@@ -288,6 +295,10 @@ module branch {
     .then(captureDivergence).then(pinBase).then(diverge(false, false, false))
     .then(refreshDivergence).then(diverge(false, false, false))
     .expect(diverged and divergeEffects == 1 and divergeExpectedAt == 2 and safe)
+  run ambiguousDivergenceTest = init.then(captureFork).then(fork(false, false, false, false))
+    .then(captureDivergence).then(diverge(true, false, false))
+    .then(resolveDivergence(true)).then(diverge(false, false, false))
+    .expect(diverged and divergeEffects == 1 and reply == "ok" and safe)
 
   action badDrop = move({ ...s, child: 2, childCut: 0, childRefs: empty,
     parentRefs: empty

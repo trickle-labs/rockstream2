@@ -133,12 +133,13 @@ one-parent/one-child domain. It assumes atomic versioned root writes, stable
 dependency identities, an exact retained cut and immutable base contents.
 It does not model a storage layout or establish a refinement to runtime code.
 
-Positive Quint traces cover fork and divergence, a lost fork response and
-readback, stale fork and divergence retries, drop while retaining the parent,
-fork versus retirement, retirement versus a stale fork, a stale collection
-candidate and refresh, and eventual cleanup after references are released.
-The [runner](check.sh) requires a generated ITF for each negative control.
-Each control must reach `not(safe)`:
+Positive Quint traces cover fork and divergence, lost fork and divergence
+responses resolved by root readback, exact idempotent retries, stale fork and
+divergence retries, drop while retaining the parent, fork versus retirement,
+retirement versus a stale fork, a stale collection candidate and refresh, and
+eventual cleanup after references are released. The [runner](check.sh)
+requires a generated ambiguity trace and an ITF for each negative control.
+Each negative control must reach `not(safe)`:
 
 | Control | Removed protection | Counterexample state |
 | --- | --- | --- |

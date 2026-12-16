@@ -24,6 +24,7 @@ trap 'rm -rf "$work"' EXIT
     diff -u "$models/pending.traces" pending.traces
     "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
+    test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
     for control in \
         missingClosure staleCas unretainedBase resurrection retireReachable \
         collectUnretired collectCas badDrop duplicateFork duplicateDivergence \
