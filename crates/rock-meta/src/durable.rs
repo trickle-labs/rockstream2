@@ -4335,7 +4335,7 @@ async fn collect_bounded(
     limit: usize,
     oversized: DurableError,
 ) -> Result<Bytes, DurableError> {
-    if result.range.start > result.range.end || result.range.end > result.meta.size {
+    if result.range.start != 0 || result.range.end != result.meta.size {
         return Err(DurableError::Corrupt);
     }
     let expected_len = match usize::try_from(result.range.end - result.range.start) {
@@ -7385,6 +7385,7 @@ mod codec_tests {
         inner: object_store::memory::InMemory,
         emitted: Option<usize>,
         replacement: Option<(Path, Bytes)>,
+        range_end: Option<u64>,
         writes: Arc<AtomicUsize>,
     }
     impl std::fmt::Display for LyingStore {
@@ -7420,6 +7421,9 @@ mod codec_tests {
                 if path == replacement_path {
                     result.payload =
                         GetResultPayload::Stream(stream::iter(vec![Ok(bytes.clone())]).boxed());
+                    if let Some(end) = self.range_end {
+                        result.range = 0..end;
+                    }
                 }
             } else if let Some(emitted) = self.emitted {
                 result.payload = GetResultPayload::Stream(
@@ -7458,7 +7462,7 @@ mod codec_tests {
     }
 
     #[tokio::test]
-    async fn stale_root_body_with_current_range_is_rejected_before_any_write() {
+    async fn stale_root_with_current_token_is_rejected_before_any_write() {
         let inner = object_store::memory::InMemory::new();
         let root_path = Path::from("stale-root-current-token");
         let store: Arc<dyn ObjectStore> = Arc::new(inner.clone());
@@ -7516,31 +7520,34 @@ mod codec_tests {
         );
         assert_eq!(current.len(), stale.len() + 1);
 
-        let writes = Arc::new(AtomicUsize::new(0));
-        let store: Arc<dyn ObjectStore> = Arc::new(LyingStore {
-            inner: inner.clone(),
-            emitted: None,
-            replacement: Some((root_path.clone(), stale)),
-            writes: writes.clone(),
-        });
-        let result = DurableAdmission::open(
-            store,
-            root_path.clone(),
-            scope(),
-            Fence {
-                owner_generation: 2,
-                catalog_revision: 11,
-                authorization_revision: 1,
-            },
-            durable_limits(),
-        )
-        .await;
-        assert!(matches!(result, Err(DurableError::Corrupt)));
-        assert_eq!(writes.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            inner.get(&root_path).await.unwrap().bytes().await.unwrap(),
-            current
-        );
+        for range_end in [None, Some(stale.len() as u64)] {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let store: Arc<dyn ObjectStore> = Arc::new(LyingStore {
+                inner: inner.clone(),
+                emitted: None,
+                replacement: Some((root_path.clone(), stale.clone())),
+                range_end,
+                writes: writes.clone(),
+            });
+            let result = DurableAdmission::open(
+                store,
+                root_path.clone(),
+                scope(),
+                Fence {
+                    owner_generation: 2,
+                    catalog_revision: 11,
+                    authorization_revision: 1,
+                },
+                durable_limits(),
+            )
+            .await;
+            assert!(matches!(result, Err(DurableError::Corrupt)));
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                inner.get(&root_path).await.unwrap().bytes().await.unwrap(),
+                current
+            );
+        }
     }
 
     #[tokio::test]
@@ -7550,6 +7557,7 @@ mod codec_tests {
             inner: object_store::memory::InMemory::new(),
             emitted: Some(4097),
             replacement: None,
+            range_end: None,
             writes: Arc::new(AtomicUsize::new(0)),
         };
         fake.inner.put(&path, vec![1].into()).await.unwrap();
@@ -7797,17 +7805,17 @@ mod codec_tests {
     }
 
     #[tokio::test]
-    async fn invalid_ranges_fail_before_streaming() {
+    async fn incomplete_ranges_fail_before_streaming() {
         let store = object_store::memory::InMemory::new();
-        let path = Path::from("invalid-range");
+        let path = Path::from("incomplete-range");
         store.put(&path, vec![1; 4].into()).await.unwrap();
-        for range in [2..1, 0..5] {
+        for (range, payload_len) in [(2..1, 4), (0..5, 4), (1..4, 3), (0..3, 3)] {
             let observed = Arc::new(AtomicUsize::new(0));
             let count = observed.clone();
             let mut result = store.get(&path).await.unwrap();
             result.range = range;
             result.payload = GetResultPayload::Stream(
-                stream::iter(vec![Ok(vec![1; 4].into())])
+                stream::iter(vec![Ok(vec![1; payload_len].into())])
                     .inspect(move |_| {
                         count.fetch_add(1, Ordering::SeqCst);
                     })
