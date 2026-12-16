@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit both lockfiles; accept only the reviewed unmaintained findings."""
+"""Audit all Cargo lockfiles; accept only reviewed unmaintained findings."""
 import datetime
 import json
 import os
@@ -24,6 +24,11 @@ EXCEPTIONS = {
         ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
         ('RUSTSEC-2024-0436', 'paste', '1.0.15'),
         ('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.11'),
+    },
+    'probes/p55a/datafusion/Cargo.lock': {
+        ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
+        ('RUSTSEC-2026-0555', 'chrono-tz', '0.10.4'),
+        ('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
     },
 }
 

@@ -54,6 +54,25 @@ class AdvisoryWorkflow(unittest.TestCase):
             report_with_yaml = report()
             report_with_yaml['warnings'] = {'unmaintained': [yaml_warning]}
             audit.validate(report_with_yaml, lockfile, current)
+        datafusion = report()
+        datafusion['warnings'] = {'unmaintained': [
+            warning(),
+            warning('RUSTSEC-2026-0555', 'chrono-tz', '0.10.4'),
+            warning('RUSTSEC-2026-0542', 'humantime', '2.4.0'),
+        ]}
+        audit.validate(datafusion, 'probes/p55a/datafusion/Cargo.lock', current)
+        for item in (warning('RUSTSEC-2026-0555', 'chrono-tz', '0.10.5'),
+                     warning('RUSTSEC-2026-0554', 'chrono-tz', '0.10.4')):
+            changed = report()
+            changed['warnings'] = {'unmaintained': [item]}
+            with self.assertRaises(ValueError):
+                audit.validate(changed, 'probes/p55a/datafusion/Cargo.lock', current)
+        unreviewed_lockfile = report()
+        unreviewed_lockfile['warnings'] = {
+            'unmaintained': [warning('RUSTSEC-2026-0555', 'chrono-tz', '0.10.4')],
+        }
+        with self.assertRaises(ValueError):
+            audit.validate(unreviewed_lockfile, 'Cargo.lock', current)
         for item in (warning('RUSTSEC-2024-0449', 'unsafe-libyaml', '0.2.12'),
                      warning('RUSTSEC-2024-0436', 'unsafe-libyaml', '0.2.11')):
             changed = report()
@@ -121,28 +140,44 @@ class AdvisoryWorkflow(unittest.TestCase):
             finally:
                 os.chdir(original)
 
-    def test_both_scans_run_after_first_failure(self):
+    def test_dependabot_covers_active_cargo_and_g2_npm_roots(self):
+        config = (ROOT / '.github/dependabot.yml').read_text()
+        for ecosystem, directory in (
+            ('cargo', '/'),
+            ('cargo', '/probes/g0-2/slate'),
+            ('cargo', '/probes/p55a/datafusion'),
+            ('npm', '/models/g2'),
+        ):
+            entry = re.compile(
+                rf'package-ecosystem: {ecosystem}\n\s+directory: {re.escape(directory)}\n'
+                rf'\s+schedule:\n\s+interval: weekly'
+            )
+            self.assertRegex(config, entry)
+
+    def test_all_scans_run_after_first_failure(self):
         failed = SimpleNamespace(returncode=1, stdout='failure', stderr='')
         passed = SimpleNamespace(returncode=0, stdout=json.dumps(report()), stderr='')
-        with patch.object(audit.subprocess, 'run', side_effect=[failed, passed]) as run, \
+        with patch.object(audit.subprocess, 'run', side_effect=[failed, passed, passed]) as run, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(audit.main('/verified/cargo-audit'), 1)
-        self.assertEqual(run.call_count, 2)
+        self.assertEqual(run.call_count, 3)
         commands = [call.args[0] for call in run.call_args_list]
         self.assertEqual(commands[0][-1], str(ROOT / 'Cargo.lock'))
         self.assertEqual(commands[1][-1], str(ROOT / 'probes/g0-2/slate/Cargo.lock'))
+        self.assertEqual(commands[2][-1], str(ROOT / 'probes/p55a/datafusion/Cargo.lock'))
         self.assertTrue(all('--no-yanked' in command and '--json' in command and
                             'https://github.com/RustSec/advisory-db' in command for command in commands))
         for call in run.call_args_list:
             self.assertEqual(call.kwargs['cwd'], call.kwargs['env']['CARGO_HOME'])
             self.assertNotEqual(Path(call.kwargs['cwd']), ROOT)
-        self.assertIn('run: python3 scripts/audit-dependencies.py',
-                      (ROOT / '.github/workflows/advisories.yml').read_text())
+        workflow = (ROOT / '.github/workflows/advisories.yml').read_text()
+        self.assertIn('name: Audit all Cargo lockfiles', workflow)
+        self.assertIn('run: python3 scripts/audit-dependencies.py', workflow)
 
     def test_scanner_download_and_digest_must_pass_before_extraction(self):
         workflow = (ROOT / '.github/workflows/advisories.yml').read_text()
         step = workflow.split('      - name: Install pinned advisory scanner\n', 1)[1]
-        step = step.split('      - name: Audit both lockfiles\n', 1)[0]
+        step = step.split('      - name: Audit all Cargo lockfiles\n', 1)[0]
         command = textwrap.dedent(step.split('        run: |\n', 1)[1])
         pin = re.search(r'\b[0-9a-f]{64}\b', command)
         self.assertIsNotNone(pin)
