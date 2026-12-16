@@ -1,18 +1,26 @@
 # G0 donor disposition: initial kernel decision
 
-Status: seeded disposition and test inventory; no code is imported. Future
-port decisions and their dependency reviews remain open. The source is Rockstream v1
+Status: seeded disposition and test inventory. MS-100 uses one narrow
+Apache-2.0 PostgreSQL CDC adaptation; other proposed donor imports remain open.
+The source is Rockstream v1
 commit `d3f973a84f4263bedd6505039d7f469d4708c478`, Apache-2.0. This is the
 pinned revision in the [migration plan](migration.md#donor-assets-and-regression-transfer).
 
 | Entry | Proposed disposition and dependency evidence | Target and remaining evidence |
 | --- | --- | --- |
 | `crates/rockstream-ops/src/factorized.rs` | Do not import for W1-G. Its imports include Arrow, `rockstream_storage::{JoinSide, ShardDb, ShardKeyEncoder, WriteBatch}`, Rockstream IDs/mutations, governor and join helpers; its package manifest also declares other workspace and third-party dependencies. Full transitive closure is not yet resolved. | G0.4 uses a bounded first-order kernel; Runtime/compiler owners, G3b `DONOR-FACTOR-01`: exact insert/retract/update outputs are recorded below. Independent three-way correctness, resource evidence, notices and full closure remain required before any code port. |
+| `crates/rockstream-connectors/src/postgres_cdc.rs` | Adapt only PostgreSQL replication startup/authentication, `IDENTIFY_SYSTEM`, exported-slot snapshot handoff and bounded `pgoutput` framing for the local W1-G profile. Reuses existing locked `bytes`, `postgres-protocol` and `tokio-postgres`; no donor crate or test is copied. | MS-100 `#623`, `crates/rock-cli/src/postgres_source.rs`: all source changes enter through `SourceAdmissionHandle`; Rockstream owns source identity, durable admission, publication, recovery and backpressure. The actual executable test uses PostgreSQL 18.7/Silo, an independent SQL oracle, handoff, restart, identical-payload/new-position, cap and missing-slot controls. This finite local slice does not qualify P3.5, broader donor cases or provider behavior. |
 | `crates/rockstream-ops/src/join.rs` and `zset.rs` | Propose adapting the weighted join/Z-set semantics while replacing the storage-coupled implementation; no code transfer has been accepted. | Semantic-kernel owner, G0.4/G1 `DONOR-JOIN-01` and `DONOR-LAW-01`: the exact weighted join and cancellation expectations are recorded below. Full dependency closure/notices remain open before any code port. |
 | Recursive SQL: [`crates/rockstream-sql/src/lower.rs`](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-sql/src/lower.rs), [`crates/rockstream-ops/src/recursion.rs`](https://github.com/trickle-labs/rockstream/blob/d3f973a84f4263bedd6505039d7f469d4708c478/crates/rockstream-ops/src/recursion.rs) | Keep as prior art and regression source; do not port the implementation. It is Int64/set-oriented, binds accumulated results instead of the current working frontier, drops exact SQL `UNION` mode in lowering, and is coupled to donor persistence/runtime contracts. | P5.5b/e `#279`: adapt selected semantic cases, not evaluator or durable path. See the exact review below; donor tests were not rerun in P5.5a. |
 | Other donor assets in the [migration table](migration.md#donor-assets-and-regression-transfer) | Retain as proposed dispositions, not imported or certified. | Inventory exact inputs and results, dependency closure, notices and owners before accepting a port. |
 
-This register does not claim donor results, historical tests or G0.1 qualification.
+This register does not claim donor results, historical tests or G0.1 qualification. The MS-100 row records one scoped adaptation, not a donor implementation port or complete connector qualification.
+
+## PostgreSQL CDC adaptation (MS-100)
+
+The bounded implementation in `crates/rock-cli/src/postgres_source.rs` adapts the raw replication startup/authentication, system identification, exported logical-slot snapshot, and `pgoutput` framing from the pinned v1 `crates/rockstream-connectors/src/postgres_cdc.rs`. The adaptation uses already locked protocol/client crates. Its fixed W1-G mapping, transaction aggregation, identity/LSN admission, progress checks and backpressure are Rockstream code routed through the existing `SourceAdmissionHandle`; the donor runtime, persistence, tests and test oracle are not copied.
+
+The actual executable test, `silo_postgres_w1g_replays_accepted_transaction_before_feedback`, runs with PostgreSQL 18.7 and Silo. It checks a commit during the imported-snapshot window, exact snapshot/WAL cuts, uncommitted invisibility, accepted-but-unpublished restart replay, a later commit with identical row changes, publication/schema/before-image preflight failures, the four-segment cap and missing-slot recovery failure. Its PostgreSQL queries independently compute the expected W1-G rows. The retained input format has no compaction or reclamation, so this is bounded local evidence; it does not establish sustainable ingestion, complete P3.5, Azure provider behavior or general donor compatibility.
 
 ## Recursive SQL donor disposition (P5.5a)
 
