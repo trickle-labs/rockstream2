@@ -23,6 +23,27 @@ trap 'rm -rf "$work"' EXIT
     python3 "$models/project.py" . > pending.traces
     diff -u "$models/pending.traces" pending.traces
     "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety
+    "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
+    test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
+    test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }
+    test -s divergenceAbsentReadbackNoEffectTest.json || { echo "missing B0 unchanged-root no-effect trace" >&2; exit 1; }
+    test -s unreadableDivergenceReadbackTest.json || { echo "missing B0 unknown divergence readback trace" >&2; exit 1; }
+    test -s pinRetainsAfterParentExpiryTest.json || { echo "missing B0 pin-retention trace" >&2; exit 1; }
+    test -s compactionTest.json || { echo "missing B0 compaction trace" >&2; exit 1; }
+    test -s unobservedCompactionRejectedTest.json || { echo "missing B0 unobserved compaction rejection trace" >&2; exit 1; }
+    test -s retiredCompactionTargetTest.json || { echo "missing B0 retired-target rejection trace" >&2; exit 1; }
+    test -s staleCompactionCandidateTest.json || { echo "missing B0 stale compaction candidate trace" >&2; exit 1; }
+    test -s compactionPreservesReferencesTest.json || { echo "missing B0 compaction reference-preservation trace" >&2; exit 1; }
+    test -s compactionPinRetentionAfterParentExpiryTest.json || { echo "missing B0 post-compaction pin-retention trace" >&2; exit 1; }
+    for control in \
+        missingClosure staleCas unretainedBase resurrection retireReachable pinOnlyRetire \
+        collectUnretired collectCas badDrop duplicateFork duplicateDivergence \
+        divergenceCas divergenceRetiredLocal falseAckDivergence staleCompactionCas \
+        compactionPinOnlyRetire compactionRetiredTarget compactionOutcomeGuard \
+        compactionMissingObservation; do
+        test -s "${control}Test.json" || { echo "missing B0 control: $control" >&2; exit 1; }
+    done
+    "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe
     "$quint" test "$models/join.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s omittedTest.json
     "$quint" verify "$models/join.qnt" --invariant deltaLaw --max-steps 0
