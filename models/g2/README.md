@@ -132,11 +132,12 @@ per fork/divergence/collection/compaction identity, and no retired or deleted
 dependency reachable from a parent, child or pin. One compaction candidate
 replaces the parent's original dependency-set reference with the abstract
 compacted-set token through a root revision check; child and pin references to
-the original set remain unchanged. A stale candidate must be rejected after
-the root advances or the parent expires, and an already retired or deleted
-replacement token is rejected. The token represents a complete set only; it
-does not choose a physical layout, object encoding or runtime compaction
-implementation. The inductive assertion adds finite domains for
+the original set remain unchanged. A candidate must have an explicit
+observation marker before it can be installed. A stale candidate must be
+rejected after the root advances or the parent expires, and an already retired
+or deleted replacement token is rejected. The token represents a complete set
+only; it does not choose a physical layout, object encoding or runtime
+compaction implementation. The inductive assertion adds finite domains for
 sets and state labels. It covers the selected transitions at arbitrary
 mathematical-integer revisions in this one-parent/one-child domain. It assumes
 atomic versioned root writes, stable dependency identities, an exact retained
@@ -151,9 +152,10 @@ divergence readback that remains unknown and blocks retry. A false-success
 control for an unreadable response also reaches a safety counterexample.
 They also cover stale fork and divergence retries, drop while retaining the
 parent, fork versus retirement, pin-only retention after parent expiry,
-successful compaction, rejection of a retired replacement token, stale
-compaction-candidate rejection, child and pin reference preservation across
-compaction, pin-only retention after the parent expires post-compaction,
+successful compaction from an observed candidate, rejection when no candidate
+was observed, rejection of a retired replacement token, stale compaction-
+candidate rejection, child and pin reference preservation across compaction,
+pin-only retention after the parent expires post-compaction,
 retirement versus a stale fork, a stale collection candidate and refresh, and
 eventual cleanup after references are released.
 The [runner](check.sh)
@@ -170,6 +172,7 @@ Each negative control must reach `not(safe)`:
 | `staleCompactionCasTest` | Install a compacted replacement from a candidate captured before parent expiry while skipping the root revision check | A stale candidate restores a parent reference after the parent was released. |
 | `compactionRetiredTargetTest` | Install a compacted replacement whose token was retired while skipping the target availability guard | The parent reaches an already retired dependency. |
 | `compactionOutcomeGuardTest` | Lose the committed outcome while preserving its effect count | The state has outcome 0 and one compaction effect. |
+| `compactionMissingObservationTest` | Install with base-source/revision fields but no observation marker, skipping its guard | A compaction is selected without a recorded candidate observation. |
 | `badDropTest` | Drop the child and clear parent references together | The parent loses its retained base. |
 | `duplicateForkTest`, `duplicateDivergenceTest` | Apply a retry as a second effect | The operation effect count exceeds one. |
 | `divergenceRetiredLocalTest` | Reuse a retired local dependency | The diverged child reaches a retired identity. |

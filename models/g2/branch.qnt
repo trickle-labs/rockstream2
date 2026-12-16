@@ -34,6 +34,7 @@ module branch {
   var gcExpectedAt: int
   var gcSelectedAt: int
   var compactionSource: Set[int]
+  var compactionCandidateValid: bool
   var compactionExpected: int
   var compactionOutcome: int
   var compactionEffects: int
@@ -55,6 +56,7 @@ module branch {
     divergeSelectedAt: divergeSelectedAt, gcDep: gcDep, gcExpected: gcExpected,
     gcOutcome: gcOutcome, gcEffects: gcEffects, gcExpectedAt: gcExpectedAt,
     gcSelectedAt: gcSelectedAt, compactionSource: compactionSource,
+    compactionCandidateValid: compactionCandidateValid,
     compactionExpected: compactionExpected, compactionOutcome: compactionOutcome,
     compactionEffects: compactionEffects, compactionExpectedAt: compactionExpectedAt,
     compactionSelectedAt: compactionSelectedAt
@@ -74,6 +76,7 @@ module branch {
     gcOutcome' = n.gcOutcome, gcEffects' = n.gcEffects,
     gcExpectedAt' = n.gcExpectedAt, gcSelectedAt' = n.gcSelectedAt,
     compactionSource' = n.compactionSource, compactionExpected' = n.compactionExpected,
+    compactionCandidateValid' = n.compactionCandidateValid,
     compactionOutcome' = n.compactionOutcome, compactionEffects' = n.compactionEffects,
     compactionExpectedAt' = n.compactionExpectedAt,
     compactionSelectedAt' = n.compactionSelectedAt,
@@ -96,6 +99,7 @@ module branch {
     gcOutcome' = n.gcOutcome, gcEffects' = n.gcEffects,
     gcExpectedAt' = n.gcExpectedAt, gcSelectedAt' = n.gcSelectedAt,
     compactionSource' = n.compactionSource, compactionExpected' = n.compactionExpected,
+    compactionCandidateValid' = n.compactionCandidateValid,
     compactionOutcome' = n.compactionOutcome, compactionEffects' = n.compactionEffects,
     compactionExpectedAt' = n.compactionExpectedAt,
     compactionSelectedAt' = n.compactionSelectedAt,
@@ -165,8 +169,10 @@ module branch {
       gcSelectedAt == gcExpectedAt + 1 and deleted.contains(gcDep)),
     gcOutcome != 0 or gcEffects == 0,
     gcEffects <= 1,
-    compactionOutcome == 0 or (compactionOutcome == 1 and compactionEffects == 1 and
+    compactionOutcome == 0 or (compactionOutcome == 1 and compactionCandidateValid and
+      compactionEffects == 1 and
       compactionSource == base and compactionSelectedAt == compactionExpectedAt + 1),
+    not(compactionCandidateValid) or compactionExpectedAt == compactionExpected,
     compactionOutcome != 0 or compactionEffects == 0,
     compactionEffects <= 1,
     deleted.subseteq(retired),
@@ -184,7 +190,8 @@ module branch {
     divergeExpectedAt: 0, divergeSelectedAt: 0,
     gcDep: 0, gcExpected: 0, gcOutcome: 0, gcEffects: 0,
     gcExpectedAt: 0, gcSelectedAt: 0,
-    compactionSource: empty, compactionExpected: 0, compactionOutcome: 0,
+    compactionSource: empty, compactionCandidateValid: false,
+    compactionExpected: 0, compactionOutcome: 0,
     compactionEffects: 0, compactionExpectedAt: 0, compactionSelectedAt: 0
   }, "init", "ok")
 
@@ -274,12 +281,15 @@ module branch {
   // Its replacement token is abstract: this action selects no physical storage layout.
   action observeCompaction = all {
     if (compactionOutcome == 1) move(s, "compactionAlreadySelected", "ok")
-    else move({ ...s, compactionSource: parentRefs, compactionExpected: rev,
+    else move({ ...s, compactionSource: parentRefs, compactionCandidateValid: true,
+      compactionExpected: rev,
       compactionExpectedAt: rev, compactionSelectedAt: 0
     }, "observeCompaction", "ok")
   }
-  action compactObserved(skipRootCas, skipTargetGuard) = all {
+  action compactObserved(skipRootCas, skipTargetGuard, skipCandidateGuard) = all {
     if (compactionOutcome == 1) move(s, "compactionRetry", "ok")
+    else if (not(compactionCandidateValid) and not(skipCandidateGuard))
+      move(s, "missingCompactionCandidate", "conflict")
     else if ((compactionExpected != rev or compactionSource != parentRefs or parentReleased) and
         not(skipRootCas)) move(s, "staleCompaction", "stale")
     else if (compactionSource != base) move(s, "invalidCompactionSource", "conflict")
@@ -326,7 +336,8 @@ module branch {
     gcDep.in(Set(0, 1, 2, 3, 4, 5, local, compacted)), gcExpected.in(Int),
     gcOutcome.in(Set(0, 1)), gcEffects.in(Set(0, 1)),
     gcExpectedAt.in(Int), gcSelectedAt.in(Int),
-    compactionSource.in(Set(empty, base, compactBase)), compactionExpected.in(Int),
+    compactionSource.in(Set(empty, base, compactBase)),
+    compactionCandidateValid.in(Set(false, true)), compactionExpected.in(Int),
     compactionOutcome.in(Set(0, 1)), compactionEffects.in(Set(0, 1)),
     compactionExpectedAt.in(Int), compactionSelectedAt.in(Int),
     event.in(Set("init", "readBase", "refreshFork", "forkRetry", "staleFork", "unretainedFork",
@@ -337,7 +348,8 @@ module branch {
       "unpin", "advanceParent", "expireParent", "observeGc", "refreshGc", "protectedRetire",
       "retire", "staleCollect", "unretiredCollect", "collect", "observeCompaction",
       "compactionAlreadySelected", "staleCompaction", "invalidCompactionSource",
-      "retiredCompactionTarget", "compactionRetry", "compact", "loseCompactionOutcome")),
+      "retiredCompactionTarget", "missingCompactionCandidate", "compactionRetry", "compact",
+      "loseCompactionOutcome", "unrecordedCompactionCandidate")),
     reply.in(Set("ok", "conflict", "stale", "lost", "retry", "unknown")), safe
   }
   action step = if (divergenceUnresolved) any {
@@ -353,7 +365,7 @@ module branch {
     observeGc(1), observeGc(2), observeGc(3), observeGc(4), observeGc(5), observeGc(local),
     observeGc(compacted),
     refreshGc, collectObserved(false, false), observeCompaction,
-    compactObserved(false, false)
+    compactObserved(false, false, false)
   }
 
   run forkTest = init.then(captureFork).then(fork(false, false, false, false))
@@ -377,25 +389,30 @@ module branch {
     .then(retire(1, false))
     .expect(parentReleased and parentRefs == empty and pin and not(retired.contains(1)) and
       reply == "conflict" and safe)
-  run compactionTest = init.then(observeCompaction).then(compactObserved(false, false))
+  run compactionTest = init.then(observeCompaction).then(compactObserved(false, false, false))
     .expect(parentRefs == compactBase and compactionOutcome == 1 and
       compactionEffects == 1 and safe)
+  run unobservedCompactionRejectedTest = init.then(unrecordedCompactionCandidate)
+    .then(compactObserved(false, false, false))
+    .expect(parentRefs == base and not(compactionCandidateValid) and
+      compactionOutcome == 0 and compactionEffects == 0 and
+      reply == "conflict" and safe)
   run retiredCompactionTargetTest = init.then(retire(compacted, false))
-    .then(observeCompaction).then(compactObserved(false, false))
+    .then(observeCompaction).then(compactObserved(false, false, false))
     .expect(parentRefs == base and retired.contains(compacted) and
       compactionOutcome == 0 and reply == "conflict" and safe)
   run staleCompactionCandidateTest = init.then(observeCompaction).then(advanceParent)
-    .then(expireParent).then(compactObserved(false, false))
+    .then(expireParent).then(compactObserved(false, false, false))
     .expect(parentReleased and parentRefs == empty and compactionOutcome == 0 and
       reply == "stale" and safe)
   run compactionPreservesReferencesTest = init.then(captureFork)
     .then(fork(false, false, false, false)).then(pinBase)
-    .then(observeCompaction).then(compactObserved(false, false))
+    .then(observeCompaction).then(compactObserved(false, false, false))
     .expect(parentRefs == compactBase and childRefs == base and pinRefs == base and
       pin and safe)
   run compactionPinRetentionAfterParentExpiryTest = init.then(captureFork)
     .then(fork(false, false, false, false)).then(pinBase)
-    .then(observeCompaction).then(compactObserved(false, false)).then(drop)
+    .then(observeCompaction).then(compactObserved(false, false, false)).then(drop)
     .then(advanceParent).then(expireParent).then(retire(1, false))
     .expect(parentReleased and parentRefs == empty and child == 2 and
       pinRefs == base and pin and not(retired.contains(1)) and reply == "conflict" and safe)
@@ -447,6 +464,10 @@ module branch {
   action falseAcknowledgeUnknownDivergence = move(s, event, "ok")
   action loseCompactionOutcome = move({ ...s, compactionOutcome: 0 },
     "loseCompactionOutcome", "unknown")
+  action unrecordedCompactionCandidate = move({ ...s, parentCut: 2,
+    compactionSource: base, compactionCandidateValid: false,
+    compactionExpected: rev, compactionExpectedAt: -1, compactionSelectedAt: 0
+  }, "unrecordedCompactionCandidate", "ok")
   // One-guard mutants: every run must reach a named safety violation.
   run missingClosureTest = init.then(captureFork)
     .then(fork(false, false, false, true))
@@ -462,17 +483,21 @@ module branch {
     .then(retire(1, true)).expect(not(safe) and pin and parentReleased and
       parentRefs == empty and retired.contains(1))
   run staleCompactionCasTest = init.then(observeCompaction).then(advanceParent)
-    .then(expireParent).then(compactObserved(true, false))
+    .then(expireParent).then(compactObserved(true, false, false))
     .expect(not(safe) and parentReleased and parentRefs == compactBase)
   run compactionRetiredTargetTest = init.then(retire(compacted, false))
-    .then(observeCompaction).then(compactObserved(false, true))
+    .then(observeCompaction).then(compactObserved(false, true, false))
     .expect(not(safe) and retired.contains(compacted) and parentRefs == compactBase)
   run compactionOutcomeGuardTest = init.then(observeCompaction)
-    .then(compactObserved(false, false)).then(loseCompactionOutcome)
+    .then(compactObserved(false, false, false)).then(loseCompactionOutcome)
     .expect(not(safe) and compactionOutcome == 0 and compactionEffects == 1)
+  run compactionMissingObservationTest = init.then(unrecordedCompactionCandidate)
+    .then(compactObserved(false, false, true))
+    .expect(not(safe) and not(compactionCandidateValid) and
+      compactionOutcome == 1 and compactionEffects == 1)
   run compactionPinOnlyRetireTest = init.then(captureFork)
     .then(fork(false, false, false, false)).then(pinBase)
-    .then(observeCompaction).then(compactObserved(false, false)).then(drop)
+    .then(observeCompaction).then(compactObserved(false, false, false)).then(drop)
     .then(advanceParent).then(expireParent).then(retire(1, true))
     .expect(not(safe) and parentReleased and parentRefs == empty and pinRefs == base and
       pin and retired.contains(1))
