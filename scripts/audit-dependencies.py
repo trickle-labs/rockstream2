@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from urllib.parse import urlparse
 
 # Owner: repository maintainer (grove). Review before 2026-12-31; see the
 # individual reasons and scope in docs/development/dependency-maintenance.md.
@@ -147,22 +148,30 @@ def validate_npm(report, lock_root, returncode, today):
         raise ValueError('tar advisory set changed; remove or re-review its disposition')
 
     seen = set()
+    reported = []
     for advisory in via:
         if not isinstance(advisory, dict) or advisory.get('name') != 'tar':
             raise ValueError(f'unreviewed npm advisory record: {advisory!r}')
         url = advisory.get('url', '')
-        ghsa = url.rsplit('/', 1)[-1]
+        parsed_url = urlparse(url)
+        ghsa = parsed_url.path.rsplit('/', 1)[-1]
+        if (parsed_url.scheme != 'https' or parsed_url.netloc != 'github.com'
+                or parsed_url.path != f'/advisories/{ghsa}'
+                or parsed_url.params or parsed_url.query or parsed_url.fragment):
+            raise ValueError(f'unreviewed npm advisory URL: {url!r}')
         expected = NPM_TAR_ADVISORIES.get(ghsa)
         identity = (advisory.get('severity'), advisory.get('range'))
-        print(f'{NPM_LOCK}: excepted advisory {ghsa} tar@{NPM_TAR_VERSION} '
-              f'{identity[0]} {identity[1]} expires {NPM_TAR_EXPIRY}', flush=True)
         if expected is None or identity != expected or ghsa in seen:
             raise ValueError(f'unreviewed or changed npm advisory: {ghsa} {identity}')
         seen.add(ghsa)
+        reported.append((ghsa, *identity))
     if seen != set(NPM_TAR_ADVISORIES):
         raise ValueError(f'tar advisory set changed: missing={sorted(set(NPM_TAR_ADVISORIES) - seen)}')
     if returncode != 1:
         raise ValueError(f'npm audit exit status {returncode} did not match the reviewed findings')
+    for ghsa, severity, affected in reported:
+        print(f'{NPM_LOCK}: excepted advisory {ghsa} tar@{NPM_TAR_VERSION} '
+              f'{severity} {affected} expires {NPM_TAR_EXPIRY}', flush=True)
 
 
 def main(scanner):

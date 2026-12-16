@@ -83,13 +83,21 @@ class AdvisoryWorkflow(unittest.TestCase):
             changed_severity = npm_report()
             changed_severity['vulnerabilities']['tar']['via'][0]['severity'] = 'moderate'
             changes.append(('changed severity', changed_severity, 1, datetime.date(2026, 12, 16)))
+            changed_host = npm_report()
+            changed_host['vulnerabilities']['tar']['via'][0]['url'] = (
+                'https://github.com.attacker.example/advisories/GHSA-25mm-r35j-6hgm'
+            )
+            changes.append(('changed URL host', changed_host, 1, datetime.date(2026, 12, 16)))
             changes.extend((
                 ('expired', npm_report(), 1, audit.NPM_TAR_EXPIRY + datetime.timedelta(days=1)),
                 ('status', npm_report(), 0, datetime.date(2026, 12, 16)),
             ))
             for name, report_data, status, today in changes:
-                with self.subTest(name=name), self.assertRaises(ValueError):
+                output = io.StringIO()
+                with self.subTest(name=name), contextlib.redirect_stdout(output), \
+                        self.assertRaises(ValueError):
                     audit.validate_npm(report_data, root, status, today)
+                self.assertNotIn('excepted advisory', output.getvalue())
 
             npm_lock(root, version='8.0.2')
             with self.assertRaisesRegex(ValueError, 'tar exception is obsolete'):
