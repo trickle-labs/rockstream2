@@ -22,6 +22,7 @@ module branch {
   var divergeExpected: int
   var divergeOutcome: int
   var divergeEffects: int
+  var divergenceUnresolved: bool
   var divergeExpectedAt: int
   var divergeSelectedAt: int
   var gcDep: int
@@ -41,7 +42,8 @@ module branch {
     forkExpectedAt: forkExpectedAt, forkSelectedAt: forkSelectedAt,
     forkSelectedRetained: forkSelectedRetained,
     divergeExpected: divergeExpected, divergeOutcome: divergeOutcome,
-    divergeEffects: divergeEffects, divergeExpectedAt: divergeExpectedAt,
+    divergeEffects: divergeEffects, divergenceUnresolved: divergenceUnresolved,
+    divergeExpectedAt: divergeExpectedAt,
     divergeSelectedAt: divergeSelectedAt, gcDep: gcDep, gcExpected: gcExpected,
     gcOutcome: gcOutcome, gcEffects: gcEffects, gcExpectedAt: gcExpectedAt,
     gcSelectedAt: gcSelectedAt
@@ -55,7 +57,8 @@ module branch {
     forkEffects' = n.forkEffects, forkExpectedAt' = n.forkExpectedAt,
     forkSelectedAt' = n.forkSelectedAt, forkSelectedRetained' = n.forkSelectedRetained,
     divergeExpected' = n.divergeExpected, divergeOutcome' = n.divergeOutcome,
-    divergeEffects' = n.divergeEffects, divergeExpectedAt' = n.divergeExpectedAt,
+    divergeEffects' = n.divergeEffects, divergenceUnresolved' = n.divergenceUnresolved,
+    divergeExpectedAt' = n.divergeExpectedAt,
     divergeSelectedAt' = n.divergeSelectedAt, gcDep' = n.gcDep, gcExpected' = n.gcExpected,
     gcOutcome' = n.gcOutcome, gcEffects' = n.gcEffects,
     gcExpectedAt' = n.gcExpectedAt, gcSelectedAt' = n.gcSelectedAt,
@@ -72,7 +75,8 @@ module branch {
     forkEffects' = n.forkEffects, forkExpectedAt' = n.forkExpectedAt,
     forkSelectedAt' = n.forkSelectedAt, forkSelectedRetained' = n.forkSelectedRetained,
     divergeExpected' = n.divergeExpected, divergeOutcome' = n.divergeOutcome,
-    divergeEffects' = n.divergeEffects, divergeExpectedAt' = n.divergeExpectedAt,
+    divergeEffects' = n.divergeEffects, divergenceUnresolved' = n.divergenceUnresolved,
+    divergeExpectedAt' = n.divergeExpectedAt,
     divergeSelectedAt' = n.divergeSelectedAt, gcDep' = n.gcDep, gcExpected' = n.gcExpected,
     gcOutcome' = n.gcOutcome, gcEffects' = n.gcEffects,
     gcExpectedAt' = n.gcExpectedAt, gcSelectedAt' = n.gcSelectedAt,
@@ -125,6 +129,7 @@ module branch {
     divergeOutcome == 0 or (divergeOutcome == 1 and divergeEffects == 1 and
       (child == 2 or diverged) and divergeSelectedAt == divergeExpectedAt + 1),
     divergeEffects <= 1,
+    not(divergenceUnresolved) or reply.in(Set("lost", "unknown")),
     gcOutcome == 0 or (gcOutcome == 1 and gcEffects == 1 and
       gcSelectedAt == gcExpectedAt + 1 and deleted.contains(gcDep)),
     gcOutcome != 0 or gcEffects == 0,
@@ -140,6 +145,7 @@ module branch {
     forkExpected: 0, forkOutcome: 0, forkEffects: 0,
     forkExpectedAt: 0, forkSelectedAt: 0, forkSelectedRetained: false,
     divergeExpected: 0, divergeOutcome: 0, divergeEffects: 0,
+    divergenceUnresolved: false,
     divergeExpectedAt: 0, divergeSelectedAt: 0,
     gcDep: 0, gcExpected: 0, gcOutcome: 0, gcEffects: 0,
     gcExpectedAt: 0, gcSelectedAt: 0
@@ -148,13 +154,13 @@ module branch {
   action captureFork = move({ ...s, forkExpected: rev }, "readBase", "ok")
   action refreshFork = move({ ...s, forkExpected: rev }, "refreshFork", "ok")
   // The root CAS installs the child descriptor and its complete dependency closure together.
-  action fork(lost, skipCas, skipRetention, skipClosure) = all {
+  action fork(lost, skipCas, skipRetention, skipOneDependency) = all {
     if (forkOutcome == 1) move(s, "forkRetry", "ok")
     else if (forkExpected != rev and not(skipCas)) move(s, "staleFork", "stale")
     else if (not(retainedBase) and not(skipRetention)) move(s, "unretainedFork", "conflict")
     else move({ ...s,
       rev: rev + 1, child: 1, childCut: 1, childBaseCut: 1,
-      childRefs: if (skipClosure) empty else base,
+      childRefs: if (skipOneDependency) Set(1, 2, 4, 5) else base,
       forkOutcome: 1, forkEffects: forkEffects + 1,
       forkExpectedAt: forkExpected, forkSelectedAt: rev + 1,
       forkSelectedRetained: retainedBase
@@ -167,24 +173,42 @@ module branch {
   }
   action retryFork = fork(false, false, false, false)
 
-  action captureDivergence = move({ ...s, divergeExpected: rev }, "readChild", "ok")
-  action refreshDivergence = move({ ...s, divergeExpected: rev }, "refreshChild", "ok")
-  action diverge(lost, skipCas, skipLocal) = all {
-    if (divergeOutcome == 1) move(s, "divergeRetry", "ok")
+  action captureDivergence = all {
+    if (divergenceUnresolved) move(s, "blockedUnknownDivergence", "unknown")
+    else move({ ...s, divergeExpected: rev }, "readChild", "ok")
+  }
+  action refreshDivergence = all {
+    if (divergenceUnresolved) move(s, "blockedUnknownDivergence", "unknown")
+    else move({ ...s, divergeExpected: rev }, "refreshChild", "ok")
+  }
+  // `beforeCas` models a lost request that never changed the authoritative root.
+  // `divergenceUnresolved` blocks another attempt until a readable root resolves it.
+  action diverge(lost, beforeCas, skipCas, skipLocal) = all {
+    if (divergenceUnresolved) move(s, "blockedUnknownDivergence", "unknown")
+    else if (divergeOutcome == 1) move(s, "divergeRetry", "ok")
     else if (divergeExpected != rev and not(skipCas)) move(s, "staleDivergence", "stale")
     else if (child != 1 or ((retired.contains(local) or deleted.contains(local)) and not(skipLocal)))
       move(s, "blockedDivergence", "conflict")
+    else if (beforeCas) move({ ...s, divergenceUnresolved: true }, "lostBeforeDivergence", "lost")
     else move({ ...s, rev: rev + 1, childRefs: childRefs.union(Set(local)),
       childCut: 2, diverged: true, divergeOutcome: 1,
-      divergeEffects: divergeEffects + 1,
+      divergeEffects: divergeEffects + 1, divergenceUnresolved: lost,
       divergeExpectedAt: divergeExpected, divergeSelectedAt: rev + 1
     }, "diverge", if (lost) "lost" else "ok")
   }
   action resolveDivergence(readable) = all {
-    if (reply != "lost") move(s, event, reply)
-    else if (readable and divergeOutcome == 1) move(s, "resolveDivergence", "ok")
-    else move(s, "unknownDivergence", "unknown")
+    if (not(divergenceUnresolved)) move(s, event, reply)
+    else if (not(readable)) move({ ...s, divergenceUnresolved: true }, "unknownDivergence", "unknown")
+    else if (divergeOutcome == 1 and diverged and child == 1 and childCut == 2)
+      move({ ...s, divergenceUnresolved: false }, "resolvedDivergenceApplied", "ok")
+    else if (divergeOutcome == 0 and divergeEffects == 0 and not(diverged) and
+      rev == divergeExpected)
+      move({ ...s, divergenceUnresolved: false }, "confirmedDivergenceAbsent", "retry")
+    else move({ ...s, divergenceUnresolved: true }, "unknownDivergence", "unknown")
   }
+  // The one modeled intent has a fixed child, local dependency and expected root.
+  // Reusing it after absence confirmation is the exact retry; after commit it is idempotent.
+  action retryDivergence = diverge(false, false, false, false)
   action drop = all {
     if (child == 1) move({ ...s, rev: rev + 1, child: 2, childCut: 0,
       childRefs: empty, diverged: false
@@ -232,11 +256,12 @@ module branch {
     rev.in(Int), parentCut.in(Set(1, 2)), parentReleased.in(Set(false, true)),
     childCut.in(Set(0, 1, 2)), diverged.in(Set(false, true)), pin.in(Set(false, true)),
     childBaseCut.in(Set(0, 1)),
-    childRefs.in(Set(empty, base, base.union(Set(local)))),
+    childRefs.in(deps.powerset()),
     parentRefs.in(Set(empty, base)), retired.in(deps.powerset()), deleted.in(deps.powerset()),
     forkExpected.in(Int), forkOutcome.in(Set(0, 1)), forkEffects.in(Set(0, 1)),
     forkExpectedAt.in(Int), forkSelectedAt.in(Int), forkSelectedRetained.in(Set(false, true)),
     divergeExpected.in(Int), divergeOutcome.in(Set(0, 1)), divergeEffects.in(Set(0, 1)),
+    divergenceUnresolved.in(Set(false, true)),
     divergeExpectedAt.in(Int), divergeSelectedAt.in(Int),
     gcDep.in(Set(0, 1, 2, 3, 4, 5, local)), gcExpected.in(Int),
     gcOutcome.in(Set(0, 1)), gcEffects.in(Set(0, 1)),
@@ -244,14 +269,17 @@ module branch {
     event.in(Set("init", "readBase", "refreshFork", "forkRetry", "staleFork", "unretainedFork",
       "fork", "resolveFork", "unknownFork", "readChild", "refreshChild",
       "divergeRetry", "staleDivergence", "blockedDivergence", "diverge",
-      "resolveDivergence", "unknownDivergence", "drop", "pin",
+      "lostBeforeDivergence", "resolvedDivergenceApplied", "confirmedDivergenceAbsent",
+      "blockedUnknownDivergence", "unknownDivergence", "drop", "pin",
       "unpin", "advanceParent", "expireParent", "observeGc", "refreshGc", "protectedRetire",
       "retire", "staleCollect", "unretiredCollect", "collect")),
-    reply.in(Set("ok", "conflict", "stale", "lost", "unknown")), safe
+    reply.in(Set("ok", "conflict", "stale", "lost", "retry", "unknown")), safe
   }
-  action step = any {
+  action step = if (divergenceUnresolved) any {
+    resolveDivergence(true), resolveDivergence(false), retryDivergence
+  } else any {
     captureFork, refreshFork, fork(false, false, false, false),
-    resolveFork(true), captureDivergence, refreshDivergence, diverge(false, false, false),
+    resolveFork(true), captureDivergence, refreshDivergence, diverge(false, false, false, false),
     resolveDivergence(true),
     drop, pinBase, unpin, advanceParent, expireParent,
     retire(1, false), retire(2, false), retire(3, false),
@@ -263,10 +291,10 @@ module branch {
   run forkTest = init.then(captureFork).then(fork(false, false, false, false))
     .expect(child == 1 and complete(childRefs) and safe)
   run divergeTest = init.then(captureFork).then(fork(false, false, false, false))
-    .then(captureDivergence).then(diverge(false, false, false))
+    .then(captureDivergence).then(diverge(false, false, false, false))
     .expect(child == 1 and childCut == 2 and childRefs.contains(local) and safe)
   run dropTest = init.then(captureFork).then(fork(false, false, false, false))
-    .then(captureDivergence).then(diverge(false, false, false)).then(drop)
+    .then(captureDivergence).then(diverge(false, false, false, false)).then(drop)
     .expect(child == 2 and childRefs == empty and complete(parentRefs) and safe)
   run ambiguousTest = init.then(captureFork).then(fork(true, false, false, false))
     .then(resolveFork(true)).then(retryFork)
@@ -277,6 +305,10 @@ module branch {
   run forkWinsGcTest = init.then(captureFork).then(fork(false, false, false, false))
     .then(advanceParent).then(expireParent).then(retire(1, false))
     .expect(not(retired.contains(1)) and reply == "conflict" and safe)
+  run pinRetainsAfterParentExpiryTest = init.then(pinBase).then(advanceParent).then(expireParent)
+    .then(retire(1, false))
+    .expect(parentReleased and parentRefs == empty and pin and not(retired.contains(1)) and
+      reply == "conflict" and safe)
   run retireWinsForkTest = init.then(captureFork).then(advanceParent).then(expireParent)
     .then(retire(1, false)).then(retryFork)
     .expect(child == 0 and retired.contains(1) and reply == "stale" and safe)
@@ -292,22 +324,41 @@ module branch {
     .then(observeGc(1)).then(retire(2, false)).then(collectObserved(true, false))
     .expect(not(safe))
   run staleDivergenceRetryTest = init.then(captureFork).then(fork(false, false, false, false))
-    .then(captureDivergence).then(pinBase).then(diverge(false, false, false))
-    .then(refreshDivergence).then(diverge(false, false, false))
+    .then(captureDivergence).then(pinBase).then(diverge(false, false, false, false))
+    .then(refreshDivergence).then(diverge(false, false, false, false))
     .expect(diverged and divergeEffects == 1 and divergeExpectedAt == 2 and safe)
   run ambiguousDivergenceTest = init.then(captureFork).then(fork(false, false, false, false))
-    .then(captureDivergence).then(diverge(true, false, false))
-    .then(resolveDivergence(true)).then(diverge(false, false, false))
+    .then(captureDivergence).then(diverge(true, false, false, false))
+    .then(resolveDivergence(true)).then(retryDivergence)
     .expect(diverged and divergeEffects == 1 and reply == "ok" and safe)
+  run ambiguousDivergenceBeforeCasTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(captureDivergence)
+    .then(diverge(true, true, false, false)).then(resolveDivergence(true))
+    .then(retryDivergence)
+    .expect(diverged and divergeEffects == 1 and divergeExpectedAt == 1 and
+      reply == "ok" and safe)
+  run divergenceAbsentReadbackNoEffectTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(captureDivergence)
+    .then(diverge(true, true, false, false)).then(resolveDivergence(true))
+    .expect(not(diverged) and divergeOutcome == 0 and divergeEffects == 0 and
+      rev == 1 and reply == "retry" and safe)
+  run unreadableDivergenceReadbackTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(captureDivergence)
+    .then(diverge(true, false, false, false)).then(resolveDivergence(false))
+    .then(retryDivergence)
+    .expect(diverged and divergenceUnresolved and divergeEffects == 1 and
+      rev == 2 and reply == "unknown" and safe)
 
   action badDrop = move({ ...s, child: 2, childCut: 0, childRefs: empty,
     parentRefs: empty
   }, "drop", "ok")
   action duplicateForkEffect = move({ ...s, forkEffects: forkEffects + 1 }, "forkRetry", "ok")
   action duplicateDivergenceEffect = move({ ...s, divergeEffects: divergeEffects + 1 }, "divergeRetry", "ok")
+  action falseAcknowledgeUnknownDivergence = move(s, event, "ok")
   // One-guard mutants: every run must reach a named safety violation.
   run missingClosureTest = init.then(captureFork)
-    .then(fork(false, false, false, true)).expect(not(safe))
+    .then(fork(false, false, false, true))
+    .expect(not(safe) and childRefs == Set(1, 2, 4, 5))
   run staleCasTest = init.then(captureFork).then(pinBase)
     .then(fork(false, true, false, false)).expect(not(safe))
   run unretainedBaseTest = init.then(captureFork).then(advanceParent).then(expireParent)
@@ -315,6 +366,9 @@ module branch {
   run resurrectionTest = init.then(captureFork).then(advanceParent).then(expireParent)
     .then(retire(1, false)).then(refreshFork).then(fork(false, false, true, false)).expect(not(safe))
   run retireReachableTest = init.then(retire(1, true)).expect(not(safe))
+  run pinOnlyRetireTest = init.then(pinBase).then(advanceParent).then(expireParent)
+    .then(retire(1, true)).expect(not(safe) and pin and parentReleased and
+      parentRefs == empty and retired.contains(1))
   run collectUnretiredTest = init.then(advanceParent).then(expireParent).then(observeGc(1))
     .then(collectObserved(false, true)).expect(not(safe))
   run badDropTest = init.then(captureFork).then(fork(false, false, false, false))
@@ -322,11 +376,16 @@ module branch {
   run duplicateForkTest = init.then(captureFork).then(fork(false, false, false, false))
     .then(duplicateForkEffect).expect(not(safe))
   run duplicateDivergenceTest = init.then(captureFork).then(fork(false, false, false, false))
-    .then(captureDivergence).then(diverge(false, false, false))
+    .then(captureDivergence).then(diverge(false, false, false, false))
     .then(duplicateDivergenceEffect).expect(not(safe))
+  run falseAckDivergenceTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(captureDivergence)
+    .then(diverge(true, false, false, false)).then(resolveDivergence(false))
+    .then(falseAcknowledgeUnknownDivergence)
+    .expect(not(safe) and divergenceUnresolved and reply == "ok")
   run divergenceCasTest = init.then(captureFork).then(fork(false, false, false, false))
-    .then(captureDivergence).then(pinBase).then(diverge(false, true, false)).expect(not(safe))
+    .then(captureDivergence).then(pinBase).then(diverge(false, false, true, false)).expect(not(safe))
   run divergenceRetiredLocalTest = init.then(retire(local, false)).then(captureFork)
     .then(fork(false, false, false, false)).then(captureDivergence)
-    .then(diverge(false, false, true)).expect(not(safe))
+    .then(diverge(false, false, false, true)).expect(not(safe))
 }

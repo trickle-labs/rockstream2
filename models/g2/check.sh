@@ -25,10 +25,14 @@ trap 'rm -rf "$work"' EXIT
     "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
+    test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }
+    test -s divergenceAbsentReadbackNoEffectTest.json || { echo "missing B0 unchanged-root no-effect trace" >&2; exit 1; }
+    test -s unreadableDivergenceReadbackTest.json || { echo "missing B0 unknown divergence readback trace" >&2; exit 1; }
+    test -s pinRetainsAfterParentExpiryTest.json || { echo "missing B0 pin-retention trace" >&2; exit 1; }
     for control in \
-        missingClosure staleCas unretainedBase resurrection retireReachable \
+        missingClosure staleCas unretainedBase resurrection retireReachable pinOnlyRetire \
         collectUnretired collectCas badDrop duplicateFork duplicateDivergence \
-        divergenceCas divergenceRetiredLocal; do
+        divergenceCas divergenceRetiredLocal falseAckDivergence; do
         test -s "${control}Test.json" || { echo "missing B0 control: $control" >&2; exit 1; }
     done
     "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe
