@@ -111,3 +111,91 @@ exercise these paths with independent bag expectations. Enumeration, NULL
 matching, binding, finite-width overflow and error atomicity remain separate
 obligations. Both checks trust the specification, Quint translation,
 Apalache and its solver.
+
+## MS-201/B0 retained-state feasibility
+
+[branch.qnt](branch.qnt) models one parent at retained cut 1, one child, one
+child delta, one pin and six opaque dependency identities (five inherited,
+one local). Root revisions and expected revisions are mathematical integers;
+branch states and dependency sets are finite. The fork selects the child cut
+and its complete inherited closure in one root transition. A lost response is
+resolved by rereading that root; exact retry is idempotent. Divergence uses a
+fresh root revision and adds one local dependency. Drop removes only child
+references. Parent expiry, pin release, retirement and physical collection
+are separate transitions.
+
+The safety assertion requires complete parent and child references, an exact
+child base cut, one effect per fork/divergence/collection identity, and no
+retired or deleted dependency reachable from a parent, child or pin. The
+inductive assertion adds finite domains for sets and state labels. It covers
+the selected transitions at arbitrary mathematical-integer revisions in this
+one-parent/one-child domain. It assumes atomic versioned root writes, stable
+dependency identities, an exact retained cut and immutable base contents.
+It does not model a storage layout or establish a refinement to runtime code.
+
+Positive Quint traces cover fork and divergence, a lost fork response and
+readback, stale fork and divergence retries, drop while retaining the parent,
+fork versus retirement, retirement versus a stale fork, a stale collection
+candidate and refresh, and eventual cleanup after references are released.
+The [runner](check.sh) requires a generated ITF for each negative control.
+Each control must reach `not(safe)`:
+
+| Control | Removed protection | Counterexample state |
+| --- | --- | --- |
+| `missingClosureTest` | Install the child without its inherited closure | Active child has an incomplete base. |
+| `staleCasTest`, `divergenceCasTest` | Skip the root revision check | Fork or divergence is selected at the wrong revision. |
+| `unretainedBaseTest`, `resurrectionTest` | Allow a fork after its base is unretained or retired | Child makes an unprotected base reachable. |
+| `retireReachableTest` | Retire a dependency while a parent reference or pin remains | A reachable dependency enters retirement. |
+| `collectUnretiredTest`, `collectCasTest` | Collect without retirement or with a stale candidate | An unretired object is deleted or collection uses an obsolete root revision. |
+| `badDropTest` | Drop the child and clear parent references together | The parent loses its retained base. |
+| `duplicateForkTest`, `duplicateDivergenceTest` | Apply a retry as a second effect | The operation effect count exceeds one. |
+| `divergenceRetiredLocalTest` | Reuse a retired local dependency | The diverged child reaches a retired identity. |
+
+Retirement checks the full current reference set in its root transition.
+Collection requires the retirement marker and the candidate's current root
+revision. A separate collection-time reachability check is implied by those
+invariants in this model, so it is not counted as an independent guard.
+
+### W15 row-image and probe trace
+
+At cut 1 use the W15 optional state-sufficiency pair on the frozen W1-G
+relations. Both histories start with customer 1 in North, customer 2 in South
+and order 103 for customer 2 worth 700 cents. History A has order 101 for
+customer 1 at 1000 cents and order 102 at 2000 cents; history B swaps those
+two order amounts. Both batch evaluations return North `(2, 3000)` and South
+`(1, 700)`. They also agree on customer 1's order count and sum.
+
+The next transaction changes customer 1 from North to West and deletes order
+101 by its primary key. The deleted preimage is 1000 cents in A and 2000 cents
+in B, so the surviving order 102 contributes different amounts:
+
+| Result after the update | History A | History B |
+| --- | ---: | ---: |
+| North | absent | absent |
+| South | `(1, 700)` | `(1, 700)` |
+| West | `(1, 2000)` | `(1, 1000)` |
+
+I called the existing independent [`w1g-oracle::evaluate`](../../crates/w1g-oracle/src/lib.rs)
+batch function with these two cut-1 snapshots, then with each updated
+snapshot; it produced the rows above. The comparison is an oracle check for
+this single W1-G update, not a proof of branch isolation or an
+incremental-runtime result.
+
+The smallest **logical** base needed for these probes is the retained cut and
+its plan/schema identity; customer 1's keyed row image and old region; the
+order primary-key images for 101 and 102; a customer-keyed order lookup for
+customer 1; and the regional count/sum accumulators for North, South and the
+new West group. The update probes customer 1 by ID, its orders by customer ID,
+and order 101 by primary key. It retracts both old North order contributions,
+deletes order 101, and adds the surviving order 102 to West. A regional total
+alone cannot answer that update. The six model dependency IDs stand for an
+opaque complete closure; they are not a selected physical partitioning of
+these structures.
+
+This W15 trace consumes an already selected logical cut. It does not depend on
+MS-100's source-position identity encoding; source admission must still select
+the exact cut before these row probes. The current four 64 KiB source-segment
+limit remains fail-closed and has no reclamation or checkpoint path. The
+existing [cold W1-G continuation](../../crates/rock-runtime/tests/w1g/continuations.rs)
+remains a full-replay control; this B0 work does not establish zero replay,
+zero copy, a runtime branch, a physical layout or broader recovery bounds.

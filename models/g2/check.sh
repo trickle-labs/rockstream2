@@ -23,6 +23,14 @@ trap 'rm -rf "$work"' EXIT
     python3 "$models/project.py" . > pending.traces
     diff -u "$models/pending.traces" pending.traces
     "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety
+    "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
+    for control in \
+        missingClosure staleCas unretainedBase resurrection retireReachable \
+        collectUnretired collectCas badDrop duplicateFork duplicateDivergence \
+        divergenceCas divergenceRetiredLocal; do
+        test -s "${control}Test.json" || { echo "missing B0 control: $control" >&2; exit 1; }
+    done
+    "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe
     "$quint" test "$models/join.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s omittedTest.json
     "$quint" verify "$models/join.qnt" --invariant deltaLaw --max-steps 0
