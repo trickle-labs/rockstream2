@@ -7782,7 +7782,8 @@ mod codec_tests {
         let store = object_store::memory::InMemory::new();
         let path = Path::from("incomplete-range");
         store.put(&path, vec![1; 4].into()).await.unwrap();
-        for (range, payload_len) in [(2..1, 4), (0..5, 4), (1..4, 3), (0..3, 3)] {
+        let reversed = std::ops::Range { start: 2, end: 1 };
+        for (range, payload_len) in [(reversed, 4), (0..5, 4), (1..4, 3), (0..3, 3)] {
             let observed = Arc::new(AtomicUsize::new(0));
             let count = observed.clone();
             let mut result = store.get(&path).await.unwrap();
