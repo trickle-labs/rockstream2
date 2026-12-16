@@ -122,6 +122,12 @@ class AdvisoryWorkflow(unittest.TestCase):
             project.mkdir()
             (project / '.cargo').mkdir()
             (project / '.cargo/audit.toml').write_text('[database]\nfetch = false\nstale = true\n')
+            for lockfile in audit.EXCEPTIONS:
+                path = project / lockfile
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text('version = 4\n')
+            subprocess.run(['git', 'init', '--quiet'], cwd=project, check=True)
+            subprocess.run(['git', 'add', *audit.EXCEPTIONS], cwd=project, check=True)
             user_cargo = Path(directory) / 'user-cargo'
             user_cargo.mkdir()
             (user_cargo / 'audit.toml').write_text('[database]\nfetch = false\nstale = true\n')
@@ -140,6 +146,21 @@ class AdvisoryWorkflow(unittest.TestCase):
             finally:
                 os.chdir(original)
 
+    def test_tracked_cargo_lock_roots_match_audit_scope(self):
+        def git_index(paths):
+            return SimpleNamespace(
+                returncode=0,
+                stdout=b'\0'.join(os.fsencode(path) for path in paths) + b'\0',
+            )
+
+        roots = sorted(audit.EXCEPTIONS)
+        with patch.object(audit.subprocess, 'run', return_value=git_index(roots)):
+            audit.validate_tracked_lockfiles(ROOT)
+        with patch.object(audit.subprocess, 'run', return_value=git_index(
+                [*roots, 'probes/future/Cargo.lock'])):
+            with self.assertRaisesRegex(ValueError, 'unscanned=.*probes/future/Cargo.lock'):
+                audit.validate_tracked_lockfiles(ROOT)
+
     def test_dependabot_covers_active_cargo_and_g2_npm_roots(self):
         config = (ROOT / '.github/dependabot.yml').read_text()
         for ecosystem, directory in (
@@ -157,17 +178,21 @@ class AdvisoryWorkflow(unittest.TestCase):
     def test_all_scans_run_after_first_failure(self):
         failed = SimpleNamespace(returncode=1, stdout='failure', stderr='')
         passed = SimpleNamespace(returncode=0, stdout=json.dumps(report()), stderr='')
-        with patch.object(audit.subprocess, 'run', side_effect=[failed, passed, passed]) as run, \
+        tracked = SimpleNamespace(
+            returncode=0,
+            stdout=b'\0'.join(os.fsencode(path) for path in audit.EXCEPTIONS) + b'\0',
+        )
+        with patch.object(audit.subprocess, 'run', side_effect=[tracked, failed, passed, passed]) as run, \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(audit.main('/verified/cargo-audit'), 1)
-        self.assertEqual(run.call_count, 3)
-        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(run.call_count, 4)
+        commands = [call.args[0] for call in run.call_args_list[1:]]
         self.assertEqual(commands[0][-1], str(ROOT / 'Cargo.lock'))
         self.assertEqual(commands[1][-1], str(ROOT / 'probes/g0-2/slate/Cargo.lock'))
         self.assertEqual(commands[2][-1], str(ROOT / 'probes/p55a/datafusion/Cargo.lock'))
         self.assertTrue(all('--no-yanked' in command and '--json' in command and
                             'https://github.com/RustSec/advisory-db' in command for command in commands))
-        for call in run.call_args_list:
+        for call in run.call_args_list[1:]:
             self.assertEqual(call.kwargs['cwd'], call.kwargs['env']['CARGO_HOME'])
             self.assertNotEqual(Path(call.kwargs['cwd']), ROOT)
         workflow = (ROOT / '.github/workflows/advisories.yml').read_text()

@@ -66,9 +66,32 @@ def validate(report, lockfile, today):
             print(f'{lockfile}: scoped unmaintained disposition {identity}, expires {EXPIRY}', flush=True)
 
 
+def validate_tracked_lockfiles(root):
+    result = subprocess.run(
+        ['git', 'ls-files', '-z'], cwd=root, capture_output=True, check=False,
+    )
+    if result.returncode:
+        raise ValueError(f'git ls-files exited {result.returncode}')
+    tracked = {
+        os.fsdecode(path) for path in result.stdout.split(b'\0')
+        if path and Path(os.fsdecode(path)).name == 'Cargo.lock'
+    }
+    audited = set(EXCEPTIONS)
+    if tracked != audited:
+        unscanned = sorted(tracked - audited)
+        stale = sorted(audited - tracked)
+        raise ValueError(f'tracked Cargo.lock roots differ from audit roots; '
+                         f'unscanned={unscanned}, no-longer-tracked={stale}')
+
+
 def main(scanner):
     failed = False
     root = Path.cwd()
+    try:
+        validate_tracked_lockfiles(root)
+    except (OSError, ValueError) as error:
+        print(f'Cargo.lock root check failed: {error}', file=sys.stderr)
+        return 1
     # cargo-audit loads configuration from cwd or CARGO_HOME; use neither
     # project nor user configuration and start with an empty database directory.
     with tempfile.TemporaryDirectory(prefix='rockstream-audit-') as directory:
