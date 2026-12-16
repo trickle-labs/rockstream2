@@ -170,6 +170,11 @@ impl SourceAdmissionHandle {
         schemas: Vec<RelationSchema>,
         changes: Vec<PkChange>,
     ) -> Result<AcceptResult, ServerError> {
+        if source_transaction.source == self.write_client_id {
+            return Err(ServerError::InvalidConfig(
+                "source identity must differ from the pgwire write client",
+            ));
+        }
         let permit = self.reserve_operation()?;
         let (response, receiver) = oneshot::channel();
         self.operation_tx
@@ -4649,6 +4654,20 @@ mod tests {
             assert!(matches!(
                 source
                     .register_generation(ClientId(44), ClientGeneration(1))
+                    .await,
+                Err(ServerError::InvalidConfig(_))
+            ));
+            assert!(matches!(
+                source
+                    .accept_transaction(
+                        SourceTransactionIdentity {
+                            source: ClientId(44),
+                            incarnation: ClientGeneration(1),
+                            commit_position: rock_meta::SourcePosition(50),
+                        },
+                        schemas.to_vec(),
+                        Vec::new(),
+                    )
                     .await,
                 Err(ServerError::InvalidConfig(_))
             ));
