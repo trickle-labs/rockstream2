@@ -111,3 +111,144 @@ exercise these paths with independent bag expectations. Enumeration, NULL
 matching, binding, finite-width overflow and error atomicity remain separate
 obligations. Both checks trust the specification, Quint translation,
 Apalache and its solver.
+
+## MS-201/B0 retained-state feasibility
+
+[branch.qnt](branch.qnt) models one parent at retained cut 1, one child, one
+child delta, one pin and seven opaque dependency identities: five inherited
+dependencies, one local dependency and one token for a compacted replacement
+set. Root revisions and expected revisions are mathematical integers; branch
+states and dependency sets are finite. The fork selects the child cut and its
+complete inherited closure in one root transition. `childRefs` ranges over the
+finite powerset of the dependency domain; the negative closure control omits
+exactly one member of the original inherited set. Divergence uses a fresh root
+revision and adds one local dependency. Drop removes only child references.
+Parent expiry, pin release, retirement, compaction and physical collection
+are separate transitions.
+
+The safety assertion requires complete parent and child references (either the
+original set or the compacted-set token), an exact child base cut, one effect
+per fork/divergence/collection/compaction identity, and no retired or deleted
+dependency reachable from a parent, child or pin. One compaction candidate
+replaces the parent's original dependency-set reference with the abstract
+compacted-set token through a root revision check; child and pin references to
+the original set remain unchanged. A candidate must have an explicit
+observation marker before it can be installed. A stale candidate must be
+rejected after the root advances or the parent expires, and an already retired
+or deleted replacement token is rejected. The token represents a complete set
+only; it does not choose a physical layout, object encoding or runtime
+compaction implementation. The inductive assertion adds finite domains for
+sets and state labels. It covers the selected transitions at arbitrary
+mathematical-integer revisions in this one-parent/one-child domain. It assumes
+atomic versioned root writes, stable dependency identities, an exact retained
+cut and immutable base contents. It does not establish a refinement to runtime
+code.
+
+Positive Quint traces cover fork and divergence, lost fork and divergence
+responses resolved by root readback, exact idempotent retries, a divergence
+response lost before CAS followed by unchanged-root readback and exact retry,
+with a no-effect assertion on the readback itself, and an unreadable
+divergence readback that remains unknown and blocks retry. A false-success
+control for an unreadable response also reaches a safety counterexample.
+They also cover stale fork and divergence retries, drop while retaining the
+parent, fork versus retirement, pin-only retention after parent expiry,
+successful compaction from an observed candidate, rejection when no candidate
+was observed, rejection of a retired replacement token, stale compaction-
+candidate rejection, child and pin reference preservation across compaction,
+pin-only retention after the parent expires post-compaction,
+retirement versus a stale fork, a stale collection candidate and refresh, and
+eventual cleanup after references are released.
+The [runner](check.sh)
+requires generated ambiguity traces and an ITF for each negative control.
+Each negative control must reach `not(safe)`:
+
+| Control | Removed protection | Counterexample state |
+| --- | --- | --- |
+| `missingClosureTest` | Install the child without one inherited dependency | Active child is missing exactly dependency 3. |
+| `staleCasTest`, `divergenceCasTest` | Skip the root revision check | Fork or divergence is selected at the wrong revision. |
+| `unretainedBaseTest`, `resurrectionTest` | Allow a fork after its base is unretained or retired | Child makes an unprotected base reachable. |
+| `retireReachableTest`, `pinOnlyRetireTest`, `compactionPinOnlyRetireTest` | Retire a dependency while a parent reference remains, or while a pin alone protects it after parent expiry (including after compaction) | A reachable dependency enters retirement. |
+| `collectUnretiredTest`, `collectCasTest` | Collect without retirement or with a stale candidate | An unretired object is deleted or collection uses an obsolete root revision. |
+| `staleCompactionCasTest` | Install a compacted replacement from a candidate captured before parent expiry while skipping the root revision check | A stale candidate restores a parent reference after the parent was released. |
+| `compactionRetiredTargetTest` | Install a compacted replacement whose token was retired while skipping the target availability guard | The parent reaches an already retired dependency. |
+| `compactionOutcomeGuardTest` | Lose the committed outcome while preserving its effect count | The state has outcome 0 and one compaction effect. |
+| `compactionMissingObservationTest` | Install with base-source/revision fields but no observation marker, skipping its guard | A compaction is selected without a recorded candidate observation. |
+| `badDropTest` | Drop the child and clear parent references together | The parent loses its retained base. |
+| `duplicateForkTest`, `duplicateDivergenceTest` | Apply a retry as a second effect | The operation effect count exceeds one. |
+| `divergenceRetiredLocalTest` | Reuse a retired local dependency | The diverged child reaches a retired identity. |
+| `falseAckDivergenceTest` | Acknowledge success after an unreadable divergence readback | An unresolved outcome is reported as success. |
+
+Retirement checks the full current reference set in its root transition.
+Collection requires the retirement marker and the candidate's current root
+revision. A separate collection-time reachability check is implied by those
+invariants in this model, so it is not counted as an independent guard.
+
+### W15 row-image and probe trace
+
+At cut 1 use the W15 optional state-sufficiency pair on the frozen W1-G
+relations. Both histories start with customer 1 in North, customer 2 in South
+and order 103 for customer 2 worth 700 cents. In history A, customer 1 owns
+order 101 for 1000 cents and order 102 for 2000 cents. History B swaps the
+amounts on orders 101 and 102. Both histories return North `(2, 3000)` and
+South `(1, 700)`; each customer's order count and sum also match.
+
+The next transaction moves customer 1 from North to South and deletes order
+101 by its primary key. The deleted preimage is 1000 cents in A and 2000 cents
+in B, leaving order 102 at 2000 cents in A and 1000 cents in B. W15 expects:
+
+| Result after the update | History A | History B |
+| --- | ---: | ---: |
+| North | absent | absent |
+| South | `(2, 2700)` | `(2, 1700)` |
+
+These are the expected outputs in the existing W15 independent-oracle case.
+The Quint branch model does not execute the oracle or runtime update. The
+coordinated [PR #634](https://github.com/trickle-labs/rockstream2/pull/634)
+has merged the cold W1-G first-update regression for this W15 pair. Its
+focused runtime test passed on that PR revision; it opens the runtime over an
+in-memory object store, replays two source transactions within the existing
+four-segment limit, and checks the first update against the existing oracle.
+It exercises the current full-replay recovery path, not this abstract branch
+model. This B0 branch is based on `6a28b1d`, before #634, so the runtime result
+is coordinated evidence rather than an exact-base check for this branch.
+
+The smallest **logical** dependency set for the update is the retained cut and
+its plan/schema identity; customer 1's preimage and old region; order
+preimages keyed by order ID, including 101 and 102; a customer-keyed order
+lookup for customer 1; and the regional count/sum rows for North and South.
+The required logical probes are customer 1 by primary key, customer 1's orders
+by customer key, order 101 by primary key, then the North and South aggregate
+rows. The update retracts both old North order contributions, removes order
+101, and adds surviving order 102 under South. A regional total alone cannot
+distinguish these histories. The five inherited model IDs stand for an opaque
+complete closure; the local and compacted-set token are separate identities.
+They do not select physical files, partitions or a storage base.
+
+### Current selected-layout cold path
+
+ADR 0004 selects pure SlateDB arrangement history for the bounded G2 layout.
+In the current runtime, `open_views` validates the plans and creates fresh
+`JoinCountEngine` instances. `DurableAdmission::open_with_replay_and_groups`
+returns the accepted inputs, and `open_fenced_db` opens each group's SlateDB.
+After runtime construction, `recover_group` starts from the genesis cut and
+applies accepted inputs in source-position order. It verifies each published
+SlateDB result record against the rebuilt engine output; the records do not
+deserialize primary-key images or operator arrangements. The path is
+implemented in [`open_views` and `recover_group`](../../crates/rock-runtime/src/lib.rs),
+[`apply_input`](../../crates/rock-runtime/src/lib.rs), the
+[`JoinCountEngine`](../../crates/rock-engine/src/join_count.rs) and its
+[`join.rs` arrangement probes](../../crates/rock-engine/src/join.rs).
+
+For this W15 case, source-position identity selects the admitted retained cut
+and ordered input replay; it does not determine which row images or join
+probes make the update correct. The first update after recovery runs against
+in-memory arrangements reconstructed by replay. The logical probes above do
+not show that durable key-addressable branch state exists or that these probes
+are observed on a cold runtime path. The current segment window is four 64 KiB
+segments, has no reclamation/checkpoint path, and fails closed at the cap. The
+existing [cold W1-G continuation](../../crates/rock-runtime/tests/w1g/continuations.rs)
+is a full-replay control. The [#634 W15 first-update regression](https://github.com/trickle-labs/rockstream2/pull/634)
+now supplies the coordinated cold runtime/oracle trace. B0 remains incomplete
+pending exact-base Formal CI and independent review; it establishes no runtime
+branch, physical base, zero-replay or zero-copy guarantee, or broader recovery
+bound.
