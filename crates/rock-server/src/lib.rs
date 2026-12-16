@@ -2029,6 +2029,7 @@ impl QueryHandler<'_> {
                 .iter()
                 .map(|table| table.schema.clone())
                 .collect(),
+            source_transaction: None,
             changes,
         };
         let permit = self
@@ -3812,6 +3813,7 @@ mod tests {
             },
             fence: fence(1),
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes: vec![
                 PkChange::new(
                     PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(1)])),
@@ -3947,6 +3949,7 @@ mod tests {
             },
             fence: fence(1),
             schemas: schemas.to_vec(),
+            source_transaction: None,
             changes: vec![
                 PkChange::new(
                     PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(1)])),
@@ -4057,6 +4060,7 @@ mod tests {
                 },
                 fence: runtime.fence(),
                 schemas: schemas.to_vec(),
+                source_transaction: None,
                 changes: vec![PkChange::new(
                     PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)])),
                     None,
@@ -5453,6 +5457,7 @@ mod tests {
                 },
                 fence: current_fence,
                 schemas: schemas.to_vec(),
+                source_transaction: None,
                 changes: vec![PkChange::new(
                     PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)])),
                     Some(row(
