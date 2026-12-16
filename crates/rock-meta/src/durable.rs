@@ -4335,56 +4335,59 @@ async fn collect_bounded(
     limit: usize,
     oversized: DurableError,
 ) -> Result<Bytes, DurableError> {
-    let range_size = result
-        .range
-        .end
-        .checked_sub(result.range.start)
-        .and_then(|size| usize::try_from(size).ok());
+    if result.range.start != 0 || result.range.end != result.meta.size {
+        return Err(DurableError::Corrupt);
+    }
+    let expected_len = match usize::try_from(result.range.end - result.range.start) {
+        Ok(size) => size,
+        Err(_) => return Err(oversized),
+    };
+    if expected_len > limit {
+        return Err(oversized);
+    }
     #[cfg(not(target_arch = "wasm32"))]
     if matches!(&result.payload, GetResultPayload::File(..)) {
-        if range_size.is_none_or(|size| size > limit) {
-            return Err(oversized);
+        let bytes = result.bytes().await.map_err(DurableError::Storage)?;
+        if bytes.len() != expected_len {
+            return Err(DurableError::Corrupt);
         }
-        return result.bytes().await.map_err(DurableError::Storage);
+        return Ok(bytes);
     }
-    let size_hint = range_size.unwrap_or(limit).min(limit);
     let mut stream = result.into_stream();
     let Some(first) = stream.next().await else {
-        return Ok(Bytes::new());
+        return if expected_len == 0 {
+            Ok(Bytes::new())
+        } else {
+            Err(DurableError::Corrupt)
+        };
     };
     let first = first.map_err(DurableError::Storage)?;
-    if first.len() > limit {
-        return Err(oversized);
+    if first.len() > expected_len {
+        return Err(DurableError::Corrupt);
     }
     let Some(second) = stream.next().await else {
-        return Ok(first);
+        return if first.len() == expected_len {
+            Ok(first)
+        } else {
+            Err(DurableError::Corrupt)
+        };
     };
     let second = second.map_err(DurableError::Storage)?;
-    if limit == 0 {
-        return Err(DurableError::ResourceLimit);
-    }
     let Some(initial) = first.len().checked_add(second.len()) else {
-        return Err(oversized);
+        return Err(DurableError::Corrupt);
     };
-    if initial > limit {
-        return Err(oversized);
+    if initial > expected_len {
+        return Err(DurableError::Corrupt);
     }
     let mut bytes = Vec::new();
     bytes
-        .try_reserve_exact(size_hint)
+        .try_reserve_exact(expected_len)
         .map_err(|_| DurableError::ResourceLimit)?;
     if bytes.capacity() > limit {
         return Err(DurableError::ResourceLimit);
     }
-    for chunk in [&first, &second] {
-        let Some(next) = bytes.len().checked_add(chunk.len()) else {
-            return Err(oversized);
-        };
-        if next > bytes.capacity() {
-            reserve_read_bytes(&mut bytes, next, limit)?;
-        }
-        bytes.extend_from_slice(chunk);
-    }
+    bytes.extend_from_slice(&first);
+    bytes.extend_from_slice(&second);
     drop(first);
     drop(second);
     let mut chunks = 2usize;
@@ -4396,37 +4399,20 @@ async fn collect_bounded(
             return Err(DurableError::ResourceLimit);
         }
         let Some(next) = bytes.len().checked_add(chunk.len()) else {
-            return Err(oversized);
+            return Err(DurableError::Corrupt);
         };
-        if next > limit {
-            return Err(oversized);
-        }
-        if next > bytes.capacity() {
-            reserve_read_bytes(&mut bytes, next, limit)?;
+        if next > expected_len {
+            return Err(DurableError::Corrupt);
         }
         bytes.extend_from_slice(&chunk);
         if chunks.is_multiple_of(64) {
             tokio::task::yield_now().await;
         }
     }
-    Ok(bytes.into())
-}
-
-fn reserve_read_bytes(bytes: &mut Vec<u8>, next: usize, limit: usize) -> Result<(), DurableError> {
-    // shortcut: matches pinned Vec<u8> growth, recheck allocation controls on toolchain upgrade.
-    let target = bytes
-        .capacity()
-        .saturating_mul(2)
-        .max(next)
-        .max(8)
-        .min(limit);
-    bytes
-        .try_reserve_exact(target - bytes.len())
-        .map_err(|_| DurableError::ResourceLimit)?;
-    if bytes.capacity() > limit {
-        return Err(DurableError::ResourceLimit);
+    if bytes.len() != expected_len {
+        return Err(DurableError::Corrupt);
     }
-    Ok(())
+    Ok(bytes.into())
 }
 
 enum CommitError {
@@ -7370,7 +7356,10 @@ mod codec_tests {
     #[derive(Debug)]
     struct LyingStore {
         inner: object_store::memory::InMemory,
-        emitted: usize,
+        emitted: Option<usize>,
+        replacement: Option<(Path, Bytes)>,
+        range_end: Option<u64>,
+        writes: Arc<AtomicUsize>,
     }
     impl std::fmt::Display for LyingStore {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -7385,6 +7374,7 @@ mod codec_tests {
             payload: object_store::PutPayload,
             opts: object_store::PutOptions,
         ) -> object_store::Result<object_store::PutResult> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
             self.inner.put_opts(path, payload, opts).await
         }
         async fn put_multipart_opts(
@@ -7400,9 +7390,19 @@ mod codec_tests {
             opts: object_store::GetOptions,
         ) -> object_store::Result<GetResult> {
             let mut result = self.inner.get_opts(path, opts).await?;
-            result.payload = GetResultPayload::Stream(
-                stream::iter(vec![Ok(vec![1; self.emitted].into())]).boxed(),
-            );
+            if let Some((replacement_path, bytes)) = &self.replacement {
+                if path == replacement_path {
+                    result.payload =
+                        GetResultPayload::Stream(stream::iter(vec![Ok(bytes.clone())]).boxed());
+                    if let Some(end) = self.range_end {
+                        result.range = 0..end;
+                    }
+                }
+            } else if let Some(emitted) = self.emitted {
+                result.payload = GetResultPayload::Stream(
+                    stream::iter(vec![Ok(vec![1; emitted].into())]).boxed(),
+                );
+            }
             Ok(result)
         }
         fn delete_stream(
@@ -7435,21 +7435,113 @@ mod codec_tests {
     }
 
     #[tokio::test]
-    async fn lying_object_size_is_bounded_at_root_and_segment() {
+    async fn stale_root_with_current_token_is_rejected_before_any_write() {
+        let inner = object_store::memory::InMemory::new();
+        let root_path = Path::from("stale-root-current-token");
+        let store: Arc<dyn ObjectStore> = Arc::new(inner.clone());
+        let initial_fence = Fence {
+            owner_generation: 1,
+            catalog_revision: 1,
+            authorization_revision: 1,
+        };
+        let (mut state, _) = DurableAdmission::open_with_replay(
+            store,
+            root_path.clone(),
+            scope(),
+            initial_fence,
+            durable_limits(),
+            None,
+        )
+        .await
+        .unwrap();
+
+        let mut stale = None;
+        for catalog_revision in 2..=10 {
+            state
+                .advance_fence(Fence {
+                    owner_generation: 1,
+                    catalog_revision,
+                    authorization_revision: 1,
+                })
+                .await
+                .unwrap();
+            if catalog_revision == 10 {
+                stale = Some(inner.get(&root_path).await.unwrap().bytes().await.unwrap());
+            }
+        }
+        let stale = stale.unwrap();
+        assert_eq!(
+            decode_root(&stale, root_limit(durable_limits()))
+                .unwrap()
+                .revision,
+            9
+        );
+        state
+            .advance_fence(Fence {
+                owner_generation: 1,
+                catalog_revision: 11,
+                authorization_revision: 1,
+            })
+            .await
+            .unwrap();
+        let current = inner.get(&root_path).await.unwrap().bytes().await.unwrap();
+        assert_eq!(
+            decode_root(&current, root_limit(durable_limits()))
+                .unwrap()
+                .revision,
+            10
+        );
+        assert_eq!(current.len(), stale.len() + 1);
+
+        for range_end in [None, Some(stale.len() as u64)] {
+            let writes = Arc::new(AtomicUsize::new(0));
+            let store: Arc<dyn ObjectStore> = Arc::new(LyingStore {
+                inner: inner.clone(),
+                emitted: None,
+                replacement: Some((root_path.clone(), stale.clone())),
+                range_end,
+                writes: writes.clone(),
+            });
+            let result = DurableAdmission::open(
+                store,
+                root_path.clone(),
+                scope(),
+                Fence {
+                    owner_generation: 2,
+                    catalog_revision: 11,
+                    authorization_revision: 1,
+                },
+                durable_limits(),
+            )
+            .await;
+            assert!(matches!(result, Err(DurableError::Corrupt)));
+            assert_eq!(writes.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                inner.get(&root_path).await.unwrap().bytes().await.unwrap(),
+                current
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn lying_object_stream_length_is_rejected_at_root_and_segment() {
         let path = Path::from("bounded-fake");
         let fake = LyingStore {
             inner: object_store::memory::InMemory::new(),
-            emitted: 4097,
+            emitted: Some(4097),
+            replacement: None,
+            range_end: None,
+            writes: Arc::new(AtomicUsize::new(0)),
         };
         fake.inner.put(&path, vec![1].into()).await.unwrap();
         let store: Arc<dyn ObjectStore> = Arc::new(fake);
         assert!(matches!(
             DurableAdmission::load_manifest_only(&store, &path, scope(), durable_limits()).await,
-            Err(DurableError::ResourceLimit)
+            Err(DurableError::Corrupt)
         ));
         assert!(matches!(
             DurableAdmission::load(&store, &path, scope(), durable_limits()).await,
-            Err(LoadError::Invalid(DurableError::ResourceLimit))
+            Err(LoadError::Invalid(DurableError::Corrupt))
         ));
         let reference = SegmentRef {
             path: path.to_string(),
@@ -7549,6 +7641,15 @@ mod codec_tests {
         });
         eprintln!("local-file previous={old:?} bounded={new:?}");
         assert!(new.bytes_max <= old.bytes_max);
+        let oversized = futures_executor::block_on(store.get(&path)).unwrap();
+        assert!(matches!(
+            futures_executor::block_on(collect_bounded(
+                oversized,
+                SIZE - 1,
+                DurableError::ResourceLimit
+            )),
+            Err(DurableError::ResourceLimit)
+        ));
         let mut oversized = futures_executor::block_on(store.get(&path)).unwrap();
         oversized.range = 0..(SIZE as u64 + 1);
         assert!(matches!(
@@ -7557,7 +7658,7 @@ mod codec_tests {
                 SIZE,
                 DurableError::ResourceLimit
             )),
-            Err(DurableError::ResourceLimit)
+            Err(DurableError::Corrupt)
         ));
         std::fs::remove_dir_all(directory).unwrap();
     }
@@ -7573,13 +7674,15 @@ mod codec_tests {
         let path = Path::from("multichunk");
         runtime.block_on(store.put(&path, vec![1].into())).unwrap();
         let template = runtime.block_on(store.get(&path)).unwrap();
+        let mut meta = template.meta.clone();
+        meta.size = SIZE as u64;
         let make = || GetResult {
             payload: GetResultPayload::Stream(
                 stream::iter(0..4)
                     .map(|_| Ok(vec![7; CHUNK].into()))
                     .boxed(),
             ),
-            meta: template.meta.clone(),
+            meta: meta.clone(),
             range: 0..SIZE as u64,
             attributes: Default::default(),
             extensions: Default::default(),
@@ -7601,7 +7704,7 @@ mod codec_tests {
     }
 
     #[test]
-    fn underreported_range_preserves_allocation_growth() {
+    fn exact_range_preserves_bounded_allocation() {
         static SMALL: [u8; 50] = [7; 50];
         static LARGE: [u8; 25_000] = [7; 25_000];
         static ONE: [u8; 1] = [8];
@@ -7609,7 +7712,10 @@ mod codec_tests {
         let path = Path::from("short-range-growth");
         futures_executor::block_on(store.put(&path, vec![1].into())).unwrap();
         let template = futures_executor::block_on(store.get(&path)).unwrap();
-        for (first, hint, limit) in [(&SMALL[..], 40u64, 200usize), (&LARGE[..], 20_000, 65_536)] {
+        for (first, limit) in [(&SMALL[..], 200usize), (&LARGE[..], 65_536)] {
+            let expected = (first.len() + 2) as u64;
+            let mut meta = template.meta.clone();
+            meta.size = expected;
             let make = || GetResult {
                 payload: GetResultPayload::Stream(
                     stream::iter(vec![
@@ -7619,8 +7725,8 @@ mod codec_tests {
                     ])
                     .boxed(),
                 ),
-                meta: template.meta.clone(),
-                range: 0..hint,
+                meta: meta.clone(),
+                range: 0..expected,
                 attributes: Default::default(),
                 extensions: Default::default(),
             };
@@ -7642,16 +7748,16 @@ mod codec_tests {
                     first.len() + 2
                 );
             });
-            eprintln!("underreported hint={hint} previous={old:?} bounded={new:?}");
+            eprintln!("exact range={expected} previous={old:?} bounded={new:?}");
             assert!(new.bytes_max <= old.bytes_max);
         }
     }
 
     #[tokio::test]
-    async fn bounded_read_accepts_empty_chunks_and_underreported_range() {
+    async fn bounded_read_accepts_empty_chunks_with_exact_range() {
         let store = object_store::memory::InMemory::new();
         let path = Path::from("short-hint");
-        store.put(&path, vec![1].into()).await.unwrap();
+        store.put(&path, vec![1; 128 * 1024].into()).await.unwrap();
         let mut result = store.get(&path).await.unwrap();
         result.payload = GetResultPayload::Stream(
             stream::iter(vec![
@@ -7662,7 +7768,7 @@ mod codec_tests {
             ])
             .boxed(),
         );
-        assert_eq!(result.range, 0..1);
+        assert_eq!(result.range, 0..128 * 1024);
         let bytes = collect_bounded(result, 128 * 1024, DurableError::ResourceLimit)
             .await
             .unwrap();
@@ -7672,12 +7778,40 @@ mod codec_tests {
     }
 
     #[tokio::test]
+    async fn incomplete_ranges_fail_before_streaming() {
+        let store = object_store::memory::InMemory::new();
+        let path = Path::from("incomplete-range");
+        store.put(&path, vec![1; 4].into()).await.unwrap();
+        let reversed = std::ops::Range { start: 2, end: 1 };
+        for (range, payload_len) in [(reversed, 4), (0..5, 4), (1..4, 3), (0..3, 3)] {
+            let observed = Arc::new(AtomicUsize::new(0));
+            let count = observed.clone();
+            let mut result = store.get(&path).await.unwrap();
+            result.range = range;
+            result.payload = GetResultPayload::Stream(
+                stream::iter(vec![Ok(vec![1; payload_len].into())])
+                    .inspect(move |_| {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    })
+                    .boxed(),
+            );
+            assert!(matches!(
+                collect_bounded(result, 4, DurableError::ResourceLimit).await,
+                Err(DurableError::Corrupt)
+            ));
+            assert_eq!(observed.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    #[tokio::test]
     async fn streamed_reads_bound_backing_and_release_on_cancellation() {
         let store = object_store::memory::InMemory::new();
         let path = Path::from("bounded-read");
         store.put(&path, vec![1].into()).await.unwrap();
 
         let mut result = store.get(&path).await.unwrap();
+        result.meta.size = 4;
+        result.range = 0..4;
         result.payload = GetResultPayload::Stream(
             stream::iter(vec![Ok(vec![1, 2].into()), Ok(vec![3, 4].into())]).boxed(),
         );
@@ -7691,6 +7825,8 @@ mod codec_tests {
         let observed = Arc::new(AtomicUsize::new(0));
         let count = observed.clone();
         let mut result = store.get(&path).await.unwrap();
+        result.meta.size = 4;
+        result.range = 0..4;
         result.payload = GetResultPayload::Stream(
             stream::iter(vec![
                 Ok(vec![0; 3].into()),
@@ -7704,22 +7840,19 @@ mod codec_tests {
         );
         assert!(matches!(
             collect_bounded(result, 4, DurableError::ResourceLimit).await,
-            Err(DurableError::ResourceLimit)
+            Err(DurableError::Corrupt)
         ));
         assert_eq!(observed.load(Ordering::SeqCst), 2);
 
         let mut result = store.get(&path).await.unwrap();
+        result.meta.size = 4;
+        result.range = 0..4;
         result.payload =
             GetResultPayload::Stream(stream::iter(vec![Ok(vec![0; 5].into())]).boxed());
         assert!(matches!(
             collect_bounded(result, 4, DurableError::Corrupt).await,
             Err(DurableError::Corrupt)
         ));
-        assert!(matches!(
-            reserve_read_bytes(&mut Vec::new(), usize::MAX, usize::MAX),
-            Err(DurableError::ResourceLimit)
-        ));
-
         let mut result = store.get(&path).await.unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let observed = count.clone();
@@ -7768,6 +7901,8 @@ mod codec_tests {
         ));
 
         let mut result = store.get(&path).await.unwrap();
+        result.meta.size = 5;
+        result.range = 0..5;
         result.payload =
             GetResultPayload::Stream(stream::iter(vec![Ok(vec![0; 5].into())]).boxed());
         assert!(matches!(
@@ -7797,6 +7932,8 @@ mod codec_tests {
         let alias = owner.slice(..4);
         drop(owner);
         let mut result = store.get(&path).await.unwrap();
+        result.meta.size = 4;
+        result.range = 0..4;
         result.payload = GetResultPayload::Stream(stream::iter(vec![Ok(alias.clone())]).boxed());
         let returned = collect_bounded(result, 4, DurableError::ResourceLimit)
             .await
@@ -7816,6 +7953,8 @@ mod codec_tests {
         }
         let released = Arc::new(AtomicBool::new(false));
         let template = store.get(&path).await.unwrap();
+        let mut meta = template.meta.clone();
+        meta.size = 2;
         let allocation = allocation_counter::measure(|| {
             let guard = DropFlag(released.clone());
             let result = GetResult {
@@ -7828,8 +7967,8 @@ mod codec_tests {
                         })
                         .boxed(),
                 ),
-                meta: template.meta.clone(),
-                range: 0..1,
+                meta: meta.clone(),
+                range: 0..2,
                 attributes: Default::default(),
                 extensions: Default::default(),
             };
