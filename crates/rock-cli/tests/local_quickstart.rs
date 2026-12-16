@@ -20,6 +20,7 @@ use tokio_postgres::{
 const PASSWORD: &str = "rockstream-local-quickstart-password";
 const READER_PASSWORD: &str = "rockstream-query-reader-password";
 const POSTGRES_TEST_PASSWORD: &str = "rockstream-postgres-source-test-only";
+const POSTGRES_CGROUP_PASSWORD: &str = "rockstream-postgres-cgroup-test-only";
 static NEXT_LOCAL_DATA_ID: AtomicU64 = AtomicU64::new(0);
 
 struct LocalData(PathBuf);
@@ -66,6 +67,7 @@ impl Drop for LocalData {
 struct DockerResources {
     containers: Vec<String>,
     images: Vec<String>,
+    failure_evidence: Option<PathBuf>,
 }
 
 #[cfg(all(unix, feature = "test-publication-gate"))]
@@ -74,7 +76,12 @@ impl DockerResources {
         Self {
             containers: Vec::new(),
             images: Vec::new(),
+            failure_evidence: None,
         }
+    }
+
+    fn preserve_failure_evidence(&mut self, directory: PathBuf) {
+        self.failure_evidence = Some(directory);
     }
 }
 
@@ -82,6 +89,29 @@ impl DockerResources {
 impl Drop for DockerResources {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            if let Some(directory) = &self.failure_evidence {
+                let _ = fs::create_dir_all(directory);
+                for name in &self.containers {
+                    if let Ok(output) = Command::new("docker").args(["logs", name]).output() {
+                        let mut bytes = output.stdout;
+                        bytes.extend_from_slice(&output.stderr);
+                        let _ = fs::write(directory.join(format!("{name}.log")), bytes);
+                    }
+                    if let Ok(output) = Command::new("docker")
+                        .args([
+                            "inspect",
+                            "--format",
+                            "status={{.State.Status}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}",
+                            name,
+                        ])
+                        .output()
+                    {
+                        let mut bytes = output.stdout;
+                        bytes.extend_from_slice(&output.stderr);
+                        let _ = fs::write(directory.join(format!("{name}.state")), bytes);
+                    }
+                }
+            }
             for name in &self.containers {
                 if let Ok(output) = Command::new("docker").args(["logs", name]).output() {
                     eprintln!(
@@ -455,7 +485,12 @@ impl RunningServer {
             }
         };
         assert!(line.starts_with("READY "), "unexpected readiness: {line}");
-        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+        for secret in [
+            PASSWORD,
+            READER_PASSWORD,
+            POSTGRES_TEST_PASSWORD,
+            POSTGRES_CGROUP_PASSWORD,
+        ] {
             assert!(
                 !line.contains(secret),
                 "CLI readiness output leaked a configured secret"
@@ -506,7 +541,12 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
-        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+        for secret in [
+            PASSWORD,
+            READER_PASSWORD,
+            POSTGRES_TEST_PASSWORD,
+            POSTGRES_CGROUP_PASSWORD,
+        ] {
             assert!(
                 !diagnostic.contains(secret),
                 "startup diagnostics leaked a configured secret"
@@ -517,11 +557,44 @@ impl RunningServer {
 
     async fn stop(mut self) {
         let mut child = self.child.take().expect("server process exists");
-        let signal = Command::new("/bin/kill")
-            .args(["-TERM", &child.id().to_string()])
-            .status()
+        let pid = child.id().to_string();
+        let signal = Command::new("/bin/sh")
+            .args(["-c", "kill -TERM \"$1\"", "rockstream-test-signal", &pid])
+            .output()
             .expect("send SIGTERM to the server");
-        assert!(signal.success(), "could not signal the local server");
+        if !signal.status.success() {
+            let child_status = child.try_wait();
+            let cleanup = if matches!(&child_status, Ok(None)) || child_status.is_err() {
+                match child.kill() {
+                    Ok(()) => format!("reaped after forced cleanup: {:?}", child.wait()),
+                    Err(error) => format!(
+                        "forced cleanup failed: {error}; child_status_after_cleanup={:?}",
+                        child.try_wait()
+                    ),
+                }
+            } else {
+                "not needed".to_owned()
+            };
+            let server_stderr = self
+                .stderr
+                .recv_timeout(Duration::from_secs(1))
+                .unwrap_or_else(|error| format!("<diagnostics unavailable: {error}>"));
+            let mut diagnostic = format!(
+                "pid={pid} kill_status={} kill_stdout={} kill_stderr={} child_status={child_status:?} cleanup={cleanup} server_stderr={server_stderr}",
+                signal.status,
+                String::from_utf8_lossy(&signal.stdout),
+                String::from_utf8_lossy(&signal.stderr),
+            );
+            for secret in [
+                PASSWORD,
+                READER_PASSWORD,
+                POSTGRES_TEST_PASSWORD,
+                POSTGRES_CGROUP_PASSWORD,
+            ] {
+                diagnostic = diagnostic.replace(secret, "<redacted>");
+            }
+            panic!("could not signal the local server: {diagnostic}");
+        }
         let status = tokio::task::spawn_blocking(move || child.wait())
             .await
             .expect("wait task did not panic")
@@ -531,7 +604,12 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
-        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+        for secret in [
+            PASSWORD,
+            READER_PASSWORD,
+            POSTGRES_TEST_PASSWORD,
+            POSTGRES_CGROUP_PASSWORD,
+        ] {
             assert!(
                 !diagnostic.contains(secret),
                 "CLI diagnostics leaked a configured secret"
@@ -555,7 +633,12 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .expect("capture killed process diagnostics");
-        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+        for secret in [
+            PASSWORD,
+            READER_PASSWORD,
+            POSTGRES_TEST_PASSWORD,
+            POSTGRES_CGROUP_PASSWORD,
+        ] {
             assert!(
                 !diagnostic.contains(secret),
                 "killed process diagnostics leaked a configured secret"
@@ -589,7 +672,12 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .expect("capture source failure diagnostic");
-        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+        for secret in [
+            PASSWORD,
+            READER_PASSWORD,
+            POSTGRES_TEST_PASSWORD,
+            POSTGRES_CGROUP_PASSWORD,
+        ] {
             assert!(
                 !diagnostic.contains(secret),
                 "source failure leaked a password"
@@ -633,7 +721,12 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .expect("capture missing-slot diagnostic");
-        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+        for secret in [
+            PASSWORD,
+            READER_PASSWORD,
+            POSTGRES_TEST_PASSWORD,
+            POSTGRES_CGROUP_PASSWORD,
+        ] {
             assert!(
                 !diagnostic.contains(secret),
                 "startup failure leaked a password"
@@ -1321,6 +1414,54 @@ async fn silo_postgres_w1g_replays_accepted_transaction_before_feedback()
         )
         .await?
         .get(0);
+    let slot_before_missing_images = source
+        .query_one(
+            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            &[&slot_name],
+        )
+        .await?;
+    assert!(!slot_before_missing_images.get::<_, bool>(0));
+    let certified_feedback = slot_before_missing_images.get::<_, Option<String>>(1);
+    source
+        .batch_execute("ALTER TABLE public.customers REPLICA IDENTITY DEFAULT")
+        .await?;
+    let missing_before_images =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        missing_before_images.contains("must use REPLICA IDENTITY FULL"),
+        "missing before-images after a certified cut must fail startup: {missing_before_images}"
+    );
+    let slot_after_missing_images = source
+        .query_one(
+            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            &[&slot_name],
+        )
+        .await?;
+    assert!(!slot_after_missing_images.get::<_, bool>(0));
+    assert_eq!(
+        slot_after_missing_images.get::<_, Option<String>>(1),
+        certified_feedback,
+        "the rejected before-image source must not advance feedback"
+    );
+    source
+        .batch_execute("ALTER TABLE public.customers REPLICA IDENTITY FULL")
+        .await?;
+    let mut before_image_recovery =
+        RunningServer::start_with_store(&data, false, false, false, Some((&port, &bucket, proxy)));
+    let before_image_address = before_image_recovery.address().await;
+    let (before_image_reader, before_image_connection) = connect(&before_image_address).await;
+    assert_eq!(read_rows(&before_image_reader).await, after_a);
+    let before_image_progress = before_image_reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(before_image_progress.get::<_, i64>(0), base_accepted + 3);
+    assert_eq!(before_image_progress.get::<_, i64>(2), base_published + 3);
+    drop(before_image_reader);
+    before_image_connection.abort();
+    before_image_recovery.stop().await;
+
     source
         .execute("SELECT pg_drop_replication_slot($1)", &[&slot_name])
         .await?;
@@ -2482,12 +2623,22 @@ async fn silo_w1g_recovers_accepted_input_after_sigkill_before_publication()
 #[tokio::test]
 #[ignore = "requires Docker Desktop cgroup v2 and the pinned local images"]
 async fn docker_cgroup_oom_recovers_durable_w1g() {
+    let source_only = std::env::var("ROCKSTREAM_MS100_CDC_ONLY").as_deref() == Ok("1");
+    docker_cgroup_w1g_workload(source_only).await;
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+async fn docker_cgroup_w1g_workload(source_only: bool) {
     use std::os::unix::fs::PermissionsExt;
 
-    const RUST_IMAGE: &str = "rust:1.100.1-slim-bookworm";
+    const RUST_IMAGE: &str = "rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc";
     const RUST_DIGEST: &str = "e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc";
     const DEBIAN_IMAGE: &str = "debian:bookworm-slim";
     const DEBIAN_DIGEST: &str = "e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e";
+    const POSTGRES_IMAGE: &str =
+        "postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328";
+    const POSTGRES_DIGEST: &str =
+        "64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328";
     const SILO_IMAGE: &str =
         "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329";
     const SILO_USER: &str = "rockstream-local";
@@ -2508,6 +2659,8 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
     let silo_name = format!("rockstream-p25-silo-{suffix}");
     let oom_name = format!("rockstream-p25-oom-{suffix}");
     let recovery_name = format!("rockstream-p25-recovery-{suffix}");
+    let postgres_name = format!("rockstream-p25-postgres-{suffix}");
+    let source_name = format!("rockstream-p25-source-{suffix}");
     let silo_port = docker_local_port();
     let pg_port = loop {
         let port = docker_local_port();
@@ -2516,6 +2669,7 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         }
     };
     let bucket = format!("g2-oom-{}", suffix.replace('-', ""));
+    let source_bucket = format!("g2-source-cgroup-{}", suffix.replace('-', ""));
     let root = FsPath::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let data = LocalData::docker();
     let gate = data.0.join("gate");
@@ -2523,8 +2677,45 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
     fs::set_permissions(&gate, fs::Permissions::from_mode(0o777))
         .expect("allow the unprivileged container to write test markers");
     fs::write(data.0.join("local-password"), PASSWORD).expect("write test-only password fixture");
+    let evidence = std::env::temp_dir().join(format!("rockstream-ms100-cgroup-evidence-{suffix}"));
+    fs::create_dir(&evidence).expect("create retained cgroup evidence directory");
+    let revision = Command::new("git")
+        .args([
+            "-C",
+            root.to_str().expect("workspace path is UTF-8"),
+            "rev-parse",
+            "HEAD",
+        ])
+        .output()
+        .expect("read the exact candidate revision");
+    assert!(revision.status.success(), "git rev-parse failed");
+    fs::write(
+        evidence.join("candidate.txt"),
+        String::from_utf8_lossy(&revision.stdout).trim(),
+    )
+    .expect("preserve exact candidate revision");
+    let diff = Command::new("git")
+        .args([
+            "-C",
+            root.to_str().expect("workspace path is UTF-8"),
+            "diff",
+            "--binary",
+            "HEAD",
+        ])
+        .output()
+        .expect("capture the exact uncommitted test diff");
+    assert!(diff.status.success(), "git diff failed");
+    fs::write(evidence.join("candidate.diff"), diff.stdout)
+        .expect("preserve the exact tested diff");
     let mut resources = DockerResources::new();
-    for name in [&silo_name, &oom_name, &recovery_name] {
+    resources.preserve_failure_evidence(evidence.clone());
+    for name in [
+        &silo_name,
+        &oom_name,
+        &recovery_name,
+        &postgres_name,
+        &source_name,
+    ] {
         assert!(
             !docker_output(&["container", "inspect", name])
                 .status
@@ -2538,9 +2729,11 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
             "generated Docker image tag already exists"
         );
     }
-    resources
-        .images
-        .extend([builder_tag.clone(), runtime_tag.clone()]);
+    if !source_only {
+        resources
+            .images
+            .extend([builder_tag.clone(), runtime_tag.clone()]);
+    }
 
     let info = docker_text(&["info", "--format", "{{.CgroupVersion}} {{.MemTotal}}"]);
     let mut fields = info.split_whitespace();
@@ -2579,7 +2772,11 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         "Docker has less than 8 GiB of available memory"
     );
 
-    for (image, digest) in [(RUST_IMAGE, RUST_DIGEST), (DEBIAN_IMAGE, DEBIAN_DIGEST)] {
+    let mut images = vec![(RUST_IMAGE, RUST_DIGEST), (DEBIAN_IMAGE, DEBIAN_DIGEST)];
+    if source_only {
+        images.push((POSTGRES_IMAGE, POSTGRES_DIGEST));
+    }
+    for (image, digest) in images {
         let repositories = docker_text(&[
             "image",
             "inspect",
@@ -2652,78 +2849,152 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         .output()
         .expect("curl is available for local Silo setup");
     assert!(curl.status.success(), "curl preflight failed");
-
-    let builder = Command::new("docker")
-        .args([
-            "build",
-            "--progress=plain",
-            "--resource",
-            "memory=6g",
-            "--resource",
-            "cpu-quota=400000",
-            "--target",
-            "build",
-            "--tag",
-            &builder_tag,
-        ])
-        .arg(&root)
-        .output()
-        .expect("start the pinned Linux build image");
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".cargo")))
+        .expect("Cargo home is configured");
+    let registry = cargo_home.join("registry");
     assert!(
-        builder.status.success(),
-        "pinned Linux image build failed:\n{}\n{}",
-        String::from_utf8_lossy(&builder.stdout),
-        String::from_utf8_lossy(&builder.stderr)
+        registry.is_dir(),
+        "the host Cargo registry cache is required"
     );
+    assert!(
+        registry
+            .join("src/index.crates.io-1949cf8c6b5b557f/tokio-1.54.2")
+            .is_dir(),
+        "the pinned tokio source must be available for the offline Linux build"
+    );
+    let registry_mount = format!(
+        "type=bind,source={},target=/usr/local/cargo/registry,readonly",
+        registry.display()
+    );
+    let build_command = if source_only {
+        r#"export CARGO_TARGET_DIR=/test/target
+cargo build --locked --offline --features test-publication-gate --package rock-cli --bin rockstream
+cargo test --locked --offline --features test-publication-gate --package rock-cli --test local_quickstart --no-run
+found=0
+for candidate in /test/target/debug/build/rock-cli/*/out/local_quickstart-* /test/target/debug/deps/local_quickstart-*; do
+    printf 'test-gated artifact candidate: %s\n' "$candidate"
+    case "$candidate" in *.d) continue ;; esac
+    if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+        install -m 755 "$candidate" /test/local_quickstart
+        found=$((found + 1))
+    fi
+done
+printf 'test-gated executable count: %s\n' "$found"
+test "$found" -eq 1
+"#
+    } else {
+        "cargo build --locked --offline --features test-publication-gate --package rock-cli --bin rockstream && install -m 755 target/debug/rockstream /out/rockstream"
+    };
 
-    let build_cli = Command::new("docker")
+    let builder_image = if source_only {
+        RUST_IMAGE
+    } else {
+        let builder = Command::new("docker")
+            .args([
+                "build",
+                "--progress=plain",
+                "--resource",
+                "memory=6g",
+                "--resource",
+                "cpu-quota=400000",
+                "--target",
+                "build",
+                "--tag",
+                &builder_tag,
+            ])
+            .arg(&root)
+            .output()
+            .expect("start the pinned Linux build image");
+        fs::write(
+            evidence.join("builder-image.log"),
+            [builder.stdout.as_slice(), builder.stderr.as_slice()].concat(),
+        )
+        .expect("preserve build-image diagnostics");
+        assert!(
+            builder.status.success(),
+            "pinned Linux image build failed:\n{}\n{}",
+            String::from_utf8_lossy(&builder.stdout),
+            String::from_utf8_lossy(&builder.stderr)
+        );
+        builder_tag.as_str()
+    };
+
+    let mut build_cli = Command::new("docker");
+    build_cli.args(["run", "--rm"]);
+    // Rustup may need the repository-pinned toolchain; Cargo dependency resolution stays offline.
+    if !source_only {
+        build_cli.args(["--network", "none"]);
+    }
+    build_cli.args(["--memory=4g", "--memory-swap=4g", "--cpus=4"]);
+    if source_only {
+        build_cli
+            .args(["--workdir", "/src", "--mount"])
+            .arg(format!(
+                "type=bind,source={},target=/src,readonly",
+                root.display()
+            ))
+            .args(["--mount"])
+            .arg(format!(
+                "type=bind,source={},target=/test",
+                data.0.display()
+            ));
+    } else {
+        build_cli
+            .args(["--mount"])
+            .arg(format!("type=bind,source={},target=/out", data.0.display()));
+    }
+    let build_cli = build_cli
         .args([
-            "run",
-            "--rm",
-            "--network",
-            "none",
-            "--memory=4g",
-            "--memory-swap=4g",
-            "--cpus=4",
             "--mount",
-        ])
-        .arg(format!("type=bind,source={},target=/out", data.0.display()))
-        .args([
+            &registry_mount,
             "--entrypoint",
             "/bin/sh",
-            &builder_tag,
+            builder_image,
             "-ec",
-            "cargo build --locked --offline --features test-publication-gate --package rock-cli --bin rockstream && install -m 755 target/debug/rockstream /out/rockstream",
+            build_command,
         ])
         .output()
         .expect("build the test-gated Rockstream executable");
+    fs::write(
+        evidence.join("linux-build.log"),
+        [build_cli.stdout.as_slice(), build_cli.stderr.as_slice()].concat(),
+    )
+    .expect("preserve offline Linux build output");
     assert!(
         build_cli.status.success(),
         "test-gated executable build failed:\n{}\n{}",
         String::from_utf8_lossy(&build_cli.stdout),
         String::from_utf8_lossy(&build_cli.stderr)
     );
-
-    let runtime = Command::new("docker")
-        .args([
-            "build",
-            "--progress=plain",
-            "--resource",
-            "memory=6g",
-            "--resource",
-            "cpu-quota=400000",
-            "--tag",
-            &runtime_tag,
-        ])
-        .arg(&root)
-        .output()
-        .expect("build the pinned runtime image");
-    assert!(
-        runtime.status.success(),
-        "pinned runtime image build failed:\n{}\n{}",
-        String::from_utf8_lossy(&runtime.stdout),
-        String::from_utf8_lossy(&runtime.stderr)
-    );
+    if !source_only {
+        let runtime = Command::new("docker")
+            .args([
+                "build",
+                "--progress=plain",
+                "--resource",
+                "memory=6g",
+                "--resource",
+                "cpu-quota=400000",
+                "--tag",
+                &runtime_tag,
+            ])
+            .arg(&root)
+            .output()
+            .expect("build the pinned runtime image");
+        fs::write(
+            evidence.join("runtime-image.log"),
+            [runtime.stdout.as_slice(), runtime.stderr.as_slice()].concat(),
+        )
+        .expect("preserve runtime-image diagnostics");
+        assert!(
+            runtime.status.success(),
+            "pinned runtime image build failed:\n{}\n{}",
+            String::from_utf8_lossy(&runtime.stdout),
+            String::from_utf8_lossy(&runtime.stderr)
+        );
+    }
 
     let silo_start = vec![
         "run".to_owned(),
@@ -2820,6 +3091,273 @@ async fn docker_cgroup_oom_recovers_durable_w1g() {
         String::from_utf8_lossy(&bucket_create.stdout),
         String::from_utf8_lossy(&bucket_create.stderr)
     );
+
+    if source_only {
+        let source_bucket_url = format!("http://127.0.0.1:{silo_port}/{source_bucket}");
+        let source_bucket_create = Command::new("curl")
+            .args([
+                "--noproxy",
+                "*",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "10",
+                "--http1.1",
+                "--aws-sigv4",
+                "aws:amz:us-east-1:s3",
+                "--user",
+                &format!("{SILO_USER}:{SILO_PASSWORD}"),
+                "--request",
+                "PUT",
+                "--output",
+                "/dev/null",
+                "--write-out",
+                "%{http_code}",
+                &source_bucket_url,
+            ])
+            .output()
+            .expect("create the source workload's unique Silo bucket");
+        assert!(
+            source_bucket_create.status.success() && source_bucket_create.stdout == b"200",
+            "create the source workload bucket failed"
+        );
+        let source_bucket_listing = Command::new("curl")
+            .args([
+                "--noproxy",
+                "*",
+                "--silent",
+                "--show-error",
+                "--max-time",
+                "10",
+                "--http1.1",
+                "--aws-sigv4",
+                "aws:amz:us-east-1:s3",
+                "--user",
+                &format!("{SILO_USER}:{SILO_PASSWORD}"),
+                "--output",
+                "-",
+                "--write-out",
+                "\n%{http_code}",
+                &source_bucket_url,
+            ])
+            .output()
+            .expect("verify the new source bucket is empty");
+        assert!(source_bucket_listing.status.success());
+        let source_listing = String::from_utf8_lossy(&source_bucket_listing.stdout);
+        assert!(source_listing.ends_with("\n200"));
+        assert!(!source_listing.contains("<Contents>"));
+
+        let postgres_start = vec![
+            "run".to_owned(),
+            "--detach".to_owned(),
+            "--name".to_owned(),
+            postgres_name.clone(),
+            "--network".to_owned(),
+            format!("container:{silo_name}"),
+            "--memory=1g".to_owned(),
+            "--memory-swap=1g".to_owned(),
+            "--cpus=2".to_owned(),
+            "--env".to_owned(),
+            format!("POSTGRES_PASSWORD={POSTGRES_CGROUP_PASSWORD}"),
+            POSTGRES_IMAGE.to_owned(),
+            "-c".to_owned(),
+            "wal_level=logical".to_owned(),
+            "-c".to_owned(),
+            "max_wal_senders=4".to_owned(),
+            "-c".to_owned(),
+            "max_replication_slots=4".to_owned(),
+        ];
+        resources.containers.push(postgres_name.clone());
+        docker_text(&postgres_start);
+        let mut postgres_ready = false;
+        for _ in 0..120 {
+            if docker_output(&[
+                "exec",
+                &postgres_name,
+                "pg_isready",
+                "-h",
+                "127.0.0.1",
+                "-U",
+                "postgres",
+                "-d",
+                "postgres",
+            ])
+            .status
+            .success()
+            {
+                postgres_ready = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        assert!(
+            postgres_ready,
+            "pinned PostgreSQL did not become ready: {}",
+            docker_logs(&postgres_name)
+        );
+
+        let test_runner_script = r#"
+set -eu
+test -x /test/target/debug/rockstream
+set +e
+RUST_BACKTRACE=1 /test/local_quickstart --ignored --exact silo_postgres_w1g_replays_accepted_transaction_before_feedback --nocapture > /test/source-test.log 2>&1
+test_status=$?
+set -e
+cat /test/source-test.log
+memory_max=$(cat /sys/fs/cgroup/memory.max)
+memory_peak=$(cat /sys/fs/cgroup/memory.peak)
+memory_events=$(tr '\n' ',' < /sys/fs/cgroup/memory.events)
+printf 'MS100_SOURCE_CGROUP test_status=%s memory_max=%s memory_peak=%s recovery_headroom=%s memory_events=%s\n' "$test_status" "$memory_max" "$memory_peak" "$((memory_max - memory_peak))" "$memory_events" | tee /test/source-cgroup.txt
+test "$test_status" -eq 0
+test "$memory_max" -eq 536870912
+test "$memory_peak" -le 402653184
+"#;
+        let test_runner = Command::new("docker")
+        .args([
+            "run",
+            "--detach",
+            "--name",
+            &source_name,
+            "--network",
+            &format!("container:{silo_name}"),
+            "--memory=512m",
+            "--memory-swap=512m",
+            "--cpus=2",
+            "--mount",
+        ])
+        .arg(format!("type=bind,source={},target=/test", data.0.display()))
+        .args([
+            "--env",
+            "ROCKSTREAM_SILO_ISOLATED=1",
+            "--env",
+            "ROCKSTREAM_SILO_PORT=9000",
+            "--env",
+            &format!("ROCKSTREAM_SILO_BUCKET={source_bucket}"),
+            "--env",
+            &format!("ROCKSTREAM_TEST_POSTGRES_SOURCE_URL=postgresql://postgres:{POSTGRES_CGROUP_PASSWORD}@127.0.0.1:5432/postgres?sslmode=disable"),
+            "--entrypoint",
+            "/bin/sh",
+            builder_image,
+            "-ec",
+            test_runner_script,
+        ])
+        .output()
+        .expect("start the PostgreSQL source test under the Rockstream cgroup limit");
+        fs::write(
+            evidence.join("source-runner-create.log"),
+            [test_runner.stdout.as_slice(), test_runner.stderr.as_slice()].concat(),
+        )
+        .expect("preserve source-runner startup output");
+        assert!(
+            test_runner.status.success(),
+            "the source cgroup test runner did not start: {}",
+            evidence.display()
+        );
+        resources.containers.push(source_name.clone());
+        let runner_memory = docker_text(&[
+            "inspect",
+            "--format",
+            "{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}} {{.HostConfig.NetworkMode}}",
+            &source_name,
+        ]);
+        assert_eq!(
+            runner_memory,
+            format!(
+                "{MEMORY_LIMIT} {MEMORY_LIMIT} container:{}",
+                docker_text(&["inspect", "--format", "{{.Id}}", &silo_name])
+            )
+        );
+        let (wait_sender, wait_receiver) = mpsc::channel();
+        let wait_name = source_name.clone();
+        thread::spawn(move || {
+            let _ = wait_sender.send(Command::new("docker").args(["wait", &wait_name]).output());
+        });
+        let source_wait = match wait_receiver.recv_timeout(Duration::from_secs(900)) {
+            Ok(Ok(output)) => {
+                assert!(output.status.success(), "docker wait failed");
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            }
+            Ok(Err(error)) => panic!("docker wait failed: {error}"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let logs = docker_output(&["logs", &source_name]);
+                fs::write(
+                    evidence.join("source-runner-timeout.log"),
+                    [logs.stdout.as_slice(), logs.stderr.as_slice()].concat(),
+                )
+                .expect("preserve source-runner output before timeout cleanup");
+                let state = docker_text(&[
+                    "inspect",
+                    "--format",
+                    "status={{.State.Status}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}",
+                    &source_name,
+                ]);
+                fs::write(evidence.join("source-runner-timeout.state"), &state)
+                    .expect("preserve source-runner state before timeout cleanup");
+                panic!(
+                    "source cgroup workload exceeded its 15-minute bound; evidence: {}",
+                    evidence.display()
+                );
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("docker wait process disconnected"),
+        };
+        fs::write(evidence.join("source-runner-wait.txt"), &source_wait)
+            .expect("preserve source-runner exit status");
+        let source_logs = docker_output(&["logs", &source_name]);
+        let source_log = [source_logs.stdout.as_slice(), source_logs.stderr.as_slice()].concat();
+        fs::write(evidence.join("source-runner.log"), &source_log)
+            .expect("preserve source workload diagnostics before cleanup");
+        let source_state = docker_text(&[
+            "inspect",
+            "--format",
+            "status={{.State.Status}} oom={{.State.OOMKilled}} exit={{.State.ExitCode}} memory={{.HostConfig.Memory}} swap={{.HostConfig.MemorySwap}}",
+            &source_name,
+        ]);
+        fs::write(evidence.join("source-runner.state"), &source_state)
+            .expect("preserve source-runner resource diagnostics");
+        for (name, label) in [(&silo_name, "silo"), (&postgres_name, "postgres")] {
+            let output = docker_output(&["logs", name]);
+            let mut log = output.stdout;
+            log.extend_from_slice(&output.stderr);
+            fs::write(evidence.join(format!("{label}.log")), log)
+                .expect("preserve dependency startup diagnostics before cleanup");
+        }
+        assert_eq!(
+            source_wait, "0",
+            "source cgroup runner failed: {source_state}"
+        );
+        assert!(
+            source_state.contains("status=exited oom=false exit=0"),
+            "source cgroup runner failed: {source_state}"
+        );
+        let source_log = String::from_utf8_lossy(&source_log);
+        assert!(
+            source_log.contains(
+                "test silo_postgres_w1g_replays_accepted_transaction_before_feedback ... ok"
+            ) && source_log.contains("test result: ok. 1 passed; 0 failed;"),
+            "the actual PostgreSQL/Silo source integration did not pass; evidence: {}",
+            evidence.display()
+        );
+        let cgroup = fs::read_to_string(data.0.join("source-cgroup.txt"))
+            .expect("source runner preserved its cgroup measurement");
+        fs::write(evidence.join("source-cgroup.txt"), &cgroup)
+            .expect("retain source cgroup measurement");
+        assert!(cgroup.contains(&format!("memory_max={MEMORY_LIMIT}")));
+        let source_peak = cgroup
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("memory_peak="))
+            .expect("cgroup output includes the aggregate memory peak")
+            .parse::<u64>()
+            .expect("cgroup memory peak is numeric");
+        assert!(
+            source_peak <= MEMORY_LIMIT - RECOVERY_HEADROOM,
+            "source integration peak {source_peak} leaves less than 128 MiB"
+        );
+        println!(
+            "MS100_SOURCE_CGROUP_EVIDENCE exact_test=passed measurement=runner_plus_rockstream memory_max={MEMORY_LIMIT} memory_peak={source_peak} recovery_headroom={}",
+            MEMORY_LIMIT - source_peak
+        );
+        return;
+    }
 
     let gate_dir = "/test/gate";
     let mut start_server = |name: &str, inject_oom: bool| {
