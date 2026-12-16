@@ -26,7 +26,7 @@ use rock_core::{Field, FieldId, LogicalType, Row, Schema, Value};
 use rock_meta::{
     AuthorizationPolicy, CatalogPrivilege, ClientGeneration, ClientId, DurableError, InputIdentity,
     InputTransaction, Outcome, PkChange, PrimaryKey, QuarantineCode, ReadPinId, RelationSchema,
-    ReplayState, Sequence, ViewId, relation_schemas_match,
+    ReplayState, Sequence, SourceTransactionIdentity, ViewId, relation_schemas_match,
 };
 use rock_runtime::{
     AcceptResult, DurableCatalogReader, DurableJoinCount, DurableViewReader, PinnedResult,
@@ -112,6 +112,48 @@ pub struct PgWireServer<'plan, A> {
     cgroup_oom_gate: Option<Arc<TestCgroupOomGate>>,
 }
 
+/// Bounded ingress for a source connector sharing the pgwire server's runtime owner.
+/// Register the source generation before its first transaction and call while `serve` is active.
+#[derive(Clone)]
+pub struct SourceAdmissionHandle {
+    operation_tx: mpsc::Sender<PendingOperation>,
+    operation_slots: Arc<Semaphore>,
+}
+
+impl SourceAdmissionHandle {
+    /// Durably admit one complete transaction without waiting for view publication.
+    /// The source may acknowledge upstream only after this returns `Accepted`.
+    /// Bound decoded changes before calling; this queue bounds operations, not transaction bytes.
+    pub async fn accept_transaction(
+        &self,
+        source_transaction: SourceTransactionIdentity,
+        schemas: Vec<RelationSchema>,
+        changes: Vec<PkChange>,
+    ) -> Result<AcceptResult, ServerError> {
+        let permit = self
+            .operation_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?;
+        let (response, receiver) = oneshot::channel();
+        self.operation_tx
+            .send(PendingOperation::SourceCommit(PendingSourceCommit {
+                source_transaction,
+                schemas,
+                changes,
+                response,
+                _permit: permit,
+            }))
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?;
+        receiver
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?
+            .map_err(ServerError::Runtime)
+    }
+}
+
 #[cfg(any(test, feature = "test-publication-gate"))]
 #[derive(Default)]
 struct TestPublicationGate {
@@ -186,6 +228,7 @@ struct ServerState<'plan> {
 enum PendingOperation {
     Wait(PendingWait),
     Commit(PendingCommit),
+    SourceCommit(PendingSourceCommit),
     Pin(PendingPin),
 }
 
@@ -199,6 +242,14 @@ struct PendingWait {
 
 struct PendingCommit {
     input: InputTransaction,
+    response: oneshot::Sender<Result<AcceptResult, RuntimeError>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+struct PendingSourceCommit {
+    source_transaction: SourceTransactionIdentity,
+    schemas: Vec<RelationSchema>,
+    changes: Vec<PkChange>,
     response: oneshot::Sender<Result<AcceptResult, RuntimeError>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -316,6 +367,14 @@ where
             #[cfg(feature = "test-publication-gate")]
             cgroup_oom_gate: None,
         })
+    }
+
+    /// Return a cloneable source ingress sharing this server's bounded mutation queue.
+    pub fn source_admission_handle(&self) -> SourceAdmissionHandle {
+        SourceAdmissionHandle {
+            operation_tx: self.state.operation_tx.clone(),
+            operation_slots: self.state.operation_slots.clone(),
+        }
     }
 
     /// Hold the first accepted input before publication for an executable-level recovery test.
@@ -477,6 +536,14 @@ where
                                             )
                                             .await;
                                     }
+                                }
+                                PendingOperation::SourceCommit(request) => {
+                                    let result = state.runtime.lock().await.accept_source_transaction(
+                                        request.source_transaction,
+                                        request.schemas,
+                                        request.changes,
+                                    ).await;
+                                    let _ = request.response.send(result);
                                 }
                                 PendingOperation::Pin(request) => {
                                     let pin_result = state.runtime.lock().await.pin_view_latest_durably(
@@ -3341,6 +3408,7 @@ fn runtime_error(error: RuntimeError) -> PgWireError {
 #[derive(Debug)]
 pub enum ServerError {
     InvalidConfig(&'static str),
+    ServiceStopping,
     Runtime(RuntimeError),
 }
 
@@ -4483,6 +4551,79 @@ mod tests {
                     .query("SELECT accepted_upper FROM rockstream_progress()", &[],)
                     .await
                     .is_err()
+            );
+        };
+        tokio::select! {
+            result = transcript => result,
+            result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn source_admission_shares_runtime_with_pgwire_reads() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, listener) = start_server(&schemas, &plan).await;
+        server
+            .state
+            .runtime
+            .lock()
+            .await
+            .register_generation(ClientId(45), ClientGeneration(1))
+            .await
+            .unwrap();
+        let source = server.source_admission_handle();
+        let address = listener.local_addr().unwrap();
+        let transcript = async {
+            let (client, connection) = tokio_postgres::connect(&connection_config(address), NoTls)
+                .await
+                .unwrap();
+            tokio::spawn(async move { connection.await.unwrap() });
+
+            let customer_key =
+                PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)]));
+            let south = row(
+                &schemas[0].image,
+                vec![
+                    Value::BigInt(2),
+                    Value::Text("south".to_owned()),
+                    Value::Null,
+                ],
+            );
+            let AcceptResult::Accepted(token) = source
+                .accept_transaction(
+                    SourceTransactionIdentity {
+                        source: ClientId(45),
+                        incarnation: ClientGeneration(1),
+                        commit_position: rock_meta::SourcePosition(100),
+                    },
+                    schemas.to_vec(),
+                    vec![PkChange::new(customer_key, None, Some(south))],
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("source insert was rejected")
+            };
+            server
+                .state
+                .runtime
+                .lock()
+                .await
+                .wait_for_publication(token)
+                .await
+                .unwrap();
+            let rows = client
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            let mut actual = rows
+                .iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                .collect::<Vec<_>>();
+            actual.sort();
+            assert_eq!(
+                actual,
+                vec![("north".to_owned(), 1), ("south".to_owned(), 1)]
             );
         };
         tokio::select! {
