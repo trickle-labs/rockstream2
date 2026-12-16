@@ -1,14 +1,27 @@
 # Dependency maintenance
 
-The separate Rust advisories workflow installs the official `cargo-audit` 0.22.2
+The dependency advisory workflow installs the official `cargo-audit` 0.22.2
 Linux x86-64 release executable (archive SHA-256 pinned to [release asset 439291614](https://api.github.com/repos/rustsec/rustsec/releases/assets/439291614), checked before extraction) instead of recompiling the same scanner on each run. The upstream release workflow builds with `--locked`; the pinned official binary replaces the local source build. It checks the repository root, G0-2 storage and P5.5a DataFusion Cargo lockfiles on pull requests, main and weekly; no scan or trigger is removed. It updates the RustSec database when it runs. A scanner or database
 failure, a vulnerability, an unsound finding, an unrecognized informational
 warning, or an expired disposition fails the job. The checker runs with a fresh temporary Cargo home and working directory,
 fetches the official RustSec database, records its revision, validates the
-scanner's unfiltered JSON and scans all three lockfiles even if one fails. It does
-not perform yanked-version checks or a license or complete supply-chain audit.
+scanner's unfiltered JSON and scans all three lockfiles even if one fails. It
+also runs `npm audit --package-lock-only --ignore-scripts --no-fund --json` in
+`models/g2`; any new or changed npm finding fails. It does not perform yanked-
+version checks or a license or complete supply-chain audit.
 Dependabot proposes updates for all three Cargo roots, the G2 npm root and Actions; proposals do not
 authorize automerge. A successful check is not release qualification.
+
+The temporary npm disposition is limited to `tar@7.5.24` in
+`models/g2/package-lock.json` and the exact 22 GHSA records listed in
+`scripts/audit-dependencies.py`. The audit prints every finding and fails if
+the lockfile path/version, advisory set, severity, affected range or aggregate
+report changes, if any other package is vulnerable, or after **2027-01-31**.
+Remove the disposition when Quint supports a compatible fixed `tar` release;
+do not override Quint's dependency range. This covers only repository-supported
+checks that preseed Apalache from a checksum-verified archive. Standalone
+cold-cache Quint installation remains exposed to the vulnerable Node `tar`
+extractor until upstream resolves it.
 
 The following *unmaintained* advisories have no patched versions in the reviewed
 RustSec database revision `6ec1da012ca7d3ca50dbd106194d42cbf6d84f3b`

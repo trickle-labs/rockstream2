@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Audit all Cargo lockfiles; accept only reviewed unmaintained findings."""
+"""Audit tracked Cargo lockfiles and the G2 npm lock with narrow dispositions."""
 import datetime
 import json
 import os
@@ -12,6 +12,33 @@ import tempfile
 # Owner: repository maintainer (grove). Review before 2026-12-31; see the
 # individual reasons and scope in docs/development/dependency-maintenance.md.
 EXPIRY = datetime.date(2026, 12, 31)
+NPM_TAR_EXPIRY = datetime.date(2027, 1, 31)
+NPM_LOCK = 'models/g2/package-lock.json'
+NPM_TAR_VERSION = '7.5.24'
+NPM_TAR_ADVISORIES = {
+    'GHSA-25mm-r35j-6hgm': ('high', '>=7.5.22 <8.0.0'),
+    'GHSA-mhqm-9wj8-w7r4': ('high', '<8.0.0'),
+    'GHSA-jmj2-9c5q-vw73': ('high', '>=7.5.5 <8.0.0'),
+    'GHSA-hqgx-p3r3-2cfg': ('high', '<8.0.0'),
+    'GHSA-gvrf-jx37-rjv5': ('high', '<8.0.0'),
+    'GHSA-6wwr-g865-f46r': ('high', '>=7.5.22 <8.0.0'),
+    'GHSA-4pf9-5fpx-xmr6': ('high', '>=7.5.5 <8.0.0'),
+    'GHSA-3wwj-8j6r-q339': ('high', '>=7.5.5 <8.0.0'),
+    'GHSA-98v3-7xjr-fg83': ('high', '>=7.5.22 <8.0.0'),
+    'GHSA-wpwg-r92p-fjjh': ('high', '<8.0.0'),
+    'GHSA-rgjp-p5j7-w36x': ('high', '>=7.5.0 <8.0.0'),
+    'GHSA-qv2w-fc3h-pm27': ('high', '<8.0.0'),
+    'GHSA-p96f-8xj2-g85p': ('moderate', '>=7.0.0 <8.0.0'),
+    'GHSA-mpg7-vg3p-wc3m': ('high', '<8.0.0'),
+    'GHSA-ffhw-4r4q-5cwv': ('high', '<8.0.0'),
+    'GHSA-7c32-79xj-j3jp': ('high', '<8.0.2'),
+    'GHSA-72fp-85cc-g945': ('high', '>=7.5.22 <8.0.0'),
+    'GHSA-xm6h-2993-3ch9': ('high', '<8.0.0'),
+    'GHSA-9hmx-4f52-v64x': ('high', '<8.0.0'),
+    'GHSA-9239-v992-p74f': ('high', '<8.0.0'),
+    'GHSA-5qxq-cgm8-6j7r': ('high', '<8.0.0'),
+    'GHSA-343g-5v7x-x325': ('high', '<8.0.0'),
+}
 EXCEPTIONS = {
     'Cargo.lock': {
         ('RUSTSEC-2026-0543', 'chrono', '0.4.45'),
@@ -84,6 +111,60 @@ def validate_tracked_lockfiles(root):
                          f'unscanned={unscanned}, no-longer-tracked={stale}')
 
 
+def validate_npm(report, lock_root, returncode, today):
+    vulnerabilities = report.get('vulnerabilities')
+    if not isinstance(vulnerabilities, dict):
+        raise ValueError(f'npm audit returned no vulnerability map: {vulnerabilities!r}')
+    for name, finding in vulnerabilities.items():
+        if isinstance(finding, dict):
+            print(f'{NPM_LOCK}: npm finding {name} severity={finding.get("severity")} '
+                  f'range={finding.get("range")} nodes={finding.get("nodes")}', flush=True)
+
+    lockfile = lock_root / NPM_LOCK
+    lock = json.loads(lockfile.read_text())
+    packages = lock.get('packages', {})
+    tar_nodes = {
+        path: package.get('version')
+        for path, package in packages.items()
+        if path == 'node_modules/tar' or path.endswith('/node_modules/tar')
+    }
+    if tar_nodes != {'node_modules/tar': NPM_TAR_VERSION}:
+        raise ValueError(f'tar exception is obsolete or out of scope: {tar_nodes}')
+    if today > NPM_TAR_EXPIRY:
+        raise ValueError(f'tar advisory disposition expired on {NPM_TAR_EXPIRY}')
+
+    if set(vulnerabilities) != {'tar'}:
+        raise ValueError(f'tar exception is obsolete or new npm findings appeared: '
+                         f'{sorted(vulnerabilities) if isinstance(vulnerabilities, dict) else vulnerabilities}')
+    finding = vulnerabilities['tar']
+    if (finding.get('severity') != 'high'
+            or finding.get('range') != '<=8.0.1'
+            or finding.get('nodes') != ['node_modules/tar']
+            or finding.get('fixAvailable') is not True):
+        raise ValueError('tar aggregate finding changed; remove or re-review its disposition')
+    via = finding.get('via')
+    if not isinstance(via, list) or len(via) != len(NPM_TAR_ADVISORIES):
+        raise ValueError('tar advisory set changed; remove or re-review its disposition')
+
+    seen = set()
+    for advisory in via:
+        if not isinstance(advisory, dict) or advisory.get('name') != 'tar':
+            raise ValueError(f'unreviewed npm advisory record: {advisory!r}')
+        url = advisory.get('url', '')
+        ghsa = url.rsplit('/', 1)[-1]
+        expected = NPM_TAR_ADVISORIES.get(ghsa)
+        identity = (advisory.get('severity'), advisory.get('range'))
+        print(f'{NPM_LOCK}: excepted advisory {ghsa} tar@{NPM_TAR_VERSION} '
+              f'{identity[0]} {identity[1]} expires {NPM_TAR_EXPIRY}', flush=True)
+        if expected is None or identity != expected or ghsa in seen:
+            raise ValueError(f'unreviewed or changed npm advisory: {ghsa} {identity}')
+        seen.add(ghsa)
+    if seen != set(NPM_TAR_ADVISORIES):
+        raise ValueError(f'tar advisory set changed: missing={sorted(set(NPM_TAR_ADVISORIES) - seen)}')
+    if returncode != 1:
+        raise ValueError(f'npm audit exit status {returncode} did not match the reviewed findings')
+
+
 def main(scanner):
     failed = False
     root = Path.cwd()
@@ -115,6 +196,21 @@ def main(scanner):
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 print(f'{lockfile}: audit failed: {error}', file=sys.stderr)
                 failed = True
+    print(f'Auditing {NPM_LOCK}', flush=True)
+    try:
+        result = subprocess.run(
+            ['npm', 'audit', '--package-lock-only', '--ignore-scripts', '--no-fund', '--json'],
+            cwd=root / 'models/g2', capture_output=True, text=True, check=False,
+        )
+        if result.stderr:
+            print(result.stderr, file=sys.stderr, end='')
+        validate_npm(
+            json.loads(result.stdout), root, result.returncode,
+            datetime.datetime.now(datetime.timezone.utc).date(),
+        )
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f'{NPM_LOCK}: audit failed: {error}', file=sys.stderr)
+        failed = True
     print('Yanked-version checks are not included in this advisory scan.')
     return int(failed)
 
