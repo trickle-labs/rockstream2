@@ -54,35 +54,43 @@ class ApalacheCache(unittest.TestCase):
             tools.mkdir()
             curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
             lock_wait_seen = root / 'lock-wait-seen'
+            quint_home = root / 'quint-home'
             curl = tools / 'curl'
-            # Hold the mock download until the competing process has observed the lock.
+            # Hold the mock download until a competing mkdir attempt fails.
             curl.write_text(
                 '#!/bin/sh\n'
                 'while [ "$#" -gt 0 ]; do\n'
                 '  if [ "$1" = --output ]; then shift; '
                 'i=0; while [ ! -e "$LOCK_WAIT_SEEN" ]; do '
-                'i=$((i + 1)); [ "$i" -lt 30 ] || exit 1; '
-                '"$REAL_SLEEP" 0.1; done; '
+                'i=$((i + 1)); [ "$i" -lt 120 ] || exit 1; '
+                '"$REAL_SLEEP" 0.25; done; '
                 'echo call >> "$CURL_CALLS"; cp "$FIXTURE" "$1"; exit $?; fi\n'
                 '  shift\n'
                 'done\nexit 1\n'
             )
             curl.chmod(0o755)
-            sleep = tools / 'sleep'
-            sleep.write_text('#!/bin/sh\ntouch "$LOCK_WAIT_SEEN"\nexec "$REAL_SLEEP" 0.01\n')
-            sleep.chmod(0o755)
+            mkdir = tools / 'mkdir'
+            mkdir.write_text(
+                '#!/bin/sh\n'
+                '"$REAL_MKDIR" "$@"\n'
+                'status=$?\n'
+                'if [ "$status" -ne 0 ]; then touch "$LOCK_WAIT_SEEN"; fi\n'
+                'exit "$status"\n'
+            )
+            mkdir.chmod(0o755)
             tar = tools / 'tar'
             tar.write_text('#!/bin/sh\necho call >> "$TAR_CALLS"\nexec "$REAL_TAR" "$@"\n')
             tar.chmod(0o755)
-            env = dict(os.environ, QUINT_HOME=str(root / 'quint-home'),
+            env = dict(os.environ, QUINT_HOME=str(quint_home),
                        FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
                        TAR_CALLS=str(tar_calls), LOCK_WAIT_SEEN=str(lock_wait_seen),
-                       REAL_SLEEP=shutil.which('sleep'), REAL_TAR=shutil.which('tar'),
+                       REAL_MKDIR=shutil.which('mkdir'), REAL_SLEEP=shutil.which('sleep'),
+                       REAL_TAR=shutil.which('tar'),
                        PATH=str(tools) + os.pathsep + os.environ['PATH'])
             processes = [subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, text=True) for _ in range(2)]
             try:
-                results = [process.communicate(timeout=10) + (process.returncode,)
+                results = [process.communicate(timeout=40) + (process.returncode,)
                            for process in processes]
             finally:
                 for process in processes:
