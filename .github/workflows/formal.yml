@@ -17,17 +17,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Install locked Quint and verify Apalache
+      - name: Install locked Quint
         working-directory: models/g2
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          archive="$RUNNER_TEMP/apalache.tgz"
-          curl -fsSL --max-time 90 --max-filesize 200000000 -o "$archive" https://github.com/apalache-mc/apalache/releases/download/v0.62.4/apalache.tgz
-          echo "8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2  $archive" | sha256sum -c -
-          dest="$RUNNER_TEMP/quint/apalache-dist-0.62.4"
-          mkdir -p "$dest"
-          tar -xzf "$archive" -C "$dest"
-          test -x "$dest/apalache/bin/apalache-mc"
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Check induction, algebra, controls and replay fixtures
         run: |
           export JAVA_HOME="$JAVA_HOME_21_X64"
