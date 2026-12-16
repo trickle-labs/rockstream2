@@ -315,6 +315,43 @@ async fn source_identity_replay_and_first_post_restart_update_are_exact() {
         .await
         .unwrap();
     check(&recovered, token_c.position.0 + 1, a).await;
+
+    let before_limit = recovered.status();
+    let at_limit = accept_source(&mut recovered, source, incarnation, 400, b).await;
+    assert!(
+        matches!(
+            &at_limit,
+            Err(RuntimeError::Metadata(error))
+                if matches!(**error, DurableError::ResourceLimit)
+        ),
+        "source admission at cap returned {at_limit:?}"
+    );
+    assert!(matches!(
+        accept_source(&mut recovered, source, incarnation, 400, b).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::ResourceLimit)
+    ));
+    assert_eq!(recovered.status(), before_limit);
+    check(&recovered, token_c.position.0 + 1, a).await;
+    drop(recovered);
+
+    let mut capped = open(&store, 3, 4, &plan, None).await;
+    assert_eq!(capped.status().accepted_upper, Epoch(4));
+    assert_eq!(capped.status().published_upper, Epoch(4));
+    assert_eq!(
+        accept_source(&mut capped, source, incarnation, 300, a)
+            .await
+            .unwrap(),
+        AcceptResult::Accepted(token_c)
+    );
+    assert!(matches!(
+        accept_source(&mut capped, source, incarnation, 400, b).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::ResourceLimit)
+    ));
+    assert_eq!(capped.status().accepted_upper, Epoch(4));
+    assert_eq!(capped.status().published_upper, Epoch(4));
+    check(&capped, token_c.position.0 + 1, a).await;
 }
 
 #[tokio::test]

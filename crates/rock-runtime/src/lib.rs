@@ -1287,7 +1287,10 @@ impl<'plan> DurableJoinCount<'plan> {
         } = match accepted {
             Ok(receipt) => receipt,
             Err(error) => {
-                self.poisoned = true;
+                // A cap rejection is pre-CAS; keep the last certified cut readable unless admission state is uncertain.
+                if !matches!(&error, DurableError::ResourceLimit) || self.admission.is_poisoned() {
+                    self.poisoned = true;
+                }
                 return Err(RuntimeError::Metadata(Box::new(error)));
             }
         };
