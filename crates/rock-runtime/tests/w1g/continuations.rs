@@ -6,6 +6,8 @@ use rock_runtime::{RuntimeError, WriteToken};
 
 const BY_CUSTOMER: ViewId = ViewId([12; 16]);
 const MOVE: &str = "2,customer,-1,1,South,\n2,customer,1,1,North,\n";
+const MOVE_BACK: &str = "3,customer,-1,1,North,\n3,customer,1,1,South,\n";
+const SNAPSHOT: &str = "0,customer,1,1,South,\n0,customer,1,2,South,\n0,order,1,101,1,1000\n0,order,1,102,1,2500\n0,order,1,104,2,400\n";
 const PAIR: &str = "2,order,-1,101,1,1000
 2,order,1,101,1,1100
 3,order,-1,101,1,1100
@@ -99,6 +101,26 @@ async fn publish(runtime: &mut DurableJoinCount<'_>, cut: &FixtureCut, epoch: u6
     token
 }
 
+async fn accept_source(
+    runtime: &mut DurableJoinCount<'_>,
+    source: rock_meta::ClientId,
+    incarnation: ClientGeneration,
+    position: u64,
+    cut: &FixtureCut,
+) -> Result<AcceptResult, RuntimeError> {
+    runtime
+        .accept_source_transaction(
+            rock_meta::SourceTransactionIdentity {
+                source,
+                incarnation,
+                commit_position: rock_meta::SourcePosition(position),
+            },
+            schemas().to_vec(),
+            cut.input.changes.clone(),
+        )
+        .await
+}
+
 #[tokio::test]
 async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
     let plan = bind(QUERY, &schemas());
@@ -168,6 +190,131 @@ async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
             eprintln!("W1-G swap={swap} depth={depth} retained={retained} move_work={work}");
         }
     }
+}
+
+#[tokio::test]
+async fn source_identity_replay_and_first_post_restart_update_are_exact() {
+    let plan = bind(QUERY, &schemas());
+    let snapshot = replay(&schemas(), SNAPSHOT);
+    let move_a = replay(&schemas(), &format!("{SNAPSHOT}{MOVE}"));
+    let move_back = replay(&schemas(), &format!("{SNAPSHOT}{MOVE}{MOVE_BACK}"));
+    let a = &move_a[2];
+    let b = &move_back[3];
+    assert_eq!(b.expected, snapshot[0].expected);
+
+    let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let source = rock_meta::ClientId(0x5352_4301);
+    let incarnation = ClientGeneration(1);
+    let mut runtime = open(&store, 1, 4, &plan, None).await;
+    runtime
+        .register_generation(source, incarnation)
+        .await
+        .unwrap();
+    let mut unordered = snapshot[0].input.clone();
+    unordered.identity.client = source;
+    unordered.identity.generation = incarnation;
+    unordered.fence = runtime.fence();
+    unordered.source_transaction = Some(rock_meta::SourceTransactionIdentity {
+        source,
+        incarnation,
+        commit_position: rock_meta::SourcePosition(100),
+    });
+    assert!(matches!(
+        runtime.accept(unordered).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::SourceIdentityRequiresOrderedAdmission)
+    ));
+    assert_eq!(runtime.status().accepted_upper, Epoch(0));
+    for (sequence, cut) in snapshot.iter().take(1).enumerate() {
+        let mut input = cut.input.clone();
+        input.identity.sequence = Sequence(sequence as u64);
+        input.fence = runtime.fence();
+        let AcceptResult::Accepted(token) = runtime.accept(input).await.unwrap() else {
+            panic!("direct seed transaction was rejected")
+        };
+        runtime
+            .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token)
+            .await
+            .unwrap();
+    }
+
+    let AcceptResult::Accepted(token_a) = accept_source(&mut runtime, source, incarnation, 100, a)
+        .await
+        .unwrap()
+    else {
+        panic!("source transaction A was rejected")
+    };
+    runtime
+        .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token_a)
+        .await
+        .unwrap();
+    check(&runtime, token_a.position.0 + 1, a).await;
+
+    let AcceptResult::Accepted(token_b) = accept_source(&mut runtime, source, incarnation, 200, b)
+        .await
+        .unwrap()
+    else {
+        panic!("source transaction B was rejected")
+    };
+    runtime
+        .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token_b)
+        .await
+        .unwrap();
+    check(&runtime, token_b.position.0 + 1, b).await;
+    let head = runtime.status().accepted_upper;
+    assert!(matches!(
+        accept_source(&mut runtime, source, incarnation, 100, b).await,
+        Err(RuntimeError::Metadata(error)) if matches!(*error, DurableError::Admission(_))
+    ));
+    assert!(matches!(
+        accept_source(&mut runtime, source, incarnation, 150, a).await,
+        Err(RuntimeError::Metadata(error))
+            if matches!(*error, DurableError::SourcePositionOutOfOrder)
+    ));
+    assert_eq!(runtime.status().accepted_upper, head);
+    drop(runtime);
+
+    let mut recovered = open(&store, 2, 4, &plan, None).await;
+    let AcceptResult::Accepted(replayed_a) =
+        accept_source(&mut recovered, source, incarnation, 100, a)
+            .await
+            .unwrap()
+    else {
+        panic!("replayed source transaction A was rejected")
+    };
+    assert_eq!(replayed_a, token_a);
+    let AcceptResult::Accepted(replayed_b) =
+        accept_source(&mut recovered, source, incarnation, 200, b)
+            .await
+            .unwrap()
+    else {
+        panic!("replayed source transaction B was rejected")
+    };
+    assert_eq!(replayed_b, token_b);
+    assert_eq!(
+        recovered.status().accepted_upper,
+        token_b.position.checked_next().unwrap()
+    );
+    assert_eq!(
+        recovered.status().published_upper,
+        token_b.position.checked_next().unwrap()
+    );
+
+    let AcceptResult::Accepted(token_c) =
+        accept_source(&mut recovered, source, incarnation, 300, a)
+            .await
+            .unwrap()
+    else {
+        panic!("later identical source transaction C was rejected")
+    };
+    assert_ne!(token_c.identity, token_a.identity);
+    assert_ne!(token_c.position, token_a.position);
+    assert_eq!(recovered.status().accepted_upper, Epoch(4));
+    recovered
+        .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token_c)
+        .await
+        .unwrap();
+    check(&recovered, token_c.position.0 + 1, a).await;
 }
 
 #[tokio::test]

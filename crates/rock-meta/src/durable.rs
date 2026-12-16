@@ -2345,13 +2345,46 @@ impl DurableAdmission {
         changes: Vec<crate::PkChange>,
     ) -> Result<DurableInputReceipt, DurableError> {
         self.ensure_healthy()?;
+        let identity = self.source_input_identity(source_transaction).await?;
+        let input = InputTransaction {
+            identity,
+            fence,
+            schemas,
+            changes,
+            source_transaction: Some(source_transaction),
+        };
+        self.accept_with_receipt_inner(input).await
+    }
+
+    /// Check an ordered source retry without assigning or accepting new input.
+    pub async fn check_source_replay(
+        &self,
+        input: &InputTransaction,
+    ) -> Result<Option<DurableInputReceipt>, DurableError> {
+        self.ensure_healthy()?;
+        let Some(source_transaction) = input.source_transaction else {
+            return Err(DurableError::SourceIdentityMismatch);
+        };
+        if input.identity.client != source_transaction.source
+            || input.identity.generation != source_transaction.incarnation
+        {
+            return Err(DurableError::SourceIdentityMismatch);
+        }
+        self.check_replay_size(input)?;
+        let identity = self.source_input_identity(source_transaction).await?;
+        self.check_replay_with_identity(input, identity)
+    }
+
+    async fn source_input_identity(
+        &self,
+        source_transaction: SourceTransactionIdentity,
+    ) -> Result<InputIdentity, DurableError> {
         let client = self
             .manifest
             .clients
             .get(&source_transaction.source)
             .ok_or(DurableError::Admission(AdmissionError::UnknownClient))?;
         check_generation(client, source_transaction.incarnation)?;
-
         // shortcut: scan the bounded input log; persist a source cursor before raising its cap.
         let mut next_sequence = 0_u64;
         let mut last_position = None;
@@ -2396,18 +2429,11 @@ impl DurableAdmission {
         {
             return Err(DurableError::SourcePositionOutOfOrder);
         }
-        let input = InputTransaction {
-            identity: identity.unwrap_or(InputIdentity {
-                client: source_transaction.source,
-                generation: source_transaction.incarnation,
-                sequence: Sequence(next_sequence),
-            }),
-            fence,
-            schemas,
-            changes,
-            source_transaction: Some(source_transaction),
-        };
-        self.accept_with_receipt_inner(input).await
+        Ok(identity.unwrap_or(InputIdentity {
+            client: source_transaction.source,
+            generation: source_transaction.incarnation,
+            sequence: Sequence(next_sequence),
+        }))
     }
 
     /// Return a previously recorded outcome without modifying metadata. This
@@ -2417,24 +2443,37 @@ impl DurableAdmission {
         input: &InputTransaction,
     ) -> Result<Option<DurableInputReceipt>, DurableError> {
         self.ensure_healthy()?;
-        if input.changes.len() > self.limits.admission.max_changes_per_transaction
-            || transaction_bytes(&input.changes, input.changes.capacity())
-                .is_none_or(|bytes| bytes > self.limits.admission.max_transaction_bytes)
-        {
-            return Err(DurableError::ResourceLimit);
-        }
+        self.check_replay_with_identity(input, input.identity)
+    }
+
+    fn check_replay_with_identity(
+        &self,
+        input: &InputTransaction,
+        identity: InputIdentity,
+    ) -> Result<Option<DurableInputReceipt>, DurableError> {
+        self.check_replay_size(input)?;
         validate_source_identity(input)?;
         let payload = encode_payload(input, self.limits.max_segment_bytes)?;
         let digest = PayloadDigest(Sha256::digest(payload).into());
-        match self.recorded(input.identity, digest)? {
+        match self.recorded(identity, digest)? {
             Some(outcome) => Ok(Some(DurableInputReceipt {
-                identity: input.identity,
+                identity,
                 digest,
                 outcome,
             })),
             None if input.fence != self.manifest.fence => Err(DurableError::Fenced),
             None => Ok(None),
         }
+    }
+
+    fn check_replay_size(&self, input: &InputTransaction) -> Result<(), DurableError> {
+        if input.changes.len() > self.limits.admission.max_changes_per_transaction
+            || transaction_bytes(&input.changes, input.changes.capacity())
+                .is_none_or(|bytes| bytes > self.limits.admission.max_transaction_bytes)
+        {
+            return Err(DurableError::ResourceLimit);
+        }
+        Ok(())
     }
 
     /// Look up one still-retained durable outcome without resubmitting its payload.
