@@ -434,7 +434,7 @@ where
         })
     }
 
-    /// Return a cloneable source ingress sharing this server's bounded mutation queue.
+    /// Return a source ingress handle sharing this server's bounded mutation queue.
     pub fn source_admission_handle(&self) -> SourceAdmissionHandle {
         SourceAdmissionHandle {
             operation_tx: self.state.operation_tx.clone(),
