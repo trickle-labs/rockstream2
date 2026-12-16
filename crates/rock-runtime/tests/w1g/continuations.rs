@@ -249,6 +249,7 @@ async fn w15_cold_recovery_keeps_row_images_needed_for_first_source_update() {
         let mut recovered = open(&store, 2, 4, &plan, None).await;
         assert_eq!(recovered.status().accepted_upper, Epoch(1));
         assert_eq!(recovered.status().published_upper, Epoch(1));
+        check(&recovered, 1, initial).await;
         let snapshot_identity = InputIdentity {
             client: source,
             generation: incarnation,
@@ -326,7 +327,7 @@ async fn w15_cold_recovery_keeps_row_images_needed_for_first_source_update() {
         assert_eq!(recovered.status().published_upper, Epoch(2));
         check(&recovered, 2, after_move).await;
         eprintln!(
-            "W15 cold first update history={label} recovered_rows=3 retained_input_segments=2"
+            "W15 cold first update history={label} probed_key_images=3 accepted_source_transactions=2"
         );
     }
 
