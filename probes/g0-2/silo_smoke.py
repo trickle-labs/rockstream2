@@ -697,6 +697,7 @@ def slate_recovery(binary):
 def main():
     started = False
     postgres_name = None
+    postgres_source_evidence = None
     try:
         subprocess.run(["docker", "run", "-d", "--rm", "--name", NAME,
                         "-p", f"127.0.0.1:{PORT}:9000", "-e", f"MINIO_ROOT_USER={USER}",
@@ -771,10 +772,15 @@ def main():
             cdc_result = subprocess.run(
                 ["cargo", "test", "-p", "rock-cli", "--locked", "--features",
                  "test-publication-gate", "--test", "local_quickstart", cdc_test,
-                 "--", "--ignored", "--exact"],
+                 "--", "--show-output", "--ignored", "--exact"],
                 timeout=460, env=cli_env, capture_output=True,
             )
             validate_cli_smoke_result(cdc_result, cdc_test)
+            evidence_lines = [line for line in cdc_result.stdout.decode("utf-8").splitlines()
+                              if line.startswith("MS100_SOURCE_EVIDENCE ")]
+            if len(evidence_lines) != 1:
+                raise AssertionError("PostgreSQL Silo test did not emit one sanitized evidence line")
+            postgres_source_evidence = evidence_lines[0]
         elif len(sys.argv) > 2:
             raise ValueError("usage: silo_smoke.py [slate-probe-binary]")
         print(json.dumps({"result": "pass", "image": IMAGE,
@@ -782,6 +788,7 @@ def main():
                           "cli_silo_w1g": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_pending_crash": "pass" if len(sys.argv) == 2 else "not run",
                           "postgres_silo_w1g_replay": "pass" if len(sys.argv) == 2 else "not run",
+                          "postgres_source_evidence": postgres_source_evidence,
                           "lost_response_transport": "pass",
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],

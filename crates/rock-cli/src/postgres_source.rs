@@ -15,11 +15,11 @@ use rock_core::{
     decimal::{Decimal, DecimalType},
 };
 use rock_meta::{
-    ClientGeneration, ClientId, PkChange, PrimaryKey, RelationSchema, SourcePosition,
+    ClientGeneration, ClientId, DurableError, PkChange, PrimaryKey, RelationSchema, SourcePosition,
     SourceTransactionIdentity,
 };
-use rock_runtime::AcceptResult;
-use rock_server::SourceAdmissionHandle;
+use rock_runtime::{AcceptResult, RuntimeError};
+use rock_server::{ServerError, SourceAdmissionHandle};
 use std::{
     collections::{BTreeMap, HashMap},
     error::Error,
@@ -471,17 +471,43 @@ async fn accept_and_publish(
     schemas: &[RelationSchema; 2],
     changes: Vec<PkChange>,
 ) -> Result<(), Box<dyn Error>> {
-    match admission
+    let source = identity.source.0;
+    let position = identity.commit_position.0;
+    let accepted = match admission
         .accept_transaction(identity, schemas.to_vec(), changes)
-        .await?
+        .await
     {
-        AcceptResult::Accepted(token) => admission.wait_for_publication(token).await?,
+        Ok(accepted) => accepted,
+        Err(error) => {
+            let outcome = match &error {
+                ServerError::Runtime(RuntimeError::Metadata(error))
+                    if matches!(error.as_ref(), DurableError::ResourceLimit) =>
+                {
+                    "ResourceLimit"
+                }
+                _ => "error",
+            };
+            eprintln!(
+                "PostgreSQL source admission failed source={source:032x} lsn={position:016X} outcome={outcome}"
+            );
+            return Err(error.into());
+        }
+    };
+    let token = match accepted {
+        AcceptResult::Accepted(token) => {
+            eprintln!("PostgreSQL source admitted source={source:032x} lsn={position:016X}");
+            token
+        }
         AcceptResult::Rejected(outcome) => {
+            eprintln!(
+                "PostgreSQL source rejected source={source:032x} lsn={position:016X} outcome={outcome:?}"
+            );
             return Err(invalid(&format!(
                 "PostgreSQL source transaction rejected: {outcome:?}"
             )));
         }
-    }
+    };
+    admission.wait_for_publication(token).await?;
     Ok(())
 }
 

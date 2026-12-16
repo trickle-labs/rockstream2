@@ -540,7 +540,7 @@ impl RunningServer {
     }
 
     #[cfg(any(unix, feature = "test-publication-gate"))]
-    async fn kill(mut self) {
+    async fn kill(mut self) -> String {
         let mut child = self.child.take().expect("server process exists");
         child.kill().expect("kill the local server process");
         let status = tokio::task::spawn_blocking(move || child.wait())
@@ -551,6 +551,17 @@ impl RunningServer {
             !status.success(),
             "SIGKILL unexpectedly exited successfully"
         );
+        let diagnostic = self
+            .stderr
+            .recv_timeout(Duration::from_secs(1))
+            .expect("capture killed process diagnostics");
+        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+            assert!(
+                !diagnostic.contains(secret),
+                "killed process diagnostics leaked a configured secret"
+            );
+        }
+        diagnostic
     }
 
     #[cfg(feature = "test-publication-gate")]
@@ -725,6 +736,12 @@ async fn silo_w1g_accepts_publishes_and_recovers() {
 #[ignore = "requires a fresh disposable PostgreSQL 18 database and local Silo bucket"]
 async fn silo_postgres_w1g_replays_accepted_transaction_before_feedback()
 -> Result<(), Box<dyn Error>> {
+    fn field<'a>(line: &'a str, name: &str) -> &'a str {
+        line.split_whitespace()
+            .find_map(|part| part.strip_prefix(name)?.strip_prefix('='))
+            .unwrap_or_else(|| panic!("missing {name} in source diagnostic: {line}"))
+    }
+
     assert_eq!(
         std::env::var("ROCKSTREAM_SILO_ISOLATED").as_deref(),
         Ok("1")
@@ -991,8 +1008,53 @@ async fn silo_postgres_w1g_replays_accepted_transaction_before_feedback()
     assert_eq!(held_slot.get::<_, Option<String>>(1), slot_before);
     drop(reader);
     reader_connection.abort();
-    server.kill().await;
+    let pre_restart_diagnostics = server.kill().await;
     fs::remove_file(data.0.join("source-publication-gate"))?;
+    let admitted_before_restart: Vec<_> = pre_restart_diagnostics
+        .lines()
+        .filter(|line| line.contains(" source admitted "))
+        .collect();
+    assert_eq!(
+        admitted_before_restart.len(),
+        2,
+        "snapshot and A are admitted"
+    );
+    let source_id = field(admitted_before_restart[0], "source");
+    let snapshot_lsn = pre_restart_diagnostics
+        .lines()
+        .find(|line| line.starts_with("PostgreSQL source exported snapshot "))
+        .map(|line| field(line, "lsn"))
+        .expect("capture exported snapshot fence");
+    assert_eq!(field(admitted_before_restart[0], "lsn"), snapshot_lsn);
+    assert!(
+        admitted_before_restart
+            .iter()
+            .all(|line| field(line, "source") == source_id)
+    );
+    let ready = pre_restart_diagnostics
+        .lines()
+        .find(|line| line.starts_with("PostgreSQL source ready "))
+        .expect("capture source startup state");
+    assert_eq!(field(ready, "source"), source_id);
+    assert!(field(ready, "slot").starts_with("rockstream_w1g_"));
+    assert_eq!(field(ready, "durable_lsn"), snapshot_lsn);
+    assert_eq!(field(ready, "feedback_lsn"), snapshot_lsn);
+    let accepted_a_lsn = field(admitted_before_restart[1], "lsn");
+    let published_before_restart: Vec<_> = pre_restart_diagnostics
+        .lines()
+        .filter(|line| line.starts_with("PostgreSQL source published "))
+        .collect();
+    assert_eq!(
+        published_before_restart.len(),
+        1,
+        "only transaction A publishes before the crash"
+    );
+    assert_eq!(field(published_before_restart[0], "source"), source_id);
+    assert_eq!(field(published_before_restart[0], "lsn"), accepted_a_lsn);
+    assert_eq!(
+        field(published_before_restart[0], "feedback"),
+        accepted_a_lsn
+    );
 
     let mut restarted =
         RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url);
@@ -1068,6 +1130,56 @@ async fn silo_postgres_w1g_replays_accepted_transaction_before_feedback()
         diagnostic.contains("ResourceLimit"),
         "the fifth source input must fail at the retained-input cap: {diagnostic}"
     );
+    let admitted_after_restart: Vec<_> = diagnostic
+        .lines()
+        .filter(|line| line.contains(" source admitted "))
+        .collect();
+    assert_eq!(
+        admitted_after_restart.len(),
+        2,
+        "B replays before C is admitted"
+    );
+    assert!(
+        admitted_after_restart
+            .iter()
+            .all(|line| field(line, "source") == source_id)
+    );
+    let accepted_b_lsn = field(admitted_after_restart[0], "lsn");
+    let accepted_c_lsn = field(admitted_after_restart[1], "lsn");
+    assert_eq!(
+        lsn_value(&replay_feedback),
+        u64::from_str_radix(accepted_b_lsn, 16)?,
+        "publication after restart advances feedback exactly through B"
+    );
+    assert_eq!(
+        slot_before.as_deref().map(lsn_value),
+        Some(u64::from_str_radix(accepted_a_lsn, 16)?),
+        "A's feedback remains at its exact source cut before the crash"
+    );
+    let rejected_d = diagnostic
+        .lines()
+        .find(|line| line.starts_with("PostgreSQL source admission failed "))
+        .expect("capture cap-rejected transaction D");
+    assert_eq!(field(rejected_d, "source"), source_id);
+    let rejected_d_lsn = field(rejected_d, "lsn");
+    assert!(field(rejected_d, "outcome").contains("ResourceLimit"));
+    let published_after_restart: Vec<_> = diagnostic
+        .lines()
+        .filter(|line| line.starts_with("PostgreSQL source published "))
+        .collect();
+    assert_eq!(
+        published_after_restart.len(),
+        2,
+        "B and C publish after restart"
+    );
+    assert_eq!(field(published_after_restart[0], "source"), source_id);
+    assert_eq!(field(published_after_restart[0], "lsn"), accepted_b_lsn);
+    assert_eq!(field(published_after_restart[1], "source"), source_id);
+    assert_eq!(field(published_after_restart[1], "lsn"), accepted_c_lsn);
+    assert_eq!(
+        field(published_after_restart[1], "feedback"),
+        accepted_c_lsn
+    );
     let stopped_slot = source
         .query_one(
             "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name LIKE 'rockstream_w1g_%' AND database = current_database()",
@@ -1078,6 +1190,19 @@ async fn silo_postgres_w1g_replays_accepted_transaction_before_feedback()
     assert_eq!(
         stopped_slot.get::<_, Option<String>>(1),
         feedback_before_cap
+    );
+    assert_eq!(
+        feedback_before_cap.as_deref().map(lsn_value),
+        Some(u64::from_str_radix(accepted_c_lsn, 16)?),
+        "feedback after C matches its admitted source cut"
+    );
+    assert_eq!(
+        stopped_slot
+            .get::<_, Option<String>>(1)
+            .as_deref()
+            .map(lsn_value),
+        Some(u64::from_str_radix(accepted_c_lsn, 16)?),
+        "the cap rejection does not acknowledge D"
     );
 
     drop(reader);
@@ -1092,6 +1217,22 @@ async fn silo_postgres_w1g_replays_accepted_transaction_before_feedback()
         .await?;
     assert_eq!(recovered_progress.get::<_, i64>(0), base_accepted + 3);
     assert_eq!(recovered_progress.get::<_, i64>(2), base_published + 3);
+    println!(
+        "MS100_SOURCE_EVIDENCE source={source_id} slot={} snapshot_lsn={snapshot_lsn} accepted_a_lsn={accepted_a_lsn} published_a_lsn={} feedback_a_lsn={} accepted_b_lsn={accepted_b_lsn} replay_published_b_lsn={} replay_feedback_b_lsn={} accepted_c_lsn={accepted_c_lsn} published_c_lsn={} feedback_c_lsn={} rejected_d_lsn={rejected_d_lsn} feedback_after_d_lsn={} accepted_cut={} published_cut={}",
+        field(ready, "slot"),
+        field(published_before_restart[0], "lsn"),
+        field(published_before_restart[0], "feedback"),
+        field(published_after_restart[0], "lsn"),
+        replay_feedback,
+        field(published_after_restart[1], "lsn"),
+        field(published_after_restart[1], "feedback"),
+        stopped_slot
+            .get::<_, Option<String>>(1)
+            .as_deref()
+            .unwrap_or("none"),
+        recovered_progress.get::<_, i64>(0),
+        recovered_progress.get::<_, i64>(2),
+    );
     drop(recovered_reader);
     recovered_connection.abort();
     cold_recovery.stop().await;
