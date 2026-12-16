@@ -53,22 +53,29 @@ class ApalacheCache(unittest.TestCase):
             tools = root / 'bin'
             tools.mkdir()
             curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
+            lock_wait_seen = root / 'lock-wait-seen'
             curl = tools / 'curl'
+            # Hold the mock download until the competing process has observed the lock.
             curl.write_text(
                 '#!/bin/sh\n'
                 'while [ "$#" -gt 0 ]; do\n'
-                '  if [ "$1" = --output ]; then shift; sleep 0.2; '
+                '  if [ "$1" = --output ]; then shift; '
+                'while [ ! -e "$LOCK_WAIT_SEEN" ]; do "$REAL_SLEEP" 0.01; done; '
                 'echo call >> "$CURL_CALLS"; cp "$FIXTURE" "$1"; exit $?; fi\n'
                 '  shift\n'
                 'done\nexit 1\n'
             )
             curl.chmod(0o755)
+            sleep = tools / 'sleep'
+            sleep.write_text('#!/bin/sh\ntouch "$LOCK_WAIT_SEEN"\nexec "$REAL_SLEEP" 0.01\n')
+            sleep.chmod(0o755)
             tar = tools / 'tar'
             tar.write_text('#!/bin/sh\necho call >> "$TAR_CALLS"\nexec "$REAL_TAR" "$@"\n')
             tar.chmod(0o755)
             env = dict(os.environ, QUINT_HOME=str(root / 'quint-home'),
                        FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
-                       TAR_CALLS=str(tar_calls), REAL_TAR=shutil.which('tar'),
+                       TAR_CALLS=str(tar_calls), LOCK_WAIT_SEEN=str(lock_wait_seen),
+                       REAL_SLEEP=shutil.which('sleep'), REAL_TAR=shutil.which('tar'),
                        PATH=str(tools) + os.pathsep + os.environ['PATH'])
             processes = [subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, text=True) for _ in range(2)]
