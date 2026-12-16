@@ -516,7 +516,7 @@ dependencies = [
  "log",
  "object_store",
  "parking_lot",
- "sqlparser",
+ "sqlparser 0.63.0",
  "tempfile",
  "tokio",
  "url",
@@ -592,7 +592,7 @@ dependencies = [
  "num-traits",
  "object_store",
  "recursive",
- "sqlparser",
+ "sqlparser 0.63.0",
  "tokio",
  "uuid",
  "web-time",
@@ -763,7 +763,7 @@ dependencies = [
  "recursive",
  "serde",
  "serde_json",
- "sqlparser",
+ "sqlparser 0.63.0",
 ]
 
 [[package]]
@@ -1106,7 +1106,7 @@ dependencies = [
  "log",
  "recursive",
  "regex",
- "sqlparser",
+ "sqlparser 0.63.0",
  "stacker",
 ]
 
@@ -1767,7 +1767,7 @@ version = "0.1.0"
 dependencies = [
  "arrow",
  "datafusion",
- "sqlparser",
+ "sqlparser 0.64.0",
  "tokio",
 ]
 
@@ -2165,6 +2165,15 @@ dependencies = [
  "log",
  "recursive",
  "sqlparser_derive",
+]
+
+[[package]]
+name = "sqlparser"
+version = "0.64.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "92e0d273b4f8ddd14a35ed36862acbc9cc96cec578e36ee1881a9d42e0e0f2c8"
+dependencies = [
+ "log",
 ]
 
 [[package]]
