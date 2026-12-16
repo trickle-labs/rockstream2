@@ -19,6 +19,7 @@ use tokio_postgres::{
 
 const PASSWORD: &str = "rockstream-local-quickstart-password";
 const READER_PASSWORD: &str = "rockstream-query-reader-password";
+const POSTGRES_TEST_PASSWORD: &str = "rockstream-postgres-source-test-only";
 static NEXT_LOCAL_DATA_ID: AtomicU64 = AtomicU64::new(0);
 
 struct LocalData(PathBuf);
@@ -351,7 +352,11 @@ impl RunningServer {
         }
         command
             .env_remove("ROCKSTREAM_LOCAL_PASSWORD")
+            .env_remove("ROCKSTREAM_POSTGRES_SOURCE_URL")
+            .env_remove("ROCKSTREAM_POSTGRES_PUBLICATION")
             .env_remove("ROCKSTREAM_TEST_PUBLICATION_GATE_DIR")
+            .env_remove("ROCKSTREAM_TEST_SNAPSHOT_GATE_DIR")
+            .env_remove("ROCKSTREAM_TEST_SOURCE_GATE_DIR")
             .env("ROCKSTREAM_LOCAL_PASSWORD_FILE", &password_file);
         #[cfg(feature = "test-publication-gate")]
         if pause_after_accept {
@@ -372,17 +377,32 @@ impl RunningServer {
         grant_select: bool,
         silo: Option<(&str, &str, &str)>,
     ) -> Self {
-        let mut child = Self::command(
+        Self::start_command(Self::command(
             data,
             allow_view_drop,
             pause_after_accept,
             grant_select,
             silo,
-        )
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start local Rockstream executable");
+        ))
+    }
+
+    #[cfg(feature = "test-publication-gate")]
+    fn start_postgres_source(data: &LocalData, silo: (&str, &str, &str), source_url: &str) -> Self {
+        let mut command = Self::command(data, false, false, false, Some(silo));
+        command
+            .env("ROCKSTREAM_POSTGRES_SOURCE_URL", source_url)
+            .env("ROCKSTREAM_POSTGRES_PUBLICATION", "rockstream_w1g")
+            .env("ROCKSTREAM_TEST_SNAPSHOT_GATE_DIR", &data.0)
+            .env("ROCKSTREAM_TEST_SOURCE_GATE_DIR", &data.0);
+        Self::start_command(command)
+    }
+
+    fn start_command(mut command: Command) -> Self {
+        let mut child = command
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("start local Rockstream executable");
         let stdout = child.stdout.take().expect("capture readiness output");
         let mut stderr_capture = child.stderr.take().expect("capture startup diagnostics");
         let (stderr_sender, stderr) = mpsc::channel();
@@ -435,7 +455,7 @@ impl RunningServer {
             }
         };
         assert!(line.starts_with("READY "), "unexpected readiness: {line}");
-        for secret in [PASSWORD, READER_PASSWORD] {
+        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
             assert!(
                 !line.contains(secret),
                 "CLI readiness output leaked a configured secret"
@@ -486,7 +506,7 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
-        for secret in [PASSWORD, READER_PASSWORD] {
+        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
             assert!(
                 !diagnostic.contains(secret),
                 "startup diagnostics leaked a configured secret"
@@ -511,7 +531,7 @@ impl RunningServer {
             .stderr
             .recv_timeout(Duration::from_secs(1))
             .unwrap_or_else(|error| format!("<startup diagnostics unavailable: {error}>"));
-        for secret in [PASSWORD, READER_PASSWORD] {
+        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
             assert!(
                 !diagnostic.contains(secret),
                 "CLI diagnostics leaked a configured secret"
@@ -531,6 +551,84 @@ impl RunningServer {
             !status.success(),
             "SIGKILL unexpectedly exited successfully"
         );
+    }
+
+    #[cfg(feature = "test-publication-gate")]
+    async fn wait_failure(mut self) -> String {
+        let mut child = self.child.take().expect("server process exists");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("inspect source failure exit") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                child
+                    .kill()
+                    .expect("stop source process after test timeout");
+                let _ = child.wait();
+                panic!("source process did not fail within 30 seconds");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(
+            !status.success(),
+            "source failure unexpectedly exited cleanly"
+        );
+        let diagnostic = self
+            .stderr
+            .recv_timeout(Duration::from_secs(1))
+            .expect("capture source failure diagnostic");
+        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+            assert!(
+                !diagnostic.contains(secret),
+                "source failure leaked a password"
+            );
+        }
+        diagnostic
+    }
+
+    #[cfg(feature = "test-publication-gate")]
+    async fn wait_start_failure(mut self) -> String {
+        let mut child = self.child.take().expect("server process exists");
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("inspect source startup exit") {
+                break status;
+            }
+            if std::time::Instant::now() >= deadline {
+                child
+                    .kill()
+                    .expect("stop source startup after test timeout");
+                let _ = child.wait();
+                panic!("source process did not reject the missing slot within 30 seconds");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        assert!(
+            !status.success(),
+            "missing source slot unexpectedly started"
+        );
+        let ready = self.ready.take().expect("readiness checked once");
+        let output =
+            tokio::task::spawn_blocking(move || ready.recv_timeout(Duration::from_secs(1)))
+                .await
+                .expect("readiness reader did not panic")
+                .expect("capture source startup stdout closure");
+        assert!(
+            output.is_none(),
+            "source emitted READY despite its missing slot"
+        );
+        let diagnostic = self
+            .stderr
+            .recv_timeout(Duration::from_secs(1))
+            .expect("capture missing-slot diagnostic");
+        for secret in [PASSWORD, READER_PASSWORD, POSTGRES_TEST_PASSWORD] {
+            assert!(
+                !diagnostic.contains(secret),
+                "startup failure leaked a password"
+            );
+        }
+        diagnostic
     }
 }
 
@@ -620,6 +718,497 @@ async fn silo_w1g_accepts_publishes_and_recovers() {
     })
     .await
     .expect("Silo driver exceeded timeout");
+}
+
+#[cfg(all(unix, feature = "test-publication-gate"))]
+#[tokio::test]
+#[ignore = "requires a fresh disposable PostgreSQL 18 database and local Silo bucket"]
+async fn silo_postgres_w1g_replays_accepted_transaction_before_feedback()
+-> Result<(), Box<dyn Error>> {
+    assert_eq!(
+        std::env::var("ROCKSTREAM_SILO_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let source_url = std::env::var("ROCKSTREAM_TEST_POSTGRES_SOURCE_URL")?;
+    let port = std::env::var("ROCKSTREAM_SILO_PORT")?;
+    let bucket = std::env::var("ROCKSTREAM_SILO_BUCKET")?;
+    let proxy = "http://127.0.0.1:9";
+    let (mut source, source_connection) = tokio_postgres::connect(&source_url, NoTls).await?;
+    let source_connection = tokio::spawn(async move {
+        let _ = source_connection.await;
+    });
+    let user_tables: i64 = source
+        .query_one(
+            "SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename NOT LIKE 'pg_%'",
+            &[],
+        )
+        .await?
+        .get(0);
+    let slots: i64 = source
+        .query_one(
+            "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(user_tables, 0, "the PostgreSQL test database must be empty");
+    assert_eq!(slots, 0, "the PostgreSQL test database must have no slots");
+    source
+        .batch_execute(
+            "CREATE TABLE public.customers (customer_id bigint PRIMARY KEY, region text COLLATE \"C\" NOT NULL); \
+             ALTER TABLE public.customers REPLICA IDENTITY FULL; \
+             CREATE TABLE public.orders (order_id bigint PRIMARY KEY, customer_id bigint NOT NULL, amount numeric(18,2) NOT NULL); \
+             ALTER TABLE public.orders REPLICA IDENTITY FULL; \
+             CREATE PUBLICATION rockstream_w1g FOR TABLE public.customers, public.orders WITH (publish = 'insert'); \
+             INSERT INTO public.customers VALUES (1, 'North'), (2, 'South'); \
+             INSERT INTO public.orders VALUES (101, 1, 10.00), (102, 1, 20.00), (103, 2, 7.00);",
+        )
+        .await?;
+    let data = LocalData::new();
+    let incomplete_publication =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        incomplete_publication.contains("must publish INSERT, UPDATE, DELETE, and TRUNCATE"),
+        "publication missing operations must fail before READY: {incomplete_publication}"
+    );
+    source
+        .batch_execute(
+            "DROP PUBLICATION rockstream_w1g; \
+             CREATE PUBLICATION rockstream_w1g FOR TABLE public.customers WHERE (customer_id > 0), public.orders;",
+        )
+        .await?;
+    let filtered_publication =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        filtered_publication.contains("cannot filter rows or columns"),
+        "row-filtered publication must fail before READY: {filtered_publication}"
+    );
+    source
+        .batch_execute(
+            "DROP PUBLICATION rockstream_w1g; \
+             CREATE PUBLICATION rockstream_w1g FOR TABLE public.customers (customer_id, region), public.orders (order_id, customer_id, amount);",
+        )
+        .await?;
+    let column_listed_publication =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        column_listed_publication.contains("cannot filter rows or columns"),
+        "column-listed publication must fail before READY: {column_listed_publication}"
+    );
+    source
+        .batch_execute(
+            "DROP PUBLICATION rockstream_w1g; \
+             CREATE PUBLICATION rockstream_w1g FOR TABLE public.customers, public.orders; \
+             CREATE COLLATION rockstream_test_ci (provider = icu, locale = 'und-u-ks-level1', deterministic = false); \
+             ALTER TABLE public.customers ALTER COLUMN region TYPE text COLLATE rockstream_test_ci;",
+        )
+        .await?;
+    let incompatible_collation =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        incompatible_collation.contains("do not match the certified W1-G schema"),
+        "non-binary source collation must fail before READY: {incompatible_collation}"
+    );
+    source
+        .batch_execute(
+            "ALTER TABLE public.customers ALTER COLUMN region TYPE text COLLATE \"C\"; \
+             DROP COLLATION rockstream_test_ci; \
+             ALTER TABLE public.customers REPLICA IDENTITY DEFAULT;",
+        )
+        .await?;
+    let missing_before_image =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        missing_before_image.contains("must use REPLICA IDENTITY FULL"),
+        "a source without full before-images must fail before READY: {missing_before_image}"
+    );
+    let slots: i64 = source
+        .query_one(
+            "SELECT count(*) FROM pg_replication_slots WHERE database = current_database()",
+            &[],
+        )
+        .await?
+        .get(0);
+    assert_eq!(slots, 0, "rejected preflights must not create a slot");
+    source
+        .batch_execute("ALTER TABLE public.customers REPLICA IDENTITY FULL")
+        .await?;
+    source
+        .batch_execute(
+            "UPDATE public.customers SET region = repeat('x', 4097) WHERE customer_id = 1",
+        )
+        .await?;
+    fs::write(data.0.join("snapshot-resume"), b"allow bounded rejection")?;
+    let oversized_snapshot =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        oversized_snapshot.contains("customer region above 4096 bytes"),
+        "oversized snapshot values must fail before admission: {oversized_snapshot}"
+    );
+    let slot_name: String = source
+        .query_one(
+            "SELECT slot_name FROM pg_replication_slots WHERE database = current_database()",
+            &[],
+        )
+        .await?
+        .get(0);
+    source
+        .execute("SELECT pg_drop_replication_slot($1)", &[&slot_name])
+        .await?;
+    source
+        .batch_execute("UPDATE public.customers SET region = 'North' WHERE customer_id = 1")
+        .await?;
+    fs::remove_file(data.0.join("snapshot-resume"))?;
+    fs::remove_file(data.0.join("snapshot-exported"))?;
+    let mut empty_store =
+        RunningServer::start_with_store(&data, false, false, false, Some((&port, &bucket, proxy)));
+    let empty_address = empty_store.address().await;
+    let (empty_reader, empty_connection) = connect(&empty_address).await;
+    let empty_progress = empty_reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(empty_progress.get::<_, i64>(0), 0);
+    assert_eq!(empty_progress.get::<_, i64>(2), 0);
+    drop(empty_reader);
+    empty_connection.abort();
+    empty_store.stop().await;
+    let baseline = postgres_w1g_rows(&source).await;
+    assert_eq!(baseline, expected_w1g_cut(1));
+
+    fs::write(data.0.join("source-stream-gate"), b"pause WAL consumption")?;
+    let mut server =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url);
+    wait_for_file(data.0.join("snapshot-exported"), Duration::from_secs(30)).await;
+    let transaction = source.transaction().await?;
+    transaction
+        .execute(
+            "UPDATE public.customers SET region = 'South' WHERE customer_id = 1",
+            &[],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE public.orders SET amount = 25.00 WHERE order_id = 102",
+            &[],
+        )
+        .await?;
+    transaction
+        .execute("INSERT INTO public.orders VALUES (104, 2, 8.00)", &[])
+        .await?;
+    transaction.commit().await?;
+    let after_a = postgres_w1g_rows(&source).await;
+    assert_eq!(
+        after_a,
+        vec![("South".to_owned(), "4".to_owned(), "50.00".to_owned())]
+    );
+    fs::write(data.0.join("snapshot-resume"), b"read exported snapshot")?;
+
+    let address = server.address().await;
+    wait_for_file(data.0.join("source-stream-ready"), Duration::from_secs(30)).await;
+    let (reader, reader_connection) = connect(&address).await;
+    reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(read_rows(&reader).await, baseline);
+    let base_progress = reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    let base_accepted: i64 = base_progress.get(0);
+    let base_published: i64 = base_progress.get(2);
+    assert_eq!(base_accepted, base_published);
+    fs::write(data.0.join("source-stream-resume"), b"consume WAL")?;
+    fs::remove_file(data.0.join("source-stream-gate"))?;
+    wait_for_rows(&reader, &after_a).await;
+    let after_snapshot_progress = reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(after_snapshot_progress.get::<_, i64>(0), base_accepted + 1);
+    assert_eq!(after_snapshot_progress.get::<_, i64>(2), base_published + 1);
+    let slot_before = source
+        .query_one(
+            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name LIKE 'rockstream_w1g_%' AND database = current_database()",
+            &[],
+        )
+        .await?
+        .get::<_, Option<String>>(0);
+
+    fs::write(
+        data.0.join("source-publication-gate"),
+        b"pause next source commit",
+    )?;
+    let transaction = source.transaction().await?;
+    transaction
+        .execute(
+            "UPDATE public.customers SET region = 'North' WHERE customer_id = 1",
+            &[],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE public.orders SET amount = 20.00 WHERE order_id = 102",
+            &[],
+        )
+        .await?;
+    transaction
+        .execute("DELETE FROM public.orders WHERE order_id = 104", &[])
+        .await?;
+    assert_eq!(
+        read_rows(&reader).await,
+        after_a,
+        "uncommitted source rows leaked"
+    );
+    transaction.commit().await?;
+    assert_eq!(postgres_w1g_rows(&source).await, baseline);
+    wait_for_file(data.0.join("publication-pending"), Duration::from_secs(30)).await;
+    let held_progress = reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert!(held_progress.get::<_, i64>(0) > held_progress.get::<_, i64>(2));
+    assert_eq!(
+        read_rows(&reader).await,
+        after_a,
+        "unpublished input became visible"
+    );
+    let held_slot = source
+        .query_one(
+            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name LIKE 'rockstream_w1g_%' AND database = current_database()",
+            &[],
+        )
+        .await?;
+    assert!(held_slot.get::<_, bool>(0));
+    assert_eq!(held_slot.get::<_, Option<String>>(1), slot_before);
+    drop(reader);
+    reader_connection.abort();
+    server.kill().await;
+    fs::remove_file(data.0.join("source-publication-gate"))?;
+
+    let mut restarted =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url);
+    let restart_address = restarted.address().await;
+    let (reader, reader_connection) = connect(&restart_address).await;
+    wait_for_rows(&reader, &baseline).await;
+    let replayed = reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(replayed.get::<_, i64>(0), base_accepted + 2);
+    assert_eq!(replayed.get::<_, i64>(2), base_published + 2);
+    let replay_slot = source
+        .query_one(
+            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name LIKE 'rockstream_w1g_%' AND database = current_database()",
+            &[],
+        )
+        .await?;
+    assert!(replay_slot.get::<_, bool>(0));
+    let replay_feedback = replay_slot
+        .get::<_, Option<String>>(1)
+        .expect("replayed source transaction advances slot feedback");
+    let lsn_value = |lsn: &str| -> u64 {
+        let (high, low) = lsn.split_once('/').expect("valid PostgreSQL LSN");
+        (u64::from(u32::from_str_radix(high, 16).expect("valid LSN high word")) << 32)
+            | u64::from(u32::from_str_radix(low, 16).expect("valid LSN low word"))
+    };
+    assert!(
+        slot_before.as_deref().map(lsn_value).unwrap_or_default() < lsn_value(&replay_feedback)
+    );
+
+    let transaction = source.transaction().await?;
+    transaction
+        .execute(
+            "UPDATE public.customers SET region = 'South' WHERE customer_id = 1",
+            &[],
+        )
+        .await?;
+    transaction
+        .execute(
+            "UPDATE public.orders SET amount = 25.00 WHERE order_id = 102",
+            &[],
+        )
+        .await?;
+    transaction
+        .execute("INSERT INTO public.orders VALUES (104, 2, 8.00)", &[])
+        .await?;
+    transaction.commit().await?;
+    assert_eq!(postgres_w1g_rows(&source).await, after_a);
+    wait_for_rows(&reader, &after_a).await;
+    let final_progress = reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(final_progress.get::<_, i64>(0), base_accepted + 3);
+    assert_eq!(final_progress.get::<_, i64>(2), base_published + 3);
+    let feedback_before_cap = source
+        .query_one(
+            "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name LIKE 'rockstream_w1g_%' AND database = current_database()",
+            &[],
+        )
+        .await?
+        .get::<_, Option<String>>(0);
+    let transaction = source.transaction().await?;
+    transaction
+        .execute(
+            "UPDATE public.orders SET amount = 9.00 WHERE order_id = 104",
+            &[],
+        )
+        .await?;
+    transaction.commit().await?;
+    assert_ne!(postgres_w1g_rows(&source).await, after_a);
+    let diagnostic = restarted.wait_failure().await;
+    assert!(
+        diagnostic.contains("ResourceLimit"),
+        "the fifth source input must fail at the retained-input cap: {diagnostic}"
+    );
+    let stopped_slot = source
+        .query_one(
+            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name LIKE 'rockstream_w1g_%' AND database = current_database()",
+            &[],
+        )
+        .await?;
+    assert!(!stopped_slot.get::<_, bool>(0));
+    assert_eq!(
+        stopped_slot.get::<_, Option<String>>(1),
+        feedback_before_cap
+    );
+
+    drop(reader);
+    reader_connection.abort();
+    let mut cold_recovery =
+        RunningServer::start_with_store(&data, false, false, false, Some((&port, &bucket, proxy)));
+    let recovery_address = cold_recovery.address().await;
+    let (recovered_reader, recovered_connection) = connect(&recovery_address).await;
+    assert_eq!(read_rows(&recovered_reader).await, after_a);
+    let recovered_progress = recovered_reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(recovered_progress.get::<_, i64>(0), base_accepted + 3);
+    assert_eq!(recovered_progress.get::<_, i64>(2), base_published + 3);
+    drop(recovered_reader);
+    recovered_connection.abort();
+    cold_recovery.stop().await;
+
+    source
+        .batch_execute("CREATE DATABASE rockstream_identity")
+        .await?;
+    let identity_url = source_url.replace("/postgres?", "/rockstream_identity?");
+    assert_ne!(
+        identity_url, source_url,
+        "test source URL must change database"
+    );
+    let (identity_source, identity_connection) =
+        tokio_postgres::connect(&identity_url, NoTls).await?;
+    let identity_connection = tokio::spawn(async move {
+        let _ = identity_connection.await;
+    });
+    identity_source
+        .batch_execute(
+            "CREATE TABLE public.customers (customer_id bigint PRIMARY KEY, region text COLLATE \"C\" NOT NULL); \
+             ALTER TABLE public.customers REPLICA IDENTITY FULL; \
+             CREATE TABLE public.orders (order_id bigint PRIMARY KEY, customer_id bigint NOT NULL, amount numeric(18,2) NOT NULL); \
+             ALTER TABLE public.orders REPLICA IDENTITY FULL; \
+             CREATE PUBLICATION rockstream_w1g FOR TABLE public.customers, public.orders;",
+        )
+        .await?;
+    let system_identifier: String = identity_source
+        .query_one(
+            "SELECT system_identifier::text FROM pg_control_system()",
+            &[],
+        )
+        .await?
+        .get(0);
+    let database_oid: u32 = identity_source
+        .query_one(
+            "SELECT oid FROM pg_database WHERE datname = current_database()",
+            &[],
+        )
+        .await?
+        .get(0);
+    let identity_slot = format!(
+        "rockstream_w1g_{:016x}_{database_oid:08x}",
+        system_identifier.parse::<u64>()?
+    );
+    identity_source
+        .query_one(
+            "SELECT slot_name, lsn::text FROM pg_create_logical_replication_slot($1::name, 'pgoutput')",
+            &[&identity_slot],
+        )
+        .await?;
+    let slot_before_switch = identity_source
+        .query_one(
+            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            &[&identity_slot],
+        )
+        .await?;
+    assert!(!slot_before_switch.get::<_, bool>(0));
+    let confirmed_before_switch = slot_before_switch.get::<_, Option<String>>(1);
+    let changed_source =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &identity_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        changed_source.contains("SourceIdentityMismatch"),
+        "a different source must not resume a compatible inactive slot: {changed_source}"
+    );
+    let slot_after_switch = identity_source
+        .query_one(
+            "SELECT active, confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = $1",
+            &[&identity_slot],
+        )
+        .await?
+        ;
+    assert!(!slot_after_switch.get::<_, bool>(0));
+    assert_eq!(
+        slot_after_switch.get::<_, Option<String>>(1),
+        confirmed_before_switch,
+        "a rejected source switch must not acknowledge the competing slot"
+    );
+    identity_connection.abort();
+
+    let slot_name: String = source
+        .query_one(
+            "SELECT slot_name FROM pg_replication_slots WHERE slot_name LIKE 'rockstream_w1g_%' AND database = current_database()",
+            &[],
+        )
+        .await?
+        .get(0);
+    source
+        .execute("SELECT pg_drop_replication_slot($1)", &[&slot_name])
+        .await?;
+    let missing_slot =
+        RunningServer::start_postgres_source(&data, (&port, &bucket, proxy), &source_url)
+            .wait_start_failure()
+            .await;
+    assert!(
+        missing_slot.contains("slot is missing; source WAL cannot be certified"),
+        "missing source history must fail closed: {missing_slot}"
+    );
+
+    let mut final_recovery =
+        RunningServer::start_with_store(&data, false, false, false, Some((&port, &bucket, proxy)));
+    let final_address = final_recovery.address().await;
+    let (final_reader, final_connection) = connect(&final_address).await;
+    assert_eq!(read_rows(&final_reader).await, after_a);
+    let final_progress = final_reader
+        .query_one("SELECT * FROM rockstream_progress()", &[])
+        .await?;
+    assert_eq!(final_progress.get::<_, i64>(0), base_accepted + 3);
+    assert_eq!(final_progress.get::<_, i64>(2), base_published + 3);
+    drop(final_reader);
+    final_connection.abort();
+    final_recovery.stop().await;
+
+    drop(source);
+    source_connection.abort();
+    Ok(())
 }
 
 impl Drop for RunningServer {
@@ -943,6 +1532,34 @@ async fn read_rows(client: &tokio_postgres::Client) -> Vec<(String, String, Stri
         .await
         .expect("release pinned result read");
     rows
+}
+
+#[cfg(feature = "test-publication-gate")]
+async fn postgres_w1g_rows(client: &tokio_postgres::Client) -> Vec<(String, String, String)> {
+    let rows = client
+        .query(
+            "SELECT c.region, count(*)::text, sum(o.amount)::text FROM public.customers c JOIN public.orders o ON c.customer_id = o.customer_id GROUP BY c.region ORDER BY c.region COLLATE \"C\"",
+            &[],
+        )
+        .await
+        .expect("query independent PostgreSQL W1-G oracle");
+    rows.into_iter()
+        .map(|row| (row.get(0), row.get(1), row.get(2)))
+        .collect()
+}
+
+#[cfg(feature = "test-publication-gate")]
+async fn wait_for_rows(client: &tokio_postgres::Client, expected: &[(String, String, String)]) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if read_rows(client).await == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Rockstream did not publish the exact PostgreSQL W1-G cut");
 }
 
 async fn wait_and_read(

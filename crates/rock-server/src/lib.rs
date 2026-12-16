@@ -109,6 +109,8 @@ pub struct PgWireServer<'plan, A> {
     #[cfg(any(test, feature = "test-publication-gate"))]
     publication_gate: Option<Arc<TestPublicationGate>>,
     #[cfg(feature = "test-publication-gate")]
+    source_publication_gate: Option<Arc<TestPublicationGate>>,
+    #[cfg(feature = "test-publication-gate")]
     cgroup_oom_gate: Option<Arc<TestCgroupOomGate>>,
 }
 
@@ -150,6 +152,7 @@ impl SourceAdmissionHandle {
             .send(PendingOperation::SourceRegister(PendingSourceRegister {
                 source,
                 incarnation,
+                local_writer: self.write_client_id,
                 response,
                 _permit: permit,
             }))
@@ -344,6 +347,7 @@ struct PendingSourceCommit {
 struct PendingSourceRegister {
     source: ClientId,
     incarnation: ClientGeneration,
+    local_writer: ClientId,
     response: oneshot::Sender<Result<(), RuntimeError>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -466,6 +470,8 @@ where
             #[cfg(any(test, feature = "test-publication-gate"))]
             publication_gate: None,
             #[cfg(feature = "test-publication-gate")]
+            source_publication_gate: None,
+            #[cfg(feature = "test-publication-gate")]
             cgroup_oom_gate: None,
         })
     }
@@ -488,6 +494,17 @@ where
         directory: std::path::PathBuf,
     ) -> Self {
         self.publication_gate = Some(Arc::new(TestPublicationGate {
+            accepted: Notify::new(),
+            resume: Notify::new(),
+            directory: Some(directory),
+        }));
+        self
+    }
+
+    /// Hold the next admitted source transaction before its WAL feedback in an executable test.
+    #[cfg(feature = "test-publication-gate")]
+    pub fn pause_source_after_accept_for_test(mut self, directory: std::path::PathBuf) -> Self {
+        self.source_publication_gate = Some(Arc::new(TestPublicationGate {
             accepted: Notify::new(),
             resume: Notify::new(),
             directory: Some(directory),
@@ -544,6 +561,8 @@ where
         #[cfg(any(test, feature = "test-publication-gate"))]
         let publication_gate = self.publication_gate.clone();
         #[cfg(feature = "test-publication-gate")]
+        let source_publication_gate = self.source_publication_gate.clone();
+        #[cfg(feature = "test-publication-gate")]
         let cgroup_oom_gate = self.cgroup_oom_gate.clone();
         loop {
             tokio::select! {
@@ -552,6 +571,8 @@ where
                         let state = self.state.clone();
                         #[cfg(any(test, feature = "test-publication-gate"))]
                         let publication_gate = publication_gate.clone();
+                        #[cfg(feature = "test-publication-gate")]
+                        let source_publication_gate = source_publication_gate.clone();
                         #[cfg(feature = "test-publication-gate")]
                         let cgroup_oom_gate = cgroup_oom_gate.clone();
                         pending_operations.push(Box::pin(async move {
@@ -642,17 +663,35 @@ where
                                     }
                                 }
                                 PendingOperation::SourceCommit(request) => {
-                                    let result = state.runtime.lock().await.accept_source_transaction(
-                                        request.source_transaction,
-                                        request.schemas,
-                                        request.changes,
-                                    ).await;
+                                    let result = {
+                                        let mut runtime = state.runtime.lock().await;
+                                        runtime
+                                            .accept_source_transaction(
+                                                request.source_transaction,
+                                                request.schemas,
+                                                request.changes,
+                                            )
+                                            .await
+                                    };
+                                    #[cfg(feature = "test-publication-gate")]
+                                    if matches!(&result, Ok(AcceptResult::Accepted(_)))
+                                        && source_publication_gate.as_ref().is_some_and(|gate| {
+                                            gate.directory.as_ref().is_some_and(|directory| {
+                                                directory.join("source-publication-gate").is_file()
+                                            })
+                                        })
+                                        && let Some(gate) = source_publication_gate.clone()
+                                    {
+                                        gate.accepted.notify_one();
+                                        gate.hold_after_accept().await;
+                                    }
                                     let _ = request.response.send(result);
                                 }
                                 PendingOperation::SourceRegister(request) => {
-                                    let result = state.runtime.lock().await.register_generation(
+                                    let result = state.runtime.lock().await.register_source_generation(
                                         request.source,
                                         request.incarnation,
+                                        request.local_writer,
                                     ).await;
                                     let _ = request.response.send(result);
                                 }

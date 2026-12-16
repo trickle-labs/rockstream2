@@ -1103,6 +1103,23 @@ impl<'plan> DurableJoinCount<'plan> {
         Ok(())
     }
 
+    /// Bind the single source in this profile to its durable upstream identity.
+    pub async fn register_source_generation(
+        &mut self,
+        source: rock_meta::ClientId,
+        generation: rock_meta::ClientGeneration,
+        local_writer: rock_meta::ClientId,
+    ) -> Result<(), RuntimeError> {
+        self.ensure_healthy()?;
+        if self
+            .admission
+            .has_registered_client_other_than(source, local_writer)
+        {
+            return Err(rock_meta::DurableError::SourceIdentityMismatch.into());
+        }
+        self.register_generation(source, generation).await
+    }
+
     pub fn current_results(&self) -> Result<Vec<(Row, i64)>, RuntimeError> {
         self.current_results_for(self.default_group)
     }

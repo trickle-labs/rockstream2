@@ -74,7 +74,7 @@ named test IDs and independent expected results before accepting a port.
 | Batch evaluator and qualification harness | Retain independent expected results and adapt cut/provenance formats; do not share optimized kernels with the oracle |
 | Formal models and counterexamples | Adapt to new publication, ownership, attempt, retention and lifecycle transitions; old proofs do not certify the new protocol |
 | Factorized joins and incremental operators | Selectively port only after semantic side conditions and three-way comparisons are established |
-| PostgreSQL CDC and Kafka components | Audit source identities, complete transactions, preimages, handoff, acknowledgment and failure behavior before reuse |
+| PostgreSQL CDC and Kafka components | MS-100 adapts only the bounded PostgreSQL replication startup/authentication and pgoutput handoff needed for W1-G; Rockstream admission and recovery remain authoritative. See the [donor register](g0-donor-register.md#postgresql-cdc-adaptation-ms-100). Audit remaining donor cases and Kafka separately. |
 | Security and authorization tests | Reuse from the first relevant implementation slice, including tenant sharing/cache boundaries |
 | Existing control plane | Replace with the new metadata/lifecycle contracts; preserve useful failure scenarios |
 | Legacy physical storage formats | Migrate by explicit logical replay or a separately qualified importer; do not inherit compatibility by accident |

@@ -14,9 +14,11 @@ path = "src/main.rs"
 
 [dependencies]
 async-trait = "=0.1.92"
+bytes = "=1.12.2"
 futures-util = "=0.3.34"
 object_store = { version = "=0.14.2", default-features = false, features = ["aws", "azure", "fs"] }
 pgwire = { version = "=0.43.0", default-features = false, features = ["server-api"] }
+postgres-protocol = "=0.6.13"
 rock-algebra = { path = "../rock-algebra" }
 rock-core = { path = "../rock-core" }
 rock-engine = { path = "../rock-engine" }
@@ -24,10 +26,10 @@ rock-meta = { path = "../rock-meta" }
 rock-runtime = { path = "../rock-runtime" }
 rock-server = { path = "../rock-server" }
 rock-sql = { path = "../rock-sql" }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-postgres = "=0.7.19"
 
 [dev-dependencies]
-tokio-postgres = "=0.7.19"
 w1g-oracle = { path = "../w1g-oracle" }
 
 [lints.rust]

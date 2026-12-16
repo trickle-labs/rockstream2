@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import resource
 import selectors
+import socket
 import subprocess
 import sys
 import tempfile
@@ -17,6 +18,8 @@ import uuid
 from transport_fault import SingleFaultProxy
 
 IMAGE = "pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329"
+POSTGRES_IMAGE = "postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328"
+POSTGRES_PASSWORD = "rockstream-postgres-source-test-only"
 USER = "rockstream-local"
 PASSWORD = "rockstream-local-test-only"
 NAME = "rockstream-g0-2-" + uuid.uuid4().hex[:12]
@@ -78,6 +81,39 @@ def validate_cli_smoke_result(result, test="silo_w1g_accepts_publishes_and_recov
             f"CLI Silo test exited {result.returncode}; stdout tail={stdout!r}; stderr tail={stderr!r}"
         )
     validate_cli_smoke_output(result.stdout, test)
+
+
+def start_postgres():
+    name = "rockstream-ms100-postgres-" + uuid.uuid4().hex[:12]
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    subprocess.run(
+        ["docker", "run", "--detach", "--rm", "--name", name,
+         "-p", f"127.0.0.1:{port}:5432", "-e", f"POSTGRES_PASSWORD={POSTGRES_PASSWORD}",
+         POSTGRES_IMAGE, "postgres", "-c", "wal_level=logical",
+         "-c", "max_replication_slots=4", "-c", "max_wal_senders=4"],
+        check=True, capture_output=True, env=silo_environment(),
+    )
+    try:
+        for _ in range(30):
+            ready = subprocess.run(
+                ["docker", "exec", name, "pg_isready", "-U", "postgres"],
+                capture_output=True, env=silo_environment(),
+            )
+            if ready.returncode == 0:
+                return name, port
+            time.sleep(1)
+        logs = subprocess.run(["docker", "logs", name], capture_output=True, env=silo_environment())
+        raise RuntimeError(
+            "PostgreSQL 18.7 did not become ready: "
+            + logs.stdout.decode("utf-8", errors="replace")[-4096:]
+            + logs.stderr.decode("utf-8", errors="replace")[-4096:]
+        )
+    except BaseException:
+        subprocess.run(["docker", "stop", name], check=False,
+                       stdout=subprocess.DEVNULL, env=silo_environment())
+        raise
 
 
 def expect_negative(result, marker, label):
@@ -660,6 +696,7 @@ def slate_recovery(binary):
 
 def main():
     started = False
+    postgres_name = None
     try:
         subprocess.run(["docker", "run", "-d", "--rm", "--name", NAME,
                         "-p", f"127.0.0.1:{PORT}:9000", "-e", f"MINIO_ROOT_USER={USER}",
@@ -722,17 +759,37 @@ def main():
                                            "--", "--ignored", "--exact"],
                                           timeout=460, env=cli_env, capture_output=True)
             validate_cli_smoke_result(crash_result, crash_test)
+            postgres_name, postgres_port = start_postgres()
+            postgres_bucket = "g2-cli-postgres-" + uuid.uuid4().hex[:12]
+            created = request("PUT", base=f"http://127.0.0.1:{PORT}/{postgres_bucket}")
+            expect(created[0], 200, "create isolated PostgreSQL CDC Silo bucket")
+            cli_env["ROCKSTREAM_SILO_BUCKET"] = postgres_bucket
+            cli_env["ROCKSTREAM_TEST_POSTGRES_SOURCE_URL"] = (
+                f"postgresql://postgres:{POSTGRES_PASSWORD}@127.0.0.1:{postgres_port}/postgres?sslmode=disable"
+            )
+            cdc_test = "silo_postgres_w1g_replays_accepted_transaction_before_feedback"
+            cdc_result = subprocess.run(
+                ["cargo", "test", "-p", "rock-cli", "--locked", "--features",
+                 "test-publication-gate", "--test", "local_quickstart", cdc_test,
+                 "--", "--ignored", "--exact"],
+                timeout=460, env=cli_env, capture_output=True,
+            )
+            validate_cli_smoke_result(cdc_result, cdc_test)
         elif len(sys.argv) > 2:
             raise ValueError("usage: silo_smoke.py [slate-probe-binary]")
         print(json.dumps({"result": "pass", "image": IMAGE,
                           "slatedb_recovery": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_w1g": "pass" if len(sys.argv) == 2 else "not run",
                           "cli_silo_pending_crash": "pass" if len(sys.argv) == 2 else "not run",
+                          "postgres_silo_w1g_replay": "pass" if len(sys.argv) == 2 else "not run",
                           "lost_response_transport": "pass",
                           "scope": "local smoke only; not G0.2 qualification",
                           "sample_ms": {"create": first[3], "matching_update": second[3],
                                         "concurrent_updates": [r[3] for r in writes], "read": current[3]}}, indent=2))
     finally:
+        if postgres_name is not None:
+            subprocess.run(["docker", "stop", postgres_name], check=True,
+                           stdout=subprocess.DEVNULL, env=silo_environment())
         if started:
             subprocess.run(["docker", "stop", NAME], check=True, stdout=subprocess.DEVNULL,
                            env=silo_environment())

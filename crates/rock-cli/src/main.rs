@@ -35,6 +35,8 @@ use std::{
 };
 use tokio::{net::TcpListener, runtime::Builder};
 
+mod postgres_source;
+
 const PRINCIPAL: &str = "rockstream_local";
 const PASSWORD_ENV: &str = "ROCKSTREAM_LOCAL_PASSWORD";
 const PASSWORD_FILE_ENV: &str = "ROCKSTREAM_LOCAL_PASSWORD_FILE";
@@ -243,6 +245,7 @@ fn print_help() {
          Optional query roles: repeat --query-identity name=env:NAME or name=file:/absolute/path and --grant-select name.\n\
          Probe: rockstream probe PORT (checks the loopback listener for up to 250 ms)\n\
          Requires exactly one of {PASSWORD_ENV} or {PASSWORD_FILE_ENV}; listens on 127.0.0.1 only.\n\
+         Optional W1-G source: set ROCKSTREAM_POSTGRES_SOURCE_URL to a loopback PostgreSQL URL with sslmode=disable and ROCKSTREAM_POSTGRES_PUBLICATION to a publication of public.customers and public.orders. Keep its schema and publication unchanged while Rockstream is connected; stop and restart Rockstream around source DDL.\n\
          The local backend is the default; --data-dir applies only to it. Silo is for local development and requires a pre-created isolated bucket and loopback port; it serializes Silo CLI owners sharing this home directory. Use the existing local Silo test credentials. Azure qualification mode requires a pre-created, installation-specific container via AZURE_STORAGE_ACCOUNT and AZURE_STORAGE_CONTAINER; configure its endpoint and credentials with the standard AZURE_* object_store variables. It serializes Azure CLI owners sharing this home directory. Different homes are not excluded, so confirm predecessor termination before starting a replacement. Provider behavior is not qualified by these options.\n\
          View retirement is denied by default; --allow-view-drop authorizes it for the configured local principal.\n\
          Runtime profile: 1 Tokio worker thread, at most 1 Tokio blocking thread.\n\
@@ -282,6 +285,13 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let postgres_source = match postgres_source::Config::from_env() {
+        Ok(source) => source,
+        Err(error) => {
+            eprintln!("configuration error: {error}");
+            return ExitCode::from(2);
+        }
+    };
 
     let owner_lock = match acquire_backend_owner_lock(&config) {
         Ok(lock) => lock,
@@ -299,7 +309,12 @@ fn main() -> ExitCode {
         .build()
     {
         Ok(runtime) => {
-            match runtime.block_on(run(config, owner_secret_reference, credential_values)) {
+            match runtime.block_on(run(
+                config,
+                owner_secret_reference,
+                credential_values,
+                postgres_source,
+            )) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("rockstream stopped: {error}");
@@ -487,6 +502,7 @@ async fn run(
     config: Config,
     owner_secret_reference: SecretReference,
     credential_values: BTreeMap<String, Vec<u8>>,
+    postgres_source_config: Option<postgres_source::Config>,
 ) -> Result<(), Box<dyn Error>> {
     let (durable_limits, runtime_limits) = local_limits();
     let credentials = Arc::new(LocalCredentials(credential_values));
@@ -666,14 +682,41 @@ async fn run(
         None => server,
     };
     #[cfg(feature = "test-publication-gate")]
+    let server = match env::var_os("ROCKSTREAM_TEST_SOURCE_GATE_DIR") {
+        Some(directory) => server.pause_source_after_accept_for_test(PathBuf::from(directory)),
+        None => server,
+    };
+    #[cfg(feature = "test-publication-gate")]
     let server = match env::var_os("ROCKSTREAM_TEST_CGROUP_OOM_AFTER_ACCEPT_DIR") {
         Some(directory) => server.exhaust_cgroup_after_accept_for_test(PathBuf::from(directory))?,
         None => server,
     };
+    let source_admission = server.source_admission_handle();
+    let server_future = server.serve(listen);
+    tokio::pin!(server_future);
+    let source_stream = if let Some(source_config) = postgres_source_config {
+        let source_future =
+            postgres_source::start(source_config, &source_admission, schemas.clone());
+        tokio::pin!(source_future);
+        tokio::select! {
+            result = &mut server_future => {
+                result?;
+                return Err("pgwire server stopped during PostgreSQL source startup".into());
+            }
+            source = &mut source_future => Some(source?),
+        }
+    } else {
+        None
+    };
     let mut shutdown_signal = ShutdownSignal::install()?;
     println!(
-        "READY backend={} address={address} tokio_worker_threads={} tokio_max_blocking_threads={} max_connections={} max_statement_bytes={} max_transaction_changes={} max_transaction_bytes={} max_result_rows={} max_result_bytes={} max_engine_input_rows={} max_engine_state_rows={} max_engine_output_rows={} max_engine_bytes={} max_engine_work={} max_snapshot_bytes={} max_plan_descriptor_bytes={} max_input_segments={} max_attempts={} max_read_pins={} max_quarantine_retained_segments={}",
+        "READY backend={} address={address} source={} tokio_worker_threads={} tokio_max_blocking_threads={} max_connections={} max_statement_bytes={} max_transaction_changes={} max_transaction_bytes={} max_result_rows={} max_result_bytes={} max_engine_input_rows={} max_engine_state_rows={} max_engine_output_rows={} max_engine_bytes={} max_engine_work={} max_snapshot_bytes={} max_plan_descriptor_bytes={} max_input_segments={} max_attempts={} max_read_pins={} max_quarantine_retained_segments={}",
         config.backend.as_str(),
+        if source_stream.is_some() {
+            "postgres-w1g"
+        } else {
+            "none"
+        },
         TOKIO_WORKER_THREADS,
         TOKIO_MAX_BLOCKING_THREADS,
         pgwire_config.max_connections,
@@ -694,12 +737,30 @@ async fn run(
         durable_limits.max_read_pins,
         durable_limits.max_quarantine_retained_segments,
     );
-    tokio::select! {
-        result = server.serve(listen) => result.map_err(Into::into),
-        signal = shutdown_signal.wait() => {
-            signal?;
-            eprintln!("stopping server; acknowledged durable input is recovered on restart");
-            Ok(())
+    if let Some(source_stream) = source_stream {
+        tokio::select! {
+            result = &mut server_future => {
+                result?;
+                Ok(())
+            },
+            result = source_stream.run(&source_admission) => result,
+            signal = shutdown_signal.wait() => {
+                signal?;
+                eprintln!("stopping server; acknowledged durable input is recovered on restart");
+                Ok(())
+            }
+        }
+    } else {
+        tokio::select! {
+            result = &mut server_future => {
+                result?;
+                Ok(())
+            },
+            signal = shutdown_signal.wait() => {
+                signal?;
+                eprintln!("stopping server; acknowledged durable input is recovered on restart");
+                Ok(())
+            }
         }
     }
 }

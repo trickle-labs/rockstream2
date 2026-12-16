@@ -714,6 +714,18 @@ pub struct DurableAdmission {
 }
 
 impl DurableAdmission {
+    /// Whether the durable input root already contains another client identity.
+    pub fn has_registered_client_other_than(
+        &self,
+        source: ClientId,
+        local_writer: ClientId,
+    ) -> bool {
+        self.manifest
+            .clients
+            .keys()
+            .any(|client| *client != source && *client != local_writer)
+    }
+
     /// Read the root-bound plan descriptor without advancing its fence or
     /// replaying accepted input segments.
     pub async fn read_plan_descriptor(
