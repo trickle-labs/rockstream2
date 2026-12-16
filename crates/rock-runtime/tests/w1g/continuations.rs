@@ -193,6 +193,148 @@ async fn cold_move_recovers_hidden_state_and_stops_at_the_segment_limit() {
 }
 
 #[tokio::test]
+async fn w15_cold_recovery_keeps_row_images_needed_for_first_source_update() {
+    let plan = bind(QUERY, &schemas());
+    let schemas = schemas();
+    let source = rock_meta::ClientId(0x5352_4302);
+    let incarnation = ClientGeneration(1);
+    let histories = [("A", 1000, 2000, 2700), ("B", 2000, 1000, 1700)];
+    let mut initial_outputs = Vec::new();
+
+    for (label, order_101, order_102, expected_south) in histories {
+        let log = format!(
+            "0,customer,1,1,North,\n\
+             0,customer,1,2,South,\n\
+             0,order,1,101,1,{order_101}\n\
+             0,order,1,102,1,{order_102}\n\
+             0,order,1,103,2,700\n\
+             1,customer,-1,1,North,\n\
+             1,customer,1,1,South,\n\
+             1,order,-1,101,1,{order_101}\n"
+        );
+        let cuts = replay(&schemas, &log);
+        let initial = &cuts[0];
+        let after_move = &cuts[1];
+        assert_eq!(
+            initial.expected,
+            BTreeMap::from([
+                ("North".to_owned(), (2, 3000)),
+                ("South".to_owned(), (1, 700)),
+            ])
+        );
+        assert_eq!(after_move.expected.get("North"), None);
+        assert_eq!(after_move.expected.get("South"), Some(&(2, expected_south)));
+        initial_outputs.push(initial.expected.clone());
+
+        let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let mut owner = open(&store, 1, 4, &plan, None).await;
+        owner
+            .register_generation(source, incarnation)
+            .await
+            .unwrap();
+        let AcceptResult::Accepted(snapshot_token) =
+            accept_source(&mut owner, source, incarnation, 100, initial)
+                .await
+                .unwrap()
+        else {
+            panic!("source snapshot was rejected")
+        };
+        owner
+            .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, snapshot_token)
+            .await
+            .unwrap();
+        check(&owner, 1, initial).await;
+        drop(owner);
+
+        let mut recovered = open(&store, 2, 4, &plan, None).await;
+        assert_eq!(recovered.status().accepted_upper, Epoch(1));
+        assert_eq!(recovered.status().published_upper, Epoch(1));
+        let snapshot_identity = InputIdentity {
+            client: source,
+            generation: incarnation,
+            sequence: Sequence(0),
+        };
+        let snapshot_input = recovered
+            .accepted_input_for_identity(snapshot_identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            snapshot_input.source_transaction.unwrap().commit_position,
+            rock_meta::SourcePosition(100)
+        );
+        let customer_key = PrimaryKey::new(
+            CUSTOMER,
+            Row::new(&schemas[0].key, vec![Value::BigInt(1)]).unwrap(),
+        );
+        let order_101_key = PrimaryKey::new(
+            ORDERS,
+            Row::new(&schemas[1].key, vec![Value::BigInt(101)]).unwrap(),
+        );
+        let order_102_key = PrimaryKey::new(
+            ORDERS,
+            Row::new(&schemas[1].key, vec![Value::BigInt(102)]).unwrap(),
+        );
+        assert_eq!(
+            recovered.primary_key_image(&customer_key).unwrap().values(),
+            &[Value::BigInt(1), Value::Text("North".to_owned())]
+        );
+        assert_eq!(
+            recovered
+                .primary_key_image(&order_101_key)
+                .unwrap()
+                .values(),
+            &[
+                Value::BigInt(101),
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(DecimalType::new(18, 2).unwrap(), order_101).unwrap()),
+            ]
+        );
+        assert_eq!(
+            recovered
+                .primary_key_image(&order_102_key)
+                .unwrap()
+                .values(),
+            &[
+                Value::BigInt(102),
+                Value::BigInt(1),
+                Value::Decimal(Decimal::new(DecimalType::new(18, 2).unwrap(), order_102).unwrap()),
+            ]
+        );
+
+        let AcceptResult::Accepted(update_token) =
+            accept_source(&mut recovered, source, incarnation, 200, after_move)
+                .await
+                .unwrap()
+        else {
+            panic!("post-recovery source transaction was rejected")
+        };
+        recovered
+            .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, update_token)
+            .await
+            .unwrap();
+        check(&recovered, 2, after_move).await;
+        assert_eq!(recovered.status().accepted_upper, Epoch(2));
+        assert_eq!(recovered.status().published_upper, Epoch(2));
+        assert_eq!(
+            accept_source(&mut recovered, source, incarnation, 200, after_move)
+                .await
+                .unwrap(),
+            AcceptResult::Accepted(update_token)
+        );
+        assert_eq!(recovered.status().accepted_upper, Epoch(2));
+        assert_eq!(recovered.status().published_upper, Epoch(2));
+        check(&recovered, 2, after_move).await;
+        eprintln!(
+            "W15 cold first update history={label} recovered_rows=3 retained_input_segments=2"
+        );
+    }
+
+    assert_eq!(initial_outputs[0], initial_outputs[1]);
+    assert_ne!(histories[0].3, histories[1].3);
+}
+
+#[tokio::test]
 async fn source_identity_replay_and_first_post_restart_update_are_exact() {
     let plan = bind(QUERY, &schemas());
     let snapshot = replay(&schemas(), SNAPSHOT);
