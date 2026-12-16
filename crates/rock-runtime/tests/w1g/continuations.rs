@@ -473,6 +473,13 @@ async fn source_identity_replay_and_first_post_restart_update_are_exact() {
             .await
             .unwrap();
     }
+    assert_eq!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap(),
+        None
+    );
 
     let AcceptResult::Accepted(token_a) = accept_source(&mut runtime, source, incarnation, 100, a)
         .await
@@ -485,6 +492,15 @@ async fn source_identity_replay_and_first_post_restart_update_are_exact() {
         .await
         .unwrap();
     check(&runtime, token_a.position.0 + 1, a).await;
+    assert_eq!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(100)
+    );
 
     let AcceptResult::Accepted(token_b) = accept_source(&mut runtime, source, incarnation, 200, b)
         .await
@@ -497,6 +513,15 @@ async fn source_identity_replay_and_first_post_restart_update_are_exact() {
         .await
         .unwrap();
     check(&runtime, token_b.position.0 + 1, b).await;
+    assert_eq!(
+        runtime
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(200)
+    );
     let head = runtime.status().accepted_upper;
     assert!(matches!(
         accept_source(&mut runtime, source, incarnation, 100, b).await,
@@ -511,6 +536,15 @@ async fn source_identity_replay_and_first_post_restart_update_are_exact() {
     drop(runtime);
 
     let mut recovered = open(&store, 2, 4, &plan, None).await;
+    assert_eq!(
+        recovered
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(200)
+    );
     let AcceptResult::Accepted(replayed_a) =
         accept_source(&mut recovered, source, incarnation, 100, a)
             .await
@@ -546,6 +580,15 @@ async fn source_identity_replay_and_first_post_restart_update_are_exact() {
     assert_ne!(token_c.identity, token_a.identity);
     assert_ne!(token_c.position, token_a.position);
     assert_eq!(recovered.status().accepted_upper, Epoch(4));
+    assert_eq!(
+        recovered
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(300)
+    );
     recovered
         .wait_for_view_publication(FUSED_GROUP, FUSED_VIEW, token_c)
         .await
@@ -568,6 +611,15 @@ async fn source_identity_replay_and_first_post_restart_update_are_exact() {
             if matches!(*error, DurableError::ResourceLimit)
     ));
     assert_eq!(recovered.status(), before_limit);
+    assert_eq!(
+        recovered
+            .latest_source_transaction(source, incarnation)
+            .await
+            .unwrap()
+            .unwrap()
+            .commit_position,
+        rock_meta::SourcePosition(300)
+    );
     check(&recovered, token_c.position.0 + 1, a).await;
     drop(recovered);
 

@@ -951,6 +951,18 @@ impl<'plan> DurableJoinCount<'plan> {
         Ok(self.admission.accepted_input_for_identity(identity).await?)
     }
 
+    /// Return the last source transaction retained in the bounded input log.
+    pub async fn latest_source_transaction(
+        &self,
+        source: rock_meta::ClientId,
+        incarnation: rock_meta::ClientGeneration,
+    ) -> Result<Option<rock_meta::SourceTransactionIdentity>, RuntimeError> {
+        Ok(self
+            .admission
+            .latest_source_transaction(source, incarnation)
+            .await?)
+    }
+
     pub async fn catalog_snapshot(&self) -> Result<rock_meta::CatalogSnapshot, RuntimeError> {
         self.catalog_reader().catalog_snapshot().await
     }
