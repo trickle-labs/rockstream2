@@ -55,9 +55,8 @@ class ApalacheCache(unittest.TestCase):
             curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
             lock_wait_seen = root / 'lock-wait-seen'
             quint_home = root / 'quint-home'
-            lock = quint_home / '.apalache-dist-0.62.4.lock'
             curl = tools / 'curl'
-            # Hold the mock download until the competing process fails the lock mkdir.
+            # Hold the mock download until a competing mkdir attempt fails.
             curl.write_text(
                 '#!/bin/sh\n'
                 'while [ "$#" -gt 0 ]; do\n'
@@ -73,19 +72,16 @@ class ApalacheCache(unittest.TestCase):
             mkdir = tools / 'mkdir'
             mkdir.write_text(
                 '#!/bin/sh\n'
-                'if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR" ]; then\n'
-                '  "$REAL_MKDIR" "$1"\n'
-                '  status=$?\n'
-                '  if [ "$status" -ne 0 ]; then touch "$LOCK_WAIT_SEEN"; fi\n'
-                '  exit "$status"\n'
-                'fi\n'
-                'exec "$REAL_MKDIR" "$@"\n'
+                '"$REAL_MKDIR" "$@"\n'
+                'status=$?\n'
+                'if [ "$status" -ne 0 ]; then touch "$LOCK_WAIT_SEEN"; fi\n'
+                'exit "$status"\n'
             )
             mkdir.chmod(0o755)
             tar = tools / 'tar'
             tar.write_text('#!/bin/sh\necho call >> "$TAR_CALLS"\nexec "$REAL_TAR" "$@"\n')
             tar.chmod(0o755)
-            env = dict(os.environ, QUINT_HOME=str(quint_home), LOCK_DIR=str(lock),
+            env = dict(os.environ, QUINT_HOME=str(quint_home),
                        FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
                        TAR_CALLS=str(tar_calls), LOCK_WAIT_SEEN=str(lock_wait_seen),
                        REAL_MKDIR=shutil.which('mkdir'), REAL_SLEEP=shutil.which('sleep'),
