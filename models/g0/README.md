@@ -129,7 +129,10 @@ With Node, Java and Quint 0.34.0 installed, run:
 models/g0/check.sh
 ```
 
-Quint downloads Apalache 0.62.4 on first use and starts a local server. The
+The runner verifies the pinned Apalache 0.62.4 archive SHA-256 before extracting
+it with the system `tar` and starts a local server. A failed download or hash
+check stops before Quint runs; it does not use Quint's cold-cache extraction.
+The verified cache is under `QUINT_HOME` (defaulting to the user cache). The
 script checks invariants through sixteen steps and checks bounded reachability
 witnesses and mutants. Most witnesses and mutants use a thirteen-step bound;
 selected witnesses and controls use up to nineteen steps to cover staged-data,

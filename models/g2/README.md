@@ -18,8 +18,11 @@ cargo fetch --locked
 models/g2/check.sh
 ```
 
-Quint 0.34.0 downloads Apalache 0.62.4 on first local use. Use a clean
-local endpoint (port 8822) and check the reported backend version.
+The runner verifies the pinned Apalache 0.62.4 archive SHA-256 before extracting
+it with the system `tar`; it stops before Quint runs if the download or hash
+check fails. It does not use Quint's vulnerable cold-cache extraction. The
+verified cache is under `QUINT_HOME` (defaulting to the user cache). Use a
+clean local endpoint (port 8822) and check the reported backend version.
 
 ## M2 publication
 

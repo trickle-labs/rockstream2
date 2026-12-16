@@ -1,6 +1,11 @@
 #!/bin/sh
 set -eu
 
+repo=$(CDPATH= cd -- "$(dirname "$0")/../.." && pwd)
+QUINT_HOME=${QUINT_HOME:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rockstream/quint}
+export QUINT_HOME
+"$repo/scripts/ensure-apalache-cache.sh"
+
 quint=${QUINT:-quint}
 model=$(CDPATH= cd -- "$(dirname "$0")" && pwd)/protocol.qnt
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/rockstream-g03-count.XXXXXXXX")
