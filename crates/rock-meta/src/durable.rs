@@ -1199,6 +1199,11 @@ impl DurableAdmission {
         self.manifest.fence
     }
 
+    /// Whether this admission instance must be reopened after uncertain metadata state.
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     pub fn published_upper(&self) -> Option<Epoch> {
         self.group_published_upper(default_publication_group(self.scope))
     }
@@ -2660,7 +2665,10 @@ impl DurableAdmission {
                     });
                 }
                 Err(CommitError::Conflict) => {
-                    self.refresh().await?;
+                    if let Err(error) = self.refresh().await {
+                        self.poisoned = true;
+                        return Err(error);
+                    }
                     last_commit_unknown = false;
                 }
                 Err(CommitError::Unknown) => {
