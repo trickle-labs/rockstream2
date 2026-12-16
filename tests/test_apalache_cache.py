@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,8 +54,6 @@ class ApalacheCache(unittest.TestCase):
             tools = root / 'bin'
             tools.mkdir()
             curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
-            ready_dir = root / 'ready'
-            ready_dir.mkdir()
             lock_wait_seen = root / 'lock-wait-seen'
             quint_home = root / 'quint-home'
             lock = quint_home / '.apalache-dist-0.62.4.lock'
@@ -77,19 +76,14 @@ class ApalacheCache(unittest.TestCase):
             mkdir.write_text(
                 '#!/bin/sh\n'
                 'if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR" ]; then\n'
-                '  touch "$READY_DIR/$HELPER_ID" || { echo "could not record cache-lock contender"; exit 1; }\n'
-                '  i=0; while [ ! -e "$READY_DIR/first" ] || [ ! -e "$READY_DIR/second" ]; do\n'
-                '    i=$((i + 1)); [ "$i" -lt 120 ] || '
-                '{ echo "timed out waiting for both cache helpers at the lock-acquisition barrier"; exit 1; }; '
-                '    "$REAL_SLEEP" 0.25\n'
-                '  done\n'
+                '  "$REAL_MKDIR" "$@"\n'
+                '  status=$?\n'
+                '  if [ "$status" -ne 0 ]; then\n'
+                '    touch "$LOCK_WAIT_SEEN" || { echo "could not signal failed cache-lock mkdir"; exit 1; }\n'
+                '  fi\n'
+                '  exit "$status"\n'
                 'fi\n'
-                '"$REAL_MKDIR" "$@"\n'
-                'status=$?\n'
-                'if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR" ] && [ "$status" -ne 0 ]; then\n'
-                '  touch "$LOCK_WAIT_SEEN" || { echo "could not signal failed cache-lock mkdir"; exit 1; }\n'
-                'fi\n'
-                'exit "$status"\n'
+                'exec "$REAL_MKDIR" "$@"\n'
             )
             mkdir.chmod(0o755)
             tar = tools / 'tar'
@@ -98,16 +92,26 @@ class ApalacheCache(unittest.TestCase):
             env = dict(os.environ, QUINT_HOME=str(quint_home),
                        FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
                        TAR_CALLS=str(tar_calls), LOCK_WAIT_SEEN=str(lock_wait_seen),
-                       READY_DIR=str(ready_dir), LOCK_DIR=str(lock),
-                       REAL_MKDIR=shutil.which('mkdir'), REAL_SLEEP=shutil.which('sleep'),
+                       LOCK_DIR=str(lock), REAL_MKDIR=shutil.which('mkdir'),
                        REAL_TAR=shutil.which('tar'),
                        PATH=str(tools) + os.pathsep + os.environ['PATH'])
             processes = [
-                subprocess.Popen([str(helper)], env=dict(env, HELPER_ID=helper_id),
-                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                for helper_id in ('first', 'second')
+                subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
             ]
             try:
+                owner = processes[0]
+                # Start the contender only after the first process holds the lock.
+                for _ in range(400):
+                    if lock.is_dir() or owner.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                if not lock.is_dir():
+                    self.fail(f'cache-lock owner did not acquire its lock: {owner.communicate()}')
+                processes.append(subprocess.Popen(
+                    [str(helper)], env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True,
+                ))
                 results = [process.communicate(timeout=40) + (process.returncode,)
                            for process in processes]
             finally:
