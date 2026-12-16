@@ -1,6 +1,7 @@
 //! Small counterexamples from the post-G2 qualification cases. Every run owns
 //! its store. Reopen drops runtime state but does not simulate a provider crash.
 use super::*;
+use rock_engine::{Error as EngineError, JoinCountEngine};
 use rock_meta::DurableError;
 use rock_runtime::{RuntimeError, WriteToken};
 
@@ -200,6 +201,10 @@ async fn w15_cold_recovery_keeps_row_images_needed_for_first_source_update() {
     let incarnation = ClientGeneration(1);
     let histories = [("A", 1000, 2000, 2700), ("B", 2000, 1000, 1700)];
     let mut initial_outputs = Vec::new();
+    let (_, runtime_limits) = durable_limits();
+    let mut image_a = None;
+    let mut image_b = None;
+    let mut update_a = None;
 
     for (label, order_101, order_102, expected_south) in histories {
         let log = format!(
@@ -225,6 +230,74 @@ async fn w15_cold_recovery_keeps_row_images_needed_for_first_source_update() {
         assert_eq!(after_move.expected.get("North"), None);
         assert_eq!(after_move.expected.get("South"), Some(&(2, expected_south)));
         initial_outputs.push(initial.expected.clone());
+
+        let source_image = |relation| {
+            initial
+                .input
+                .changes
+                .iter()
+                .filter(|change| change.key.relation == relation)
+                .map(|change| (change.after.clone().expect("snapshot inserts row"), 1))
+                .collect::<Vec<_>>()
+        };
+        let customer_image = source_image(CUSTOMER);
+        let order_image = source_image(ORDERS);
+        let image_batches = [(CUSTOMER, &customer_image), (ORDERS, &order_image)];
+        for weight in [-1, 0, 2] {
+            let mut invalid_customer_image = customer_image.clone();
+            invalid_customer_image[0].1 = weight;
+            let invalid_image = [(CUSTOMER, &invalid_customer_image), (ORDERS, &order_image)];
+            assert!(matches!(
+                JoinCountEngine::from_primary_key_image(
+                    &plan,
+                    runtime_limits.engine,
+                    &invalid_image,
+                ),
+                Err(EngineError::InvalidMultiplicity)
+            ));
+        }
+        let mut engine =
+            JoinCountEngine::from_primary_key_image(&plan, runtime_limits.engine, &image_batches)
+                .unwrap();
+        let image_result = rock_meta::ResultSnapshot {
+            schema: plan.schema().clone(),
+            rows: engine.current_results().unwrap(),
+        };
+        assert_eq!(observe_fused(&image_result), initial.expected);
+        assert_eq!(engine.epoch(), Epoch(1));
+
+        let source_delta = |relation| {
+            after_move
+                .input
+                .changes
+                .iter()
+                .filter(|change| change.key.relation == relation)
+                .flat_map(|change| {
+                    change
+                        .before
+                        .iter()
+                        .cloned()
+                        .map(|row| (row, -1))
+                        .chain(change.after.iter().cloned().map(|row| (row, 1)))
+                })
+                .collect::<Vec<_>>()
+        };
+        let customer_delta = source_delta(CUSTOMER);
+        let order_delta = source_delta(ORDERS);
+        engine
+            .apply(Epoch(1), &customer_delta, &order_delta)
+            .unwrap();
+        let updated_result = rock_meta::ResultSnapshot {
+            schema: plan.schema().clone(),
+            rows: engine.current_results().unwrap(),
+        };
+        assert_eq!(observe_fused(&updated_result), after_move.expected);
+        if label == "A" {
+            image_a = Some((customer_image, order_image));
+            update_a = Some((customer_delta, order_delta));
+        } else {
+            image_b = Some((customer_image, order_image));
+        }
 
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let mut owner = open(&store, 1, 4, &plan, None).await;
@@ -333,6 +406,26 @@ async fn w15_cold_recovery_keeps_row_images_needed_for_first_source_update() {
 
     assert_eq!(initial_outputs[0], initial_outputs[1]);
     assert_ne!(histories[0].3, histories[1].3);
+
+    let (customer_a, order_a) = image_a.unwrap();
+    let (customer_b, order_b) = image_b.unwrap();
+    let (customer_update_a, order_update_a) = update_a.unwrap();
+    let wrong_image = [(CUSTOMER, &customer_b), (ORDERS, &order_b)];
+    let mut wrong_engine =
+        JoinCountEngine::from_primary_key_image(&plan, runtime_limits.engine, &wrong_image)
+            .unwrap();
+    assert_eq!(customer_a, customer_b);
+    assert_ne!(order_a, order_b);
+    assert!(matches!(
+        wrong_engine.apply(Epoch(1), &customer_update_a, &order_update_a),
+        Err(EngineError::InvalidMultiplicity)
+    ));
+    assert_eq!(wrong_engine.epoch(), Epoch(1));
+    let unchanged = rock_meta::ResultSnapshot {
+        schema: plan.schema().clone(),
+        rows: wrong_engine.current_results().unwrap(),
+    };
+    assert_eq!(observe_fused(&unchanged), initial_outputs[1]);
 }
 
 #[tokio::test]
