@@ -29,10 +29,15 @@ trap 'rm -rf "$work"' EXIT
     test -s divergenceAbsentReadbackNoEffectTest.json || { echo "missing B0 unchanged-root no-effect trace" >&2; exit 1; }
     test -s unreadableDivergenceReadbackTest.json || { echo "missing B0 unknown divergence readback trace" >&2; exit 1; }
     test -s pinRetainsAfterParentExpiryTest.json || { echo "missing B0 pin-retention trace" >&2; exit 1; }
+    test -s compactionTest.json || { echo "missing B0 compaction trace" >&2; exit 1; }
+    test -s staleCompactionCandidateTest.json || { echo "missing B0 stale compaction candidate trace" >&2; exit 1; }
+    test -s compactionPreservesReferencesTest.json || { echo "missing B0 compaction reference-preservation trace" >&2; exit 1; }
+    test -s compactionPinRetentionAfterParentExpiryTest.json || { echo "missing B0 post-compaction pin-retention trace" >&2; exit 1; }
     for control in \
         missingClosure staleCas unretainedBase resurrection retireReachable pinOnlyRetire \
         collectUnretired collectCas badDrop duplicateFork duplicateDivergence \
-        divergenceCas divergenceRetiredLocal falseAckDivergence; do
+        divergenceCas divergenceRetiredLocal falseAckDivergence staleCompactionCas \
+        compactionPinOnlyRetire; do
         test -s "${control}Test.json" || { echo "missing B0 control: $control" >&2; exit 1; }
     done
     "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe

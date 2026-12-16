@@ -1,4 +1,5 @@
-// MS-201/B0. One retained W1-G cut, one child, one local delta, five base dependencies.
+// MS-201/B0. One retained W1-G cut, one child, one local delta, five base dependencies,
+// and one abstract replacement dependency-set identity for a single compaction.
 // Revisions are mathematical integers; the dependency and branch domains are finite.
 module branch {
   var rev: int
@@ -11,6 +12,7 @@ module branch {
   var childRefs: Set[int]
   var diverged: bool
   var pin: bool
+  var pinRefs: Set[int]
   var retired: Set[int]
   var deleted: Set[int]
   var forkExpected: int
@@ -31,13 +33,19 @@ module branch {
   var gcEffects: int
   var gcExpectedAt: int
   var gcSelectedAt: int
+  var compactionSource: Set[int]
+  var compactionExpected: int
+  var compactionOutcome: int
+  var compactionEffects: int
+  var compactionExpectedAt: int
+  var compactionSelectedAt: int
   var event: str
   var reply: str
 
   val s = {
     rev: rev, parentCut: parentCut, parentReleased: parentReleased, parentRefs: parentRefs,
     child: child, childCut: childCut, childBaseCut: childBaseCut, childRefs: childRefs,
-    diverged: diverged, pin: pin, retired: retired, deleted: deleted,
+    diverged: diverged, pin: pin, pinRefs: pinRefs, retired: retired, deleted: deleted,
     forkExpected: forkExpected, forkOutcome: forkOutcome, forkEffects: forkEffects,
     forkExpectedAt: forkExpectedAt, forkSelectedAt: forkSelectedAt,
     forkSelectedRetained: forkSelectedRetained,
@@ -46,13 +54,16 @@ module branch {
     divergeExpectedAt: divergeExpectedAt,
     divergeSelectedAt: divergeSelectedAt, gcDep: gcDep, gcExpected: gcExpected,
     gcOutcome: gcOutcome, gcEffects: gcEffects, gcExpectedAt: gcExpectedAt,
-    gcSelectedAt: gcSelectedAt
+    gcSelectedAt: gcSelectedAt, compactionSource: compactionSource,
+    compactionExpected: compactionExpected, compactionOutcome: compactionOutcome,
+    compactionEffects: compactionEffects, compactionExpectedAt: compactionExpectedAt,
+    compactionSelectedAt: compactionSelectedAt
   }
   action move(n, op, result) = all {
     rev' = n.rev, parentCut' = n.parentCut, parentReleased' = n.parentReleased,
     parentRefs' = n.parentRefs, child' = n.child, childCut' = n.childCut,
     childBaseCut' = n.childBaseCut, childRefs' = n.childRefs, diverged' = n.diverged,
-    pin' = n.pin, retired' = n.retired, deleted' = n.deleted,
+    pin' = n.pin, pinRefs' = n.pinRefs, retired' = n.retired, deleted' = n.deleted,
     forkExpected' = n.forkExpected, forkOutcome' = n.forkOutcome,
     forkEffects' = n.forkEffects, forkExpectedAt' = n.forkExpectedAt,
     forkSelectedAt' = n.forkSelectedAt, forkSelectedRetained' = n.forkSelectedRetained,
@@ -62,6 +73,10 @@ module branch {
     divergeSelectedAt' = n.divergeSelectedAt, gcDep' = n.gcDep, gcExpected' = n.gcExpected,
     gcOutcome' = n.gcOutcome, gcEffects' = n.gcEffects,
     gcExpectedAt' = n.gcExpectedAt, gcSelectedAt' = n.gcSelectedAt,
+    compactionSource' = n.compactionSource, compactionExpected' = n.compactionExpected,
+    compactionOutcome' = n.compactionOutcome, compactionEffects' = n.compactionEffects,
+    compactionExpectedAt' = n.compactionExpectedAt,
+    compactionSelectedAt' = n.compactionSelectedAt,
     event' = op, reply' = result
   }
   // Keep the initializer separate: Quint's Apalache translation requires
@@ -70,7 +85,7 @@ module branch {
     rev' = n.rev, parentCut' = n.parentCut, parentReleased' = n.parentReleased,
     parentRefs' = n.parentRefs, child' = n.child, childCut' = n.childCut,
     childBaseCut' = n.childBaseCut, childRefs' = n.childRefs, diverged' = n.diverged,
-    pin' = n.pin, retired' = n.retired, deleted' = n.deleted,
+    pin' = n.pin, pinRefs' = n.pinRefs, retired' = n.retired, deleted' = n.deleted,
     forkExpected' = n.forkExpected, forkOutcome' = n.forkOutcome,
     forkEffects' = n.forkEffects, forkExpectedAt' = n.forkExpectedAt,
     forkSelectedAt' = n.forkSelectedAt, forkSelectedRetained' = n.forkSelectedRetained,
@@ -80,46 +95,62 @@ module branch {
     divergeSelectedAt' = n.divergeSelectedAt, gcDep' = n.gcDep, gcExpected' = n.gcExpected,
     gcOutcome' = n.gcOutcome, gcEffects' = n.gcEffects,
     gcExpectedAt' = n.gcExpectedAt, gcSelectedAt' = n.gcSelectedAt,
+    compactionSource' = n.compactionSource, compactionExpected' = n.compactionExpected,
+    compactionOutcome' = n.compactionOutcome, compactionEffects' = n.compactionEffects,
+    compactionExpectedAt' = n.compactionExpectedAt,
+    compactionSelectedAt' = n.compactionSelectedAt,
     event' = op, reply' = result
   }
 
   val base = Set(1, 2, 3, 4, 5)
   val local = 6
-  val deps = Set(1, 2, 3, 4, 5, local)
+  val compacted = 7
+  val compactBase = Set(compacted)
+  val deps = Set(1, 2, 3, 4, 5, local, compacted)
   val empty = Set()
 
-  def complete(refs) = and {
-    refs.contains(1), refs.contains(2), refs.contains(3),
-    refs.contains(4), refs.contains(5)
+  def complete(refs) = refs == base or refs == compactBase
+  def completeChild(refs, isDiverged) = or {
+    not(isDiverged) and complete(refs),
+    isDiverged and refs == base.union(Set(local)),
+    isDiverged and refs == compactBase.union(Set(local))
   }
-  def baseLive = and {
-    not(retired.contains(1)), not(retired.contains(2)), not(retired.contains(3)),
-    not(retired.contains(4)), not(retired.contains(5)),
-    not(deleted.contains(1)), not(deleted.contains(2)), not(deleted.contains(3)),
-    not(deleted.contains(4)), not(deleted.contains(5))
+  def refsLive(refs) = and {
+    not(refs.contains(1) and (retired.contains(1) or deleted.contains(1))),
+    not(refs.contains(2) and (retired.contains(2) or deleted.contains(2))),
+    not(refs.contains(3) and (retired.contains(3) or deleted.contains(3))),
+    not(refs.contains(4) and (retired.contains(4) or deleted.contains(4))),
+    not(refs.contains(5) and (retired.contains(5) or deleted.contains(5))),
+    not(refs.contains(local) and (retired.contains(local) or deleted.contains(local))),
+    not(refs.contains(compacted) and (retired.contains(compacted) or deleted.contains(compacted)))
   }
-  def reachable(dep) = parentRefs.contains(dep) or childRefs.contains(dep) or
-    (pin and base.contains(dep))
+  def childBase(refs) = if (refs.contains(compacted)) compactBase else base
+  def forkBase = if (complete(parentRefs)) parentRefs else pinRefs
+  def retainedBase = complete(parentRefs) or (pin and complete(pinRefs))
+  def validPin = (pin and complete(pinRefs) and refsLive(pinRefs)) or
+    (not(pin) and pinRefs == empty)
+  def reachable(dep) = parentRefs.contains(dep) or childRefs.contains(dep) or pinRefs.contains(dep)
   def reachableSafe = and {
     not(reachable(1) and (retired.contains(1) or deleted.contains(1))),
     not(reachable(2) and (retired.contains(2) or deleted.contains(2))),
     not(reachable(3) and (retired.contains(3) or deleted.contains(3))),
     not(reachable(4) and (retired.contains(4) or deleted.contains(4))),
     not(reachable(5) and (retired.contains(5) or deleted.contains(5))),
-    not(reachable(local) and (retired.contains(local) or deleted.contains(local)))
+    not(reachable(local) and (retired.contains(local) or deleted.contains(local))),
+    not(reachable(compacted) and (retired.contains(compacted) or deleted.contains(compacted)))
   }
-  def retainedBase = complete(parentRefs) or pin
   def safe = and {
     (parentReleased and parentRefs == empty) or
       (not(parentReleased) and complete(parentRefs)),
     child.in(Set(0, 1, 2)),
     child != 0 or (childCut == 0 and childBaseCut == 0 and childRefs == empty and not(diverged)),
     child != 2 or (childCut == 0 and childRefs == empty and not(diverged)),
-    child != 1 or (complete(childRefs) and childBaseCut == 1 and
+    child != 1 or (completeChild(childRefs, diverged) and childBaseCut == 1 and
       (diverged and childCut == 2 and childRefs.contains(local) or
        not(diverged) and childCut == 1 and not(childRefs.contains(local)))),
     child != 0 and child != 2 or childRefs == empty,
-    child != 1 or baseLive,
+    child != 1 or refsLive(childRefs),
+    validPin,
     forkOutcome != 0 or (forkEffects == 0 and child == 0),
     forkOutcome == 0 or (forkOutcome == 1 and forkEffects == 1 and
       childBaseCut == 1 and forkSelectedRetained and
@@ -134,6 +165,9 @@ module branch {
       gcSelectedAt == gcExpectedAt + 1 and deleted.contains(gcDep)),
     gcOutcome != 0 or gcEffects == 0,
     gcEffects <= 1,
+    compactionOutcome == 0 or (compactionOutcome == 1 and compactionEffects == 1 and
+      compactionSource == base and compactionSelectedAt == compactionExpectedAt + 1),
+    compactionEffects <= 1,
     deleted.subseteq(retired),
     reachableSafe
   }
@@ -141,14 +175,16 @@ module branch {
   action init = start({
     rev: 0, parentCut: 1, parentReleased: false, parentRefs: base,
     child: 0, childCut: 0, childBaseCut: 0, childRefs: empty, diverged: false,
-    pin: false, retired: empty, deleted: empty,
+    pin: false, pinRefs: empty, retired: empty, deleted: empty,
     forkExpected: 0, forkOutcome: 0, forkEffects: 0,
     forkExpectedAt: 0, forkSelectedAt: 0, forkSelectedRetained: false,
     divergeExpected: 0, divergeOutcome: 0, divergeEffects: 0,
     divergenceUnresolved: false,
     divergeExpectedAt: 0, divergeSelectedAt: 0,
     gcDep: 0, gcExpected: 0, gcOutcome: 0, gcEffects: 0,
-    gcExpectedAt: 0, gcSelectedAt: 0
+    gcExpectedAt: 0, gcSelectedAt: 0,
+    compactionSource: empty, compactionExpected: 0, compactionOutcome: 0,
+    compactionEffects: 0, compactionExpectedAt: 0, compactionSelectedAt: 0
   }, "init", "ok")
 
   action captureFork = move({ ...s, forkExpected: rev }, "readBase", "ok")
@@ -160,7 +196,7 @@ module branch {
     else if (not(retainedBase) and not(skipRetention)) move(s, "unretainedFork", "conflict")
     else move({ ...s,
       rev: rev + 1, child: 1, childCut: 1, childBaseCut: 1,
-      childRefs: if (skipOneDependency) Set(1, 2, 4, 5) else base,
+      childRefs: if (skipOneDependency) Set(1, 2, 4, 5) else forkBase,
       forkOutcome: 1, forkEffects: forkEffects + 1,
       forkExpectedAt: forkExpected, forkSelectedAt: rev + 1,
       forkSelectedRetained: retainedBase
@@ -216,11 +252,13 @@ module branch {
     else move(s, "drop", "conflict")
   }
   action pinBase = all {
-    if ((complete(parentRefs) or (child == 1 and complete(childRefs))) and baseLive)
-      move({ ...s, rev: rev + 1, pin: true }, "pin", "ok")
+    if (complete(parentRefs) and refsLive(parentRefs))
+      move({ ...s, rev: rev + 1, pin: true, pinRefs: parentRefs }, "pin", "ok")
+    else if (child == 1 and completeChild(childRefs, diverged) and refsLive(childRefs))
+      move({ ...s, rev: rev + 1, pin: true, pinRefs: childBase(childRefs) }, "pin", "ok")
     else move(s, "pin", "conflict")
   }
-  action unpin = move({ ...s, rev: rev + 1, pin: false }, "unpin", "ok")
+  action unpin = move({ ...s, rev: rev + 1, pin: false, pinRefs: empty }, "unpin", "ok")
   action advanceParent = all {
     if (parentCut == 1) move({ ...s, rev: rev + 1, parentCut: 2 }, "advanceParent", "ok")
     else move(s, "advanceParent", "conflict")
@@ -229,6 +267,25 @@ module branch {
     if (parentCut > 1 and not(parentReleased))
       move({ ...s, rev: rev + 1, parentReleased: true, parentRefs: empty }, "expireParent", "ok")
     else move(s, "expireParent", "conflict")
+  }
+
+  // A compaction candidate captures the current parent dependency set and root revision.
+  // Its replacement token is abstract: this action selects no physical storage layout.
+  action observeCompaction = all {
+    if (compactionOutcome == 1) move(s, "compactionAlreadySelected", "ok")
+    else move({ ...s, compactionSource: parentRefs, compactionExpected: rev,
+      compactionExpectedAt: rev, compactionSelectedAt: 0
+    }, "observeCompaction", "ok")
+  }
+  action compactObserved(skipRootCas) = all {
+    if (compactionOutcome == 1) move(s, "compactionRetry", "ok")
+    else if ((compactionExpected != rev or compactionSource != parentRefs or parentReleased) and
+        not(skipRootCas)) move(s, "staleCompaction", "stale")
+    else if (compactionSource != base) move(s, "invalidCompactionSource", "conflict")
+    else move({ ...s, rev: rev + 1, parentRefs: compactBase,
+      compactionOutcome: 1, compactionEffects: compactionEffects + 1,
+      compactionSelectedAt: rev + 1
+    }, "compact", "ok")
   }
 
   // GC candidates are snapshots. Retirement and collection revalidate at the root CAS.
@@ -256,23 +313,28 @@ module branch {
     rev.in(Int), parentCut.in(Set(1, 2)), parentReleased.in(Set(false, true)),
     childCut.in(Set(0, 1, 2)), diverged.in(Set(false, true)), pin.in(Set(false, true)),
     childBaseCut.in(Set(0, 1)),
-    childRefs.in(deps.powerset()),
-    parentRefs.in(Set(empty, base)), retired.in(deps.powerset()), deleted.in(deps.powerset()),
+    childRefs.in(deps.powerset()), pinRefs.in(Set(empty, base, compactBase)),
+    parentRefs.in(Set(empty, base, compactBase)), retired.in(deps.powerset()), deleted.in(deps.powerset()),
     forkExpected.in(Int), forkOutcome.in(Set(0, 1)), forkEffects.in(Set(0, 1)),
     forkExpectedAt.in(Int), forkSelectedAt.in(Int), forkSelectedRetained.in(Set(false, true)),
     divergeExpected.in(Int), divergeOutcome.in(Set(0, 1)), divergeEffects.in(Set(0, 1)),
     divergenceUnresolved.in(Set(false, true)),
     divergeExpectedAt.in(Int), divergeSelectedAt.in(Int),
-    gcDep.in(Set(0, 1, 2, 3, 4, 5, local)), gcExpected.in(Int),
+    gcDep.in(Set(0, 1, 2, 3, 4, 5, local, compacted)), gcExpected.in(Int),
     gcOutcome.in(Set(0, 1)), gcEffects.in(Set(0, 1)),
     gcExpectedAt.in(Int), gcSelectedAt.in(Int),
+    compactionSource.in(Set(empty, base, compactBase)), compactionExpected.in(Int),
+    compactionOutcome.in(Set(0, 1)), compactionEffects.in(Set(0, 1)),
+    compactionExpectedAt.in(Int), compactionSelectedAt.in(Int),
     event.in(Set("init", "readBase", "refreshFork", "forkRetry", "staleFork", "unretainedFork",
       "fork", "resolveFork", "unknownFork", "readChild", "refreshChild",
       "divergeRetry", "staleDivergence", "blockedDivergence", "diverge",
       "lostBeforeDivergence", "resolvedDivergenceApplied", "confirmedDivergenceAbsent",
       "blockedUnknownDivergence", "unknownDivergence", "drop", "pin",
       "unpin", "advanceParent", "expireParent", "observeGc", "refreshGc", "protectedRetire",
-      "retire", "staleCollect", "unretiredCollect", "collect")),
+      "retire", "staleCollect", "unretiredCollect", "collect", "observeCompaction",
+      "compactionAlreadySelected", "staleCompaction", "invalidCompactionSource",
+      "compactionRetry", "compact")),
     reply.in(Set("ok", "conflict", "stale", "lost", "retry", "unknown")), safe
   }
   action step = if (divergenceUnresolved) any {
@@ -284,8 +346,11 @@ module branch {
     drop, pinBase, unpin, advanceParent, expireParent,
     retire(1, false), retire(2, false), retire(3, false),
     retire(4, false), retire(5, false), retire(local, false),
+    retire(compacted, false),
     observeGc(1), observeGc(2), observeGc(3), observeGc(4), observeGc(5), observeGc(local),
-    refreshGc, collectObserved(false, false)
+    observeGc(compacted),
+    refreshGc, collectObserved(false, false), observeCompaction,
+    compactObserved(false)
   }
 
   run forkTest = init.then(captureFork).then(fork(false, false, false, false))
@@ -309,6 +374,24 @@ module branch {
     .then(retire(1, false))
     .expect(parentReleased and parentRefs == empty and pin and not(retired.contains(1)) and
       reply == "conflict" and safe)
+  run compactionTest = init.then(observeCompaction).then(compactObserved(false))
+    .expect(parentRefs == compactBase and compactionOutcome == 1 and
+      compactionEffects == 1 and safe)
+  run staleCompactionCandidateTest = init.then(observeCompaction).then(advanceParent)
+    .then(expireParent).then(compactObserved(false))
+    .expect(parentReleased and parentRefs == empty and compactionOutcome == 0 and
+      reply == "stale" and safe)
+  run compactionPreservesReferencesTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(pinBase)
+    .then(observeCompaction).then(compactObserved(false))
+    .expect(parentRefs == compactBase and childRefs == base and pinRefs == base and
+      pin and safe)
+  run compactionPinRetentionAfterParentExpiryTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(pinBase)
+    .then(observeCompaction).then(compactObserved(false)).then(drop)
+    .then(advanceParent).then(expireParent).then(retire(1, false))
+    .expect(parentReleased and parentRefs == empty and child == 2 and
+      pinRefs == base and pin and not(retired.contains(1)) and reply == "conflict" and safe)
   run retireWinsForkTest = init.then(captureFork).then(advanceParent).then(expireParent)
     .then(retire(1, false)).then(retryFork)
     .expect(child == 0 and retired.contains(1) and reply == "stale" and safe)
@@ -369,6 +452,15 @@ module branch {
   run pinOnlyRetireTest = init.then(pinBase).then(advanceParent).then(expireParent)
     .then(retire(1, true)).expect(not(safe) and pin and parentReleased and
       parentRefs == empty and retired.contains(1))
+  run staleCompactionCasTest = init.then(observeCompaction).then(advanceParent)
+    .then(expireParent).then(compactObserved(true))
+    .expect(not(safe) and parentReleased and parentRefs == compactBase)
+  run compactionPinOnlyRetireTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(pinBase)
+    .then(observeCompaction).then(compactObserved(false)).then(drop)
+    .then(advanceParent).then(expireParent).then(retire(1, true))
+    .expect(not(safe) and parentReleased and parentRefs == empty and pinRefs == base and
+      pin and retired.contains(1))
   run collectUnretiredTest = init.then(advanceParent).then(expireParent).then(observeGc(1))
     .then(collectObserved(false, true)).expect(not(safe))
   run badDropTest = init.then(captureFork).then(fork(false, false, false, false))
