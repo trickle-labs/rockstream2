@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -53,8 +54,10 @@ class ApalacheCache(unittest.TestCase):
             tools = root / 'bin'
             tools.mkdir()
             curl_calls, tar_calls = root / 'curl-calls', root / 'tar-calls'
+            curl_blocked = root / 'curl-blocked'
             lock_wait_seen = root / 'lock-wait-seen'
             quint_home = root / 'quint-home'
+            lock = quint_home / '.apalache-dist-0.62.4.lock'
             curl = tools / 'curl'
             # Hold the mock download until a competing mkdir attempt fails.
             curl.write_text(
@@ -62,7 +65,10 @@ class ApalacheCache(unittest.TestCase):
                 'while [ "$#" -gt 0 ]; do\n'
                 '  if [ "$1" = --output ]; then shift; '
                 'i=0; while [ ! -e "$LOCK_WAIT_SEEN" ]; do '
-                'i=$((i + 1)); [ "$i" -lt 120 ] || exit 1; '
+                '[ -e "$CURL_BLOCKED" ] || touch "$CURL_BLOCKED" || '
+                '{ echo "could not record blocked mock download" >&2; exit 1; }; '
+                'i=$((i + 1)); [ "$i" -lt 120 ] || '
+                '{ echo "mock download timed out waiting for a competing cache-lock mkdir" >&2; exit 1; }; '
                 '"$REAL_SLEEP" 0.25; done; '
                 'echo call >> "$CURL_CALLS"; cp "$FIXTURE" "$1"; exit $?; fi\n'
                 '  shift\n'
@@ -72,10 +78,15 @@ class ApalacheCache(unittest.TestCase):
             mkdir = tools / 'mkdir'
             mkdir.write_text(
                 '#!/bin/sh\n'
-                '"$REAL_MKDIR" "$@"\n'
-                'status=$?\n'
-                'if [ "$status" -ne 0 ]; then touch "$LOCK_WAIT_SEEN"; fi\n'
-                'exit "$status"\n'
+                'if [ "$#" -eq 1 ] && [ "$1" = "$LOCK_DIR" ]; then\n'
+                '  "$REAL_MKDIR" "$@"\n'
+                '  status=$?\n'
+                '  if [ "$status" -ne 0 ]; then\n'
+                '    touch "$LOCK_WAIT_SEEN" || { echo "could not signal failed cache-lock mkdir"; exit 1; }\n'
+                '  fi\n'
+                '  exit "$status"\n'
+                'fi\n'
+                'exec "$REAL_MKDIR" "$@"\n'
             )
             mkdir.chmod(0o755)
             tar = tools / 'tar'
@@ -83,13 +94,32 @@ class ApalacheCache(unittest.TestCase):
             tar.chmod(0o755)
             env = dict(os.environ, QUINT_HOME=str(quint_home),
                        FIXTURE=str(archive), CURL_CALLS=str(curl_calls),
-                       TAR_CALLS=str(tar_calls), LOCK_WAIT_SEEN=str(lock_wait_seen),
-                       REAL_MKDIR=shutil.which('mkdir'), REAL_SLEEP=shutil.which('sleep'),
+                       TAR_CALLS=str(tar_calls), CURL_BLOCKED=str(curl_blocked),
+                       LOCK_WAIT_SEEN=str(lock_wait_seen),
+                       LOCK_DIR=str(lock), REAL_MKDIR=shutil.which('mkdir'),
+                       REAL_SLEEP=shutil.which('sleep'),
                        REAL_TAR=shutil.which('tar'),
                        PATH=str(tools) + os.pathsep + os.environ['PATH'])
-            processes = [subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
-                                          stderr=subprocess.PIPE, text=True) for _ in range(2)]
+            processes = [
+                subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True)
+            ]
             try:
+                owner = processes[0]
+                # Start the contender after the owner blocks in the mock download.
+                for _ in range(400):
+                    if curl_blocked.is_file() or owner.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                owner_status = owner.poll()
+                if (not curl_blocked.is_file() or not lock.is_dir()
+                        or lock_wait_seen.exists() or owner_status is not None):
+                    owner_output = owner.communicate() if owner_status is not None else 'owner still running'
+                    self.fail(f'cache-lock owner did not block in mock curl while holding the lock: {owner_output}')
+                processes.append(subprocess.Popen(
+                    [str(helper)], env=env, stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE, text=True,
+                ))
                 results = [process.communicate(timeout=40) + (process.returncode,)
                            for process in processes]
             finally:
