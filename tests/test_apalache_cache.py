@@ -60,7 +60,9 @@ class ApalacheCache(unittest.TestCase):
                 '#!/bin/sh\n'
                 'while [ "$#" -gt 0 ]; do\n'
                 '  if [ "$1" = --output ]; then shift; '
-                'while [ ! -e "$LOCK_WAIT_SEEN" ]; do "$REAL_SLEEP" 0.01; done; '
+                'i=0; while [ ! -e "$LOCK_WAIT_SEEN" ]; do '
+                'i=$((i + 1)); [ "$i" -lt 30 ] || exit 1; '
+                '"$REAL_SLEEP" 0.1; done; '
                 'echo call >> "$CURL_CALLS"; cp "$FIXTURE" "$1"; exit $?; fi\n'
                 '  shift\n'
                 'done\nexit 1\n'
@@ -79,8 +81,14 @@ class ApalacheCache(unittest.TestCase):
                        PATH=str(tools) + os.pathsep + os.environ['PATH'])
             processes = [subprocess.Popen([str(helper)], env=env, stdout=subprocess.PIPE,
                                           stderr=subprocess.PIPE, text=True) for _ in range(2)]
-            results = [process.communicate(timeout=10) + (process.returncode,)
-                       for process in processes]
+            try:
+                results = [process.communicate(timeout=10) + (process.returncode,)
+                           for process in processes]
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                    process.communicate()
             self.assertTrue(all(status == 0 for _, stderr, status in results), results)
             self.assertEqual(curl_calls.read_text().splitlines(), ['call'])
             self.assertEqual(tar_calls.read_text().splitlines(), ['call'])
