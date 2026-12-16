@@ -114,28 +114,63 @@ pub struct PgWireServer<'plan, A> {
 
 /// Bounded ingress for a source connector sharing the pgwire server's runtime owner.
 /// Register the source generation before its first transaction and call while `serve` is active.
-#[derive(Clone)]
 pub struct SourceAdmissionHandle {
     operation_tx: mpsc::Sender<PendingOperation>,
     operation_slots: Arc<Semaphore>,
+    group_id: rock_meta::PublicationGroupId,
+    view_id: ViewId,
+    write_client_id: ClientId,
 }
 
 impl SourceAdmissionHandle {
+    fn reserve_operation(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ServerError> {
+        self.operation_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                tokio::sync::TryAcquireError::NoPermits => ServerError::ServiceBusy,
+                tokio::sync::TryAcquireError::Closed => ServerError::ServiceStopping,
+            })
+    }
+
+    /// Register this source incarnation through the server's runtime owner.
+    pub async fn register_generation(
+        &self,
+        source: ClientId,
+        incarnation: ClientGeneration,
+    ) -> Result<(), ServerError> {
+        if source == self.write_client_id {
+            return Err(ServerError::InvalidConfig(
+                "source identity must differ from the pgwire write client",
+            ));
+        }
+        let permit = self.reserve_operation()?;
+        let (response, receiver) = oneshot::channel();
+        self.operation_tx
+            .send(PendingOperation::SourceRegister(PendingSourceRegister {
+                source,
+                incarnation,
+                response,
+                _permit: permit,
+            }))
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?;
+        receiver
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?
+            .map_err(ServerError::Runtime)
+    }
+
     /// Durably admit one complete transaction without waiting for view publication.
     /// The source may acknowledge upstream only after this returns `Accepted`.
-    /// Bound decoded changes before calling; this queue bounds operations, not transaction bytes.
+    /// Serialize source positions and bound decoded changes before calling.
     pub async fn accept_transaction(
         &self,
         source_transaction: SourceTransactionIdentity,
         schemas: Vec<RelationSchema>,
         changes: Vec<PkChange>,
     ) -> Result<AcceptResult, ServerError> {
-        let permit = self
-            .operation_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ServerError::ServiceStopping)?;
+        let permit = self.reserve_operation()?;
         let (response, receiver) = oneshot::channel();
         self.operation_tx
             .send(PendingOperation::SourceCommit(PendingSourceCommit {
@@ -151,6 +186,28 @@ impl SourceAdmissionHandle {
             .await
             .map_err(|_| ServerError::ServiceStopping)?
             .map_err(ServerError::Runtime)
+    }
+
+    /// Wait for the accepted token to publish before admitting a later source transaction.
+    pub async fn wait_for_publication(&self, token: WriteToken) -> Result<(), ServerError> {
+        let permit = self.reserve_operation()?;
+        let (response, receiver) = oneshot::channel();
+        self.operation_tx
+            .send(PendingOperation::Wait(PendingWait {
+                group_id: self.group_id,
+                view_id: self.view_id,
+                token,
+                response,
+                _permit: permit,
+            }))
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?;
+        let pinned = receiver
+            .await
+            .map_err(|_| ServerError::ServiceStopping)?
+            .map_err(ServerError::Runtime)?;
+        drop(pinned);
+        Ok(())
     }
 }
 
@@ -229,6 +286,7 @@ enum PendingOperation {
     Wait(PendingWait),
     Commit(PendingCommit),
     SourceCommit(PendingSourceCommit),
+    SourceRegister(PendingSourceRegister),
     Pin(PendingPin),
 }
 
@@ -251,6 +309,13 @@ struct PendingSourceCommit {
     schemas: Vec<RelationSchema>,
     changes: Vec<PkChange>,
     response: oneshot::Sender<Result<AcceptResult, RuntimeError>>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+struct PendingSourceRegister {
+    source: ClientId,
+    incarnation: ClientGeneration,
+    response: oneshot::Sender<Result<(), RuntimeError>>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
 
@@ -374,6 +439,9 @@ where
         SourceAdmissionHandle {
             operation_tx: self.state.operation_tx.clone(),
             operation_slots: self.state.operation_slots.clone(),
+            group_id: self.state.config.group_id,
+            view_id: self.state.config.view_id,
+            write_client_id: self.state.config.client_id,
         }
     }
 
@@ -542,6 +610,13 @@ where
                                         request.source_transaction,
                                         request.schemas,
                                         request.changes,
+                                    ).await;
+                                    let _ = request.response.send(result);
+                                }
+                                PendingOperation::SourceRegister(request) => {
+                                    let result = state.runtime.lock().await.register_generation(
+                                        request.source,
+                                        request.incarnation,
                                     ).await;
                                     let _ = request.response.send(result);
                                 }
@@ -3408,6 +3483,7 @@ fn runtime_error(error: RuntimeError) -> PgWireError {
 #[derive(Debug)]
 pub enum ServerError {
     InvalidConfig(&'static str),
+    ServiceBusy,
     ServiceStopping,
     Runtime(RuntimeError),
 }
@@ -4563,14 +4639,6 @@ mod tests {
     async fn source_admission_shares_runtime_with_pgwire_reads() {
         let (schemas, plan) = schemas_and_plan();
         let (server, listener) = start_server(&schemas, &plan).await;
-        server
-            .state
-            .runtime
-            .lock()
-            .await
-            .register_generation(ClientId(45), ClientGeneration(1))
-            .await
-            .unwrap();
         let source = server.source_admission_handle();
         let address = listener.local_addr().unwrap();
         let transcript = async {
@@ -4578,6 +4646,16 @@ mod tests {
                 .await
                 .unwrap();
             tokio::spawn(async move { connection.await.unwrap() });
+            assert!(matches!(
+                source
+                    .register_generation(ClientId(44), ClientGeneration(1))
+                    .await,
+                Err(ServerError::InvalidConfig(_))
+            ));
+            source
+                .register_generation(ClientId(45), ClientGeneration(1))
+                .await
+                .unwrap();
 
             let customer_key =
                 PrimaryKey::new(RelationId(1), row(&schemas[0].key, vec![Value::BigInt(2)]));
@@ -4604,32 +4682,72 @@ mod tests {
             else {
                 panic!("source insert was rejected")
             };
-            server
-                .state
-                .runtime
-                .lock()
+            source.wait_for_publication(token).await.unwrap();
+            let AcceptResult::Accepted(delete_token) = source
+                .accept_transaction(
+                    SourceTransactionIdentity {
+                        source: ClientId(45),
+                        incarnation: ClientGeneration(1),
+                        commit_position: rock_meta::SourcePosition(200),
+                    },
+                    schemas.to_vec(),
+                    vec![PkChange::new(
+                        PrimaryKey::new(
+                            RelationId(1),
+                            row(&schemas[0].key, vec![Value::BigInt(2)]),
+                        ),
+                        Some(row(
+                            &schemas[0].image,
+                            vec![
+                                Value::BigInt(2),
+                                Value::Text("south".to_owned()),
+                                Value::Null,
+                            ],
+                        )),
+                        None,
+                    )],
+                )
                 .await
-                .wait_for_publication(token)
-                .await
-                .unwrap();
+                .unwrap()
+            else {
+                panic!("source delete was rejected")
+            };
+            source.wait_for_publication(delete_token).await.unwrap();
             let rows = client
                 .query("SELECT * FROM analytics.order_counts", &[])
                 .await
                 .unwrap();
-            let mut actual = rows
+            let actual = rows
                 .iter()
                 .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
                 .collect::<Vec<_>>();
-            actual.sort();
-            assert_eq!(
-                actual,
-                vec![("north".to_owned(), 1), ("south".to_owned(), 1)]
-            );
+            assert_eq!(actual, [("north".to_owned(), 1)]);
         };
         tokio::select! {
             result = transcript => result,
             result = server.serve(listener) => panic!("server stopped unexpectedly: {result:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn source_admission_fails_fast_when_operation_capacity_is_full() {
+        let (schemas, plan) = schemas_and_plan();
+        let (server, _) = start_server(&schemas, &plan).await;
+        let source = server.source_admission_handle();
+        let permits = server
+            .state
+            .operation_slots
+            .clone()
+            .acquire_many_owned(server.state.config.max_connections as u32)
+            .await
+            .unwrap();
+        assert!(matches!(
+            source
+                .register_generation(ClientId(45), ClientGeneration(1))
+                .await,
+            Err(ServerError::ServiceBusy)
+        ));
+        drop(permits);
     }
 
     #[test]
