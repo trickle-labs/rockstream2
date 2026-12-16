@@ -4702,6 +4702,16 @@ mod tests {
                 panic!("source insert was rejected")
             };
             source.wait_for_publication(token).await.unwrap();
+            let rows = client
+                .query("SELECT * FROM analytics.order_counts", &[])
+                .await
+                .unwrap();
+            let mut actual = rows
+                .iter()
+                .map(|row| (row.get::<_, String>(0), row.get::<_, i64>(1)))
+                .collect::<Vec<_>>();
+            actual.sort();
+            assert_eq!(actual, [("north".to_owned(), 1), ("south".to_owned(), 1)]);
             let AcceptResult::Accepted(delete_token) = source
                 .accept_transaction(
                     SourceTransactionIdentity {
