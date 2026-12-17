@@ -1,6 +1,6 @@
 # Correctness, resilience, and performance qualification
 
-**Status:** Proposed test and evidence plan, updated 2026-12-12. Early G0 kernel, model and probe evidence exists; it is not production qualification. This design change can be checked for internal consistency and links and promotes no gate, storage layout, runtime profile or capability.
+**Status — 2026-12-17.** MS-100 was accepted for the bounded PostgreSQL W1-G profile at main `0dd31727d1d57a14c21c290915e7b1164e80e2fb` ([#623 acceptance](https://github.com/trickle-labs/rockstream2/issues/623#issuecomment-7797020230)). The actual PostgreSQL/Rockstream/Silo CDC executable passed under the existing 512 MiB cgroup contract: `memory_peak=100069376`, `recovery_headroom=436801536` bytes, and zero OOM/limit events, exceeding the 128 MiB recovery-headroom requirement. The four-segment/64 KiB cap and backpressure remain. Sustainable ingestion, general slot-loss/resnapshot recovery, broader schema support and production readiness remain unqualified; historical failed and inconclusive runs remain recorded in #623 and its linked evidence. The G3a-entry smoke was accepted only within the same-Pod/same-HOME scope recorded in the [sanitized report](../../evidence/g3a/k3d-silo-single-owner-smoke-2026-12-15.md) and [#507 acceptance](https://github.com/trickle-labs/rockstream2/issues/507#issuecomment-7797148917); no broader Kubernetes claim follows. MS-200 is the current primary milestone and is authorized to prepare one non-default candidate for comparison; this plan does not qualify a replacement representation or promote any other gate, storage layout, runtime profile or capability.
 
 ## 1. What constitutes evidence
 
@@ -202,6 +202,8 @@ W1-G in [implementation start](implementation-start.md) is the fixed, synthetic,
 These are workload families, not official benchmark compliance claims. Name modified SQL, skipped queries, changed scale factors, and synthetic change generators. Reject a comparison that gives one implementation weaker numeric or durability semantics, smaller retention, or a different output query.
 
 ### W5 replay and repeated changes
+
+The bounded MS-100 implementation of this case is accepted. Its exact source cuts, cgroup result, negative controls, CI evidence and preserved historical failures are recorded in the [#623 review and acceptance](https://github.com/trickle-labs/rockstream2/issues/623#issuecomment-7789194488) and [#623 acceptance](https://github.com/trickle-labs/rockstream2/issues/623#issuecomment-7797020230). The case below remains the reproducible source-level workload definition; it does not imply continuous-ingestion, general PostgreSQL recovery or production qualification.
 
 `scripts/check-fast.sh postgres` captures the four transactions below with PostgreSQL 18 `RETURNING` and feeds their before/after images into the [durable runtime tests](../../crates/rock-runtime/tests/w1g/continuations.rs). This single-writer control uses transaction ordinals for direct-write identities. Snapshot handoff, WAL feedback, process faults and delivery remain separate requirements.
 
