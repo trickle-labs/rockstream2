@@ -34,6 +34,13 @@ trap 'rm -rf "$work"' EXIT
     test -s unreadableDivergenceReadbackTest.json || { echo "missing B0 unknown divergence readback trace" >&2; exit 1; }
     test -s pinRetainsAfterParentExpiryTest.json || { echo "missing B0 pin-retention trace" >&2; exit 1; }
     test -s compactionTest.json || { echo "missing B0 compaction trace" >&2; exit 1; }
+    test -s checkpointAcceptedRetryTest.json || { echo "missing B0 checkpoint retry trace" >&2; exit 1; }
+    test -s checkpointConflictingRetryTest.json || { echo "missing B0 conflicting source retry trace" >&2; exit 1; }
+    test -s checkpointRecoveryFirstUpdateTest.json || { echo "missing B0 checkpoint first-update trace" >&2; exit 1; }
+    test -s checkpointPinFloorRejectedTest.json || { echo "missing B0 checkpoint pin-floor trace" >&2; exit 1; }
+    test -s checkpointFutureResultFloorRejectedTest.json || { echo "missing B0 future result-floor rejection trace" >&2; exit 1; }
+    test -s checkpointPinAdmissionRejectedTest.json || { echo "missing B0 pin admission trace" >&2; exit 1; }
+    test -s checkpointGcCleanupIdempotentTest.json || { echo "missing B0 checkpoint cleanup trace" >&2; exit 1; }
     test -s unobservedCompactionRejectedTest.json || { echo "missing B0 unobserved compaction rejection trace" >&2; exit 1; }
     test -s retiredCompactionTargetTest.json || { echo "missing B0 retired-target rejection trace" >&2; exit 1; }
     test -s staleCompactionCandidateTest.json || { echo "missing B0 stale compaction candidate trace" >&2; exit 1; }
@@ -44,7 +51,9 @@ trap 'rm -rf "$work"' EXIT
         collectUnretired collectCas badDrop duplicateFork duplicateDivergence \
         divergenceCas divergenceRetiredLocal falseAckDivergence staleCompactionCas \
         compactionPinOnlyRetire compactionRetiredTarget compactionOutcomeGuard \
-        compactionMissingObservation; do
+        compactionMissingObservation checkpointCursorBinding \
+        checkpointResultBaseBinding checkpointPinFloorBypass \
+        checkpointPinAdmissionBypass checkpointFutureResultFloor; do
         test -s "${control}Test.json" || { echo "missing B0 control: $control" >&2; exit 1; }
     done
     "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe

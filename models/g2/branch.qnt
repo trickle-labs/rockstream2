@@ -1,5 +1,5 @@
 // MS-201/B0. One retained W1-G cut, one child, one local delta, five base dependencies,
-// and one abstract replacement dependency-set identity for a single compaction.
+// and one abstract checkpoint registration using the existing compaction/GC transitions.
 // Revisions are mathematical integers; the dependency and branch domains are finite.
 module branch {
   var rev: int
@@ -40,6 +40,24 @@ module branch {
   var compactionEffects: int
   var compactionExpectedAt: int
   var compactionSelectedAt: int
+  var sourceFloor: int
+  // High-water 2 includes a rejected LSN; the accepted suffix is at position 1.
+  var sourceSeenPosition: int
+  var resultFloor: int
+  var sourceCursor: int
+  var sourceIncarnation: int
+  var checkpointResultBase: int
+  var pinCut: int
+  var sourceSuffixPresent: bool
+  // Receipt token 1 stands for (incarnation 1, position 0, txn 100, digest 10, accepted).
+  var sourceOutcomeReceipt: int
+  var compactionSourceFloor: int
+  var compactionResultFloor: int
+  var compactionSourceCursor: int
+  var compactionSourceIncarnation: int
+  var compactionResultBase: int
+  var recovered: bool
+  var recoveredCursor: int
   var event: str
   var reply: str
 
@@ -59,7 +77,18 @@ module branch {
     compactionCandidateValid: compactionCandidateValid,
     compactionExpected: compactionExpected, compactionOutcome: compactionOutcome,
     compactionEffects: compactionEffects, compactionExpectedAt: compactionExpectedAt,
-    compactionSelectedAt: compactionSelectedAt
+    compactionSelectedAt: compactionSelectedAt,
+    sourceFloor: sourceFloor, sourceSeenPosition: sourceSeenPosition,
+    resultFloor: resultFloor, sourceCursor: sourceCursor,
+    sourceIncarnation: sourceIncarnation, checkpointResultBase: checkpointResultBase,
+    pinCut: pinCut, sourceSuffixPresent: sourceSuffixPresent,
+    sourceOutcomeReceipt: sourceOutcomeReceipt,
+    compactionSourceFloor: compactionSourceFloor,
+    compactionResultFloor: compactionResultFloor,
+    compactionSourceCursor: compactionSourceCursor,
+    compactionSourceIncarnation: compactionSourceIncarnation,
+    compactionResultBase: compactionResultBase,
+    recovered: recovered, recoveredCursor: recoveredCursor
   }
   action move(n, op, result) = all {
     rev' = n.rev, parentCut' = n.parentCut, parentReleased' = n.parentReleased,
@@ -80,6 +109,17 @@ module branch {
     compactionOutcome' = n.compactionOutcome, compactionEffects' = n.compactionEffects,
     compactionExpectedAt' = n.compactionExpectedAt,
     compactionSelectedAt' = n.compactionSelectedAt,
+    sourceFloor' = n.sourceFloor, sourceSeenPosition' = n.sourceSeenPosition,
+    resultFloor' = n.resultFloor,
+    sourceCursor' = n.sourceCursor, sourceIncarnation' = n.sourceIncarnation,
+    checkpointResultBase' = n.checkpointResultBase, pinCut' = n.pinCut,
+    sourceSuffixPresent' = n.sourceSuffixPresent, sourceOutcomeReceipt' = n.sourceOutcomeReceipt,
+    compactionSourceFloor' = n.compactionSourceFloor,
+    compactionResultFloor' = n.compactionResultFloor,
+    compactionSourceCursor' = n.compactionSourceCursor,
+    compactionSourceIncarnation' = n.compactionSourceIncarnation,
+    compactionResultBase' = n.compactionResultBase,
+    recovered' = n.recovered, recoveredCursor' = n.recoveredCursor,
     event' = op, reply' = result
   }
   // Keep the initializer separate: Quint's Apalache translation requires
@@ -103,14 +143,28 @@ module branch {
     compactionOutcome' = n.compactionOutcome, compactionEffects' = n.compactionEffects,
     compactionExpectedAt' = n.compactionExpectedAt,
     compactionSelectedAt' = n.compactionSelectedAt,
+    sourceFloor' = n.sourceFloor, sourceSeenPosition' = n.sourceSeenPosition,
+    resultFloor' = n.resultFloor,
+    sourceCursor' = n.sourceCursor, sourceIncarnation' = n.sourceIncarnation,
+    checkpointResultBase' = n.checkpointResultBase, pinCut' = n.pinCut,
+    sourceSuffixPresent' = n.sourceSuffixPresent, sourceOutcomeReceipt' = n.sourceOutcomeReceipt,
+    compactionSourceFloor' = n.compactionSourceFloor,
+    compactionResultFloor' = n.compactionResultFloor,
+    compactionSourceCursor' = n.compactionSourceCursor,
+    compactionSourceIncarnation' = n.compactionSourceIncarnation,
+    compactionResultBase' = n.compactionResultBase,
+    recovered' = n.recovered, recoveredCursor' = n.recoveredCursor,
     event' = op, reply' = result
   }
 
   val base = Set(1, 2, 3, 4, 5)
   val local = 6
   val compacted = 7
+  val oldInputSegment = 8
+  val oldCheckpoint = 9
   val compactBase = Set(compacted)
-  val deps = Set(1, 2, 3, 4, 5, local, compacted)
+  // Source resources reuse the existing retired/deleted GC state machine.
+  val deps = Set(1, 2, 3, 4, 5, local, compacted, oldInputSegment, oldCheckpoint)
   val empty = Set()
 
   def complete(refs) = refs == base or refs == compactBase
@@ -126,13 +180,16 @@ module branch {
     not(refs.contains(4) and (retired.contains(4) or deleted.contains(4))),
     not(refs.contains(5) and (retired.contains(5) or deleted.contains(5))),
     not(refs.contains(local) and (retired.contains(local) or deleted.contains(local))),
-    not(refs.contains(compacted) and (retired.contains(compacted) or deleted.contains(compacted)))
+    not(refs.contains(compacted) and (retired.contains(compacted) or deleted.contains(compacted))),
+    not(refs.contains(oldInputSegment) and (retired.contains(oldInputSegment) or deleted.contains(oldInputSegment))),
+    not(refs.contains(oldCheckpoint) and (retired.contains(oldCheckpoint) or deleted.contains(oldCheckpoint)))
   }
   def childBase(refs) = if (refs.contains(compacted)) compactBase else base
   def forkBase = if (complete(parentRefs)) parentRefs else pinRefs
   def retainedBase = complete(parentRefs) or (pin and complete(pinRefs))
-  def validPin = (pin and complete(pinRefs) and refsLive(pinRefs)) or
-    (not(pin) and pinRefs == empty)
+  def validPin = (pin and complete(pinRefs) and refsLive(pinRefs) and
+    pinCut.in(Set(1, 2)) and pinCut <= parentCut) or
+    (not(pin) and pinRefs == empty and pinCut == 0)
   def reachable(dep) = parentRefs.contains(dep) or childRefs.contains(dep) or pinRefs.contains(dep)
   def reachableSafe = and {
     not(reachable(1) and (retired.contains(1) or deleted.contains(1))),
@@ -141,7 +198,9 @@ module branch {
     not(reachable(4) and (retired.contains(4) or deleted.contains(4))),
     not(reachable(5) and (retired.contains(5) or deleted.contains(5))),
     not(reachable(local) and (retired.contains(local) or deleted.contains(local))),
-    not(reachable(compacted) and (retired.contains(compacted) or deleted.contains(compacted)))
+    not(reachable(compacted) and (retired.contains(compacted) or deleted.contains(compacted))),
+    not(reachable(oldInputSegment) and (retired.contains(oldInputSegment) or deleted.contains(oldInputSegment))),
+    not(reachable(oldCheckpoint) and (retired.contains(oldCheckpoint) or deleted.contains(oldCheckpoint)))
   }
   def safe = and {
     (parentReleased and parentRefs == empty) or
@@ -171,10 +230,35 @@ module branch {
     gcEffects <= 1,
     compactionOutcome == 0 or (compactionOutcome == 1 and compactionCandidateValid and
       compactionEffects == 1 and
-      compactionSource == base and compactionSelectedAt == compactionExpectedAt + 1),
+      compactionSource == base and compactionSelectedAt == compactionExpectedAt + 1 and
+      sourceFloor == compactionSourceFloor and resultFloor == compactionResultFloor and
+      sourceCursor == compactionSourceCursor and
+      sourceIncarnation == compactionSourceIncarnation and
+      checkpointResultBase == compactionResultBase),
     not(compactionCandidateValid) or compactionExpectedAt == compactionExpected,
     compactionOutcome != 0 or compactionEffects == 0,
     compactionEffects <= 1,
+    sourceFloor.in(Set(0, 1)), sourceSeenPosition.in(Set(2, 3)),
+    resultFloor.in(Set(0, 1, 2)),
+    sourceCursor.in(Set(-1, 100, 101)), sourceIncarnation.in(Set(0, 1)),
+    checkpointResultBase.in(Set(0, 1, 2)), pinCut.in(Set(0, 1, 2)),
+    sourceFloor == 0 or (sourceCursor == 100 and sourceIncarnation == 1 and
+      resultFloor > 0 and checkpointResultBase == resultFloor and sourceSuffixPresent and
+      sourceOutcomeReceipt == 1 and retired.contains(oldInputSegment) and
+      retired.contains(oldCheckpoint) and sourceSeenPosition.in(Set(2, 3))),
+    sourceFloor != 0 or (sourceCursor == -1 and sourceIncarnation == 0 and
+      resultFloor == 0 and checkpointResultBase == 0 and sourceSeenPosition == 2),
+    (sourceFloor == 0) == (resultFloor == 0),
+    resultFloor == 0 or resultFloor <= parentCut,
+    not(pin) or resultFloor == 0 or resultFloor <= pinCut,
+    sourceSuffixPresent, sourceOutcomeReceipt == 1,
+    compactionSourceFloor.in(Set(0, 1)), compactionResultFloor.in(Set(0, 1, 2)),
+    compactionSourceCursor.in(Set(-1, 100, 101)),
+    compactionSourceIncarnation.in(Set(0, 1)), compactionResultBase.in(Set(0, 1, 2)),
+    recovered.in(Set(false, true)), recoveredCursor.in(Set(-1, 101, 102)),
+    not(recovered) or (sourceFloor == 1 and sourceSuffixPresent and
+      (recoveredCursor == 101 and sourceSeenPosition == 2 or
+       recoveredCursor == 102 and sourceSeenPosition == 3 and parentCut == 2)),
     deleted.subseteq(retired),
     reachableSafe
   }
@@ -182,7 +266,7 @@ module branch {
   action init = start({
     rev: 0, parentCut: 1, parentReleased: false, parentRefs: base,
     child: 0, childCut: 0, childBaseCut: 0, childRefs: empty, diverged: false,
-    pin: false, pinRefs: empty, retired: empty, deleted: empty,
+    pin: false, pinRefs: empty, pinCut: 0, retired: empty, deleted: empty,
     forkExpected: 0, forkOutcome: 0, forkEffects: 0,
     forkExpectedAt: 0, forkSelectedAt: 0, forkSelectedRetained: false,
     divergeExpected: 0, divergeOutcome: 0, divergeEffects: 0,
@@ -192,7 +276,13 @@ module branch {
     gcExpectedAt: 0, gcSelectedAt: 0,
     compactionSource: empty, compactionCandidateValid: false,
     compactionExpected: 0, compactionOutcome: 0,
-    compactionEffects: 0, compactionExpectedAt: 0, compactionSelectedAt: 0
+    compactionEffects: 0, compactionExpectedAt: 0, compactionSelectedAt: 0,
+    sourceFloor: 0, sourceSeenPosition: 2, resultFloor: 0,
+    sourceCursor: -1, sourceIncarnation: 0,
+    checkpointResultBase: 0, sourceSuffixPresent: true, sourceOutcomeReceipt: 1,
+    compactionSourceFloor: 0, compactionResultFloor: 0,
+    compactionSourceCursor: -1, compactionSourceIncarnation: 0,
+    compactionResultBase: 0, recovered: false, recoveredCursor: -1
   }, "init", "ok")
 
   action captureFork = move({ ...s, forkExpected: rev }, "readBase", "ok")
@@ -259,14 +349,18 @@ module branch {
     }, "drop", "ok")
     else move(s, "drop", "conflict")
   }
-  action pinBase = all {
-    if (complete(parentRefs) and refsLive(parentRefs))
-      move({ ...s, rev: rev + 1, pin: true, pinRefs: parentRefs }, "pin", "ok")
-    else if (child == 1 and completeChild(childRefs, diverged) and refsLive(childRefs))
-      move({ ...s, rev: rev + 1, pin: true, pinRefs: childBase(childRefs) }, "pin", "ok")
+  action pinBase = pinBaseWithFloorGuard(false)
+  action pinBaseWithoutFloorGuard = pinBaseWithFloorGuard(true)
+  action pinBaseWithFloorGuard(skipFloorGuard) = all {
+    if (complete(parentRefs) and refsLive(parentRefs) and
+        (skipFloorGuard or resultFloor == 0 or resultFloor <= parentCut))
+      move({ ...s, rev: rev + 1, pin: true, pinRefs: parentRefs, pinCut: parentCut }, "pin", "ok")
+    else if (child == 1 and completeChild(childRefs, diverged) and refsLive(childRefs) and
+        (skipFloorGuard or resultFloor == 0 or resultFloor <= childBaseCut))
+      move({ ...s, rev: rev + 1, pin: true, pinRefs: childBase(childRefs), pinCut: childBaseCut }, "pin", "ok")
     else move(s, "pin", "conflict")
   }
-  action unpin = move({ ...s, rev: rev + 1, pin: false, pinRefs: empty }, "unpin", "ok")
+  action unpin = move({ ...s, rev: rev + 1, pin: false, pinRefs: empty, pinCut: 0 }, "unpin", "ok")
   action advanceParent = all {
     if (parentCut == 1) move({ ...s, rev: rev + 1, parentCut: 2 }, "advanceParent", "ok")
     else move(s, "advanceParent", "conflict")
@@ -277,16 +371,26 @@ module branch {
     else move(s, "expireParent", "conflict")
   }
 
-  // A compaction candidate captures the current parent dependency set and root revision.
-  // Its replacement token is abstract: this action selects no physical storage layout.
+  // A compaction candidate captures a single bounded checkpoint: C=1 is exclusive,
+  // cursor 100 identifies the accepted input below C, and S is its exact result base.
   action observeCompaction = all {
     if (compactionOutcome == 1) move(s, "compactionAlreadySelected", "ok")
     else move({ ...s, compactionSource: parentRefs, compactionCandidateValid: true,
       compactionExpected: rev,
-      compactionExpectedAt: rev, compactionSelectedAt: 0
+      compactionExpectedAt: rev, compactionSelectedAt: 0,
+      compactionSourceFloor: 1, compactionResultFloor: parentCut,
+      compactionSourceCursor: 100, compactionSourceIncarnation: 1,
+      compactionResultBase: parentCut
     }, "observeCompaction", "ok")
   }
-  action compactObserved(skipRootCas, skipTargetGuard, skipCandidateGuard) = all {
+  action compactObserved(skipRootCas, skipTargetGuard, skipCandidateGuard) =
+    compactCheckpoint(skipRootCas, skipTargetGuard, skipCandidateGuard, false, false, false)
+  action compactCheckpoint(skipRootCas, skipTargetGuard, skipCandidateGuard,
+      skipCursorGuard, skipResultGuard, skipPinGuard) =
+    compactCheckpointWithFloorGuard(skipRootCas, skipTargetGuard, skipCandidateGuard,
+      skipCursorGuard, skipResultGuard, skipPinGuard, false)
+  action compactCheckpointWithFloorGuard(skipRootCas, skipTargetGuard, skipCandidateGuard,
+      skipCursorGuard, skipResultGuard, skipPinGuard, skipPublishedFloorGuard) = all {
     if (compactionOutcome == 1) move(s, "compactionRetry", "ok")
     else if (not(compactionCandidateValid) and not(skipCandidateGuard))
       move(s, "missingCompactionCandidate", "conflict")
@@ -295,10 +399,45 @@ module branch {
     else if (compactionSource != base) move(s, "invalidCompactionSource", "conflict")
     else if ((retired.contains(compacted) or deleted.contains(compacted)) and
         not(skipTargetGuard)) move(s, "retiredCompactionTarget", "conflict")
+    else if ((compactionSourceFloor != 1 or compactionSourceCursor != 100 or
+        compactionSourceIncarnation != 1) and not(skipCursorGuard))
+      move(s, "invalidCheckpointCursor", "conflict")
+    else if ((compactionResultFloor != compactionResultBase or
+        not(compactionResultBase.in(Set(1, 2)))) and
+        not(skipResultGuard)) move(s, "invalidCheckpointResultBase", "conflict")
+    else if (compactionResultFloor > parentCut and not(skipPublishedFloorGuard))
+      move(s, "invalidCheckpointResultBase", "conflict")
+    else if (pin and compactionResultFloor > pinCut and not(skipPinGuard))
+      move(s, "pinnedCheckpointFloor", "conflict")
     else move({ ...s, rev: rev + 1, parentRefs: compactBase,
+      sourceFloor: compactionSourceFloor, resultFloor: compactionResultFloor,
+      sourceCursor: compactionSourceCursor,
+      sourceIncarnation: compactionSourceIncarnation,
+      checkpointResultBase: compactionResultBase,
+      retired: retired.union(Set(oldInputSegment, oldCheckpoint)),
       compactionOutcome: 1, compactionEffects: compactionEffects + 1,
       compactionSelectedAt: rev + 1
     }, "compact", "ok")
+  }
+
+  action retryStoredSourceOutcome(receipt) = all {
+    if (sourceFloor == 1 and receipt == sourceOutcomeReceipt)
+      move(s, "retryStoredSourceOutcome", "ok")
+    else move(s, "conflictingSourceRetry", "conflict")
+  }
+  action coldRecover = all {
+    if (sourceFloor == 1 and sourceSeenPosition == 2 and resultFloor == 1 and sourceCursor == 100 and
+        sourceIncarnation == 1 and checkpointResultBase == 1 and sourceSuffixPresent)
+      move({ ...s, recovered: true, recoveredCursor: 101 }, "coldRecover", "ok")
+    else move(s, "coldRecover", "conflict")
+  }
+  // Output values and writable operator state remain the executable W15 oracle.
+  action firstPostRecoveryUpdate = all {
+    if (recovered and recoveredCursor == 101 and sourceSeenPosition == 2 and sourceFloor == 1 and
+        resultFloor == 1 and checkpointResultBase == 1 and parentCut == 1)
+      move({ ...s, rev: rev + 1, parentCut: 2, sourceSeenPosition: 3, recoveredCursor: 102 },
+        "firstPostRecoveryUpdate", "ok")
+    else move(s, "blockedFirstPostRecoveryUpdate", "conflict")
   }
 
   // GC candidates are snapshots. Retirement and collection revalidate at the root CAS.
@@ -333,13 +472,22 @@ module branch {
     divergeExpected.in(Int), divergeOutcome.in(Set(0, 1)), divergeEffects.in(Set(0, 1)),
     divergenceUnresolved.in(Set(false, true)),
     divergeExpectedAt.in(Int), divergeSelectedAt.in(Int),
-    gcDep.in(Set(0, 1, 2, 3, 4, 5, local, compacted)), gcExpected.in(Int),
+    gcDep.in(Set(0, 1, 2, 3, 4, 5, local, compacted, oldInputSegment, oldCheckpoint)), gcExpected.in(Int),
     gcOutcome.in(Set(0, 1)), gcEffects.in(Set(0, 1)),
     gcExpectedAt.in(Int), gcSelectedAt.in(Int),
     compactionSource.in(Set(empty, base, compactBase)),
     compactionCandidateValid.in(Set(false, true)), compactionExpected.in(Int),
     compactionOutcome.in(Set(0, 1)), compactionEffects.in(Set(0, 1)),
     compactionExpectedAt.in(Int), compactionSelectedAt.in(Int),
+    sourceFloor.in(Set(0, 1)), sourceSeenPosition.in(Set(2, 3)),
+    resultFloor.in(Set(0, 1, 2)),
+    sourceCursor.in(Set(-1, 100, 101)), sourceIncarnation.in(Set(0, 1)),
+    checkpointResultBase.in(Set(0, 1, 2)), pinCut.in(Set(0, 1, 2)),
+    sourceSuffixPresent.in(Set(false, true)), sourceOutcomeReceipt.in(Set(1)),
+    compactionSourceFloor.in(Set(0, 1)), compactionResultFloor.in(Set(0, 1, 2)),
+    compactionSourceCursor.in(Set(-1, 100, 101)),
+    compactionSourceIncarnation.in(Set(0, 1)), compactionResultBase.in(Set(0, 1, 2)),
+    recovered.in(Set(false, true)), recoveredCursor.in(Set(-1, 101, 102)),
     event.in(Set("init", "readBase", "refreshFork", "forkRetry", "staleFork", "unretainedFork",
       "fork", "resolveFork", "unknownFork", "readChild", "refreshChild",
       "divergeRetry", "staleDivergence", "blockedDivergence", "diverge",
@@ -349,7 +497,11 @@ module branch {
       "retire", "staleCollect", "unretiredCollect", "collect", "observeCompaction",
       "compactionAlreadySelected", "staleCompaction", "invalidCompactionSource",
       "retiredCompactionTarget", "missingCompactionCandidate", "compactionRetry", "compact",
-      "loseCompactionOutcome", "unrecordedCompactionCandidate")),
+      "loseCompactionOutcome", "unrecordedCompactionCandidate", "invalidCheckpointCursor",
+      "invalidCheckpointResultBase", "pinnedCheckpointFloor", "retryStoredSourceOutcome",
+      "conflictingSourceRetry", "coldRecover", "blockedFirstPostRecoveryUpdate",
+      "firstPostRecoveryUpdate", "wrongCheckpointCursorCandidate",
+      "wrongCheckpointResultCandidate", "futureCheckpointResultCandidate")),
     reply.in(Set("ok", "conflict", "stale", "lost", "retry", "unknown")), safe
   }
   action step = if (divergenceUnresolved) any {
@@ -361,11 +513,12 @@ module branch {
     drop, pinBase, unpin, advanceParent, expireParent,
     retire(1, false), retire(2, false), retire(3, false),
     retire(4, false), retire(5, false), retire(local, false),
-    retire(compacted, false),
+    retire(compacted, false), retire(oldInputSegment, false), retire(oldCheckpoint, false),
     observeGc(1), observeGc(2), observeGc(3), observeGc(4), observeGc(5), observeGc(local),
-    observeGc(compacted),
+    observeGc(compacted), observeGc(oldInputSegment), observeGc(oldCheckpoint),
     refreshGc, collectObserved(false, false), observeCompaction,
-    compactObserved(false, false, false)
+    compactObserved(false, false, false), retryStoredSourceOutcome(sourceOutcomeReceipt),
+    coldRecover, firstPostRecoveryUpdate
   }
 
   run forkTest = init.then(captureFork).then(fork(false, false, false, false))
@@ -392,6 +545,42 @@ module branch {
   run compactionTest = init.then(observeCompaction).then(compactObserved(false, false, false))
     .expect(parentRefs == compactBase and compactionOutcome == 1 and
       compactionEffects == 1 and safe)
+  run checkpointAcceptedRetryTest = init.then(observeCompaction)
+    .then(compactObserved(false, false, false)).then(retryStoredSourceOutcome(1))
+    .expect(sourceFloor == 1 and resultFloor == 1 and sourceCursor == 100 and
+      sourceIncarnation == 1 and checkpointResultBase == 1 and sourceSuffixPresent and
+      sourceOutcomeReceipt == 1 and compactionEffects == 1 and reply == "ok" and safe)
+  run checkpointConflictingRetryTest = init.then(observeCompaction)
+    .then(compactObserved(false, false, false)).then(retryStoredSourceOutcome(2))
+    .expect(sourceFloor == 1 and sourceOutcomeReceipt == 1 and
+      compactionEffects == 1 and reply == "conflict" and safe)
+  run checkpointRecoveryFirstUpdateTest = init.then(observeCompaction)
+    .then(compactObserved(false, false, false)).then(coldRecover)
+    .then(firstPostRecoveryUpdate)
+    .expect(recovered and recoveredCursor == 102 and sourceSeenPosition == 3 and parentCut == 2 and
+      sourceFloor == 1 and resultFloor == 1 and checkpointResultBase == 1 and safe)
+  run checkpointPinFloorRejectedTest = init.then(pinBase).then(advanceParent)
+    .then(observeCompaction).then(compactObserved(false, false, false))
+    .expect(sourceFloor == 0 and resultFloor == 0 and compactionOutcome == 0 and
+      reply == "conflict" and safe)
+  run checkpointFutureResultFloorRejectedTest = init.then(futureCheckpointResultCandidate)
+    .then(compactCheckpoint(false, false, false, false, false, false))
+    .expect(sourceFloor == 0 and resultFloor == 0 and compactionOutcome == 0 and
+      reply == "conflict" and safe)
+  run checkpointPinAdmissionRejectedTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(captureDivergence)
+    .then(diverge(false, false, false, false)).then(advanceParent)
+    .then(observeCompaction).then(compactObserved(false, false, false))
+    .then(expireParent).then(pinBase)
+    .expect(not(pin) and resultFloor == 2 and reply == "conflict" and safe)
+  run checkpointGcCleanupIdempotentTest = init.then(observeCompaction)
+    .then(compactObserved(false, false, false)).then(observeGc(oldInputSegment))
+    .then(collectObserved(false, false)).then(observeGc(oldCheckpoint))
+    .then(collectObserved(false, false)).then(observeGc(oldInputSegment))
+    .then(collectObserved(false, false))
+    .expect(deleted.contains(oldInputSegment) and deleted.contains(oldCheckpoint) and
+      retired.contains(oldInputSegment) and retired.contains(oldCheckpoint) and
+      gcEffects == 0 and reply == "ok" and safe)
   run unobservedCompactionRejectedTest = init.then(unrecordedCompactionCandidate)
     .then(compactObserved(false, false, false))
     .expect(parentRefs == base and not(compactionCandidateValid) and
@@ -466,8 +655,32 @@ module branch {
     "loseCompactionOutcome", "unknown")
   action unrecordedCompactionCandidate = move({ ...s, parentCut: 2,
     compactionSource: base, compactionCandidateValid: false,
-    compactionExpected: rev, compactionExpectedAt: -1, compactionSelectedAt: 0
+    compactionExpected: rev, compactionExpectedAt: rev, compactionSelectedAt: 0,
+    compactionSourceFloor: 1, compactionResultFloor: 2,
+    compactionSourceCursor: 100, compactionSourceIncarnation: 1,
+    compactionResultBase: 2
   }, "unrecordedCompactionCandidate", "ok")
+  action wrongCheckpointCursorCandidate = move({ ...s,
+    compactionSource: base, compactionCandidateValid: true,
+    compactionExpected: rev, compactionExpectedAt: rev, compactionSelectedAt: 0,
+    compactionSourceFloor: 1, compactionResultFloor: 1,
+    compactionSourceCursor: 101, compactionSourceIncarnation: 1,
+    compactionResultBase: 1
+  }, "wrongCheckpointCursorCandidate", "ok")
+  action wrongCheckpointResultCandidate = move({ ...s,
+    compactionSource: base, compactionCandidateValid: true,
+    compactionExpected: rev, compactionExpectedAt: rev, compactionSelectedAt: 0,
+    compactionSourceFloor: 1, compactionResultFloor: 1,
+    compactionSourceCursor: 100, compactionSourceIncarnation: 1,
+    compactionResultBase: 2
+  }, "wrongCheckpointResultCandidate", "ok")
+  action futureCheckpointResultCandidate = move({ ...s,
+    compactionSource: base, compactionCandidateValid: true,
+    compactionExpected: rev, compactionExpectedAt: rev, compactionSelectedAt: 0,
+    compactionSourceFloor: 1, compactionResultFloor: 2,
+    compactionSourceCursor: 100, compactionSourceIncarnation: 1,
+    compactionResultBase: 2
+  }, "futureCheckpointResultCandidate", "ok")
   // One-guard mutants: every run must reach a named safety violation.
   run missingClosureTest = init.then(captureFork)
     .then(fork(false, false, false, true))
@@ -485,6 +698,24 @@ module branch {
   run staleCompactionCasTest = init.then(observeCompaction).then(advanceParent)
     .then(expireParent).then(compactObserved(true, false, false))
     .expect(not(safe) and parentReleased and parentRefs == compactBase)
+  run checkpointCursorBindingTest = init.then(wrongCheckpointCursorCandidate)
+    .then(compactCheckpoint(false, false, false, true, false, false))
+    .expect(not(safe) and sourceFloor == 1 and sourceCursor == 101)
+  run checkpointResultBaseBindingTest = init.then(wrongCheckpointResultCandidate)
+    .then(compactCheckpoint(false, false, false, false, true, false))
+    .expect(not(safe) and resultFloor == 1 and checkpointResultBase == 2)
+  run checkpointFutureResultFloorTest = init.then(futureCheckpointResultCandidate)
+    .then(compactCheckpointWithFloorGuard(false, false, false, false, false, false, true))
+    .expect(not(safe) and parentCut == 1 and resultFloor == 2 and checkpointResultBase == 2)
+  run checkpointPinFloorBypassTest = init.then(pinBase).then(advanceParent)
+    .then(observeCompaction).then(compactCheckpoint(false, false, false, false, false, true))
+    .expect(not(safe) and pinCut == 1 and resultFloor == 2)
+  run checkpointPinAdmissionBypassTest = init.then(captureFork)
+    .then(fork(false, false, false, false)).then(captureDivergence)
+    .then(diverge(false, false, false, false)).then(advanceParent)
+    .then(observeCompaction).then(compactObserved(false, false, false))
+    .then(expireParent).then(pinBaseWithoutFloorGuard)
+    .expect(not(safe) and pin and pinCut == 1 and resultFloor == 2)
   run compactionRetiredTargetTest = init.then(retire(compacted, false))
     .then(observeCompaction).then(compactObserved(false, true, false))
     .expect(not(safe) and retired.contains(compacted) and parentRefs == compactBase)
