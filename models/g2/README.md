@@ -207,13 +207,14 @@ in B, leaving order 102 at 2000 cents in A and 1000 cents in B. W15 expects:
 These are the expected outputs in the existing W15 independent-oracle case.
 The Quint branch model does not execute the oracle or runtime update. The
 coordinated [PR #634](https://github.com/trickle-labs/rockstream2/pull/634)
-has merged the cold W1-G first-update regression for this W15 pair. Its
-focused runtime test passed on that PR revision; it opens the runtime over an
-in-memory object store, replays two source transactions within the existing
-four-segment limit, and checks the first update against the existing oracle.
-It exercises the current full-replay recovery path, not this abstract branch
-model. This B0 branch is based on `6a28b1d`, before #634, so the runtime result
-is coordinated evidence rather than an exact-base check for this branch.
+merged the cold W1-G first-update regression for this W15 pair at `eac5d2a`.
+The B0 model change [PR #635](https://github.com/trickle-labs/rockstream2/pull/635)
+uses that commit as its base, so the runtime regression is present at the model
+change's base. Its focused runtime test passed on `38f820c`; it opens the
+runtime over an in-memory object store, replays two source transactions within
+the existing four-segment limit, and checks the first update against the
+existing oracle. It exercises the current full-replay recovery path, not this
+abstract branch model or a runtime refinement of it.
 
 The smallest **logical** dependency set for the update is the retained cut and
 its plan/schema identity; customer 1's preimage and old region; order
@@ -251,7 +252,11 @@ are observed on a cold runtime path. The current segment window is four 64 KiB
 segments, has no reclamation/checkpoint path, and fails closed at the cap. The
 existing [cold W1-G continuation](../../crates/rock-runtime/tests/w1g/continuations.rs)
 is a full-replay control. The [#634 W15 first-update regression](https://github.com/trickle-labs/rockstream2/pull/634)
-now supplies the coordinated cold runtime/oracle trace. B0 remains incomplete
-pending exact-base Formal CI and independent review; it establishes no runtime
-branch, physical base, zero-replay or zero-copy guarantee, or broader recovery
-bound.
+now supplies the coordinated cold runtime/oracle trace. The B0 model change
+[PR #635](https://github.com/trickle-labs/rockstream2/pull/635) merged at
+`889edba` after independent review; its exact head `40d047c` passed Formal CI.
+Formal verification also passed on this integrated main revision in
+[run 287](https://github.com/trickle-labs/rockstream2/actions/runs/49888940673).
+B0 remains incomplete: these results establish no runtime branch, physical
+base, runtime refinement, zero-replay or zero-copy guarantee, or broader
+recovery bound.
