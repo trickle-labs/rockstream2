@@ -22,10 +22,12 @@ The runner verifies the pinned [Apalache 0.63.0](https://github.com/apalache-mc/
 archive SHA-256 before extracting it with the system `tar`; each proof names
 this version explicitly because Quint's default remains 0.62.4. This release
 corrects TLA+ pretty-printer precedence for `SUBSET`, `UNION` and `DOMAIN`.
-The check stops before Quint runs if the download or hash check fails. It does
-not use Quint's vulnerable cold-cache extraction. The verified cache is under
-`QUINT_HOME` (defaulting to the user cache). Use a clean local endpoint
-(port 8822) and check the reported backend version.
+G0 Quint entrypoints retain their 0.62.4 default; the shared cache installer
+accepts only these two checksum-pinned versions. The check stops before Quint
+runs if the download or hash check fails. It does not use Quint's vulnerable
+cold-cache extraction. The verified cache is under `QUINT_HOME` (defaulting to
+the user cache). Use a clean local endpoint (port 8822) and check the reported
+backend version.
 
 ## M2 publication
 

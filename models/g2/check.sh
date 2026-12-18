@@ -7,7 +7,7 @@ quint=${QUINT:-quint}
 repo=$(CDPATH= cd -- "$models/../.." && pwd)
 QUINT_HOME=${QUINT_HOME:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rockstream/quint}
 export QUINT_HOME
-"$repo/scripts/ensure-apalache-cache.sh"
+APALACHE_VERSION=0.63.0 "$repo/scripts/ensure-apalache-cache.sh"
 test "$("$quint" --version)" = "0.35.0" || {
     echo "expected Quint 0.35.0" >&2
     exit 1
