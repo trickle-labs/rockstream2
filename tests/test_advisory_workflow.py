@@ -164,12 +164,10 @@ class AdvisoryWorkflow(unittest.TestCase):
     def test_yanked_cargo_warning_fails_closed(self):
         data = report()
         data['warnings'] = {'yanked': [{
-            'kind': 'yanked',
-            'advisory': {'id': 'yanked', 'package': 'example', 'informational': 'yanked'},
             'package': {'name': 'example', 'version': '1.2.3',
                         'source': 'registry+https://github.com/rust-lang/crates.io-index'},
         }]}
-        with self.assertRaisesRegex(ValueError, 'unreviewed advisory'):
+        with self.assertRaisesRegex(ValueError, 'yanked crate versions'):
             audit.validate(data, 'Cargo.lock', datetime.date(2026, 12, 18))
 
     def test_unavailable_yanked_index_fails_closed_even_with_zero_exit(self):
@@ -289,6 +287,7 @@ class AdvisoryWorkflow(unittest.TestCase):
         self.assertEqual(commands[1][-1], str(ROOT / 'probes/g0-2/slate/Cargo.lock'))
         self.assertEqual(commands[2][-1], str(ROOT / 'probes/p55a/datafusion/Cargo.lock'))
         self.assertTrue(all('--no-yanked' not in command and '--json' in command and
+                            '--deny' in command and 'yanked' in command and
                             'https://github.com/RustSec/advisory-db' in command for command in commands))
         npm_call = run.call_args_list[-1]
         self.assertEqual(npm_call.args[0], [

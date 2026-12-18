@@ -77,6 +77,12 @@ def validate(report, lockfile, today):
     if vulnerabilities['found'] is not False or vulnerabilities['count'] != 0 or vulnerabilities['list']:
         raise ValueError('vulnerability findings present')
     for kind, warnings in report['warnings'].items():
+        if warnings is None:
+            continue
+        if not isinstance(warnings, list):
+            raise ValueError(f'invalid cargo-audit warning list: {kind}')
+        if kind == 'yanked':
+            raise ValueError(f'yanked crate versions found: {[warning.get("package") for warning in warnings]}')
         for warning in warnings:
             advisory, package = warning['advisory'], warning['package']
             identity = (advisory['id'], package['name'], package['version'])
@@ -187,7 +193,7 @@ def main(scanner):
             print(f'Auditing {lockfile}', flush=True)
             try:
                 result = subprocess.run(
-                    [scanner, 'audit', '--json',
+                    [scanner, 'audit', '--json', '--deny', 'yanked',
                      '--url', 'https://github.com/RustSec/advisory-db',
                      '--db', str(Path(directory) / 'advisory-db'),
                      '--file', str(root / lockfile)],
