@@ -25,6 +25,8 @@ Before coding, identify the owning contract/invariants, applicable RockStyle con
 
 **Architectural decision capture.** Follow the [ADR maintenance rule](docs/adr/README.md#maintaining-the-decision-record) for consequential commitments; reviewers check it in existing review.
 
+**Optional decision planning.** Invoke [Wayfinder](.agents/skills/wayfinder/SKILL.md) explicitly for consequential architecture or product questions spanning sessions. Find maps with `gh issue list --label wayfinder:map`. Exclude all `wayfinder:` issues from implementation selection. Routine implementation, fixes, dependency updates and specified milestones keep their existing workflows.
+
 ## Commands
 
 | Need | Command |
