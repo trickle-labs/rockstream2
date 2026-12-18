@@ -161,6 +161,17 @@ class AdvisoryWorkflow(unittest.TestCase):
             audit.validate(expired, 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
         audit.validate(report(), 'Cargo.lock', audit.EXPIRY + datetime.timedelta(days=1))
 
+    def test_yanked_cargo_warning_fails_closed(self):
+        data = report()
+        data['warnings'] = {'yanked': [{
+            'kind': 'yanked',
+            'advisory': {'id': 'yanked', 'package': 'example', 'informational': 'yanked'},
+            'package': {'name': 'example', 'version': '1.2.3',
+                        'source': 'registry+https://github.com/rust-lang/crates.io-index'},
+        }]}
+        with self.assertRaisesRegex(ValueError, 'unreviewed advisory'):
+            audit.validate(data, 'Cargo.lock', datetime.date(2026, 12, 18))
+
     def test_vulnerability_filters_and_unknown_warning_fail(self):
         current = datetime.date(2026, 11, 30)
         for mutate in ('vulnerability', 'ignore', 'target', 'unknown', 'database', 'empty-database', 'empty-lockfile'):
@@ -233,12 +244,11 @@ class AdvisoryWorkflow(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'unscanned=.*probes/future/Cargo.lock'):
                 audit.validate_tracked_lockfiles(ROOT)
 
-    def test_dependabot_covers_active_cargo_and_g2_npm_roots(self):
+    def test_dependabot_covers_active_roots_and_keeps_frozen_p55a_audit_only(self):
         config = (ROOT / '.github/dependabot.yml').read_text()
         for ecosystem, directory in (
             ('cargo', '/'),
             ('cargo', '/probes/g0-2/slate'),
-            ('cargo', '/probes/p55a/datafusion'),
             ('npm', '/models/g2'),
         ):
             entry = re.compile(
@@ -246,6 +256,8 @@ class AdvisoryWorkflow(unittest.TestCase):
                 rf'\s+schedule:\n\s+interval: weekly'
             )
             self.assertRegex(config, entry)
+        self.assertNotRegex(config, r'package-ecosystem: cargo\n\s+directory: /probes/p55a/datafusion(?:\n|$)')
+        self.assertIn('probes/p55a/datafusion/Cargo.lock', audit.EXCEPTIONS)
 
     def test_all_scans_run_after_first_failure(self):
         failed = SimpleNamespace(returncode=1, stdout='failure', stderr='')
@@ -263,7 +275,7 @@ class AdvisoryWorkflow(unittest.TestCase):
         self.assertEqual(commands[0][-1], str(ROOT / 'Cargo.lock'))
         self.assertEqual(commands[1][-1], str(ROOT / 'probes/g0-2/slate/Cargo.lock'))
         self.assertEqual(commands[2][-1], str(ROOT / 'probes/p55a/datafusion/Cargo.lock'))
-        self.assertTrue(all('--no-yanked' in command and '--json' in command and
+        self.assertTrue(all('--no-yanked' not in command and '--json' in command and
                             'https://github.com/RustSec/advisory-db' in command for command in commands))
         npm_call = run.call_args_list[-1]
         self.assertEqual(npm_call.args[0], [

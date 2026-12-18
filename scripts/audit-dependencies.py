@@ -187,7 +187,7 @@ def main(scanner):
             print(f'Auditing {lockfile}', flush=True)
             try:
                 result = subprocess.run(
-                    [scanner, 'audit', '--json', '--no-yanked',
+                    [scanner, 'audit', '--json',
                      '--url', 'https://github.com/RustSec/advisory-db',
                      '--db', str(Path(directory) / 'advisory-db'),
                      '--file', str(root / lockfile)],
@@ -217,7 +217,6 @@ def main(scanner):
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(f'{NPM_LOCK}: audit failed: {error}', file=sys.stderr)
         failed = True
-    print('Yanked-version checks are not included in this advisory scan.')
     return int(failed)
 
 

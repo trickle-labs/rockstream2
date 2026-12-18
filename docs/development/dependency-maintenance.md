@@ -1,57 +1,80 @@
 # Dependency maintenance
 
-The dependency advisory workflow installs the official `cargo-audit` 0.22.2
-Linux x86-64 release executable (archive SHA-256 pinned to [release asset 439291614](https://api.github.com/repos/rustsec/rustsec/releases/assets/439291614), checked before extraction) instead of recompiling the same scanner on each run. The upstream release workflow builds with `--locked`; the pinned official binary replaces the local source build. It checks the repository root, G0-2 storage and P5.5a DataFusion Cargo lockfiles on pull requests, main and weekly; no scan or trigger is removed. It updates the RustSec database when it runs. A scanner or database
-failure, a vulnerability, an unsound finding, an unrecognized informational
-warning, or an expired disposition fails the job. The checker runs with a fresh temporary Cargo home and working directory,
-fetches the official RustSec database, records its revision, validates the
-scanner's unfiltered JSON and scans all three lockfiles even if one fails. It
-also runs `npm audit --package-lock-only --ignore-scripts --no-fund --json` in
-`models/g2`; any new or changed npm finding fails. It does not perform yanked-
-version checks or a license or complete supply-chain audit.
-Dependabot proposes updates for all three Cargo roots, the G2 npm root and Actions; proposals do not
-authorize automerge. A successful check is not release qualification.
+## Inventory and recurring review
 
-The temporary npm disposition is limited to `tar@7.5.24` in
-`models/g2/package-lock.json` and the exact 22 GHSA records listed in
-`scripts/audit-dependencies.py`. The audit prints every finding and fails if
-the lockfile path/version, advisory set, severity, affected range or aggregate
-report changes, if any other package is vulnerable, or after **2027-01-31**.
-Remove the disposition when Quint supports a compatible fixed `tar` release;
-do not override Quint's dependency range. This covers only repository-supported
-checks that preseed Apalache from a checksum-verified archive. Standalone
-cold-cache Quint installation remains exposed to the vulnerable Node `tar`
-extractor until upstream resolves it.
+Snapshot reviewed 2026-12-18 by grove. The next full review is due 2027-01-18, and unresolved RustSec dispositions remain due 2026-12-31 under [#618](https://github.com/trickle-labs/rockstream2/issues/618).
 
-The following *unmaintained* advisories have no patched versions in the reviewed
-RustSec database revision `6ec1da012ca7d3ca50dbd106194d42cbf6d84f3b`
-(2026-12-16). They are not
-vulnerability findings. The narrowly scoped temporary dispositions below apply
-only to the exact advisory, package version, lockfile and unmaintained
-classification listed. Here, Root is `Cargo.lock`, Storage is
-`probes/g0-2/slate/Cargo.lock`, and DataFusion is
-`probes/p55a/datafusion/Cargo.lock`. No advisory is ignored by cargo-audit; a newly reported
-vulnerability or reclassified advisory fails. The repository maintainer,
-**grove**, owns review and removal of each disposition by **2026-12-31**;
-the checker fails if an applicable disposition is used after that date. This
-short review window avoids silently carrying an unmaintained dependency into G1
-or G2 qualification. Reassess sooner if new security evidence appears.
+The committed manifests and lockfiles below are the complete package graph inventories, including transitive versions and registry checksums. This table records graph ownership, the direct entrypoints and how each graph is maintained; it does not duplicate every generated lock entry.
 
-The prior `RUSTSEC-2026-0542` exception for `humantime 2.4.0` was removed on
-2026-12-16 after `object_store 0.14.3` removed `humantime` from all three Cargo
-lockfiles audited here. The exact-candidate RustSec check verifies the updated
-graphs.
+| Graph | Direct packages and resolved versions | Status and maintenance |
+| --- | --- | --- |
+| Root workspace, Cargo.lock | Arrow array/buffer/schema 60.2.0; async-trait 0.1.92; bytes 1.12.2; crypto-bigint 0.7.12; futures-util 0.3.34; futures-executor 0.3.34 for rock-meta tests; hex 0.4.3; object_store 0.14.3; pgwire 0.43.0; postgres-protocol 0.6.13; proptest 1.12.0; sha2 0.10.9 direct and 0.11.3 transitive; SlateDB 0.18.1; sqlparser 0.64.0; Tokio requirement 1 resolving to 1.54.2; tokio-postgres 0.7.19; allocation-counter 0.8.1 for tests. `futures` 0.3.34 is transitive. | Active product and verification graph. Cargo advisory scan and weekly Cargo Dependabot. Fast CI runs the workspace, PostgreSQL 18.7 and storage probe. |
+| G0-2 storage probe, probes/g0-2/slate/Cargo.lock | async-trait 0.1.92; http-body 1.1.0; http-body-util 0.1.5; futures-util 0.3.34; reqwest 0.13.5; rustix 1.1.6; serde 1.0.230; serde_json 1.0.157; sha2 0.10.9; SlateDB 0.18.1; time 0.3.55; Tokio 1.54.2; uuid 1.29.3; bytes 1.12.2 for tests. Local Rockstream crates resolve their Arrow/object_store dependencies from this lock as well. | Active standalone qualification probe. Cargo advisory scan and weekly Cargo Dependabot. Fast CI runs cargo test --locked with this manifest. |
+| P5.5a DataFusion probe, probes/p55a/datafusion/Cargo.lock | Arrow 60.2.0; DataFusion 56.0.0; sqlparser 0.63.0; Tokio 1.54.2. DataFusion 56 requires the 0.63 parser line; 0.64.0 is the current separate workspace parser. | Frozen, runnable historical feasibility evidence; not routine CI or an active update target. Keep advisory scanning. The exact isolated replay command, lock and results are in [#279](https://github.com/trickle-labs/rockstream2/issues/279#issuecomment-7526499985). Any requalification gets a separate revision and records the same corpus before changing this lock. Do not merge Dependabot PR #650: it changes a frozen replay lock without a current consumer. Reconsider by 2027-01-18 or when an owning capability needs this probe. |
+| G2 formal tooling, models/g2/package-lock.json | @informalsystems/quint 0.34.0 at the current main revision; npm lockfile pins the complete CLI graph and integrity hashes. | Active proof and model-checking graph. npm audit and weekly npm Dependabot. The stable 0.35.0 proposal is PR #649; its initial proof failure is the version guard, so it needs an exact-version proof run before integration. |
 
-| Advisory | Dependency | Lockfile | Interim reason and follow-up |
+The 2026-12-18 upstream review found the active Rust targets current: Rust 1.100.1, Arrow 60.2.0, SlateDB 0.18.1, object_store 0.14.3, Tokio 1.54.2 and the workspace sqlparser 0.64.0. DataFusion 56.0.0 is the current released line in the frozen P5.5a graph, which retains its compatible sqlparser 0.63.0 lock. Quint 0.35.0 and Apalache 0.63.0 are the current stable formal candidates. Sources: [Arrow Rust](https://github.com/apache/arrow-rs), [SlateDB](https://docs.rs/crate/slatedb/latest), [object_store](https://docs.rs/crate/object_store/latest), [DataFusion](https://docs.rs/crate/datafusion/latest), [Quint 0.35.0](https://github.com/quint-co/quint/releases/tag/v0.35.0), and [Apalache 0.63.0](https://github.com/apalache-mc/apalache/releases/tag/v0.63.0).
+
+### Pinned tools, images and verification environments
+
+| Input | Current pin or environment | Use and limit |
+| --- | --- | --- |
+| Rust | 1.100.1 in rust-toolchain.toml, CI and the Rust build container. | Current stable toolchain at this review. |
+| Quint / Apalache | Quint 0.34.0 and checksum-verified Apalache 0.62.4 in the current G2 proof lane. Stable candidates are Quint 0.35.0 and Apalache 0.63.0. | Quint 0.35.0 preserves the 0.62.4 default. Apalache 0.63.0 corrects TLA+ precedence for SUBSET, UNION and DOMAIN; assess it with the complete G2 proofs, trace correspondence and negative controls before adopting. |
+| Advisory scanner | cargo-audit 0.22.2 official Linux x86-64 asset; SHA-256 ab28a1bdb54db4d5d8ad5981cf1f959410370b3d28250dbd35f6a44248620e39. | Downloaded and digest-checked by advisories.yml. The official RustSec database is refreshed at scan time; record its exact commit and update time. |
+| Documentation checker | Lychee 0.24.2 Linux x86-64 asset; SHA-256 73657a111819a30c47c08352896796f23d64e4eb2b3ed39b6d32149241566fc5. | Installed by fast.yml for link checks. |
+| GitHub Actions | actions/checkout v7.0.1 pinned to full commit 3d3c42e5aac5ba805825da76410c181273ba90b1. | Weekly GitHub Actions Dependabot; review version and upstream maintenance. |
+| Hosted runners | ubuntu-latest for Fast and advisory jobs; ubuntu-24.04 for formal proofs. Java 21 comes from the hosted runner's JAVA_HOME_21_X64 image. Node/npm also come from the hosted Ubuntu image. | Runner labels and preinstalled Java/Node patch versions are mutable provider environments, not image digests. npm ci uses the committed package lock and ignores install scripts. |
+| Container images | Docker build: rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc; runtime debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e. Fast PostgreSQL 18.7 image: postgres:18.7@sha256:64c8b0d31e4ab6ea665e8426ea406a94bf52de3c05b3a4a8bf713704eefa9328. | Build/runtime and SQL oracle environments. Fast asserts PostgreSQL version 18.7. |
+| Silo probe images | pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329 and curlimages/curl@sha256:94e9e444bcba979c2ea12e27ae39bee4cd10bc7041a472c4727a558e213744e6. | Local single-node storage/lifecycle test only. |
+| Helm application image | Default values use rockstream2:local; repository and tag are caller-configurable. | Not a reproducible verification image or a release claim. |
+
+Cargo metadata at this review reports license metadata for every direct registry dependency in the three Cargo graphs. Direct packages declare Apache-2.0, MIT, their common dual-license expressions, or rustix's LLVM-exception expression; the Quint package declares Apache 2.0. There is no automatic transitive license-policy scanner. For an add, replacement or material update, review changed direct and transitive package metadata, native/build/test components, bundled assets, notices and compatibility under [IP_POLICY.md](../../IP_POLICY.md) and [CONTRIBUTING.md](../../CONTRIBUTING.md). Do not treat cargo-audit or npm audit as license checks.
+
+The current direct feature selections already disable broad defaults where the manifests do so: object_store and SlateDB in the product crates, pgwire, sqlparser, crypto-bigint, proptest, reqwest and the frozen DataFusion probe. The G0-2 probe explicitly needs SlateDB's AWS and Azure features. Preserve these scoped choices; revisit them with a feature or consumer change, not as a stand-alone gate.
+
+At each existing milestone review and at least monthly:
+
+1. Review all weekly Dependabot proposals and any open dependency PRs. Confirm current stable release, upstream activity/support, advisory state and exact lockfile impact. Do not auto-merge.
+2. Review direct and transitive license/IP changes, default and optional features, and whether each dependency still has an admitted consumer.
+3. Consider standard Rust capabilities and maintained alternatives only against the actual callsite, semantic/resource contract, independent tests, format/protocol compatibility and migration/rollback cost.
+4. Adopt a small update when it is maintained, compatible and covered by the existing risk-appropriate checks. Remove an unused dependency/feature when its consumer is gone and locked builds prove the graph. Retain or defer when no concrete defect or material benefit justifies the semantic, compatibility or format risk; record the owner, reason, stop condition and next review in this document or the owning issue/PR.
+5. Require a focused measurement for a performance claim and a before/after regression plus negative control for a correctness or security change. Keep accepted qualification gates unchanged.
+
+Weekly Dependabot is the version-discovery mechanism, not approval. The monthly and milestone reviews reconcile its PRs with this inventory and the existing issue history. No separate platform, scanner mandate or release gate is introduced.
+
+The existing tracked-lockfile equality check and future-root negative control in tests/test_advisory_workflow.py, added with PR #643, remain the root-discovery guard. This change reuses that coverage; it does not add a second inventory generator.
+
+## Current decisions
+
+The exact-main RustSec scan on 2026-12-18 (run [50300079681](https://github.com/trickle-labs/rockstream2/actions/runs/50300079681), revision 87e5652) used database revision d1dd20eee77ca1ca60ed63d7bc9c0d1db691e284, updated 2026-12-18. It reported no vulnerability or unsound findings, the five narrowly scoped unmaintained advisory identities below across the three Cargo graphs, and the existing tar npm disposition. This baseline used --no-yanked; this change removes that exclusion and makes an unexpected yanked warning fail closed. The exact candidate audit job must confirm the locked graphs before integration.
+
+| Candidate or decision | Evidence and disposition | Owner and next review |
+| --- | --- | --- |
+| Chrono / Jiff; Bincode / Wincode or Postcard; paste / pastey; serde_yaml / serde-saphyr or no YAML; humantime | #618 owns the five current unmaintained findings and the 2026-12-31 disposition deadline. Their current paths are Arrow/object_store/SlateDB, Foyer's cache serialization and macro, SlateDB's Figment/YAML configuration, and frozen DataFusion's timezone functions. These are transitive package replacements, not compatible one-line manifest substitutions. Keep exact scoped dispositions through the existing deadline while #618 checks real upstream fixes, format/config behavior, consumer status and qualification. humantime was already removed when object_store 0.14.3 landed. Do not patch a transitive package or claim safety from an unmaintained classification. | grove via #618; decide by 2026-12-31. Reassess sooner if the RustSec database changes. |
+| Quint 0.35.0 and Apalache 0.63.0 | Current stable candidates are under review. Quint 0.35.0 keeps its Apalache default at 0.62.4. Apalache 0.63.0 changes TLA+ pretty-printer precedence, so retain the checksum-pinned 0.62.4 until the exact G2 model/proof/replay and negative-control lane passes at the candidate versions. PR #649's current failure is the repository's old version guard, not a proof counterexample. | grove via #649/#619; exact proof review before adoption, otherwise 2027-01-18. |
+| DataFusion PR #650 / sqlparser 0.64.0 | DataFusion 56.0.0 and compatible sqlparser 0.63.0 are frozen P5.5a evidence, not a product dependency. The active workspace already resolves sqlparser 0.64.0. Keep the frozen lock audit-scanned and reproducible; do not refresh its lock from Dependabot. | grove; 2027-01-18 or before any P5.5a requalification. |
+| async-trait | Retain at the current implementations of upstream object_store, pgwire and HTTP-service traits. Native async trait syntax does not remove the current dynamic dispatch and Send/lifetime constraints at these boundaries. Recheck only if an owned interface can lose boxing without changing those contracts. | grove; 2027-01-18. |
+| crypto-bigint U384 versus ruint | Retain checked crypto-bigint arithmetic for exact sign-magnitude coefficients. No focused whole-path measurement shows a meaningful gain from rewriting checked arithmetic, conversion and error behavior. | grove; 2027-01-18 or a measured wide-integer bottleneck. |
+| hex::decode versus decode_to_slice | Retain the fixed-width token decoder: it runs on a small parse path, and no measurement shows that removing its short-lived allocation changes a user-visible budget. Preserve malformed and wrong-length rejection. | grove; 2027-01-18 or a measured token-parse cost. |
+| OpenDAL versus object_store; pg_query versus sqlparser; BLAKE3 versus SHA-2 | Retain current selected components. SlateDB and Rockstream use object_store conditional-write/error contracts; PostgreSQL-native parser bindings add an FFI/bounded-parsing surface; persisted SHA-2 identities participate in recovery correspondence. No concrete contract gap or material measured benefit justifies replacement or digest migration. | grove; at the owning storage, SQL or format ADR review. |
+| Duplicate SHA-2 versions | Root code pins sha2 0.10.9 while upstream dependencies also resolve 0.11.3. Retain both until a scoped #617 change proves API compatibility and preserves persisted digest identities; Cargo's lock graph already records both exactly. | grove with #617; 2027-01-18. |
+| Tokio workspace version requirement | Keep each crate's `1` requirement and crate-specific feature selection, with the shared lock resolving 1.54.2. Do not add workspace dependency indirection solely to centralize already-aligned requirements; revisit if a concrete drift or feature-composition issue appears. | grove; 2027-01-18. |
+
+## Advisory scan and dispositions
+
+The advisory workflow installs the official cargo-audit 0.22.2 Linux x86-64 release executable (archive SHA-256 pinned to [release asset 439291614](https://api.github.com/repos/rustsec/rustsec/releases/assets/439291614), checked before extraction). It scans the root, G0-2 storage and frozen P5.5a DataFusion Cargo lockfiles on pull requests, main and weekly, and runs npm audit in models/g2. It fetches the official RustSec database, records the exact database commit, validates unfiltered JSON and scans every Cargo root even if one fails. Scanner/database errors, vulnerabilities, unsound findings, unreviewed warnings, yanked versions and expired dispositions fail the job. It does not perform a complete software supply-chain or automated license audit. Dependabot proposes updates for active Cargo roots, G2 npm and GitHub Actions; proposals do not authorize automerge. A successful check is not release qualification.
+
+The temporary npm disposition is limited to tar@7.5.24 in models/g2/package-lock.json and the exact 22 GHSA records listed in scripts/audit-dependencies.py. The audit fails if its lock path/version, advisory set, severity, affected range or aggregate report changes, if any other package is vulnerable, or after 2027-01-31. Remove it when Quint supports a compatible fixed tar release; do not override Quint's dependency range. This covers repository-supported checks that preseed Apalache from a checksum-verified archive. Standalone cold-cache Quint installation remains exposed to the vulnerable Node tar extractor until upstream resolves it.
+
+The following unmaintained advisories have no patched versions in RustSec database revision d1dd20eee77ca1ca60ed63d7bc9c0d1db691e284 (2026-12-18). They are not vulnerability findings. No advisory is ignored by cargo-audit; a newly reported vulnerability or reclassified advisory fails. The exact temporary dispositions apply only to the advisory, package version, lockfile and unmaintained classification listed. grove owns review/removal by 2026-12-31 under #618; the checker fails if an applicable disposition is used after that date.
+
+| Advisory | Dependency | Lockfile | Interim reason |
 | --- | --- | --- | --- |
-| RUSTSEC-2026-0543 | chrono 0.4.45 | Root, Storage, DataFusion | Required transitively by Arrow and by object_store/SlateDB; assess compatible upstream replacements before changing either graph. |
-| RUSTSEC-2025-0141 | bincode 1.3.3 | Storage | Foyer depends on it; assess upstream replacement and any serialized-format effects before changing it. |
-| RUSTSEC-2026-0555 | chrono-tz 0.10.4 | DataFusion | Arrow and DataFusion functions depend on it; assess an upstream replacement and timezone behavior before changing it. |
-| RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Foyer uses this procedural macro; assess its upstream replacement rather than patching it blindly. |
-| RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Root, Storage | SlateDB depends on it through figment/serde_yaml in both dependency graphs; assess an upstream replacement and configuration semantics. |
+| RUSTSEC-2026-0543 | chrono 0.4.45 | Root, Storage, DataFusion | Transitive in Arrow and object_store/SlateDB; replacement must preserve their time APIs. |
+| RUSTSEC-2025-0141 | bincode 1.3.3 | Storage | Foyer cache serialization; assess an upstream replacement and format effects. |
+| RUSTSEC-2026-0555 | chrono-tz 0.10.4 | DataFusion | Transitive in Arrow/DataFusion timezone functions; only frozen P5.5a evidence uses this graph. |
+| RUSTSEC-2024-0436 | paste 1.0.15 | Storage | Foyer macro dependency; prefer an upstream replacement over a local patch. |
+| RUSTSEC-2024-0449 | unsafe-libyaml 0.2.11 | Root, Storage | SlateDB's Figment/serde_yaml configuration chain; test configuration behavior before replacement. |
 
-The [independent review](https://github.com/trickle-labs/rockstream2/issues/148#issuecomment-7294051654)
-records their scope and remaining limits. The dispositions do not assert that alternatives are incompatible or that an unmaintained crate is
-safe. Security advisories and the registry evolve; retain the database revision
-and exact lockfiles when reporting a scan. G2 provider, format and resource
-qualification remain separate obligations.
+The prior RUSTSEC-2026-0542 disposition for humantime 2.4.0 was removed on 2026-12-16 after object_store 0.14.3 removed it from all three audited Cargo graphs. The [independent review](https://github.com/trickle-labs/rockstream2/issues/148#issuecomment-7294051654) records historical scope. These dispositions do not claim the unmaintained crates are safe; retain the database revision and exact lockfiles when reporting a scan. G2 provider, format and resource qualification remain separate obligations.
