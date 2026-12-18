@@ -82,7 +82,9 @@ def validate(report, lockfile, today):
         if not isinstance(warnings, list):
             raise ValueError(f'invalid cargo-audit warning list: {kind}')
         if kind == 'yanked':
-            raise ValueError(f'yanked crate versions found: {[warning.get("package") for warning in warnings]}')
+            if warnings:
+                raise ValueError(f'yanked crate versions found: {[warning.get("package") for warning in warnings]}')
+            continue
         for warning in warnings:
             advisory, package = warning['advisory'], warning['package']
             identity = (advisory['id'], package['name'], package['version'])

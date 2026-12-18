@@ -163,6 +163,8 @@ class AdvisoryWorkflow(unittest.TestCase):
 
     def test_yanked_cargo_warning_fails_closed(self):
         data = report()
+        data['warnings'] = {'yanked': []}
+        audit.validate(data, 'Cargo.lock', datetime.date(2026, 12, 18))
         data['warnings'] = {'yanked': [{
             'package': {'name': 'example', 'version': '1.2.3',
                         'source': 'registry+https://github.com/rust-lang/crates.io-index'},
