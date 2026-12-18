@@ -198,6 +198,8 @@ def main(scanner):
                 if result.returncode:
                     print(result.stdout, file=sys.stderr, end='')
                     raise ValueError(f'cargo audit exited {result.returncode}')
+                if re.search(r"could(?:n't| not) check if the package is yanked", result.stderr):
+                    raise ValueError('cargo-audit could not verify yanked package status')
                 validate(json.loads(result.stdout), lockfile, datetime.datetime.now(datetime.timezone.utc).date())
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 print(f'{lockfile}: audit failed: {error}', file=sys.stderr)

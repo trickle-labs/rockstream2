@@ -172,6 +172,19 @@ class AdvisoryWorkflow(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'unreviewed advisory'):
             audit.validate(data, 'Cargo.lock', datetime.date(2026, 12, 18))
 
+    def test_unavailable_yanked_index_fails_closed_even_with_zero_exit(self):
+        roots = sorted(audit.EXCEPTIONS)
+        git_index = SimpleNamespace(returncode=0, stdout=b'\0'.join(map(os.fsencode, roots)) + b'\0')
+        scanner = SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps(report()),
+            stderr="error: couldn't check if the package is yanked: no index entry\n",
+        )
+        npm = SimpleNamespace(returncode=1, stdout=json.dumps(npm_report()), stderr='')
+        with patch.object(audit.subprocess, 'run', side_effect=[git_index, scanner, scanner, scanner, npm]), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(audit.main('/scanner'), 1)
+
     def test_vulnerability_filters_and_unknown_warning_fail(self):
         current = datetime.date(2026, 11, 30)
         for mutate in ('vulnerability', 'ignore', 'target', 'unknown', 'database', 'empty-database', 'empty-lockfile'):
