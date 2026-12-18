@@ -13,6 +13,10 @@ Start with [AGENTS.md](../../../AGENTS.md) and its required policies. Choose the
 
 A map coordinates planning. Neither a ticket, its label, a recommendation nor closure grants authority. Check actual delegation before tracker writes or research. Implementation, experiments, qualification runs, infrastructure, expense, resuming paused work, promotion and release require their own authorization. Preserve correctness guarantees. The [implementation plan](../../../docs/planning/implementation-plan.md) owns the roadmap and gates. Changes to commitments require the maintainer and normal reviewed [ADR and specification updates](../../../docs/adr/README.md#maintaining-the-decision-record).
 
+## Companion skills
+
+When explicitly working a map, use [grilling](../grilling/SKILL.md) for maintainer decisions, [domain-modeling](../domain-modeling/SKILL.md) when the domain vocabulary or invariants need clarification, and [research](../research/SKILL.md) for scoped evidence gaps. Read the relevant companion only when it helps the active question. Inspect remains read-only and chart still stops before research. The companions inherit the map's scope and authority; they neither start automatic sessions nor create independent evidence stores. Use [to-spec](../to-spec/SKILL.md) to synthesize resolved decisions and [to-tickets](../to-tickets/SKILL.md) for separately requested delivery planning after a reviewed specification. Neither closes or advances the map automatically.
+
 ## Chart one map per investigation
 
 Check the target repository, existing maps (including closed ones), related issues, PRs and decisions first. Reuse a matching map. Agree on the destination, scope and decision owner. If the path is already clear, skip the map.
