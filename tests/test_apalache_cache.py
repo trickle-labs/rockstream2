@@ -11,31 +11,52 @@ import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
 HELPER = ROOT / 'scripts/ensure-apalache-cache.sh'
-SHA256 = '8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2'
+CACHE_PINS = {
+    '0.62.4': '8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2',
+    '0.63.0': '0d135c7a5756a0bb47174a6767ca05dbebbc6ad3e2254f0f19fa574ea86d4da8',
+}
 
 
 class ApalacheCache(unittest.TestCase):
     def test_verified_cache_skips_download_and_extraction(self):
+        for version, digest in CACHE_PINS.items():
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                home = root / 'quint'
+                executable = home / f'apalache-dist-{version}/apalache/bin/apalache-mc'
+                executable.parent.mkdir(parents=True)
+                executable.write_text('#!/bin/sh\nexit 0\n')
+                executable.chmod(0o755)
+                (home / f'.apalache-dist-{version}.archive-sha256').write_text(digest + '\n')
+                tools = root / 'bin'
+                tools.mkdir()
+                for name in ('curl', 'tar'):
+                    command = tools / name
+                    command.write_text('#!/bin/sh\nexit 99\n')
+                    command.chmod(0o755)
+                result = subprocess.run(
+                    [str(HELPER)], env=dict(os.environ, QUINT_HOME=str(home),
+                                            APALACHE_VERSION=version,
+                                            PATH=str(tools) + os.pathsep + os.environ['PATH']),
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_unsupported_version_fails_before_download(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            home = root / 'quint'
-            executable = home / 'apalache-dist-0.62.4/apalache/bin/apalache-mc'
-            executable.parent.mkdir(parents=True)
-            executable.write_text('#!/bin/sh\nexit 0\n')
-            executable.chmod(0o755)
-            (home / '.apalache-dist-0.62.4.archive-sha256').write_text(SHA256 + '\n')
-            tools = root / 'bin'
-            tools.mkdir()
-            for name in ('curl', 'tar'):
-                command = tools / name
-                command.write_text('#!/bin/sh\nexit 99\n')
-                command.chmod(0o755)
+            curl = root / 'curl'
+            curl.write_text('#!/bin/sh\ntouch "$CALLED"\nexit 1\n')
+            curl.chmod(0o755)
             result = subprocess.run(
-                [str(HELPER)], env=dict(os.environ, QUINT_HOME=str(home),
-                                        PATH=str(tools) + os.pathsep + os.environ['PATH']),
+                [str(HELPER)], env=dict(os.environ, QUINT_HOME=str(root / 'quint'),
+                                        APALACHE_VERSION='0.64.0', CALLED=str(root / 'called'),
+                                        PATH=str(root) + os.pathsep + os.environ['PATH']),
                 capture_output=True, text=True,
             )
-            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn('unsupported Apalache version', result.stderr)
+            self.assertFalse((root / 'called').exists())
 
     def test_concurrent_cold_starts_install_once(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -48,7 +69,8 @@ class ApalacheCache(unittest.TestCase):
                 package.add(source, arcname='apalache/bin/apalache-mc')
             digest = hashlib.sha256(archive.read_bytes()).hexdigest()
             helper = root / 'ensure-apalache-cache.sh'
-            helper.write_text(HELPER.read_text().replace(SHA256, digest))
+            version = '0.62.4'
+            helper.write_text(HELPER.read_text().replace(CACHE_PINS[version], digest))
             helper.chmod(0o755)
 
             tools = root / 'bin'
@@ -57,7 +79,7 @@ class ApalacheCache(unittest.TestCase):
             curl_blocked = root / 'curl-blocked'
             lock_wait_seen = root / 'lock-wait-seen'
             quint_home = root / 'quint-home'
-            lock = quint_home / '.apalache-dist-0.62.4.lock'
+            lock = quint_home / f'.apalache-dist-{version}.lock'
             curl = tools / 'curl'
             # Hold the mock download until a competing mkdir attempt fails.
             curl.write_text(
@@ -131,9 +153,9 @@ class ApalacheCache(unittest.TestCase):
             self.assertEqual(curl_calls.read_text().splitlines(), ['call'])
             self.assertEqual(tar_calls.read_text().splitlines(), ['call'])
             home = Path(env['QUINT_HOME'])
-            self.assertEqual((home / '.apalache-dist-0.62.4.archive-sha256').read_text(), digest + '\n')
-            self.assertTrue((home / 'apalache-dist-0.62.4/apalache/bin/apalache-mc').is_file())
-            self.assertFalse((home / '.apalache-dist-0.62.4.lock').exists())
+            self.assertEqual((home / f'.apalache-dist-{version}.archive-sha256').read_text(), digest + '\n')
+            self.assertTrue((home / f'apalache-dist-{version}/apalache/bin/apalache-mc').is_file())
+            self.assertFalse((home / f'.apalache-dist-{version}.lock').exists())
 
     def test_bad_download_stops_each_supported_entrypoint_before_quint_or_tar(self):
         for script in ('models/g0/check.sh', 'models/g0/count-states.sh', 'models/g2/check.sh'):
