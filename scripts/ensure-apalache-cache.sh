@@ -1,8 +1,12 @@
 #!/bin/sh
 set -eu
 
-version=0.62.4
-sha256=8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2
+version=${APALACHE_VERSION:-0.62.4}
+case "$version" in
+    0.62.4) sha256=8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2 ;;
+    0.63.0) sha256=0d135c7a5756a0bb47174a6767ca05dbebbc6ad3e2254f0f19fa574ea86d4da8 ;;
+    *) echo "unsupported Apalache version: $version" >&2; exit 2 ;;
+esac
 home=${QUINT_HOME:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rockstream/quint}
 archive_url="https://github.com/apalache-mc/apalache/releases/download/v$version/apalache.tgz"
 dest="$home/apalache-dist-$version"

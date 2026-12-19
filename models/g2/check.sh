@@ -7,9 +7,9 @@ quint=${QUINT:-quint}
 repo=$(CDPATH= cd -- "$models/../.." && pwd)
 QUINT_HOME=${QUINT_HOME:-${XDG_CACHE_HOME:-${HOME:?}/.cache}/rockstream/quint}
 export QUINT_HOME
-"$repo/scripts/ensure-apalache-cache.sh"
-test "$("$quint" --version)" = "0.34.0" || {
-    echo "expected Quint 0.34.0" >&2
+APALACHE_VERSION=0.63.0 "$repo/scripts/ensure-apalache-cache.sh"
+test "$("$quint" --version)" = "0.35.0" || {
+    echo "expected Quint 0.35.0" >&2
     exit 1
 }
 work=$(mktemp -d)
@@ -26,7 +26,8 @@ trap 'rm -rf "$work"' EXIT
     done
     python3 "$models/project.py" . > pending.traces
     diff -u "$models/pending.traces" pending.traces
-    "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety
+    "$quint" verify "$models/pending.qnt" --inductive-invariant inductive --invariant safety \
+        --apalache-version 0.63.0
     "$quint" test "$models/branch.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s ambiguousDivergenceTest.json || { echo "missing B0 ambiguous divergence trace" >&2; exit 1; }
     test -s ambiguousDivergenceBeforeCasTest.json || { echo "missing B0 pre-CAS divergence retry trace" >&2; exit 1; }
@@ -56,10 +57,12 @@ trap 'rm -rf "$work"' EXIT
         checkpointPinAdmissionBypass checkpointFutureResultFloor; do
         test -s "${control}Test.json" || { echo "missing B0 control: $control" >&2; exit 1; }
     done
-    "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe
+    "$quint" verify "$models/branch.qnt" --inductive-invariant inductive --invariant safe \
+        --apalache-version 0.63.0
     "$quint" test "$models/join.qnt" --backend typescript --seed 557 --out-itf '{test}.json'
     test -s omittedTest.json
-    "$quint" verify "$models/join.qnt" --invariant deltaLaw --max-steps 0
+    "$quint" verify "$models/join.qnt" --invariant deltaLaw --max-steps 0 \
+        --apalache-version 0.63.0
 )
 case "${1-}" in
     --proofs-only) exit 0 ;;
