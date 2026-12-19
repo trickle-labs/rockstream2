@@ -77,6 +77,14 @@ def validate(report, lockfile, today):
     if vulnerabilities['found'] is not False or vulnerabilities['count'] != 0 or vulnerabilities['list']:
         raise ValueError('vulnerability findings present')
     for kind, warnings in report['warnings'].items():
+        if warnings is None:
+            continue
+        if not isinstance(warnings, list):
+            raise ValueError(f'invalid cargo-audit warning list: {kind}')
+        if kind == 'yanked':
+            if warnings:
+                raise ValueError(f'yanked crate versions found: {[warning.get("package") for warning in warnings]}')
+            continue
         for warning in warnings:
             advisory, package = warning['advisory'], warning['package']
             identity = (advisory['id'], package['name'], package['version'])
@@ -187,7 +195,7 @@ def main(scanner):
             print(f'Auditing {lockfile}', flush=True)
             try:
                 result = subprocess.run(
-                    [scanner, 'audit', '--json', '--no-yanked',
+                    [scanner, 'audit', '--json', '--deny', 'yanked',
                      '--url', 'https://github.com/RustSec/advisory-db',
                      '--db', str(Path(directory) / 'advisory-db'),
                      '--file', str(root / lockfile)],
@@ -198,6 +206,8 @@ def main(scanner):
                 if result.returncode:
                     print(result.stdout, file=sys.stderr, end='')
                     raise ValueError(f'cargo audit exited {result.returncode}')
+                if re.search(r"could(?:n't| not) check if the package is yanked", result.stderr):
+                    raise ValueError('cargo-audit could not verify yanked package status')
                 validate(json.loads(result.stdout), lockfile, datetime.datetime.now(datetime.timezone.utc).date())
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 print(f'{lockfile}: audit failed: {error}', file=sys.stderr)
@@ -217,7 +227,6 @@ def main(scanner):
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         print(f'{NPM_LOCK}: audit failed: {error}', file=sys.stderr)
         failed = True
-    print('Yanked-version checks are not included in this advisory scan.')
     return int(failed)
 
 
