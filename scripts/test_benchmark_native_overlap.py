@@ -5,6 +5,7 @@ from benchmark_native_overlap import (
     access_delta,
     class_delta,
     delta,
+    measured_reads,
     percentile,
     receive_datagram,
     require_event_cuts,
@@ -13,6 +14,24 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_measured_reads_delay_missing_duplicates_and_clock_step(self):
+        commits = [(10, 1, 100), (20, 2, 150)]
+        responses = [(20, 300, 50)]
+        self.assertEqual([row[4] for row in measured_reads(commits, responses, [0, 1])], [200, 150])
+        delayed = [(20, 500, 50)]
+        self.assertEqual(measured_reads(commits, delayed, [0])[0][4], 400)
+        for bad_commits, bad_responses, offsets in (
+            ([(10, 1, None)], responses, [0]),
+            ([(10, 1, 100), (20, 1, 150)], responses, [0]),
+            ([(10, 1, 100), (10, 2, 150)], responses, [0]),
+            (commits, [(10, 110, 30)], [0]),
+            (commits, [(20, 300, 50), (10, 400, 60)], [0]),
+            (commits, responses, [0, 10_000_001]),
+            ([(10, 1, 400)], responses, [0]),
+        ):
+            with self.assertRaises(AssertionError):
+                measured_reads(bad_commits, bad_responses, offsets)
+
     def test_latency_samples_reject_missing_duplicate_and_invalid(self):
         require_latency_samples({10, 20}, [(10, .1), (20, .2)])
         for samples in ([(10, .1)], [(10, .1), (10, .2)], [(10, .1), (20, float("nan"))],
