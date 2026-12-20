@@ -1,7 +1,10 @@
 //! MS-105. Only this loop may select reads, advance state or reply to PostgreSQL.
 //! Reuses the bounded CLI and CDC transitions of #685 at f436254e.
 mod cdc;
+mod counters;
 mod db;
+#[cfg(test)]
+mod overlap_tests;
 mod state;
 
 use cdc::Source;
@@ -82,7 +85,7 @@ fn command(input: &mut impl BufRead) -> Result<String> {
 
 enum Pin {
     None,
-    Held(Instant, Value, Value),
+    Held(Instant, Vec<Value>),
     Expired,
 }
 
@@ -108,20 +111,27 @@ impl Pin {
         match self {
             Self::Expired => json!({"error":"expired"}),
             Self::None if cmd == "begin" => {
-                // Copy at most the two bounded group results. No native
+                // Copy the bounded group results. No native
                 // iterator or object reference lives across collection.
                 *self = Self::Held(
                     Instant::now(),
-                    state.read("sales"),
-                    state.read("orders stale"),
+                    ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
+                        .iter()
+                        .map(|cmd| state.read(cmd))
+                        .collect(),
                 );
                 json!({"ok":true})
             }
             Self::None => state.read(cmd),
-            Self::Held(_, sales, orders) => match cmd {
-                "sales" => sales.clone(),
+            Self::Held(_, values) => match cmd {
+                "sales" => values[0].clone(),
                 "orders" if state.failed.is_some() => json!({"error":"quarantined"}),
-                "orders" | "orders stale" => orders.clone(),
+                "orders" | "orders stale" => values[1].clone(),
+                "r2" => values[2].clone(),
+                "r3" if state.r3_failed() => json!({"error":"quarantined"}),
+                "r3" | "r3 stale" => values[3].clone(),
+                "r4" => values[4].clone(),
+                "r5" => values[5].clone(),
                 "begin" => json!({"error":"already pinned"}),
                 _ => json!({"error":"unsupported command"}),
             },
@@ -130,6 +140,16 @@ impl Pin {
 }
 
 pub(super) fn run() -> Outcome<()> {
+    let overlap = match env::var("ROCKSTREAM_NATIVE_RESULTS") {
+        Err(env::VarError::NotPresent) => None,
+        Ok(value) => Some(match value.as_str() {
+            "1" => 1,
+            "2" => 2,
+            "5" => 5,
+            _ => return Err("invalid result count".into()),
+        }),
+        Err(_) => return Err("invalid result count".into()),
+    };
     let mut args = env::args_os().skip(2);
     let mode = args.next().ok_or("expected init, resume or inspect")?;
     let port = args
@@ -166,7 +186,7 @@ pub(super) fn run() -> Outcome<()> {
         .max_blocking_threads(2)
         .enable_all()
         .build()?
-        .block_on(start(port, bucket, mode == "init", inspection))
+        .block_on(start(port, bucket, mode == "init", inspection, overlap))
 }
 
 async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -> Outcome<T> {
@@ -176,14 +196,30 @@ async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -
         .map_err(|_| format!("{stage} deadline"))?
 }
 
-async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -> Outcome<()> {
+async fn start(
+    port: u16,
+    bucket: &str,
+    fresh: bool,
+    inspection: Option<&str>,
+    overlap: Option<u8>,
+) -> Outcome<()> {
     let started = Instant::now();
     let (plan, schemas) = super::w1g_profile()?;
     let mut engine = Engine {
         sales: JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?,
+        counters: counters::Counters::default(),
+        filtered: if overlap == Some(5) {
+            Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?)
+        } else {
+            None
+        },
         schemas,
     };
-    let authority = bounded("Authority::open", Authority::open(port, bucket, fresh)).await?;
+    let authority = bounded(
+        "Authority::open",
+        Authority::open(port, bucket, fresh, overlap.is_some()),
+    )
+    .await?;
     let (mut state, source, seed) = if fresh {
         let (source, tx, id) = Source::bootstrap(|| {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -196,11 +232,22 @@ async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -
             Ok(())
         })?;
 
-        let mut state = State::new(id);
+        let mut state = match overlap {
+            Some(mode) => State::new_overlap(id, mode),
+            None => State::new(id),
+        };
         let batch = state.apply(&mut engine, &tx)?;
         (state, Some(source), batch)
     } else {
-        let state = bounded("State::restore", State::restore(&authority.db, &mut engine)).await?;
+        let state = if let Some(mode) = overlap {
+            bounded(
+                "State::restore",
+                State::restore_overlap(&authority.db, &mut engine, mode),
+            )
+            .await?
+        } else {
+            bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
+        };
         (state, None, slatedb::WriteBatch::new())
     };
     // Advance the native replay watermark even on idle replacement. The
@@ -225,13 +272,21 @@ async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -
     })
     .await?;
     if let Some(command) = inspection {
-        writeln!(
-            io::stdout(),
-            "{}",
-            json!({"sales":state.read("sales"),
+        let mut result = json!({"sales":state.read("sales"),
             "orders":state.read(command),"source":state.source,
-            "cut":state.cut,"sequence":state.sequence})
-        )?;
+            "cut":state.cut,"sequence":state.sequence});
+        if let Some(mode) = overlap {
+            for (index, name) in [(2, "r2"), (3, "r3"), (4, "r4"), (5, "r5")] {
+                if index <= mode {
+                    result[name] = state.read(if name == "r3" && command == "orders stale" {
+                        "r3 stale"
+                    } else {
+                        name
+                    });
+                }
+            }
+        }
+        writeln!(io::stdout(), "{result}")?;
     }
     Ok(())
 }
@@ -289,6 +344,7 @@ async fn serve(
                 reply["queued"] = json!(source.queued());
                 reply["peak_queued"] = json!(source.peak_queued);
                 reply["source_restart_lag"] = json!(lag);
+                reply["access"] = engine.counters.json();
                 outbox.try_send(reply)?;
             }
             Ok(cmd) => outbox.try_send(reader.read(state, &cmd))?,
@@ -310,6 +366,7 @@ async fn serve(
 
             bounded("authority.admit", authority.admit()).await?;
             let prior = state.cut;
+            let r3_failed = state.r3_failed();
             let batch = state.apply(engine, &tx)?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if tx.lsn == prior
@@ -325,7 +382,10 @@ async fn serve(
             if prior != state.cut && state.sequence.0.is_multiple_of(16) {
                 bounded("authority.flush", authority.flush()).await?;
             }
-            reader.expire(prior != state.cut && state.failed == Some(tx.lsn));
+            reader.expire(
+                prior != state.cut
+                    && (state.failed == Some(tx.lsn) || (!r3_failed && state.r3_failed())),
+            );
             authority.check()?;
             source.ack(state.cut)?;
         } else {

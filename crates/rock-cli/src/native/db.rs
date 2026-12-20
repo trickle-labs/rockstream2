@@ -101,9 +101,9 @@ pub(super) struct Authority {
 }
 
 impl Authority {
-    pub async fn open(port: u16, bucket: &str, fresh: bool) -> Outcome<Self> {
+    pub async fn open(port: u16, bucket: &str, fresh: bool, overlap: bool) -> Outcome<Self> {
         let store = super::super::silo_store(port, bucket, 1)?;
-        let path = format!("ms105-v1/{bucket}");
+        let path = format!("{}/{bucket}", if overlap { "ms106-v1" } else { "ms105-v1" });
         let total = inventory(store.as_ref(), &path).await?;
         if fresh != (total.objects == 0) {
             return Err("wrong store identity".into());

@@ -14,11 +14,14 @@ use std::collections::{BTreeMap, BTreeSet};
 pub(super) const MAX_ROWS: usize = 256;
 const CATALOG: &str = "ms105-1/w1g-1/sales-1/orders-1:amount,cast(amount as numeric(4,2))";
 const MAX_HEAD: usize = 32 * 1024;
+const MAX_OVERLAP_HEAD: usize = 512 * 1024;
 const MAX_RECORD: usize = 1024;
 
 pub(super) struct Engine<'a> {
     pub sales: JoinCountEngine<'a>,
+    pub filtered: Option<JoinCountEngine<'a>>,
     pub schemas: [RelationSchema; 2],
+    pub counters: super::counters::Counters,
 }
 
 fn amount(cents: i64) -> Outcome<Decimal> {
@@ -43,6 +46,14 @@ fn sale(row: &rock_core::Row) -> Outcome<Sale> {
 
 impl Engine<'_> {
     fn advance(&mut self, changes: &[Change]) -> Outcome<&[(rock_core::Row, i64)]> {
+        self.advance_kind(changes, false)
+    }
+
+    fn advance_kind(
+        &mut self,
+        changes: &[Change],
+        filtered: bool,
+    ) -> Outcome<&[(rock_core::Row, i64)]> {
         let mut customers = vec![];
         let mut orders = vec![];
         for c in changes {
@@ -72,10 +83,34 @@ impl Engine<'_> {
                 ));
             }
         }
-        Ok(self
+        super::counters::Counters::start();
+        let rows = self
             .sales
             .apply(self.sales.epoch(), &customers, &orders)
-            .map_err(|e| format!("W1-G admission: {e:?}"))?)
+            .map_err(|e| format!("W1-G admission: {e:?}"))?;
+        self.counters.finish(filtered)?;
+        Ok(rows)
+    }
+
+    fn advance_filtered(&mut self, changes: &[Change]) -> Outcome<Vec<(rock_core::Row, i64)>> {
+        let filtered: Vec<_> = changes
+            .iter()
+            .filter_map(|c| {
+                let keep = |row: &Row| match row {
+                    Row::C(..) => true,
+                    Row::O(_, _, n) => *n > 0,
+                };
+                let old = c.old.clone().filter(keep);
+                let new = c.new.clone().filter(keep);
+                (old.is_some() || new.is_some()).then_some(Change { old, new })
+            })
+            .collect();
+        let mut other = self.filtered.take().ok_or("missing filtered engine")?;
+        std::mem::swap(&mut self.sales, &mut other);
+        let result = self.advance_kind(&filtered, true).map(|rows| rows.to_vec());
+        std::mem::swap(&mut self.sales, &mut other);
+        self.filtered = Some(other);
+        result
     }
 }
 
@@ -92,6 +127,8 @@ pub(super) struct State {
     orders_cut: SourceEnd,
     // The only deterministic failure in this definition is 22003. Rebuild required.
     pub failed: Option<SourceEnd>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    overlap: Option<Overlap>,
     #[serde(skip)]
     pub source: String,
     #[serde(skip)]
@@ -100,6 +137,18 @@ pub(super) struct State {
     sales: BTreeMap<String, (i64, String)>,
     #[serde(skip)]
     paired: BTreeMap<i64, (i64, i64)>,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Overlap {
+    mode: u8,
+    r3_cut: SourceEnd,
+    r3_failed: Option<SourceEnd>,
+    r2: BTreeMap<String, i64>,
+    r3: BTreeMap<String, String>,
+    r4: BTreeMap<String, i64>,
+    r5: BTreeMap<String, String>,
 }
 
 fn key(table: u8, id: i64) -> [u8; 9] {
@@ -123,6 +172,19 @@ impl State {
             source,
             ..Default::default()
         }
+    }
+
+    pub fn new_overlap(source: String, mode: u8) -> Self {
+        let mut state = Self::new(source);
+        state.overlap = Some(Overlap {
+            mode,
+            ..Overlap::default()
+        });
+        state
+    }
+
+    pub fn r3_failed(&self) -> bool {
+        self.overlap.as_ref().is_some_and(|o| o.r3_failed.is_some())
     }
 
     fn counts(&self) -> [usize; 3] {
@@ -203,12 +265,14 @@ impl State {
         let mut touched = BTreeSet::new();
         for change in &tx.changes {
             if let Some(old) = &change.old {
+                engine.counters.source(1)?;
                 if self.images.remove(&old.key()).as_ref() != Some(old) {
                     return Err("wrong old image".into());
                 }
                 batch.delete(old.key());
             }
             if let Some(new) = &change.new {
+                engine.counters.source(1)?;
                 if self.images.insert(new.key(), new.clone()).is_some() {
                     return Err("duplicate key".into());
                 }
@@ -221,16 +285,17 @@ impl State {
         if self.images.len() > MAX_ROWS {
             return Err("source capacity".into());
         }
-        let delta = engine.advance(&tx.changes)?;
+        let delta = engine.advance(&tx.changes)?.to_vec();
         if delta.iter().any(|(_, w)| !matches!(*w, -1 | 1)) {
             return Err("invalid sales delta support".into());
         }
         for sign in [-1, 1] {
-            for (r, w) in delta {
+            for (r, w) in &delta {
                 if *w != sign {
                     continue;
                 }
                 let (region, n, cents) = sale(r)?;
+                engine.counters.result(0, 1)?;
                 let k = format!("S{region}");
                 if sign < 0 {
                     if self.sales.remove(&region) != Some((n, cents)) {
@@ -245,23 +310,126 @@ impl State {
                 }
             }
         }
+        if self.overlap.is_some() {
+            self.update_overlap(engine, tx, &delta)?;
+        }
         if self.failed.is_none() {
-            self.project(&mut batch, touched)?;
+            self.project(&mut batch, touched, &mut engine.counters)?;
+        }
+        if let Some(o) = &self.overlap {
+            let visited =
+                o.r2.len()
+                    .checked_add(o.r3.len())
+                    .and_then(|n| n.checked_add(o.r4.len()))
+                    .and_then(|n| n.checked_add(o.r5.len()))
+                    .ok_or("counter overflow")?;
+            engine.counters.result(6, visited)?;
         }
         let head = to_vec(&(&*self, self.counts()))?;
-        if head.len() > MAX_HEAD {
+        let head_limit = if self.overlap.is_some() {
+            MAX_OVERLAP_HEAD
+        } else {
+            MAX_HEAD
+        };
+        if head.len() > head_limit {
             return Err("head capacity".into());
         }
         batch.put(b"0head", head);
         Ok(batch)
     }
 
+    fn update_overlap(
+        &mut self,
+        engine: &mut Engine<'_>,
+        tx: &Tx,
+        delta: &[(rock_core::Row, i64)],
+    ) -> Outcome<()> {
+        let o = self.overlap.as_mut().ok_or("missing overlap")?;
+        if o.mode >= 2 {
+            for sign in [-1, 1] {
+                for (row, weight) in delta.iter().filter(|(_, weight)| *weight == sign) {
+                    engine.counters.result(1, 1)?;
+                    let (region, count, _) = sale(row)?;
+                    if *weight == -1 {
+                        if o.r2.remove(&region) != Some(count) {
+                            return Err("wrong r2".into());
+                        }
+                    } else if o.r2.insert(region, count).is_some() {
+                        return Err("duplicate r2".into());
+                    }
+                }
+            }
+        }
+        if o.mode == 5 {
+            if o.r3_failed.is_none() {
+                let mut changes = Vec::new();
+                let mut overflow = false;
+                for (row, weight) in delta {
+                    let (region, _, value) = sale(row)?;
+                    let cents = value.parse::<i128>()?;
+                    if *weight == 1 && !(-9999..=9999).contains(&cents) {
+                        overflow = true;
+                    }
+                    changes.push((region, value, *weight));
+                }
+                if overflow {
+                    if o.r3_cut.0 == 0 {
+                        return Err("invalid initial r3".into());
+                    }
+                    o.r3_failed = Some(tx.lsn);
+                } else {
+                    for sign in [-1, 1] {
+                        for (region, value, weight) in
+                            changes.iter().filter(|(_, _, weight)| *weight == sign)
+                        {
+                            engine.counters.result(2, 1)?;
+                            if *weight == -1 {
+                                if o.r3.remove(region) != Some(value.clone()) {
+                                    return Err("wrong r3".into());
+                                }
+                            } else if o.r3.insert(region.clone(), value.clone()).is_some() {
+                                return Err("duplicate r3".into());
+                            }
+                        }
+                    }
+                    o.r3_cut = tx.lsn;
+                }
+            }
+            let filtered = engine.advance_filtered(&tx.changes)?;
+            for sign in [-1, 1] {
+                for (row, weight) in filtered.iter().filter(|(_, weight)| *weight == sign) {
+                    engine.counters.result(3, 1)?;
+                    engine.counters.result(4, 1)?;
+                    let (region, count, cents) = sale(row)?;
+                    if *weight == -1 {
+                        if o.r4.remove(&region) != Some(count)
+                            || o.r5.remove(&region) != Some(cents)
+                        {
+                            return Err("wrong filtered result".into());
+                        }
+                    } else if o.r4.insert(region.clone(), count).is_some()
+                        || o.r5.insert(region, cents).is_some()
+                    {
+                        return Err("duplicate filtered result".into());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     // Cast only final images. Freeze both projections at the preceding
     // complete cut if any touched order overflows.
-    fn project(&mut self, batch: &mut WriteBatch, ids: BTreeSet<i64>) -> Outcome<()> {
+    fn project(
+        &mut self,
+        batch: &mut WriteBatch,
+        ids: BTreeSet<i64>,
+        counters: &mut super::counters::Counters,
+    ) -> Outcome<()> {
         let ty = DecimalType::new(4, 2).map_err(|_| "projection type")?;
         let mut staged = vec![];
         for id in ids {
+            counters.source(1)?;
             let value = if let Some(Row::O(_, _, n)) = self.images.get(&key(b'O', id)) {
                 let Ok(v) = amount(*n)?.cast(ty) else {
                     if self.orders_cut.0 == 0 {
@@ -277,6 +445,7 @@ impl State {
             staged.push((id, value));
         }
         for (id, value) in staged {
+            counters.result(5, 1)?;
             let k = key(b'P', id);
             if let Some(pair) = value {
                 self.paired.insert(id, pair);
@@ -291,6 +460,26 @@ impl State {
     }
 
     pub fn read(&self, cmd: &str) -> serde_json::Value {
+        if let Some(o) = &self.overlap {
+            let active = |rows: serde_json::Value| json!({"cut":self.cut,"definition":1,"status":"active","rows":rows});
+            match cmd {
+                "r2" if o.mode >= 2 => return active(json!(o.r2.iter().collect::<Vec<_>>())),
+                "r3" if o.mode == 5 && o.r3_failed.is_some() => {
+                    return json!({"error":"quarantined"});
+                }
+                "r3" | "r3 stale" if o.mode == 5 => {
+                    return json!({
+                        "cut":o.r3_cut,"definition":1,"failed":o.r3_failed,
+                        "status":if o.r3_failed.is_some() {"quarantined"} else {"active"},
+                        "error_code":o.r3_failed.map(|_|"22003"),
+                        "rows":o.r3.iter().collect::<Vec<_>>()
+                    });
+                }
+                "r4" if o.mode == 5 => return active(json!(o.r4.iter().collect::<Vec<_>>())),
+                "r5" if o.mode == 5 => return active(json!(o.r5.iter().collect::<Vec<_>>())),
+                _ => {}
+            }
+        }
         match cmd {
             "sales" => {
                 let rows: Vec<_> = self.sales.iter().map(|(r, (n, c))| (r, n, c)).collect();
@@ -311,10 +500,13 @@ impl State {
         // The head sorts first. Admit only a complete bounded image of this format.
         let mut scan = db.scan(..).await?;
         let head = scan.next().await?.ok_or("missing head")?;
-        if head.key.as_ref() != b"0head" || head.value.len() > MAX_HEAD {
+        if head.key.as_ref() != b"0head" || head.value.len() > MAX_OVERLAP_HEAD {
             return Err("invalid head".into());
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
+        if state.overlap.is_none() && head.value.len() > MAX_HEAD {
+            return Err("invalid head capacity".into());
+        }
         if to_vec(&(&state, counts))?.as_slice() != head.value.as_ref()
             || counts.iter().any(|&n| n > MAX_ROWS)
         {
@@ -365,6 +557,14 @@ impl State {
         Ok(state)
     }
 
+    pub async fn restore_overlap(db: &Db, engine: &mut Engine<'_>, mode: u8) -> Outcome<Self> {
+        let state = Self::restore(db, engine).await?;
+        if state.overlap.as_ref().map(|o| o.mode) != Some(mode) {
+            return Err("incompatible result mode".into());
+        }
+        Ok(state)
+    }
+
     fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
         // Check the receipt against the final image, including repeated updates.
         let mut prior = self.images.clone();
@@ -387,10 +587,14 @@ impl State {
         // one match and one group so the full live ceiling can reopen.
         let mut orders = 0;
         for row in self.images.values() {
-            engine.advance(&[Change {
+            let change = Change {
                 old: None,
                 new: Some(row.clone()),
-            }])?;
+            };
+            engine.advance(std::slice::from_ref(&change))?;
+            if self.overlap.as_ref().is_some_and(|o| o.mode == 5) {
+                engine.advance_filtered(std::slice::from_ref(&change))?;
+            }
             if let Row::O(id, _, n) = row {
                 orders += 1;
                 if self.failed.is_none() && self.paired.get(id) != Some(&(*n, *n)) {
@@ -421,6 +625,70 @@ impl State {
             let (region, n, cents) = sale(&row)?;
             if w != 1 || self.sales.get(&region) != Some(&(n, cents)) {
                 return Err("inconsistent sales cut".into());
+            }
+        }
+        if let Some(o) = &self.overlap {
+            if !matches!(o.mode, 1 | 2 | 5) {
+                return Err("invalid result mode".into());
+            }
+            if o.mode >= 2
+                && o.r2
+                    != self
+                        .sales
+                        .iter()
+                        .map(|(r, (n, _))| (r.clone(), *n))
+                        .collect()
+            {
+                return Err("inconsistent r2".into());
+            }
+            if o.mode == 5 {
+                let valid = match o.r3_failed {
+                    None => {
+                        o.r3_cut == self.cut
+                            && o.r3
+                                == self
+                                    .sales
+                                    .iter()
+                                    .map(|(r, (_, n))| (r.clone(), n.clone()))
+                                    .collect()
+                    }
+                    Some(failed) => o.r3_cut.0 > 0 && o.r3_cut < failed && failed <= self.cut,
+                };
+                if !valid
+                    || o.r3.values().any(|n| {
+                        n.parse::<i128>()
+                            .map_or(true, |v| !(-9999..=9999).contains(&v))
+                    })
+                {
+                    return Err("inconsistent r3".into());
+                }
+                let rows = engine
+                    .filtered
+                    .as_ref()
+                    .ok_or("missing filtered engine")?
+                    .current_results()
+                    .map_err(|_| "restoring filtered")?;
+                let mut r4 = BTreeMap::new();
+                let mut r5 = BTreeMap::new();
+                for (row, w) in rows {
+                    let (region, count, cents) = sale(&row)?;
+                    if w != 1
+                        || r4.insert(region.clone(), count).is_some()
+                        || r5.insert(region, cents).is_some()
+                    {
+                        return Err("invalid filtered recovery".into());
+                    }
+                }
+                if o.r4 != r4 || o.r5 != r5 {
+                    return Err("inconsistent filtered results".into());
+                }
+            } else if !o.r3.is_empty()
+                || !o.r4.is_empty()
+                || !o.r5.is_empty()
+                || o.r3_failed.is_some()
+                || o.r3_cut.0 != 0
+            {
+                return Err("unexpected result state".into());
             }
         }
         Ok(())
@@ -457,10 +725,120 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn overlap_freezes_only_r3_and_restores_filtered_state() -> Outcome<()> {
+        let store = Arc::new(InMemory::new());
+        let db = Db::open("overlap-test", store.clone()).await?;
+        let (plan, schemas) = w1g_profile()?;
+        let mut engine = fresh(&plan, &schemas);
+        engine.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
+        let mut state = State::new_overlap("a:1".into(), 5);
+        let seed = transaction(
+            1,
+            vec![
+                insert(Row::C(1, "North".into())),
+                insert(Row::O(1, 1, 4000)),
+                insert(Row::O(2, 1, 4000)),
+                insert(Row::O(3, 9, -100)),
+            ],
+        );
+        db.write(state.apply(&mut engine, &seed)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("r2")["rows"], json!([["North", 2]]));
+        assert_eq!(state.read("r3")["rows"], json!([["North", "8000"]]));
+        assert_eq!(state.read("r4")["rows"], json!([["North", 2]]));
+        let overflow = transaction(2, vec![update(Row::O(1, 1, 4000), Row::O(1, 1, 7000))]);
+        db.write(state.apply(&mut engine, &overflow)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("r3"), json!({"error":"quarantined"}));
+        assert_eq!(state.read("r3 stale")["rows"], json!([["North", "8000"]]));
+        assert_eq!(state.read("sales")["rows"], json!([["North", 2, "11000"]]));
+        let reversal = transaction(
+            3,
+            vec![
+                update(Row::O(1, 1, 7000), Row::O(1, 1, -500)),
+                insert(Row::C(9, "West".into())),
+            ],
+        );
+        db.write(state.apply(&mut engine, &reversal)?)
+            .await?
+            .await_durable()
+            .await?;
+        db.close().await?;
+        let db = Db::open("overlap-test", store).await?;
+        let mut cold = fresh(&plan, &schemas);
+        cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
+        let mut restored = State::restore_overlap(&db, &mut cold, 5).await?;
+        assert_eq!(
+            restored.read("r3 stale")["rows"],
+            json!([["North", "8000"]])
+        );
+        assert_eq!(restored.read("r4")["rows"], json!([["North", 1]]));
+        assert_eq!(
+            restored.read("sales")["rows"],
+            json!([["North", 2, "3500"], ["West", 1, "-100"]])
+        );
+        let next = transaction(4, vec![update(Row::O(3, 9, -100), Row::O(3, 9, 100))]);
+        db.write(restored.apply(&mut cold, &next)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(
+            restored.read("r4")["rows"],
+            json!([["North", 1], ["West", 1]])
+        );
+        assert_eq!(
+            restored.read("r5")["rows"],
+            json!([["North", "4000"], ["West", "100"]])
+        );
+        assert_eq!(restored.read("r3 stale")["cut"], json!(1));
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlap_full_capacity_with_escaped_region_keys_reopens() -> Outcome<()> {
+        let db = Db::open("overlap-escaped", Arc::new(InMemory::new())).await?;
+        let (plan, schemas) = w1g_profile()?;
+        let mut engine = fresh(&plan, &schemas);
+        engine.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
+        let mut state = State::new_overlap("a:1".into(), 5);
+        db.write(state.apply(&mut engine, &transaction(1, vec![]))?)
+            .await?
+            .await_durable()
+            .await?;
+        for id in 1..=128 {
+            let region = format!("{id:03}{}", "\u{1}".repeat(29));
+            let tx = transaction(
+                id + 1,
+                vec![
+                    insert(Row::C(id as i64, region)),
+                    insert(Row::O(id as i64, id as i64, 1)),
+                ],
+            );
+            db.write(state.apply(&mut engine, &tx)?)
+                .await?
+                .await_durable()
+                .await?;
+        }
+        let mut cold = fresh(&plan, &schemas);
+        cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
+        let restored = State::restore_overlap(&db, &mut cold, 5).await?;
+        assert_eq!(restored.read("r5")["rows"].as_array().unwrap().len(), 128);
+        db.close().await?;
+        Ok(())
+    }
+
     fn fresh<'a>(plan: &'a rock_algebra::Plan, schemas: &[RelationSchema; 2]) -> Engine<'a> {
         Engine {
             sales: JoinCountEngine::new(plan, LIMITS).unwrap(),
+            filtered: None,
             schemas: schemas.clone(),
+            counters: super::super::counters::Counters::default(),
         }
     }
 
