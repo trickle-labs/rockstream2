@@ -1,6 +1,8 @@
 # Retry-profile schedule diagnosis
 
-The [predeclared diagnostic](https://github.com/trickle-labs/rockstream2/issues/692#issuecomment-7895303536) at `1e96d363cfdffa302007c985736570f587722de8` ran three trials of the original failed fixture using opt-in binary SHA-256 `1bc40cd1961a59410729b66d867446e70a5f06f4f8cac47ac46e9b28286dc418`. All three passed the unchanged 100 ms snapshot-start guard; the process exited 0 and stderr was empty. The [archive](retry-schedule-diagnosis.tar.gz) SHA-256 is `00c6f0f635b0e3ec1c65834b7a85cebdbf0986134a88babdd21fd04473abaeb1`; [stdout](retry-schedule-diagnosis.stdout) SHA-256 is `81e544fc820f4df38201e08d0cf867c240a208db68d5a9155f5068f83e7cbd54`.
+The [predeclared diagnostic](https://github.com/trickle-labs/rockstream2/issues/692#issuecomment-7895303536) used [source `1e96d363cfdffa302007c985736570f587722de8`](https://github.com/trickle-labs/rockstream2/tree/1e96d363cfdffa302007c985736570f587722de8) and ran three trials of the original failed fixture using opt-in binary SHA-256 `1bc40cd1961a59410729b66d867446e70a5f06f4f8cac47ac46e9b28286dc418`. All three passed the unchanged 100 ms snapshot-start guard; the process exited 0 and stderr was empty. The [archive](retry-schedule-diagnosis.tar.gz) SHA-256 is `00c6f0f635b0e3ec1c65834b7a85cebdbf0986134a88babdd21fd04473abaeb1`; [stdout](retry-schedule-diagnosis.stdout) SHA-256 is `81e544fc820f4df38201e08d0cf867c240a208db68d5a9155f5068f83e7cbd54`.
+
+Run from a checkout of that exact diagnostic source:
 
 ```sh
 ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS=confirmed PYTHONDONTWRITEBYTECODE=1 python3 -u scripts/diagnose_native_retry_schedule.py --binary /private/tmp/ms106-retry-notify/target/release/rockstream --failure /private/tmp/ms106-retry-profile.stderr --output /private/tmp/ms106-retry-schedule-diagnosis > /private/tmp/ms106-retry-schedule-diagnosis.stdout 2> /private/tmp/ms106-retry-schedule-diagnosis.stderr
