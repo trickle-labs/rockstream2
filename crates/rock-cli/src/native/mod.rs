@@ -360,6 +360,20 @@ async fn serve(
     engine: &mut Engine<'_>,
     state: &mut State,
 ) -> Outcome<()> {
+    let trace = match env::var_os("ROCKSTREAM_NATIVE_TRACE") {
+        None => None,
+        Some(path) => {
+            let socket = std::os::unix::net::UnixDatagram::unbound()
+                .map_err(|_| "publication trace unavailable")?;
+            socket
+                .connect(path)
+                .map_err(|_| "publication trace unavailable")?;
+            socket
+                .set_nonblocking(true)
+                .map_err(|_| "publication trace unavailable")?;
+            Some(socket)
+        }
+    };
     let mut reader = Pin::None;
     let mut lag = source.retention()?;
     let mut maintenance = None;
@@ -456,6 +470,18 @@ async fn serve(
             );
             authority.check()?;
             source.ack(state.cut)?;
+            if prior != state.cut
+                && let Some(socket) = &trace
+            {
+                let message = format!("MS106_COMMIT {}", state.cut.0);
+                if socket
+                    .send(message.as_bytes())
+                    .map_err(|_| "publication trace unavailable")?
+                    != message.len()
+                {
+                    return Err("publication trace incomplete".into());
+                }
+            }
         } else {
             thread::sleep(Duration::from_millis(2))
         }

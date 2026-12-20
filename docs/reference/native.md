@@ -147,3 +147,11 @@ The source remains limited to 256 rows, the overlap head to 512 KiB encoded,
 and a reader copy to 2 MiB encoded. Exceeding a bound stops the affected
 operation. These are logical bounds, not a process memory limit. Use the
 existing RSS containment measurement and report observed peaks.
+
+For the comparison harness, `ROCKSTREAM_NATIVE_TRACE` may name a private
+Unix datagram receiver. After durable commitment and feedback, the worker
+sends the source cut using a nonblocking datagram. A full or unavailable
+receiver stops the worker. Trace errors use the exit status rather than
+writing to a potentially blocked diagnostic pipe. The harness must verify
+that it received every expected cut. Receiver timestamps include scheduling,
+feedback and tracing overhead.
