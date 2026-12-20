@@ -11,6 +11,7 @@ from benchmark_native_overlap import (
     measure_first_cold_update,
     percentile,
     receive_datagram,
+    require_commit_bracket,
     require_event_cuts,
     require_latency_samples,
     require_snapshot_schedule,
@@ -20,6 +21,17 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_cold_commit_must_fall_within_clock_adjusted_bracket(self):
+        start = (1_000_000, 2_000_000, 10)
+        feedback = (2_000_000, 3_000_000, 10)
+        verified = (3_000_000, 4_000_000, 10)
+        require_commit_bracket(2_500_000, start, feedback, verified)
+        for invalid in (1_900_000, 3_100_000):
+            with self.assertRaisesRegex(AssertionError, 'outside start/feedback'):
+                require_commit_bracket(invalid, start, feedback, verified)
+        with self.assertRaisesRegex(AssertionError, 'clock offset'):
+            require_commit_bracket(2_500_000, start, feedback, (3_000_000, 15_000_001, 10))
+
     def test_cold_update_requires_correct_result_and_commit_timestamp(self):
         clocks = [(100, 1100, 2), (200, 1200, 2), (300, 1300, 2)]
         with patch('benchmark_native_overlap.clock_pair', side_effect=clocks), \

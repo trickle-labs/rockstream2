@@ -23,7 +23,9 @@ def main():
         'fixture': '3 repetitions, 0/8 unrelated pairs, 1/2/5 results; 3 windows of 96 at 5/s',
         'scope': 'First post-cold transaction through feedback and completed PostgreSQL-oracle '
                  'verification of every enabled result and orders. Includes source/driver/oracle '
-                 'overhead; not earliest visibility. PostgreSQL commit time is microsecond precision; '
+                 'overhead; not earliest visibility. All results were read once after resume before '
+                 'this transaction, so the read path is not strictly unwarmed. '
+                 'PostgreSQL commit time is microsecond precision; '
                  'clock samples bound observed offsets, not unobserved step-and-reversal.',
     }), flush=True)
     with silo() as store:

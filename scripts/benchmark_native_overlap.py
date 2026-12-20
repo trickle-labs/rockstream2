@@ -275,6 +275,17 @@ def verify(sql, ask, count, cut):
     checks.equal(ask("orders"), checks.oracle(sql, cut)[1])
 
 
+def require_commit_bracket(commit_ns, start, feedback, verified):
+    clocks = (start, feedback, verified)
+    offsets = [wall - mono for mono, wall, _ in clocks]
+    if max(offsets) - min(offsets) > 10_000_000:
+        raise AssertionError("cold-update clock offset changed by more than 10 ms")
+    uncertainty = max(clock[2] for clock in clocks) + 1000  # PG timestamp is in microseconds.
+    if not (start[0] + min(offsets) - uncertainty <= commit_ns
+            <= feedback[0] + max(offsets) + uncertainty):
+        raise AssertionError("cold-update commit outside start/feedback bracket")
+
+
 def measure_first_cold_update(sql, ask, count):
     """Measure the existing cold transaction through independent SQL verification."""
     start = clock_pair()
@@ -291,6 +302,7 @@ def measure_first_cold_update(sql, ask, count):
     if not commit_us:
         raise AssertionError("missing cold-update commit timestamp")
     commit_ns = int(commit_us) * 1000
+    require_commit_bracket(commit_ns, start, feedback, verified)
     offsets = [wall - mono for mono, wall, _ in (start, feedback, verified)]
     measured_reads([(cut, xid, commit_ns)], [(cut, verified[1], verified[0])], offsets)
     if not start[0] <= feedback[0] <= verified[0]:
