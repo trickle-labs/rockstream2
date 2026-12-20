@@ -1,9 +1,12 @@
 """Exercise MS-106 recovery and failure against disposable PostgreSQL and Silo."""
 import argparse
 import json
+import select
 import signal
+import socket
 import subprocess
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -50,6 +53,8 @@ class Run(base.Run):
                 env["ROCKSTREAM_NATIVE_EXCLUSIVE"] = "confirmed"
             if fault:
                 env["ROCKSTREAM_NATIVE_FAULT"] = fault
+            if getattr(self, "trace", None):
+                env["ROCKSTREAM_NATIVE_TRACE"] = self.trace
             cmd = [str(self.binary), "native", mode, str(self.bucket.port), self.bucket.name]
             with subprocess.Popen(cmd, cwd=scratch, env=env, text=True, stdin=subprocess.PIPE,
                                   stdout=output, stderr=diagnostics) as child:
@@ -203,13 +208,115 @@ def initial_failure(run):
     print("initial R3 failure, healthy siblings, cold reopen and wrong-mode refusal passed", cut, new)
 
 
+def publication_trace(run, receiver):
+    with run.process("init") as (ask, _):
+        ready = ask()
+        cut = run.seed()
+        base.equal(ready, {"ready": cut})
+        prior = base.oracle(run.sql, cut)
+    with run.worker("resume", fault="before") as child:
+        base.equal(json.loads(base.line(child.stdout)), {"ready": cut})
+        new = run.change("UPDATE orders SET amount=11 WHERE order_id=101;")
+        base.equal(base.line(child.stderr), "HIT before")
+        if select.select([receiver], [], [], 0.2)[0]:
+            raise AssertionError("trace before durability")
+        base.equal(base.confirmed(run.sql), cut)
+        child.kill()
+        base.equal(child.wait(timeout=5), -signal.SIGKILL)
+    run.drain()
+    run.inspect(prior)
+    with run.worker("resume") as child:
+        base.equal(json.loads(base.line(child.stdout)), {"ready": cut})
+        base.drain(run.sql, new)
+        receiver.settimeout(5)
+        base.equal(receiver.recv(128).decode(), f"MS106_COMMIT {new}")
+        print("quit", file=child.stdin, flush=True)
+        base.equal(child.wait(timeout=20), 0)
+        base.equal(child.stderr.read(), "")
+    run.drain()
+    with run.worker("resume", fault="after") as child:
+        base.equal(json.loads(base.line(child.stdout)), {"ready": new})
+        selected = run.change("UPDATE orders SET amount=12 WHERE order_id=101;")
+        base.equal(base.line(child.stderr), "HIT after")
+        base.equal(base.confirmed(run.sql), new)
+        if select.select([receiver], [], [], 0.2)[0]:
+            raise AssertionError("trace before feedback")
+        child.kill()
+        base.equal(child.wait(timeout=5), -signal.SIGKILL)
+    run.drain()
+    with run.worker("resume", fault="redeliver") as child:
+        base.equal(json.loads(base.line(child.stdout)), {"ready": selected})
+        base.equal(base.line(child.stderr), f"HIT duplicate {selected} {len(run.cuts)}")
+        if select.select([receiver], [], [], 0.2)[0]:
+            raise AssertionError("duplicate generated a publication trace")
+        next_cut = run.change("UPDATE orders SET amount=13 WHERE order_id=101;")
+        base.drain(run.sql, next_cut)
+        base.equal(receiver.recv(128).decode(), f"MS106_COMMIT {next_cut}")
+        if select.select([receiver], [], [], 0.2)[0]:
+            raise AssertionError("unexpected duplicate publication trace")
+        print("quit", file=child.stdin, flush=True)
+        base.equal(child.wait(timeout=20), 0)
+        base.equal(child.stderr.read(), "")
+    run.drain()
+    print("trace after durable commit and no duplicate on redelivery passed", cut, new, next_cut)
+
+
+def unavailable_trace(run, receiver):
+    confirmed = base.confirmed(run.sql)
+    last = confirmed
+    with base.full_pipe() as diagnostics, run.worker("resume", diagnostics=diagnostics) as child:
+        base.equal(json.loads(base.line(child.stdout)), {"ready": confirmed})
+        for n in range(512):
+            last = base.commit(run.sql, f"UPDATE orders SET amount={10 + n % 2} WHERE order_id=101;")
+            deadline = time.monotonic() + 5
+            while child.poll() is None and base.confirmed(run.sql) == confirmed:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("trace backpressure did not resolve")
+                time.sleep(.01)
+            if child.poll() is not None:
+                break
+            confirmed = base.confirmed(run.sql)
+        else:
+            raise AssertionError("full trace receiver did not stop worker within 512 transactions")
+        if child.wait(timeout=5) != 1:
+            raise AssertionError(f"full trace receiver did not refuse: {child.returncode}")
+    run.drain()
+    receiver.close()
+    run.trace = str(run.root / "missing-trace.sock")
+    before = base.confirmed(run.sql)
+    with base.full_pipe() as diagnostics, run.worker("resume", diagnostics=diagnostics) as child:
+        output, _ = child.communicate("", timeout=20)
+        if child.returncode != 1 or output:
+            raise AssertionError(f"missing receiver did not refuse: {child.returncode}")
+    run.drain()
+    base.equal(base.confirmed(run.sql), before)
+    run.trace = None
+    with run.process() as (ask, _):
+        ask()
+        base.drain(run.sql, last)
+        verify(run, ask, last)
+    print("full and missing trace receivers refused; recovery passed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--capacity", action="store_true")
+    parser.add_argument("--trace", action="store_true")
     binary = parser.parse_args().binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, base.timeout)
     with bench.silo() as store:
+        if parser.parse_args().trace:
+            with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+                  base.postgres(Path(name)) as (sql, _)):
+                run = Run(binary, Path(name), sql, bucket)
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+                    receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+                    run.trace = str(run.root / "trace.sock")
+                    receiver.bind(run.trace)
+                    publication_trace(run, receiver)
+                    unavailable_trace(run, receiver)
+            return
         if parser.parse_args().capacity:
             with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
                   base.postgres(Path(name)) as (sql, _)):
