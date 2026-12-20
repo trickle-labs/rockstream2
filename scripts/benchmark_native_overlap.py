@@ -223,6 +223,9 @@ def run_arm(binary, store, count, repetition):
             "admin_operations": delta(steady["operations"], collected["operations"]),
             "cold_recovery_operations": delta(cold_before["operations"], cold_recovered["operations"]),
             "cold_check_and_update_operations": delta(cold_recovered["operations"], cold_after["operations"]),
+            "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
+                                        collected["operations_inflight"], cold_before["operations_inflight"],
+                                        cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
             "cold_ready_seconds": cold_ready, "settled_state": settled,
             "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
             "settled_objects": collected["live_count"], "settled_bytes": collected["live_bytes"],
@@ -242,6 +245,8 @@ if __name__ == "__main__":
                        "and result reads. Admin phase includes maintenance. Counters cover complete "
                        "proxy requests and upstream response bodies, including responses whose "
                        "client may have disconnected. No HTTP header bytes. "
+                       "Completed operations are charged to their completion phase; concurrent "
+                       "operations may cross phase boundaries. Partial uploads are excluded. "
                        "Requests include retries but do not identify them. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:

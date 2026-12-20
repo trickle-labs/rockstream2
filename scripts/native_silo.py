@@ -145,6 +145,7 @@ class Bucket:
         ), 0)
         self.inflight = 0
         self.operations = {}
+        self.operations_inflight = 0
         self.error = None
         self.start()
 
@@ -229,14 +230,16 @@ class Bucket:
                 "requests": 0, "request_bytes": 0, "response_bytes": 0,
                 "success": 0, "failed": 0, "lost": 0,
             })
-            counters["requests"] += 1
-            counters["request_bytes"] += len(body)
+            self.operations_inflight += 1
         result = None
         try:
             result = self._exchange(method, path, headers, body)
             return result
         finally:
             with self.lock:
+                self.operations_inflight -= 1
+                counters["requests"] += 1
+                counters["request_bytes"] += len(body)
                 if result is None:
                     counters["lost"] += 1
                 else:
@@ -333,4 +336,5 @@ class Bucket:
             return dict(self.counts, live_bytes=sum(self.objects.values()),
                         live_count=len(self.objects), wal_count=len(wal), wal_bytes=sum(wal),
                         fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
-                        operations={key: dict(value) for key, value in self.operations.items()})
+                        operations={key: dict(value) for key, value in self.operations.items()},
+                        operations_inflight=self.operations_inflight)

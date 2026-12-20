@@ -10,6 +10,7 @@ class Metrics(unittest.TestCase):
         bucket = Bucket.__new__(Bucket)
         bucket.lock = threading.Lock()
         bucket.operations = {}
+        bucket.operations_inflight = 0
         replies = iter([(200, [], b"abcd"), (403, [], b"no"), None])
         bucket._exchange = lambda *_: next(replies)
         bucket.exchange("GET", "/bucket?list-type=2", {}, b"")
@@ -32,6 +33,7 @@ class Metrics(unittest.TestCase):
         bucket = Bucket.__new__(Bucket)
         bucket.lock = threading.Lock()
         bucket.operations = {}
+        bucket.operations_inflight = 0
 
         def fail(*_):
             raise ConnectionError("upstream lost")
@@ -42,6 +44,36 @@ class Metrics(unittest.TestCase):
         self.assertEqual(bucket.operations["GET"]["lost"], 1)
         self.assertEqual(bucket.operations["GET"]["success"], 0)
         self.assertEqual(bucket.operations["GET"]["failed"], 0)
+
+    def test_inflight_request_has_no_partial_completed_counters(self):
+        bucket = Bucket.__new__(Bucket)
+        bucket.lock = threading.Lock()
+        bucket.operations = {}
+        bucket.operations_inflight = 0
+        started, release = threading.Event(), threading.Event()
+
+        def exchange(*_):
+            started.set()
+            assert release.wait(5)
+            return (200, [], b"abcd")
+
+        bucket._exchange = exchange
+        thread = threading.Thread(target=bucket.exchange, args=("PUT", "/bucket/key", {}, b"123"))
+        thread.start()
+        try:
+            self.assertTrue(started.wait(5))
+            with bucket.lock:
+                self.assertEqual(bucket.operations_inflight, 1)
+                self.assertEqual(bucket.operations["PUT"]["requests"], 0)
+                self.assertEqual(bucket.operations["PUT"]["request_bytes"], 0)
+        finally:
+            release.set()
+            thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(bucket.operations_inflight, 0)
+        self.assertEqual(bucket.operations["PUT"]["requests"], 1)
+        self.assertEqual(bucket.operations["PUT"]["request_bytes"], 3)
+        self.assertEqual(bucket.operations["PUT"]["response_bytes"], 4)
 
 
 if __name__ == "__main__":
