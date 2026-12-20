@@ -113,7 +113,9 @@ impl Engine<'_> {
 
     // Cold activation hydrates at most MAX_ROWS current images. No history scan.
     pub fn restore(&mut self, db: &Connection) -> Result<()> {
-        let mut changes = vec![];
+        // Customers first. Each subsequent order matches at most one customer,
+        // so recovery never combines distinct groups into a costlier live batch.
+        let mut count = 0;
         for sql in [
             "SELECT id,region FROM customers LIMIT 257",
             "SELECT id,customer,cents FROM orders LIMIT 257",
@@ -121,7 +123,7 @@ impl Engine<'_> {
             let mut st = db.prepare(sql)?;
             let mut rows = st.query([])?;
             while let Some(r) = rows.next()? {
-                if changes.len() >= MAX_ROWS {
+                if count >= MAX_ROWS {
                     return Err("source capacity".into());
                 }
                 let row = if r.as_ref().column_count() == 2 {
@@ -129,15 +131,12 @@ impl Engine<'_> {
                 } else {
                     Row::O(r.get(0)?, r.get(1)?, r.get(2)?)
                 };
-                changes.push(Change {
+                self.advance(&[Change {
                     old: None,
                     new: Some(row),
-                });
+                }])?;
+                count += 1;
             }
-        }
-        // Keep cold preparation within the same per-batch bound as live traffic.
-        for batch in changes.chunks(32) {
-            self.advance(batch)?;
         }
         let mut actual = self
             .sales
@@ -400,6 +399,44 @@ mod tests {
             boundary(&db).unwrap_err().to_string(),
             "invalid boundary receipt"
         );
+    }
+
+    #[test]
+    fn distinct_regions_reopen_at_work_limit_counterexample_and_capacity() {
+        let mut db = setup();
+        let (plan, schemas) = w1g_profile().unwrap();
+        let fresh = || Engine {
+            sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+            schemas: schemas.clone(),
+        };
+        let mut engine = fresh();
+        let mut expected = Vec::new();
+        for cut in 1..=128 {
+            let id = i64::try_from(cut).unwrap();
+            let region = format!("{id:032}");
+            let changes = vec![
+                insert(Row::C(id, region.clone())),
+                insert(Row::O(id, id, -9999)),
+            ];
+            engine
+                .publish(&mut db, "a", cut - 1, &transaction(cut, changes))
+                .unwrap();
+            expected.push((region, 1, "-9999".to_owned()));
+            if matches!(cut, 14 | 128) {
+                assert_eq!(sales(&db).unwrap(), expected);
+                engine = fresh();
+                engine.restore(&db).unwrap();
+            }
+        }
+        let delete = Change {
+            old: Some(Row::O(128, 128, -9999)),
+            new: None,
+        };
+        engine
+            .publish(&mut db, "a", 128, &transaction(129, vec![delete]))
+            .unwrap();
+        expected.pop();
+        assert_eq!(sales(&db).unwrap(), expected);
     }
 
     #[test]
