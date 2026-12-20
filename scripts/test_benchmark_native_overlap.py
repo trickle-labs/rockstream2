@@ -10,10 +10,16 @@ from benchmark_native_overlap import (
     receive_datagram,
     require_event_cuts,
     require_latency_samples,
+    workload_and_trace_time,
 )
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_delayed_trace_does_not_inflate_workload_duration(self):
+        self.assertEqual(workload_and_trace_time(1, 3, 12), (2, 9))
+        with self.assertRaises(AssertionError):
+            workload_and_trace_time(1, 3, 2)
+
     def test_measured_reads_delay_missing_duplicates_and_clock_step(self):
         commits = [(10, 1, 100), (20, 2, 150)]
         responses = [(20, 300, 50)]

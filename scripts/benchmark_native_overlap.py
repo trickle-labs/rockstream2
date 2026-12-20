@@ -90,6 +90,12 @@ def require_latency_samples(expected, samples):
         raise AssertionError("invalid latency sample")
 
 
+def workload_and_trace_time(start, workload_finish, trace_finish):
+    if not start <= workload_finish <= trace_finish:
+        raise AssertionError("invalid workload or trace timing")
+    return workload_finish - start, trace_finish - workload_finish
+
+
 def measured_reads(commits, responses, offsets):
     if not offsets or max(offsets) - min(offsets) > 10_000_000:
         raise AssertionError("realtime clock offset changed by more than 10 ms")
@@ -186,7 +192,7 @@ def worker(binary, root, bucket, count, mode):
                         if process.poll() is not None:
                             return
                         continue
-                    timestamp = time.monotonic()
+                    timestamp = time.monotonic_ns()
                     try:
                         if len(payload) > 128 or not payload.startswith(b"MS106_COMMIT "):
                             raise ValueError("invalid publication event")
@@ -363,12 +369,16 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         if producer.done():
                             cut, offer_lateness = producer.result()
                             if published == cut:
+                                workload_finished = time.monotonic()
                                 break
                         if time.monotonic() - begin > 60:
                             raise TimeoutError("producer or publication failed to drain")
                     cut, offer_lateness = producer.result()
+                after = ask("stats")
+                steady = bucket.stats()
                 deadline = time.monotonic() + 20
-                for position, (_, transaction_start, _, _, _, _) in boundaries.items():
+                event_receipts = []
+                for position, (_, _, _, start_mono, _, _) in boundaries.items():
                     while True:
                         with process.event_lock:
                             event_time = process.commit_events.get(position)
@@ -379,16 +389,16 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         if time.monotonic() >= deadline:
                             raise AssertionError(f"missing durable publication event {position}")
                         time.sleep(.001)
-                    if event_time < transaction_start:
+                    if event_time < start_mono:
                         raise AssertionError("publication event precedes source transaction")
-                    latencies.append(event_time - transaction_start)
-                    raw_latencies.append((position, event_time - transaction_start))
+                    duration = (event_time - start_mono) / 1_000_000_000
+                    latencies.append(duration)
+                    raw_latencies.append((position, duration))
+                    event_receipts.append((position, event_time))
                 if len(latencies) != 96:
                     raise AssertionError(f"missing source boundaries: {len(latencies)}/96")
                 require_latency_samples(boundaries, raw_latencies)
-                elapsed = time.monotonic() - begin
-                after = ask("stats")
-                steady = bucket.stats()
+                elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, time.monotonic())
                 postprocess_start = time.monotonic()
                 xids = [item[2] for item in boundaries.values()]
                 xid_values = ",".join(f"('{xid}'::xid)" for xid in xids)
@@ -423,6 +433,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "latency_p99": percentile(latencies, .99),
                                 "latency_max": max(latencies),
                                 "event_latency_samples": raw_latencies,
+                                "event_receipt_monotonic_ns": event_receipts,
                                 "sampled_snapshot_cut_ids": sorted(seen),
                                 "read_responses": read_responses,
                                 "source_clock_samples": [(cut, item[2], item[3], item[4], item[5])
@@ -435,6 +446,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "clock_offset_ns": [min(clock_offsets), max(clock_offsets)],
                                 "max_clock_bracket_ns": max(clock_brackets),
                                 "timestamp_postprocess_seconds": postprocess_seconds,
+                                "trace_collection_seconds": trace_collection_seconds,
                                 "sampled_snapshot_cuts": len(seen),
                                 "access": access_delta(before["access"], after["access"]),
                                 "operations": delta(prior["operations"], steady["operations"]),
@@ -559,6 +571,7 @@ if __name__ == "__main__":
                       "snapshot batch at or beyond each cut. Clock-offset sampling detects observed changes over 10 ms "
                       "but cannot detect a step and reversal between samples. PostgreSQL timestamps have "
                       "microsecond precision; first observed response is not earliest possible visibility. "
+                      "Trace-collection duration starts at the last sampled response and includes one stats call. "
                        "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Cold recovery phase "
