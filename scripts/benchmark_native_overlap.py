@@ -362,7 +362,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         if len(snapshot_schedule) == 1024:
                             raise AssertionError("snapshot schedule sample capacity")
                         snapshot_schedule.append((next_read, actual_start))
-                        next_read += read_period
+                        next_read = begin + len(snapshot_schedule) * read_period
                         checks.equal(ask("begin"), {"ok": True})
                         values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
                         padding = [ask("sales") for _ in range(5 - count)]

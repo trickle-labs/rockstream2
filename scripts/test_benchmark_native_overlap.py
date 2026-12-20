@@ -30,6 +30,9 @@ class MeasurementTests(unittest.TestCase):
 
     def test_snapshot_schedule_rejects_missing_regression_and_wrong_cadence(self):
         require_snapshot_schedule(10, 5, [(10, 10.001), (10.2, 10.201)])
+        long_uptime = 100_000_000.0
+        require_snapshot_schedule(long_uptime, 10,
+                                  [(long_uptime + i * .1, long_uptime + i * .1) for i in range(200)])
         for samples in ([], [(10, 10.001), (10.1, 10.101)],
                         [(10, 10.001), (10.2, 10.199)], [(10, 10.101)]):
             with self.assertRaises(AssertionError):
