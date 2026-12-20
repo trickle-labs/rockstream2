@@ -21,12 +21,12 @@ use std::{
 
 type Result<T> = std::result::Result<T, String>;
 type Outcome<T> = std::result::Result<T, Box<dyn Error>>;
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Row {
     C(i64, String),
     O(i64, i64, i64),
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct Change {
     old: Option<Row>,
     new: Option<Row>,
@@ -165,12 +165,16 @@ struct Reader {
 }
 
 impl Reader {
-    fn maintain(&mut self, writer: &Connection, wal: u64) -> Outcome<()> {
-        if matches!(self.pin,Pin::Held(start) if start.elapsed()>=Duration::from_secs(2) || wal>=1024*1024)
-        {
+    fn expire(&mut self, force: bool) -> Outcome<()> {
+        if matches!(self.pin,Pin::Held(start) if force || start.elapsed()>=Duration::from_secs(2)) {
             self.db.execute_batch("ROLLBACK")?;
             self.pin = Pin::Expired;
         }
+        Ok(())
+    }
+
+    fn maintain(&mut self, writer: &Connection, wal: u64) -> Outcome<()> {
+        self.expire(wal >= 1024 * 1024)?;
         if wal >= 256 * 1024 && !matches!(self.pin, Pin::Held(_)) {
             let busy: i64 =
                 writer.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
@@ -190,8 +194,13 @@ impl Reader {
             if matches!(self.pin, Pin::Held(_)) {
                 self.db.execute_batch("ROLLBACK")?
             }
+            let expired = matches!(self.pin, Pin::Expired);
             self.pin = Pin::None;
-            return Ok(json!({"ok":true}));
+            return Ok(if expired {
+                json!({"error":"expired"})
+            } else {
+                json!({"ok":true})
+            });
         }
         if matches!(self.pin, Pin::Expired) {
             return Ok(json!({"error":"expired"}));
@@ -214,7 +223,9 @@ impl Reader {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let value = match cmd {
-            "sales" => json!({"cut":cut,"definition":1,"rows":store::sales(&self.db)?}),
+            "sales" => {
+                json!({"cut":cut,"definition":1,"status":"active","rows":store::sales(&self.db)?})
+            }
             "orders" if failed.is_some() => json!({"error":"quarantined"}),
             "orders" | "orders stale" => {
                 let rows = self
@@ -236,6 +247,10 @@ impl Reader {
         };
         if single {
             self.db.execute_batch("ROLLBACK")?
+        }
+        self.expire(false)?;
+        if matches!(self.pin, Pin::Expired) {
+            return Ok(json!({"error":"expired"}));
         }
         Ok(value)
     }
@@ -280,11 +295,7 @@ pub(super) fn run() -> Outcome<()> {
         engine.publish(&mut db, &id, 0, &tx)?;
         (source, id, tx.lsn)
     } else {
-        let (id, cut): (String, u64) = db.query_row(
-            "SELECT source,cut FROM head WHERE id=1 AND cut>0 AND sequence>0 AND length(receipt)>0",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (id, cut) = store::boundary(&db)?;
         engine.restore(&db)?;
         (Source::resume(&id, cut)?, id, cut)
     };
@@ -296,6 +307,8 @@ pub(super) fn run() -> Outcome<()> {
         pin: Pin::None,
         checkpoints: 0,
     };
+    let mut lag = source.retention()?;
+    let mut monitored = Instant::now();
     source.ack(cut)?;
     let (requests, inbox) = mpsc::sync_channel(1);
     let (outbox, replies) = mpsc::sync_channel(1);
@@ -319,11 +332,22 @@ pub(super) fn run() -> Outcome<()> {
     outbox.try_send(json!({"ready":cut}))?;
     let wal = dir.join("state.sqlite-wal");
     loop {
+        if monitored.elapsed() >= Duration::from_secs(1) {
+            lag = source.retention()?;
+            monitored = Instant::now();
+        }
         let bytes = wal.metadata()?.len();
         reader.maintain(&db, bytes)?;
         match inbox.try_recv() {
             Ok(cmd) if cmd == "quit" => return Ok(()),
-            Ok(cmd) => outbox.try_send(reader.query(&cmd, wal.metadata()?.len())?)?,
+            Ok(cmd) => {
+                let mut reply = reader.query(&cmd, wal.metadata()?.len())?;
+                if cmd == "stats" && reply.get("cut").is_some() {
+                    reply["queued"] = json!(source.queued());
+                    reply["source_restart_lag"] = json!(lag);
+                }
+                outbox.try_send(reply)?;
+            }
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -341,6 +365,13 @@ pub(super) fn run() -> Outcome<()> {
             }
             space(dir)?;
             engine.publish(&mut db, &id, cut, &tx)?;
+            if matches!(reader.pin, Pin::Held(_))
+                && db.query_row("SELECT failed IS ? FROM head", [tx.lsn], |r| {
+                    r.get::<_, bool>(0)
+                })?
+            {
+                reader.expire(true)?;
+            }
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             hit("after")?;
             cut = tx.lsn;

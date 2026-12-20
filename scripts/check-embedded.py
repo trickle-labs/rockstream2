@@ -4,7 +4,9 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -40,7 +42,7 @@ SLOT = " FROM pg_replication_slots WHERE slot_name='wfslot' AND invalidation_rea
 
 
 def equal(actual, expected):
-    if actual != expected:
+    if json.dumps(actual, sort_keys=True) != json.dumps(expected, sort_keys=True):
         raise AssertionError(f"got {actual!r}, expected {expected!r}")
 
 
@@ -94,17 +96,20 @@ def commit(sql, dml):
 
 def oracle(sql, cut, frozen=None):
     sales = json.loads(sql(f"""
-        SELECT json_agg(json_build_array(region,order_count,(revenue*100)::numeric(30,0)::text)
-                        ORDER BY region) FROM ({QUERY}) AS original
+        SELECT coalesce(json_agg(json_build_array(region,order_count,
+                   CASE WHEN pg_typeof(order_count)='bigint'::regtype
+                         AND pg_typeof(revenue)='numeric'::regtype AND scale(revenue)=2
+                        THEN (revenue*100)::numeric(30,0)::text END)
+                        ORDER BY region), '[]') FROM ({QUERY}) AS original
     """))
     if frozen is None:
         rows = json.loads(sql("""
-            SELECT json_agg(json_build_array(order_id,(amount*100)::bigint,
-                            (amount::numeric(4,2)*100)::bigint) ORDER BY order_id) FROM orders
+            SELECT coalesce(json_agg(json_build_array(order_id,(amount*100)::bigint,
+                            (amount::numeric(4,2)*100)::bigint) ORDER BY order_id), '[]') FROM orders
         """))
         frozen = {"cut": cut, "failed": None, "rows": rows, "definition": 1,
                   "status": "active", "error_code": None}
-    return {"cut": cut, "definition": 1, "rows": sales}, frozen
+    return {"cut": cut, "definition": 1, "status": "active", "rows": sales}, frozen
 
 
 def confirmed(sql):
@@ -143,7 +148,7 @@ def process(binary, root, fault=None):
     if fault:
         env["ROCKSTREAM_EMBEDDED_FAULT"] = fault
     crash = fault in ("before", "after", "pending")
-    mode = "init" if fault == "snapshot" else "resume"
+    mode = "resume" if store.exists() else "init"
     with subprocess.Popen([binary, "embedded", mode, store], env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE if fault else None) as child:
@@ -186,18 +191,23 @@ def check(ask, expected):
 
 
 def keepalive(sql, stderr, cut):
-    last = 0
+    pid, last = map(int, sql("""
+        SELECT pid,(extract(epoch from reply_time)*1000000)::bigint
+        FROM pg_stat_replication WHERE pid=(SELECT active_pid
+            FROM pg_replication_slots WHERE slot_name='wfslot')
+    """).split("|"))
     for _ in range(2):
         equal(line(stderr), f"KEEPALIVE {cut}")
         # Read the sender's view of all three feedback positions, including
         # write/apply which confirmed_flush_lsn alone cannot establish.
         status = sql("""
-            SELECT write_lsn-'0/0',flush_lsn-'0/0',replay_lsn-'0/0',
+            SELECT pid,write_lsn-'0/0',flush_lsn-'0/0',replay_lsn-'0/0',
                    (extract(epoch from reply_time)*1000000)::bigint
             FROM pg_stat_replication WHERE pid=(SELECT active_pid
                 FROM pg_replication_slots WHERE slot_name='wfslot')
         """)
-        write, flush, apply, stamp = map(int, status.split("|"))
+        actual_pid, write, flush, apply, stamp = map(int, status.split("|"))
+        equal(actual_pid, pid)
         equal((write, flush, apply, confirmed(sql)), (cut,) * 4)
         if stamp <= last:
             raise AssertionError("no new feedback")
@@ -285,11 +295,14 @@ def churn(ask, root, sql, frozen):
             check(ask, oracle(sql, cut, frozen))
             stats = ask("stats")
             equal((stats["floor"], stats["cut"], stats["receipts"]), (cut, cut, 1))
+            equal(stats["queued"], 0)
             disk = sum(f.stat().st_blocks * 512 for f in (root / "store").iterdir())
             disk_peak = max(disk_peak, disk)
             wal_peak = max(wal_peak, stats["wal"])
         rate = 96 / (time.monotonic() - start)
         lag = int(sql("SELECT pg_current_wal_insert_lsn()-restart_lsn" + SLOT))
+        if not 0 <= lag <= 1024 * 1024:
+            raise AssertionError(f"source restart lag after drain: {lag}")
         print("window", window, "tx/s including oracle", round(rate, 2),
               "sampled_peak_allocated_bytes", disk_peak, "sampled_peak_wal_bytes", wal_peak,
               "source_restart_lag", lag, "drained", stats)
@@ -302,22 +315,30 @@ def churn(ask, root, sql, frozen):
 def groups(binary, root, sql, cut):
     # Queue a deterministic group error and its reversal before reconnect.
     _, good = oracle(sql, cut)
-    failed = commit(sql, "UPDATE orders SET amount=100 WHERE order_id=101;")
+    failed = commit(sql, """
+        UPDATE orders SET amount=17 WHERE order_id=101;
+        UPDATE orders SET amount=100 WHERE order_id=102;
+    """)
     sql("""DO $$ BEGIN
                PERFORM amount::numeric(4,2) FROM orders;
                RAISE EXCEPTION 'expected 22003';
            EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END $$;""")
     frozen = dict(good, failed=failed, status="quarantined", error_code="22003")
-    reversed_cut = commit(sql, "UPDATE orders SET amount=11 WHERE order_id=101;")
+    reversed_cut = commit(sql, "UPDATE orders SET amount=11 WHERE order_id=102;")
     with process(binary, root) as (ask, _):
         equal(ask(), {"ready": cut})
         drain(sql, reversed_cut)
         check(ask, oracle(sql, reversed_cut, frozen))
         reject(binary, root, "owner busy")
+        attempt = subprocess.run([binary, "embedded", "init", root / "store"],
+                                 env={"ROCKSTREAM_PG_SOCKET": str(root)},
+                                 timeout=10, input="", capture_output=True, text=True)
+        equal(attempt.returncode, 1)
+        equal(attempt.stdout, "")
         equal(ask("begin"), {"ok": True})
         time.sleep(2.1)
         equal(ask("sales"), {"error": "expired"})
-        equal(ask("end"), {"ok": True})
+        equal(ask("end"), {"error": "expired"})
         cut = churn(ask, root, sql, frozen)
     with process(binary, root) as (ask, _):
         equal(ask(), {"ready": cut})
@@ -330,11 +351,86 @@ def groups(binary, root, sql, cut):
     equal(confirmed(sql), new)
 
 
+def continuation(binary, root, sql):
+    # WF-12 history pair. The unmatched order is invisible to sales. Only
+    # the first of two equal publications must respond to customer 8.
+    with process(binary, root) as (ask, _):
+        seed = ask()["ready"]
+        equal(seed, confirmed(sql))
+        check(ask, oracle(sql, seed))
+        cut = commit(sql, "INSERT INTO orders VALUES (105,8,8);")
+        drain(sql, cut)
+        before = oracle(sql, cut)
+        check(ask, before)
+    for customer in (8, 9):
+        with process(binary, root) as (ask, _):
+            equal(ask(), {"ready": cut})
+            expected = oracle(sql, cut)
+            for result, prior in zip(expected, before):
+                equal(result["rows"], prior["rows"])
+            check(ask, expected)
+            cut = commit(sql, "INSERT INTO customers VALUES (8,'New');")
+            drain(sql, cut)
+            expected = oracle(sql, cut)
+            equal(["New", 1, "800"] in expected[0]["rows"], customer == 8)
+            check(ask, expected)
+            if customer == 8:
+                cut = commit(sql, """
+                    DELETE FROM customers WHERE customer_id=8;
+                    UPDATE orders SET customer_id=9 WHERE order_id=105;
+                """)
+                drain(sql, cut)
+            else:
+                equal(ask("begin"), {"ok": True})
+                cut = commit(sql, "UPDATE orders SET amount=100 WHERE order_id=102;")
+                drain(sql, cut)
+                equal(ask("orders"), {"error": "expired"})
+                equal(ask("end"), {"error": "expired"})
+                equal(ask("orders"), {"error": "quarantined"})
+
+    # B exceeds the source limit. C cannot overtake it, even on reopen.
+    commit(sql, "INSERT INTO orders SELECT n,1,1 FROM generate_series(200,232) n;")
+    commit(sql, "UPDATE orders SET amount=12 WHERE order_id=101;")
+    for _ in range(2):
+        with subprocess.Popen([binary, "embedded", "resume", root / "store"],
+                              env={"ROCKSTREAM_PG_SOCKET": str(root)}, text=True,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as child:
+            try:
+                equal(child.wait(timeout=10), 1)
+                if "transaction mutation limit" not in child.stderr.read():
+                    raise AssertionError("expected input limit")
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        equal(confirmed(sql), cut)
+        # Let the independent reader recover any WAL on a private copy only.
+        with tempfile.TemporaryDirectory(dir=root) as copy:
+            for name in ("state.sqlite", "state.sqlite-wal"):
+                original = root / "store" / name
+                if original.exists():
+                    shutil.copyfile(original, Path(copy) / name)
+            db = sqlite3.connect(f"file:{copy}/state.sqlite?mode=rw", uri=True)
+            try:
+                equal(db.execute("SELECT cut FROM head").fetchall(), [(cut,)])
+            finally:
+                db.close()
+    sql("SELECT pg_replication_slot_advance('wfslot', pg_current_wal_flush_lsn())")
+    if confirmed(sql) <= cut:
+        raise AssertionError("slot-ahead control did not fire")
+    reject(binary, root, "slot active, unavailable or ahead")
+    print("equal-output recovery, rejection barrier and slot-ahead refusal passed")
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
     binary = parser.parse_args().binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, timeout)
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name:
+        root = Path(name)
+        with postgres(root) as sql:
+            continuation(binary, root, sql)
     with tempfile.TemporaryDirectory(dir="/private/tmp") as name:
         root = Path(name)
         with postgres(root) as sql:

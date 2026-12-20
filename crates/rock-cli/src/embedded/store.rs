@@ -8,7 +8,7 @@ use rock_core::{
 use rock_engine::JoinCountEngine;
 use rock_meta::RelationSchema;
 use rusqlite::{Connection, params};
-use serde_json::json;
+
 use std::{collections::BTreeSet, error::Error};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
@@ -33,17 +33,24 @@ fn amount(cents: i64) -> Result<Decimal> {
     Ok(Decimal::new(ty, cents.into()).map_err(|_| "amount overflow")?)
 }
 
-fn receipt(tx: &Tx) -> String {
-    let image = |row: &Row| match row {
-        Row::C(id, region) => json!([id, region]),
-        Row::O(id, customer, cents) => json!([id, customer, cents]),
-    };
-    let changes: Vec<_> = tx
-        .changes
-        .iter()
-        .map(|c| [c.old.as_ref().map(image), c.new.as_ref().map(image)])
-        .collect();
-    json!([tx.lsn, tx.xid, changes]).to_string()
+// Relation frames affect wire byte counts across reconnects, never identity.
+fn receipt(tx: &Tx) -> Result<String> {
+    Ok(serde_json::to_string(&(tx.lsn, tx.xid, &tx.changes))?)
+}
+
+pub(super) fn boundary(db: &Connection) -> Result<(String, u64)> {
+    let (id,cut,seq,body):(String,u64,u64,String)=db.query_row(
+        "SELECT source,cut,sequence,receipt FROM head WHERE id=1 AND cut>0 AND sequence>0 AND length(CAST(receipt AS BLOB)) BETWEEN 1 AND 32768",
+        [], |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+    let (pos, xid, changes): (u64, u32, Vec<Change>) = serde_json::from_str(&body)?;
+    if pos != cut
+        || changes.len() > 32
+        || (seq > 1 && (xid == 0 || changes.is_empty()))
+        || changes.iter().any(|c| c.old.is_none() && c.new.is_none())
+    {
+        return Err("invalid boundary receipt".into());
+    }
+    Ok((id, cut))
 }
 
 type Sale = (String, i64, String);
@@ -129,8 +136,14 @@ impl Engine<'_> {
                 });
             }
         }
+        // Keep cold preparation within the same per-batch bound as live traffic.
+        for batch in changes.chunks(32) {
+            self.advance(batch)?;
+        }
         let mut actual = self
-            .advance(&changes)?
+            .sales
+            .current_results()
+            .map_err(|_| "restoring sales")?
             .iter()
             .map(|(r, w)| {
                 if *w != 1 {
@@ -165,7 +178,7 @@ impl Engine<'_> {
         tx: &Tx,
     ) -> Result<()> {
         let t = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let body = receipt(tx);
+        let body = receipt(tx)?;
         let (cut, prior, failed): (u64, String, bool) = t.query_row(
             "SELECT cut,receipt,failed IS NOT NULL FROM head WHERE id=1 AND source=?1",
             [source],
@@ -225,6 +238,10 @@ impl Engine<'_> {
             return Err("source capacity".into());
         }
         let delta = self.advance(&tx.changes)?;
+        // A W1-G region has at most one result on each side of a cut.
+        if delta.iter().any(|(_, w)| !matches!(*w, -1 | 1)) {
+            return Err("invalid sales delta support".into());
+        }
         for sign in [-1, 1] {
             for (r, w) in delta {
                 if *w != sign {
@@ -291,4 +308,156 @@ fn project(t: &Connection, ids: BTreeSet<i64>, cut: u64, parent: u64) -> Result<
     }
     t.execute("UPDATE head SET orders_cut=? WHERE id=1", [cut])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{embedded::LIMITS, w1g_profile};
+
+    fn transaction(lsn: u64, changes: Vec<Change>) -> Tx {
+        Tx {
+            xid: lsn.try_into().unwrap(),
+            lsn,
+            bytes: 0,
+            changes,
+        }
+    }
+    fn insert(row: Row) -> Change {
+        Change {
+            old: None,
+            new: Some(row),
+        }
+    }
+
+    fn setup() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        db.execute("INSERT INTO head VALUES(1,'a',0,0,'',0,NULL)", [])
+            .unwrap();
+        db
+    }
+
+    #[test]
+    fn equal_boundary_precedes_preimages_and_rejected_updates_preserve_state() {
+        let mut db = setup();
+        let (plan, schemas) = w1g_profile().unwrap();
+        let fresh = || Engine {
+            sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+            schemas: schemas.clone(),
+        };
+        let mut engine = fresh();
+        let order = |n| Row::O(1, 2, n);
+        let update = |a, b| Change {
+            old: Some(order(a)),
+            new: Some(order(b)),
+        };
+        let seed = transaction(
+            1,
+            vec![insert(Row::C(2, "North".into())), insert(order(100))],
+        );
+        engine.publish(&mut db, "a", 0, &seed).unwrap();
+        // A value outside NUMERIC(4,2) is transient inside this *one* transaction.
+        let mut tx = transaction(2, vec![update(100, 10000), update(10000, 200)]);
+        engine.publish(&mut db, "a", 1, &tx).unwrap();
+        let mut cold = fresh();
+        cold.restore(&db).unwrap();
+        tx.bytes = 999;
+        cold.publish(&mut db, "a", 2, &tx).unwrap();
+        tx.changes[0] = update(0, 10000);
+        let wrong = transaction(3, vec![update(200, 300), update(200, 400)]);
+        for (id, parent, attempt, expected) in [
+            ("a", 2, &tx, "conflicting replay"),
+            ("a", 2, &seed, "expired receipt"),
+            ("a", 1, &wrong, "unexpected publication parent"),
+            ("a", 2, &wrong, "wrong old image"),
+        ] {
+            assert_eq!(
+                cold.publish(&mut db, id, parent, attempt)
+                    .unwrap_err()
+                    .to_string(),
+                expected
+            );
+        }
+        assert!(cold.publish(&mut db, "b", 2, &wrong).is_err());
+        assert_eq!(
+            db.query_row(
+                "SELECT sequence FROM head WHERE cut=2 AND orders_cut=2 AND failed IS NULL",
+                [],
+                |r| r.get::<_, u64>(0)
+            )
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            sales(&db).unwrap(),
+            [("North".to_owned(), 1, "200".to_owned())]
+        );
+        fresh().restore(&db).unwrap();
+        assert_eq!(boundary(&db).unwrap(), ("a".to_owned(), 2));
+        db.execute("UPDATE head SET receipt=?", [receipt(&seed).unwrap()])
+            .unwrap();
+        assert_eq!(
+            boundary(&db).unwrap_err().to_string(),
+            "invalid boundary receipt"
+        );
+    }
+
+    #[test]
+    fn full_current_state_reopens_then_retracts_with_a_simultaneous_replacement() {
+        // Adapt WF-12's matching pair and replacement control to the local ceiling.
+        let mut db = setup();
+        let (plan, schemas) = w1g_profile().unwrap();
+        let fresh = || Engine {
+            sales: JoinCountEngine::new(&plan, LIMITS).unwrap(),
+            schemas: schemas.clone(),
+        };
+        let mut engine = fresh();
+        for parent in 0..8 {
+            let batch = i64::try_from(parent).unwrap();
+            let mut changes = vec![];
+            for id in batch * 16..(batch + 1) * 16 {
+                changes.push(insert(Row::C(id, "N".into())));
+                changes.push(insert(Row::O(id, id, 50)));
+            }
+            engine
+                .publish(&mut db, "a", parent, &transaction(parent + 1, changes))
+                .unwrap();
+        }
+        assert_eq!(
+            sales(&db).unwrap(),
+            [("N".to_owned(), 128, "6400".to_owned())]
+        );
+        let extra = transaction(9, vec![insert(Row::C(128, "N".into()))]);
+        assert_eq!(
+            engine
+                .publish(&mut db, "a", 8, &extra)
+                .unwrap_err()
+                .to_string(),
+            "source capacity"
+        );
+        let mut cold = fresh();
+        cold.restore(&db).unwrap();
+        let change = transaction(
+            9,
+            vec![
+                Change {
+                    old: Some(Row::C(1, "N".into())),
+                    new: Some(Row::C(1, "S".into())),
+                },
+                Change {
+                    old: Some(Row::O(1, 1, 50)),
+                    new: Some(Row::O(1, 1, -75)),
+                },
+            ],
+        );
+        cold.publish(&mut db, "a", 8, &change).unwrap();
+        assert_eq!(
+            sales(&db).unwrap(),
+            [
+                ("N".to_owned(), 127, "6350".to_owned()),
+                ("S".to_owned(), 1, "-75".to_owned())
+            ]
+        );
+    }
 }

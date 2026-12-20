@@ -195,8 +195,11 @@ impl Connection {
         let mut rows = Vec::new();
         let mut completed = false;
         let mut remaining = BYTES;
+        let deadline = Instant::now() + LIMIT;
         for _ in 0..64 {
-            let (tag, mut buf) = self.blocking()?;
+            let (tag, mut buf) = self
+                .frame(Some(deadline))?
+                .ok_or("postgres query timeout")?;
             match tag {
                 b'D' if !completed => {
                     remaining = remaining
@@ -380,6 +383,7 @@ impl Startup {
         let mut pending = VecDeque::with_capacity(PENDING);
         pending.push_back(durable);
         Ok(Source {
+            control: self.sql,
             conn: self.repl,
             decoder: Decoder {
                 rel,
@@ -582,6 +586,7 @@ fn append_snapshot(tx: &mut Tx, i: usize, rows: Vec<Vec<String>>) -> Result<()> 
 }
 
 pub(super) struct Source {
+    control: Connection,
     conn: Connection,
     decoder: Decoder,
     confirmed: Option<u64>,
@@ -655,6 +660,27 @@ impl Source {
         setup.stream(base, durable)
     }
 
+    pub(super) fn queued(&self) -> usize {
+        self.pending.len() + usize::from(self.decoder.tx.is_some())
+    }
+
+    // Check retention even while idle. Server-side limits apply independently
+    // during process death and blocked I/O.
+    pub(super) fn retention(&mut self) -> Result<u64> {
+        let [pid, lag] = self.control.one(
+            "SELECT active_pid, pg_current_wal_insert_lsn() - restart_lsn
+             FROM pg_replication_slots WHERE slot_name='wfslot'
+             AND invalidation_reason IS NULL AND safe_wal_size>0
+             AND wal_status IN ('reserved','extended')",
+        )?;
+        let bytes = lag.parse::<u64>().map_err(msg)?;
+        require(
+            pid == self.conn.pid.to_string() && bytes <= 32 * 1024 * 1024,
+            "source retention limit",
+        )?;
+        Ok(bytes)
+    }
+
     pub(super) fn next(&mut self, timeout_ms: u64) -> Result<Option<Tx>> {
         let confirmed = self.confirmed.ok_or("source boundary not acknowledged")?;
         let deadline = if timeout_ms == 0 {
@@ -677,7 +703,10 @@ impl Source {
                     require(body.len() == 17 && body[16] <= 1, "keepalive shape")?;
                     if body[16] == 1 {
                         self.feedback(confirmed)?;
-                        writeln!(io::stderr(), "KEEPALIVE {confirmed}").map_err(msg)?;
+                        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+                        if std::env::var("ROCKSTREAM_EMBEDDED_FAULT").as_deref() == Ok("pending") {
+                            writeln!(io::stderr(), "KEEPALIVE {confirmed}").map_err(msg)?;
+                        }
                     }
                 }
                 b'w' => {
@@ -825,6 +854,12 @@ mod tests {
         let (socket, mut peer) = UnixStream::pair().unwrap();
         peer.set_read_timeout(Some(LIMIT)).unwrap();
         let mut source = Source {
+            control: Connection {
+                socket: socket.try_clone().unwrap(),
+                pid: 1,
+                buf: [0; BYTES + 30],
+                used: 0,
+            },
             conn: Connection {
                 socket,
                 pid: 1,
