@@ -10,7 +10,7 @@
 
 **G3a-entry deployment smoke — accepted within its documented single-Pod scope.** The reviewed Silo Helm profile from PR #625 passed its W1-G restart/recovery run. The same-Pod/same-HOME competing-owner and stopped-predecessor checks passed in the bounded 2026-12-16 follow-up against main `9f0c8e120f9081346d6aed964e32cb23be12dfcd`; the root-generation stale-owner regression is reused from G2 and does not establish a live cross-Pod Silo fence. See the [sanitized qualification report](../../evidence/g3a/k3d-silo-single-owner-smoke-2026-12-15.md) for exact evidence, historical failures, and limitations. Cross-Pod/cross-home ownership, multi-node behavior, Azure behavior, full G3a acceptance, and production readiness remain outside this smoke.
 
-**MS-105 accepted.** The maintainer accepted `ba660c13d5303f4c2796d2ddf9b9866d0e3cfc41` for the bounded development profile in [#683](https://github.com/trickle-labs/rockstream2/issues/683#issuecomment-7887808691). Existing provider, exclusion, resource and qualification limits remain. The separately authorized [overlapping-results milestone](../design/native-overlap.md) extends that profile and measures one, two and five maintained results.
+**MS-105 accepted.** The maintainer accepted `ba660c13d5303f4c2796d2ddf9b9866d0e3cfc41` for the bounded development profile in [#683](https://github.com/trickle-labs/rockstream2/issues/683#issuecomment-7887808691). Existing provider, exclusion, resource and qualification limits remain. The separately authorized [MS-106](#ms-106--measure-five-overlapping-object-native-results) extends that profile and measures one, two and five maintained results.
 
 ### MS-105 · Continuous object-native PostgreSQL view
 
@@ -23,7 +23,17 @@
 | Handoff and reclaim | Declare limits, load, recovery and drain windows first. Hold and expire a reader across maintenance. Exercise exhaustion and failed deletion. Sustain at least three 96-change fixed-size windows with reads through multiple actual native compaction and deletion cycles. Repeat idle handoffs. Check peaks, physical bytes and counts including fences, replay work, queues, source WAL, rates and drain. Require no growing post-drain debt and control and recovery progress at ordinary exhaustion. |
 | Two explicit groups | Verify all members switch atomically. Freeze a failing group through reversal and restart, reject ordinary failed reads, verify explicit stale reads and healthy sibling progress against independent expectations. Demonstrate sufficient next-update state even for equal outputs. |
 
-Keep the same executable and rerun applicable earlier evidence at the final revision. Stop affected work on unsafe feedback, incorrect results, lost ownership or uncontrolled resource growth. Require independently reviewed evidence, commands, limitations and a maintainer milestone review. Five overlapping results and then twenty are progressive options after working software, subject to demonstrated need. No WF-05 threshold changes, production promotion, migration, MS-110 resnapshot or broader gate acceptance.
+Keep the same executable and rerun applicable earlier evidence at the final revision. Stop affected work on unsafe feedback, incorrect results, lost ownership or uncontrolled resource growth. Require independently reviewed evidence, commands, limitations and a maintainer milestone review. [MS-106](#ms-106--measure-five-overlapping-object-native-results) is the authorized five-result successor. Twenty results remain a progressive option subject to demonstrated need and separate authorization. No WF-05 threshold changes, production promotion, migration, MS-110 resnapshot or broader gate acceptance.
+
+### MS-106 · Measure five overlapping object-native results
+
+**Status: in progress.** [#692](https://github.com/trickle-labs/rockstream2/issues/692) owns this separately authorized milestone. Its predecessor is the accepted MS-105 profile at `ba660c13d5303f4c2796d2ddf9b9866d0e3cfc41`. The [authoritative specification](../design/native-overlap.md) defines the five SQL results, workload and failure cases.
+
+Extend the same executable to maintain the specified results and compare equivalent one-, two- and five-result workloads. Preserve remotely durable publication and source acknowledgement, exact continuation after complete local loss, independent group failures, supervised exclusive handoff, bounded pressure refusal and physical reclamation. Keep the original native path and its regressions.
+
+Acceptance requires independent PostgreSQL comparisons at matched cuts, the specified recovery and failure controls, and validated, reproducible measurements of state-map accesses, join probes and visits, per-result and shared work, object operations and bytes, storage and reclamation, throughput, publication latency, CPU, memory and cold recovery. Report each repetition, workload and environment, variability, missing evidence and limitations. Review implementation and benchmark methods independently, merge only with required checks and verify the merged revision. The maintainer separately assesses the completed milestone.
+
+This bounded synthetic development profile does not qualify a production engine, provider, deployment or G3b-S. Keep v11 unchanged, MS-200 paused, issue [#509](https://github.com/trickle-labs/rockstream2/issues/509) in its existing broader scope and all production qualification criteria intact.
 
 ### Why MS-200 stopped
 
