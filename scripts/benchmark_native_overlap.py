@@ -530,8 +530,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "phase_boundary_inflight": [prior["operations_inflight"],
                                                             steady["operations_inflight"],
                                                             collected["operations_inflight"]],
-                                "http_phase_boundary_inflight": [prior["wire_inflight"], steady["wire_inflight"],
-                                                                  collected["wire_inflight"]],
+                                "http_phase_boundary_handler_iterations": [prior["wire_handler_iterations"], steady["wire_handler_iterations"],
+                                                                  collected["wire_handler_iterations"]],
                                 "settled": settled, "peak_queued": after.get("peak_queued")})
                 start = cut
             for field, allowance in (("objects", 8), ("bytes", 65536)):
@@ -603,9 +603,9 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
                                         collected["operations_inflight"], cold_before["operations_inflight"],
                                         cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
-            "http_phase_boundary_inflight": [prior["wire_inflight"], steady["wire_inflight"],
-                                             collected["wire_inflight"], cold_before["wire_inflight"],
-                                             cold_recovered["wire_inflight"], cold_after["wire_inflight"]],
+            "http_phase_boundary_handler_iterations": [prior["wire_handler_iterations"], steady["wire_handler_iterations"],
+                                             collected["wire_handler_iterations"], cold_before["wire_handler_iterations"],
+                                             cold_recovered["wire_handler_iterations"], cold_after["wire_handler_iterations"]],
             "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"],
             "first_cold_update": cold_update, "settled_state": settled,
             "compactions_capture": capture_result,
@@ -666,7 +666,9 @@ if __name__ == "__main__":
                        "client may have disconnected. No HTTP header or physical TCP bytes. "
                        "Separately worker_proxy_http counts plaintext HTTP request/response bytes "
                        "including headers between worker and proxy, not physical TCP or proxy-to-Silo. "
-                       "Requests in flight can cross boundaries; incomplete transfers fail the arm. "
+                       "Response writes are accepted by the proxy stream, not proven received by the worker. "
+                       "Handler iteration counts at boundaries include idle keep-alive waits; "
+                       "requests can cross boundaries and incomplete transfers fail the arm. "
                        "Completed operations are charged to their completion phase; concurrent "
                        "operations may cross phase boundaries. Partial uploads are excluded. "
                        "Object classes reflect paths, not causal task identity; lists and mixed "

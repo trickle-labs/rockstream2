@@ -182,14 +182,14 @@ class Handler(BaseHTTPRequestHandler):
         self.command = None
         self.wire_finished = False
         with self.server.bucket.lock:
-            self.server.bucket.wire_inflight += 1
+            self.server.bucket.wire_handler_iterations += 1
         try:
             super().handle_one_request()
         finally:
             self.rfile, self.wfile = original_read, original_write
             with self.server.bucket.lock:
                 b = self.server.bucket
-                b.wire_inflight -= 1
+                b.wire_handler_iterations -= 1
                 if incoming.bytes or outgoing.bytes or incoming.failed or outgoing.failed:
                     operation = self.command if self.command in ("GET", "HEAD", "DELETE", "POST", "PUT") else "UNKNOWN"
                     if operation == "GET" and not unquote(urlsplit(getattr(self, "path", "")).path).lstrip("/").partition("/")[2]:
@@ -258,7 +258,7 @@ class Bucket:
         self.operations_by_class = {}
         self.transport_failures = {}
         self.wire_operations = {}
-        self.wire_inflight = 0
+        self.wire_handler_iterations = 0
         self.compactions_capture = None
         self.compactions_capture_incomplete = False
         self.operations_inflight = 0
@@ -489,6 +489,6 @@ class Bucket:
                         operations=deepcopy(self.operations),
                         operations_by_class=deepcopy(self.operations_by_class),
                         transport_failures=deepcopy(self.transport_failures),
-                        wire_operations=deepcopy(self.wire_operations), wire_inflight=self.wire_inflight,
+                        wire_operations=deepcopy(self.wire_operations), wire_handler_iterations=self.wire_handler_iterations,
                         compactions_capture_incomplete=self.compactions_capture_incomplete,
                         operations_inflight=self.operations_inflight)

@@ -18,7 +18,7 @@ class Metrics(unittest.TestCase):
         bucket.operations_by_class = {"wal": {"GET": {"statuses": {"404": 1}}}}
         bucket.transport_failures = {}
         bucket.wire_operations = {"GET": {"requests": 1, "request_bytes": 20}}
-        bucket.wire_inflight = 0
+        bucket.wire_handler_iterations = 0
         bucket.operations_inflight = 0
         bucket.compactions_capture_incomplete = False
         snapshot = bucket.stats()

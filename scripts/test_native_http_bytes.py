@@ -1,6 +1,7 @@
 """Raw plaintext HTTP accounting controls using local socket pairs."""
 import socket
 import threading
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ class KeepAliveHandler(Handler):
 class FakeBucket:
     def __init__(self):
         self.lock = threading.Lock()
-        self.wire_inflight = 0
+        self.wire_handler_iterations = 0
         self.wire_operations = {}
         self.transport_failures = {}
 
@@ -57,7 +58,7 @@ class HttpBytesTests(unittest.TestCase):
         self.assertEqual(counts, {"requests": 2, "request_bytes": len(first + second),
                                   "response_bytes": len(response), "incomplete": 0})
         self.assertEqual(response.count(b"HTTP/1.1 200"), 2)
-        self.assertEqual(bucket.wire_inflight, 0)
+        self.assertEqual(bucket.wire_handler_iterations, 0)
 
     def test_truncated_request_is_incomplete(self):
         request = b"PUT /bucket/key HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabc"
@@ -70,6 +71,39 @@ class HttpBytesTests(unittest.TestCase):
     def test_unsupported_request_is_unclassified_and_incomplete(self):
         bucket, _ = exchange_wire(b"PATCH /bucket/key HTTP/1.1\r\nHost: localhost\r\n\r\n")
         self.assertEqual(bucket.wire_operations["UNKNOWN"]["incomplete"], 1)
+
+    def test_idle_keepalive_counts_handler_iteration_at_boundary(self):
+        bucket = FakeBucket()
+        client, server = socket.socketpair()
+        client.settimeout(5)
+        def serve():
+            try:
+                KeepAliveHandler(server, ("local", 0), SimpleNamespace(bucket=bucket))
+            finally:
+                server.close()
+        thread = threading.Thread(target=serve)
+        thread.start()
+        with client:
+            client.sendall(b"GET /bucket/key HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            response = b""
+            while not response.endswith(b"\r\n\r\nabc"):
+                response += client.recv(65536)
+            deadline = time.monotonic() + 5
+            while True:
+                with bucket.lock:
+                    observed = (bucket.wire_operations.get("GET", {}).get("requests"),
+                                bucket.wire_handler_iterations)
+                if observed == (1, 1):
+                    break
+                if time.monotonic() >= deadline:
+                    raise AssertionError(f"missing idle handler: {observed}")
+                time.sleep(.001)
+            client.shutdown(socket.SHUT_WR)
+            while client.recv(65536):
+                pass
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(bucket.wire_handler_iterations, 0)
 
     def test_failed_response_has_unknown_delivery(self):
         class Broken:
@@ -101,7 +135,7 @@ class HttpBytesTests(unittest.TestCase):
         client.sendall(b"GET /bucket/key HTTP/1.1\r\nHost: localhost\r\n\r\n")
         self.assertTrue(arrived.wait(5))
         with bucket.lock:
-            self.assertEqual(bucket.wire_inflight, 1)
+            self.assertEqual(bucket.wire_handler_iterations, 1)
             self.assertEqual(bucket.wire_operations, {})
         client.close()
         resume.set()
