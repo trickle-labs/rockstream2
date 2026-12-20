@@ -141,11 +141,19 @@ def run_arm(binary, store, count, repetition):
                 return position, max(late)
 
             seen = set()
+            next_read = begin
             with ThreadPoolExecutor(1) as pool:
                 producer = pool.submit(produce)
                 while len(seen) < 96:
+                    time.sleep(max(0, next_read - time.monotonic()))
+                    if time.monotonic() - next_read >= .1:
+                        raise AssertionError("snapshot read schedule missed")
+                    next_read += .1
                     checks.equal(ask("begin"), {"ok": True})
                     values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
+                    padding = [ask("sales") for _ in range(5 - count)]
+                    for value in padding:
+                        checks.equal(value, values[0])
                     orders = ask("orders")
                     checks.equal(ask("end"), {"ok": True})
                     observed = time.monotonic()
@@ -176,7 +184,6 @@ def run_arm(binary, store, count, repetition):
                             break
                     if time.monotonic() - begin > 60:
                         raise TimeoutError("producer or publication failed to drain")
-                    time.sleep(.005)
             if len(seen) != 96:
                 raise AssertionError(f"latency observation missed cuts: {len(seen)}/96")
             if offer_lateness >= .2:
@@ -241,6 +248,7 @@ if __name__ == "__main__":
     print(json.dumps({"binary": str(binary), "platform": platform.platform(),
                       "note": "Latency is transaction-start through a complete snapshot read, including "
                       "polling. The producer runs independently at 5/s; all cuts must be observed. "
+                       "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Counters cover complete "
                        "proxy requests and upstream response bodies, including responses whose "
