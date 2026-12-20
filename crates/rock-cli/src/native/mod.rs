@@ -1,7 +1,10 @@
 //! MS-105. Only this loop may select reads, advance state or reply to PostgreSQL.
 //! Reuses the bounded CLI and CDC transitions of #685 at f436254e.
 mod cdc;
+mod counters;
 mod db;
+#[cfg(test)]
+mod overlap_tests;
 mod state;
 
 use cdc::Source;
@@ -82,8 +85,20 @@ fn command(input: &mut impl BufRead) -> Result<String> {
 
 enum Pin {
     None,
-    Held(Instant, Value, Value),
+    Held(Instant, Vec<Value>),
     Expired,
+}
+
+const MAX_PIN_BYTES: usize = 2 * 1024 * 1024;
+
+fn snapshot_fits(values: &[Value]) -> bool {
+    values
+        .iter()
+        .try_fold(0usize, |n, value| {
+            let size = serde_json::to_vec(value).ok()?.len();
+            n.checked_add(size).filter(|&bytes| bytes <= MAX_PIN_BYTES)
+        })
+        .is_some()
 }
 
 impl Pin {
@@ -108,20 +123,28 @@ impl Pin {
         match self {
             Self::Expired => json!({"error":"expired"}),
             Self::None if cmd == "begin" => {
-                // Copy at most the two bounded group results. No native
+                // Copy the bounded group results. No native
                 // iterator or object reference lives across collection.
-                *self = Self::Held(
-                    Instant::now(),
-                    state.read("sales"),
-                    state.read("orders stale"),
-                );
+                let values: Vec<_> = ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
+                    .iter()
+                    .map(|cmd| state.read(cmd))
+                    .collect();
+                if !snapshot_fits(&values) {
+                    return json!({"error":"snapshot capacity"});
+                }
+                *self = Self::Held(Instant::now(), values);
                 json!({"ok":true})
             }
             Self::None => state.read(cmd),
-            Self::Held(_, sales, orders) => match cmd {
-                "sales" => sales.clone(),
+            Self::Held(_, values) => match cmd {
+                "sales" => values[0].clone(),
                 "orders" if state.failed.is_some() => json!({"error":"quarantined"}),
-                "orders" | "orders stale" => orders.clone(),
+                "orders" | "orders stale" => values[1].clone(),
+                "r2" => values[2].clone(),
+                "r3" if state.r3_failed() => json!({"error":"quarantined"}),
+                "r3" | "r3 stale" => values[3].clone(),
+                "r4" => values[4].clone(),
+                "r5" => values[5].clone(),
                 "begin" => json!({"error":"already pinned"}),
                 _ => json!({"error":"unsupported command"}),
             },
@@ -129,7 +152,80 @@ impl Pin {
     }
 }
 
+fn measured_read(
+    reader: &mut Pin,
+    state: &State,
+    cmd: &str,
+    counters: &mut counters::Counters,
+) -> Outcome<Value> {
+    reader.expire(false);
+    let held = matches!(reader, Pin::Held(..));
+    let value = reader.read(state, cmd);
+    let rows = |v: &Value| v.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
+    let visits = if cmd == "begin" && !held {
+        match reader {
+            Pin::Held(_, values) => values.iter().try_fold(0usize, |n, v| {
+                n.checked_add(rows(v)).ok_or("counter overflow")
+            })?,
+            _ => 0,
+        }
+    } else if !held {
+        rows(&value)
+    } else {
+        0
+    };
+    let copied = if cmd == "begin" && !held {
+        visits
+    } else {
+        rows(&value)
+    };
+    counters.read(visits, copied)?;
+    Ok(value)
+}
+
+fn inspection_result(
+    state: &State,
+    command: &str,
+    overlap: Option<u8>,
+    counters: &mut counters::Counters,
+) -> Outcome<Value> {
+    if let Some(mode) = overlap {
+        let mut pin = Pin::None;
+        let sales = measured_read(&mut pin, state, "sales", counters)?;
+        let orders = measured_read(&mut pin, state, command, counters)?;
+        let mut result = json!({"sales":sales,"orders":orders,"source":state.source,
+            "cut":state.cut,"sequence":state.sequence});
+        for (index, name) in [(2, "r2"), (3, "r3"), (4, "r4"), (5, "r5")] {
+            if index <= mode {
+                let read_command = if name == "r3" && command == "orders stale" {
+                    "r3 stale"
+                } else {
+                    name
+                };
+                result[name] = measured_read(&mut pin, state, read_command, counters)?;
+            }
+        }
+        result["access"] = counters.json();
+        Ok(result)
+    } else {
+        Ok(
+            json!({"sales":state.read("sales"),"orders":state.read(command),
+            "source":state.source,"cut":state.cut,"sequence":state.sequence}),
+        )
+    }
+}
+
 pub(super) fn run() -> Outcome<()> {
+    let overlap = match env::var("ROCKSTREAM_NATIVE_RESULTS") {
+        Err(env::VarError::NotPresent) => None,
+        Ok(value) => Some(match value.as_str() {
+            "1" => 1,
+            "2" => 2,
+            "5" => 5,
+            _ => return Err("invalid result count".into()),
+        }),
+        Err(_) => return Err("invalid result count".into()),
+    };
     let mut args = env::args_os().skip(2);
     let mode = args.next().ok_or("expected init, resume or inspect")?;
     let port = args
@@ -166,7 +262,7 @@ pub(super) fn run() -> Outcome<()> {
         .max_blocking_threads(2)
         .enable_all()
         .build()?
-        .block_on(start(port, bucket, mode == "init", inspection))
+        .block_on(start(port, bucket, mode == "init", inspection, overlap))
 }
 
 async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -> Outcome<T> {
@@ -176,14 +272,30 @@ async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -
         .map_err(|_| format!("{stage} deadline"))?
 }
 
-async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -> Outcome<()> {
+async fn start(
+    port: u16,
+    bucket: &str,
+    fresh: bool,
+    inspection: Option<&str>,
+    overlap: Option<u8>,
+) -> Outcome<()> {
     let started = Instant::now();
     let (plan, schemas) = super::w1g_profile()?;
     let mut engine = Engine {
         sales: JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?,
+        counters: counters::Counters::default(),
+        filtered: if overlap == Some(5) {
+            Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?)
+        } else {
+            None
+        },
         schemas,
     };
-    let authority = bounded("Authority::open", Authority::open(port, bucket, fresh)).await?;
+    let authority = bounded(
+        "Authority::open",
+        Authority::open(port, bucket, fresh, overlap.is_some()),
+    )
+    .await?;
     let (mut state, source, seed) = if fresh {
         let (source, tx, id) = Source::bootstrap(|| {
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
@@ -196,11 +308,22 @@ async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -
             Ok(())
         })?;
 
-        let mut state = State::new(id);
+        let mut state = match overlap {
+            Some(mode) => State::new_overlap(id, mode),
+            None => State::new(id),
+        };
         let batch = state.apply(&mut engine, &tx)?;
         (state, Some(source), batch)
     } else {
-        let state = bounded("State::restore", State::restore(&authority.db, &mut engine)).await?;
+        let state = if let Some(mode) = overlap {
+            bounded(
+                "State::restore",
+                State::restore_overlap(&authority.db, &mut engine, mode),
+            )
+            .await?
+        } else {
+            bounded("State::restore", State::restore(&authority.db, &mut engine)).await?
+        };
         (state, None, slatedb::WriteBatch::new())
     };
     // Advance the native replay watermark even on idle replacement. The
@@ -225,13 +348,8 @@ async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -
     })
     .await?;
     if let Some(command) = inspection {
-        writeln!(
-            io::stdout(),
-            "{}",
-            json!({"sales":state.read("sales"),
-            "orders":state.read(command),"source":state.source,
-            "cut":state.cut,"sequence":state.sequence})
-        )?;
+        let result = inspection_result(&state, command, overlap, &mut engine.counters)?;
+        writeln!(io::stdout(), "{result}")?;
     }
     Ok(())
 }
@@ -242,6 +360,20 @@ async fn serve(
     engine: &mut Engine<'_>,
     state: &mut State,
 ) -> Outcome<()> {
+    let trace = match env::var_os("ROCKSTREAM_NATIVE_TRACE") {
+        None => None,
+        Some(path) => {
+            let socket = std::os::unix::net::UnixDatagram::unbound()
+                .map_err(|_| "publication trace unavailable")?;
+            socket
+                .connect(path)
+                .map_err(|_| "publication trace unavailable")?;
+            socket
+                .set_nonblocking(true)
+                .map_err(|_| "publication trace unavailable")?;
+            Some(socket)
+        }
+    };
     let mut reader = Pin::None;
     let mut lag = source.retention()?;
     let mut maintenance = None;
@@ -289,9 +421,15 @@ async fn serve(
                 reply["queued"] = json!(source.queued());
                 reply["peak_queued"] = json!(source.peak_queued);
                 reply["source_restart_lag"] = json!(lag);
+                reply["access"] = engine.counters.json();
                 outbox.try_send(reply)?;
             }
-            Ok(cmd) => outbox.try_send(reader.read(state, &cmd))?,
+            Ok(cmd) => outbox.try_send(measured_read(
+                &mut reader,
+                state,
+                &cmd,
+                &mut engine.counters,
+            )?)?,
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -310,6 +448,7 @@ async fn serve(
 
             bounded("authority.admit", authority.admit()).await?;
             let prior = state.cut;
+            let r3_failed = state.r3_failed();
             let batch = state.apply(engine, &tx)?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             if tx.lsn == prior
@@ -325,11 +464,74 @@ async fn serve(
             if prior != state.cut && state.sequence.0.is_multiple_of(16) {
                 bounded("authority.flush", authority.flush()).await?;
             }
-            reader.expire(prior != state.cut && state.failed == Some(tx.lsn));
+            reader.expire(
+                prior != state.cut
+                    && (state.failed == Some(tx.lsn) || (!r3_failed && state.r3_failed())),
+            );
             authority.check()?;
             source.ack(state.cut)?;
+            if prior != state.cut
+                && let Some(socket) = &trace
+            {
+                let message = format!("MS106_COMMIT {}", state.cut.0);
+                if socket
+                    .send(message.as_bytes())
+                    .map_err(|_| "publication trace unavailable")?
+                    != message.len()
+                {
+                    return Err("publication trace incomplete".into());
+                }
+            }
         } else {
             thread::sleep(Duration::from_millis(2))
         }
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+
+    #[test]
+    fn inspection_counts_results_and_preserves_original_shape() -> Outcome<()> {
+        let (plan, schemas) = super::super::w1g_profile()?;
+        let mut engine = Engine {
+            sales: JoinCountEngine::new(&plan, LIMITS).map_err(|_| "plan")?,
+            filtered: Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "plan")?),
+            schemas,
+            counters: counters::Counters::default(),
+        };
+        let mut state = State::new_overlap("a:1".into(), 5);
+        state.apply(
+            &mut engine,
+            &Tx {
+                xid: 0,
+                lsn: SourceEnd(1),
+                bytes: 0,
+                changes: vec![
+                    Change {
+                        old: None,
+                        new: Some(Row::C(1, "North".into())),
+                    },
+                    Change {
+                        old: None,
+                        new: Some(Row::O(1, 1, 100)),
+                    },
+                ],
+            },
+        )?;
+        let mut counts = counters::Counters::default();
+        let result = inspection_result(&state, "orders", Some(5), &mut counts)?;
+        assert_eq!(result["access"]["read_state_rows"], json!(6));
+        assert_eq!(result["access"]["read_copied_rows"], json!(6));
+        assert_eq!(result["r5"]["rows"], json!([["North", "100"]]));
+        let old = inspection_result(&state, "orders", None, &mut counts)?;
+        assert_eq!(
+            old,
+            json!({"sales":state.read("sales"),"orders":state.read("orders"),
+            "source":"a:1","cut":1,"sequence":1})
+        );
+        assert_eq!(counts.json()["read_state_rows"], json!(6));
+        Ok(())
     }
 }

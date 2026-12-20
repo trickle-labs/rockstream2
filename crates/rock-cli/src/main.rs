@@ -262,7 +262,12 @@ fn main() -> ExitCode {
         return match native::run() {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("native: {error}");
+                // A full diagnostic pipe must not strand a failed trace owner.
+                if env::var_os("ROCKSTREAM_NATIVE_TRACE").is_none()
+                    || !error.to_string().starts_with("publication trace")
+                {
+                    eprintln!("native: {error}");
+                }
                 ExitCode::FAILURE
             }
         };
