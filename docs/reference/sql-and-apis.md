@@ -4,9 +4,9 @@
 
 ## Embedded reads
 
-[MS-105](../adr/0023-embedded-preview.md) is Planned for the fixed PostgreSQL W1-G source and explicitly defined groups. Preserve [exact SQL semantics](../design/semantics-and-compiler.md) including signed bags, numeric types, scale and errors. Reject unsupported schemas, plans and commands. Direct writes, write tokens, waits, subscriptions, arbitrary history and online rebuild are outside this subset.
+[MS-105](../adr/0024-object-native-commit.md) is Planned for the fixed PostgreSQL W1-G source and two independent groups, regional sales and coupled order amount projections with a checked narrow cast. Preserve [exact SQL semantics](../design/semantics-and-compiler.md) including signed bags, numeric types, scale and errors. Reject unsupported schemas, plans and commands. Direct writes, write tokens, waits, subscriptions, arbitrary history and online rebuild are outside this subset.
 
-Select one native snapshot for each statement or bounded repeatable read. Return consistent rows, group health, definition version and source cut. Never mix incompatible cuts. Distinguish lag from failed maintenance. An initial build has no readable result. Ordinary reads fail on a known failed group. Only explicit stale consent may expose its protected last result with original identity, cut and failure status. Expiry, cancellation, disconnect or restart ends protection. Abort explicitly on expiry and never silently repin. These rules override the general quarantine and durable pin policies below for this profile alone.
+Select one remotely committed snapshot for each statement or bounded repeatable read. Return consistent rows, group health, definition version and source cut. Never mix incompatible cuts. Distinguish lag from failed maintenance. An initial build has no readable result. Ordinary reads fail on a known failed group. Only explicit stale consent may expose its protected last result with original identity, cut and failure status. Expiry, cancellation, disconnect or restart ends protection. Abort explicitly on expiry and never silently repin. These rules override the general quarantine and durable pin policies below for this profile alone.
 
 ## 1. A deliberately explicit compatibility surface
 

@@ -2,7 +2,7 @@
 
 **Status:** Proposed architecture, updated 2026-12-11. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
 
-**Development scope.** [MS-105](docs/planning/implementation-plan.md#ms-105--continuous-local-postgresql-view) ([ADR 0023](docs/adr/0023-embedded-preview.md)) described a local-only W1-G candidate; [#683 is held](https://github.com/trickle-labs/rockstream2/issues/683) pending [#686](https://github.com/trickle-labs/rockstream2/issues/686). Its intact-local-storage guarantees, SQLite transaction semantics and evidence are not object-native durability or current implementation authority. Retain the scoped specifications and evidence for reassessment; do not promote this candidate as the product direction.
+**Development scope.** [MS-105](docs/planning/implementation-plan.md#ms-105--continuous-object-native-postgresql-view) selects [one object-native commit](docs/adr/0024-object-native-commit.md) for the opt-in two-group PostgreSQL developer path. Recovery requires no surviving worker state. Existing v11, production qualification, delivery, history and lifecycle obligations retain their scope.
 
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
