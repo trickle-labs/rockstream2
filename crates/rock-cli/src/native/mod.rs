@@ -139,6 +139,69 @@ impl Pin {
     }
 }
 
+fn measured_read(
+    reader: &mut Pin,
+    state: &State,
+    cmd: &str,
+    counters: &mut counters::Counters,
+) -> Outcome<Value> {
+    reader.expire(false);
+    let held = matches!(reader, Pin::Held(..));
+    let value = reader.read(state, cmd);
+    let rows = |v: &Value| v.get("rows").and_then(Value::as_array).map_or(0, Vec::len);
+    let visits = if cmd == "begin" && !held {
+        match reader {
+            Pin::Held(_, values) => values.iter().try_fold(0usize, |n, v| {
+                n.checked_add(rows(v)).ok_or("counter overflow")
+            })?,
+            _ => 0,
+        }
+    } else if !held {
+        rows(&value)
+    } else {
+        0
+    };
+    let copied = if cmd == "begin" && !held {
+        visits
+    } else {
+        rows(&value)
+    };
+    counters.read(visits, copied)?;
+    Ok(value)
+}
+
+fn inspection_result(
+    state: &State,
+    command: &str,
+    overlap: Option<u8>,
+    counters: &mut counters::Counters,
+) -> Outcome<Value> {
+    if let Some(mode) = overlap {
+        let mut pin = Pin::None;
+        let sales = measured_read(&mut pin, state, "sales", counters)?;
+        let orders = measured_read(&mut pin, state, command, counters)?;
+        let mut result = json!({"sales":sales,"orders":orders,"source":state.source,
+            "cut":state.cut,"sequence":state.sequence});
+        for (index, name) in [(2, "r2"), (3, "r3"), (4, "r4"), (5, "r5")] {
+            if index <= mode {
+                let read_command = if name == "r3" && command == "orders stale" {
+                    "r3 stale"
+                } else {
+                    name
+                };
+                result[name] = measured_read(&mut pin, state, read_command, counters)?;
+            }
+        }
+        result["access"] = counters.json();
+        Ok(result)
+    } else {
+        Ok(
+            json!({"sales":state.read("sales"),"orders":state.read(command),
+            "source":state.source,"cut":state.cut,"sequence":state.sequence}),
+        )
+    }
+}
+
 pub(super) fn run() -> Outcome<()> {
     let overlap = match env::var("ROCKSTREAM_NATIVE_RESULTS") {
         Err(env::VarError::NotPresent) => None,
@@ -272,20 +335,7 @@ async fn start(
     })
     .await?;
     if let Some(command) = inspection {
-        let mut result = json!({"sales":state.read("sales"),
-            "orders":state.read(command),"source":state.source,
-            "cut":state.cut,"sequence":state.sequence});
-        if let Some(mode) = overlap {
-            for (index, name) in [(2, "r2"), (3, "r3"), (4, "r4"), (5, "r5")] {
-                if index <= mode {
-                    result[name] = state.read(if name == "r3" && command == "orders stale" {
-                        "r3 stale"
-                    } else {
-                        name
-                    });
-                }
-            }
-        }
+        let result = inspection_result(&state, command, overlap, &mut engine.counters)?;
         writeln!(io::stdout(), "{result}")?;
     }
     Ok(())
@@ -347,7 +397,12 @@ async fn serve(
                 reply["access"] = engine.counters.json();
                 outbox.try_send(reply)?;
             }
-            Ok(cmd) => outbox.try_send(reader.read(state, &cmd))?,
+            Ok(cmd) => outbox.try_send(measured_read(
+                &mut reader,
+                state,
+                &cmd,
+                &mut engine.counters,
+            )?)?,
             Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(mpsc::TryRecvError::Empty) => {}
         }
@@ -391,5 +446,53 @@ async fn serve(
         } else {
             thread::sleep(Duration::from_millis(2))
         }
+    }
+}
+
+#[cfg(test)]
+mod inspection_tests {
+    use super::*;
+
+    #[test]
+    fn inspection_counts_results_and_preserves_original_shape() -> Outcome<()> {
+        let (plan, schemas) = super::super::w1g_profile()?;
+        let mut engine = Engine {
+            sales: JoinCountEngine::new(&plan, LIMITS).map_err(|_| "plan")?,
+            filtered: Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "plan")?),
+            schemas,
+            counters: counters::Counters::default(),
+        };
+        let mut state = State::new_overlap("a:1".into(), 5);
+        state.apply(
+            &mut engine,
+            &Tx {
+                xid: 0,
+                lsn: SourceEnd(1),
+                bytes: 0,
+                changes: vec![
+                    Change {
+                        old: None,
+                        new: Some(Row::C(1, "North".into())),
+                    },
+                    Change {
+                        old: None,
+                        new: Some(Row::O(1, 1, 100)),
+                    },
+                ],
+            },
+        )?;
+        let mut counts = counters::Counters::default();
+        let result = inspection_result(&state, "orders", Some(5), &mut counts)?;
+        assert_eq!(result["access"]["read_state_rows"], json!(6));
+        assert_eq!(result["access"]["read_copied_rows"], json!(6));
+        assert_eq!(result["r5"]["rows"], json!([["North", "100"]]));
+        let old = inspection_result(&state, "orders", None, &mut counts)?;
+        assert_eq!(
+            old,
+            json!({"sales":state.read("sales"),"orders":state.read("orders"),
+            "source":"a:1","cut":1,"sequence":1})
+        );
+        assert_eq!(counts.json()["read_state_rows"], json!(6));
+        Ok(())
     }
 }

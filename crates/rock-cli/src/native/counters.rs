@@ -43,9 +43,45 @@ pub(super) struct Counters {
     filtered: Access,
     source_map_accesses: usize,
     result_map_accesses: [usize; 7],
+    read_state_rows: usize,
+    read_copied_rows: usize,
+    recovery_source_rows: usize,
+    recovery_result_rows: usize,
+    head_serialized_bytes: usize,
 }
 
 impl Counters {
+    pub fn read(&mut self, state_rows: usize, copied_rows: usize) -> Result<(), &'static str> {
+        self.read_state_rows = self
+            .read_state_rows
+            .checked_add(state_rows)
+            .ok_or("counter overflow")?;
+        self.read_copied_rows = self
+            .read_copied_rows
+            .checked_add(copied_rows)
+            .ok_or("counter overflow")?;
+        Ok(())
+    }
+
+    pub fn recovery(&mut self, source_rows: usize, result_rows: usize) -> Result<(), &'static str> {
+        self.recovery_source_rows = self
+            .recovery_source_rows
+            .checked_add(source_rows)
+            .ok_or("counter overflow")?;
+        self.recovery_result_rows = self
+            .recovery_result_rows
+            .checked_add(result_rows)
+            .ok_or("counter overflow")?;
+        Ok(())
+    }
+
+    pub fn head_bytes(&mut self, bytes: usize) -> Result<(), &'static str> {
+        self.head_serialized_bytes = self
+            .head_serialized_bytes
+            .checked_add(bytes)
+            .ok_or("counter overflow")?;
+        Ok(())
+    }
     // Call start and finish on the same thread around a single synchronous engine apply.
     pub fn start() {
         #[cfg(rockstream_w1_ladder)]
@@ -90,6 +126,11 @@ impl Counters {
             "unfiltered": if cfg!(rockstream_w1_ladder) { self.unfiltered.json() } else { Value::Null },
             "filtered": if cfg!(rockstream_w1_ladder) { self.filtered.json() } else { Value::Null },
             "source_map_accesses": self.source_map_accesses,
+            "read_state_rows": self.read_state_rows,
+            "read_copied_rows": self.read_copied_rows,
+            "recovery_source_rows": self.recovery_source_rows,
+            "recovery_result_rows": self.recovery_result_rows,
+            "head_serialized_bytes": self.head_serialized_bytes,
             "result_map_accesses": {
                 "sales": self.result_map_accesses[0], "r2": self.result_map_accesses[1],
                 "r3": self.result_map_accesses[2], "r4": self.result_map_accesses[3],
@@ -109,9 +150,18 @@ mod tests {
         let mut counts = Counters::default();
         counts.source(3).unwrap();
         counts.result(0, 5).unwrap();
+        counts.read(7, 9).unwrap();
+        counts.recovery(11, 13).unwrap();
+        counts.head_bytes(17).unwrap();
         assert_eq!(counts.json()["source_map_accesses"], 3);
         assert_eq!(counts.json()["result_map_accesses"]["sales"], 5);
+        assert_eq!(counts.json()["read_state_rows"], 7);
+        assert_eq!(counts.json()["read_copied_rows"], 9);
+        assert_eq!(counts.json()["recovery_source_rows"], 11);
+        assert_eq!(counts.json()["recovery_result_rows"], 13);
+        assert_eq!(counts.json()["head_serialized_bytes"], 17);
         assert!(counts.source(usize::MAX).is_err());
+        assert!(counts.read(usize::MAX, 0).is_err());
         if !cfg!(rockstream_w1_ladder) {
             assert!(counts.json()["unfiltered"].is_null());
         }

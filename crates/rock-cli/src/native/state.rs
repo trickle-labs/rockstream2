@@ -13,6 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const MAX_ROWS: usize = 256;
 const CATALOG: &str = "ms105-1/w1g-1/sales-1/orders-1:amount,cast(amount as numeric(4,2))";
+const OVERLAP_CATALOG: &str =
+    "ms106-1/w1g-1/count-1/cast-sum-1/positive-count-1/positive-sum-1/orders-1";
+const OVERLAP_SQL: &str = concat!(
+    "SELECT c.region, COUNT(*), SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region;",
+    "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region;",
+    "SELECT c.region, CAST(SUM(o.amount) AS numeric(4,2)) FROM customers c JOIN orders o ON c.customer_id=o.customer_id GROUP BY c.region;",
+    "SELECT c.region, COUNT(*) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region;",
+    "SELECT c.region, SUM(o.amount) FROM customers c JOIN orders o ON c.customer_id=o.customer_id WHERE o.amount > 0 GROUP BY c.region;"
+);
 const MAX_HEAD: usize = 32 * 1024;
 const MAX_OVERLAP_HEAD: usize = 512 * 1024;
 const MAX_RECORD: usize = 1024;
@@ -256,7 +265,12 @@ impl State {
         self.receipt = (tx.lsn, tx.xid, tx.changes.clone());
         self.validate_boundary()?;
         if parent.0 == 0 {
-            let catalog = to_vec(&(CATALOG, crate::VIEW_SQL, &self.source))?;
+            let (catalog, sql) = if self.overlap.is_some() {
+                (OVERLAP_CATALOG, OVERLAP_SQL)
+            } else {
+                (CATALOG, crate::VIEW_SQL)
+            };
+            let catalog = to_vec(&(catalog, sql, &self.source))?;
             if catalog.len() > MAX_RECORD {
                 return Err("catalog capacity".into());
             }
@@ -326,6 +340,7 @@ impl State {
             engine.counters.result(6, visited)?;
         }
         let head = to_vec(&(&*self, self.counts()))?;
+        engine.counters.head_bytes(head.len())?;
         let head_limit = if self.overlap.is_some() {
             MAX_OVERLAP_HEAD
         } else {
@@ -373,9 +388,6 @@ impl State {
                     changes.push((region, value, *weight));
                 }
                 if overflow {
-                    if o.r3_cut.0 == 0 {
-                        return Err("invalid initial r3".into());
-                    }
                     o.r3_failed = Some(tx.lsn);
                 } else {
                     for sign in [-1, 1] {
@@ -396,6 +408,12 @@ impl State {
                 }
             }
             let filtered = engine.advance_filtered(&tx.changes)?;
+            if filtered
+                .iter()
+                .any(|(_, weight)| !matches!(*weight, -1 | 1))
+            {
+                return Err("invalid filtered delta support".into());
+            }
             for sign in [-1, 1] {
                 for (row, weight) in filtered.iter().filter(|(_, weight)| *weight == sign) {
                     engine.counters.result(3, 1)?;
@@ -467,6 +485,9 @@ impl State {
                 "r3" if o.mode == 5 && o.r3_failed.is_some() => {
                     return json!({"error":"quarantined"});
                 }
+                "r3 stale" if o.mode == 5 && o.r3_cut.0 == 0 => {
+                    return json!({"error":"no prior result","failed":o.r3_failed,"error_code":"22003"});
+                }
                 "r3" | "r3 stale" if o.mode == 5 => {
                     return json!({
                         "cut":o.r3_cut,"definition":1,"failed":o.r3_failed,
@@ -504,6 +525,15 @@ impl State {
             return Err("invalid head".into());
         }
         let (mut state, counts): (Self, [usize; 3]) = from_slice(&head.value)?;
+        if let Some(o) = &state.overlap {
+            let result_rows =
+                o.r2.len()
+                    .checked_add(o.r3.len())
+                    .and_then(|n| n.checked_add(o.r4.len()))
+                    .and_then(|n| n.checked_add(o.r5.len()))
+                    .ok_or("counter overflow")?;
+            engine.counters.recovery(0, result_rows)?;
+        }
         if state.overlap.is_none() && head.value.len() > MAX_HEAD {
             return Err("invalid head capacity".into());
         }
@@ -524,12 +554,18 @@ impl State {
             match k {
                 b"catalog" => {
                     let (catalog, sql, source): (String, String, String) = from_slice(v)?;
-                    if catalog != CATALOG || sql != crate::VIEW_SQL {
+                    let expected = if state.overlap.is_some() {
+                        (OVERLAP_CATALOG, OVERLAP_SQL)
+                    } else {
+                        (CATALOG, crate::VIEW_SQL)
+                    };
+                    if (catalog.as_str(), sql.as_str()) != expected {
                         return Err("incompatible catalog".into());
                     }
                     state.source = source;
                 }
                 [b'C' | b'O', ..] if state.images.len() < counts[0] => {
+                    engine.counters.recovery(1, 0)?;
                     let row: Row = from_slice(v)?;
                     if k != row.key() {
                         return Err("image identity".into());
@@ -537,11 +573,13 @@ impl State {
                     state.images.insert(row.key(), row);
                 }
                 [b'S', region @ ..] if region.len() <= 32 && state.sales.len() < counts[1] => {
+                    engine.counters.recovery(0, 1)?;
                     state
                         .sales
                         .insert(std::str::from_utf8(region)?.into(), from_slice(v)?);
                 }
                 [b'P', id @ ..] if state.paired.len() < counts[2] => {
+                    engine.counters.recovery(0, 1)?;
                     state
                         .paired
                         .insert(i64::from_be_bytes(id.try_into()?), from_slice(v)?);
@@ -567,15 +605,22 @@ impl State {
 
     fn verify(&self, engine: &mut Engine<'_>) -> Outcome<()> {
         // Check the receipt against the final image, including repeated updates.
+        engine.counters.recovery(self.images.len(), 0)?;
         let mut prior = self.images.clone();
         for change in self.receipt.2.iter().rev() {
             if let Some(row) = &change.new
-                && prior.remove(&row.key()).as_ref() != Some(row)
+                && {
+                    engine.counters.recovery(1, 0)?;
+                    prior.remove(&row.key()).as_ref() != Some(row)
+                }
             {
                 return Err("receipt postimage".into());
             }
             if let Some(row) = &change.old
-                && prior.insert(row.key(), row.clone()).is_some()
+                && {
+                    engine.counters.recovery(1, 0)?;
+                    prior.insert(row.key(), row.clone()).is_some()
+                }
             {
                 return Err("receipt preimage".into());
             }
@@ -587,6 +632,7 @@ impl State {
         // one match and one group so the full live ceiling can reopen.
         let mut orders = 0;
         for row in self.images.values() {
+            engine.counters.recovery(1, 0)?;
             let change = Change {
                 old: None,
                 new: Some(row.clone()),
@@ -597,6 +643,9 @@ impl State {
             }
             if let Row::O(id, _, n) = row {
                 orders += 1;
+                if self.failed.is_none() {
+                    engine.counters.recovery(0, 1)?;
+                }
                 if self.failed.is_none() && self.paired.get(id) != Some(&(*n, *n)) {
                     return Err("inconsistent order projection".into());
                 }
@@ -622,12 +671,22 @@ impl State {
             return Err("sales count".into());
         }
         for (row, w) in actual {
+            engine.counters.recovery(0, 1)?;
             let (region, n, cents) = sale(&row)?;
             if w != 1 || self.sales.get(&region) != Some(&(n, cents)) {
                 return Err("inconsistent sales cut".into());
             }
         }
         if let Some(o) = &self.overlap {
+            let compared = self
+                .sales
+                .len()
+                .checked_mul(
+                    usize::from(o.mode >= 2) + usize::from(o.mode == 5 && o.r3_failed.is_none()),
+                )
+                .and_then(|n| n.checked_add(o.r3.len()))
+                .ok_or("counter overflow")?;
+            engine.counters.recovery(0, compared)?;
             if !matches!(o.mode, 1 | 2 | 5) {
                 return Err("invalid result mode".into());
             }
@@ -652,7 +711,16 @@ impl State {
                                     .map(|(r, (_, n))| (r.clone(), n.clone()))
                                     .collect()
                     }
-                    Some(failed) => o.r3_cut.0 > 0 && o.r3_cut < failed && failed <= self.cut,
+                    Some(failed) if o.r3_cut.0 == 0 => {
+                        o.r3.is_empty()
+                            && self
+                                .source
+                                .rsplit_once(':')
+                                .and_then(|(_, s)| s.parse::<u64>().ok())
+                                == Some(failed.0)
+                            && failed <= self.cut
+                    }
+                    Some(failed) => o.r3_cut < failed && failed <= self.cut,
                 };
                 if !valid
                     || o.r3.values().any(|n| {
@@ -671,6 +739,7 @@ impl State {
                 let mut r4 = BTreeMap::new();
                 let mut r5 = BTreeMap::new();
                 for (row, w) in rows {
+                    engine.counters.recovery(0, 2)?;
                     let (region, count, cents) = sale(&row)?;
                     if w != 1
                         || r4.insert(region.clone(), count).is_some()
@@ -829,6 +898,54 @@ mod tests {
         cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
         let restored = State::restore_overlap(&db, &mut cold, 5).await?;
         assert_eq!(restored.read("r5")["rows"].as_array().unwrap().len(), 128);
+        db.close().await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn overlap_initial_failure_keeps_healthy_results_and_rejects_wrong_definition()
+    -> Outcome<()> {
+        let db = Db::open("overlap-initial", Arc::new(InMemory::new())).await?;
+        let (plan, schemas) = w1g_profile()?;
+        let mut engine = fresh(&plan, &schemas);
+        engine.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
+        let mut state = State::new_overlap("a:1".into(), 5);
+        let seed = transaction(
+            1,
+            vec![
+                insert(Row::C(1, "North".into())),
+                insert(Row::O(1, 1, 6000)),
+                insert(Row::O(2, 1, 6000)),
+            ],
+        );
+        db.write(state.apply(&mut engine, &seed)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(state.read("sales")["rows"], json!([["North", 2, "12000"]]));
+        assert_eq!(state.read("r3"), json!({"error":"quarantined"}));
+        assert_eq!(state.read("r3 stale")["error"], "no prior result");
+        let mut cold = fresh(&plan, &schemas);
+        cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
+        let mut restored = State::restore_overlap(&db, &mut cold, 5).await?;
+        let next = transaction(2, vec![update(Row::O(1, 1, 6000), Row::O(1, 1, 1000))]);
+        db.write(restored.apply(&mut cold, &next)?)
+            .await?
+            .await_durable()
+            .await?;
+        assert_eq!(
+            restored.read("sales")["rows"],
+            json!([["North", 2, "7000"]])
+        );
+        assert_eq!(restored.read("r3 stale")["error"], "no prior result");
+        db.put(
+            b"catalog",
+            to_vec(&(OVERLAP_CATALOG, "wrong definition", "a:1"))?,
+        )
+        .await?;
+        let mut cold = fresh(&plan, &schemas);
+        cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
+        assert!(State::restore_overlap(&db, &mut cold, 5).await.is_err());
         db.close().await?;
         Ok(())
     }
