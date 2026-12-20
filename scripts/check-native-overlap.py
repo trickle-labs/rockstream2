@@ -261,18 +261,35 @@ def publication_trace(run, receiver):
     print("trace after durable commit and no duplicate on redelivery passed", cut, new, next_cut)
 
 
+def inspect_trace_cut(run, cut, sequence):
+    expected = [bench.expected(run.sql, i) for i in range(5)]
+    with run.worker("inspect") as child:
+        result = json.loads(inspection_line(child.stdout))
+        base.equal(child.wait(timeout=20), 0)
+    run.drain()
+    base.equal((result["cut"], result["source"], result["sequence"]),
+               (cut, run.source, sequence))
+    for i, name in enumerate(("sales", "r2", "r3", "r4", "r5")):
+        base.equal(result[name]["cut"], cut)
+        base.equal(result[name]["rows"], expected[i])
+    base.equal(result["orders"], base.oracle(run.sql, cut)[1])
+
+
 def unavailable_trace(run, receiver):
     confirmed = base.confirmed(run.sql)
     last = confirmed
     with base.full_pipe() as diagnostics, run.worker("resume", diagnostics=diagnostics) as child:
         base.equal(json.loads(base.line(child.stdout)), {"ready": confirmed})
+        print("stats", file=child.stdin, flush=True)
+        initial_sequence = json.loads(base.line(child.stdout))["sequence"]
         for n in range(512):
             last = base.commit(run.sql, f"UPDATE orders SET amount={10 + n % 2} WHERE order_id=101;")
             deadline = time.monotonic() + 5
-            while child.poll() is None and base.confirmed(run.sql) == confirmed:
+            while child.poll() is None and base.confirmed(run.sql) < last:
                 if time.monotonic() > deadline:
                     raise TimeoutError("trace backpressure did not resolve")
                 time.sleep(.01)
+            time.sleep(.05)
             if child.poll() is not None:
                 break
             confirmed = base.confirmed(run.sql)
@@ -281,6 +298,10 @@ def unavailable_trace(run, receiver):
         if child.wait(timeout=5) != 1:
             raise AssertionError(f"full trace receiver did not refuse: {child.returncode}")
     run.drain()
+    base.equal(base.confirmed(run.sql), last)
+    last_sequence = initial_sequence + n + 1
+    inspect_trace_cut(run, last, last_sequence)
+    run.cuts.append(last)
     receiver.close()
     run.trace = str(run.root / "missing-trace.sock")
     before = base.confirmed(run.sql)
@@ -295,7 +316,30 @@ def unavailable_trace(run, receiver):
         ask()
         base.drain(run.sql, last)
         verify(run, ask, last)
-    print("full and missing trace receivers refused; recovery passed")
+        next_cut = run.change("UPDATE orders SET amount=13 WHERE order_id=101;")
+        base.drain(run.sql, next_cut)
+        verify(run, ask, next_cut)
+    with tempfile.TemporaryDirectory(dir="/private/tmp") as name:
+        run.trace = str(Path(name) / "trace.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as disappearing:
+            disappearing.bind(run.trace)
+            with base.full_pipe() as diagnostics, run.worker("resume", diagnostics=diagnostics) as child:
+                base.equal(json.loads(base.line(child.stdout)), {"ready": next_cut})
+                disappearing.close()
+                lost_cut = run.change("UPDATE orders SET amount=14 WHERE order_id=101;")
+                if child.wait(timeout=10) != 1:
+                    raise AssertionError(f"disappeared receiver did not stop worker: {child.returncode}")
+            run.drain()
+    base.equal(base.confirmed(run.sql), lost_cut)
+    run.trace = None
+    inspect_trace_cut(run, lost_cut, last_sequence + 2)
+    with run.process() as (ask, _):
+        base.equal(ask(), {"ready": lost_cut})
+        verify(run, ask, lost_cut)
+        final_cut = run.change("UPDATE orders SET amount=15 WHERE order_id=101;")
+        base.drain(run.sql, final_cut)
+        verify(run, ask, final_cut)
+    print("full, missing and disappeared trace receivers refused; exact recovery passed")
 
 
 def main():
