@@ -520,14 +520,18 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "sampled_snapshot_cuts": len(seen),
                                 "access": access_delta(before["access"], after["access"]),
                                 "operations": delta(prior["operations"], steady["operations"]),
+                                "worker_proxy_http": delta(prior["wire_operations"], steady["wire_operations"]),
                                 "operations_by_class": class_delta(prior["operations_by_class"],
                                                                    steady["operations_by_class"]),
                                 "admin_operations": delta(steady["operations"], collected["operations"]),
+                                "admin_worker_proxy_http": delta(steady["wire_operations"], collected["wire_operations"]),
                                 "admin_operations_by_class": class_delta(steady["operations_by_class"],
                                                                          collected["operations_by_class"]),
                                 "phase_boundary_inflight": [prior["operations_inflight"],
                                                             steady["operations_inflight"],
                                                             collected["operations_inflight"]],
+                                "http_phase_boundary_inflight": [prior["wire_inflight"], steady["wire_inflight"],
+                                                                  collected["wire_inflight"]],
                                 "settled": settled, "peak_queued": after.get("peak_queued")})
                 start = cut
             for field, allowance in (("objects", 8), ("bytes", 65536)):
@@ -557,6 +561,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         cold_after = bucket.stats()
         if cold_after["transport_failures"]:
             raise AssertionError(f"incomplete proxy transfer: {cold_after['transport_failures']}")
+        if any(value["incomplete"] for value in cold_after["wire_operations"].values()):
+            raise AssertionError(f"incomplete worker-proxy HTTP: {cold_after['wire_operations']}")
         capture_result = None
         if capture:
             capture_result = capture.result()
@@ -586,14 +592,20 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "final_window_steady_operations": delta(prior["operations"], steady["operations"]),
             "final_window_admin_operations": delta(steady["operations"], collected["operations"]),
             "cold_recovery_operations": delta(cold_before["operations"], cold_recovered["operations"]),
+            "cold_recovery_worker_proxy_http": delta(cold_before["wire_operations"], cold_recovered["wire_operations"]),
             "cold_recovery_operations_by_class": class_delta(cold_before["operations_by_class"],
                                                               cold_recovered["operations_by_class"]),
             "cold_check_and_update_operations": delta(cold_recovered["operations"], cold_after["operations"]),
+            "cold_check_and_update_worker_proxy_http": delta(cold_recovered["wire_operations"],
+                                                               cold_after["wire_operations"]),
             "cold_check_and_update_operations_by_class": class_delta(cold_recovered["operations_by_class"],
                                                                       cold_after["operations_by_class"]),
             "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
                                         collected["operations_inflight"], cold_before["operations_inflight"],
                                         cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
+            "http_phase_boundary_inflight": [prior["wire_inflight"], steady["wire_inflight"],
+                                             collected["wire_inflight"], cold_before["wire_inflight"],
+                                             cold_recovered["wire_inflight"], cold_after["wire_inflight"]],
             "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"],
             "first_cold_update": cold_update, "settled_state": settled,
             "compactions_capture": capture_result,
@@ -652,13 +664,17 @@ if __name__ == "__main__":
                        "includes one stats request. Counters cover complete "
                        "proxy requests and upstream response bodies, including responses whose "
                        "client may have disconnected. No HTTP header or physical TCP bytes. "
+                       "Separately worker_proxy_http counts plaintext HTTP request/response bytes "
+                       "including headers between worker and proxy, not physical TCP or proxy-to-Silo. "
+                       "Requests in flight can cross boundaries; incomplete transfers fail the arm. "
                        "Completed operations are charged to their completion phase; concurrent "
                        "operations may cross phase boundaries. Partial uploads are excluded. "
                        "Object classes reflect paths, not causal task identity; lists and mixed "
                        "deletes remain shared or unclassified. "
-                       "Object-store retries are configured to zero at client and SlateDB layers. "
-                       "One initial LIST 503 negative control observed no retry; other calls "
-                       "and maintenance reschedules are not independently classified. CPU and RSS cover the "
+                       "The configured object-store client and SlateDB worker per-call retries are zero. "
+                       "Recovery Admin uses its own default retry policy under an outer deadline; "
+                       "attempts and independent maintenance reschedules are not generally attributable. "
+                       "A prior initial LIST 503 negative control observed no retry on that path. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:
         for repetition in range(3):
