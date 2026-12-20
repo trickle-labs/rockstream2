@@ -1,6 +1,6 @@
 # 0023 · Embedded SQLite for continuous local development
 
-**Selected development direction, 20 December 2026.** The [maintainer handoff](https://github.com/trickle-labs/rockstream2/issues/662) authorizes isolated implementation under [#683](https://github.com/trickle-labs/rockstream2/issues/683). The [MS-105 contract and roadmap](../planning/implementation-plan.md#ms-105--continuous-local-postgresql-view) require maintainer acceptance before integration of conflicting runtime work. Capability status remains Planned.
+**Selected development direction, 20 December 2026.** The [maintainer handoff](https://github.com/trickle-labs/rockstream2/issues/662) authorizes isolated implementation under [#683](https://github.com/trickle-labs/rockstream2/issues/683). The maintainer accepted the [MS-105 contract and roadmap](../planning/implementation-plan.md#ms-105--continuous-local-postgresql-view) at 633a4969 after independent review by rockstream_verifier (contract_review) in [PR #684](https://github.com/trickle-labs/rockstream2/pull/684), integrated as [3b793c21](https://github.com/trickle-labs/rockstream2/commit/3b793c217fc75a6808cf309c927c4691a475d715). See the [implementation and limits](../quickstart-embedded.md).
 
 ## Decision
 
