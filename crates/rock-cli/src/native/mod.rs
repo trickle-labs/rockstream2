@@ -1,0 +1,335 @@
+//! MS-105. Only this loop may select reads, advance state or reply to PostgreSQL.
+//! Reuses the bounded CLI and CDC transitions of #685 at f436254e.
+mod cdc;
+mod db;
+mod state;
+
+use cdc::Source;
+use db::Authority;
+use rock_engine::{JoinCountEngine, Limits};
+use serde_json::{Value, json};
+use state::{Engine, State};
+use std::{
+    env,
+    error::Error,
+    io::{self, BufRead, Read, Write},
+    net::TcpListener,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+type Result<T> = std::result::Result<T, String>;
+type Outcome<T> = std::result::Result<T, Box<dyn Error>>;
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum Row {
+    C(i64, String),
+    O(i64, i64, i64),
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct Change {
+    old: Option<Row>,
+    new: Option<Row>,
+}
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+struct SourceEnd(u64);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Tx {
+    xid: u32,
+    lsn: SourceEnd,
+    bytes: usize,
+    changes: Vec<Change>,
+}
+
+const LIMITS: Limits = Limits {
+    input_rows: state::MAX_ROWS,
+    state_rows: 2048,
+    output_rows: 1024,
+    bytes: 32 * 1024 * 1024,
+    work: 100_000_000,
+};
+
+#[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+fn hit(site: &str) -> Result<()> {
+    if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok(site) {
+        eprintln!("HIT {site}");
+        thread::sleep(Duration::from_secs(20));
+        return Err("test gate timed out".into());
+    }
+    Ok(())
+}
+
+fn command(input: &mut impl BufRead) -> Result<String> {
+    let mut line = String::new();
+    input.take(64).read_line(&mut line).map_err(|_| "input")?;
+    if !line.ends_with('\n') {
+        return Err("input closed or command too long".into());
+    }
+    Ok(line.trim().to_owned())
+}
+
+enum Pin {
+    None,
+    Held(Instant, Value, Value),
+    Expired,
+}
+
+impl Pin {
+    fn expire(&mut self, force: bool) {
+        if matches!(self, Pin::Held(start, ..) if force || start.elapsed() >= Duration::from_secs(2))
+        {
+            *self = Self::Expired;
+        }
+    }
+
+    fn read(&mut self, state: &State, cmd: &str) -> Value {
+        self.expire(false);
+        if cmd == "end" {
+            let expired = matches!(self, Self::Expired);
+            *self = Self::None;
+            return if expired {
+                json!({"error":"expired"})
+            } else {
+                json!({"ok":true})
+            };
+        }
+        match self {
+            Self::Expired => json!({"error":"expired"}),
+            Self::None if cmd == "begin" => {
+                // Copy at most the two bounded group results. No native
+                // iterator or object reference lives across collection.
+                *self = Self::Held(
+                    Instant::now(),
+                    state.read("sales"),
+                    state.read("orders stale"),
+                );
+                json!({"ok":true})
+            }
+            Self::None => state.read(cmd),
+            Self::Held(_, sales, orders) => match cmd {
+                "sales" => sales.clone(),
+                "orders" if state.failed.is_some() => json!({"error":"quarantined"}),
+                "orders" | "orders stale" => orders.clone(),
+                "begin" => json!({"error":"already pinned"}),
+                _ => json!({"error":"unsupported command"}),
+            },
+        }
+    }
+}
+
+pub(super) fn run() -> Outcome<()> {
+    let mut args = env::args_os().skip(2);
+    let mode = args.next().ok_or("expected init, resume or inspect")?;
+    let port = args
+        .next()
+        .and_then(|v| v.to_str()?.parse::<u16>().ok())
+        .filter(|p| *p > 0)
+        .ok_or("expected Silo port")?;
+    let name = args.next().ok_or("expected private bucket")?;
+    let bucket = name.to_str().ok_or("invalid bucket")?;
+    let inspection = match mode.to_str() {
+        Some("inspect") => Some("orders"),
+        Some("inspect-stale") => Some("orders stale"),
+        _ => None,
+    };
+    if !(3..=63).contains(&bucket.len())
+        || bucket.starts_with('-')
+        || bucket.ends_with('-')
+        || !bucket
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        || args.next().is_some()
+        || (mode != "init" && mode != "resume" && inspection.is_none())
+    {
+        return Err("expected native init|resume|inspect|inspect-stale PORT BUCKET".into());
+    }
+    if env::var("ROCKSTREAM_NATIVE_EXCLUSIVE").as_deref() != Ok("confirmed") {
+        return Err("exclusion required".into());
+    }
+    // One controlled network namespace, even across unrelated HOME directories.
+    // The supervisor separately excludes prior sessions, I/O and relaunch.
+    let _owner = TcpListener::bind(("127.0.0.1", 45483)).map_err(|_| "owner busy")?;
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .max_blocking_threads(2)
+        .enable_all()
+        .build()?
+        .block_on(start(port, bucket, mode == "init", inspection))
+}
+
+async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -> Outcome<T> {
+    // Any timeout is terminal. Never infer that a canceled PUT failed.
+    tokio::time::timeout(Duration::from_secs(12), op)
+        .await
+        .map_err(|_| format!("{stage} deadline"))?
+}
+
+async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -> Outcome<()> {
+    let started = Instant::now();
+    let (plan, schemas) = super::w1g_profile()?;
+    let mut engine = Engine {
+        sales: JoinCountEngine::new(&plan, LIMITS).map_err(|_| "W1-G plan")?,
+        schemas,
+    };
+    let authority = bounded("Authority::open", Authority::open(port, bucket, fresh)).await?;
+    let (mut state, source, seed) = if fresh {
+        let (source, tx, id) = Source::bootstrap(|| {
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("snapshot") {
+                eprintln!("HIT snapshot");
+                if command(&mut io::stdin().lock())? != "continue" {
+                    return Err("snapshot gate".into());
+                }
+            }
+            Ok(())
+        })?;
+
+        let mut state = State::new(id);
+        let batch = state.apply(&mut engine, &tx)?;
+        (state, Some(source), batch)
+    } else {
+        let state = bounded("State::restore", State::restore(&authority.db, &mut engine)).await?;
+        (state, None, slatedb::WriteBatch::new())
+    };
+    // Advance the native replay watermark even on idle replacement. The
+    // owner record never changes the source sequence, cut or receipt.
+    bounded("authority.commit", authority.commit(seed, true)).await?;
+    bounded("authority.flush", authority.flush()).await?;
+    bounded("authority.collect", authority.collect()).await?;
+    if started.elapsed() >= Duration::from_secs(20) {
+        return Err("activation deadline".into());
+    }
+    if inspection.is_none() {
+        let source = match source {
+            Some(seed) => seed,
+            None => Source::resume(&state.source, state.cut)?,
+        };
+        serve(&authority, source, &mut engine, &mut state).await?;
+    }
+    // A blocked inspection pipe must not leave unmonitored background maintenance.
+    bounded("close", async {
+        authority.db.close().await?;
+        Ok(())
+    })
+    .await?;
+    if let Some(command) = inspection {
+        writeln!(
+            io::stdout(),
+            "{}",
+            json!({"sales":state.read("sales"),
+            "orders":state.read(command),"source":state.source,
+            "cut":state.cut,"sequence":state.sequence})
+        )?;
+    }
+    Ok(())
+}
+
+async fn serve(
+    authority: &Authority,
+    mut source: Source,
+    engine: &mut Engine<'_>,
+    state: &mut State,
+) -> Outcome<()> {
+    let mut reader = Pin::None;
+    let mut lag = source.retention()?;
+    let mut maintenance = None;
+    let mut monitored = Instant::now();
+    source.ack(state.cut)?;
+    let (requests, inbox) = mpsc::sync_channel(1);
+    let (outbox, replies) = mpsc::sync_channel(1);
+    // Slow clients cannot hold the writer or an expired snapshot.
+    thread::spawn(move || {
+        let mut input = io::stdin().lock();
+        let mut output = io::stdout().lock();
+        while let Ok(response) = replies.recv() {
+            if writeln!(output, "{response}")
+                .and_then(|_| output.flush())
+                .is_err()
+            {
+                break;
+            }
+            let Ok(cmd) = command(&mut input) else { break };
+            if requests.send(cmd).is_err() {
+                break;
+            }
+        }
+    });
+    outbox.try_send(json!({"ready":state.cut}))?;
+
+    loop {
+        authority.check()?;
+        if monitored.elapsed() >= Duration::from_secs(1) {
+            lag = source.retention()?;
+            bounded("maintenance", authority.monitor(&mut maintenance)).await?;
+            monitored = Instant::now();
+        }
+        reader.expire(false);
+        match inbox.try_recv() {
+            Ok(cmd) if cmd == "quit" => return Ok(()),
+            Ok(cmd) if matches!(cmd.as_str(), "stats" | "collect" | "maintain") => {
+                if cmd == "maintain" {
+                    bounded("authority.flush", authority.flush()).await?;
+                }
+                if cmd != "stats" {
+                    bounded("authority.collect", authority.collect()).await?;
+                }
+                let mut reply = bounded("authority.stats", authority.stats(state)).await?;
+                reply["queued"] = json!(source.queued());
+                reply["peak_queued"] = json!(source.peak_queued);
+                reply["source_restart_lag"] = json!(lag);
+                outbox.try_send(reply)?;
+            }
+            Ok(cmd) => outbox.try_send(reader.read(state, &cmd))?,
+            Err(mpsc::TryRecvError::Disconnected) => return Ok(()),
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+        if let Some(tx) = source.next(0)? {
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("pending") {
+                eprintln!("HIT pending");
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(20) {
+                    if source.next(50)?.is_some() {
+                        return Err("unexpected test input".into());
+                    }
+                }
+                return Err("pending timeout".into());
+            }
+
+            bounded("authority.admit", authority.admit()).await?;
+            let prior = state.cut;
+            let batch = state.apply(engine, &tx)?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if tx.lsn == prior
+                && batch.is_empty()
+                && env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("redeliver")
+            {
+                eprintln!("HIT duplicate {} {}", prior.0, state.sequence.0);
+            }
+            // No selection or feedback between private evaluation and durable commit.
+            bounded("authority.commit", authority.commit(batch, false)).await?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            hit("after")?;
+            if prior != state.cut && state.sequence.0.is_multiple_of(16) {
+                bounded("authority.flush", authority.flush()).await?;
+            }
+            reader.expire(prior != state.cut && state.failed == Some(tx.lsn));
+            authority.check()?;
+            source.ack(state.cut)?;
+        } else {
+            thread::sleep(Duration::from_millis(2))
+        }
+    }
+}

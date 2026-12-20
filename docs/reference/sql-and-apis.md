@@ -1,10 +1,10 @@
 # Proposed SQL and API contracts
 
-**Status:** design proposal, not runnable product documentation. Every capability in this document is **Planned**. No SQL extension or protocol shown here exists in Rockstream 2 yet. **Date:** 2026-12-11. The semantic authority is [semantics and compilation](../design/semantics-and-compiler.md); the release sequence is the [implementation plan](../planning/implementation-plan.md).
+**Status:** design proposal, not runnable product documentation. The general SQL surface below remains **Planned**. The bounded developer CLI has its own status. **Date:** 2026-12-11. The semantic authority is [semantics and compilation](../design/semantics-and-compiler.md); the release sequence is the [implementation plan](../planning/implementation-plan.md).
 
 ## Embedded reads
 
-[MS-105](../adr/0024-object-native-commit.md) is Planned for the fixed PostgreSQL W1-G source and two independent groups, regional sales and coupled order amount projections with a checked narrow cast. Preserve [exact SQL semantics](../design/semantics-and-compiler.md) including signed bags, numeric types, scale and errors. Reject unsupported schemas, plans and commands. Direct writes, write tokens, waits, subscriptions, arbitrary history and online rebuild are outside this subset.
+[MS-105](../adr/0024-object-native-commit.md) is **Implemented** in the [opt-in developer CLI](native.md) for the fixed PostgreSQL W1-G source and two independent groups, regional sales and coupled order amount projections with a checked narrow cast. Preserve [exact SQL semantics](../design/semantics-and-compiler.md) including signed bags, numeric types, scale and errors. Reject unsupported schemas, plans and commands. Direct writes, write tokens, waits, subscriptions, arbitrary history and online rebuild are outside this subset.
 
 Select one remotely committed snapshot for each statement or bounded repeatable read. Return consistent rows, group health, definition version and source cut. Never mix incompatible cuts. Distinguish lag from failed maintenance. An initial build has no readable result. Ordinary reads fail on a known failed group. Only explicit stale consent may expose its protected last result with original identity, cut and failure status. Expiry, cancellation, disconnect or restart ends protection. Abort explicitly on expiry and never silently repin. These rules override the general quarantine and durable pin policies below for this profile alone.
 

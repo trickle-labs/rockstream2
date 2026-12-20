@@ -29,6 +29,39 @@ cold-cache extraction. The verified cache is under `QUINT_HOME` (defaulting to
 the user cache). Use a clean local endpoint (port 8822) and check the reported
 backend version.
 
+## MS-105 native commit and handoff
+
+[Native Quint](native.qnt) starts at a healthy parent with fixed source and
+catalog, one serialized owner, one outstanding WAL create and one reader.
+Apalache checks safety through 14 transitions, enough for three remote
+selections when uninterrupted. The directed runs also cover longer schedules.
+Cut numbers are relative transaction ordinals. The coupled projections fail at
+2 and must stay at 1 when the offending input reverses at 3.
+
+| Action | Production boundary and observation |
+| --- | --- |
+| queue, submit, upload, remote, confirm | [State::apply](../../crates/rock-cli/src/native/state.rs) builds one batch. [Authority::commit](../../crates/rock-cli/src/native/db.rs) writes, flushes and waits for the exact handle. The complete remote create selects the cut, receipt and group outcomes. Only confirmation allows new reads and feedback. |
+| ack, duplicate | [Source](../../crates/rock-cli/src/native/cdc.rs) replies through the confirmed end even with queued input. An exact boundary retry leaves the sequence unchanged. |
+| stop, absent, reopen, flush, collect | [Process startup](../../crates/rock-cli/src/native/mod.rs) requires confirmed exclusion and the local bind. Outstanding work must settle before epoch acquisition and restore. A durable owner write and memtable flush advance replay even without input. Collection models successful deletion of the newest eligible fence. |
+| begin, expire, compact | The same loop copies both bounded group results at selection. The oldest protected cut includes that copy until release. Frozen results remain part of current state even after old versions disappear. |
+
+[The projector](native.py) extracts feedback at death, confirmed head on
+reopen and feedback after resume from three ITF witnesses. Formal checks
+regenerate [the fixture](native.traces). The separate [process replay](../../scripts/check-native.py)
+maps 0 and 1 to the parent and UPDATE end LSNs for the pending, before and
+after kills, retaining independent PostgreSQL checks. Additional model controls
+require violations for early feedback, speculative reads, a torn batch, erased
+failure, duplicate effect, lost pin, premature fence GC and a delayed create
+succeeding after takeover and fence deletion.
+
+Assume accurate object discovery, atomic conditional creates, contiguous
+delivery, valid identity and receipt checks, complete recovery and genuine
+supervisor exclusion. The model abstracts physical files, failed opens,
+budgets, SQL and wire details. It checks safety within the bound only.
+Progress depends on successful exclusion, storage and source availability,
+capacity and eventual cleanup. The process tests exercise those boundaries
+separately.
+
 ## M2 publication
 
 [ADR 0004](../../docs/adr/0004-arrangement-storage.md) selects a durable

@@ -1,0 +1,17 @@
+{
+  "before": {
+    "feedback": 0,
+    "reopen": 0,
+    "resume": 1
+  },
+  "after": {
+    "feedback": 0,
+    "reopen": 1,
+    "resume": 1
+  },
+  "pending": {
+    "feedback": 0,
+    "reopen": 0,
+    "resume": 1
+  }
+}

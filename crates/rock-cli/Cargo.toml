@@ -26,6 +26,9 @@ rock-meta = { path = "../rock-meta" }
 rock-runtime = { path = "../rock-runtime" }
 rock-server = { path = "../rock-server" }
 rock-sql = { path = "../rock-sql" }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+slatedb = { version = "=0.18.1", default-features = false }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-postgres = "=0.7.19"
 
