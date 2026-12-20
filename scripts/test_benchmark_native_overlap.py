@@ -1,3 +1,4 @@
+import socket
 import unittest
 
 from benchmark_native_overlap import (
@@ -5,11 +6,20 @@ from benchmark_native_overlap import (
     class_delta,
     delta,
     percentile,
+    receive_datagram,
     require_event_cuts,
 )
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_datagram_timeout_does_not_end_reader(self):
+        receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with receiver, sender:
+            receiver.settimeout(.01)
+            self.assertIsNone(receive_datagram(receiver))
+            sender.send(b"MS106_COMMIT 12")
+            self.assertEqual(receive_datagram(receiver), b"MS106_COMMIT 12")
+
     def test_event_cuts_reject_missing_and_extra_events(self):
         require_event_cuts({10, 20}, {10: 1.0, 20: 2.0})
         with self.assertRaises(AssertionError):

@@ -77,6 +77,13 @@ def require_event_cuts(expected, actual):
         raise AssertionError(f"publication event cut mismatch: expected {sorted(expected)}, got {sorted(actual)}")
 
 
+def receive_datagram(receiver):
+    try:
+        return receiver.recv(129)
+    except socket.timeout:  # noqa: UP041 - Python 3.9 uses a distinct timeout type.
+        return None
+
+
 def access_delta(before, after):
     if before["instrumented"] != after["instrumented"]:
         raise ValueError("instrumentation changed")
@@ -115,9 +122,8 @@ def worker(binary, root, bucket, count, mode):
 
             def read_events():
                 while True:
-                    try:
-                        payload = receiver.recv(129)
-                    except TimeoutError:
+                    payload = receive_datagram(receiver)
+                    if payload is None:
                         if process.poll() is not None:
                             return
                         continue
