@@ -1,0 +1,1 @@
+/private/tmp/ms106-provenance.5iTJDTDB/targets/ordinary/release/rockstream: Mach-O 64-bit executable arm64
