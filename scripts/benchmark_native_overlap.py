@@ -107,6 +107,22 @@ def require_event_cuts(expected, actual):
         raise AssertionError(f"publication event cut mismatch: expected {sorted(expected)}, got {sorted(actual)}")
 
 
+def retry_sample(stats):
+    """Require both bounded scheduled-notification counters in the opt-in profile."""
+    value = stats.get("retry_notifications")
+    if not isinstance(value, dict) or set(value) != {"scheduled_object", "scheduled_multipart"}:
+        raise AssertionError("missing retry notification counters")
+    if any(type(count) is not int or count < 0 for count in value.values()):
+        raise AssertionError("invalid retry notification counters")
+    return value
+
+
+def retry_cold_samples(ready, final):
+    first, last = retry_sample(ready), retry_sample(final)
+    delta(first, last)
+    return {"ready": first, "final": last}
+
+
 def require_latency_samples(expected, samples):
     cuts = [cut for cut, _ in samples]
     if len(cuts) != len(set(cuts)) or set(cuts) != set(expected):
@@ -202,6 +218,8 @@ def worker(binary, root, bucket, count, mode):
                        "ROCKSTREAM_NATIVE_EXCLUSIVE": "confirmed",
                        "ROCKSTREAM_NATIVE_TRACE": socket_path,
                        "ROCKSTREAM_NATIVE_RESULTS": str(count)}
+        if os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") == "confirmed":
+            environment["ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS"] = "confirmed"
         with subprocess.Popen([str(binary), "native", mode, str(bucket.port), bucket.name],
                               cwd=scratch, env=environment, text=True, stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
@@ -326,6 +344,9 @@ def change(index):
 def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_root=None,
             decoder_source=None, decoder_build=None, snapshot_rate=10):
     read_period = snapshot_period(snapshot_rate)
+    if os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") not in (None, "confirmed"):
+        raise ValueError("invalid retry notification option")
+    retry_enabled = os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") == "confirmed"
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
           checks.postgres(Path(name)) as (sql, restart)):
         root = Path(name)
@@ -357,6 +378,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             start = ask()["ready"]
             verify(sql, ask, count, start)
             baseline = ask("stats")
+            if retry_enabled:
+                retry_sample(baseline)
             windows = []
             for window in range(3):
                 before = ask("stats")
@@ -489,6 +512,10 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 ask("maintain")
                 time.sleep(4)
                 settled = ask("collect")
+                if retry_enabled:
+                    before_retry, after_retry, settled_retry = map(retry_sample, (before, after, settled))
+                    delta(before_retry, after_retry)
+                    delta(after_retry, settled_retry)
                 collected = bucket.stats()
                 if (settled["last_compacted"] == before["last_compacted"]
                         or settled["replay_after"] <= before["replay_after"]
@@ -519,6 +546,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "trace_collection_seconds": trace_collection_seconds,
                                 "sampled_snapshot_cuts": len(seen),
                                 "access": access_delta(before["access"], after["access"]),
+                                "retry_notification_samples": [before_retry, after_retry, settled_retry]
+                                if retry_enabled else None,
                                 "operations": delta(prior["operations"], steady["operations"]),
                                 "worker_proxy_http": delta(prior["wire_operations"], steady["wire_operations"]),
                                 "operations_by_class": class_delta(prior["operations_by_class"],
@@ -550,10 +579,13 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             checks.equal(ask()["ready"], cut)
             cold_ready = time.monotonic() - cold_start
             cold_stats = ask("stats")
+            if retry_enabled:
+                retry_sample(cold_stats)
             cold_recovered = bucket.stats()
             verify(sql, ask, count, cut)
             cold_update = measure_first_cold_update(sql, ask, count)
             next_cut = cold_update["cut"]
+            cold_retry = retry_cold_samples(cold_stats, ask("stats")) if retry_enabled else None
             print("quit", file=process.stdin, flush=True)
             checks.equal(process.wait(timeout=20), 0)
         require_event_cuts({next_cut}, process.commit_events)
@@ -608,6 +640,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                              cold_recovered["wire_handler_iterations"], cold_after["wire_handler_iterations"]],
             "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"],
             "first_cold_update": cold_update, "settled_state": settled,
+            "retry_notification_cold_samples": cold_retry,
             "compactions_capture": capture_result,
             "transport_failures": cold_after["transport_failures"],
             "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
@@ -641,6 +674,7 @@ if __name__ == "__main__":
                       "postgresql": subprocess.check_output(["pg_config", "--version"], text=True).strip(),
                       "fixture": "3 repetitions, 0/8 unrelated pairs, 1/2/5 results, 3 windows of 96 at 5/s",
                       "snapshot_rate_per_second": args.snapshot_rate,
+                      "retry_notifications_enabled": os.environ.get("ROCKSTREAM_NATIVE_RETRY_NOTIFICATIONS") == "confirmed",
                       "compaction_decoder": str(decoder) if decoder else None,
                       "compaction_decoder_sha256": hashlib.sha256(decoder.read_bytes()).hexdigest() if decoder else None,
                       "compaction_capture_scope": "whole arm, including startup and cold handoff; phase attribution unavailable"
@@ -676,6 +710,10 @@ if __name__ == "__main__":
                        "The configured object-store client and SlateDB worker per-call retries are zero. "
                        "Recovery Admin uses its own default retry policy under an outer deadline; "
                        "attempts and independent maintenance reschedules are not generally attributable. "
+                       "Optional cumulative notification samples count scheduled SlateDB retries, "
+                       "not completed retries, and do not cover other retry layers or unsampled shutdown events. "
+                       "Counter snapshots are separate relaxed atomic reads while background tasks continue, "
+                       "not an atomic cross-counter or exact phase cut. "
                        "A prior initial LIST 503 negative control observed no retry on that path. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:

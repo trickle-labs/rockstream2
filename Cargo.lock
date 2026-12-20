@@ -2141,6 +2141,7 @@ dependencies = [
  "async-trait",
  "bytes",
  "futures-util",
+ "log",
  "object_store",
  "pgwire",
  "postgres-protocol",

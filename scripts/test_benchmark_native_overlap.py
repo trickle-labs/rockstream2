@@ -11,6 +11,8 @@ from benchmark_native_overlap import (
     measure_first_cold_update,
     percentile,
     receive_datagram,
+    retry_sample,
+    retry_cold_samples,
     require_commit_bracket,
     require_event_cuts,
     require_latency_samples,
@@ -21,6 +23,21 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_retry_samples_require_both_nonnegative_counters(self):
+        value = {"scheduled_object": 1, "scheduled_multipart": 0}
+        self.assertEqual(retry_sample({"retry_notifications": value}), value)
+        for bad in ({}, {"scheduled_object": 1},
+                    {"scheduled_object": -1, "scheduled_multipart": 0},
+                    {"scheduled_object": True, "scheduled_multipart": 0}):
+            with self.assertRaises(AssertionError):
+                retry_sample({"retry_notifications": bad})
+        ready = {"retry_notifications": value}
+        final = {"retry_notifications": {"scheduled_object": 2, "scheduled_multipart": 0}}
+        self.assertEqual(retry_cold_samples(ready, final),
+                         {"ready": value, "final": final["retry_notifications"]})
+        with self.assertRaises(ValueError):
+            retry_cold_samples(final, ready)
+
     def test_cold_commit_must_fall_within_clock_adjusted_bracket(self):
         start = (1_000_000, 2_000_000, 10)
         feedback = (2_000_000, 3_000_000, 10)
