@@ -144,6 +144,7 @@ class Bucket:
             "wal_reads", "wal_bytes_read", "deletions", "failed_deletes", "failed_reads",
         ), 0)
         self.inflight = 0
+        self.operations = {}
         self.error = None
         self.start()
 
@@ -219,6 +220,31 @@ class Bucket:
         expect(self.done.wait(15), True, f"stalled PUT did not complete ({self.error})")
 
     def exchange(self, method, path, headers, body):
+        url = urlsplit(path)
+        key = unquote(url.path).lstrip("/").partition("/")[2]
+        operation = ("LIST" if method == "GET" and not key else
+                     "MULTI_DELETE" if method == "POST" else method)
+        with self.lock:
+            counters = self.operations.setdefault(operation, {
+                "requests": 0, "request_bytes": 0, "response_bytes": 0,
+                "success": 0, "failed": 0, "lost": 0,
+            })
+            counters["requests"] += 1
+            counters["request_bytes"] += len(body)
+        result = None
+        try:
+            result = self._exchange(method, path, headers, body)
+            return result
+        finally:
+            with self.lock:
+                if result is None:
+                    counters["lost"] += 1
+                else:
+                    status, _, data = result
+                    counters["response_bytes"] += len(data)
+                    counters["success" if 200 <= status < 300 else "failed"] += 1
+
+    def _exchange(self, method, path, headers, body):
         url = urlsplit(path)
         bucket, _, key = unquote(url.path).lstrip("/").partition("/")
         expect(bucket, self.name, "wrong Silo bucket")
@@ -306,4 +332,5 @@ class Bucket:
             wal = [n for key, n in self.objects.items() if "/wal/" in key]
             return dict(self.counts, live_bytes=sum(self.objects.values()),
                         live_count=len(self.objects), wal_count=len(wal), wal_bytes=sum(wal),
-                        fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects))
+                        fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
+                        operations={key: dict(value) for key, value in self.operations.items()})
