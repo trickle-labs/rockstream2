@@ -2,7 +2,7 @@
 
 **Status:** Proposed architecture, updated 2026-12-11. **Implementation:** G0 is complete and G1 is accepted for its declared semantic envelope at the [recorded baseline](VERIFICATION.md#g1-maintainer-acceptance-and-baseline). No production engine or qualified deployment profile. G1 acceptance and scoped G0 observations do not establish later-gate guarantees.
 
-**Current development profile.** [MS-105](docs/planning/implementation-plan.md#ms-105--continuous-local-postgresql-view) applies [ADR 0023](docs/adr/0023-embedded-preview.md) to local W1-G. The object-authority, separate input log, per-view defaults, retained version history, automatic quarantine reads and cloud deployment assumptions below describe other profiles. All ten invariants apply within the declared operations and failure model. A single SQLite commit checks the expected parent and exposes the complete group outcomes. No restore or transferable tokens are offered.
+**Development scope.** [MS-105](docs/planning/implementation-plan.md#ms-105--continuous-local-postgresql-view) ([ADR 0023](docs/adr/0023-embedded-preview.md)) described a local-only W1-G candidate; [#683 is held](https://github.com/trickle-labs/rockstream2/issues/683) pending [#686](https://github.com/trickle-labs/rockstream2/issues/686). Its intact-local-storage guarantees, SQLite transaction semantics and evidence are not object-native durability or current implementation authority. Retain the scoped specifications and evidence for reassessment; do not promote this candidate as the product direction.
 
 **Baseline:** Rockstream `0.72.0`, commit [`d3f973a84f4263bedd6505039d7f469d4708c478`](https://github.com/trickle-labs/rockstream/commit/d3f973a84f4263bedd6505039d7f469d4708c478).
 
@@ -88,6 +88,8 @@ An operator in Rust is not a supported SQL feature. Support requires parsing, bi
 
 ## 3. Invariants that organize the system
 
+The [binding product invariants (P0)](docs/planning/requirements.md#binding-product-invariants-p0) constrain every product architecture and its qualification. In particular, PI-01 requires object-native durable authority and complete-local-state-loss recovery; storage engines and protocols are replaceable. Where an existing proposal or local-only contract conflicts, PI-01 governs product direction and the affected commitment needs explicit reconciliation before adoption. The ten system invariants below remain unchanged.
+
 | ID | Invariant | Design consequence |
 | --- | --- | --- |
 | INV-01 | A published view equals batch evaluation at its declared input cut under its declared numeric semantics. | Every optimization preserves one explicit semantic contract. |
@@ -134,7 +136,7 @@ These are logical responsibilities within the same binary. Embedded mode uses a 
 | Serving | Pinned snapshot evaluation, protocol output, cursor delivery | Selecting unrelated latest versions for a supposedly consistent join |
 | Coordination | Catalog, domain heads, generations, pins, publication, placement intent | Bulk rows, per-row consensus, or query evaluation |
 
-In the default cloud profile, all authoritative state lives in object storage, **including metadata**: catalog, publication roots, ownership generations, admission/deduplication state, pins and recovery lineage. The in-process metadata kernel conditionally advances one authoritative root pointing into immutable metadata. Every process and its RAM/NVMe can be replaced; only losing the authoritative storage violates that recovery assumption. A coherent backup captures a root and its reachable graph, rather than an arbitrary listing of bucket objects. An optional future consensus profile requires a separate durability and stop/restart qualification.
+In the default cloud profile, all authoritative state lives in object storage, **including metadata**: catalog, publication roots, ownership generations, admission/deduplication state, pins and recovery lineage. The in-process metadata kernel conditionally advances one authoritative root pointing into immutable metadata. Every process and its RAM/NVMe can be replaced; only losing the authoritative storage violates that recovery assumption. A coherent backup captures a root and its reachable graph, rather than an arbitrary listing of bucket objects. An optional future consensus profile requires separate durability and stop/restart qualification consistent with PI-01; neither surviving voter disks nor an independently durable fast WAL alone can authorize a product commitment.
 
 ## 5. Core objects and time
 
