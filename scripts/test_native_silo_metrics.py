@@ -87,6 +87,24 @@ class Metrics(unittest.TestCase):
         mixed = b"<Delete><Object><Key>db/wal/1.sst</Key></Object><Object><Key>db/compacted/1.sst</Key></Object></Delete>"
         self.assertEqual(object_class("POST", "", mixed), "other/mixed")
         self.assertEqual(object_class("POST", "", b"bad xml"), "other/mixed")
+        one = b"<Delete><Object><Key>db/wal/1.sst</Key></Object></Delete>"
+        self.assertEqual(object_class("POST", "", one), "wal")
+        self.assertEqual(object_class("POST", "", b"<NotDelete><Object><Key>db/wal/1.sst</Key></Object></NotDelete>"),
+                         "other/mixed")
+        self.assertEqual(object_class("POST", "", b"<Delete><Object/><Object><Key>db/wal/1.sst</Key></Object></Delete>"),
+                         "other/mixed")
+
+    def test_lost_compaction_response_marks_capture_incomplete(self):
+        bucket = Bucket.__new__(Bucket)
+        bucket.lock = threading.Lock()
+        bucket.operations = {}
+        bucket.operations_by_class = {}
+        bucket.operations_inflight = 0
+        bucket.compactions_capture = lambda *_: None
+        bucket.compactions_capture_incomplete = False
+        bucket._exchange = lambda *_: None
+        self.assertIsNone(bucket.exchange("PUT", "/bucket/db/compactions/1.compactions", {}, b"bytes"))
+        self.assertTrue(bucket.compactions_capture_incomplete)
 
 
 if __name__ == "__main__":

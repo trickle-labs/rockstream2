@@ -21,9 +21,19 @@ def object_class(method, key, body):
         return "shared"
     if method == "POST":
         try:
-            targets = [node.text or "" for node in ET.fromstring(body).iterfind(".//{*}Key")]
+            root = ET.fromstring(body)
         except ET.ParseError:
             return "other/mixed"
+        if root.tag.split("}")[-1] != "Delete":
+            return "other/mixed"
+        targets = []
+        for node in root:
+            tag = node.tag.split("}")[-1]
+            if tag == "Quiet":
+                continue
+            if tag != "Object" or len(node) != 1 or node[0].tag.split("}")[-1] != "Key" or not node[0].text:
+                return "other/mixed"
+            targets.append(node[0].text)
         classes = {object_class("DELETE", target, b"") for target in targets}
         return classes.pop() if len(classes) == 1 else "other/mixed"
     if "/wal/" in f"/{key}":
@@ -275,6 +285,8 @@ class Bucket:
                 if result is None:
                     counters["lost"] += 1
                     by_class["lost"] += 1
+                    if method == "PUT" and key.endswith(".compactions") and self.compactions_capture:
+                        self.compactions_capture_incomplete = True
                 else:
                     status, _, data = result
                     counters["response_bytes"] += len(data)
