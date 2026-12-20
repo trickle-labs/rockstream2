@@ -1,9 +1,18 @@
 import unittest
 
-from benchmark_native_overlap import delta, percentile
+from benchmark_native_overlap import access_delta, delta, percentile
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_access_delta_tracks_engines_and_rejects_regression(self):
+        before = {"instrumented": True, "source_map_accesses": 3, "result_map_accesses": {"sales": 8},
+                  "unfiltered": {"probes": 4}, "filtered": {"probes": 2}}
+        after = {"instrumented": True, "source_map_accesses": 4, "result_map_accesses": {"sales": 10},
+                 "unfiltered": {"probes": 7}, "filtered": {"probes": 3}}
+        self.assertEqual(access_delta(before, after)["unfiltered"]["probes"], 3)
+        with self.assertRaises(ValueError):
+            access_delta(after, before)
+
     def test_counter_delta_and_missing_class(self):
         self.assertEqual(delta({"GET": {"requests": 3}},
                                {"GET": {"requests": 5}, "PUT": {"requests": 1}}),

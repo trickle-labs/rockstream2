@@ -7,6 +7,7 @@ import os
 import platform
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -62,6 +63,20 @@ def percentile(samples, probability):
     return sorted(samples)[math.ceil(len(samples) * probability) - 1]
 
 
+def access_delta(before, after):
+    if before["instrumented"] != after["instrumented"]:
+        raise ValueError("instrumentation changed")
+    result = {"instrumented": before["instrumented"]}
+    result["source_map_accesses"] = after["source_map_accesses"] - before["source_map_accesses"]
+    if result["source_map_accesses"] < 0:
+        raise ValueError("access counter regressed")
+    name = "result_map_accesses"
+    result[name] = delta({name: before[name]}, {name: after[name]})[name]
+    for name in ("unfiltered", "filtered"):
+        result[name] = None if before[name] is None else delta({name: before[name]}, {name: after[name]})[name]
+    return result
+
+
 @contextmanager
 def worker(binary, root, bucket, count, mode):
     with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
@@ -82,6 +97,8 @@ def worker(binary, root, bucket, count, mode):
                 if process.poll() is None:
                     process.kill()
                     process.wait(timeout=5)
+                if process.returncode and process.stderr:
+                    print(process.stderr.read(4096), file=sys.stderr)
 
 
 def verify(sql, ask, count, cut):
@@ -216,6 +233,7 @@ def run_arm(binary, store, count, repetition, unrelated):
                                 "latency_p50": percentile(latencies, .5),
                                 "latency_p99": percentile(latencies, .99),
                                 "latency_max": max(latencies),
+                                "access": access_delta(before["access"], after["access"]),
                                 "operations": delta(prior["operations"], steady["operations"]),
                                 "admin_operations": delta(steady["operations"], collected["operations"]),
                                 "phase_boundary_inflight": [prior["operations_inflight"],
