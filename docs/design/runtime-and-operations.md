@@ -2,6 +2,14 @@
 
 **Status:** Proposed, updated 2026-12-16. A bounded local MS-100 W1-G PostgreSQL CDC path is implemented and tested against PostgreSQL 18.7 and Silo, including snapshot/WAL handoff, exact replay, and a four-segment history exercising INSERT, UPDATE, and DELETE; this does not establish sustainable continuous ingestion beyond the retained-input cap. Broader P3.5, G3a and production qualification are not claimed. The [consistency specification](consistency-and-storage.md) governs publication and retention; this document describes how execution and operations obey it. [Requirements](../planning/requirements.md) define profiles and success criteria.
 
+## Embedded operation
+
+[MS-105](../adr/0023-embedded-preview.md) runs on the Mac with a private local PostgreSQL source and one active Rockstream process. Require explicit opt-in and storage isolated from v11. Keep the existing default. Scope recovery to process death with the same intact database, WAL and trusted source continuity. Stop affected ingestion, serving, feedback, writes and reclamation on uncertain ownership or durability. Resume only after [authoritative reconciliation](consistency-and-storage.md#embedded-authority).
+
+Send write, flush and apply feedback only through the durable contiguous transaction end, including requested keepalive replies with queued work. Never echo the sender's WAL end. Monitor retained source WAL and lag under backpressure and stop safely on lost coverage. Require independent source retention limits during outages.
+
+Declare and enforce a modest local envelope before admission. Bound source rows, transaction and queue bytes, fanout and work, live state, temporary memory, connections, reader duration, retries, database and WAL growth. Reserve space and time for rollback, recovery, checkpoint and control. Refuse growth or pause consumption before exhausting reserves. Release canceled work and expire blocking snapshots, then verify checkpoint progress. Record peaks, refusals, debt and drain behavior including source WAL. Reusable allocated files may remain at high water. A stable file length alone cannot establish bounded debt. No production infrastructure containment claim.
+
 ## Adoption and production profiles
 
 [ADR 0013](../adr/0013-minimum-mechanisms-and-independent-qualification.md) qualifies the single-node Object-Native profile through `G6-S` after G3a and the capabilities its workloads actually use. Distributed production qualifies separately through `G6-D` after G4. Each retains the complete applicable production evidence: security and resource limits, backup/restore and incarnation fencing, upgrade/rollback, a 72-hour soak, whole-local-state-loss recovery, eligible sleep/wake, and two-partner workload economics. A smaller topology changes the applicable fault matrix; it does not waive correctness or operational evidence.
