@@ -137,10 +137,11 @@ class Bucket:
         expect(request("PUT", base=self.base)[0], 200, "create Silo bucket")
         self.lock = threading.Lock()
         self.objects = {}
+        self.replayed = set()
         self.counts = dict.fromkeys((
             "requests", "peak_count", "peak_bytes", "peak_inflight", "fences_created",
             "fences_deleted", "sst_created", "sst_deleted", "compaction_records",
-            "wal_reads", "wal_bytes_read", "deletions", "failed_deletes",
+            "wal_reads", "wal_bytes_read", "deletions", "failed_deletes", "failed_reads",
         ), 0)
         self.inflight = 0
         self.error = None
@@ -194,7 +195,7 @@ class Bucket:
     def arm(self, fault):
         with self.lock:
             expect(self.fault, None, "fault already armed")
-            if fault not in ("deny", "stall", "deletes"):
+            if fault not in ("deny", "stall", "deletes", "compact"):
                 raise ValueError(fault)
             self.hit.clear()
             self.done.clear()
@@ -232,7 +233,10 @@ class Bucket:
             stalled = fault == "stall" and wal
             retry = stalled and self.hit.is_set()
             denied = fault == "deny" and method == "GET" and key.endswith(".sst") and self.objects.get(key)
-            failed = fault == "deletes" and method in ("DELETE", "POST")
+            if fault == "compact" and method == "GET" and "/compacted/" in key:
+                denied = True
+                self.counts["failed_reads"] += 1
+            failed = fault in ("deletes", "compact") and method in ("DELETE", "POST")
             if stalled or denied or failed:
                 self.hit.set()
             if failed:
@@ -279,6 +283,8 @@ class Bucket:
             c["sst_created"] += "/compacted/" in key
             c["compaction_records"] += key.endswith(".compactions")
         elif method == "GET" and "/wal/" in key:
+            if data:
+                self.replayed.add(int(Path(key).stem))
             c["wal_reads"] += 1
             c["wal_bytes_read"] += len(data)
         elif method in ("DELETE", "POST"):

@@ -31,10 +31,24 @@ struct Change {
     old: Option<Row>,
     new: Option<Row>,
 }
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+struct SourceEnd(u64);
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Tx {
     xid: u32,
-    lsn: u64,
+    lsn: SourceEnd,
     bytes: usize,
     changes: Vec<Change>,
 }
@@ -125,6 +139,11 @@ pub(super) fn run() -> Outcome<()> {
         .ok_or("expected Silo port")?;
     let name = args.next().ok_or("expected private bucket")?;
     let bucket = name.to_str().ok_or("invalid bucket")?;
+    let inspection = match mode.to_str() {
+        Some("inspect") => Some("orders"),
+        Some("inspect-stale") => Some("orders stale"),
+        _ => None,
+    };
     if !(3..=63).contains(&bucket.len())
         || bucket.starts_with('-')
         || bucket.ends_with('-')
@@ -132,9 +151,9 @@ pub(super) fn run() -> Outcome<()> {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || args.next().is_some()
-        || (mode != "init" && mode != "resume" && mode != "inspect")
+        || (mode != "init" && mode != "resume" && inspection.is_none())
     {
-        return Err("expected native init|resume|inspect PORT BUCKET".into());
+        return Err("expected native init|resume|inspect|inspect-stale PORT BUCKET".into());
     }
     if env::var("ROCKSTREAM_NATIVE_EXCLUSIVE").as_deref() != Ok("confirmed") {
         return Err("exclusion required".into());
@@ -147,7 +166,7 @@ pub(super) fn run() -> Outcome<()> {
         .max_blocking_threads(2)
         .enable_all()
         .build()?
-        .block_on(start(port, bucket, mode == "init", mode == "inspect"))
+        .block_on(start(port, bucket, mode == "init", inspection))
 }
 
 async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -> Outcome<T> {
@@ -157,7 +176,7 @@ async fn bounded<T>(stage: &'static str, op: impl Future<Output = Outcome<T>>) -
         .map_err(|_| format!("{stage} deadline"))?
 }
 
-async fn start(port: u16, bucket: &str, fresh: bool, inspect: bool) -> Outcome<()> {
+async fn start(port: u16, bucket: &str, fresh: bool, inspection: Option<&str>) -> Outcome<()> {
     let started = Instant::now();
     let (plan, schemas) = super::w1g_profile()?;
     let mut engine = Engine {
@@ -192,26 +211,29 @@ async fn start(port: u16, bucket: &str, fresh: bool, inspect: bool) -> Outcome<(
     if started.elapsed() >= Duration::from_secs(20) {
         return Err("activation deadline".into());
     }
-    if inspect {
-        writeln!(
-            io::stdout(),
-            "{}",
-            json!({"sales":state.read("sales"),
-            "orders":state.read("orders"), "stale":state.read("orders stale"),
-            "source":state.source,"cut":state.cut,"sequence":state.sequence})
-        )?;
-    } else {
+    if inspection.is_none() {
         let source = match source {
             Some(seed) => seed,
             None => Source::resume(&state.source, state.cut)?,
         };
         serve(&authority, source, &mut engine, &mut state).await?;
     }
+    // A blocked inspection pipe must not leave unmonitored background maintenance.
     bounded("close", async {
         authority.db.close().await?;
         Ok(())
     })
-    .await
+    .await?;
+    if let Some(command) = inspection {
+        writeln!(
+            io::stdout(),
+            "{}",
+            json!({"sales":state.read("sales"),
+            "orders":state.read(command),"source":state.source,
+            "cut":state.cut,"sequence":state.sequence})
+        )?;
+    }
+    Ok(())
 }
 
 async fn serve(
@@ -222,6 +244,7 @@ async fn serve(
 ) -> Outcome<()> {
     let mut reader = Pin::None;
     let mut lag = source.retention()?;
+    let mut maintenance = None;
     let mut monitored = Instant::now();
     source.ack(state.cut)?;
     let (requests, inbox) = mpsc::sync_channel(1);
@@ -249,7 +272,7 @@ async fn serve(
         authority.check()?;
         if monitored.elapsed() >= Duration::from_secs(1) {
             lag = source.retention()?;
-            bounded("authority.collect", authority.collect()).await?;
+            bounded("maintenance", authority.monitor(&mut maintenance)).await?;
             monitored = Instant::now();
         }
         reader.expire(false);
@@ -264,6 +287,7 @@ async fn serve(
                 }
                 let mut reply = bounded("authority.stats", authority.stats(state)).await?;
                 reply["queued"] = json!(source.queued());
+                reply["peak_queued"] = json!(source.peak_queued);
                 reply["source_restart_lag"] = json!(lag);
                 outbox.try_send(reply)?;
             }
@@ -287,14 +311,21 @@ async fn serve(
             bounded("authority.admit", authority.admit()).await?;
             let prior = state.cut;
             let batch = state.apply(engine, &tx)?;
+            #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+            if tx.lsn == prior
+                && batch.is_empty()
+                && env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("redeliver")
+            {
+                eprintln!("HIT duplicate {} {}", prior.0, state.sequence.0);
+            }
             // No selection or feedback between private evaluation and durable commit.
             bounded("authority.commit", authority.commit(batch, false)).await?;
             #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
             hit("after")?;
-            if prior != state.cut && state.sequence.is_multiple_of(16) {
+            if prior != state.cut && state.sequence.0.is_multiple_of(16) {
                 bounded("authority.flush", authority.flush()).await?;
             }
-            reader.expire(state.failed == Some(tx.lsn));
+            reader.expire(prior != state.cut && state.failed == Some(tx.lsn));
             authority.check()?;
             source.ack(state.cut)?;
         } else {

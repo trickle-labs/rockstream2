@@ -5,7 +5,7 @@
 //! Requires uninterrupted trusted custody of the cluster, socket, slot and
 //! publication. Catalog checks alone cannot detect every replacement.
 
-use super::{Change, Result, Row, Tx};
+use super::{Change, Result, Row, SourceEnd, Tx};
 use rock_core::decimal::{Decimal, DecimalType};
 use std::{
     collections::VecDeque,
@@ -367,7 +367,17 @@ impl Startup {
 
     fn stream(mut self, base: u64, durable: u64) -> Result<Source> {
         let confirmed = slot(&mut self.sql, base, durable, 0)?;
-        let pos = format!("{:X}/{:X}", durable >> 32, durable & 0xffff_ffff);
+        let request = durable;
+        // The test asks PostgreSQL to resend the one committed UPDATE
+        // behind lost feedback. Normal recovery never depends on old WAL.
+        #[cfg(all(debug_assertions, feature = "test-publication-gate"))]
+        let request = if std::env::var("ROCKSTREAM_NATIVE_FAULT").as_deref() == Ok("redeliver") {
+            require(confirmed < durable, "missing redelivery window")?;
+            confirmed
+        } else {
+            request
+        };
+        let pos = format!("{:X}/{:X}", request >> 32, request & 0xffff_ffff);
         self.repl.command(&format!(
             "START_REPLICATION SLOT wfslot LOGICAL {pos} (\"proto_version\" '1', \"publication_names\" 'wfpub')"
         ))?;
@@ -393,6 +403,7 @@ impl Startup {
                 replay: durable > base,
             },
             confirmed: None,
+            peak_queued: 1,
             pending,
         })
     }
@@ -476,7 +487,7 @@ impl Decoder {
             self.tx = Some((
                 Tx {
                     xid,
-                    lsn: 0,
+                    lsn: SourceEnd(0),
                     bytes: size,
                     changes: Vec::with_capacity(ROWS),
                 },
@@ -507,7 +518,7 @@ impl Decoder {
                     && !tx.changes.is_empty(),
                 "commit boundary",
             )?;
-            tx.lsn = end;
+            tx.lsn = SourceEnd(end);
             self.latest = end;
             self.replay = false;
             return Ok(self.tx.take().map(|(tx, _, _)| tx));
@@ -591,6 +602,7 @@ pub(super) struct Source {
     decoder: Decoder,
     confirmed: Option<u64>,
     pending: VecDeque<u64>,
+    pub(super) peak_queued: usize,
 }
 impl Source {
     pub(super) fn bootstrap(pause: impl FnOnce() -> Result<()>) -> Result<(Source, Tx, String)> {
@@ -623,7 +635,7 @@ impl Source {
             .query(&format!("SET TRANSACTION SNAPSHOT '{snapshot}'"))?;
         let mut tx = Tx {
             xid: 0,
-            lsn: base,
+            lsn: SourceEnd(base),
             bytes: 0,
             changes: Vec::with_capacity(ROWS),
         };
@@ -647,7 +659,7 @@ impl Source {
         Ok((src, tx, id))
     }
 
-    pub(super) fn resume(id: &str, durable: u64) -> Result<Source> {
+    pub(super) fn resume(id: &str, SourceEnd(durable): SourceEnd) -> Result<Source> {
         require(id.is_ascii() && id.len() <= 300, "source identity size")?;
         let (prefix, base) = id.rsplit_once(':').ok_or("source identity")?;
         let base = base.parse::<u64>().map_err(msg)?;
@@ -713,9 +725,12 @@ impl Source {
                     let _start = long(&mut body)?;
                     let end = long(&mut body)?;
                     let _time = long(&mut body)?;
-                    if let Some(tx) = self.decoder.event(body, end)? {
-                        require(self.pending.len() < PENDING, "unacknowledged source limit")?;
-                        self.pending.push_back(tx.lsn);
+                    let decoded = self.decoder.event(body, end)?;
+                    let depth = self.pending.len() + 1;
+                    require(depth <= PENDING, "unacknowledged source limit")?;
+                    self.peak_queued = self.peak_queued.max(depth);
+                    if let Some(tx) = decoded {
+                        self.pending.push_back(tx.lsn.0);
                         return Ok(Some(tx));
                     }
                 }
@@ -727,7 +742,7 @@ impl Source {
 
     // INV-03/05. Only the caller can establish that the next object WAL commit
     // is durable. A requested keepalive cannot consume a queued boundary.
-    pub(super) fn ack(&mut self, lsn: u64) -> Result<()> {
+    pub(super) fn ack(&mut self, SourceEnd(lsn): SourceEnd) -> Result<()> {
         require(
             self.pending.front() == Some(&lsn) && self.confirmed.is_none_or(|prior| lsn >= prior),
             "feedback outside complete prefix",
@@ -798,7 +813,7 @@ mod tests {
             let tx = d.event(COMMIT, 12);
             if latest == 12 {
                 let tx = tx.unwrap().unwrap();
-                assert_eq!((tx.xid, tx.lsn), (5, 12));
+                assert_eq!((tx.xid, tx.lsn.0), (5, 12));
                 assert_eq!(
                     tx.changes,
                     [Change {
@@ -818,7 +833,7 @@ mod tests {
     fn snapshot_and_live_limits_fail_before_exposing_a_prefix() {
         let mut tx = Tx {
             xid: 0,
-            lsn: 10,
+            lsn: SourceEnd(10),
             bytes: 0,
             changes: vec![],
         };
@@ -868,14 +883,15 @@ mod tests {
             },
             decoder: decoder(),
             confirmed: None,
+            peak_queued: 1,
             pending: VecDeque::from([10]),
         };
         assert!(source.next(0).is_err());
         let mut response = [0; 39];
-        source.ack(10).unwrap();
+        source.ack(SourceEnd(10)).unwrap();
         peer.read_exact(&mut response).unwrap();
         source.pending.extend([12, 15]);
-        assert!(source.ack(15).is_err());
+        assert!(source.ack(SourceEnd(15)).is_err());
         peer.write_all(b"d\0").unwrap();
         assert_eq!(source.next(0), Ok(None));
         peer.write_all(b"\0\0\x16k\0\0\0\0\0\0\0\xff\0\0\0\0\0\0\0\0\x01")
@@ -888,9 +904,9 @@ mod tests {
         }
         assert_eq!(response[38], 0);
         assert_eq!(source.pending, [12, 15]);
-        source.ack(12).unwrap();
-        source.ack(15).unwrap();
-        assert!(source.ack(12).is_err());
+        source.ack(SourceEnd(12)).unwrap();
+        source.ack(SourceEnd(15)).unwrap();
+        assert!(source.ack(SourceEnd(12)).is_err());
         peer.write_all(b"d\x7f\xff\xff\xff").unwrap();
         assert_eq!(source.next(0), Err("postgres frame length".into()));
     }

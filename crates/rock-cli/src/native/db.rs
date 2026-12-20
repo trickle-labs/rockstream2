@@ -16,6 +16,7 @@ struct Inventory {
     objects: usize,
     bytes: u64,
     wal: usize,
+    compactions: u64,
 }
 
 impl Inventory {
@@ -34,6 +35,13 @@ async fn inventory(store: &dyn ObjectStore, path: &str) -> Outcome<Inventory> {
             .as_ref()
             .strip_prefix(&prefix)
             .ok_or("wrong store identity")?;
+        if let Some(id) = name
+            .rsplit('/')
+            .next()
+            .and_then(|s| s.strip_suffix(".compactions"))
+        {
+            total.compactions = total.compactions.max(id.parse()?);
+        }
         total.objects += 1;
         total.wal += usize::from(name.starts_with("wal/"));
         total.bytes = total
@@ -78,6 +86,11 @@ fn settings() -> Settings {
         }
     }
     settings
+}
+
+pub(super) struct Maintenance {
+    manifest: slatedb::VersionedManifest,
+    revision: u64,
 }
 
 pub(super) struct Authority {
@@ -222,6 +235,36 @@ impl Authority {
             .run_gc_once()
             .await;
         self.check()
+    }
+
+    pub async fn monitor(&self, previous: &mut Option<Maintenance>) -> Outcome<()> {
+        self.collect().await?;
+        let total = inventory(self.store.as_ref(), &self.path).await?;
+        if total.pressure() {
+            return Err("storage pressure".into());
+        }
+        // A failed job can return to Scheduled indefinitely, writing new
+        // .compactions versions even without input and with successful GC.
+        let manifest = self.db.manifest();
+        if let Some(old) = previous
+            && old.manifest.compacted() == manifest.compacted()
+            && old.manifest.last_compacted_l0_sst_view_id()
+                == manifest.last_compacted_l0_sst_view_id()
+        {
+            let attempts = total
+                .compactions
+                .checked_sub(old.revision)
+                .ok_or("compaction regression")?;
+            if attempts >= 32 {
+                return Err("compaction stalled".into());
+            }
+        } else {
+            *previous = Some(Maintenance {
+                manifest,
+                revision: total.compactions,
+            });
+        }
+        Ok(())
     }
 
     pub async fn admit(&self) -> Outcome<()> {

@@ -67,7 +67,7 @@ psql -X -h PATH_FROM_ECHO -p 5432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
 Poll `sales` until West has count 2 and revenue `"3000"` in cents.
 `orders` returns ID, amount cents and checked numeric(4,2) cents. Set order
 102 to 100.00 to freeze both projections with 22003. Only `orders stale`
-can now return the preceding result. Reversal leaves this group frozen.
+can now return the preceding result in this session. Reversal leaves this group frozen.
 `begin` holds a copied snapshot until `end`, two seconds or a new group
 failure. After expiry use `end` before reading again. `stats`, `maintain`
 (flush and collect) and `collect` report current administrative state
@@ -82,8 +82,10 @@ drain all endpoint requests, including delayed uploads. The regression
 closes and joins the old proxy and verifies session exit. A shell flag,
 a free host port or a timeout cannot establish those facts. If uncertain,
 remain stopped. Only after exclusion, with the original bucket still running,
-use either command. Each claims a fresh epoch. `inspect` recovers and prints
-both heads, sequence, cut and source without connecting to PostgreSQL.
+use either command. Each claims a fresh epoch. `inspect` prints results,
+sequence, cut and source without connecting to PostgreSQL. It refuses
+failed orders. Use `inspect-stale` in its place to request the frozen
+orders, original cut and failure explicitly.
 
 ```sh
 ROCKSTREAM_NATIVE_EXCLUSIVE=confirmed target/debug/rockstream native inspect 19021 "$bucket"
@@ -117,6 +119,10 @@ PostgreSQL directory remains available for manual removal.
   or 64 replay files, halt before writable reopen. Stop failed launch loops
   and correct the underlying condition before using the reserve again.
   Recovery targets 20 seconds under the [declared local envelope](https://github.com/trickle-labs/rockstream2/issues/683#issuecomment-7887027700).
+  A one-second maintenance poll checks inventory even without input.
+  Stop at the first sample showing 32 or more compaction metadata
+  revisions without progress on compacted runs or the L0 watermark.
+  A replacement may try again after the underlying fault clears.
   The harness supervises worker deadlines. Object operations have a 12-second
   stage timeout. Confirmed remote creation and accurate, durable presence of
   the latest prefix are required. A silently removed terminal WAL object

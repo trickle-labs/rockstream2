@@ -231,7 +231,7 @@ class Run:
         # PI-01. No files, home, caches or spill shared between invocations.
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
             env = {"HOME": scratch, "TMPDIR": scratch}
-            if mode != "inspect":
+            if not mode.startswith("inspect"):
                 env["ROCKSTREAM_PG_SOCKET"] = str(self.root)
             if exclusive:
                 env["ROCKSTREAM_NATIVE_EXCLUSIVE"] = "confirmed"
@@ -300,22 +300,24 @@ class Run:
             if reason not in err:
                 raise AssertionError(f"expected {reason!r}, got {err!r}")
 
-    def inspect(self, expected):
+    def inspect(self, expected, stale=False):
         sales, orders = expected
         cut = sales["cut"]
         start = time.monotonic()
-        with self.worker("inspect") as child:
+        with self.worker("inspect-stale" if stale else "inspect") as child:
             result = json.loads(line(child.stdout))
             equal(child.wait(timeout=20), 0)
             equal(child.stdout.read(), "")
-        equal(result, {"sales": sales, "stale": orders, "cut": cut, "source": self.source,
-                       "orders": orders if orders["failed"] is None else {"error": "quarantined"},
+        equal(result, {"sales": sales, "cut": cut, "source": self.source,
+                       "orders": orders if stale or orders["failed"] is None else {"error": "quarantined"},
                        "sequence": self.cuts.index(cut) + 1})
         elapsed = time.monotonic() - start
         if elapsed > 20:
             raise AssertionError("empty-worker recovery deadline")
         print("cold", cut, "seconds_to_result", round(elapsed, 3))
         self.drain()
+        if orders["failed"] is not None and not stale:
+            return self.inspect(expected, stale=True)
         return result["cut"]
 
 
@@ -370,8 +372,13 @@ def recovery(run, cut):
         equal(confirmed(sql), cuts[trace["feedback"]])
         reopened = run.inspect(oracle(sql, new) if fault == "after" else parent)
         equal(reopened, cuts[trace["reopen"]])
-        with run.process(kill=True) as (ask, _):
+        replay = "redeliver" if fault == "after" else None
+        with run.process(kill=True, fault=replay) as (ask, child):
             equal(ask(), {"ready": new if fault == "after" else cut})
+            if replay:
+                equal(line(child.stderr), f"HIT duplicate {new} {len(run.cuts)}")
+                equal(ask("stats")["sequence"], len(run.cuts))
+                print("suppressed PostgreSQL redelivery", new)
             drain(sql, new)
             equal(confirmed(sql), cuts[trace["resume"]])
             check(ask, oracle(sql, new))
@@ -483,7 +490,7 @@ def churn(run, ask, cut, frozen):
                 equal(ask("orders"), {"error": "quarantined"})
                 equal(ask("end"), {"ok": True})
                 usage = ask("stats")
-                peak_queue = max(peak_queue, usage["queued"])
+                peak_queue = max(peak_queue, usage["peak_queued"])
                 peak_source_lag = max(peak_source_lag, usage["source_restart_lag"])
             cut, offered = producing.result()
         if offered > 96 / 5:
@@ -502,8 +509,8 @@ def churn(run, ask, cut, frozen):
         lag = int(sql("SELECT pg_current_wal_insert_lsn()-restart_lsn" + SLOT))
         print("window", window, "offered_seconds", round(offered, 3), "reads", len(reads),
               "including_drain_seconds", round(elapsed, 3), "restart_lag", lag,
-              "sampled_peak_queued", peak_queue, "sampled_peak_lag", peak_source_lag, stats, current)
-        if peak_queue > 2 or peak_source_lag > 32 * 1024**2:
+              "peak_queued", peak_queue, "sampled_peak_lag", peak_source_lag, stats, current)
+        if not 1 <= peak_queue <= 2 or peak_source_lag > 32 * 1024**2:
             raise AssertionError("queue or source limit")
         if not 0 <= lag <= 1024**2 or elapsed > 96 / 5 + 15:
             raise AssertionError("source lag or drain deadline")
@@ -583,6 +590,10 @@ def groups(run, cut):
     equal(confirmed(sql), new)
 
 
+def wal_ids(bucket):
+    return {int(Path(k).stem) for k, size in bucket.inventory().items() if "/wal/" in k and size}
+
+
 def twins(run, variant, w1):
     # Equal regional outputs, different hidden owners. No read in the
     # replacement worker may warm the state needed by the first change.
@@ -604,12 +615,15 @@ def twins(run, variant, w1):
         cut = run.change(setup)
         drain(sql, cut)
         check(ask, oracle(sql, cut))
-        ask("maintain")
-        before = run.bucket.stats()["deletions"]
+        watermark = ask("stats")["replay_after"]
+        changed = ask("maintain")["replay_after"]
+        if changed <= watermark:
+            raise AssertionError("changed base did not flush")
         time.sleep(1.2)
         ask("collect")
-        if run.bucket.stats()["deletions"] <= before:
-            raise AssertionError("missing changed-base reclamation")
+        retained = wal_ids(run.bucket)
+        if not retained or min(retained) < changed:
+            raise AssertionError(f"old WAL survived collection {retained} {changed}")
         for amount in (11, 10):
             cut = run.change(f"UPDATE orders SET amount={amount} WHERE order_id=101;")
             drain(sql, cut)
@@ -617,7 +631,12 @@ def twins(run, variant, w1):
             check(ask, prior)
             if w1:
                 equal(prior[0]["rows"], [["South", 3, "4000" if amount == 11 else "3900"]])
+        suffix = {n for n in wal_ids(run.bucket) if n > changed}
+        equal(sorted(suffix), [changed + 1, changed + 2])
+    reads = run.bucket.replayed.copy()
     run.inspect(prior)
+    if not suffix <= run.bucket.replayed - reads:
+        raise AssertionError("replacement did not read both WALs")
     start = time.monotonic()
     with run.process() as (ask, _):
         equal(ask(), {"ready": cut})
@@ -683,6 +702,31 @@ def capacity(run):
         new = run.change("UPDATE orders SET amount=2 WHERE order_id=128;")
         drain(sql, new)
         check(ask, oracle(sql, new))
+
+
+def stalled_compaction(run):
+    # Let L0 flushes succeed, but fail compacted input reads and deletion.
+    # Input stops completely after the fourth flush. Only maintenance can fail.
+    with run.process("init", error="compaction stalled") as (ask, _):
+        equal(ask(), {"ready": run.seed()})
+        run.bucket.arm("compact")
+        for n in range(4):
+            cut = run.change(f"UPDATE orders SET amount={n} WHERE order_id=101;")
+            drain(run.sql, cut)
+            equal(ask("maintain")["cut"], cut)
+        run.bucket.wait()
+    counts = run.bucket.stats()
+    if counts["failed_reads"] < 2 or not counts["failed_deletes"] or counts["peak_count"] >= 256:
+        raise AssertionError(f"unbounded or unobserved idle compaction failure {counts}")
+    equal(confirmed(run.sql), cut)
+    print("stalled compaction", counts)
+    expected = oracle(run.sql, cut)
+    run.inspect(expected)
+    with run.process() as (ask, _):
+        equal(ask(), {"ready": cut})
+        if not settled(run, ask, cut)["last_compacted"]:
+            raise AssertionError("no compaction after relief")
+        check(ask, expected)
 
 
 def pressure(run):
@@ -780,6 +824,8 @@ if __name__ == "__main__":
                 raise AssertionError("swapped continuation control failed")
         with scenario(binary, store, "full") as (run, _):
             capacity(run)
+        with scenario(binary, store, "idle compaction failure") as (run, _):
+            stalled_compaction(run)
         with scenario(binary, store, "deletion failure") as (run, _):
             pressure(run)
     print("MS-105 process checks passed")

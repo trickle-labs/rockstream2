@@ -1,6 +1,6 @@
 //! One SlateDB batch for a complete input cut and both group outcomes.
 //! Only the latest receipt and current indexed images survive.
-use super::{Change, Outcome, Row, Tx};
+use super::{Change, Outcome, Row, SourceEnd, Tx};
 use rock_core::{
     Value,
     decimal::{Decimal, DecimalType},
@@ -79,16 +79,19 @@ impl Engine<'_> {
     }
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(super) struct Sequence(pub u64);
+
 // The receipt includes ordered mutations, never transport framing bytes.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct State {
-    pub cut: u64,
-    pub sequence: u64,
-    receipt: (u64, u32, Vec<Change>),
-    orders_cut: u64,
+    pub cut: SourceEnd,
+    pub sequence: Sequence,
+    receipt: (SourceEnd, u32, Vec<Change>),
+    orders_cut: SourceEnd,
     // The only deterministic failure in this definition is 22003. Rebuild required.
-    pub failed: Option<u64>,
+    pub failed: Option<SourceEnd>,
     #[serde(skip)]
     pub source: String,
     #[serde(skip)]
@@ -134,15 +137,15 @@ impl State {
             .ok_or("source identity")?
             .1
             .parse()?;
-        let initial = self.sequence == 1;
+        let initial = self.sequence.0 == 1;
         if self.source.len() > 300
             || !self.source.is_ascii()
             || snapshot == 0
-            || snapshot > self.cut
-            || self.failed.is_some() && self.orders_cut < snapshot
-            || self.sequence == 0
+            || snapshot > self.cut.0
+            || self.failed.is_some() && self.orders_cut.0 < snapshot
+            || self.sequence.0 == 0
             || self.cut != *lsn
-            || (self.cut == snapshot) != initial
+            || (self.cut.0 == snapshot) != initial
             || (*xid == 0) != initial
             || (!initial && changes.is_empty())
             || changes.len() > 32
@@ -178,7 +181,7 @@ impl State {
         if tx.lsn < self.cut {
             return Err("expired receipt".into());
         }
-        if self.sequence != 0 && tx.lsn == self.cut {
+        if self.sequence.0 != 0 && tx.lsn == self.cut {
             return if tx.xid == self.receipt.1 && tx.changes == self.receipt.2 {
                 Ok(batch)
             } else {
@@ -187,10 +190,10 @@ impl State {
         }
         let parent = self.cut;
         self.cut = tx.lsn;
-        self.sequence = self.sequence.checked_add(1).ok_or("sequence overflow")?;
+        self.sequence.0 = self.sequence.0.checked_add(1).ok_or("sequence overflow")?;
         self.receipt = (tx.lsn, tx.xid, tx.changes.clone());
         self.validate_boundary()?;
-        if parent == 0 {
+        if parent.0 == 0 {
             let catalog = to_vec(&(CATALOG, crate::VIEW_SQL, &self.source))?;
             if catalog.len() > MAX_RECORD {
                 return Err("catalog capacity".into());
@@ -261,7 +264,7 @@ impl State {
         for id in ids {
             let value = if let Some(Row::O(_, _, n)) = self.images.get(&key(b'O', id)) {
                 let Ok(v) = amount(*n)?.cast(ty) else {
-                    if self.orders_cut == 0 {
+                    if self.orders_cut.0 == 0 {
                         return Err("invalid initial order projection".into());
                     }
                     self.failed = Some(self.cut);
@@ -377,7 +380,7 @@ impl State {
                 return Err("receipt preimage".into());
             }
         }
-        if prior.len() > MAX_ROWS || (self.sequence == 1 && !prior.is_empty()) {
+        if prior.len() > MAX_ROWS || (self.sequence.0 == 1 && !prior.is_empty()) {
             return Err("receipt parent".into());
         }
         // Customers sort before orders. Each hydration step has at most
@@ -397,7 +400,7 @@ impl State {
         }
         let valid = match self.failed {
             None => self.orders_cut == self.cut && orders == self.paired.len(),
-            Some(lsn) => self.orders_cut > 0 && self.orders_cut < lsn && lsn <= self.cut,
+            Some(lsn) => self.orders_cut.0 > 0 && self.orders_cut < lsn && lsn <= self.cut,
         };
         if !valid
             || self
@@ -434,7 +437,7 @@ mod tests {
     fn transaction(lsn: u64, changes: Vec<Change>) -> Tx {
         Tx {
             xid: (lsn - 1).try_into().unwrap(),
-            lsn,
+            lsn: SourceEnd(lsn),
             bytes: 0,
             changes,
         }
@@ -486,7 +489,7 @@ mod tests {
         let mut cold = fresh(&plan, &schemas);
         let mut state = State::restore(&db, &mut cold).await?;
         assert!(state.apply(&mut cold, &tx)?.is_empty());
-        assert_eq!(state.sequence, 2);
+        assert_eq!(state.sequence.0, 2);
         assert_eq!(state.read("sales")["rows"], json!([["North", 1, "200"]]));
         assert_eq!(state.read("orders")["rows"], json!([[1, 200, 200]]));
         tx.changes[0] = change(0, 10000);
@@ -522,7 +525,7 @@ mod tests {
             json!({"cut":2,"failed":3,"status":"quarantined",
             "definition":1,"error_code":"22003","rows":[[1,200,200]]})
         );
-        state.receipt.0 = 1;
+        state.receipt.0 = SourceEnd(1);
         db.put(b"0head", to_vec(&(&state, state.counts()))?).await?;
         assert!(
             State::restore(&db, &mut fresh(&plan, &schemas))
@@ -570,7 +573,7 @@ mod tests {
         );
         let mut engine = fresh(&plan, &schemas);
         let mut state = State::restore(&db, &mut engine).await?;
-        assert_eq!((state.cut, state.failed), (1, None));
+        assert_eq!((state.cut.0, state.failed), (1, None));
         db.write(state.apply(&mut engine, &change(-999_999_999_999_999_999))?)
             .await?
             .await_durable()
@@ -579,7 +582,7 @@ mod tests {
             state.read("sales")["rows"],
             json!([["N", 1, "-999999999999999999"]])
         );
-        assert_eq!(state.failed, Some(2));
+        assert_eq!(state.failed, Some(SourceEnd(2)));
         db.put(b"unknown", b"data").await?;
         assert!(
             State::restore(&db, &mut fresh(&plan, &schemas))
@@ -626,7 +629,7 @@ mod tests {
         );
         let state = State::restore(&db, &mut fresh(&plan, &schemas)).await?;
         assert_eq!(
-            (state.cut, state.failed, state.counts()),
+            (state.cut.0, state.failed, state.counts()),
             (1, None, [0, 0, 0])
         );
         db.close().await?;
