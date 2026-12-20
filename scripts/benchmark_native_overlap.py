@@ -103,11 +103,16 @@ def change(index):
     """
 
 
-def run_arm(binary, store, count, repetition):
+def run_arm(binary, store, count, repetition, unrelated):
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
           checks.postgres(Path(name)) as (sql, _)):
         root = Path(name)
         sql("INSERT INTO orders VALUES (105,8,-1);")
+        extras = f"""
+            INSERT INTO customers SELECT n, 'Unrelated' FROM generate_series(200, {199 + unrelated}) n;
+            INSERT INTO orders SELECT n, n, 1 FROM generate_series(200, {199 + unrelated}) n;
+        """
+        sql(extras)
         oracle = []
         for index in range(96):
             sql("BEGIN;" + change(index) + "COMMIT;")
@@ -118,6 +123,7 @@ def run_arm(binary, store, count, repetition):
             INSERT INTO customers VALUES (1,'North'),(2,'South');
             INSERT INTO orders VALUES (101,1,10),(102,1,20),(103,2,7),(105,8,-1);
         """)
+        sql(extras)
         with worker(binary, root, bucket, count, "init") as (process, ask):
             start = ask()["ready"]
             verify(sql, ask, count, start)
@@ -244,7 +250,8 @@ def run_arm(binary, store, count, repetition):
         bucket.drain()
         cold_after = bucket.stats()
         return {
-            "results": count, "repetition": repetition, "transactions": 288, "windows": windows,
+            "results": count, "repetition": repetition, "unrelated_pairs": unrelated,
+            "transactions": 288, "windows": windows,
             "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": 96 / elapsed,
             "maximum_offer_lateness_seconds": offer_lateness,
             "latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
@@ -285,5 +292,6 @@ if __name__ == "__main__":
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:
         for repetition in range(3):
-            for count in (1, 2, 5):
-                print(json.dumps(run_arm(binary, store, count, repetition)), flush=True)
+            for unrelated in (0, 8):
+                for count in (1, 2, 5):
+                    print(json.dumps(run_arm(binary, store, count, repetition, unrelated)), flush=True)
