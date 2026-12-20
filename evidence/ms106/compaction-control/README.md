@@ -12,6 +12,8 @@ additional blocked-stderr trace draft. It cannot establish final-candidate
 behavior. The decoder SHA-256 was
 `895d9b5eb67fc9c360033b06bd9a1a4b2d3d4e3c145232cc5e1ea2ec0a8938cb`.
 The host used disposable PostgreSQL 18.7 and the pinned local Silo fixture.
+The control used the original MS-105 mode. It exercised the shared SlateDB
+compaction configuration but did not run the five-result mode.
 
 The control reported 84 failed reads, 58 consecutive captured revisions,
 22 Running-to-Scheduled transitions and 22 subsequent Running claims. It
