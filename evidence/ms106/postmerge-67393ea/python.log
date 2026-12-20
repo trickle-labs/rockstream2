@@ -1,0 +1,8 @@
+..{"stderr_full_prefill_bytes": 65536, "stderr_additional_bytes": 0}
+.
+----------------------------------------------------------------------
+Ran 3 tests in 0.505s
+
+OK
+
+PYTHON_EXIT=0

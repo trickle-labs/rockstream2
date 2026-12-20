@@ -1,0 +1,28 @@
+   Compiling w1g-oracle v0.1.0 (/private/tmp/ms106-postmerge-67393ea/crates/w1g-oracle)
+   Compiling rock-cli v0.1.0 (/private/tmp/ms106-postmerge-67393ea/crates/rock-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.91s
+     Running unittests src/main.rs (target/debug/build/rock-cli/1ef1057da8f0a9b6/out/rockstream-1ef1057da8f0a9b6)
+
+running 5 tests
+test native::retry_notifications::tests::snapshot_rechecks_failure_after_reading_counters ... ok
+test native::retry_notifications::tests::logger_install_conflict_is_an_error ... ok
+test native::retry_notifications::tests::unknown_site_and_overflow_refuse_snapshot ... ok
+test native::retry_notifications::tests::filters_sites_and_never_formats_arguments ... ok
+test native::retry_notifications::tests::contention_is_bounded_and_loss_is_not_reported_as_complete ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 0.00s
+
+     Running tests/azure_framing.rs (target/debug/build/rock-cli/7ee87c189c40cfa0/out/azure_framing-7ee87c189c40cfa0)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/local_quickstart.rs (target/debug/build/rock-cli/301dde660ba3bcf9/out/local_quickstart-301dde660ba3bcf9)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+
+
+RUST_EXIT=0
