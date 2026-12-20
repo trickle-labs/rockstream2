@@ -29,13 +29,20 @@ impl Counter {
     }
 
     fn snapshot(&self) -> Result<Value, &'static str> {
+        self.snapshot_with(|| {})
+    }
+
+    fn snapshot_with(&self, between: impl FnOnce()) -> Result<Value, &'static str> {
         if self.unknown.load(Ordering::Relaxed) || self.incomplete.load(Ordering::Relaxed) {
             return Err("retry notification accounting incomplete");
         }
-        Ok(
-            json!({"scheduled_object": self.object.load(Ordering::Relaxed),
-                  "scheduled_multipart": self.multipart.load(Ordering::Relaxed)}),
-        )
+        let object = self.object.load(Ordering::Relaxed);
+        let multipart = self.multipart.load(Ordering::Relaxed);
+        between();
+        if self.unknown.load(Ordering::Relaxed) || self.incomplete.load(Ordering::Relaxed) {
+            return Err("retry notification accounting incomplete");
+        }
+        Ok(json!({"scheduled_object": object, "scheduled_multipart": multipart}))
     }
 
     fn increment(&self, count: &AtomicU64, attempts: usize) {
@@ -219,5 +226,21 @@ mod tests {
         let exhausted = Counter::new();
         exhausted.increment(&exhausted.object, 0);
         assert!(exhausted.snapshot().is_err());
+    }
+
+    #[test]
+    fn snapshot_rechecks_failure_after_reading_counters() {
+        let counter = Counter::new();
+        assert!(
+            counter
+                .snapshot_with(|| counter.incomplete.store(true, Ordering::Relaxed))
+                .is_err()
+        );
+        let counter = Counter::new();
+        assert!(
+            counter
+                .snapshot_with(|| counter.unknown.store(true, Ordering::Relaxed))
+                .is_err()
+        );
     }
 }
