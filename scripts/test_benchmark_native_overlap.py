@@ -1,5 +1,6 @@
 import socket
 import unittest
+from unittest.mock import patch
 
 from benchmark_native_overlap import (
     access_delta,
@@ -7,6 +8,7 @@ from benchmark_native_overlap import (
     class_delta,
     delta,
     measured_reads,
+    measure_first_cold_update,
     percentile,
     receive_datagram,
     require_event_cuts,
@@ -18,6 +20,30 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_cold_update_requires_correct_result_and_commit_timestamp(self):
+        clocks = [(100, 1100, 2), (200, 1200, 2), (300, 1300, 2)]
+        with patch('benchmark_native_overlap.clock_pair', side_effect=clocks), \
+                patch('benchmark_native_overlap.source_commit', return_value=(10, 7)), \
+                patch('benchmark_native_overlap.checks.drain') as drain, \
+                patch('benchmark_native_overlap.verify') as verify:
+            result = measure_first_cold_update(lambda _: '1', object(), 2)
+            self.assertEqual(result['commit_to_verified_ns'], 300)
+            self.assertEqual(result['start_to_verified_ns'], 200)
+            drain.assert_called_once()
+            verify.assert_called_once()
+        with patch('benchmark_native_overlap.clock_pair', side_effect=clocks), \
+                patch('benchmark_native_overlap.source_commit', return_value=(10, 7)), \
+                patch('benchmark_native_overlap.checks.drain'), \
+                patch('benchmark_native_overlap.verify', side_effect=AssertionError('wrong result')):
+            with self.assertRaisesRegex(AssertionError, 'wrong result'):
+                measure_first_cold_update(lambda _: '1', object(), 2)
+        with patch('benchmark_native_overlap.clock_pair', side_effect=clocks), \
+                patch('benchmark_native_overlap.source_commit', return_value=(10, 7)), \
+                patch('benchmark_native_overlap.checks.drain'), \
+                patch('benchmark_native_overlap.verify'):
+            with self.assertRaisesRegex(AssertionError, 'missing cold-update'):
+                measure_first_cold_update(lambda _: '', object(), 2)
+
     def test_snapshot_profiles_keep_fixed_lateness_gate(self):
         self.assertEqual(snapshot_period(5), .2)
         self.assertEqual(snapshot_period(10), .1)

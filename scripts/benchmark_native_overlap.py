@@ -274,6 +274,32 @@ def verify(sql, ask, count, cut):
         checks.equal(actual["rows"], expected(sql, index))
     checks.equal(ask("orders"), checks.oracle(sql, cut)[1])
 
+
+def measure_first_cold_update(sql, ask, count):
+    """Measure the existing cold transaction through independent SQL verification."""
+    start = clock_pair()
+    cut, xid = source_commit(sql, """
+        INSERT INTO customers VALUES (8,'New');
+        UPDATE orders SET amount=1 WHERE order_id=105;
+    """)
+    checks.drain(sql, cut)
+    feedback = clock_pair()
+    verify(sql, ask, count, cut)
+    verified = clock_pair()
+    commit_us = sql(f"SELECT (extract(epoch FROM pg_xact_commit_timestamp('{xid}'::xid)) "
+                    "* 1000000)::numeric(30,0)::text")
+    if not commit_us:
+        raise AssertionError("missing cold-update commit timestamp")
+    commit_ns = int(commit_us) * 1000
+    offsets = [wall - mono for mono, wall, _ in (start, feedback, verified)]
+    measured_reads([(cut, xid, commit_ns)], [(cut, verified[1], verified[0])], offsets)
+    if not start[0] <= feedback[0] <= verified[0]:
+        raise AssertionError("cold-update monotonic clock regressed")
+    return {"cut": cut, "xid": xid, "commit_realtime_ns": commit_ns,
+            "start_clock": start, "feedback_clock": feedback, "verified_clock": verified,
+            "start_to_verified_ns": verified[0] - start[0],
+            "commit_to_verified_ns": verified[1] - commit_ns}
+
 def change(index):
     amount = (-100, 0, 100)[index % 3]
     return f"""
@@ -510,12 +536,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             cold_stats = ask("stats")
             cold_recovered = bucket.stats()
             verify(sql, ask, count, cut)
-            next_cut = checks.commit(sql, """
-                INSERT INTO customers VALUES (8,'New');
-                UPDATE orders SET amount=1 WHERE order_id=105;
-            """)
-            checks.drain(sql, next_cut)
-            verify(sql, ask, count, next_cut)
+            cold_update = measure_first_cold_update(sql, ask, count)
+            next_cut = cold_update["cut"]
             print("quit", file=process.stdin, flush=True)
             checks.equal(process.wait(timeout=20), 0)
         require_event_cuts({next_cut}, process.commit_events)
@@ -560,7 +582,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
                                         collected["operations_inflight"], cold_before["operations_inflight"],
                                         cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
-            "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"], "settled_state": settled,
+            "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"],
+            "first_cold_update": cold_update, "settled_state": settled,
             "compactions_capture": capture_result,
             "transport_failures": cold_after["transport_failures"],
             "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
