@@ -197,7 +197,7 @@ class Bucket:
     def arm(self, fault):
         with self.lock:
             expect(self.fault, None, "fault already armed")
-            if fault not in ("deny", "stall", "deletes", "compact"):
+            if fault not in ("deny", "stall", "deletes", "compact", "list503"):
                 raise ValueError(fault)
             self.hit.clear()
             self.done.clear()
@@ -259,6 +259,10 @@ class Bucket:
             self.counts["requests"] += 1
             self.counts["peak_inflight"] = max(self.counts["peak_inflight"], self.inflight)
             fault = self.fault
+            list503 = fault == "list503" and method == "GET" and not key
+            if list503:
+                self.fault = None
+                self.hit.set()
             stalled = fault == "stall" and wal
             retry = stalled and self.hit.is_set()
             denied = fault == "deny" and method == "GET" and key.endswith(".sst") and self.objects.get(key)
@@ -271,6 +275,8 @@ class Bucket:
             if failed:
                 self.counts["failed_deletes"] += 1
         try:
+            if list503:
+                return 503, [], b""
             if denied or failed:
                 return 403, [], b""
             if retry:

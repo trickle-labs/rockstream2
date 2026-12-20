@@ -310,7 +310,8 @@ if __name__ == "__main__":
                        "client may have disconnected. No HTTP header bytes. "
                        "Completed operations are charged to their completion phase; concurrent "
                        "operations may cross phase boundaries. Partial uploads are excluded. "
-                       "Requests include retries but do not identify them. CPU and RSS cover the "
+                       "Automatic per-call retries are configured to zero; separate maintenance "
+                       "reschedules are not identified. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:
         for repetition in range(3):
