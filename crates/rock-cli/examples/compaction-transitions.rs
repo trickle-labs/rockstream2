@@ -47,6 +47,40 @@ impl Tracker {
     }
 }
 
+fn insert_compaction(
+    current: &mut BTreeMap<String, String>,
+    id: String,
+    status: String,
+) -> Result<(), &'static str> {
+    if current.insert(id, status).is_some() {
+        return Err("duplicate compaction id");
+    }
+    Ok(())
+}
+
+async fn decode(admin: &Admin, last: u64) -> Result<Tracker, Box<dyn Error>> {
+    let mut tracker = Tracker::default();
+    for id in 1..=last {
+        let snapshot = admin
+            .read_compactions(Some(id))
+            .await?
+            .ok_or("missing compactions revision")?;
+        if snapshot.id() != id {
+            return Err("wrong compactions revision".into());
+        }
+        let mut current = BTreeMap::new();
+        for item in snapshot.recent_compactions() {
+            insert_compaction(
+                &mut current,
+                item.id().to_string(),
+                format!("{:?}", item.status()),
+            )?;
+        }
+        tracker.observe(current)?;
+    }
+    Ok(tracker)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args_os().skip(1);
@@ -62,26 +96,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     }
     let store = Arc::new(LocalFileSystem::new_with_prefix(root)?);
     let admin = Admin::builder("fixture", store).build();
-    let mut tracker = Tracker::default();
-    for id in 1..=last {
-        let snapshot = admin
-            .read_compactions(Some(id))
-            .await?
-            .ok_or("missing compactions revision")?;
-        if snapshot.id() != id {
-            return Err("wrong compactions revision".into());
-        }
-        let mut current = BTreeMap::new();
-        for item in snapshot.recent_compactions() {
-            if current
-                .insert(item.id().to_string(), format!("{:?}", item.status()))
-                .is_some()
-            {
-                return Err("duplicate compaction id".into());
-            }
-        }
-        tracker.observe(current)?;
-    }
+    let tracker = decode(&admin, last).await?;
     println!(
         "{}",
         serde_json::json!({
@@ -120,5 +135,19 @@ mod tests {
         t.observe(BTreeMap::new()).unwrap();
         t.observe(map("Running")).unwrap();
         assert!(t.observe(BTreeMap::new()).is_err());
+    }
+
+    #[test]
+    fn duplicate_identifier_is_rejected() {
+        let mut current = BTreeMap::new();
+        insert_compaction(&mut current, "job".into(), "Running".into()).unwrap();
+        assert!(insert_compaction(&mut current, "job".into(), "Scheduled".into()).is_err());
+    }
+
+    #[tokio::test]
+    async fn missing_revision_is_rejected() {
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let admin = Admin::builder("fixture", store).build();
+        assert!(decode(&admin, 1).await.is_err());
     }
 }
