@@ -1,28 +1,83 @@
+import json
 import socket
+import time
 import unittest
 from unittest.mock import patch
 
 from benchmark_native_overlap import (
     access_delta,
+    check_diagnostic_lateness,
     check_snapshot_lateness,
     class_delta,
     delta,
-    measured_reads,
     measure_first_cold_update,
+    measured_reads,
     percentile,
+    read_snapshot,
     receive_datagram,
-    retry_sample,
-    retry_cold_samples,
     require_commit_bracket,
     require_event_cuts,
     require_latency_samples,
     require_snapshot_schedule,
+    retry_cold_samples,
+    retry_sample,
     snapshot_period,
+    timed_request,
     workload_and_trace_time,
 )
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_snapshot_helper_preserves_distinct_result_definitions(self):
+        expected = {
+            "sales": {"cut": 9, "rows": [["North", 2, "3000"]]},
+            "r2": {"cut": 9, "rows": [["North", 2]]},
+            "r3": {"cut": 9, "rows": [["North", "3000"]]},
+            "r4": {"cut": 9, "rows": [["North", 1]]},
+            "r5": {"cut": 9, "rows": [["North", "100"]]},
+            "orders": {"cut": 9, "rows": []},
+        }
+        values, orders, _ = read_snapshot(lambda command: {"ok": True} if command in ("begin", "end")
+                                         else expected[command], 5)
+        self.assertEqual(values, [expected[name] for name in ("sales", "r2", "r3", "r4", "r5")])
+        self.assertEqual(orders, expected["orders"])
+
+    def test_diagnostic_schedule_keeps_gate_and_original_failure(self):
+        check_diagnostic_lateness(1, 1.099, dict)
+        with self.assertRaisesRegex(AssertionError, "snapshot read schedule missed"):
+            check_diagnostic_lateness(1, 1.1, lambda: 1 / 0)
+        timings = []
+        with self.assertRaisesRegex(ValueError, "injected"):
+            timed_request(lambda _: (_ for _ in ()).throw(ValueError("injected")), "sales", timings)
+        self.assertEqual(len(timings), 1)
+        self.assertEqual(timings[0][0], "sales")
+        self.assertLessEqual(timings[0][1], timings[0][2])
+
+    def test_injected_snapshot_delay_is_localized_to_command(self):
+        next_read = time.monotonic() + .2
+        values = {"cut": 9, "rows": []}
+        delayed = False
+        def delayed_ask(command):
+            nonlocal delayed
+            if command == "sales":
+                if not delayed:
+                    delayed = True
+                    time.sleep(.35)
+                return values
+            if command == "orders":
+                return values
+            return {"ok": True}
+
+        _, _, previous_stages = read_snapshot(delayed_ask, 1)
+        with self.assertRaisesRegex(AssertionError, "snapshot read schedule missed") as caught:
+            check_diagnostic_lateness(next_read, time.monotonic(), lambda: previous_stages)
+        detail = json.loads(str(caught.exception).split(": ", 1)[1])
+        commands = detail["context"]["commands_ns"]
+        self.assertEqual([row[0] for row in commands], ["begin", "sales", "sales", "sales", "sales", "sales", "orders", "end"])
+        sales_delay = commands[1][2] - commands[1][1]
+        self.assertGreaterEqual(sales_delay, 300_000_000)
+        self.assertLessEqual(detail["lateness"] * 1_000_000_000, sales_delay)
+
     def test_retry_samples_require_both_nonnegative_counters(self):
         value = {"scheduled_object": 1, "scheduled_multipart": 0}
         self.assertEqual(retry_sample({"retry_notifications": value}), value)
