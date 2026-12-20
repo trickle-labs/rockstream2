@@ -1,0 +1,6 @@
+{"trial": 0, "capture": false, "failures_so_far": 0}
+{"trial": 1, "capture": true, "failures_so_far": 0}
+{"trial": 2, "capture": true, "failures_so_far": 0}
+{"trial": 3, "capture": false, "failures_so_far": 1}
+{"trial": 4, "capture": false, "failures_so_far": 1}
+{"trial": 5, "capture": true, "failures_so_far": 1}

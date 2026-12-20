@@ -26,19 +26,29 @@ def inspection_line(pipe):
     return message
 
 
+def recovered_result(value, cut, expected):
+    base.equal(value["cut"], cut)
+    base.equal(value["definition"], 1)
+    base.equal(value["status"], "active")
+    base.equal(value["rows"], expected)
+
+
 class Run(base.Run):
+    def count(self):
+        return int(getattr(self, "result_count", "5"))
+
     def seed(self):
         cut = super().seed()
-        self.snapshots = {cut: [bench.expected(self.sql, i) for i in range(5)]}
+        self.snapshots = {cut: [bench.expected(self.sql, i) for i in range(self.count())]}
         self.cache_snapshots = True
         return cut
 
     def change(self, dml):
         if self.cache_snapshots:
-            self.snapshots[self.cuts[-1]] = [bench.expected(self.sql, i) for i in range(5)]
+            self.snapshots[self.cuts[-1]] = [bench.expected(self.sql, i) for i in range(self.count())]
         cut = super().change(dml)
         if self.cache_snapshots:
-            self.snapshots[cut] = [bench.expected(self.sql, i) for i in range(5)]
+            self.snapshots[cut] = [bench.expected(self.sql, i) for i in range(self.count())]
         return cut
 
     @contextmanager
@@ -78,8 +88,8 @@ class Run(base.Run):
         base.equal(result["source"], self.source)
         base.equal(result["sequence"], self.cuts.index(cut) + 1)
         if cut in self.snapshots:
-            for i in range(1, 5):
-                base.equal(result[f"r{i + 1}"]["rows"], self.snapshots[cut][i])
+            for i in range(1, self.count()):
+                recovered_result(result[f"r{i + 1}"], cut, self.snapshots[cut][i])
         base.equal(result["orders"], orders if stale or orders["failed"] is None
                    else {"error": "quarantined"})
         self.drain()
@@ -89,7 +99,7 @@ class Run(base.Run):
 
 
 def verify(run, ask, cut, frozen=None):
-    for i in range(5):
+    for i in range(run.count()):
         command = "sales" if i == 0 else f"r{i + 1}"
         value = ask(command)
         if i == 2 and frozen is not None:
@@ -206,6 +216,69 @@ def initial_failure(run):
     run.drain()
     base.equal(base.confirmed(run.sql), new)
     print("initial R3 failure, healthy siblings, cold reopen and wrong-mode refusal passed", cut, new)
+
+
+def orders_isolation(run):
+    with run.process("init") as (ask, _):
+        ready = ask()
+        cut = run.seed()
+        base.equal(ready, {"ready": cut})
+        verify(run, ask, cut)
+        if run.count() == 1:
+            base.equal(ask("r2"), {"error": "unsupported command"})
+        previous = ask("orders")
+        base.equal(ask("begin"), {"ok": True})
+        failed = run.change("UPDATE orders SET amount=100 WHERE order_id=102;")
+        base.drain(run.sql, failed)
+        base.equal(ask("sales"), {"error": "expired"})
+        base.equal(ask("end"), {"error": "expired"})
+        frozen = dict(previous, failed=failed, status="quarantined", error_code="22003")
+        base.equal(ask("orders"), {"error": "quarantined"})
+        base.equal(ask("orders stale"), frozen)
+        verify(run, ask, failed)
+        reversal = run.change("UPDATE orders SET amount=10 WHERE order_id=102;")
+        base.drain(run.sql, reversal)
+        verify(run, ask, reversal)
+        base.equal(ask("orders stale"), frozen)
+    run.inspect(base.oracle(run.sql, reversal, frozen))
+    with run.process() as (ask, _):
+        base.equal(ask(), {"ready": reversal})
+        verify(run, ask, reversal)
+        base.equal(ask("orders stale"), frozen)
+        cut = run.change("UPDATE orders SET amount=-1 WHERE order_id=101;")
+        base.drain(run.sql, cut)
+        verify(run, ask, cut)
+        base.equal(ask("orders stale"), frozen)
+    print("orders isolation, expired pin and cold continuation passed", run.count(), failed, cut)
+
+
+def modes(binary, store):
+    for mode in (1, 2):
+        print("result-count", mode)
+        with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+              base.postgres(Path(name)) as (sql, _)):
+            run = Run(binary, Path(name), sql, bucket)
+            run.result_count = str(mode)
+            sql("INSERT INTO orders VALUES (104,2,8);")
+            with run.process("init") as (ask, _):
+                ready = ask()
+                cut = run.seed()
+                base.equal(ready, {"ready": cut})
+                verify(run, ask, cut)
+            cut = base.recovery(run, cut)
+            base.stalled(run, cut)
+            print("interrupted commits, redelivery and drained handoff passed", mode)
+        with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+              base.postgres(Path(name)) as (sql, _)):
+            run = Run(binary, Path(name), sql, bucket)
+            run.result_count = str(mode)
+            orders_isolation(run)
+        with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+              base.postgres(Path(name)) as (sql, _)):
+            run = Run(binary, Path(name), sql, bucket)
+            run.result_count = str(mode)
+            base.pressure(run)
+            print("deletion pressure, refusal and cold recovery passed", mode)
 
 
 def publication_trace(run, receiver):
@@ -364,9 +437,14 @@ def main():
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--capacity", action="store_true")
     parser.add_argument("--trace", action="store_true")
+    parser.add_argument("--modes", action="store_true")
     binary = parser.parse_args().binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, base.timeout)
     with bench.silo() as store:
+        if parser.parse_args().modes:
+            modes(binary, store)
+            print("MS-106 one- and two-result process checks passed")
+            return
         if parser.parse_args().trace:
             with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
                   base.postgres(Path(name)) as (sql, _)):
