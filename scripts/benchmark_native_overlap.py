@@ -240,7 +240,8 @@ if __name__ == "__main__":
                       "polling. The producer runs independently at 5/s; all cuts must be observed. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Counters cover complete "
-                       "proxy requests and delivered response bodies. No HTTP header bytes. "
+                       "proxy requests and upstream response bodies, including responses whose "
+                       "client may have disconnected. No HTTP header bytes. "
                        "Requests include retries but do not identify them. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:
