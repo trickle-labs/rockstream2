@@ -898,6 +898,9 @@ mod tests {
         cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
         let restored = State::restore_overlap(&db, &mut cold, 5).await?;
         assert_eq!(restored.read("r5")["rows"].as_array().unwrap().len(), 128);
+        let mut pin = super::super::Pin::None;
+        assert_eq!(pin.read(&restored, "begin"), json!({"ok":true}));
+        assert_eq!(pin.read(&restored, "r5")["rows"].as_array().unwrap().len(), 128);
         db.close().await?;
         Ok(())
     }
