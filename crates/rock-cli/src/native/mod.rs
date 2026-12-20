@@ -5,6 +5,8 @@ mod counters;
 mod db;
 #[cfg(test)]
 mod overlap_tests;
+#[cfg(feature = "test-retry-notifications")]
+mod retry_notifications;
 mod state;
 
 use cdc::Source;
@@ -254,6 +256,8 @@ pub(super) fn run() -> Outcome<()> {
     if env::var("ROCKSTREAM_NATIVE_EXCLUSIVE").as_deref() != Ok("confirmed") {
         return Err("exclusion required".into());
     }
+    #[cfg(feature = "test-retry-notifications")]
+    retry_notifications::initialize()?;
     // One controlled network namespace, even across unrelated HOME directories.
     // The supervisor separately excludes prior sessions, I/O and relaunch.
     let _owner = TcpListener::bind(("127.0.0.1", 45483)).map_err(|_| "owner busy")?;
@@ -422,6 +426,10 @@ async fn serve(
                 reply["peak_queued"] = json!(source.peak_queued);
                 reply["source_restart_lag"] = json!(lag);
                 reply["access"] = engine.counters.json();
+                #[cfg(feature = "test-retry-notifications")]
+                if let Some(notifications) = retry_notifications::snapshot()? {
+                    reply["retry_notifications"] = notifications;
+                }
                 outbox.try_send(reply)?;
             }
             Ok(cmd) => outbox.try_send(measured_read(
