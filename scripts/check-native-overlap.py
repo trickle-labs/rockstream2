@@ -79,13 +79,13 @@ def verify(run, ask, cut, frozen=None):
         if i == 2 and frozen is not None:
             base.equal(value, {"error": "quarantined"})
             value = ask("r3 stale")
-            base.equal(value["rows"], frozen)
+            base.equal(value, frozen)
         else:
             base.equal(value["cut"], cut)
             base.equal(value["rows"], bench.expected(run.sql, i))
 
 
-def group_failure(run):
+def group_failure(run, amount):
     with run.process("init") as (ask, _):
         ready = ask()
         cut = run.seed()
@@ -93,22 +93,35 @@ def group_failure(run):
         verify(run, ask, cut)
         prior = bench.expected(run.sql, 2)
         run.cache_snapshots = False
-        failed = run.change("UPDATE orders SET amount=60 WHERE order_id IN (101,102);")
+        failed = run.change(f"UPDATE orders SET amount={amount} WHERE order_id IN (101,102);")
         base.drain(run.sql, failed)
-        base.equal(run.sql("SELECT count(*) FROM orders WHERE amount=60"), "2")
+        base.equal(run.sql(f"SELECT count(*) FROM orders WHERE amount={amount}"), "2")
         run.sql("""DO $$ BEGIN PERFORM CAST(SUM(amount) AS numeric(4,2)) FROM orders
                   WHERE customer_id=1; RAISE EXCEPTION 'expected overflow';
                   EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END $$;""")
-        verify(run, ask, failed, prior)
+        frozen = {"cut": cut, "definition": 1, "failed": failed, "rows": prior,
+                  "status": "quarantined", "error_code": "22003"}
+        verify(run, ask, failed, frozen)
         reversal = run.change("UPDATE orders SET amount=10 WHERE order_id IN (101,102);")
         base.drain(run.sql, reversal)
-        verify(run, ask, reversal, prior)
+        verify(run, ask, reversal, frozen)
     with run.process() as (ask, _):
         base.equal(ask(), {"ready": reversal})
-        verify(run, ask, reversal, prior)
+        verify(run, ask, reversal, frozen)
         next_cut = run.change("UPDATE orders SET amount=-1 WHERE order_id=102;")
         base.drain(run.sql, next_cut)
-        verify(run, ask, next_cut, prior)
+        verify(run, ask, next_cut, frozen)
+    with run.worker("inspect-stale") as child:
+        result = json.loads(base.line(child.stdout))
+        base.equal(child.wait(timeout=20), 0)
+    run.drain()
+    base.equal(result["cut"], next_cut)
+    base.equal(result["r3"], frozen)
+    with run.worker("inspect") as child:
+        result = json.loads(base.line(child.stdout))
+        base.equal(child.wait(timeout=20), 0)
+    run.drain()
+    base.equal(result["r3"], {"error": "quarantined"})
     print("R3 overflow, reversal, restart and sign change passed", failed, reversal, next_cut)
 
 
@@ -203,9 +216,10 @@ def main():
             cut = base.recovery(run, cut)
             base.stalled(run, cut)
             print("Interrupted writes and delayed upload recovery passed")
-        with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
-              base.postgres(Path(name)) as (sql, _)):
-            group_failure(Run(binary, Path(name), sql, bucket))
+        for amount in (60, -60):
+            with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+                  base.postgres(Path(name)) as (sql, _)):
+                group_failure(Run(binary, Path(name), sql, bucket), amount)
         with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
               base.postgres(Path(name)) as (sql, _)):
             initial_failure(Run(binary, Path(name), sql, bucket))
