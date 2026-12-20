@@ -124,11 +124,85 @@ class Proxy(ThreadingHTTPServer):
             self.slots.release()
 
 
+class CountedStream:
+    """Count bytes delivered by the buffered HTTP stream, not physical TCP bytes."""
+    def __init__(self, stream):
+        self.stream = stream
+        self.bytes = 0
+        self.failed = False
+
+    def read(self, *args):
+        try:
+            data = self.stream.read(*args)
+        except OSError:
+            self.failed = True
+            raise
+        self.bytes += len(data)
+        return data
+
+    def readline(self, *args):
+        try:
+            data = self.stream.readline(*args)
+        except OSError:
+            self.failed = True
+            raise
+        self.bytes += len(data)
+        return data
+
+    def write(self, data):
+        try:
+            written = self.stream.write(data)
+        except OSError:
+            self.failed = True
+            raise
+        if written != len(data):
+            self.failed = True
+            raise OSError("partial HTTP write")
+        self.bytes += written
+        return written
+
+    def flush(self):
+        try:
+            return self.stream.flush()
+        except OSError:
+            self.failed = True
+            raise
+
+
 class Handler(BaseHTTPRequestHandler):
     timeout = 10
 
     def log_message(self, *_):
         pass
+
+    def handle_one_request(self):
+        original_read, original_write = self.rfile, self.wfile
+        incoming, outgoing = CountedStream(original_read), CountedStream(original_write)
+        self.rfile, self.wfile = incoming, outgoing
+        self.command = None
+        self.wire_finished = False
+        with self.server.bucket.lock:
+            self.server.bucket.wire_handler_iterations += 1
+        try:
+            super().handle_one_request()
+        finally:
+            self.rfile, self.wfile = original_read, original_write
+            with self.server.bucket.lock:
+                b = self.server.bucket
+                b.wire_handler_iterations -= 1
+                if incoming.bytes or outgoing.bytes or incoming.failed or outgoing.failed:
+                    operation = self.command if self.command in ("GET", "HEAD", "DELETE", "POST", "PUT") else "UNKNOWN"
+                    if operation == "GET" and not unquote(urlsplit(getattr(self, "path", "")).path).lstrip("/").partition("/")[2]:
+                        operation = "LIST"
+                    elif operation == "POST":
+                        operation = "MULTI_DELETE"
+                    counts = b.wire_operations.setdefault(operation, {"requests": 0, "request_bytes": 0,
+                                                                        "response_bytes": 0, "incomplete": 0})
+                    counts["requests"] += 1
+                    counts["request_bytes"] += incoming.bytes
+                    counts["response_bytes"] += outgoing.bytes
+                    if not self.wire_finished or incoming.failed or outgoing.failed:
+                        counts["incomplete"] += 1
 
     def forward(self):
         b = self.server.bucket
@@ -158,6 +232,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
+            self.wire_finished = True
         except OSError:
             b.transport_failure("delivery_failure", self.command)
 
@@ -182,6 +257,8 @@ class Bucket:
         self.operations = {}
         self.operations_by_class = {}
         self.transport_failures = {}
+        self.wire_operations = {}
+        self.wire_handler_iterations = 0
         self.compactions_capture = None
         self.compactions_capture_incomplete = False
         self.operations_inflight = 0
@@ -412,5 +489,6 @@ class Bucket:
                         operations=deepcopy(self.operations),
                         operations_by_class=deepcopy(self.operations_by_class),
                         transport_failures=deepcopy(self.transport_failures),
+                        wire_operations=deepcopy(self.wire_operations), wire_handler_iterations=self.wire_handler_iterations,
                         compactions_capture_incomplete=self.compactions_capture_incomplete,
                         operations_inflight=self.operations_inflight)

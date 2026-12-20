@@ -17,13 +17,17 @@ class Metrics(unittest.TestCase):
         bucket.operations = {"GET": {"statuses": {"404": 1}}}
         bucket.operations_by_class = {"wal": {"GET": {"statuses": {"404": 1}}}}
         bucket.transport_failures = {}
+        bucket.wire_operations = {"GET": {"requests": 1, "request_bytes": 20}}
+        bucket.wire_handler_iterations = 0
         bucket.operations_inflight = 0
         bucket.compactions_capture_incomplete = False
         snapshot = bucket.stats()
         bucket.operations["GET"]["statuses"]["404"] = 2
         bucket.operations_by_class["wal"]["GET"]["statuses"]["404"] = 2
+        bucket.wire_operations["GET"]["request_bytes"] = 40
         self.assertEqual(snapshot["operations"]["GET"]["statuses"]["404"], 1)
         self.assertEqual(snapshot["operations_by_class"]["wal"]["GET"]["statuses"]["404"], 1)
+        self.assertEqual(snapshot["wire_operations"]["GET"]["request_bytes"], 20)
 
     def test_incomplete_request_and_response_are_recorded(self):
         bucket = Bucket.__new__(Bucket)
