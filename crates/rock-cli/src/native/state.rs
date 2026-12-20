@@ -655,18 +655,21 @@ impl State {
             None => self.orders_cut == self.cut && orders == self.paired.len(),
             Some(lsn) => self.orders_cut.0 > 0 && self.orders_cut < lsn && lsn <= self.cut,
         };
-        if !valid
-            || self
-                .paired
-                .values()
-                .any(|(n, v)| n != v || !(-9999..=9999).contains(v))
-        {
+        if !valid {
             return Err("inconsistent order group".into());
         }
+        for (n, v) in self.paired.values() {
+            engine.counters.recovery(0, 1)?;
+            if n != v || !(-9999..=9999).contains(v) {
+                return Err("inconsistent order group".into());
+            }
+        }
+        super::counters::Counters::start();
         let actual = engine
             .sales
             .current_results()
             .map_err(|_| "restoring sales")?;
+        engine.counters.finish(false)?;
         if actual.len() != self.sales.len() {
             return Err("sales count".into());
         }
@@ -678,38 +681,36 @@ impl State {
             }
         }
         if let Some(o) = &self.overlap {
-            let compared = self
-                .sales
-                .len()
-                .checked_mul(
-                    usize::from(o.mode >= 2) + usize::from(o.mode == 5 && o.r3_failed.is_none()),
-                )
-                .and_then(|n| n.checked_add(o.r3.len()))
-                .ok_or("counter overflow")?;
-            engine.counters.recovery(0, compared)?;
             if !matches!(o.mode, 1 | 2 | 5) {
                 return Err("invalid result mode".into());
             }
-            if o.mode >= 2
-                && o.r2
-                    != self
-                        .sales
-                        .iter()
-                        .map(|(r, (n, _))| (r.clone(), *n))
-                        .collect()
-            {
-                return Err("inconsistent r2".into());
+            if o.mode >= 2 {
+                if o.r2.len() != self.sales.len() {
+                    return Err("inconsistent r2".into());
+                }
+                for (region, (count, _)) in &self.sales {
+                    engine.counters.recovery(0, 2)?;
+                    if o.r2.get(region) != Some(count) {
+                        return Err("inconsistent r2".into());
+                    }
+                }
             }
             if o.mode == 5 {
                 let valid = match o.r3_failed {
                     None => {
-                        o.r3_cut == self.cut
-                            && o.r3
-                                == self
-                                    .sales
-                                    .iter()
-                                    .map(|(r, (_, n))| (r.clone(), n.clone()))
-                                    .collect()
+                        if o.r3_cut != self.cut || o.r3.len() != self.sales.len() {
+                            false
+                        } else {
+                            let mut same = true;
+                            for (region, (_, value)) in &self.sales {
+                                engine.counters.recovery(0, 2)?;
+                                if o.r3.get(region) != Some(value) {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                            same
+                        }
                     }
                     Some(failed) if o.r3_cut.0 == 0 => {
                         o.r3.is_empty()
@@ -722,20 +723,25 @@ impl State {
                     }
                     Some(failed) => o.r3_cut < failed && failed <= self.cut,
                 };
-                if !valid
-                    || o.r3.values().any(|n| {
-                        n.parse::<i128>()
-                            .map_or(true, |v| !(-9999..=9999).contains(&v))
-                    })
-                {
+                if !valid {
                     return Err("inconsistent r3".into());
                 }
+                for n in o.r3.values() {
+                    engine.counters.recovery(0, 1)?;
+                    if n.parse::<i128>()
+                        .map_or(true, |v| !(-9999..=9999).contains(&v))
+                    {
+                        return Err("inconsistent r3".into());
+                    }
+                }
+                super::counters::Counters::start();
                 let rows = engine
                     .filtered
                     .as_ref()
                     .ok_or("missing filtered engine")?
                     .current_results()
                     .map_err(|_| "restoring filtered")?;
+                engine.counters.finish(true)?;
                 let mut r4 = BTreeMap::new();
                 let mut r5 = BTreeMap::new();
                 for (row, w) in rows {
@@ -748,8 +754,20 @@ impl State {
                         return Err("invalid filtered recovery".into());
                     }
                 }
-                if o.r4 != r4 || o.r5 != r5 {
+                if o.r4.len() != r4.len() || o.r5.len() != r5.len() {
                     return Err("inconsistent filtered results".into());
+                }
+                for (region, value) in &r4 {
+                    engine.counters.recovery(0, 2)?;
+                    if o.r4.get(region) != Some(value) {
+                        return Err("inconsistent filtered results".into());
+                    }
+                }
+                for (region, value) in &r5 {
+                    engine.counters.recovery(0, 2)?;
+                    if o.r5.get(region) != Some(value) {
+                        return Err("inconsistent filtered results".into());
+                    }
                 }
             } else if !o.r3.is_empty()
                 || !o.r4.is_empty()
@@ -897,10 +915,15 @@ mod tests {
         let mut cold = fresh(&plan, &schemas);
         cold.filtered = Some(JoinCountEngine::new(&plan, LIMITS).map_err(|_| "filtered plan")?);
         let restored = State::restore_overlap(&db, &mut cold, 5).await?;
+        assert_eq!(cold.counters.json()["recovery_source_rows"], 770);
+        assert_eq!(cold.counters.json()["recovery_result_rows"], 2560);
         assert_eq!(restored.read("r5")["rows"].as_array().unwrap().len(), 128);
         let mut pin = super::super::Pin::None;
         assert_eq!(pin.read(&restored, "begin"), json!({"ok":true}));
-        assert_eq!(pin.read(&restored, "r5")["rows"].as_array().unwrap().len(), 128);
+        assert_eq!(
+            pin.read(&restored, "r5")["rows"].as_array().unwrap().len(),
+            128
+        );
         db.close().await?;
         Ok(())
     }
