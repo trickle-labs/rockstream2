@@ -122,79 +122,100 @@ def run_arm(binary, store, count, repetition):
             start = ask()["ready"]
             verify(sql, ask, count, start)
             baseline = ask("stats")
-            prior = bucket.stats()
-            latencies = []
-            begin = time.monotonic()
-            cut = start
-            lock = threading.Lock()
-            boundaries = {}
-            def produce():
-                late = []
-                for index in range(96):
-                    target = begin + index / 5
-                    time.sleep(max(0, target - time.monotonic()))
-                    transaction_start = time.monotonic()
-                    late.append(transaction_start - target)
-                    position = checks.commit(sql, change(index))
-                    with lock:
-                        boundaries[position] = (index, transaction_start)
-                return position, max(late)
+            windows = []
+            for window in range(3):
+                before = ask("stats")
+                prior = bucket.stats()
+                latencies = []
+                begin = time.monotonic()
+                cut = start
+                lock = threading.Lock()
+                boundaries = {}
+                def produce(begin=begin, lock=lock, boundaries=boundaries):
+                    late = []
+                    for index in range(96):
+                        target = begin + index / 5
+                        time.sleep(max(0, target - time.monotonic()))
+                        transaction_start = time.monotonic()
+                        late.append(transaction_start - target)
+                        position = checks.commit(sql, change(index))
+                        with lock:
+                            boundaries[position] = (index, transaction_start)
+                    return position, max(late)
 
-            seen = set()
-            next_read = begin
-            with ThreadPoolExecutor(1) as pool:
-                producer = pool.submit(produce)
-                while len(seen) < 96:
-                    time.sleep(max(0, next_read - time.monotonic()))
-                    if time.monotonic() - next_read >= .1:
-                        raise AssertionError("snapshot read schedule missed")
-                    next_read += .1
-                    checks.equal(ask("begin"), {"ok": True})
-                    values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
-                    padding = [ask("sales") for _ in range(5 - count)]
-                    for value in padding:
-                        checks.equal(value, values[0])
-                    orders = ask("orders")
-                    checks.equal(ask("end"), {"ok": True})
-                    observed = time.monotonic()
-                    published = values[0]["cut"]
-                    if published != start and published not in seen:
-                        deadline = time.monotonic() + 20
-                        while True:
-                            with lock:
-                                entry = boundaries.get(published)
-                            if entry is not None:
+                seen = set()
+                next_read = begin
+                with ThreadPoolExecutor(1) as pool:
+                    producer = pool.submit(produce)
+                    while len(seen) < 96:
+                        time.sleep(max(0, next_read - time.monotonic()))
+                        if time.monotonic() - next_read >= .1:
+                            raise AssertionError("snapshot read schedule missed")
+                        next_read += .1
+                        checks.equal(ask("begin"), {"ok": True})
+                        values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
+                        padding = [ask("sales") for _ in range(5 - count)]
+                        for value in padding:
+                            checks.equal(value, values[0])
+                        orders = ask("orders")
+                        checks.equal(ask("end"), {"ok": True})
+                        observed = time.monotonic()
+                        published = values[0]["cut"]
+                        if published != start and published not in seen:
+                            deadline = time.monotonic() + 20
+                            while True:
+                                with lock:
+                                    entry = boundaries.get(published)
+                                if entry is not None:
+                                    break
+                                if producer.done() or time.monotonic() > deadline:
+                                    raise AssertionError("no source transaction for cut")
+                                time.sleep(.001)
+                            index, transaction_start = entry
+                            rows, order_rows = oracle[index]
+                            for i, value in enumerate(values):
+                                if value["cut"] != published or value["status"] != "active":
+                                    raise AssertionError("unmatched snapshot")
+                                checks.equal(value["rows"], rows[i])
+                            checks.equal(orders["cut"], published)
+                            checks.equal(orders["rows"], order_rows)
+                            seen.add(published)
+                            latencies.append(observed - transaction_start)
+                        if producer.done():
+                            cut, offer_lateness = producer.result()
+                            if published == cut:
                                 break
-                            if producer.done() or time.monotonic() > deadline:
-                                raise AssertionError("no source transaction for cut")
-                            time.sleep(.001)
-                        index, transaction_start = entry
-                        rows, order_rows = oracle[index]
-                        for i, value in enumerate(values):
-                            if value["cut"] != published or value["status"] != "active":
-                                raise AssertionError("unmatched snapshot")
-                            checks.equal(value["rows"], rows[i])
-                        checks.equal(orders["cut"], published)
-                        checks.equal(orders["rows"], order_rows)
-                        seen.add(published)
-                        latencies.append(observed - transaction_start)
-                    if producer.done():
-                        cut, offer_lateness = producer.result()
-                        if published == cut:
-                            break
-                    if time.monotonic() - begin > 60:
-                        raise TimeoutError("producer or publication failed to drain")
-            if len(seen) != 96:
-                raise AssertionError(f"latency observation missed cuts: {len(seen)}/96")
-            if offer_lateness >= .2:
-                raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
-            elapsed = time.monotonic() - begin
-            after = ask("stats")
-            steady = bucket.stats()
-            ask("maintain")
-            time.sleep(4)
-            settled = ask("collect")
-            collected = bucket.stats()
+                        if time.monotonic() - begin > 60:
+                            raise TimeoutError("producer or publication failed to drain")
+                if len(seen) != 96:
+                    raise AssertionError(f"latency observation missed cuts: {len(seen)}/96")
+                if offer_lateness >= .2:
+                    raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
+                elapsed = time.monotonic() - begin
+                after = ask("stats")
+                steady = bucket.stats()
+                ask("maintain")
+                time.sleep(4)
+                settled = ask("collect")
+                collected = bucket.stats()
+                if (settled["last_compacted"] == before["last_compacted"]
+                        or settled["replay_after"] <= before["replay_after"]
+                        or collected["sst_deleted"] <= prior["sst_deleted"]):
+                    raise AssertionError("missing compaction or physical deletion")
+                if settled["objects"] > 32 or settled["bytes"] > 256 * 1024:
+                    raise AssertionError("post-drain storage budget")
+                windows.append({"window": window, "elapsed_seconds": elapsed,
+                                "transactions_per_second": 96 / elapsed,
+                                "latency_p50": percentile(latencies, .5),
+                                "latency_p99": percentile(latencies, .99),
+                                "latency_max": max(latencies),
+                                "operations": delta(prior["operations"], steady["operations"]),
+                                "settled": settled, "peak_queued": after.get("peak_queued")})
+                start = cut
+            for field, allowance in (("objects", 8), ("bytes", 65536)):
+                values = [window["settled"][field] for window in windows]
+                if max(values) - min(values) > allowance:
+                    raise AssertionError(f"growing settled {field}: {values}")
             print("quit", file=process.stdin, flush=True)
             _, status, usage = os.wait4(process.pid, 0)
             process.returncode = os.waitstatus_to_exitcode(status)
@@ -218,16 +239,16 @@ def run_arm(binary, store, count, repetition):
         bucket.drain()
         cold_after = bucket.stats()
         return {
-            "results": count, "repetition": repetition, "transactions": 96,
-            "elapsed_seconds": elapsed, "transactions_per_second": 96 / elapsed,
+            "results": count, "repetition": repetition, "transactions": 288, "windows": windows,
+            "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": 96 / elapsed,
             "maximum_offer_lateness_seconds": offer_lateness,
             "latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
                                       "max": max(latencies)},
             "worker_cpu_seconds": usage.ru_utime + usage.ru_stime,
             "peak_rss_bytes_darwin": usage.ru_maxrss,
             "state_counters_start": baseline, "state_counters_end": after,
-            "steady_operations": delta(prior["operations"], steady["operations"]),
-            "admin_operations": delta(steady["operations"], collected["operations"]),
+            "final_window_steady_operations": delta(prior["operations"], steady["operations"]),
+            "final_window_admin_operations": delta(steady["operations"], collected["operations"]),
             "cold_recovery_operations": delta(cold_before["operations"], cold_recovered["operations"]),
             "cold_check_and_update_operations": delta(cold_recovered["operations"], cold_after["operations"]),
             "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
