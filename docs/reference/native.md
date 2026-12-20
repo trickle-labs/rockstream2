@@ -32,6 +32,7 @@ cluster. Keep this shell open. All data here is temporary.
 
 ```sh
 cargo build --locked -p rock-cli
+export LC_ALL=C TZ=UTC
 export ROCKSTREAM_PG_SOCKET="$(mktemp -d /private/tmp/rs.XXXXXXXX)"
 export PGHOST="$ROCKSTREAM_PG_SOCKET" PGUSER=postgres PGDATABASE=postgres PGPORT=5432
 export PGDATA="$PGHOST/pg"

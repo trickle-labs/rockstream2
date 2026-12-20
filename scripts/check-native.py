@@ -1,19 +1,18 @@
-#!/usr/bin/env python3
 """Mac MS-105 process regression. Requires native PostgreSQL 18.7 on PATH."""
 # Adapted from the #685 real PostgreSQL oracle and process harness at f436254e.
 import argparse
 import json
 import os
-from pathlib import Path
 import select
 import signal
-from concurrent.futures import ThreadPoolExecutor
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from native_silo import silo
+from pathlib import Path
 
+from native_silo import silo
 
 ROOT = Path(__file__).resolve().parents[1]
 QUERY = (ROOT / "fixtures/w1g/query.sql").read_text().strip().rstrip(";")
@@ -467,7 +466,7 @@ def churn(run, ask, cut, frozen):
         peak_queue = peak_source_lag = 0
         start = time.monotonic()
 
-        def offer():
+        def offer(start, expected):
             for n in range(96):
                 time.sleep(max(0, start + n / 5 - time.monotonic()))
                 if n == 95:
@@ -482,7 +481,7 @@ def churn(run, ask, cut, frozen):
 
         # Neither a slow read nor worker backpressure throttles the producer.
         with ThreadPoolExecutor(1) as pool:
-            producing = pool.submit(offer)
+            producing = pool.submit(offer, start, expected)
             for n in range(96):
                 time.sleep(max(0, start + (n + 0.5) / 5 - time.monotonic()))
                 equal(ask("begin"), {"ok": True})
@@ -732,26 +731,47 @@ def stalled_compaction(run):
 def pressure(run):
     sql, bucket = run.sql, run.bucket
     change = "UPDATE orders SET amount=21-amount WHERE order_id=101;"
-    with run.process("init", kill=True) as (ask, _):
-        equal(ask(), {"ready": run.seed()})
+    # The idle monitor and the next admission can both detect pressure.
+    # Require the real refusal, then kill a replacement under the same debt
+    # with one unacknowledged transaction queued at a deterministic barrier.
+    with run.process("init", error="storage pressure") as (ask, child):
+        ready = ask()
+        cut = run.seed()
+        equal(ready, {"ready": cut})
         bucket.arm("deletes")
         bucket.wait()
+        prior = oracle(sql, cut)
         for _ in range(256):
-            cut = run.change(change)
-            drain(sql, cut)
+            new = run.change(change)
+            deadline = time.monotonic() + 5
+            while confirmed(sql) == cut and not select.select([child.stdout], [], [], 0.01)[0]:
+                if time.monotonic() >= deadline:
+                    raise AssertionError("missing pressure decision")
+            if confirmed(sql) == cut:
+                break
+            equal(confirmed(sql), new)
+            cut = new
+            prior = oracle(sql, cut)
             if bucket.stats()["live_count"] >= 256:
                 break
         else:
             raise AssertionError("ordinary storage pressure not reached")
-        prior = oracle(sql, cut)
-        check(ask, prior)
+    if bucket.stats()["live_count"] < 256:
+        raise AssertionError("refused before ordinary capacity")
     equal(confirmed(sql), cut)
     bucket.arm("deletes")
-    with run.process(error="storage pressure") as (ask, _):
-        equal(ask(), {"ready": cut})
-        check(ask, prior)
-        bucket.wait()
+    run.inspect(prior)
+    if cut == new:
         new = run.change(change)
+    bucket.arm("deletes")
+    with run.process(fault="pending", kill=True) as (ask, child):
+        equal(ask(), {"ready": cut})
+        equal(line(child.stderr), "HIT pending")
+        bucket.wait()
+        equal(confirmed(sql), cut)
+    bucket.arm("deletes")
+    with run.process(error="storage pressure"):
+        bucket.wait()
     equal(confirmed(sql), cut)
     run.inspect(prior)
     with run.process() as (ask, _):
