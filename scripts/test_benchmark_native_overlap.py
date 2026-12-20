@@ -1,9 +1,22 @@
 import unittest
 
-from benchmark_native_overlap import access_delta, class_delta, delta, percentile
+from benchmark_native_overlap import (
+    access_delta,
+    class_delta,
+    delta,
+    percentile,
+    require_event_cuts,
+)
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_event_cuts_reject_missing_and_extra_events(self):
+        require_event_cuts({10, 20}, {10: 1.0, 20: 2.0})
+        with self.assertRaises(AssertionError):
+            require_event_cuts({10}, {10: 1.0, 20: 2.0})
+        with self.assertRaises(AssertionError):
+            require_event_cuts({10, 20}, {10: 1.0})
+
     def test_object_class_delta_rejects_missing_class(self):
         self.assertEqual(class_delta({"wal": {"PUT": {"requests": 1}}},
                                      {"wal": {"PUT": {"requests": 3}}})["wal"]["PUT"]["requests"], 2)
