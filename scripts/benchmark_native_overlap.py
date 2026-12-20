@@ -82,6 +82,20 @@ def check_snapshot_lateness(target, now):
         raise AssertionError("snapshot read schedule missed")
 
 
+def require_snapshot_schedule(begin, rate, samples):
+    period = snapshot_period(rate)
+    if not samples or len(samples) > 1024:
+        raise AssertionError("snapshot schedule sample capacity")
+    previous = None
+    for index, (target, actual) in enumerate(samples):
+        if (not math.isfinite(target) or not math.isfinite(actual)
+                or abs(target - (begin + index * period)) > .000001
+                or actual < target or (previous is not None and actual < previous)):
+            raise AssertionError("invalid snapshot schedule sample")
+        check_snapshot_lateness(target, actual)
+        previous = actual
+
+
 def class_delta(before, after):
     if set(before) - set(after):
         raise ValueError("object class disappeared")
@@ -337,12 +351,17 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                     return position, max(late)
 
                 seen = set()
+                snapshot_schedule = []
                 next_read = begin
                 with ThreadPoolExecutor(1) as pool:
                     producer = pool.submit(produce)
                     while True:
                         time.sleep(max(0, next_read - time.monotonic()))
-                        check_snapshot_lateness(next_read, time.monotonic())
+                        actual_start = time.monotonic()
+                        check_snapshot_lateness(next_read, actual_start)
+                        if len(snapshot_schedule) == 1024:
+                            raise AssertionError("snapshot schedule sample capacity")
+                        snapshot_schedule.append((next_read, actual_start))
                         next_read += read_period
                         checks.equal(ask("begin"), {"ok": True})
                         values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
@@ -409,6 +428,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 if len(latencies) != 96:
                     raise AssertionError(f"missing source boundaries: {len(latencies)}/96")
                 require_latency_samples(boundaries, raw_latencies)
+                require_snapshot_schedule(begin, snapshot_rate, snapshot_schedule)
                 elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, time.monotonic())
                 postprocess_start = time.monotonic()
                 xids = [item[2] for item in boundaries.values()]
@@ -446,6 +466,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "event_latency_samples": raw_latencies,
                                 "event_receipt_monotonic_ns": event_receipts,
                                 "sampled_snapshot_cut_ids": sorted(seen),
+                                "snapshot_schedule": snapshot_schedule,
                                 "read_responses": read_responses,
                                 "source_clock_samples": [(cut, item[2], item[3], item[4], item[5])
                                                          for cut, item in boundaries.items()],
@@ -589,7 +610,8 @@ if __name__ == "__main__":
                       "Trace-collection duration starts at the last sampled response and includes subsequent "
                       "oracle checks and one stats call. "
                        f"At {args.snapshot_rate} snapshots/s, each issues five result reads; smaller arms repeat sales. "
-                       "Each snapshot must start less than 100 ms late. "
+                       "Snapshot and source schedules share the same initial target; starts and targets are "
+                       "retained, each start must be less than 100 ms late. Equal rates may coalesce cuts. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Cold recovery phase "
                        "includes one stats request. Counters cover complete "
