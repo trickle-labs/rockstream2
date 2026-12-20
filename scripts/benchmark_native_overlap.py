@@ -8,7 +8,9 @@ import platform
 import signal
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -90,12 +92,32 @@ def verify(sql, ask, count, cut):
         checks.equal(actual["rows"], expected(sql, index))
     checks.equal(ask("orders"), checks.oracle(sql, cut)[1])
 
+def change(index):
+    amount = (-100, 0, 100)[index % 3]
+    return f"""
+        UPDATE customers SET region=CASE region WHEN 'North' THEN 'West' ELSE 'North' END
+        WHERE customer_id=1;
+        UPDATE orders SET amount={amount}/100.0 WHERE order_id=102;
+        DELETE FROM orders WHERE order_id=103;
+        INSERT INTO orders VALUES (103,2,7);
+    """
+
 
 def run_arm(binary, store, count, repetition):
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
           checks.postgres(Path(name)) as (sql, _)):
         root = Path(name)
         sql("INSERT INTO orders VALUES (105,8,-1);")
+        oracle = []
+        for index in range(96):
+            sql("BEGIN;" + change(index) + "COMMIT;")
+            oracle.append(([expected(sql, i) for i in range(count)],
+                           checks.oracle(sql, 1)[1]["rows"]))
+        sql("""
+            TRUNCATE customers,orders;
+            INSERT INTO customers VALUES (1,'North'),(2,'South');
+            INSERT INTO orders VALUES (101,1,10),(102,1,20),(103,2,7),(105,8,-1);
+        """)
         with worker(binary, root, bucket, count, "init") as (process, ask):
             start = ask()["ready"]
             verify(sql, ask, count, start)
@@ -104,26 +126,61 @@ def run_arm(binary, store, count, repetition):
             latencies = []
             begin = time.monotonic()
             cut = start
-            for index in range(96):
-                time.sleep(max(0, begin + index / 5 - time.monotonic()))
-                transaction_start = time.monotonic()
-                amount = (-100, 0, 100)[index % 3]
-                cut = checks.commit(sql, f"""
-                    UPDATE customers SET region=CASE region WHEN 'North' THEN 'West' ELSE 'North' END
-                    WHERE customer_id=1;
-                    UPDATE orders SET amount={amount}/100.0 WHERE order_id=102;
-                    DELETE FROM orders WHERE order_id=103;
-                    INSERT INTO orders VALUES (103,2,7);
-                """)
-                while True:
-                    published = ask("sales")
-                    if published["cut"] == cut:
-                        break
-                    if published["cut"] > cut or time.monotonic() - transaction_start > 20:
-                        raise AssertionError("publication cut missed")
-                    time.sleep(0.01)
-                latencies.append(time.monotonic() - transaction_start)
-                verify(sql, ask, count, cut)
+            lock = threading.Lock()
+            boundaries = {}
+            def produce():
+                late = []
+                for index in range(96):
+                    target = begin + index / 5
+                    time.sleep(max(0, target - time.monotonic()))
+                    transaction_start = time.monotonic()
+                    late.append(transaction_start - target)
+                    position = checks.commit(sql, change(index))
+                    with lock:
+                        boundaries[position] = (index, transaction_start)
+                return position, max(late)
+
+            seen = set()
+            with ThreadPoolExecutor(1) as pool:
+                producer = pool.submit(produce)
+                while len(seen) < 96:
+                    checks.equal(ask("begin"), {"ok": True})
+                    values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
+                    orders = ask("orders")
+                    checks.equal(ask("end"), {"ok": True})
+                    observed = time.monotonic()
+                    published = values[0]["cut"]
+                    if published != start and published not in seen:
+                        deadline = time.monotonic() + 20
+                        while True:
+                            with lock:
+                                entry = boundaries.get(published)
+                            if entry is not None:
+                                break
+                            if producer.done() or time.monotonic() > deadline:
+                                raise AssertionError("no source transaction for cut")
+                            time.sleep(.001)
+                        index, transaction_start = entry
+                        rows, order_rows = oracle[index]
+                        for i, value in enumerate(values):
+                            if value["cut"] != published or value["status"] != "active":
+                                raise AssertionError("unmatched snapshot")
+                            checks.equal(value["rows"], rows[i])
+                        checks.equal(orders["cut"], published)
+                        checks.equal(orders["rows"], order_rows)
+                        seen.add(published)
+                        latencies.append(observed - transaction_start)
+                    if producer.done():
+                        cut, offer_lateness = producer.result()
+                        if published == cut:
+                            break
+                    if time.monotonic() - begin > 60:
+                        raise TimeoutError("producer or publication failed to drain")
+                    time.sleep(.005)
+            if len(seen) != 96:
+                raise AssertionError(f"latency observation missed cuts: {len(seen)}/96")
+            if offer_lateness >= .2:
+                raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
             elapsed = time.monotonic() - begin
             after = ask("stats")
             steady = bucket.stats()
@@ -156,6 +213,7 @@ def run_arm(binary, store, count, repetition):
         return {
             "results": count, "repetition": repetition, "transactions": 96,
             "elapsed_seconds": elapsed, "transactions_per_second": 96 / elapsed,
+            "maximum_offer_lateness_seconds": offer_lateness,
             "latency_upper_seconds": {"p50": percentile(latencies, .5), "p99": percentile(latencies, .99),
                                       "max": max(latencies)},
             "worker_cpu_seconds": usage.ru_utime + usage.ru_stime,
@@ -178,8 +236,9 @@ if __name__ == "__main__":
     binary = args.binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, checks.timeout)
     print(json.dumps({"binary": str(binary), "platform": platform.platform(),
-                      "note": "Latency is transaction-start to readable cut, including PostgreSQL "
-                       "COMMIT lookup and polling. Steady operations include continuous maintenance "
+                      "note": "Latency is transaction-start through a complete snapshot read, including "
+                      "polling. The producer runs independently at 5/s; all cuts must be observed. "
+                      "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Counters cover complete "
                        "proxy requests and delivered response bodies. No HTTP header bytes. "
                        "Requests include retries but do not identify them. CPU and RSS cover the "
