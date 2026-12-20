@@ -12,6 +12,9 @@ class MeasurementTests(unittest.TestCase):
         self.assertEqual(access_delta(before, after)["unfiltered"]["probes"], 3)
         with self.assertRaises(ValueError):
             access_delta(after, before)
+        after["filtered"] = None
+        with self.assertRaises(ValueError):
+            access_delta(before, after)
 
     def test_counter_delta_and_missing_class(self):
         self.assertEqual(delta({"GET": {"requests": 3}},

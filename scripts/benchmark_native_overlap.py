@@ -74,6 +74,8 @@ def access_delta(before, after):
     name = "result_map_accesses"
     result[name] = delta({name: before[name]}, {name: after[name]})[name]
     for name in ("unfiltered", "filtered"):
+        if (before[name] is None) != (after[name] is None):
+            raise ValueError("engine counter presence changed")
         result[name] = None if before[name] is None else delta({name: before[name]}, {name: after[name]})[name]
     return result
 
@@ -310,8 +312,9 @@ if __name__ == "__main__":
                        "client may have disconnected. No HTTP header bytes. "
                        "Completed operations are charged to their completion phase; concurrent "
                        "operations may cross phase boundaries. Partial uploads are excluded. "
-                       "Automatic per-call retries are configured to zero; separate maintenance "
-                       "reschedules are not identified. CPU and RSS cover the "
+                       "Object-store retries are configured to zero at client and SlateDB layers. "
+                       "One initial LIST 503 negative control observed no retry; other calls "
+                       "and maintenance reschedules are not independently classified. CPU and RSS cover the "
                        "entire first worker lifetime, including checks and collection."}))
     with silo() as store:
         for repetition in range(3):
