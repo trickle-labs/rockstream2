@@ -4,6 +4,8 @@
 
 Rockstream 2 maintains exact SQL materialized views over changing data, shares computation and state across an entire workload, and separates maintenance from serving on object storage. Its core contract is simple: every published result equals the declared query evaluated at its declared input cut, within explicit numeric semantics.
 
+**Local development.** Try the opt-in [embedded PostgreSQL CDC quickstart](docs/quickstart-embedded.md) on a Mac. This separate SQLite profile keeps the [v11 quickstart](docs/quickstart-local.md) and default command intact.
+
 ## Why Rockstream 2
 
 Existing streaming databases typically force a painful trade-off between operational complexity (running external ZooKeeper/etcd/catalog clusters), single-view duplication (maintaining separate state per view), or weak cloud economics. Rockstream 2 targets a distinct design point:

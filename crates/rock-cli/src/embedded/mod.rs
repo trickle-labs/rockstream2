@@ -162,6 +162,7 @@ struct Reader {
     db: Connection,
     pin: Pin,
     checkpoints: u64,
+    peak_wal: u64,
 }
 
 impl Reader {
@@ -174,6 +175,7 @@ impl Reader {
     }
 
     fn maintain(&mut self, writer: &Connection, wal: u64) -> Outcome<()> {
+        self.peak_wal = self.peak_wal.max(wal);
         self.expire(wal >= 1024 * 1024)?;
         if wal >= 256 * 1024 && !matches!(self.pin, Pin::Held(_)) {
             let busy: i64 =
@@ -241,7 +243,7 @@ impl Reader {
                 let (pages,free,receipts):(u64,u64,u64)=self.db.query_row(
                     "SELECT page_count,freelist_count,(SELECT count(*) FROM head) FROM pragma_page_count,pragma_freelist_count",[],
                     |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-                json!({"cut":cut,"floor":cut,"receipts":receipts,"checkpoints":self.checkpoints,"pages":pages,"free":free,"wal":wal})
+                json!({"cut":cut,"floor":cut,"receipts":receipts,"checkpoints":self.checkpoints,"pages":pages,"free":free,"wal":wal,"peak_wal":self.peak_wal})
             }
             _ => json!({"error":"unsupported command"}),
         };
@@ -306,6 +308,7 @@ pub(super) fn run() -> Outcome<()> {
         )?,
         pin: Pin::None,
         checkpoints: 0,
+        peak_wal: 0,
     };
     let mut lag = source.retention()?;
     let mut monitored = Instant::now();

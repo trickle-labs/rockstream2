@@ -142,7 +142,7 @@ def timeout(*_):
 
 
 @contextmanager
-def process(binary, root, fault=None):
+def process(binary, root, fault=None, diagnostics=None):
     store = root / "store"
     env = {"ROCKSTREAM_PG_SOCKET": str(root)}
     if fault:
@@ -151,7 +151,7 @@ def process(binary, root, fault=None):
     mode = "resume" if store.exists() else "init"
     with subprocess.Popen([binary, "embedded", mode, store], env=env, text=True,
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          stderr=subprocess.PIPE if fault else None) as child:
+                          stderr=subprocess.PIPE if fault else diagnostics) as child:
 
         def ask(command=None):
             if command:
@@ -312,6 +312,24 @@ def churn(ask, root, sql, frozen):
     return cut
 
 
+@contextmanager
+def full_pipe():
+    # Regression for a requested keepalive blocking reader expiry on stderr.
+    read, write = os.pipe()
+    try:
+        os.set_blocking(write, False)
+        try:
+            while os.write(write, b"x" * 4096):
+                pass
+        except BlockingIOError:
+            pass
+        os.set_blocking(write, True)
+        yield write
+    finally:
+        os.close(read)
+        os.close(write)
+
+
 def groups(binary, root, sql, cut):
     # Queue a deterministic group error and its reversal before reconnect.
     _, good = oracle(sql, cut)
@@ -325,7 +343,7 @@ def groups(binary, root, sql, cut):
            EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END $$;""")
     frozen = dict(good, failed=failed, status="quarantined", error_code="22003")
     reversed_cut = commit(sql, "UPDATE orders SET amount=11 WHERE order_id=102;")
-    with process(binary, root) as (ask, _):
+    with full_pipe() as pipe, process(binary, root, diagnostics=pipe) as (ask, _):
         equal(ask(), {"ready": cut})
         drain(sql, reversed_cut)
         check(ask, oracle(sql, reversed_cut, frozen))
@@ -336,7 +354,7 @@ def groups(binary, root, sql, cut):
         equal(attempt.returncode, 1)
         equal(attempt.stdout, "")
         equal(ask("begin"), {"ok": True})
-        time.sleep(2.1)
+        time.sleep(2.5)
         equal(ask("sales"), {"error": "expired"})
         equal(ask("end"), {"error": "expired"})
         cut = churn(ask, root, sql, frozen)

@@ -8,7 +8,6 @@ use rock_core::{
 use rock_engine::JoinCountEngine;
 use rock_meta::RelationSchema;
 use rusqlite::{Connection, params};
-
 use std::{collections::BTreeSet, error::Error};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
