@@ -97,6 +97,20 @@ def timed_request(ask, command, timings):
         timings.append((command, start, time.monotonic_ns()))
 
 
+def read_snapshot(ask, count):
+    """Read and validate the same result set used by the scheduled benchmark loop."""
+    started = time.monotonic()
+    commands = []
+    checks.equal(timed_request(ask, "begin", commands), {"ok": True})
+    values = [timed_request(ask, "sales" if i == 0 else f"r{i + 1}", commands) for i in range(count)]
+    padding = [timed_request(ask, "sales", commands) for _ in range(5 - count)]
+    for value in padding:
+        checks.equal(value, values[0])
+    orders = timed_request(ask, "orders", commands)
+    checks.equal(timed_request(ask, "end", commands), {"ok": True})
+    return values, orders, {"snapshot": time.monotonic() - started, "commands_ns": commands}
+
+
 def process_cpu_diagnostic(pid):
     result = subprocess.run(["ps", "-p", str(pid), "-o", "%cpu=,time=,state="],
                             capture_output=True, text=True, timeout=1, check=False)
@@ -382,6 +396,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
           checks.postgres(Path(name)) as (sql, restart)):
         root = Path(name)
+        postgresql_server_version = sql("SELECT version()")
         sql("ALTER SYSTEM SET track_commit_timestamp = 'on'")
         restart()
         checks.equal(sql("SHOW track_commit_timestamp"), "on")
@@ -477,17 +492,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError("snapshot schedule sample capacity")
                         snapshot_schedule.append((next_read, actual_start))
                         next_read = begin + len(snapshot_schedule) * read_period
-                        snapshot_started = time.monotonic()
-                        commands = []
-                        checks.equal(timed_request(ask, "begin", commands), {"ok": True})
-                        values = [timed_request(ask, "sales" if i == 0 else f"r{i + 1}", commands) for i in range(count)]
-                        padding = [timed_request(ask, "sales", commands) for _ in range(5 - count)]
-                        for value in padding:
-                            checks.equal(value, values[0])
-                        orders = timed_request(ask, "orders", commands)
-                        checks.equal(timed_request(ask, "end", commands), {"ok": True})
+                        values, orders, previous_stages = read_snapshot(ask, count)
                         response_mono, response_wall, response_bracket = clock_pair()
-                        previous_stages = {"snapshot": time.monotonic() - snapshot_started, "commands_ns": commands}
                         clock_offsets.append(response_wall - response_mono)
                         clock_brackets.append(response_bracket)
                         published = values[0]["cut"]
@@ -672,6 +678,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
             (capture_dir / "metadata.json").write_text(json.dumps(capture_result, indent=2) + "\n")
         return {
             "results": count, "repetition": repetition, "unrelated_pairs": unrelated,
+            "postgresql_server_version": postgresql_server_version,
             "snapshot_rate_per_second": snapshot_rate,
             "transactions": 288, "windows": windows,
             "final_window_elapsed_seconds": elapsed, "final_window_transactions_per_second": 96 / elapsed,
