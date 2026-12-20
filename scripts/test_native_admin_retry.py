@@ -13,6 +13,18 @@ def row(ordinal, method, path, target, status):
 
 
 class AdminRetryEvidenceTests(unittest.TestCase):
+    def test_terminal_requires_actual_open_deadline_and_duration(self):
+        module.validate_terminal(1, "", "native: Authority::open deadline", 12.0)
+        for code, output, error, elapsed in (
+            (1, "", "unrelated error", 12.0),
+            (1, "", "Authority::open deadline", 2.0),
+            (1, "", "Authority::open deadline", 17.0),
+            (0, "", "Authority::open deadline", 12.0),
+            (1, "ready", "Authority::open deadline", 12.0),
+        ):
+            with self.assertRaises(AssertionError):
+                module.validate_terminal(code, output, error, elapsed)
+
     def test_transient_requires_inventory_discovery_same_target_and_retry(self):
         initial = [
             row(1, "GET", "/bucket?list-type=2", False, 200),
@@ -23,6 +35,7 @@ class AdminRetryEvidenceTests(unittest.TestCase):
         self.assertEqual(len(module.validate_records(initial, False)), 2)
         for invalid in (
             initial[1:],
+            [dict(initial[1], ordinal=1), dict(initial[0], ordinal=2), *initial[2:]],
             [initial[0], *initial[2:]],
             initial[:3],
             initial[:3] + [dict(initial[3], path="/bucket/other.manifest")],

@@ -90,6 +90,8 @@ def validate_records(records, persistent):
             (discovery if any("/manifest" in prefix for prefix in prefixes) else inventory).append(record)
     if not inventory or not discovery:
         raise AssertionError(f"missing distinct inventory and manifest discovery: {records}")
+    if inventory[0]["ordinal"] >= discovery[0]["ordinal"]:
+        raise AssertionError("manifest discovery preceded inventory")
     if any(record["method"] in ("PUT", "POST", "DELETE") for record in records):
         raise AssertionError("writer mutated objects before Admin read completed")
     return targets
@@ -98,6 +100,12 @@ def validate_records(records, persistent):
 def expect_results(run, ask, cut):
     base.equal(ask()["ready"], cut)
     overlap.verify(run, ask, cut)
+
+
+def validate_terminal(returncode, output, error, elapsed):
+    if (returncode != 1 or output or "Authority::open deadline" not in error
+            or not 11 <= elapsed <= 16):
+        raise AssertionError(f"persistent failure did not reach the open deadline: {returncode}, {elapsed}, {output!r}, {error!r}")
 
 
 def run_case(binary, store, persistent):
@@ -122,8 +130,7 @@ def run_case(binary, store, persistent):
             if persistent:
                 output, error = child.communicate("", timeout=18)
                 elapsed = time.monotonic() - start
-                if child.returncode != 1 or output or elapsed > 16:
-                    raise AssertionError(f"persistent failure did not stop safely: {child.returncode}, {elapsed}, {output!r}, {error!r}")
+                validate_terminal(child.returncode, output, error, elapsed)
             else:
                 def ask(command=None):
                     if command:
@@ -135,9 +142,11 @@ def run_case(binary, store, persistent):
                 if child.returncode != 0 or output:
                     raise AssertionError(f"transient recovery failed: {child.returncode}, {output!r}, {error!r}")
                 elapsed = time.monotonic() - start
+        # Include requests already in flight at exit before freezing the evidence.
+        run.drain()
+        base.equal(bucket.active(), 0)
         records = bucket.disarm()
         targets = validate_records(records, persistent)
-        run.drain()
         base.equal(base.confirmed(sql), cut)
         if persistent:
             base.equal(bucket.inventory(), before_objects)
@@ -149,7 +158,9 @@ def run_case(binary, store, persistent):
             overlap.verify(run, ask, next_cut)
         print(json.dumps({"persistent": persistent, "elapsed_seconds": elapsed,
                           "target_attempts": len(targets), "records": records,
-                          "confirmed_cut": cut, "next_cut": next_cut}), flush=True)
+                          "confirmed_cut": cut, "next_cut": next_cut,
+                          "terminal_error": error if persistent else None,
+                          "outstanding_after_drain": bucket.active()}), flush=True)
 
 
 def main():
