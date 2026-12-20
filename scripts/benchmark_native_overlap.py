@@ -1,5 +1,6 @@
 """Shared helpers for the bounded native overlap comparison."""
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -296,7 +297,10 @@ if __name__ == "__main__":
     args = parser.parse_args()
     binary = args.binary.resolve(strict=True)
     signal.signal(signal.SIGALRM, checks.timeout)
-    print(json.dumps({"binary": str(binary), "platform": platform.platform(),
+    print(json.dumps({"binary": str(binary), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                      "platform": platform.platform(), "python": platform.python_version(),
+                      "postgresql": subprocess.check_output(["pg_config", "--version"], text=True).strip(),
+                      "fixture": "3 repetitions, 0/8 unrelated pairs, 1/2/5 results, 3 windows of 96 at 5/s",
                       "note": "Latency is transaction-start through a complete snapshot read, including "
                       "polling. The producer runs independently at 5/s; all cuts must be observed. "
                        "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
