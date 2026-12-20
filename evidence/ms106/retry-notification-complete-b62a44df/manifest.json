@@ -1,0 +1,258 @@
+{
+  "binary_sha256": "1bc40cd1961a59410729b66d867446e70a5f06f4f8cac47ac46e9b28286dc418",
+  "runner_sha256": "61b43f90a4ba81b8ec2dfc7340c3052d3cf57e5f8b1e00dde6337601a3546366",
+  "proxy_sha256": "4bfda490c5ce333cfda462dce1a9bd53020def4aab6d6c28a8613b0a3e16b617",
+  "source_commit": "b62a44df99deb2daadeca537f1f8eea08d48553c",
+  "platform": "macOS-27.2.1-arm64-arm-64bit",
+  "python": "3.9.6 (default, Oct 19 2026, 19:18:13) \n[Clang 21.0.0 (clang-2100.4.1.1)]",
+  "postgres_client": "psql (PostgreSQL) 18.7 (Homebrew)",
+  "docker_server": "29.10.1",
+  "arms": [
+    [
+      0,
+      0,
+      1
+    ],
+    [
+      0,
+      0,
+      2
+    ],
+    [
+      0,
+      0,
+      5
+    ],
+    [
+      0,
+      8,
+      1
+    ],
+    [
+      0,
+      8,
+      2
+    ],
+    [
+      0,
+      8,
+      5
+    ],
+    [
+      1,
+      0,
+      1
+    ],
+    [
+      1,
+      0,
+      2
+    ],
+    [
+      1,
+      0,
+      5
+    ],
+    [
+      1,
+      8,
+      1
+    ],
+    [
+      1,
+      8,
+      2
+    ],
+    [
+      1,
+      8,
+      5
+    ],
+    [
+      2,
+      0,
+      1
+    ],
+    [
+      2,
+      0,
+      2
+    ],
+    [
+      2,
+      0,
+      5
+    ],
+    [
+      2,
+      8,
+      1
+    ],
+    [
+      2,
+      8,
+      2
+    ],
+    [
+      2,
+      8,
+      5
+    ]
+  ],
+  "schedule_hz": 5,
+  "windows_per_arm": 3,
+  "transactions_per_window": 96,
+  "snapshot_start_lateness_guard_ms": 100,
+  "historical_failures_preserved": [
+    "Earlier 10 Hz instrumented schedule miss; cause unknown.",
+    "Prior 5 Hz retry-notification rep0/eight-extra/five-result arm missed the read-start guard; no counter sample."
+  ],
+  "counter_scope": "Sampled scheduled SlateDB retry notifications at recorded boundaries; zero is not proof that no retries occurred.",
+  "status": "all_18_arms_passed",
+  "completed": [
+    {
+      "arm": [
+        0,
+        0,
+        1
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        0,
+        0,
+        2
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        0,
+        0,
+        5
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        0,
+        8,
+        1
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        0,
+        8,
+        2
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        0,
+        8,
+        5
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        1,
+        0,
+        1
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        1,
+        0,
+        2
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        1,
+        0,
+        5
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        1,
+        8,
+        1
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        1,
+        8,
+        2
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        1,
+        8,
+        5
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        2,
+        0,
+        1
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        2,
+        0,
+        2
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        2,
+        0,
+        5
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        2,
+        8,
+        1
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        2,
+        8,
+        2
+      ],
+      "status": "passed"
+    },
+    {
+      "arm": [
+        2,
+        8,
+        5
+      ],
+      "status": "passed"
+    }
+  ]
+}
