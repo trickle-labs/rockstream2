@@ -1,12 +1,12 @@
 """Exercise MS-106 recovery and failure against disposable PostgreSQL and Silo."""
 import argparse
+import errno
 import json
 import select
 import signal
 import socket
 import subprocess
 import tempfile
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -277,31 +277,48 @@ def inspect_trace_cut(run, cut, sequence):
 
 def unavailable_trace(run, receiver):
     confirmed = base.confirmed(run.sql)
-    last = confirmed
     with base.full_pipe() as diagnostics, run.worker("resume", diagnostics=diagnostics) as child:
         base.equal(json.loads(base.line(child.stdout)), {"ready": confirmed})
         print("stats", file=child.stdin, flush=True)
         initial_sequence = json.loads(base.line(child.stdout))["sequence"]
-        for n in range(512):
-            last = base.commit(run.sql, f"UPDATE orders SET amount={10 + n % 2} WHERE order_id=101;")
-            deadline = time.monotonic() + 5
-            while child.poll() is None and base.confirmed(run.sql) < last:
-                if time.monotonic() > deadline:
-                    raise TimeoutError("trace backpressure did not resolve")
-                time.sleep(.01)
-            time.sleep(.05)
-            if child.poll() is not None:
-                break
-            confirmed = base.confirmed(run.sql)
-        else:
-            raise AssertionError("full trace receiver did not stop worker within 512 transactions")
-        if child.wait(timeout=5) != 1:
-            raise AssertionError(f"full trace receiver did not refuse: {child.returncode}")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as probe:
+            probe.connect(run.trace)
+            probe.setblocking(False)
+            filled = 0
+            for _ in range(512):
+                try:
+                    probe.send(b"queue-full-negative-control")
+                    filled += 1
+                except OSError as error:
+                    if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                        raise
+                    break
+            else:
+                raise AssertionError("could not saturate receiver within 512 datagrams")
+            if filled == 0:
+                raise AssertionError("receiver was already full")
+            last = run.change("UPDATE orders SET amount=10 WHERE order_id=101;")
+            if child.wait(timeout=10) != 1:
+                raise AssertionError(f"full trace receiver did not refuse: {child.returncode}")
+            try:
+                probe.send(b"queue-full-negative-control")
+            except OSError as error:
+                if error.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                    raise
+            else:
+                raise AssertionError("receiver queue was not full at refusal")
     run.drain()
     base.equal(base.confirmed(run.sql), last)
-    last_sequence = initial_sequence + n + 1
+    receiver.setblocking(False)
+    messages = []
+    while True:
+        try:
+            messages.append(receiver.recv(128).decode())
+        except BlockingIOError:
+            break
+    base.equal(messages, ["queue-full-negative-control"] * filled)
+    last_sequence = initial_sequence + 1
     inspect_trace_cut(run, last, last_sequence)
-    run.cuts.append(last)
     receiver.close()
     run.trace = str(run.root / "missing-trace.sock")
     before = base.confirmed(run.sql)
