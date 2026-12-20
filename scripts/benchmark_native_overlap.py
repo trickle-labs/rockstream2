@@ -82,6 +82,66 @@ def require_event_cuts(expected, actual):
         raise AssertionError(f"publication event cut mismatch: expected {sorted(expected)}, got {sorted(actual)}")
 
 
+def require_latency_samples(expected, samples):
+    cuts = [cut for cut, _ in samples]
+    if len(cuts) != len(set(cuts)) or set(cuts) != set(expected):
+        raise AssertionError("latency sample cut mismatch")
+    if any(not math.isfinite(value) or value < 0 for _, value in samples):
+        raise AssertionError("invalid latency sample")
+
+
+def workload_and_trace_time(start, workload_finish, trace_finish):
+    if not start <= workload_finish <= trace_finish:
+        raise AssertionError("invalid workload or trace timing")
+    return workload_finish - start, trace_finish - workload_finish
+
+
+def measured_reads(commits, responses, offsets):
+    if not offsets or max(offsets) - min(offsets) > 10_000_000:
+        raise AssertionError("realtime clock offset changed by more than 10 ms")
+    if len({xid for _, xid, _ in commits}) != len(commits):
+        raise AssertionError("duplicate transaction identity")
+    if len({cut for cut, _, _ in commits}) != len(commits):
+        raise AssertionError("duplicate transaction cut")
+    if any(responses[i][0] > responses[i + 1][0] or responses[i][2] > responses[i + 1][2]
+           for i in range(len(responses) - 1)):
+        raise AssertionError("response cut or monotonic clock regressed")
+    output = []
+    for cut, xid, commit_ns in commits:
+        matches = [response for response in responses if response[0] >= cut]
+        if commit_ns is None or not matches:
+            raise AssertionError("missing commit time or readable cut")
+        _, read_ns, *_ = matches[0]
+        if read_ns < commit_ns:
+            raise AssertionError("read response precedes source commit")
+        output.append((cut, xid, commit_ns, read_ns, read_ns - commit_ns))
+    return output
+
+
+def clock_pair():
+    first = time.monotonic_ns()
+    wall = time.time_ns()
+    last = time.monotonic_ns()
+    if last - first > 10_000_000:
+        raise AssertionError("clock sample exceeded 10 ms")
+    return (first + last) // 2, wall, last - first
+
+
+def source_commit(sql, dml):
+    value = sql(rf"""
+        SELECT pg_current_wal_insert_lsn() AS start \gset
+        BEGIN;
+        SELECT pg_current_xact_id() AS tx \gset
+        {dml}
+        COMMIT;
+        SELECT (end_lsn - '0/0')::text || '|' || :'tx' FROM
+        pg_get_wal_records_info(:'start', pg_current_wal_flush_lsn())
+        WHERE xid=:'tx' AND resource_manager='Transaction' AND record_type='COMMIT';
+    """)
+    cut, xid = value.split("|")
+    return int(cut), int(xid)
+
+
 def receive_datagram(receiver):
     try:
         return receiver.recv(129)
@@ -132,7 +192,7 @@ def worker(binary, root, bucket, count, mode):
                         if process.poll() is not None:
                             return
                         continue
-                    timestamp = time.monotonic()
+                    timestamp = time.monotonic_ns()
                     try:
                         if len(payload) > 128 or not payload.startswith(b"MS106_COMMIT "):
                             raise ValueError("invalid publication event")
@@ -203,8 +263,11 @@ def change(index):
 def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_root=None,
             decoder_source=None, decoder_build=None):
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
-          checks.postgres(Path(name)) as (sql, _)):
+          checks.postgres(Path(name)) as (sql, restart)):
         root = Path(name)
+        sql("ALTER SYSTEM SET track_commit_timestamp = 'on'")
+        restart()
+        checks.equal(sql("SHOW track_commit_timestamp"), "on")
         capture_dir = capture_root / f"rep-{repetition}-unrelated-{unrelated}-results-{count}" if decoder else None
         capture = CompactionsCapture(capture_dir) if decoder else None
         bucket.compactions_capture = capture
@@ -235,20 +298,30 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 before = ask("stats")
                 prior = bucket.stats()
                 latencies = []
+                raw_latencies = []
                 begin = time.monotonic()
                 cut = start
                 lock = threading.Lock()
                 boundaries = {}
-                def produce(begin=begin, lock=lock, boundaries=boundaries):
+                clock_offsets = []
+                clock_brackets = []
+                read_responses = []
+                def produce(begin=begin, lock=lock, boundaries=boundaries, clock_offsets=clock_offsets,
+                            clock_brackets=clock_brackets):
                     late = []
                     for index in range(96):
                         target = begin + index / 5
                         time.sleep(max(0, target - time.monotonic()))
-                        transaction_start = time.monotonic()
+                        start_mono, start_wall, start_bracket = clock_pair()
+                        transaction_start = start_mono / 1_000_000_000
                         late.append(transaction_start - target)
-                        position = checks.commit(sql, change(index))
+                        position, xid = source_commit(sql, change(index))
                         with lock:
-                            boundaries[position] = (index, transaction_start)
+                            if position in boundaries or any(item[2] == xid for item in boundaries.values()):
+                                raise AssertionError("duplicate source transaction")
+                            boundaries[position] = (index, transaction_start, xid, start_mono, start_wall, start_bracket)
+                            clock_offsets.append(start_wall - start_mono)
+                            clock_brackets.append(start_bracket)
                     return position, max(late)
 
                 seen = set()
@@ -267,7 +340,13 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             checks.equal(value, values[0])
                         orders = ask("orders")
                         checks.equal(ask("end"), {"ok": True})
+                        response_mono, response_wall, response_bracket = clock_pair()
+                        clock_offsets.append(response_wall - response_mono)
+                        clock_brackets.append(response_bracket)
                         published = values[0]["cut"]
+                        if read_responses and published < read_responses[-1][0]:
+                            raise AssertionError("snapshot cut regressed")
+                        read_responses.append((published, response_wall, response_mono, response_bracket))
                         if published != start and published not in seen:
                             deadline = time.monotonic() + 20
                             while True:
@@ -278,7 +357,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 if producer.done() or time.monotonic() > deadline:
                                     raise AssertionError("no source transaction for cut")
                                 time.sleep(.001)
-                            index, _ = entry
+                            index, _, _, _, _, _ = entry
                             rows, order_rows = oracle[index]
                             for i, value in enumerate(values):
                                 if value["cut"] != published or value["status"] != "active":
@@ -290,12 +369,16 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         if producer.done():
                             cut, offer_lateness = producer.result()
                             if published == cut:
+                                workload_finished = response_mono / 1_000_000_000
                                 break
                         if time.monotonic() - begin > 60:
                             raise TimeoutError("producer or publication failed to drain")
                     cut, offer_lateness = producer.result()
+                after = ask("stats")
+                steady = bucket.stats()
                 deadline = time.monotonic() + 20
-                for position, (_, transaction_start) in boundaries.items():
+                event_receipts = []
+                for position, (_, _, _, start_mono, _, _) in boundaries.items():
                     while True:
                         with process.event_lock:
                             event_time = process.commit_events.get(position)
@@ -306,17 +389,34 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         if time.monotonic() >= deadline:
                             raise AssertionError(f"missing durable publication event {position}")
                         time.sleep(.001)
-                    if event_time < transaction_start:
+                    if event_time < start_mono:
                         raise AssertionError("publication event precedes source transaction")
-                    latencies.append(event_time - transaction_start)
+                    duration = (event_time - start_mono) / 1_000_000_000
+                    latencies.append(duration)
+                    raw_latencies.append((position, duration))
+                    event_receipts.append((position, event_time))
                 if len(latencies) != 96:
                     raise AssertionError(f"missing source boundaries: {len(latencies)}/96")
+                require_latency_samples(boundaries, raw_latencies)
+                elapsed, trace_collection_seconds = workload_and_trace_time(begin, workload_finished, time.monotonic())
+                postprocess_start = time.monotonic()
+                xids = [item[2] for item in boundaries.values()]
+                xid_values = ",".join(f"('{xid}'::xid)" for xid in xids)
+                timestamp_rows = json.loads(sql(f"""
+                    SELECT json_agg(json_build_array(x::text,
+                        (extract(epoch FROM pg_xact_commit_timestamp(x)) * 1000000)::numeric(30,0)::text))
+                    FROM (VALUES {xid_values}) AS tx(x)
+                """))
+                timestamps = {int(xid): None if micros is None else int(micros) * 1000
+                              for xid, micros in timestamp_rows}
+                if len(timestamps) != 96 or set(timestamps) != set(xids):
+                    raise AssertionError("missing or duplicate commit timestamp identity")
+                commits = [(position, item[2], timestamps[item[2]]) for position, item in boundaries.items()]
+                read_latencies = measured_reads(commits, read_responses, clock_offsets)
+                postprocess_seconds = time.monotonic() - postprocess_start
                 expected_event_cuts.update(boundaries)
                 if offer_lateness >= .2:
                     raise AssertionError(f"producer missed offer schedule by {offer_lateness}s")
-                elapsed = time.monotonic() - begin
-                after = ask("stats")
-                steady = bucket.stats()
                 ask("maintain")
                 time.sleep(4)
                 settled = ask("collect")
@@ -332,6 +432,21 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 "latency_p50": percentile(latencies, .5),
                                 "latency_p99": percentile(latencies, .99),
                                 "latency_max": max(latencies),
+                                "event_latency_samples": raw_latencies,
+                                "event_receipt_monotonic_ns": event_receipts,
+                                "sampled_snapshot_cut_ids": sorted(seen),
+                                "read_responses": read_responses,
+                                "source_clock_samples": [(cut, item[2], item[3], item[4], item[5])
+                                                         for cut, item in boundaries.items()],
+                                "commit_to_observed_read_ns": read_latencies,
+                                "commit_to_observed_read_summary_ns": {
+                                    "p50": percentile([row[4] for row in read_latencies], .5),
+                                    "p99": percentile([row[4] for row in read_latencies], .99),
+                                    "max": max(row[4] for row in read_latencies)},
+                                "clock_offset_ns": [min(clock_offsets), max(clock_offsets)],
+                                "max_clock_bracket_ns": max(clock_brackets),
+                                "timestamp_postprocess_seconds": postprocess_seconds,
+                                "trace_collection_seconds": trace_collection_seconds,
                                 "sampled_snapshot_cuts": len(seen),
                                 "access": access_delta(before["access"], after["access"]),
                                 "operations": delta(prior["operations"], steady["operations"]),
@@ -448,9 +563,16 @@ if __name__ == "__main__":
                       "compaction_capture_scope": "whole arm, including startup and cold handoff; phase attribution unavailable"
                       if decoder else None,
                       "note": "Latency is transaction-start through receipt of the post-durability and feedback "
-                      "event, an upper bound on commit-to-durable selection. It is not client read-response latency. "
+                      "event, an upper bound from source commit to trace receipt after durable commit. "
+                      "It is not client read-response latency. "
                       "It includes event queue, datagram, trace and reader scheduling overhead. The producer runs independently at "
                       "5/s; every cut must have one event. Snapshots independently sample complete cuts. "
+                      "Commit-to-read uses PostgreSQL track_commit_timestamp and the first completed sampled "
+                      "snapshot batch at or beyond each cut. Clock-offset sampling detects observed changes over 10 ms "
+                      "but cannot detect a step and reversal between samples. PostgreSQL timestamps have "
+                      "microsecond precision; first observed response is not earliest possible visibility. "
+                      "Trace-collection duration starts at the last sampled response and includes subsequent "
+                      "oracle checks and one stats call. "
                        "At 10 snapshots/s, each issues five result reads; smaller arms repeat sales. "
                       "Steady operations include continuous maintenance "
                        "and result reads. Admin phase includes maintenance. Cold recovery phase "
