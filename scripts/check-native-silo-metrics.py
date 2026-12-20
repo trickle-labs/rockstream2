@@ -1,4 +1,7 @@
 """Check operation accounting against a disposable local Silo endpoint."""
+import socket
+import time
+
 from native_silo import request, silo
 
 with silo() as store, store.bucket() as bucket:
@@ -16,4 +19,14 @@ with silo() as store, store.bucket() as bucket:
     assert operations["GET"]["response_bytes"] >= 3
     assert operations["LIST"]["requests"] == 1
     assert operations["DELETE"]["requests"] == 1
+    with socket.create_connection(("127.0.0.1", bucket.port), timeout=5) as connection:
+        connection.sendall(f"PUT /{bucket.name}/partial HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\nabc".encode())
+        connection.shutdown(socket.SHUT_WR)
+        connection.recv(1024)
+    deadline = time.monotonic() + 5
+    while not bucket.stats()["transport_failures"]:
+        if time.monotonic() >= deadline:
+            raise AssertionError("partial request was not recorded")
+        time.sleep(.01)
+    assert bucket.stats()["transport_failures"] == {"incomplete_request": {"PUT": 1}}
     print(operations)
