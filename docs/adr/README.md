@@ -28,7 +28,8 @@ This index is the navigation map for consequential architectural decisions, thei
 | [0020](0020-recovery-compatibility-and-lifecycle.md) | Coherent recovery, durable compatibility and data lifecycle | Proposed consolidation; G2 recovery foundation and applicable G6 restore, DR, upgrade, retirement evidence |
 | [0021](0021-dependency-and-authority-boundaries.md) | Dependency direction and correctness-critical authority boundaries | Proposed consolidation; #492 scoped executable safeguards, independent protocol/semantic evidence remains required |
 | [0022](0022-zero-cost-branching.md) | Zero-copy, zero-replay branching of incremental databases | Proposed P2.10 after G2. Read-only forks and replay-based experiments are intermediate steps. No physical layout selected for branching. [Definition deployment](0022-zero-cost-branching.md#from-a-sandbox-to-a-deployment) is a separate proposal. |
-| [0023](0023-embedded-preview.md) | Embedded SQLite for continuous local CDC | MS-105 development direction under #683. Separate from v11 and production selection. |
+| [0023](0023-embedded-preview.md) | Embedded SQLite for continuous local CDC | Historical, superseded by 0024 |
+| [0024](0024-object-native-commit.md) | One object-backed database commit | MS-105 development only, WF-15 |
 
 
 ## Maintaining the decision record

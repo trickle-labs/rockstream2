@@ -2,7 +2,7 @@
 
 **Status:** Proposed, updated 2026-12-12. All targets are qualification goals; none are measured Rockstream 2 results. Read with the [design](../../DESIGN.md), [SQL contract](../reference/sql-and-apis.md), and [qualification plan](qualification.md).
 
-**Development scope.** The former [MS-105](implementation-plan.md#ms-105--continuous-local-postgresql-view) local PostgreSQL read-model direction ([ADR 0023](../adr/0023-embedded-preview.md)) is [held (#683)](https://github.com/trickle-labs/rockstream2/issues/683) pending the [object-native reassessment (#686)](https://github.com/trickle-labs/rockstream2/issues/686). Its intact-local-storage evidence remains useful for isolated development/tests, not product durability or authorization to resume. Existing direct writes, durable history and delivery, online lifecycle, suspension and production platform requirements remain with their existing gates.
+**Development scope.** [MS-105](../planning/implementation-plan.md#ms-105--continuous-object-native-postgresql-view) selects [one object-native commit](../adr/0024-object-native-commit.md) for the opt-in two-group PostgreSQL developer path. Recovery requires no surviving worker state. Existing v11, production qualification, delivery, history and lifecycle obligations retain their scope.
 
 ## 1. Users and workloads
 
