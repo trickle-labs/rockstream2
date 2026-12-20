@@ -2,7 +2,7 @@
 import threading
 import unittest
 
-from native_silo import Bucket
+from native_silo import Bucket, object_class
 
 
 class Metrics(unittest.TestCase):
@@ -10,6 +10,7 @@ class Metrics(unittest.TestCase):
         bucket = Bucket.__new__(Bucket)
         bucket.lock = threading.Lock()
         bucket.operations = {}
+        bucket.operations_by_class = {}
         bucket.operations_inflight = 0
         replies = iter([(200, [], b"abcd"), (403, [], b"no"), None])
         bucket._exchange = lambda *_: next(replies)
@@ -33,6 +34,7 @@ class Metrics(unittest.TestCase):
         bucket = Bucket.__new__(Bucket)
         bucket.lock = threading.Lock()
         bucket.operations = {}
+        bucket.operations_by_class = {}
         bucket.operations_inflight = 0
 
         def fail(*_):
@@ -49,6 +51,7 @@ class Metrics(unittest.TestCase):
         bucket = Bucket.__new__(Bucket)
         bucket.lock = threading.Lock()
         bucket.operations = {}
+        bucket.operations_by_class = {}
         bucket.operations_inflight = 0
         started, release = threading.Event(), threading.Event()
 
@@ -74,6 +77,16 @@ class Metrics(unittest.TestCase):
         self.assertEqual(bucket.operations["PUT"]["requests"], 1)
         self.assertEqual(bucket.operations["PUT"]["request_bytes"], 3)
         self.assertEqual(bucket.operations["PUT"]["response_bytes"], 4)
+
+    def test_object_classes_and_mixed_deletes(self):
+        self.assertEqual(object_class("GET", "db/wal/1.sst", b""), "wal")
+        self.assertEqual(object_class("PUT", "db/compacted/1.sst", b""), "sst")
+        self.assertEqual(object_class("GET", "db/manifest/1.manifest", b""), "manifest")
+        self.assertEqual(object_class("GET", "db/compactions/1.compactions", b""), "compaction_metadata")
+        self.assertEqual(object_class("GET", "", b""), "shared")
+        mixed = b"<Delete><Object><Key>db/wal/1.sst</Key></Object><Object><Key>db/compacted/1.sst</Key></Object></Delete>"
+        self.assertEqual(object_class("POST", "", mixed), "other/mixed")
+        self.assertEqual(object_class("POST", "", b"bad xml"), "other/mixed")
 
 
 if __name__ == "__main__":

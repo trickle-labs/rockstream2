@@ -64,6 +64,12 @@ def percentile(samples, probability):
     return sorted(samples)[math.ceil(len(samples) * probability) - 1]
 
 
+def class_delta(before, after):
+    if set(before) - set(after):
+        raise ValueError("object class disappeared")
+    return {name: delta(before.get(name, {}), operations) for name, operations in after.items()}
+
+
 def access_delta(before, after):
     if before["instrumented"] != after["instrumented"]:
         raise ValueError("instrumentation changed")
@@ -240,7 +246,11 @@ def run_arm(binary, store, count, repetition, unrelated):
                                 "latency_max": max(latencies),
                                 "access": access_delta(before["access"], after["access"]),
                                 "operations": delta(prior["operations"], steady["operations"]),
+                                "operations_by_class": class_delta(prior["operations_by_class"],
+                                                                   steady["operations_by_class"]),
                                 "admin_operations": delta(steady["operations"], collected["operations"]),
+                                "admin_operations_by_class": class_delta(steady["operations_by_class"],
+                                                                         collected["operations_by_class"]),
                                 "phase_boundary_inflight": [prior["operations_inflight"],
                                                             steady["operations_inflight"],
                                                             collected["operations_inflight"]],
@@ -286,7 +296,11 @@ def run_arm(binary, store, count, repetition, unrelated):
             "final_window_steady_operations": delta(prior["operations"], steady["operations"]),
             "final_window_admin_operations": delta(steady["operations"], collected["operations"]),
             "cold_recovery_operations": delta(cold_before["operations"], cold_recovered["operations"]),
+            "cold_recovery_operations_by_class": class_delta(cold_before["operations_by_class"],
+                                                              cold_recovered["operations_by_class"]),
             "cold_check_and_update_operations": delta(cold_recovered["operations"], cold_after["operations"]),
+            "cold_check_and_update_operations_by_class": class_delta(cold_recovered["operations_by_class"],
+                                                                      cold_after["operations_by_class"]),
             "phase_boundary_inflight": [prior["operations_inflight"], steady["operations_inflight"],
                                         collected["operations_inflight"], cold_before["operations_inflight"],
                                         cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
@@ -316,6 +330,8 @@ if __name__ == "__main__":
                        "client may have disconnected. No HTTP header bytes. "
                        "Completed operations are charged to their completion phase; concurrent "
                        "operations may cross phase boundaries. Partial uploads are excluded. "
+                       "Object classes reflect paths, not causal task identity; lists and mixed "
+                       "deletes remain shared or unclassified. "
                        "Object-store retries are configured to zero at client and SlateDB layers. "
                        "One initial LIST 503 negative control observed no retry; other calls "
                        "and maintenance reschedules are not independently classified. CPU and RSS cover the "

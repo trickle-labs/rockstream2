@@ -15,6 +15,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "probes/g0-2"))
 from silo_smoke import IMAGE, PASSWORD, USER, expect, request
 
 
+def object_class(method, key, body):
+    """Classify object paths, retaining lists and mixed deletes as shared."""
+    if not key and method != "POST":
+        return "shared"
+    if method == "POST":
+        try:
+            targets = [node.text or "" for node in ET.fromstring(body).iterfind(".//{*}Key")]
+        except ET.ParseError:
+            return "other/mixed"
+        classes = {object_class("DELETE", target, b"") for target in targets}
+        return classes.pop() if len(classes) == 1 else "other/mixed"
+    if "/wal/" in f"/{key}":
+        return "wal"
+    if "/compacted/" in f"/{key}":
+        return "sst"
+    if key.endswith(".manifest"):
+        return "manifest"
+    if key.endswith(".compactions"):
+        return "compaction_metadata"
+    return "other/mixed"
+
+
 @contextmanager
 def silo():
     name = "ms105-" + uuid4().hex
@@ -145,6 +167,9 @@ class Bucket:
         ), 0)
         self.inflight = 0
         self.operations = {}
+        self.operations_by_class = {}
+        self.compactions_capture = None
+        self.compactions_capture_incomplete = False
         self.operations_inflight = 0
         self.error = None
         self.start()
@@ -225,12 +250,17 @@ class Bucket:
         key = unquote(url.path).lstrip("/").partition("/")[2]
         operation = ("LIST" if method == "GET" and not key else
                      "MULTI_DELETE" if method == "POST" else method)
+        category = object_class(method, key, body)
         with self.lock:
             counters = self.operations.setdefault(operation, {
                 "requests": 0, "request_bytes": 0, "response_bytes": 0,
                 "success": 0, "failed": 0, "lost": 0,
             })
             self.operations_inflight += 1
+            by_class = self.operations_by_class.setdefault(category, {}).setdefault(operation, {
+                "requests": 0, "request_bytes": 0, "response_bytes": 0,
+                "success": 0, "failed": 0, "lost": 0,
+            })
         result = None
         try:
             result = self._exchange(method, path, headers, body)
@@ -240,12 +270,17 @@ class Bucket:
                 self.operations_inflight -= 1
                 counters["requests"] += 1
                 counters["request_bytes"] += len(body)
+                by_class["requests"] += 1
+                by_class["request_bytes"] += len(body)
                 if result is None:
                     counters["lost"] += 1
+                    by_class["lost"] += 1
                 else:
                     status, _, data = result
                     counters["response_bytes"] += len(data)
                     counters["success" if 200 <= status < 300 else "failed"] += 1
+                    by_class["response_bytes"] += len(data)
+                    by_class["success" if 200 <= status < 300 else "failed"] += 1
 
     def _exchange(self, method, path, headers, body):
         url = urlsplit(path)
@@ -298,6 +333,12 @@ class Bucket:
             if 200 <= status < 300:
                 with self.lock:
                     self.observe(method, key, body, data)
+                if method == "PUT" and key.endswith(".compactions") and self.compactions_capture:
+                    try:
+                        self.compactions_capture(key, body)
+                    except Exception:  # noqa: BLE001 - diagnostics must not affect object I/O
+                        with self.lock:
+                            self.compactions_capture_incomplete = True
             if stalled:
                 expect(status, 200, "real WAL PUT")
                 self.done.set()
@@ -343,4 +384,7 @@ class Bucket:
                         live_count=len(self.objects), wal_count=len(wal), wal_bytes=sum(wal),
                         fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
                         operations={key: dict(value) for key, value in self.operations.items()},
+                        operations_by_class={category: {name: dict(counts) for name, counts in operations.items()}
+                                             for category, operations in self.operations_by_class.items()},
+                        compactions_capture_incomplete=self.compactions_capture_incomplete,
                         operations_inflight=self.operations_inflight)
