@@ -3,6 +3,7 @@ import unittest
 
 from benchmark_native_overlap import (
     access_delta,
+    check_read_schedule,
     class_delta,
     delta,
     measured_reads,
@@ -15,6 +16,11 @@ from benchmark_native_overlap import (
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_delayed_read_reports_failure_without_relaxing_schedule(self):
+        check_read_schedule(10.0, 10.099, {"completed_reads": 9})
+        with self.assertRaisesRegex(AssertionError, '"completed_reads": 9'):
+            check_read_schedule(10.0, 10.101, {"completed_reads": 9})
+
     def test_delayed_trace_does_not_inflate_workload_duration(self):
         self.assertEqual(workload_and_trace_time(1, 3, 12), (2, 9))
         with self.assertRaises(AssertionError):

@@ -82,6 +82,15 @@ def require_event_cuts(expected, actual):
         raise AssertionError(f"publication event cut mismatch: expected {sorted(expected)}, got {sorted(actual)}")
 
 
+def check_read_schedule(target, now, context):
+    lateness = now - target
+    if lateness >= .1:
+        raise AssertionError("snapshot read schedule missed " + json.dumps({
+            "target_monotonic": target, "actual_monotonic": now, "lateness_seconds": lateness,
+            "wall_time_ns": time.time_ns(), **context,
+        }, sort_keys=True))
+
+
 def require_latency_samples(expected, samples):
     cuts = [cut for cut, _ in samples]
     if len(cuts) != len(set(cuts)) or set(cuts) != set(expected):
@@ -306,8 +315,9 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                 clock_offsets = []
                 clock_brackets = []
                 read_responses = []
+                producer_metrics = {}
                 def produce(begin=begin, lock=lock, boundaries=boundaries, clock_offsets=clock_offsets,
-                            clock_brackets=clock_brackets):
+                            clock_brackets=clock_brackets, producer_metrics=producer_metrics):
                     late = []
                     for index in range(96):
                         target = begin + index / 5
@@ -317,6 +327,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         late.append(transaction_start - target)
                         position, xid = source_commit(sql, change(index))
                         with lock:
+                            producer_metrics["last_commit_and_wal_lookup_seconds"] = time.monotonic() - transaction_start
                             if position in boundaries or any(item[2] == xid for item in boundaries.values()):
                                 raise AssertionError("duplicate source transaction")
                             boundaries[position] = (index, transaction_start, xid, start_mono, start_wall, start_bracket)
@@ -326,13 +337,30 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
 
                 seen = set()
                 next_read = begin
+                previous_stages = {}
                 with ThreadPoolExecutor(1) as pool:
                     producer = pool.submit(produce)
                     while True:
                         time.sleep(max(0, next_read - time.monotonic()))
-                        if time.monotonic() - next_read >= .1:
-                            raise AssertionError("snapshot read schedule missed")
+                        now = time.monotonic()
+                        if now - next_read >= .1:
+                            with lock:
+                                source_cuts = sorted(boundaries)
+                                producer_snapshot = dict(producer_metrics)
+                            stats = bucket.stats()
+                            context = {"window": window, "result_count": count, "repetition": repetition,
+                                    "unrelated_pairs": unrelated, "completed_reads": len(read_responses),
+                                    "last_read_cut": read_responses[-1][0] if read_responses else start,
+                                    "source_boundaries": len(source_cuts),
+                                    "last_source_cut": source_cuts[-1] if source_cuts else start,
+                                    "worker_status": process.poll(), "producer_done": producer.done(),
+                                    "producer_metrics": producer_snapshot,
+                                    "operations_inflight": stats["operations_inflight"],
+                                    "capture": capture.result() if capture else None,
+                                    "previous_stages_seconds": previous_stages}
+                            check_read_schedule(next_read, now, context)
                         next_read += .1
+                        snapshot_started = time.monotonic()
                         checks.equal(ask("begin"), {"ok": True})
                         values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
                         padding = [ask("sales") for _ in range(5 - count)]
@@ -341,6 +369,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         orders = ask("orders")
                         checks.equal(ask("end"), {"ok": True})
                         response_mono, response_wall, response_bracket = clock_pair()
+                        previous_stages = {"snapshot": time.monotonic() - snapshot_started}
                         clock_offsets.append(response_wall - response_mono)
                         clock_brackets.append(response_bracket)
                         published = values[0]["cut"]
@@ -348,6 +377,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             raise AssertionError("snapshot cut regressed")
                         read_responses.append((published, response_wall, response_mono, response_bracket))
                         if published != start and published not in seen:
+                            boundary_started = time.monotonic()
                             deadline = time.monotonic() + 20
                             while True:
                                 with lock:
@@ -357,6 +387,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 if producer.done() or time.monotonic() > deadline:
                                     raise AssertionError("no source transaction for cut")
                                 time.sleep(.001)
+                            previous_stages["boundary_wait"] = time.monotonic() - boundary_started
+                            oracle_started = time.monotonic()
                             index, _, _, _, _, _ = entry
                             rows, order_rows = oracle[index]
                             for i, value in enumerate(values):
@@ -365,6 +397,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                 checks.equal(value["rows"], rows[i])
                             checks.equal(orders["cut"], published)
                             checks.equal(orders["rows"], order_rows)
+                            previous_stages["oracle_check"] = time.monotonic() - oracle_started
                             seen.add(published)
                         if producer.done():
                             cut, offer_lateness = producer.result()
