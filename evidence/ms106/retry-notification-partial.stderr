@@ -1,0 +1,8 @@
+Traceback (most recent call last):
+  File "/private/tmp/ms106-retry-notify/scripts/benchmark_native_overlap.py", line 723, in <module>
+    print(json.dumps(run_arm(binary, store, count, repetition, unrelated, decoder, capture_output,
+  File "/private/tmp/ms106-retry-notify/scripts/benchmark_native_overlap.py", line 422, in run_arm
+    check_snapshot_lateness(next_read, actual_start)
+  File "/private/tmp/ms106-retry-notify/scripts/benchmark_native_overlap.py", line 82, in check_snapshot_lateness
+    raise AssertionError("snapshot read schedule missed")
+AssertionError: snapshot read schedule missed
