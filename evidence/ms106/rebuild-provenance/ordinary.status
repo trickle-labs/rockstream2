@@ -1,0 +1,5 @@
+build_exit=0
+historical_hash_match=yes
+file_inspection=ok
+library_inspection=ok
+load_commands_inspection=ok

@@ -1,0 +1,16 @@
+rustc 1.100.1 (20ddd0171 2026-11-25) (Homebrew)
+binary: rustc
+commit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf
+commit-date: 2026-11-25
+host: aarch64-apple-darwin
+release: 1.100.1
+LLVM version: 23.1.7
+cargo 1.100.1 (3acc79c0c 2026-11-05) (Homebrew)
+release: 1.100.1
+commit-hash: 3acc79c0c841844675bc53a605922dbfc441e750
+commit-date: 2026-11-05
+host: aarch64-apple-darwin
+libgit2: 1.9.8 (sys:0.21.0 system)
+libcurl: 8.7.1 (sys:0.4.90+curl-8.21.0 system ssl:(SecureTransport) LibreSSL/3.3.6)
+os: Mac OS 27.2.1 [64-bit]
+1.100.1-aarch64-apple-darwin (overridden by '/private/tmp/ms106-provenance.5iTJDTDB/instrumented/rust-toolchain.toml')
