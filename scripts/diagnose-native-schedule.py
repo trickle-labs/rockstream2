@@ -30,7 +30,9 @@ manifest = {"binary_sha256": digest(binary), "decoder_sha256": digest(decoder),
             "decoder_build_command_reported": args.decoder_build_command,
             "trials": [False, True, True, False, False, True],
             "fixture": "results=2, unrelated_pairs=0, repetition=1; 3x96 at 5/s; 10 snapshots/s",
-            "scope": "diagnosis only; 100 ms schedule gate unchanged; callback totals do not prove overlap"}
+            "scope": "diagnosis only; 100 ms schedule gate unchanged; callback totals do not prove overlap; "
+                     "per-command monotonic clock reads add overhead; ps CPU/state is sampled only after failure "
+                     "and does not establish host scheduling cause"}
 (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
 failures = 0
 for index, capture_on in enumerate(manifest["trials"]):

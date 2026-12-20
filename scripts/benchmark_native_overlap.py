@@ -98,6 +98,22 @@ def diagnostic_result(action):
         return {"diagnostic_error": type(error).__name__}
 
 
+def process_cpu_diagnostic(pid):
+    result = subprocess.run(["ps", "-p", str(pid), "-o", "%cpu=,time=,state="],
+                            capture_output=True, text=True, timeout=1, check=False)
+    if result.returncode:
+        raise RuntimeError("process CPU sample unavailable")
+    return result.stdout.strip()[:512]
+
+
+def timed_request(ask, command, timings):
+    started = time.monotonic_ns()
+    try:
+        return ask(command)
+    finally:
+        timings.append((command, started, time.monotonic_ns()))
+
+
 def capture_diagnostic(capture):
     if capture is None:
         return None
@@ -384,6 +400,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                     "source_boundaries": len(source_cuts),
                                     "last_source_cut": source_cuts[-1] if source_cuts else start,
                                     "worker_status": process.poll(), "producer_done": producer.done(),
+                                    "worker_ps_after_failure": diagnostic_result(lambda: process_cpu_diagnostic(process.pid)),
                                     "producer_metrics": producer_snapshot,
                                     "proxy": proxy,
                                     "capture": diagnostic_result(lambda: capture_diagnostic(capture)),
@@ -391,15 +408,17 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                             check_read_schedule(next_read, now, context)
                         next_read += .1
                         snapshot_started = time.monotonic()
-                        checks.equal(ask("begin"), {"ok": True})
-                        values = [ask("sales" if i == 0 else f"r{i + 1}") for i in range(count)]
-                        padding = [ask("sales") for _ in range(5 - count)]
+                        commands = []
+                        checks.equal(timed_request(ask, "begin", commands), {"ok": True})
+                        values = [timed_request(ask, "sales" if i == 0 else f"r{i + 1}", commands)
+                                  for i in range(count)]
+                        padding = [timed_request(ask, "sales", commands) for _ in range(5 - count)]
                         for value in padding:
                             checks.equal(value, values[0])
-                        orders = ask("orders")
-                        checks.equal(ask("end"), {"ok": True})
+                        orders = timed_request(ask, "orders", commands)
+                        checks.equal(timed_request(ask, "end", commands), {"ok": True})
                         response_mono, response_wall, response_bracket = clock_pair()
-                        previous_stages = {"snapshot": time.monotonic() - snapshot_started}
+                        previous_stages = {"snapshot": time.monotonic() - snapshot_started, "commands_ns": commands}
                         clock_offsets.append(response_wall - response_mono)
                         clock_brackets.append(response_bracket)
                         published = values[0]["cut"]

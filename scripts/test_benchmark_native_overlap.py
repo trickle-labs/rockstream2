@@ -1,5 +1,6 @@
 import socket
 import unittest
+from unittest.mock import patch
 
 from benchmark_native_overlap import (
     access_delta,
@@ -12,11 +13,20 @@ from benchmark_native_overlap import (
     receive_datagram,
     require_event_cuts,
     require_latency_samples,
+    timed_request,
     workload_and_trace_time,
 )
 
 
 class MeasurementTests(unittest.TestCase):
+    def test_timed_request_records_each_command_even_on_failure(self):
+        timings = []
+        with patch("benchmark_native_overlap.time.monotonic_ns", side_effect=[100, 250, 300, 600]):
+            self.assertEqual(timed_request(lambda command: command, "sales", timings), "sales")
+            with self.assertRaises(ZeroDivisionError):
+                timed_request(lambda _: 1 / 0, "orders", timings)
+        self.assertEqual(timings, [("sales", 100, 250), ("orders", 300, 600)])
+
     def test_delayed_read_reports_failure_without_relaxing_schedule(self):
         check_read_schedule(10.0, 10.099, {"completed_reads": 9})
         with self.assertRaisesRegex(AssertionError, '"completed_reads": 9'):
