@@ -1,5 +1,7 @@
 # Five-hertz overlap comparison
 
+The blanket retry statement in the retained JSONL headers needs the [recovery Admin correction](retry-accounting-correction.md). The raw records remain unchanged.
+
 The [separately declared profile](https://github.com/trickle-labs/rockstream2/issues/692#issuecomment-7891654683) completed both matrices with exit 0. [Ordinary JSONL](read5-ordinary.jsonl), [ordinary stderr](read5-ordinary.stderr), [instrumented JSONL](read5-instrumented.jsonl), [instrumented stderr](read5-instrumented.stderr), and the [lossless compaction spool archive](read5-instrumented-spools.tar.gz) are the raw outputs.
 
 | Artifact | SHA-256 |
