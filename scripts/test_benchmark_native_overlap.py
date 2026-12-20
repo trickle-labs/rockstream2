@@ -6,6 +6,7 @@ from benchmark_native_overlap import (
     check_read_schedule,
     class_delta,
     delta,
+    diagnostic_result,
     measured_reads,
     percentile,
     receive_datagram,
@@ -20,6 +21,14 @@ class MeasurementTests(unittest.TestCase):
         check_read_schedule(10.0, 10.099, {"completed_reads": 9})
         with self.assertRaisesRegex(AssertionError, '"completed_reads": 9'):
             check_read_schedule(10.0, 10.101, {"completed_reads": 9})
+
+    def test_diagnostic_failure_does_not_mask_schedule_failure(self):
+        def fail():
+            raise RuntimeError("diagnostic failed")
+
+        context = {"capture": diagnostic_result(fail)}
+        with self.assertRaisesRegex(AssertionError, 'snapshot read schedule missed.*RuntimeError'):
+            check_read_schedule(10.0, 10.101, context)
 
     def test_delayed_trace_does_not_inflate_workload_duration(self):
         self.assertEqual(workload_and_trace_time(1, 3, 12), (2, 9))

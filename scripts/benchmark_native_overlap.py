@@ -91,6 +91,25 @@ def check_read_schedule(target, now, context):
         }, sort_keys=True))
 
 
+def diagnostic_result(action):
+    try:
+        return action()
+    except Exception as error:  # noqa: BLE001 - failure diagnostics cannot mask the original failure
+        return {"diagnostic_error": type(error).__name__}
+
+
+def capture_diagnostic(capture):
+    if capture is None:
+        return None
+    if not capture.lock.acquire(timeout=.25):
+        return {"diagnostic_error": "capture lock deadline"}
+    try:
+        return {"records": len(capture.ids), "bytes": capture.bytes,
+                "callback_ns": capture.callback_ns, "incomplete": capture.incomplete}
+    finally:
+        capture.lock.release()
+
+
 def require_latency_samples(expected, samples):
     cuts = [cut for cut, _ in samples]
     if len(cuts) != len(set(cuts)) or set(cuts) != set(expected):
@@ -344,10 +363,21 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                         time.sleep(max(0, next_read - time.monotonic()))
                         now = time.monotonic()
                         if now - next_read >= .1:
-                            with lock:
-                                source_cuts = sorted(boundaries)
-                                producer_snapshot = dict(producer_metrics)
-                            stats = bucket.stats()
+                            source_cuts = []
+                            producer_snapshot = {"diagnostic_error": "producer lock deadline"}
+                            if lock.acquire(timeout=.25):
+                                try:
+                                    source_cuts = sorted(boundaries)
+                                    producer_snapshot = dict(producer_metrics)
+                                finally:
+                                    lock.release()
+                            proxy = {"diagnostic_error": "proxy lock deadline"}
+                            if bucket.lock.acquire(timeout=.25):
+                                try:
+                                    proxy = {"operations_inflight": bucket.operations_inflight,
+                                             "error_type": type(bucket.error).__name__ if bucket.error else None}
+                                finally:
+                                    bucket.lock.release()
                             context = {"window": window, "result_count": count, "repetition": repetition,
                                     "unrelated_pairs": unrelated, "completed_reads": len(read_responses),
                                     "last_read_cut": read_responses[-1][0] if read_responses else start,
@@ -355,8 +385,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                     "last_source_cut": source_cuts[-1] if source_cuts else start,
                                     "worker_status": process.poll(), "producer_done": producer.done(),
                                     "producer_metrics": producer_snapshot,
-                                    "operations_inflight": stats["operations_inflight"],
-                                    "capture": capture.result() if capture else None,
+                                    "proxy": proxy,
+                                    "capture": diagnostic_result(lambda: capture_diagnostic(capture)),
                                     "previous_stages_seconds": previous_stages}
                             check_read_schedule(next_read, now, context)
                         next_read += .1
