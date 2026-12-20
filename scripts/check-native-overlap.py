@@ -12,6 +12,17 @@ import benchmark_native_overlap as bench
 base = bench.checks
 
 
+def inspection_line(pipe):
+    signal.alarm(20)
+    try:
+        message = pipe.readline(2 * 1024 * 1024 + 1)
+    finally:
+        signal.alarm(0)
+    if not message.endswith("\n") or len(message) > 2 * 1024 * 1024:
+        raise RuntimeError("missing or oversized inspection response")
+    return message
+
+
 class Run(base.Run):
     def seed(self):
         cut = super().seed()
@@ -55,7 +66,7 @@ class Run(base.Run):
         sales, orders = expected
         cut = sales["cut"]
         with self.worker("inspect-stale" if stale else "inspect") as child:
-            result = json.loads(base.line(child.stdout))
+            result = json.loads(inspection_line(child.stdout))
             base.equal(child.wait(timeout=20), 0)
         base.equal(result["sales"], sales)
         base.equal(result["cut"], cut)
@@ -112,13 +123,13 @@ def group_failure(run, amount):
         base.drain(run.sql, next_cut)
         verify(run, ask, next_cut, frozen)
     with run.worker("inspect-stale") as child:
-        result = json.loads(base.line(child.stdout))
+        result = json.loads(inspection_line(child.stdout))
         base.equal(child.wait(timeout=20), 0)
     run.drain()
     base.equal(result["cut"], next_cut)
     base.equal(result["r3"], frozen)
     with run.worker("inspect") as child:
-        result = json.loads(base.line(child.stdout))
+        result = json.loads(inspection_line(child.stdout))
         base.equal(child.wait(timeout=20), 0)
     run.drain()
     base.equal(result["r3"], {"error": "quarantined"})
@@ -175,7 +186,7 @@ def initial_failure(run):
             base.equal(value["cut"], new)
             base.equal(value["rows"], bench.expected(run.sql, i))
     with run.worker("inspect-stale") as child:
-        result = json.loads(base.line(child.stdout))
+        result = json.loads(inspection_line(child.stdout))
         base.equal(child.wait(timeout=20), 0)
     run.drain()
     base.equal(result["cut"], new)
