@@ -187,6 +187,7 @@ def run_arm(binary, store, count, repetition):
                                 break
                         if time.monotonic() - begin > 60:
                             raise TimeoutError("producer or publication failed to drain")
+                    cut, offer_lateness = producer.result()
                 if len(seen) != 96:
                     raise AssertionError(f"latency observation missed cuts: {len(seen)}/96")
                 if offer_lateness >= .2:
@@ -210,6 +211,10 @@ def run_arm(binary, store, count, repetition):
                                 "latency_p99": percentile(latencies, .99),
                                 "latency_max": max(latencies),
                                 "operations": delta(prior["operations"], steady["operations"]),
+                                "admin_operations": delta(steady["operations"], collected["operations"]),
+                                "phase_boundary_inflight": [prior["operations_inflight"],
+                                                            steady["operations_inflight"],
+                                                            collected["operations_inflight"]],
                                 "settled": settled, "peak_queued": after.get("peak_queued")})
                 start = cut
             for field, allowance in (("objects", 8), ("bytes", 65536)):
