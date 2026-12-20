@@ -31,7 +31,8 @@ class Run(base.Run):
     def worker(self, mode, fault=None, exclusive=True, diagnostics=subprocess.PIPE,
                output=subprocess.PIPE):
         with tempfile.TemporaryDirectory(dir="/private/tmp") as scratch:
-            env = {"HOME": scratch, "TMPDIR": scratch, "ROCKSTREAM_NATIVE_RESULTS": "5"}
+            env = {"HOME": scratch, "TMPDIR": scratch,
+                   "ROCKSTREAM_NATIVE_RESULTS": getattr(self, "result_count", "5")}
             if not mode.startswith("inspect"):
                 env["ROCKSTREAM_PG_SOCKET"] = str(self.root)
             if exclusive:
@@ -137,6 +138,47 @@ def capacity(run):
     print("128 escaped regions, pinned read, cold update passed", cut)
 
 
+def initial_failure(run):
+    run.sql("UPDATE orders SET amount=60 WHERE order_id IN (101,102);")
+    run.sql("""DO $$ BEGIN PERFORM CAST(SUM(amount) AS numeric(4,2)) FROM orders
+              WHERE customer_id=1; RAISE EXCEPTION 'expected overflow';
+              EXCEPTION WHEN numeric_value_out_of_range THEN NULL; END $$;""")
+    with run.process("init") as (ask, _):
+        ready = ask()
+        cut = base.Run.seed(run)
+        run.snapshots = {}
+        run.cache_snapshots = False
+        base.equal(ready, {"ready": cut})
+        base.equal(ask("r3"), {"error": "quarantined"})
+        base.equal(ask("r3 stale")["error"], "no prior result")
+        for i in (0, 1, 3, 4):
+            value = ask("sales" if i == 0 else f"r{i + 1}")
+            base.equal(value["rows"], bench.expected(run.sql, i))
+        new = run.change("UPDATE orders SET amount=10 WHERE order_id IN (101,102);")
+        base.drain(run.sql, new)
+        base.equal(ask("r3 stale")["error"], "no prior result")
+        for i in (0, 1, 3, 4):
+            value = ask("sales" if i == 0 else f"r{i + 1}")
+            base.equal(value["cut"], new)
+            base.equal(value["rows"], bench.expected(run.sql, i))
+    with run.worker("inspect-stale") as child:
+        result = json.loads(base.line(child.stdout))
+        base.equal(child.wait(timeout=20), 0)
+    run.drain()
+    base.equal(result["cut"], new)
+    base.equal(result["r3"]["error"], "no prior result")
+    run.result_count = "2"
+    with run.worker("resume") as child:
+        output, error = child.communicate("", timeout=20)
+        base.equal(child.returncode, 1)
+        base.equal(output, "")
+        if not error:
+            raise AssertionError("wrong result mode did not report refusal")
+    run.drain()
+    base.equal(base.confirmed(run.sql), new)
+    print("initial R3 failure, healthy siblings, cold reopen and wrong-mode refusal passed", cut, new)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--binary", type=Path, required=True)
@@ -164,6 +206,9 @@ def main():
         with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
               base.postgres(Path(name)) as (sql, _)):
             group_failure(Run(binary, Path(name), sql, bucket))
+        with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
+              base.postgres(Path(name)) as (sql, _)):
+            initial_failure(Run(binary, Path(name), sql, bucket))
         with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
               base.postgres(Path(name)) as (sql, _)):
             base.pressure(Run(binary, Path(name), sql, bucket))
