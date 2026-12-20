@@ -1,0 +1,5 @@
+exit init normal peak_rss_bytes 31326208 cpu_s 0.063 elapsed_s 0.366
+trace after durable commit and no duplicate on redelivery passed 25269016 25269184 25269576
+exit resume normal peak_rss_bytes 32489472 cpu_s 0.134 elapsed_s 0.681
+exit resume normal peak_rss_bytes 32292864 cpu_s 0.103 elapsed_s 0.612
+full, missing and disappeared trace receivers refused; exact recovery passed
