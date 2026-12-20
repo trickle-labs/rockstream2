@@ -1,0 +1,7 @@
+# Schedule diagnostic bdc05c6
+
+The [predeclared six-trial diagnosis](https://github.com/trickle-labs/rockstream2/issues/692#issuecomment-7890930090) exited 1 after one read-schedule failure. [Raw stdout](schedule-diagnosis-bdc05c6.stdout), [stderr](schedule-diagnosis-bdc05c6.stderr), and the [lossless trial archive](schedule-diagnosis-bdc05c6.tar.gz) preserve all successful JSON records, the failure traceback, and bounded compaction captures. Their SHA-256 values are `e176ce8b6e28c2635dc8802f67bed4091e569c4e3ae49f9d9340355b72551a21`, `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`, and `439e36568b913f528f2b0f168c22741f8be0fbcf7ef6fd3648c45e900b34ec49`.
+
+The three capture-on trials passed. Two capture-off trials passed. The third capture-off trial missed the unchanged 100 ms schedule by 101.877 ms after a 193.201 ms snapshot batch. The immediate prior boundary lookup took 0.002 ms and oracle comparison 0.038 ms. Worker was alive and the proxy recorded no in-flight request at diagnosis. This shows capture was not necessary for this miss. It does not explain the slow snapshot or the earlier capture-on failure.
+
+The diagnostic runner was `bdc05c6` on [the preserved branch](https://github.com/trickle-labs/rockstream2/tree/codex/ms106-schedule-diagnostics). Its manifest records binary and decoder hashes and caller-reported decoder provenance. See the predeclared issue comment for command, fixture, order, controls and interpretation. This is a targeted synthetic diagnosis, not a completed qualification comparison.
