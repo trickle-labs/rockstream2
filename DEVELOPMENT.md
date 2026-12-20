@@ -104,6 +104,7 @@ Version durable formats from the first persistent prototype; identify disposable
 
 | Authority | Responsibility |
 | --- | --- |
+| [Product requirements and binding product invariants](docs/planning/requirements.md#binding-product-invariants-p0) | Product guarantees and non-negotiable constraints on architecture, roadmap, evidence and delivery; change only by explicit maintainer decision and reviewed reconciliation |
 | [ADRs](docs/adr/README.md) | Consequential architectural decisions, rationale, alternatives, status/scope, evidence links, supersession and reconsideration triggers |
 | DESIGN.md and detailed design contracts | Intended architecture, semantics, invariants and binding behavior |
 | ROCK_STYLE.md | Engineering constraints and rule strength |
@@ -115,7 +116,7 @@ Version durable formats from the first persistent prototype; identify disposable
 
 Apply the canonical [ADR maintenance rule](docs/adr/README.md#maintaining-the-decision-record) within existing risk-based independent review.
 
-Tests cannot silently redefine a contract, and documentation cannot promote an unverified feature. If sources disagree, stop affected promotion, reconcile them in one reviewed change, and retain the counterexample. A capability begins Planned, may be Implemented (internal/public path exists), Verified (applicable correctness/recovery checks), Qualified (required production-profile evidence), and Supported (explicit approved release commitment). Stages are scoped to specific versions, combinations and deployment profiles; regressions can revoke qualification. Use the existing capability table and owning conformance tests during G0/G1. At preview/release qualification record the full declared support envelope and exact-candidate evidence in a versioned record, reusing the qualification bundle where suitable. Adopt a separate machine-readable registry or generator only when an actual consumer cannot be served by the simpler record; do not duplicate the verification ledger. See [SQL and APIs](docs/reference/sql-and-apis.md).
+The binding product invariants constrain all downstream authorities in this table. An otherwise valid ADR, milestone or test result cannot make an incompatible product direction eligible. Tests cannot silently redefine a contract, and documentation cannot promote an unverified feature. If sources disagree, stop affected promotion, reconcile them in one reviewed change, and retain the counterexample. A capability begins Planned, may be Implemented (internal/public path exists), Verified (applicable correctness/recovery checks), Qualified (required production-profile evidence), and Supported (explicit approved release commitment). Stages are scoped to specific versions, combinations and deployment profiles; regressions can revoke qualification. Use the existing capability table and owning conformance tests during G0/G1. At preview/release qualification record the full declared support envelope and exact-candidate evidence in a versioned record, reusing the qualification bundle where suitable. Adopt a separate machine-readable registry or generator only when an actual consumer cannot be served by the simpler record; do not duplicate the verification ledger. See [SQL and APIs](docs/reference/sql-and-apis.md).
 
 ## 9. Continuous performance engineering and diagnosability
 
