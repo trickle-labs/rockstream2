@@ -4,6 +4,14 @@ use serde_json::json;
 use slatedb::{Db, object_store::memory::InMemory};
 use std::sync::Arc;
 
+#[test]
+fn snapshot_capacity_rejects_oversize() {
+    assert!(snapshot_fits(&[json!({"rows":[["North", 1]]})]));
+    assert!(!snapshot_fits(&[
+        json!({"rows":[["x".repeat(MAX_PIN_BYTES)] ]})
+    ]));
+}
+
 fn transaction(lsn: u64, changes: Vec<Change>) -> Tx {
     Tx {
         xid: (lsn - 1) as u32,

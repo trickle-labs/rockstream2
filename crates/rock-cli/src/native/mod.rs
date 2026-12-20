@@ -89,6 +89,18 @@ enum Pin {
     Expired,
 }
 
+const MAX_PIN_BYTES: usize = 2 * 1024 * 1024;
+
+fn snapshot_fits(values: &[Value]) -> bool {
+    values
+        .iter()
+        .try_fold(0usize, |n, value| {
+            let size = serde_json::to_vec(value).ok()?.len();
+            n.checked_add(size).filter(|&bytes| bytes <= MAX_PIN_BYTES)
+        })
+        .is_some()
+}
+
 impl Pin {
     fn expire(&mut self, force: bool) {
         if matches!(self, Pin::Held(start, ..) if force || start.elapsed() >= Duration::from_secs(2))
@@ -113,13 +125,14 @@ impl Pin {
             Self::None if cmd == "begin" => {
                 // Copy the bounded group results. No native
                 // iterator or object reference lives across collection.
-                *self = Self::Held(
-                    Instant::now(),
-                    ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
-                        .iter()
-                        .map(|cmd| state.read(cmd))
-                        .collect(),
-                );
+                let values: Vec<_> = ["sales", "orders stale", "r2", "r3 stale", "r4", "r5"]
+                    .iter()
+                    .map(|cmd| state.read(cmd))
+                    .collect();
+                if !snapshot_fits(&values) {
+                    return json!({"error":"snapshot capacity"});
+                }
+                *self = Self::Held(Instant::now(), values);
                 json!({"ok":true})
             }
             Self::None => state.read(cmd),
