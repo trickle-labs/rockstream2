@@ -114,6 +114,14 @@ class HttpBytesTests(unittest.TestCase):
             wrapped.write(b"response")
         self.assertTrue(wrapped.failed)
         self.assertEqual(wrapped.bytes, 0)
+        class Short:
+            def write(self, data):
+                return len(data) - 1
+        short = CountedStream(Short())
+        with self.assertRaisesRegex(OSError, "partial HTTP write"):
+            short.write(b"response")
+        self.assertTrue(short.failed)
+        self.assertEqual(short.bytes, 0)
 
     def test_disconnect_before_response_fails_closed(self):
         bucket = FakeBucket()
