@@ -2,6 +2,7 @@
 import argparse
 import importlib.util
 import json
+import os
 import signal
 import subprocess
 import tempfile
@@ -146,6 +147,37 @@ def validate_counter(value, mode, attempts):
     base.equal(attempts, expected + 1)
     base.equal(value, {"scheduled_object": expected, "scheduled_multipart": 0})
 
+
+@contextmanager
+def full_diagnostics(enabled):
+    if not enabled:
+        yield subprocess.PIPE
+        return
+    read_fd, write_fd = os.pipe()
+    os.set_blocking(write_fd, False)
+    written = 0
+    try:
+        while written < 4 * 1024 * 1024:
+            try:
+                written += os.write(write_fd, b"X" * 4096)
+            except BlockingIOError:
+                break
+        else:
+            raise AssertionError("stderr pipe did not fill within bound")
+        if written == 0:
+            raise AssertionError("stderr pipe did not accept a fill")
+        yield write_fd
+    finally:
+        os.close(write_fd)
+        contents = bytearray()
+        while chunk := os.read(read_fd, 65536):
+            contents.extend(chunk)
+        os.close(read_fd)
+        if contents != b"X" * written:
+            raise AssertionError("worker wrote unexpected diagnostic bytes")
+        print(json.dumps({"stderr_full_prefill_bytes": written,
+                          "stderr_additional_bytes": 0}), flush=True)
+
 def run_case(binary, store, mode):
     persistent = mode == "persistent"
     with (store.bucket() as bucket, tempfile.TemporaryDirectory(dir="/private/tmp") as name,
@@ -166,7 +198,7 @@ def run_case(binary, store, mode):
         bucket.arm_admin(mode)
         counter = None
         start = time.monotonic()
-        with run.worker("resume") as child:
+        with full_diagnostics(mode == "transient") as diagnostics, run.worker("resume", diagnostics=diagnostics) as child:
             if persistent:
                 output, error = child.communicate("", timeout=18)
                 elapsed = time.monotonic() - start
