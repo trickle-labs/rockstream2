@@ -1,34 +1,86 @@
 """Small independent checks for proxy accounting without starting a server."""
+import io
 import threading
 import unittest
+from types import SimpleNamespace
 
-from native_silo import Bucket, object_class
+from native_silo import Bucket, Handler, object_class
 
 
 class Metrics(unittest.TestCase):
+    def test_stats_snapshot_copies_nested_statuses(self):
+        bucket = Bucket.__new__(Bucket)
+        bucket.lock = threading.Lock()
+        bucket.error = None
+        bucket.objects = {}
+        bucket.counts = {}
+        bucket.operations = {"GET": {"statuses": {"404": 1}}}
+        bucket.operations_by_class = {"wal": {"GET": {"statuses": {"404": 1}}}}
+        bucket.transport_failures = {}
+        bucket.operations_inflight = 0
+        bucket.compactions_capture_incomplete = False
+        snapshot = bucket.stats()
+        bucket.operations["GET"]["statuses"]["404"] = 2
+        bucket.operations_by_class["wal"]["GET"]["statuses"]["404"] = 2
+        self.assertEqual(snapshot["operations"]["GET"]["statuses"]["404"], 1)
+        self.assertEqual(snapshot["operations_by_class"]["wal"]["GET"]["statuses"]["404"], 1)
+
+    def test_incomplete_request_and_response_are_recorded(self):
+        bucket = Bucket.__new__(Bucket)
+        bucket.lock = threading.Lock()
+        bucket.transport_failures = {}
+        handler = Handler.__new__(Handler)
+        handler.server = SimpleNamespace(bucket=bucket)
+        handler.command = "PUT"
+        handler.path = "/bucket/key"
+        handler.headers = {"Content-Length": "4"}
+        handler.rfile = io.BytesIO(b"abc")
+        handler.forward()
+        self.assertEqual(bucket.transport_failures, {"incomplete_request": {"PUT": 1}})
+
+        handler.headers = {"Content-Length": "0"}
+        handler.rfile = io.BytesIO()
+        bucket.exchange = lambda *_: (200, [], b"data")
+        handler.send_response_only = lambda *_: None
+        handler.end_headers = lambda: None
+
+        class FailedWrite:
+            def write(self, _):
+                raise ConnectionResetError("client disconnected")
+
+        handler.wfile = FailedWrite()
+        handler.forward()
+        self.assertEqual(bucket.transport_failures["delivery_failure"], {"PUT": 1})
+
     def test_operation_status_and_payloads(self):
         bucket = Bucket.__new__(Bucket)
         bucket.lock = threading.Lock()
         bucket.operations = {}
         bucket.operations_by_class = {}
         bucket.operations_inflight = 0
-        replies = iter([(200, [], b"abcd"), (403, [], b"no"), None])
+        replies = iter([(200, [], b"abcd"), (403, [], b"no"), None, (404, [], b"missing"), (503, [], b"error")])
         bucket._exchange = lambda *_: next(replies)
         bucket.exchange("GET", "/bucket?list-type=2", {}, b"")
         bucket.exchange("POST", "/bucket?delete", {}, b"abc")
         bucket.exchange("PUT", "/bucket/key", {}, b"12345")
+        bucket.exchange("GET", "/bucket/db/wal/missing.sst", {}, b"")
+        bucket.exchange("GET", "/bucket/db/wal/busy.sst", {}, b"")
         self.assertEqual(bucket.operations["LIST"], {
             "requests": 1, "request_bytes": 0, "response_bytes": 4,
-            "success": 1, "failed": 0, "lost": 0,
+            "success": 1, "failed": 0, "lost": 0, "statuses": {"200": 1},
         })
         self.assertEqual(bucket.operations["MULTI_DELETE"], {
             "requests": 1, "request_bytes": 3, "response_bytes": 2,
-            "success": 0, "failed": 1, "lost": 0,
+            "success": 0, "failed": 1, "lost": 0, "statuses": {"403": 1},
         })
         self.assertEqual(bucket.operations["PUT"], {
             "requests": 1, "request_bytes": 5, "response_bytes": 0,
-            "success": 0, "failed": 0, "lost": 1,
+            "success": 0, "failed": 0, "lost": 1, "statuses": {},
         })
+        self.assertEqual(bucket.operations_by_class["shared"]["LIST"]["statuses"], {"200": 1})
+        self.assertEqual(bucket.operations_by_class["other/mixed"]["MULTI_DELETE"]["statuses"], {"403": 1})
+        self.assertEqual(bucket.operations["GET"]["statuses"], {"404": 1, "503": 1})
+        self.assertEqual(bucket.operations_by_class["wal"]["GET"]["statuses"], {"404": 1, "503": 1})
 
     def test_upstream_exception_counts_lost(self):
         bucket = Bucket.__new__(Bucket)

@@ -5,6 +5,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from contextlib import closing, contextmanager
+from copy import deepcopy
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -137,9 +138,11 @@ class Handler(BaseHTTPRequestHandler):
                 raise AssertionError("unexpected request size or encoding")
             try:
                 body = self.rfile.read(length)
-            except ConnectionError:
+            except OSError:
+                b.transport_failure("incomplete_request", self.command)
                 return
             if len(body) != length:  # death during upload, nothing forwarded
+                b.transport_failure("incomplete_request", self.command)
                 return
             response = b.exchange(self.command, self.path, dict(self.headers), body)
         except Exception as error:  # noqa: BLE001 - relay handler failures to the test thread
@@ -155,8 +158,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_header(name, value)
             self.end_headers()
             self.wfile.write(data)
-        except ConnectionError:
-            pass  # A killed worker can no longer receive this response.
+        except OSError:
+            b.transport_failure("delivery_failure", self.command)
 
     do_GET = do_HEAD = do_DELETE = do_POST = do_PUT = forward
 
@@ -178,6 +181,7 @@ class Bucket:
         self.inflight = 0
         self.operations = {}
         self.operations_by_class = {}
+        self.transport_failures = {}
         self.compactions_capture = None
         self.compactions_capture_incomplete = False
         self.operations_inflight = 0
@@ -264,12 +268,12 @@ class Bucket:
         with self.lock:
             counters = self.operations.setdefault(operation, {
                 "requests": 0, "request_bytes": 0, "response_bytes": 0,
-                "success": 0, "failed": 0, "lost": 0,
+                "success": 0, "failed": 0, "lost": 0, "statuses": {},
             })
             self.operations_inflight += 1
             by_class = self.operations_by_class.setdefault(category, {}).setdefault(operation, {
                 "requests": 0, "request_bytes": 0, "response_bytes": 0,
-                "success": 0, "failed": 0, "lost": 0,
+                "success": 0, "failed": 0, "lost": 0, "statuses": {},
             })
         result = None
         try:
@@ -289,10 +293,20 @@ class Bucket:
                         self.compactions_capture_incomplete = True
                 else:
                     status, _, data = result
+                    if not 100 <= status <= 599:
+                        raise ValueError("invalid HTTP status")
+                    status_key = str(status)
+                    counters["statuses"][status_key] = counters["statuses"].get(status_key, 0) + 1
+                    by_class["statuses"][status_key] = by_class["statuses"].get(status_key, 0) + 1
                     counters["response_bytes"] += len(data)
                     counters["success" if 200 <= status < 300 else "failed"] += 1
                     by_class["response_bytes"] += len(data)
                     by_class["success" if 200 <= status < 300 else "failed"] += 1
+
+    def transport_failure(self, kind, method):
+        with self.lock:
+            counts = self.transport_failures.setdefault(kind, {})
+            counts[method] = counts.get(method, 0) + 1
 
     def _exchange(self, method, path, headers, body):
         url = urlsplit(path)
@@ -395,8 +409,8 @@ class Bucket:
             return dict(self.counts, live_bytes=sum(self.objects.values()),
                         live_count=len(self.objects), wal_count=len(wal), wal_bytes=sum(wal),
                         fences=wal.count(0), sst_count=sum("/compacted/" in k for k in self.objects),
-                        operations={key: dict(value) for key, value in self.operations.items()},
-                        operations_by_class={category: {name: dict(counts) for name, counts in operations.items()}
-                                             for category, operations in self.operations_by_class.items()},
+                        operations=deepcopy(self.operations),
+                        operations_by_class=deepcopy(self.operations_by_class),
+                        transport_failures=deepcopy(self.transport_failures),
                         compactions_capture_incomplete=self.compactions_capture_incomplete,
                         operations_inflight=self.operations_inflight)

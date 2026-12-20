@@ -56,6 +56,13 @@ class MeasurementTests(unittest.TestCase):
             delta({"GET": {"requests": 3}}, {"GET": {"requests": 2}})
         with self.assertRaises(ValueError):
             delta({"GET": {"requests": 3}}, {})
+        before = {"GET": {"statuses": {"200": 2}}}
+        after = {"GET": {"statuses": {"200": 3, "404": 1, "503": 2}}}
+        self.assertEqual(delta(before, after)["GET"]["statuses"], {"200": 1, "404": 1, "503": 2})
+        with self.assertRaises(ValueError):
+            delta({"GET": {"statuses": {"200": 2}}}, {"GET": {"statuses": {"200": 1}}})
+        with self.assertRaises(ValueError):
+            delta({"GET": {"statuses": {"200": 1}}}, {"GET": {"statuses": {}}})
 
     def test_tail_uses_nearest_rank(self):
         self.assertEqual(percentile([3, 1, 2], 0.5), 2)

@@ -12,6 +12,7 @@ with silo() as store, store.bucket() as bucket:
     operations = bucket.stats()["operations"]
     assert operations["PUT"]["requests"] == 1 and operations["PUT"]["request_bytes"] == 3
     assert operations["GET"]["requests"] == 2 and operations["GET"]["failed"] == 1
+    assert operations["GET"]["statuses"] == {"200": 1, "404": 1}
     assert operations["GET"]["response_bytes"] >= 3
     assert operations["LIST"]["requests"] == 1
     assert operations["DELETE"]["requests"] == 1

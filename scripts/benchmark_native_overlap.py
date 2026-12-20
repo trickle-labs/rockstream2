@@ -49,14 +49,19 @@ def expected(sql, index):
 
 def delta(before, after):
     """Subtract operation snapshots without treating a missing operation as a failure."""
-    result = {}
-    for operation, counters in after.items():
-        previous = before.get(operation, {})
-        result[operation] = {name: value - previous.get(name, 0) for name, value in counters.items()}
-        if any(value < 0 for value in result[operation].values()):
-            raise ValueError("operation counters regressed")
     if set(before) - set(after):
-        raise ValueError("operation disappeared")
+        raise ValueError("counter disappeared")
+    result = {}
+    for name, value in after.items():
+        previous = before.get(name, {} if isinstance(value, dict) else 0)
+        if isinstance(value, dict):
+            if not isinstance(previous, dict):
+                raise TypeError("counter type changed")
+            result[name] = delta(previous, value)
+        else:
+            if not isinstance(previous, int) or value < previous:
+                raise ValueError("operation counters regressed")
+            result[name] = value - previous
     return result
 
 
@@ -369,6 +374,8 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
         require_event_cuts({next_cut}, process.commit_events)
         bucket.drain()
         cold_after = bucket.stats()
+        if cold_after["transport_failures"]:
+            raise AssertionError(f"incomplete proxy transfer: {cold_after['transport_failures']}")
         capture_result = None
         if capture:
             capture_result = capture.result()
@@ -407,6 +414,7 @@ def run_arm(binary, store, count, repetition, unrelated, decoder=None, capture_r
                                         cold_recovered["operations_inflight"], cold_after["operations_inflight"]],
             "cold_ready_seconds": cold_ready, "cold_access": cold_stats["access"], "settled_state": settled,
             "compactions_capture": capture_result,
+            "transport_failures": cold_after["transport_failures"],
             "peak_objects": collected["peak_count"], "peak_bytes": collected["peak_bytes"],
             "settled_objects": collected["live_count"], "settled_bytes": collected["live_bytes"],
         }
@@ -448,7 +456,7 @@ if __name__ == "__main__":
                        "and result reads. Admin phase includes maintenance. Cold recovery phase "
                        "includes one stats request. Counters cover complete "
                        "proxy requests and upstream response bodies, including responses whose "
-                       "client may have disconnected. No HTTP header bytes. "
+                       "client may have disconnected. No HTTP header or physical TCP bytes. "
                        "Completed operations are charged to their completion phase; concurrent "
                        "operations may cross phase boundaries. Partial uploads are excluded. "
                        "Object classes reflect paths, not causal task identity; lists and mixed "

@@ -19,4 +19,5 @@ with silo() as store, store.bucket() as bucket, tempfile.TemporaryDirectory(dir=
     assert fired, f"injected 503 did not fire: {result.stderr}"
     assert result.returncode != 0, "worker accepted failed object listing"
     assert counts["requests"] == 1 and counts["failed"] == 1 and counts["success"] == 0, counts
+    assert counts["statuses"] == {"503": 1}, counts
     print({"worker_exit": result.returncode, "list": counts})
