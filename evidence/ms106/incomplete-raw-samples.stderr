@@ -1,0 +1,6 @@
+Traceback (most recent call last):
+  File "/private/tmp/rs-overlap-metrics/scripts/benchmark_native_overlap.py", line 472, in <module>
+    print(json.dumps(run_arm(binary, store, count, repetition, unrelated, decoder, capture_output,
+  File "/private/tmp/rs-overlap-metrics/scripts/benchmark_native_overlap.py", line 321, in run_arm
+    time.sleep(4)
+KeyboardInterrupt
