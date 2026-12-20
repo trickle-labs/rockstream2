@@ -1,0 +1,4 @@
+ordinary_exit=0
+instrumented_exit=0
+Expected ordinary SHA-256: 07fe52390554c34b40b83b21171fc2675990e7d4e2cfa773c30a0b3d3084b84e
+Expected instrumented SHA-256: a355f1329a29e24f0be0479cda7441cf83d774d879ef7f28a59c2f8cfddfc4d6
