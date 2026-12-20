@@ -27,7 +27,9 @@ Keep the same executable and rerun applicable earlier evidence at the final revi
 
 ### MS-106 · Measure five overlapping object-native results
 
-**Status: in progress.** [#692](https://github.com/trickle-labs/rockstream2/issues/692) owns this separately authorized milestone. Its predecessor is the accepted MS-105 profile at `ba660c13d5303f4c2796d2ddf9b9866d0e3cfc41`. The [authoritative specification](../design/native-overlap.md) defines the five SQL results, workload and failure cases.
+**Status: in progress; maintainer review requested.** [#692](https://github.com/trickle-labs/rockstream2/issues/692) owns this separately authorized milestone. Its predecessor is the accepted MS-105 profile at `ba660c13d5303f4c2796d2ddf9b9866d0e3cfc41`. The [authoritative specification](../design/native-overlap.md) defines the five SQL results, workload and failure cases.
+
+The reviewed implementation, [bounded 5 Hz comparison](../../evidence/ms106/read5-results.md) and [merged-revision process verification](https://github.com/trickle-labs/rockstream2/issues/692#issuecomment-7892963747) are available for assessment. The earlier 10 Hz instrumented comparison remains incomplete after an unexplained schedule miss. The first post-cold update was checked for correctness, but its duration was not separately timed. This is an outstanding measurement obligation. Formal milestone acceptance remains a separate maintainer decision.
 
 Extend the same executable to maintain the specified results and compare equivalent one-, two- and five-result workloads. Preserve remotely durable publication and source acknowledgement, exact continuation after complete local loss, independent group failures, supervised exclusive handoff, bounded pressure refusal and physical reclamation. Keep the original native path and its regressions.
 
