@@ -3,6 +3,7 @@ import argparse
 import importlib.util
 import json
 import os
+import select
 import signal
 import subprocess
 import tempfile
@@ -24,6 +25,7 @@ class FaultBucket(native_silo.Bucket):
     def __init__(self, port):
         self.capture_lock = threading.Lock()
         self.records = []
+        self.capture_overflow = False
         self.armed = False
         self.failures = 0
         self.persistent = False
@@ -34,6 +36,7 @@ class FaultBucket(native_silo.Bucket):
     def arm_admin(self, mode):
         with self.capture_lock:
             self.records = []
+            self.capture_overflow = False
             self.armed = True
             self.failures = 0
             self.persistent = mode == "persistent"
@@ -44,6 +47,8 @@ class FaultBucket(native_silo.Bucket):
     def disarm(self):
         with self.capture_lock:
             self.armed = False
+            if self.capture_overflow:
+                raise AssertionError("Admin capture exceeded 64 requests")
             return sorted(self.records, key=lambda entry: entry["ordinal"])
 
     def _exchange(self, method, path, headers, body):
@@ -51,6 +56,9 @@ class FaultBucket(native_silo.Bucket):
         key = unquote(url.path).lstrip("/").partition("/")[2]
         with self.capture_lock:
             capture = self.armed and not self.done_admin
+            if capture and len(self.records) >= 64:
+                self.capture_overflow = True
+                capture = False
             ordinal = len(self.records) + 1
             target = capture and method == "GET" and "/manifest/" in key and key.endswith(".manifest")
             if target and self.target is None:
@@ -164,8 +172,11 @@ def full_diagnostics(enabled):
                 break
         else:
             raise AssertionError("stderr pipe did not fill within bound")
-        if written == 0:
-            raise AssertionError("stderr pipe did not accept a fill")
+        if written == 0 or select.select([], [write_fd], [], 0)[1]:
+            raise AssertionError("stderr pipe was not full")
+        os.set_blocking(write_fd, True)
+        if not os.get_blocking(write_fd):
+            raise AssertionError("stderr pipe was not blocking")
         yield write_fd
     finally:
         os.close(write_fd)
