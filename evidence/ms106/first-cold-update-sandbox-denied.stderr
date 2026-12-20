@@ -1,0 +1,13 @@
+permission denied while trying to connect to the docker API at unix:///Users/grove/.docker/run/docker.sock
+Traceback (most recent call last):
+  File "/private/tmp/ms106-postmerge-offline/scripts/benchmark_native_cold_update.py", line 40, in <module>
+    main()
+  File "/private/tmp/ms106-postmerge-offline/scripts/benchmark_native_cold_update.py", line 31, in main
+    with silo() as store:
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/contextlib.py", line 117, in __enter__
+    return next(self.gen)
+  File "/private/tmp/ms106-postmerge-offline/scripts/native_silo.py", line 54, in silo
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", name,
+  File "/Library/Developer/CommandLineTools/Library/Frameworks/Python3.framework/Versions/3.9/lib/python3.9/subprocess.py", line 528, in run
+    raise CalledProcessError(retcode, process.args,
+subprocess.CalledProcessError: Command '['docker', 'run', '-d', '--rm', '--name', 'ms105-90bb07b74d03497bbefc18adeac42900', '-p', '127.0.0.1::9000', '-e', 'MINIO_ROOT_USER=rockstream-local', '-e', 'MINIO_ROOT_PASSWORD=rockstream-local-test-only', 'pgsty/silo@sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329', 'server', '/data']' returned non-zero exit status 1.
