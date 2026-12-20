@@ -6,7 +6,7 @@ Each row is one repetition with three 96-transaction windows. Rate is the median
 
 ## Ordinary runs
 
-| Rep | Extra pairs | Results | Rate tx/s | Read p99 ms | Trace p99 ms | CPU s | Peak RSS MiB | Cold s | Cold requests / in B / out B | GET | LIST | PUT | Multi-delete | Request body B | Response body B | Peak objects / B | Settled objects / B |
+| Rep | Extra pairs | Results | Rate tx/s | Read p99 ms | Trace p99 ms | CPU s | Peak RSS MiB | Cold s | Cold requests / request B / response B | GET | LIST | PUT | Multi-delete | Request body B | Response body B | Peak objects / B | Settled objects / B |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 0 | 1 | 4.994 | 303.0 | 127.3 | 2.51 | 19.83 | 0.176 | 89 / 5644 / 40042 | 3056 | 723 | 405 | 347 | 365667 | 3497184 | 48 / 41648 | 9 / 7154 |
 | 0 | 0 | 2 | 4.992 | 298.6 | 125.8 | 2.65 | 20.03 | 0.166 | 89 / 5644 / 40133 | 3020 | 707 | 405 | 318 | 367405 | 3528964 | 40 / 34317 | 9 / 7246 |
@@ -32,7 +32,7 @@ Object-path classes over the same windows were compaction_metadata = 10,377, man
 
 ## Instrumented runs
 
-| Rep | Extra pairs | Results | Rate tx/s | Read p99 ms | Trace p99 ms | CPU s | Peak RSS MiB | Cold s | Cold requests / in B / out B | GET | LIST | PUT | Multi-delete | Request body B | Response body B | Peak objects / B | Settled objects / B |
+| Rep | Extra pairs | Results | Rate tx/s | Read p99 ms | Trace p99 ms | CPU s | Peak RSS MiB | Cold s | Cold requests / request B / response B | GET | LIST | PUT | Multi-delete | Request body B | Response body B | Peak objects / B | Settled objects / B |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 0 | 0 | 1 | 4.992 | 295.7 | 108.1 | 2.78 | 19.77 | 0.169 | 89 / 5644 / 40042 | 3024 | 707 | 402 | 330 | 361643 | 3524516 | 41 / 34608 | 9 / 7154 |
 | 0 | 0 | 2 | 4.993 | 313.8 | 133.1 | 2.78 | 19.89 | 0.178 | 89 / 5644 / 40133 | 3014 | 707 | 403 | 331 | 367973 | 3477437 | 40 / 34317 | 9 / 7246 |

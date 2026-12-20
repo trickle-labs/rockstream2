@@ -17,7 +17,7 @@ lines = ['# Five-hertz comparison results', '',
          'and background maintenance. Peak storage is the arm lifetime and settled storage is the final sample.', '']
 for name, rows in datasets.items():
     lines.extend([f'## {name.capitalize()} runs', '',
-                  '| Rep | Extra pairs | Results | Rate tx/s | Read p99 ms | Trace p99 ms | CPU s | Peak RSS MiB | Cold s | Cold requests / in B / out B | GET | LIST | PUT | Multi-delete | Request body B | Response body B | Peak objects / B | Settled objects / B |',
+                  '| Rep | Extra pairs | Results | Rate tx/s | Read p99 ms | Trace p99 ms | CPU s | Peak RSS MiB | Cold s | Cold requests / request B / response B | GET | LIST | PUT | Multi-delete | Request body B | Response body B | Peak objects / B | Settled objects / B |',
                   '| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |'])
     for d in rows:
         windows = d['windows']
